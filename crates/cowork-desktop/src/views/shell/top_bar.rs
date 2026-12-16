@@ -17,7 +17,8 @@ use crate::views::base::{
     MenuRow, Tone, ToolbarButton, danger_button, ghost_button, hairline, quiet_button, soft_badge,
 };
 use crate::views::shell::helpers::{
-    COMPACT_BREAKPOINT, NARROW_BREAKPOINT, format_estimated_cost_usd, format_tokens,
+    COMPACT_BREAKPOINT, NARROW_BREAKPOINT, format_estimated_cost_usd, format_optional_cost_with,
+    format_tokens,
 };
 use crate::views::shell::icons;
 use crate::views::shell::split_frame::ShellToolbar;
@@ -253,9 +254,25 @@ pub fn build_toolbar(
     let active_rt = s.active_thread_runtime();
     let is_busy = active_rt
         .is_some_and(|rt| rt.streaming || rt.pending_turn_count > 0 || rt.active_turn_id.is_some());
+    let canvas_active = super::state::has_active_canvas_target(s);
+    let canvas_max = canvas_active && crate::views::chat::is_canvas_maximized(s);
+    // Avoid duplicating the composer Stop button on desktop-width editable chat views; keep
+    // top-bar Stop when the composer is hidden/unavailable, when the turn is pending without
+    // streaming, or on narrow windows where the title bar layout contract reserves Stop.
+    let active_thread = s.active_thread();
+    let composer_has_stop = s.route().view == ViewId::Chat
+        && !canvas_max
+        && active_rt.is_some_and(|rt| rt.streaming)
+        && active_thread.is_some_and(|tr| {
+            !s.active_task.as_ref().is_some_and(|task| {
+                tr.source_task_id.as_ref() == Some(&task.summary.id) && task.summary.is_terminal()
+            })
+        })
+        && !active_rt.is_some_and(|rt| rt.source_task.as_ref().is_some_and(|l| l.read_only));
     let motion = s.motion_tokens();
     let reduce_motion = motion.reduced;
     let active_thread_id = s.route().active_thread_id.as_deref();
+    let show_topbar_stop = is_busy && active_thread_id.is_some() && (narrow || !composer_has_stop);
 
     let heading_ver = {
         let mut h = DefaultHasher::new();
@@ -269,7 +286,7 @@ pub fn build_toolbar(
             (compact, mode),
             workspace_label,
             title,
-            is_busy,
+            (is_busy, show_topbar_stop),
             active_thread_id,
             reduce_motion,
         )
@@ -334,7 +351,7 @@ pub fn build_toolbar(
                     ),
             );
         }
-        if is_busy && let Some(thread_id) = active_thread_id.map(str::to_owned) {
+        if show_topbar_stop && let Some(thread_id) = active_thread_id.map(str::to_owned) {
             heading = heading.child(
                 ToolbarButton::new(&icons::STOP_CIRCLE, "Stop current turn")
                     .muted(true)
@@ -404,8 +421,6 @@ pub fn build_toolbar(
     }
 
     let right_overlay_mode = super::state::right_rail_uses_overlay(s);
-    let canvas_active = super::state::has_active_canvas_target(s);
-    let canvas_max = canvas_active && crate::views::chat::is_canvas_maximized(s);
     let inspector_open = if right_overlay_mode {
         super::state::is_right_overlay_visible(s)
     } else if canvas_active {
@@ -504,8 +519,10 @@ fn build_thread_popover(
             .key("topbar-actions")
     } else if let Some((rt, usage)) = usage {
         let total_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
-        let cost = format_estimated_cost_usd(usage.estimated_cost_usd);
-        let details = format!("{cost} · {} tok", format_tokens(total_tokens));
+        let details = format_optional_cost_with(
+            usage.estimated_cost_usd,
+            &format!("{} tok", format_tokens(total_tokens)),
+        );
         let button = match (rt.usage_hard_cap_reached, mode) {
             (true, ToolbarMode::Compact) => danger_button("Usage cap"),
             (true, _) => danger_button(format!("{details} · Cap")),
@@ -683,11 +700,13 @@ fn usage_body(
     if let Some(last_turn) = &rt.last_turn_usage {
         body = body.child(hairline(t)).child(usage_row(
             "Last turn",
-            format!(
-                "{} · {} in / {} out",
-                format_estimated_cost_usd(last_turn.estimated_cost_usd),
-                format_tokens(last_turn.input_tokens),
-                format_tokens(last_turn.output_tokens),
+            format_optional_cost_with(
+                last_turn.estimated_cost_usd,
+                &format!(
+                    "{} in / {} out",
+                    format_tokens(last_turn.input_tokens),
+                    format_tokens(last_turn.output_tokens),
+                ),
             ),
             t,
         ));
@@ -740,10 +759,9 @@ fn usage_body(
                                 .shrink(),
                         )
                         .child(
-                            text(format!(
-                                "{} · {turns} turn{}",
-                                format_estimated_cost_usd(entry.estimated_cost_usd),
-                                if turns == 1 { "" } else { "s" }
+                            text(format_optional_cost_with(
+                                entry.estimated_cost_usd,
+                                &format!("{turns} turn{}", if turns == 1 { "" } else { "s" }),
                             ))
                             .font(t.caption)
                             .color(t.text_muted),
@@ -789,4 +807,141 @@ fn usage_row(label: &str, value: String, t: &ThemeTokens) -> El {
                 .shrink()
                 .wrap_anywhere(),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use super::*;
+    use crate::state::{SourceTaskLock, ThreadRecord, WorkspaceRecord};
+    use crate::theme;
+
+    fn test_root(state: &AppState, cx: &mut Cx<AppState>) -> El {
+        cx.zoom(state.ui_scale);
+        let dark = state.effective_dark(cx.system_dark());
+        let (kit, tokens) = theme::build_kit_with_accent(
+            dark,
+            state.desktop_settings.reduced_transparency,
+            state.desktop_settings.high_contrast,
+            state.desktop_settings.accent_palette,
+        );
+        cx.foreground(tokens.text_base);
+        crate::views::shell::view(state, cx, &kit, &tokens)
+    }
+
+    fn busy_chat_state(estimated_cost_usd: Option<f64>) -> AppState {
+        let mut s = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        s.onboarding.completed = true;
+        s.workspaces
+            .push(WorkspaceRecord::new("ws-1", "Project", "/tmp/project", 1));
+        s.active_workspace_id = Some("ws-1".into());
+        s.threads.push(ThreadRecord {
+            id: "t-1".into(),
+            workspace_id: "ws-1".into(),
+            title: "Active chat".into(),
+            ..Default::default()
+        });
+        s.dispatch(Action::Navigate(NavAction::OpenThread("t-1".into())));
+        let rt = s.thread_runtime_by_id.entry("t-1".into()).or_default();
+        rt.streaming = true;
+        rt.usage = Some(UsageSummary {
+            input_tokens: 34_000,
+            output_tokens: 1_400,
+            estimated_cost_usd,
+            ..Default::default()
+        });
+        s
+    }
+
+    fn element_text_contains(rt: &Runtime<AppState>, needle: &str) -> bool {
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref().is_some_and(|t| t.contains(needle)))
+    }
+
+    #[test]
+    fn usage_chip_omits_em_dash_when_cost_is_unknown() {
+        let mut rt = Runtime::new(
+            busy_chat_state(None),
+            test_root,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("topbar-usage-chip").is_some());
+        assert!(element_text_contains(&rt, "35.4k tok"));
+        assert!(!element_text_contains(&rt, "— · "));
+
+        let mut rt_priced = Runtime::new(
+            busy_chat_state(Some(0.42)),
+            test_root,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt_priced.frame(0.0);
+        assert!(rt_priced.find("topbar-usage-chip").is_some());
+        assert!(element_text_contains(&rt_priced, "$0.42 · 35.4k tok"));
+    }
+
+    #[test]
+    fn topbar_stop_button_only_shows_when_composer_stop_is_unavailable_or_narrow() {
+        // Desktop editable streaming chat: composer has Stop, so top bar hides its duplicate.
+        let mut rt = Runtime::new(
+            busy_chat_state(None),
+            test_root,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("topbar-busy-indicator").is_some());
+        assert!(rt.find("topbar-stop-turn").is_none());
+
+        // Pending (non-streaming) busy thread: composer hides Stop, so top bar keeps it.
+        let mut pending = busy_chat_state(None);
+        let p_rt = pending.thread_runtime_by_id.get_mut("t-1").unwrap();
+        p_rt.streaming = false;
+        p_rt.pending_turn_count = 1;
+        let mut rt_pending = Runtime::new(pending, test_root, (1280.0, 800.0), Env::new(true, 1.0));
+        rt_pending.frame(0.0);
+        assert!(rt_pending.find("topbar-stop-turn").is_some());
+
+        // Read-only locked task conversation: composer is replaced, so top bar keeps Stop.
+        let mut read_only = busy_chat_state(None);
+        read_only
+            .thread_runtime_by_id
+            .get_mut("t-1")
+            .unwrap()
+            .source_task = Some(SourceTaskLock {
+            task_id: "task-1".into(),
+            task_title: "Task".into(),
+            read_only: true,
+        });
+        let mut rt_ro = Runtime::new(read_only, test_root, (1280.0, 800.0), Env::new(true, 1.0));
+        rt_ro.frame(0.0);
+        assert!(rt_ro.find("topbar-stop-turn").is_some());
+
+        // Non-chat view with an active busy thread still attached: no composer, so top bar keeps Stop.
+        let mut task_view = busy_chat_state(None);
+        task_view.nav.update(crate::router::NavigationPatch {
+            view: Some(ViewId::Task),
+            ..Default::default()
+        });
+        let mut rt_task = Runtime::new(task_view, test_root, (1280.0, 800.0), Env::new(true, 1.0));
+        rt_task.frame(0.0);
+        assert!(rt_task.find("topbar-stop-turn").is_some());
+
+        // Narrow window: title bar layout contract keeps Stop.
+        let mut rt_narrow = Runtime::new(
+            busy_chat_state(None),
+            test_root,
+            (680.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt_narrow.frame(0.0);
+        assert!(rt_narrow.find("topbar-stop-turn").is_some());
+    }
 }

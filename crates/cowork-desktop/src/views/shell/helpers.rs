@@ -176,6 +176,15 @@ pub fn format_estimated_cost_usd(usd: Option<f64>) -> String {
     }
 }
 
+/// Joins a formatted USD estimate with `detail` using `" · "`, omitting the cost when
+/// unavailable instead of rendering a dangling `"— · "` prefix.
+pub fn format_optional_cost_with(estimated_cost_usd: Option<f64>, detail: &str) -> String {
+    match estimated_cost_usd {
+        Some(v) if v.is_finite() => format!("{} · {detail}", format_cost_usd(v)),
+        _ => detail.to_string(),
+    }
+}
+
 pub fn format_cost_usd(usd: f64) -> String {
     if usd <= 0.0 {
         "$0.00".to_string()
@@ -417,6 +426,27 @@ mod tests {
         assert_eq!(format_cost_usd(0.0025), "$0.0025");
         assert_eq!(format_cost_usd(1.5), "$1.50");
         assert_eq!(format_tokens(1500), "1.5k");
+        assert_eq!(format_optional_cost_with(None, "35.4k tok"), "35.4k tok");
+        assert_eq!(
+            format_optional_cost_with(Some(f64::NAN), "35.4k tok"),
+            "35.4k tok"
+        );
+        assert_eq!(
+            format_optional_cost_with(Some(f64::INFINITY), "35.4k tok"),
+            "35.4k tok"
+        );
+        assert_eq!(
+            format_optional_cost_with(Some(0.0), "1.5k tok"),
+            "$0.00 · 1.5k tok"
+        );
+        assert_eq!(
+            format_optional_cost_with(Some(0.0025), "1.5k tok"),
+            "$0.0025 · 1.5k tok"
+        );
+        assert_eq!(
+            format_optional_cost_with(Some(1.5), "35.4k tok"),
+            "$1.50 · 35.4k tok"
+        );
 
         let mut s = AppState::default();
         s.threads.push(ThreadRecord {

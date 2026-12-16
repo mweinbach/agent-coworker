@@ -329,3 +329,60 @@ async fn javascript_preview_and_reopened_interaction_use_the_same_renderer() {
         1
     );
 }
+
+#[tokio::test]
+async fn html_wrapped_svg_with_drop_shadow_filter_renders_and_schema_documents_limits() {
+    let (_tmp, ctx) = setup();
+    let wrapped = r##"<!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8">
+      <title>Diagram</title>
+      <style>
+        body { margin: 0; }
+        .card { fill: #2563eb; filter: url(#shadow); }
+      </style>
+    </head>
+    <body>
+      <svg width="100" height="80" viewBox="0 0 100 80">
+        <defs>
+          <filter id="shadow" x="-20%" y="-20%" width="150%" height="150%">
+            <feDropShadow dx="4" dy="4" stdDeviation="2" flood-color="#000" flood-opacity="0.4"/>
+          </filter>
+        </defs>
+        <rect width="100" height="80" fill="#fff"/>
+        <rect class="card" x="20" y="20" width="40" height="30" rx="6"/>
+      </svg>
+    </body>
+    </html>"##;
+    let output = run(&ctx, json!({"html": wrapped, "title": "Shadow diagram"}))
+        .await
+        .unwrap();
+    let (_path, bytes) = preview(&output);
+    assert!(bytes.starts_with(b"\x89PNG"));
+
+    let err = run(
+        &ctx,
+        json!({"html": "<!DOCTYPE html><html><body><div>Not an SVG</div></body></html>"}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("<svg>"), "{err}");
+
+    let tools = create_builtin_tools(&ctx);
+    let schema = tools["visualize"].input_schema();
+    let html_desc = schema["properties"]["html"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(html_desc.contains("not <!DOCTYPE html>"), "{html_desc}");
+    assert!(html_desc.contains("<feDropShadow>"), "{html_desc}");
+    assert!(html_desc.contains("Unsupported:"), "{html_desc}");
+    assert!(
+        tools["visualize"]
+            .description()
+            .contains("call visualize directly"),
+        "{}",
+        tools["visualize"].description()
+    );
+}

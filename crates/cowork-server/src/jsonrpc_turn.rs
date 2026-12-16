@@ -12,12 +12,12 @@ use cowork_harness::attachments::{
 };
 use cowork_harness::{
     CodexBridgeCatalog, HarnessEventSink, InteractionManager, MAX_TOOL_RETRY_TARGETS,
-    MemoryGenerator, ModelCallRecord, PromptTemplateContext, RemoteMemoryModel, RemoteTitleOptions,
-    SharedTurnCostTracker, SteerCoordinator, SystemPromptBuildOptions, ToolRetryTarget,
-    TurnCancellationHandle, TurnIdempotencyLedger, TurnReference, TurnRunConfig, TurnStepRunner,
-    build_layered_system_prompt, generate_heuristic_session_title, generate_remote_session_title,
-    is_failed_tool_outcome, parse_turn_references, preferred_title_model_for_provider,
-    resolve_turn_references,
+    MemoryGenerator, ModelCallOutcome, ModelCallRecord, PromptTemplateContext, RemoteMemoryModel,
+    RemoteTitleOptions, SharedTurnCostTracker, SteerCoordinator, SystemPromptBuildOptions,
+    ToolRetryTarget, TurnCancellationHandle, TurnIdempotencyLedger, TurnReference, TurnRunConfig,
+    TurnStepRunner, build_layered_system_prompt, generate_heuristic_session_title,
+    generate_remote_session_title, is_failed_tool_outcome, parse_turn_references,
+    preferred_title_model_for_provider, resolve_turn_references,
 };
 use cowork_inference::{
     BudgetThresholds, CanonicalMessage, ContentBlock, MessageRole, ProviderContinuationState,
@@ -170,6 +170,45 @@ impl ServerHarnessEventSink {
         telemetry.resolve_langfuse(cfg.as_ref())
     }
 
+    /// Emits a live, non-journaled `cowork/session/usage` notification after each completed
+    /// model step so clients update token counts during multi-step tool turns instead of waiting
+    /// for turn settlement.
+    fn emit_live_step_usage(&self, call: &ModelCallRecord<'_>) {
+        let ModelCallOutcome::Completed { usage, .. } = call.outcome else {
+            return;
+        };
+        let has_tokens = usage.prompt_tokens > 0
+            || usage.completion_tokens > 0
+            || usage.total_tokens > 0
+            || usage.cached_prompt_tokens.unwrap_or(0) > 0
+            || usage.cache_write_prompt_tokens.unwrap_or(0) > 0
+            || usage.reasoning_output_tokens.unwrap_or(0) > 0;
+        if !has_tokens {
+            return;
+        }
+        let Some(turn_id) = self.turn_id.lock().clone() else {
+            return;
+        };
+        let Some(active_tracker) = self.live_session.lock().active_cost_tracker.clone() else {
+            return;
+        };
+        // Snapshot without mutating `active_cost_tracker`: `TurnStepRunner` records the
+        // authoritative step usage (including any multi-model split) right after this callback.
+        let snapshot = active_tracker.with_tracker(SessionCostTracker::get_snapshot);
+        let mut preview = SessionCostTracker::from_snapshot(snapshot);
+        preview.record_turn(&turn_id, call.provider, call.model_id, usage.clone(), None);
+        let event = session_usage_event(&self.thread_id, &preview);
+
+        let _gate = self.emit_gate.lock();
+        let fallback = self.fallback_conn_id.lock().clone();
+        let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
+            method: "cowork/session/usage".to_owned(),
+            params: Some(event),
+        });
+        self.runtime
+            .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+    }
+
     /// Exports the turn's own `cowork.turn` span when the current config consents.
     fn emit_turn_span(
         &self,
@@ -315,6 +354,8 @@ impl ServerHarnessEventSink {
 
 impl HarnessEventSink for ServerHarnessEventSink {
     fn record_model_call(&self, call: &ModelCallRecord<'_>) {
+        // Always push live token counts between steps, independent of Langfuse consent.
+        self.emit_live_step_usage(call);
         // Nothing is built (and no payload serialized) unless the current config consents.
         let Some(langfuse) = self.current_langfuse() else {
             return;

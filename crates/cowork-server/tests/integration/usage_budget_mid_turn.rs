@@ -571,6 +571,73 @@ async fn lowering_hard_cap_mid_turn_stops_at_next_step_boundary() {
     server.shutdown().await;
 }
 
+/// Multi-step tool turns broadcast live, non-journaled `cowork/session/usage` updates after each
+/// completed model step so clients do not show stale token counts until turn completion.
+#[tokio::test]
+async fn multi_step_turn_emits_live_usage_before_turn_completion() {
+    let mut iso = Iso::new("cowork-live-step-usage-");
+    let mock = start_mock(
+        &mut iso,
+        vec![ask_sse("resp_ask"), text_sse("resp_done", "Finished.")],
+    )
+    .await;
+    let server = start_server(iso.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let cwd = iso.workspace.to_string_lossy().into_owned();
+    let thread_id = start_thread(&mut ws, &cwd).await;
+    let mut notifs = Vec::new();
+
+    let ask_id = start_turn_until_ask(&mut ws, &thread_id, &mut notifs).await;
+    assert_eq!(turn_requests(&mock), 1);
+    assert!(
+        !notifs.iter().any(|n| n["method"] == "turn/completed"),
+        "turn must still be running while waiting on ask: {notifs:?}"
+    );
+    assert!(
+        !notifs
+            .iter()
+            .any(|n| n["method"] == "cowork/session/turnUsage"),
+        "settled turnUsage must wait until turn completion: {notifs:?}"
+    );
+    let live_step = notifs
+        .iter()
+        .find(|n| n["method"] == "cowork/session/usage")
+        .unwrap_or_else(|| panic!("expected live cowork/session/usage after step 1: {notifs:?}"));
+    assert_eq!(live_step["params"]["type"], "session_usage");
+    assert_eq!(live_step["params"]["usage"]["sessionId"], thread_id);
+    assert_eq!(live_step["params"]["usage"]["totalTurns"], 1);
+    assert_eq!(live_step["params"]["usage"]["totalTokens"], 1500);
+
+    answer_ask(&mut ws, &ask_id).await;
+    let completed = wait_for_method(&mut ws, &mut notifs, "turn/completed").await;
+    assert_eq!(
+        completed["params"]["turn"]["status"], "completed",
+        "{completed}"
+    );
+    assert_eq!(turn_requests(&mock), 2);
+    let final_usage = last_session_usage(&notifs);
+    assert_eq!(final_usage["totalTurns"], 1);
+    assert_eq!(final_usage["totalTokens"], 3000);
+    assert!(
+        notifs
+            .iter()
+            .any(|n| n["method"] == "cowork/session/turnUsage"),
+        "expected settled turnUsage at turn completion: {notifs:?}"
+    );
+    let journaled_usage = server
+        .runtime()
+        .journal
+        .list_by_type(&thread_id, "cowork/session/usage")
+        .expect("list journaled usage events");
+    assert_eq!(
+        journaled_usage.len(),
+        1,
+        "only the authoritative turn-end usage snapshot should be journaled: {journaled_usage:?}"
+    );
+
+    server.shutdown().await;
+}
+
 /// Two CLI servers share one home but do not share a live-session cache. The ask prompt
 /// is a deterministic barrier: the winner commits while the losing turn is still running.
 #[tokio::test]

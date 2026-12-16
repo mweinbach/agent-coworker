@@ -488,8 +488,25 @@ thread_local! {
         const { RefCell::new([const { None }; 96]) };
 }
 
+/// True when running under Rune's live hot-patching runtime, where thread-local theme caches
+/// must be bypassed so patched token values render immediately on the next frame.
+#[inline]
+pub(crate) fn hot_patch_active() -> bool {
+    #[cfg(feature = "hot")]
+    {
+        rune::hot::enabled()
+    }
+    #[cfg(not(feature = "hot"))]
+    {
+        false
+    }
+}
+
 /// Resolves the named [`AccentTokenSet`] for a palette, appearance mode, and high-contrast setting.
 pub fn accent_tokens(palette: AccentPalette, dark: bool, high_contrast: bool) -> AccentTokenSet {
+    if hot_patch_active() {
+        return accent_tokens_uncached(palette, dark, high_contrast);
+    }
     let idx = accent_cache_index(palette, dark, high_contrast);
     ACCENT_TOKENS_CACHE.with(|cell| {
         if let Some(cached) = cell.borrow()[idx] {
@@ -709,6 +726,9 @@ pub fn tokens(dark: bool) -> ThemeTokens {
 
 /// Returns Cowork's semantic tokens for light or dark appearance with the chosen accent palette.
 pub fn tokens_with_accent(dark: bool, accent_palette: AccentPalette) -> ThemeTokens {
+    if hot_patch_active() {
+        return tokens_with_accent_uncached(dark, accent_palette);
+    }
     let idx = base_tokens_cache_index(dark, accent_palette);
     BASE_TOKENS_CACHE.with(|cell| {
         if let Some(cached) = cell.borrow()[idx] {
@@ -912,6 +932,14 @@ pub fn resolve_tokens_with_accent(
     high_contrast: bool,
     accent_palette: AccentPalette,
 ) -> ThemeTokens {
+    if hot_patch_active() {
+        return resolve_tokens_with_accent_uncached(
+            dark,
+            reduced_transparency,
+            high_contrast,
+            accent_palette,
+        );
+    }
     let idx = resolved_cache_index(dark, reduced_transparency, high_contrast, accent_palette);
     RESOLVED_TOKENS_CACHE.with(|cell| {
         if let Some(cached) = cell.borrow()[idx] {
@@ -1001,6 +1029,17 @@ pub(crate) fn with_cached_kit_with_options<R>(
     reduce_motion: bool,
     f: impl FnOnce(&Kit, &ThemeTokens) -> R,
 ) -> R {
+    if hot_patch_active() {
+        let (kit, tok) = build_kit_with_options(
+            dark,
+            reduced_transparency,
+            high_contrast,
+            accent_palette,
+            motion_style,
+            reduce_motion,
+        );
+        return f(&kit, &tok);
+    }
     let idx = kit_cache_index(
         dark,
         reduced_transparency,

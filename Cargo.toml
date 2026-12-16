@@ -105,6 +105,23 @@ opt-level = 2
 [profile.dev.package.katex-rs]
 opt-level = 2
 
+# Used by `bun run dev` (`dx serve --hot-patch`) for fast incremental live patching.
+# Inherits `dev` so Rune and heavy rendering dependencies stay optimized while dropping
+# debuginfo and leaving `cowork-desktop` unoptimized for quick patch compiles.
+[profile.rune-hot]
+inherits = "dev"
+debug = 0
+incremental = true
+
+[profile.rune-hot.package.cowork-desktop]
+opt-level = 0
+
+[profile.rune-hot.package.png]
+opt-level = 3
+
+[profile.rune-hot.package.fdeflate]
+opt-level = 3
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

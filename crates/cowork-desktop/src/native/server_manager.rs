@@ -1316,6 +1316,13 @@ impl ServerManager {
         Ok(true)
     }
 
+    /// Returns the workspace IDs currently backed by a running sidecar (debug dev reload only).
+    #[cfg(debug_assertions)]
+    pub fn running_workspace_ids(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.servers.keys().cloned().collect()
+    }
+
     /// Stops all active and pending workspace servers during application shutdown.
     pub async fn stop_all(&self) {
         let (locks, initial_handles): (

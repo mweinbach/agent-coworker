@@ -1738,6 +1738,46 @@ pub fn handle_update_entrypoints() -> bool {
     native::updater::handle_process_entrypoints()
 }
 
+#[cfg(debug_assertions)]
+fn save_dev_state(state: &AppState) -> Vec<u8> {
+    if state.scene_mode {
+        return Vec::new();
+    }
+    native::flush_window_bounds_for("main");
+    // `TypedWindowApp::save_dev_state` reads `Main` outside `turn_scope`, so shared fields live
+    // in `WINDOW_HUB` whenever a secondary window is open; per-window fields stay on `state`.
+    let (active_workspace_id, composer_key) = WINDOW_HUB.with(|cell| {
+        let hub = cell.borrow();
+        let ws = hub
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.active_workspace_id.clone())
+            .or_else(|| state.active_workspace_id.clone());
+        let key = if let Some(tid) = state.nav.current().active_thread_id.as_deref() {
+            tid.to_owned()
+        } else if let Some(shared) = hub.shared.as_ref() {
+            shared.composer_key()
+        } else {
+            state.composer_key()
+        };
+        (ws, key)
+    });
+    serde_json::to_vec(&state.capture_dev_restart_state(active_workspace_id, composer_key))
+        .unwrap_or_default()
+}
+
+#[cfg(debug_assertions)]
+fn restore_dev_state(state: &mut AppState, bytes: Vec<u8>) {
+    if state.scene_mode || bytes.is_empty() {
+        return;
+    }
+    if let Ok(saved) = serde_json::from_slice::<state::DevRestartState>(&bytes)
+        && saved.version == state::DEV_RESTART_STATE_VERSION
+    {
+        state.pending_dev_state = Some(saved);
+    }
+}
+
 /// Launches the native Cowork desktop app.
 pub fn run() {
     tracing_subscriber::fmt()
@@ -1762,6 +1802,11 @@ pub fn run() {
         .ambient_fps(60.0)
         .reveal_fps(30.0)
         .turn_scope(enter_shared_turn, leave_shared_turn);
+
+    #[cfg(debug_assertions)]
+    {
+        app = app.dev_state(save_dev_state, restore_dev_state);
+    }
 
     let main_handle = app.handle();
 
@@ -1812,6 +1857,76 @@ pub fn run() {
     });
 
     native::configure_app(app).run();
+}
+
+#[cfg(all(test, debug_assertions))]
+mod dev_state_tests {
+    use super::*;
+    use crate::actions::StoreEvent;
+
+    #[test]
+    fn dev_state_roundtrip_restores_route_panes_and_unsaved_draft_after_native_ready() {
+        let mut before = AppState::default();
+        before
+            .workspaces
+            .push(state::WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        before.workspace_order.push("ws-1".into());
+        before.active_workspace_id = Some("ws-1".into());
+        before.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+            SettingsPageId::Desktop,
+        ))));
+        before.sidebar.set_open(false);
+        before.sidebar.set_width(212.0);
+        before.context_sidebar.set_open(true);
+        before.command_palette_open = true;
+        before.command_palette_query = "theme".into();
+        before.composer_edit = rune::TextEdit::new("unsaved draft text");
+
+        let bytes = save_dev_state(&before);
+        assert!(!bytes.is_empty());
+
+        let mut after = AppState::default();
+        restore_dev_state(&mut after, bytes);
+        assert!(after.pending_dev_state.is_some());
+
+        // NativeReady normally resets nav to Chat; pending dev state re-applies on top.
+        let mut persisted = state::PersistedDesktopState::default();
+        persisted
+            .workspaces
+            .push(state::WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        persisted.workspace_order.push("ws-1".into());
+        persisted.active_workspace_id = Some("ws-1".into());
+        after.apply_store_event(StoreEvent::NativeReady {
+            persisted: Box::new(persisted),
+            is_packaged: false,
+            system_dark: Some(true),
+        });
+
+        assert!(after.pending_dev_state.is_none());
+        assert_eq!(after.route().view, ViewId::Settings);
+        assert_eq!(after.route().settings_page, SettingsPageId::Desktop);
+        assert!(!after.sidebar.is_open());
+        assert!((after.sidebar.width() - 212.0).abs() < 0.5);
+        assert!(after.context_sidebar.is_open());
+        assert!(after.command_palette_open);
+        assert_eq!(after.command_palette_query, "theme");
+        assert_eq!(after.composer_edit.text, "unsaved draft text");
+    }
+
+    #[test]
+    fn dev_state_ignores_corrupt_or_scene_payloads() {
+        let mut scene = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        assert!(save_dev_state(&scene).is_empty());
+        restore_dev_state(&mut scene, b"not-json".to_vec());
+        assert!(scene.pending_dev_state.is_none());
+
+        let mut live = AppState::default();
+        restore_dev_state(&mut live, br#"{"version":999}"#.to_vec());
+        assert!(live.pending_dev_state.is_none());
+    }
 }
 
 #[cfg(test)]

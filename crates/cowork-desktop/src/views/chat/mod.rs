@@ -63,6 +63,14 @@ pub(super) fn resolve_cached_tokens(
     high_contrast: bool,
     accent: AccentPalette,
 ) -> ThemeTokens {
+    if crate::theme::hot_patch_active() {
+        return theme::resolve_tokens_with_accent(
+            dark,
+            reduced_transparency,
+            high_contrast,
+            accent,
+        );
+    }
     let key = (dark, reduced_transparency, high_contrast, accent);
     CACHED_CHAT_TOKENS.with(|slot| {
         if let Some((cached_key, cached_tokens)) = slot.get()

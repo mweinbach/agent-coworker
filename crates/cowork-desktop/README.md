@@ -18,6 +18,19 @@ bun run start
 bun run start -- --scene chat-demo --theme dark
 ```
 
+For live hot reload while iterating on the desktop UI or backend sidecar, run `bun run dev` (or install the pinned Dioxus CLI `0.7.10` once with `--install-dx` for in-process function-body patching via Rune's `hot` feature):
+
+```bash
+bun run dev -- --install-dx                      # first time: fetches verified dx 0.7.10
+bun run dev                                      # live-patch UI + auto-reload cowork-server
+bun run dev -- --scene chat-demo --theme dark    # skips initial cowork-server build
+bun run dev -- --mode restart                    # always use build-then-restart
+```
+
+- **UI function-body edits** (`crates/cowork-desktop/src/views/`, `theme.rs`, `motion.rs`, `shortcuts.rs`, `router.rs`, `actions.rs`, `state.rs`) are checked with Rune's AST guard (`rune-dev-guard`) and hot-patched into the running process using `[profile.rune-hot]` and a binary-only mirror (working around `DioxusLabs/dioxus#5778` on `lib` + `bin` packages). Thread-local theme caches are bypassed while hot patching is active so color edits show on the next frame.
+- **Structural edits** (types, enums, constants, signatures, added/removed files, or native host changes) cleanly save transient UI state via `rune::App::dev_state` (route, settings page, pane open/width, command palette, unsaved composer text), rebuild, and relaunch.
+- **Backend edits** (`crates/cowork-server`, `cowork-harness`, `cowork-tools`, `cowork-providers`, `prompts/`, etc.) rebuild `cowork-server` in the background and signal the debug app to restart active workspace sidecars in place without closing the window.
+
 Relevant environment overrides:
 
 - `COWORK_DESKTOP_SIDECAR_PATH` — explicit path to a prebuilt `cowork-server` binary (by default, dev builds resolve `target/debug/cowork-server` or `target/release/cowork-server`)
@@ -28,10 +41,10 @@ Relevant environment overrides:
 
 Use **Settings → Desktop → Optional features** in development and packaged builds. Each switch starts off, and Cowork saves your choice in the desktop profile. An explicit process environment value (`1` or `0`) takes precedence and locks that switch while set.
 
-| Switch | Environment variable | How to use it |
-| --- | --- | --- |
-| Tasks | `COWORK_ENABLE_TASKS` | Restart Cowork for existing workspace servers, then choose **Tasks → New task**. Task conversations stay separate from regular chats. |
-| Canvas | `COWORK_ENABLE_CANVAS` | Open supported text, Markdown, and source files directly in Canvas beside chat. **Edit** is also available from a preview when Canvas is off. |
+| Switch        | Environment variable          | How to use it                                                                                                                                                          |
+| ------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tasks         | `COWORK_ENABLE_TASKS`         | Restart Cowork for existing workspace servers, then choose **Tasks → New task**. Task conversations stay separate from regular chats.                                  |
+| Canvas        | `COWORK_ENABLE_CANVAS`        | Open supported text, Markdown, and source files directly in Canvas beside chat. **Edit** is also available from a preview when Canvas is off.                          |
 | Remote access | `COWORK_ENABLE_REMOTE_ACCESS` | Open **Settings → Remote access** to start pairing. See [phone permissions and pairing](../../docs/mobile-remote-access.md). Stop the session before hiding this page. |
 
 Open a .docx or .pptx and choose **Edit** in the preview header. Use **Save** or Cmd/Ctrl+S to write changes, **Save As** to create a separate file, and **Done** to return to the preview. To edit a .csv or .xlsx, select a cell and type.
@@ -108,20 +121,21 @@ The dev and test profiles share build artifacts. Most crates stay unoptimized. T
 
 All product/session/tool logic lives in `crates/cowork-server` and `crates/cowork-harness`. Within `crates/cowork-desktop/`:
 
-| Area | Owner | Modules |
-| --- | --- | --- |
-| Shared core & integration | `architect` | `crates/cowork-desktop/Cargo.toml`, `crates/cowork-desktop/src/main.rs`, `crates/cowork-desktop/src/lib.rs`, `crates/cowork-desktop/src/actions.rs`, `crates/cowork-desktop/src/router.rs`, `crates/cowork-desktop/src/shortcuts.rs`, `crates/cowork-desktop/src/state.rs`, `crates/cowork-desktop/src/theme.rs`, `crates/cowork-desktop/src/ws.rs`, `crates/cowork-desktop/tests/e2e_roundtrip.rs` |
-| Base UI primitives | `architect` | `crates/cowork-desktop/src/views/base/` — Claude-style surfaces (popover / menu card, dialog sheet, content card, soft well), menu rows + menu hosts (`anchored_menu`, `context_menu_at`) + search line, nav / list / setting rows, card heading and inset hairlines, buttons (incl. disclosure), filled fields (`FilledField`, `FilledInput`, `filled_text_area`, `SelectTrigger`, `filled_select`), toggles, badges and monogram tiles, notices (`Banner`, `Callout`), empty state, pane header, tile card, the activity-trace primitives (`TraceSummary`, `trace_card`, `TraceStep`, `TraceNote`, command block, diffstat, working dots), and the `primitives` gallery scene; views assemble from these instead of hand-rolling chrome |
-| Chat views | `chat` | `crates/cowork-desktop/src/views/chat/` — landing, virtualized feed, markdown, activity/tool cards, approvals/questions, composer, attachments, agent run viewer |
-| App shell & overlays | `shell` | `crates/cowork-desktop/src/views/shell/` — main/quick-chat/utility shells, top bar, sidebar, command palette, search, onboarding, toasts, task views, context inspector, inline preview |
-| Settings | `settings` | `crates/cowork-desktop/src/views/settings/` — settings shell and pages (`models`, `subagents`, `toolAccess`, `defaults`, `profileMemory`, `remoteAccess`, `backup`, `chats`, `usage`, `privacyTelemetry`, `desktop`, `updates`, `experiments`, `diagnostics`) |
-| Native host integration | `native` | `crates/cowork-desktop/src/native/` — sidecar lifecycle, state persistence (including legacy desktop state migration), path/root security, redacting local logs, file explorer/watcher/preview, OS dialogs, menus, tray/global shortcut, notifications, diagnostics, remote access, `rune-update` auto-updater |
+| Area                      | Owner       | Modules                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Shared core & integration | `architect` | `crates/cowork-desktop/Cargo.toml`, `crates/cowork-desktop/src/main.rs`, `crates/cowork-desktop/src/lib.rs`, `crates/cowork-desktop/src/actions.rs`, `crates/cowork-desktop/src/router.rs`, `crates/cowork-desktop/src/shortcuts.rs`, `crates/cowork-desktop/src/state.rs`, `crates/cowork-desktop/src/theme.rs`, `crates/cowork-desktop/src/ws.rs`, `crates/cowork-desktop/tests/e2e_roundtrip.rs`                                                                                                                                                                                                                                                                                                                                       |
+| Base UI primitives        | `architect` | `crates/cowork-desktop/src/views/base/` — Claude-style surfaces (popover / menu card, dialog sheet, content card, soft well), menu rows + menu hosts (`anchored_menu`, `context_menu_at`) + search line, nav / list / setting rows, card heading and inset hairlines, buttons (incl. disclosure), filled fields (`FilledField`, `FilledInput`, `filled_text_area`, `SelectTrigger`, `filled_select`), toggles, badges and monogram tiles, notices (`Banner`, `Callout`), empty state, pane header, tile card, the activity-trace primitives (`TraceSummary`, `trace_card`, `TraceStep`, `TraceNote`, command block, diffstat, working dots), and the `primitives` gallery scene; views assemble from these instead of hand-rolling chrome |
+| Chat views                | `chat`      | `crates/cowork-desktop/src/views/chat/` — landing, virtualized feed, markdown, activity/tool cards, approvals/questions, composer, attachments, agent run viewer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| App shell & overlays      | `shell`     | `crates/cowork-desktop/src/views/shell/` — main/quick-chat/utility shells, top bar, sidebar, command palette, search, onboarding, toasts, task views, context inspector, inline preview                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Settings                  | `settings`  | `crates/cowork-desktop/src/views/settings/` — settings shell and pages (`models`, `subagents`, `toolAccess`, `defaults`, `profileMemory`, `remoteAccess`, `backup`, `chats`, `usage`, `privacyTelemetry`, `desktop`, `updates`, `experiments`, `diagnostics`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Native host integration   | `native`    | `crates/cowork-desktop/src/native/` — sidecar lifecycle, state persistence (including legacy desktop state migration), path/root security, redacting local logs, file explorer/watcher/preview, OS dialogs, menus, tray/global shortcut, notifications, diagnostics, remote access, `rune-update` auto-updater                                                                                                                                                                                                                                                                                                                                                                                                                            |
 
 ## Packaging & releases
 
 Native desktop installers are built with `cargo-packager` (`0.11.8`), without putting packaging metadata in `crates/cowork-desktop/Cargo.toml`. Self-update payloads and the signed update feed are produced by [`crates/cowork-release`](../cowork-release) for Anomaly's `rune-update`.
 
 - **Local unsigned macOS build** (creates `.app`, `.dmg`, the `.app.tar.zst` update payload, legacy `-mac.zip`, and `updater-fragment-<platformKey>.json` under `target/rune-package/<platformKey>/out/`):
+
   ```bash
   bun run desktop:rune:package -- --unsigned
   ```
@@ -133,12 +147,12 @@ Native desktop installers are built with `cargo-packager` (`0.11.8`), without pu
 
 The app checks `https://github.com/mweinbach/agent-coworker/releases/latest/download/latest.json` (override at build time with `COWORK_UPDATER_FEED_URL`). That feed is a `rune-update` `schema: 1` manifest for app `cowork`, artifact `desktop`, channel `stable`; every target entry carries the payload's size, SHA-256, and an Ed25519 signature the app checks against the public key compiled in from `COWORK_UPDATER_PUBKEY`. The `sequence` is the release's publish time in Unix seconds.
 
-| Target key | Payload |
-| --- | --- |
-| `darwin-aarch64`, `darwin-x86_64` | `Cowork_<version>_<aarch64\|x64>.app.tar.zst`: the codesigned `Cowork.app`, packed under a `Cowork.app/` root after codesigning |
+| Target key                          | Payload                                                                                                                                                                                                             |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `darwin-aarch64`, `darwin-x86_64`   | `Cowork_<version>_<aarch64\|x64>.app.tar.zst`: the codesigned `Cowork.app`, packed under a `Cowork.app/` root after codesigning                                                                                     |
 | `windows-x86_64`, `windows-aarch64` | `Cowork_<version>_<x64\|arm64>.tar.zst`: the NSIS install-directory layout (`cowork-desktop.exe` plus `dist/`, `binaries/`, `tray/`) at the archive root; the `-setup.exe` installer still ships for first installs |
-| `linux-<x86_64\|aarch64>-appimage` | `Cowork_<version>_<x86_64\|aarch64>.AppImage` |
-| `linux-<x86_64\|aarch64>-deb` | `Cowork_<version>_<amd64\|arm64>.deb` (offered as a download) |
+| `linux-<x86_64\|aarch64>-appimage`  | `Cowork_<version>_<x86_64\|aarch64>.AppImage`                                                                                                                                                                       |
+| `linux-<x86_64\|aarch64>-deb`       | `Cowork_<version>_<amd64\|arm64>.deb` (offered as a download)                                                                                                                                                       |
 
 One-time key setup:
 

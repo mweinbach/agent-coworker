@@ -2231,6 +2231,27 @@ impl Default for DesktopSettings {
     }
 }
 
+#[cfg(debug_assertions)]
+pub(crate) const DEV_RESTART_STATE_VERSION: u32 = 1;
+
+/// Ephemeral UI state preserved across dev-launcher restarts via `rune::App::dev_state`.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DevRestartState {
+    pub version: u32,
+    pub nav: NavigationSnapshot,
+    pub active_workspace_id: Option<String>,
+    pub sidebar_open: bool,
+    pub sidebar_width: f32,
+    pub context_sidebar_open: bool,
+    pub context_sidebar_width: f32,
+    pub command_palette_open: bool,
+    pub command_palette_query: String,
+    pub search_overlay_open: bool,
+    pub composer_key: String,
+    pub composer_text: String,
+}
+
 /// Bundle read/written by `native/` persistence.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2535,6 +2556,10 @@ pub struct AppState {
     pub scene_mode: bool,
     /// Only set by the offline `activity` comparison scene.
     pub(crate) activity_preview: Option<crate::views::base::BeamPalette>,
+    /// Transient UI state restored from `App::dev_state` after a dev restart; applied once
+    /// `StoreEvent::NativeReady` finishes hydrating persisted workspaces and threads.
+    #[cfg(debug_assertions)]
+    pub(crate) pending_dev_state: Option<DevRestartState>,
     /// Wall-clock Unix epoch seconds for timestamps, relative age labels, and timers.
     pub now_secs: f64,
     /// Monotonic Rune frame-loop elapsed seconds passed to `poll_app` (used with `tx.wake_at`).
@@ -2730,6 +2755,8 @@ impl Default for AppState {
             visual_bootstrapped: false,
             scene_mode: false,
             activity_preview: None,
+            #[cfg(debug_assertions)]
+            pending_dev_state: None,
             now_secs: 0.0,
             app_elapsed_secs: 0.0,
             live_clock_second: None,
@@ -6308,6 +6335,8 @@ impl AppState {
                     self.composer_edit = TextEdit::new(&draft.text);
                 }
                 self.sync_active_explorer_dir();
+                #[cfg(debug_assertions)]
+                self.apply_pending_dev_state();
                 if legacy_research_migrated {
                     // Commit the migration (and drop the legacy entry) without waiting for an edit.
                     self.persist_state();
@@ -7970,6 +7999,8 @@ impl AppState {
             &mut other.thread_window_bind_pending,
         );
         std::mem::swap(&mut self.nav, &mut other.nav);
+        #[cfg(debug_assertions)]
+        std::mem::swap(&mut self.pending_dev_state, &mut other.pending_dev_state);
         std::mem::swap(&mut self.sidebar, &mut other.sidebar);
         std::mem::swap(&mut self.context_sidebar, &mut other.context_sidebar);
         std::mem::swap(&mut self.sidebar_search, &mut other.sidebar_search);
@@ -18755,6 +18786,87 @@ impl AppState {
                         || d.reasoning_effort.is_some())
             })
             .collect()
+    }
+
+    /// Captures ephemeral navigation, pane, and unsaved composer state for `App::dev_state`.
+    #[cfg(debug_assertions)]
+    pub(crate) fn capture_dev_restart_state(
+        &self,
+        active_workspace_id: Option<String>,
+        composer_key: String,
+    ) -> DevRestartState {
+        DevRestartState {
+            version: DEV_RESTART_STATE_VERSION,
+            nav: self.nav.current().clone(),
+            active_workspace_id,
+            sidebar_open: self.sidebar.is_open(),
+            sidebar_width: self.sidebar.width(),
+            context_sidebar_open: self.context_sidebar.is_open(),
+            context_sidebar_width: self.context_sidebar.width(),
+            command_palette_open: self.command_palette_open,
+            command_palette_query: self.command_palette_query.clone(),
+            search_overlay_open: self.shell_ui.search_overlay_open,
+            composer_key,
+            composer_text: self.composer_edit.text.clone(),
+        }
+    }
+
+    /// Re-applies ephemeral UI state captured right before a dev restart once persisted data loads.
+    #[cfg(debug_assertions)]
+    pub(crate) fn apply_pending_dev_state(&mut self) {
+        let Some(saved) = self.pending_dev_state.take() else {
+            return;
+        };
+        if saved.version != DEV_RESTART_STATE_VERSION {
+            return;
+        }
+        if let Some(ws_id) = saved.active_workspace_id
+            && self.active_workspace_id.as_deref() != Some(ws_id.as_str())
+            && let Some((path, yolo)) = self
+                .workspaces
+                .iter()
+                .find(|w| w.id == ws_id && !w.archived)
+                .map(|w| (w.path.clone(), w.yolo))
+        {
+            self.active_workspace_id = Some(ws_id.clone());
+            self.send_native(NativeCommand::StartWorkspaceServer {
+                workspace_id: ws_id,
+                path,
+                yolo,
+            });
+        }
+        let mut nav = saved.nav;
+        if let Some(ref tid) = nav.active_thread_id {
+            let valid = self.threads.iter().any(|t| t.id == *tid && !t.archived);
+            if !valid {
+                nav.active_thread_id = self.nav.current().active_thread_id.clone();
+            } else if self.persisted_active_thread_id.as_deref() != Some(tid.as_str()) {
+                self.request_local_transcript(tid);
+            }
+        }
+        self.nav.replace_current(nav);
+        self.sidebar.set_open(saved.sidebar_open);
+        if saved.sidebar_width.is_finite() && saved.sidebar_width > 0.0 {
+            self.sidebar.set_width(saved.sidebar_width);
+        }
+        self.context_sidebar.set_open(saved.context_sidebar_open);
+        if saved.context_sidebar_width.is_finite() && saved.context_sidebar_width > 0.0 {
+            self.context_sidebar.set_width(saved.context_sidebar_width);
+        }
+        self.command_palette_open = saved.command_palette_open;
+        self.command_palette_query = saved.command_palette_query.clone();
+        if !saved.command_palette_query.is_empty() {
+            self.command_palette_edit = TextEdit::new(&saved.command_palette_query);
+        }
+        self.shell_ui.search_overlay_open = saved.search_overlay_open;
+        if !saved.composer_text.is_empty() && self.composer_key() == saved.composer_key {
+            self.composer_edit = TextEdit::new(&saved.composer_text);
+            self.composer_drafts
+                .entry(saved.composer_key)
+                .or_default()
+                .text = saved.composer_text;
+        }
+        self.settle_after_navigation = true;
     }
 
     pub(crate) fn persist_state_for_shutdown(&mut self) {

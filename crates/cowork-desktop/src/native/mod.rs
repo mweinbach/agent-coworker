@@ -184,7 +184,7 @@ pub(crate) fn shared_close_coordinator_for_tests() -> &'static WindowCloseCoordi
     shared_close_coordinator()
 }
 
-fn flush_window_bounds_for(window_key: &str) {
+pub(crate) fn flush_window_bounds_for(window_key: &str) {
     if is_headless_invocation() || window_key != "main" {
         return;
     }
@@ -428,6 +428,102 @@ pub fn spawn_native_worker(
     spawn_native_worker_with_wake_gate(event_tx, waker, None)
 }
 
+#[cfg(debug_assertions)]
+const DEV_SERVER_RELOAD_FILE_ENV: &str = "COWORK_DEV_SERVER_RELOAD_FILE";
+
+#[cfg(debug_assertions)]
+struct DevServerReloadWatcher {
+    path: Option<PathBuf>,
+    last_stamp: Option<String>,
+    interval: Option<tokio::time::Interval>,
+}
+
+#[cfg(debug_assertions)]
+impl DevServerReloadWatcher {
+    fn from_env() -> Self {
+        let path = std::env::var_os(DEV_SERVER_RELOAD_FILE_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let last_stamp = path.as_deref().and_then(read_reload_stamp);
+        let interval = path.as_ref().map(|_| {
+            let period = Duration::from_millis(250);
+            let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            iv
+        });
+        Self {
+            path,
+            last_stamp,
+            interval,
+        }
+    }
+
+    async fn wait(&mut self) {
+        let (Some(path), Some(interval)) = (self.path.as_deref(), self.interval.as_mut()) else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        loop {
+            interval.tick().await;
+            let current = read_reload_stamp(path);
+            if current.is_some() && current != self.last_stamp {
+                self.last_stamp = current;
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn read_reload_stamp(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+}
+
+#[cfg(debug_assertions)]
+fn trigger_dev_server_reload(server_manager: &ServerManager) {
+    let ids = server_manager.running_workspace_ids();
+    if ids.is_empty() {
+        return;
+    }
+    let Some(handle) = current_app_handle() else {
+        return;
+    };
+    eprintln!(
+        "[dev] cowork-server updated; restarting {} active workspace server(s)",
+        ids.len()
+    );
+    handle.update(move |state, _| {
+        for id in ids {
+            state.dispatch(crate::actions::Action::Native(
+                crate::actions::NativeAction::RestartWorkspaceServer(id),
+            ));
+        }
+    });
+}
+
+#[cfg(not(debug_assertions))]
+struct DevServerReloadWatcher;
+
+#[cfg(not(debug_assertions))]
+impl DevServerReloadWatcher {
+    fn from_env() -> Self {
+        Self
+    }
+
+    async fn wait(&mut self) {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn trigger_dev_server_reload(_server_manager: &ServerManager) {}
+
+async fn dev_server_reload_wait(watcher: &mut DevServerReloadWatcher) {
+    watcher.wait().await;
+}
+
 pub(crate) fn spawn_native_worker_with_wake_gate(
     event_tx: mpsc::UnboundedSender<StoreEvent>,
     waker: Option<rune::Waker>,
@@ -488,6 +584,7 @@ pub(crate) fn spawn_native_worker_with_wake_gate(
                     Some(shutdown_tx),
                 );
 
+                let mut dev_server_reload = DevServerReloadWatcher::from_env();
                 let handle_notify = app_handle_notify();
                 let mut handle_synced = false;
                 loop {
@@ -511,6 +608,9 @@ pub(crate) fn spawn_native_worker_with_wake_gate(
                             }
                         }
                         _ = handle_notify.notified(), if !handle_synced => {}
+                        _ = dev_server_reload_wait(&mut dev_server_reload) => {
+                            trigger_dev_server_reload(&runtime_ctx.server_manager);
+                        }
                     }
                 }
 

@@ -1,5 +1,5 @@
 //! Native chart surfaces share interaction state between the feed and preview.
-//! Scripted graphics use the same controls, with a separate bounded rendering worker.
+//! Real HTML visualizations share the same controls and expanded modal via `html_view`.
 use std::{collections::VecDeque, rc::Rc};
 
 use cowork_protocol::chart::{Chart, Kind, tick};
@@ -20,12 +20,12 @@ struct Selection {
 pub(crate) struct Charts {
     entries: Rc<VecDeque<(String, Selection)>>,
     pub(super) revision: u64,
-    pub(super) scripts: super::scripted::Scripts,
+    pub(super) html: super::html_view::HtmlViews,
 }
 
 impl Charts {
-    pub(crate) fn poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
-        if !self.scripts.poll(now, tx) {
+    pub(crate) fn poll(&mut self, now: f64, expanded_key: Option<&str>, tx: &mut rune::Tx) -> bool {
+        if !self.html.poll(now, expanded_key, tx) {
             return false;
         }
         self.revision = self.revision.wrapping_add(1);
@@ -59,12 +59,12 @@ impl Charts {
 #[derive(Clone)]
 pub(super) enum Graphic {
     Chart(Rc<Chart>),
-    Script(std::sync::Arc<cowork_visualization::Script>),
+    Html(std::sync::Arc<super::html_view::HtmlArtifact>),
 }
 
 pub(super) struct Expanded {
     pub thread: String,
-    key: String,
+    pub key: String,
     data: Graphic,
     zoom: i32,
 }
@@ -72,7 +72,7 @@ pub(super) struct Expanded {
 impl Expanded {
     pub fn overlay(&self, ui: &Charts, k: &Kit, t: &ThemeTokens, (w, h): (f32, f32)) -> El {
         let zoom = self.zoom as f32 / 100.;
-        let content = match &self.data {
+        let (content, dialog_label) = match &self.data {
             Graphic::Chart(data) => {
                 // Reflow categories so that the entire data range remains visible.
                 let width = (w - 96.).clamp(240., 1152.) / zoom.max(1.);
@@ -80,7 +80,7 @@ impl Expanded {
                 let chart = view(t, data.clone(), &self.key, ui, Some(height))
                     .w(width)
                     .scale(zoom);
-                col()
+                let frame = col()
                     .w_full()
                     .h_full()
                     .scroll(rune::ScrollSpec::default())
@@ -90,44 +90,62 @@ impl Expanded {
                             .min_h((h - 150.).max((height + 182.) * zoom))
                             .center()
                             .child(chart),
-                    )
+                    );
+                (frame, "Interactive chart")
             }
-            Graphic::Script(script) => {
-                // A fixed-coordinate drawing needs real magnification. Keep controls
-                // in the viewport and scroll only the magnified drawing.
-                let width = (w - 76.).min((h - 250.) * 2.).clamp(240., 1280.);
-                super::scripted::view(t, script.clone(), &self.key, ui, Some([width, zoom]))
-                    .w(width)
+            Graphic::Html(artifact) => {
+                // Fill the modal viewport with the same sandboxed WebView slot so live state
+                // survives expand/collapse; zoom controls scale the WebView page directly.
+                let width = (w - 72.).clamp(320., 1600.);
+                let height = (h - 210.).clamp(240., 1200.);
+                let frame = super::html_view::view(
+                    t,
+                    artifact.clone(),
+                    &self.key,
+                    ui,
+                    Some([width, height]),
+                )
+                .w(width);
+                (frame, "HTML visualization")
             }
         };
         PreviewFrame::new(content)
             .zoom(
                 format!("{}%", self.zoom),
-                |s: &mut AppState, _| adjust_zoom(s, -25),
-                |s, _| adjust_zoom(s, 0),
-                |s, _| adjust_zoom(s, 25),
+                |s: &mut AppState, tx| adjust_zoom(s, -25, tx),
+                |s, tx| adjust_zoom(s, 0, tx),
+                |s, tx| adjust_zoom(s, 25, tx),
             )
-            .on_close(|s, _| s.chat_ui.image_viewer.close())
+            .on_close(|s, _| {
+                s.chat_ui.image_viewer.close();
+                if s.chat_ui.charts.html.set_expanded(None) {
+                    s.chat_ui.charts.revision = s.chat_ui.charts.revision.wrapping_add(1);
+                }
+            })
             .bar_fill(t.popover_bg)
             .build(k)
             // PreviewFrame normally consumes wheel events for its image zoom
             // handler. Let Rune route them to the viewport inside this modal.
             .on_wheel_any(|_, _| false)
             .role("dialog")
-            .label("Interactive chart")
+            .label(dialog_label)
             .fill(t.app_bg)
             .transition(rune::Transition::none())
             .instant_changes()
     }
 }
 
-fn adjust_zoom(s: &mut AppState, delta: i32) {
+fn adjust_zoom(s: &mut AppState, delta: i32, tx: &mut rune::Tx) {
     if let Some(preview) = &mut s.chat_ui.image_viewer.chart {
         preview.zoom = if delta == 0 {
             100
         } else {
             (preview.zoom + delta).clamp(50, 200)
         };
+        if matches!(preview.data, Graphic::Html(_)) {
+            s.chat_ui.charts.html.set_zoom(&preview.key, preview.zoom);
+            tx.wake_after(std::time::Duration::ZERO);
+        }
     }
 }
 
@@ -145,13 +163,21 @@ fn color(dark: bool, j: usize) -> Color {
 
 pub(super) fn expand_button(t: &ThemeTokens, key: &str, data: Graphic) -> El {
     let key = key.to_owned();
-    button(t, "Expand chart", false)
-        .help("Expand chart")
+    let label = match data {
+        Graphic::Chart(_) => "Expand chart",
+        Graphic::Html(_) => "Expand visualization",
+    };
+    let is_html = matches!(data, Graphic::Html(_));
+    button(t, label, false)
+        .help(label)
         .child(text("Expand").font(t.ui_small).color(t.accent))
         .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
             let Some(thread) = s.route().active_thread_id.clone() else {
                 return;
             };
+            if is_html && s.chat_ui.charts.html.set_expanded(Some(key.clone())) {
+                s.chat_ui.charts.revision = s.chat_ui.charts.revision.wrapping_add(1);
+            }
             s.chat_ui.image_viewer.chart = Some(Expanded {
                 thread,
                 key: key.clone(),

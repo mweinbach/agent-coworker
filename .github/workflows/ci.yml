@@ -159,6 +159,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Setup Linux desktop dependencies
+        uses: ./.github/actions/setup-linux-desktop
+
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
         with:

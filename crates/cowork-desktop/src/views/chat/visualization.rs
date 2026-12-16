@@ -1,5 +1,6 @@
-//! A chat visualization is an immutable, workspace-local PNG or chart. Never interpret its ID as a URL,
-//! filename, or markup; the protocol derives the only permissible relative path.
+//! A chat visualization is an immutable, workspace-local HTML document, structured chart, or
+//! legacy PNG. Never interpret its ID as a URL, filename, or markup; the protocol derives the
+//! only permissible relative path.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::VecDeque;
@@ -162,7 +163,7 @@ struct CachedPreview {
 enum Artifact {
     Image(Rc<Chart>),
     Interactive(Rc<cowork_protocol::chart::Chart>),
-    Script(std::sync::Arc<cowork_visualization::Script>),
+    Html(std::sync::Arc<super::html_view::HtmlArtifact>),
 }
 
 struct Chart {
@@ -209,11 +210,12 @@ fn load(root: &Path, relative: &str, id: &str, cache: &ImageCache) -> Option<Art
     if !root.is_absolute() {
         return None;
     }
+    let max_bytes = VISUALIZATION_MAX_PNG_BYTES.max(cowork_visualization::MAX_DOCUMENT_BYTES);
     // Resolve the trusted root, NOT the target. Passing the expected literal path to the native
     // loader rejects both file symlinks and replaced/symlinked visualization directories.
     let path = cowork_config::canonicalize_sync(root).join(relative);
     let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > VISUALIZATION_MAX_PNG_BYTES as u64 {
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
         return None;
     }
     let version = file_change_version_from_meta(&meta);
@@ -226,21 +228,29 @@ fn load(root: &Path, relative: &str, id: &str, cache: &ImageCache) -> Option<Art
                 return chart;
             }
         }
-        let chart = read_capped_file_preview(&path, VISUALIZATION_MAX_PNG_BYTES, Some(&path))
+        let chart = read_capped_file_preview(&path, max_bytes, Some(&path))
             .ok()
             .and_then(|file| {
                 if file.truncated || hex::encode(Sha256::digest(&file.bytes)) != id {
                     return None;
                 }
-                if relative.ends_with(".json") {
-                    let script: cowork_visualization::Script =
-                        serde_json::from_slice(&file.bytes).ok()?;
-                    script.validate().ok()?;
-                    return Some(Artifact::Script(std::sync::Arc::new(script)));
-                }
                 if relative.ends_with(".html") {
-                    let data = cowork_protocol::chart::Chart::from_document(&file.bytes)?;
-                    return Some(Artifact::Interactive(Rc::new(data)));
+                    if !cowork_visualization::has_html_kind_marker(&file.bytes)
+                        && let Some(data) =
+                            cowork_protocol::chart::Chart::from_document(&file.bytes)
+                    {
+                        return Some(Artifact::Interactive(Rc::new(data)));
+                    }
+                    let doc = cowork_visualization::HtmlDocument::from_bytes(id, &file.bytes)?;
+                    return Some(Artifact::Html(std::sync::Arc::new(
+                        super::html_view::HtmlArtifact {
+                            doc,
+                            path: path.clone(),
+                        },
+                    )));
+                }
+                if file.bytes.len() > VISUALIZATION_MAX_PNG_BYTES {
+                    return None;
                 }
                 let size = chart_size(&file.bytes)?;
                 Some(Artifact::Image(Rc::new(Chart {
@@ -290,7 +300,10 @@ pub(super) fn embed(
                 .padding(layout::SPACE_MD),
         )
     };
-    let Some(relative) = cowork_protocol::visualization_path(id) else {
+    let Some(relative_png) = cowork_protocol::visualization_path(id) else {
+        return note("Invalid visualization ID.");
+    };
+    let Some(relative_html) = cowork_protocol::visualization_html_path(id) else {
         return note("Invalid visualization ID.");
     };
     let Some(root) = workspace_path else {
@@ -298,19 +311,11 @@ pub(super) fn embed(
     };
     let image_cache = cache.unwrap_or_else(|| shared_image_cache());
     let root = Path::new(root);
-    let artifact = load(root, &relative, id, image_cache)
-        .or_else(|| load(root, &cowork_protocol::chart::path(id)?, id, image_cache))
-        .or_else(|| {
-            load(
-                root,
-                &cowork_visualization::Script::path(id)?,
-                id,
-                image_cache,
-            )
-        });
+    let artifact = load(root, &relative_html, id, image_cache)
+        .or_else(|| load(root, &relative_png, id, image_cache));
     let chart = match artifact {
-        Some(Artifact::Script(script)) => {
-            return super::scripted::view(t, script, &format!("{key}:{id}"), charts, None);
+        Some(Artifact::Html(html)) => {
+            return super::html_view::view(t, html, &format!("{key}:{id}"), charts, None);
         }
         Some(Artifact::Interactive(data)) => {
             return super::interactive_chart::view(t, data, &format!("{key}:{id}"), charts, None);

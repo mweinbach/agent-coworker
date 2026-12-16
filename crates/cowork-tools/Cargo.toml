@@ -17,7 +17,7 @@ cowork-inference.workspace = true
 cowork-js-vm.workspace = true
 cowork-mcp.workspace = true
 cowork-protocol.workspace = true
-cowork-visualization.workspace = true
+cowork-visualization = { workspace = true, features = ["svg-raster"] }
 cowork-sandbox.workspace = true
 cowork-storage.workspace = true
 data-encoding.workspace = true

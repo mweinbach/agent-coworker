@@ -91,19 +91,33 @@ pub const JSONRPC_PROTOCOL_VERSION: &str = "0.1";
 /// Required WebSocket subprotocol negotiated on `GET /ws`.
 pub const WEBSOCKET_SUBPROTOCOL: &str = "cowork.jsonrpc.v1";
 
-/// Shared figure budget: a PNG the tool emits must fit the native viewer's decoder limits.
+/// Shared figure budget: a PNG or HTML artifact emitted by the tool must fit the viewer's limits.
 pub const VISUALIZATION_MAX_SIDE: u32 = 1600;
 pub const VISUALIZATION_MAX_PIXELS: u32 = 1_200_000;
 pub const VISUALIZATION_MAX_PNG_BYTES: usize = 700 * 1024;
+/// Maximum raw UTF-8 HTML payload accepted by the `visualize` tool.
+pub const VISUALIZATION_MAX_HTML_BYTES: usize = 512 * 1024;
+/// Maximum persisted standalone HTML document size (raw payload plus minimal document wrapper).
+pub const VISUALIZATION_MAX_DOCUMENT_BYTES: usize = VISUALIZATION_MAX_HTML_BYTES + 4 * 1024;
 
-/// Map the content ID in a visualization embed to the tool's workspace-local PNG.
-/// Never interpret chat text as a filename, URL, or platform-specific path.
-pub fn visualization_path(id: &str) -> Option<String> {
-    (id.len() == 64
+/// Returns true when `id` is a 64-character lowercase SHA-256 hex digest.
+pub fn is_valid_visualization_id(id: &str) -> bool {
+    id.len() == 64
         && id
             .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
-    .then(|| format!("visualizations/{id}.png"))
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// Map the content ID in a visualization embed to a workspace-local legacy PNG.
+/// Never interpret chat text as a filename, URL, or platform-specific path.
+pub fn visualization_path(id: &str) -> Option<String> {
+    is_valid_visualization_id(id).then(|| format!("visualizations/{id}.png"))
+}
+
+/// Map the content ID in a visualization embed to the tool's workspace-local HTML document.
+/// Never interpret chat text as a filename, URL, or platform-specific path.
+pub fn visualization_html_path(id: &str) -> Option<String> {
+    is_valid_visualization_id(id).then(|| format!("visualizations/{id}.html"))
 }
 
 /// Canonical JSON-RPC-lite error codes.

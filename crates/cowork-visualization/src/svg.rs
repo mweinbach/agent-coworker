@@ -33,7 +33,7 @@ static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
 });
 
 pub(crate) fn rasterize(html: &str) -> Result<tiny_skia::Pixmap, String> {
-    if html.len() > super::MAX_HTML_BYTES {
+    if html.len() > 64 * 1024 {
         return Err("Visualization markup exceeds 64 KiB".into());
     }
     let mut budget = Budget::default();

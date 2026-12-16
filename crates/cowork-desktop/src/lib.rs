@@ -1342,7 +1342,8 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             .chat_ui
             .image_viewer
             .poll(state.nav.current().active_thread_id.as_deref(), now, tx);
-    changed |= state.chat_ui.charts.poll(now, tx);
+    let expanded_key = state.chat_ui.image_viewer.expanded_key().map(str::to_owned);
+    changed |= state.chat_ui.charts.poll(now, expanded_key.as_deref(), tx);
     state.chat_ui.working_orbs.poll(now, tx);
     if state.window_mode == WindowMode::Thread && state.bind_thread_window_if_needed() {
         changed = true;

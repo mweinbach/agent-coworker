@@ -1,214 +1,642 @@
-//! Generated visualizations run as pure JavaScript event handlers in fresh QuickJS
-//! contexts. The host supplies JSON only. No module loader, DOM or Cowork bindings.
-//! Invoke on a worker thread, never inside a Rune layout or drawing callback.
+//! HTML visualization document preparation, metadata parsing, and sandbox policy shared
+//! between `cowork-tools` (server) and `cowork-desktop` (native WebView host).
+//!
+//! Unlike the legacy QuickJS/SVG-fragment path, visualizations are persisted as standalone
+//! HTML5 documents (`visualizations/<sha256>.html`) and rendered inside a real, sandboxed
+//! OS WebView (WKWebView on macOS, WebView2 on Windows, WebKitGTK on Linux X11).
+
+#[cfg(feature = "svg-raster")]
 pub mod svg;
 
-use std::time::{Duration, Instant};
+pub use cowork_protocol::{
+    VISUALIZATION_MAX_DOCUMENT_BYTES as MAX_DOCUMENT_BYTES,
+    VISUALIZATION_MAX_HTML_BYTES as MAX_HTML_BYTES, visualization_html_path,
+};
 
-use resvg::tiny_skia::Pixmap;
-use rquickjs::{Context, Function, Runtime};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+/// Maximum UTF-8 byte length of an optional visualization title.
+pub const MAX_TITLE_BYTES: usize = 256;
+/// Minimum inline viewport height in CSS pixels.
+pub const MIN_HEIGHT: u32 = 120;
+/// Default inline viewport height in CSS pixels when none is declared.
+pub const DEFAULT_HEIGHT: u32 = 420;
+/// Maximum inline viewport height in CSS pixels (expanded modal fills the window).
+pub const MAX_HEIGHT: u32 = 1200;
 
-pub const MAX_HTML_BYTES: usize = 64 * 1024;
-pub const MAX_SCRIPT_BYTES: usize = 32 * 1024;
-const MAX_STATE_BYTES: usize = 16 * 1024;
-const TIME_LIMIT: Duration = Duration::from_millis(100);
-pub const WIDTH: u32 = 720;
-pub const HEIGHT: u32 = 360;
+/// Custom URI scheme used to serve verified HTML visualizations inside the sandboxed WebView.
+pub const CUSTOM_PROTOCOL_SCHEME: &str = "coworkviz";
+/// Marker `<meta>` name identifying a raw HTML visualization document.
+pub const META_KIND_NAME: &str = "cowork-viz-kind";
+/// Marker `<meta>` content value for a raw HTML visualization document.
+pub const META_KIND_HTML: &str = "html";
+/// Optional `<meta>` name carrying the author-declared title when the document already has `<title>`.
+pub const META_TITLE_NAME: &str = "cowork-viz-title";
+/// Optional `<meta>` name carrying the initial inline height in CSS pixels.
+pub const META_HEIGHT_NAME: &str = "cowork-viz-height";
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Script {
+/// Strict Content Security Policy delivered as an HTTP response header by the custom protocol.
+///
+/// - `default-src 'none'` / `connect-src 'none'` / `frame-src 'none'` / `object-src 'none'`
+///   block all external network traffic, `localhost` RPC calls, `file://` loads, and subframes.
+/// - `script-src 'unsafe-inline' blob:` and `style-src 'unsafe-inline' blob:` allow full
+///   self-contained HTML/CSS/JS, modules, `<canvas>`, WebGL, and inline SVG.
+/// - `img-src data: blob:`, `font-src data:`, `media-src data: blob:`, `worker-src blob:`
+///   allow embedded/generated media and web workers without reaching outside the document.
+/// - `sandbox allow-scripts allow-forms` enforces an opaque (`null`) origin per document (no
+///   shared cookies/storage) and suppresses `alert`/`confirm`/`prompt`, popups, downloads, and
+///   top-level navigation (and `form-action 'none'` blocks form submission).
+pub const SANDBOX_CSP: &str = concat!(
+    "default-src 'none'; ",
+    "script-src 'unsafe-inline' blob:; ",
+    "style-src 'unsafe-inline' blob:; ",
+    "img-src data: blob:; ",
+    "font-src data:; ",
+    "media-src data: blob:; ",
+    "worker-src blob:; ",
+    "child-src blob:; ",
+    "connect-src 'none'; ",
+    "frame-src 'none'; ",
+    "object-src 'none'; ",
+    "base-uri 'none'; ",
+    "form-action 'none'; ",
+    "sandbox allow-scripts allow-forms;",
+);
+
+/// Maximum IPC message payload size (bytes) accepted from an embedded visualization.
+pub const MAX_IPC_MESSAGE_BYTES: usize = 256;
+
+/// A validated, content-addressed HTML visualization loaded from a workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HtmlDocument {
+    pub id: String,
     pub title: String,
-    pub javascript: String,
+    pub initial_height: u32,
+    pub explicit_height: bool,
+    pub html: String,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub enum Event {
-    Init,
-    Move { x: f32, y: f32 },
-    Leave,
-    Click { x: f32, y: f32 },
-    Key { key: &'static str },
-    Tick { dt: f64 },
-}
-
-pub struct Frame {
-    pub state: Value,
-    pub caption: String,
-    pub animate: bool,
-    pixmap: Pixmap,
-}
-
-impl Frame {
-    pub fn png(&self) -> Result<Vec<u8>, String> {
-        svg::encode(&self.pixmap)
-    }
-
-    /// Rune takes straight-alpha sRGB pixels. SVG output is premultiplied.
-    pub fn into_rgba(self) -> (u32, u32, Vec<u8>) {
-        let (w, h) = (self.pixmap.width(), self.pixmap.height());
-        let mut pixels = self.pixmap.take();
-        for px in pixels.as_chunks_mut::<4>().0 {
-            let a = u16::from(px[3]);
-            if a != 0 && a != 255 {
-                for c in &mut px[..3] {
-                    *c = ((u16::from(*c) * 255 + a / 2) / a).min(255) as u8;
-                }
-            }
-        }
-        (w, h, pixels)
-    }
-}
-
-#[derive(Deserialize)]
-struct Output {
-    svg: String,
-    state: Value,
-    #[serde(default)]
-    caption: String,
-    #[serde(default)]
-    animate: bool,
-}
-
-impl Script {
+impl HtmlDocument {
+    /// Returns the workspace-relative HTML path (`visualizations/<id>.html`) for a valid digest ID.
     pub fn path(id: &str) -> Option<String> {
-        cowork_protocol::visualization_path(id).map(|_| format!("visualizations/{id}.json"))
+        visualization_html_path(id)
     }
 
-    pub fn validate(&self) -> Result<(), String> {
-        if self.title.len() > 256 || self.title.contains(char::is_control) {
-            return Err("Use a single-line title up to 256 bytes".into());
+    /// Parses and validates a standalone HTML visualization document from its verified UTF-8 bytes.
+    pub fn from_bytes(id: &str, bytes: &[u8]) -> Option<Self> {
+        if !cowork_protocol::is_valid_visualization_id(id)
+            || bytes.is_empty()
+            || bytes.len() > MAX_DOCUMENT_BYTES
+            || bytes.contains(&0)
+        {
+            return None;
         }
-        if self.javascript.trim().is_empty() || self.javascript.len() > MAX_SCRIPT_BYTES {
-            return Err("Supply a nonempty JavaScript function body up to 32 KiB".into());
+        let html = std::str::from_utf8(bytes).ok()?;
+        let stripped = html.strip_prefix('\u{feff}').unwrap_or(html);
+        if stripped.trim().is_empty() {
+            return None;
         }
-        Ok(())
-    }
-
-    pub fn frame(&self, state: &Value, event: Event, dark: bool) -> Result<Frame, String> {
-        self.validate()?;
-        let input = json!({"width":WIDTH,"height":HEIGHT,"dark":dark,"state":state,"event":event});
-        let out = self.evaluate(input)?;
-        if !out.state.is_object() || out.state.to_string().len() > MAX_STATE_BYTES {
-            return Err("Keep state as a JSON object within 16 KiB".into());
-        }
-        if out.caption.len() > 512 || out.caption.contains(char::is_control) {
-            return Err("Use a single-line caption up to 512 bytes".into());
-        }
-        if out.svg.trim().is_empty() {
-            return Err("Return SVG elements inside the frame".into());
-        }
-        // Fix the viewport in the host. Pointer coordinates and raster size always agree.
-        let markup = format!(
-            r#"<svg width="1080" height="540" viewBox="0 0 {WIDTH} {HEIGHT}">{}</svg>"#,
-            out.svg
-        );
-        let pixmap = svg::rasterize(&markup)?;
-        Ok(Frame {
-            state: out.state,
-            caption: out.caption,
-            animate: out.animate,
-            pixmap,
+        let meta_title = extract_meta_content(stripped, META_TITLE_NAME);
+        let tag_title = extract_title_tag(stripped);
+        let title = meta_title
+            .or(tag_title)
+            .and_then(|raw| sanitize_title(&decode_basic_entities(&raw)))
+            .unwrap_or_else(|| "Visualization".to_owned());
+        let declared_height = extract_meta_content(stripped, META_HEIGHT_NAME)
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .map(|h| h.clamp(MIN_HEIGHT, MAX_HEIGHT));
+        Some(Self {
+            id: id.to_owned(),
+            title,
+            initial_height: declared_height.unwrap_or(DEFAULT_HEIGHT),
+            explicit_height: declared_height.is_some(),
+            html: stripped.to_owned(),
         })
     }
+}
 
-    fn evaluate(&self, input: Value) -> Result<Output, String> {
-        let runtime = Runtime::new().map_err(|e| e.to_string())?;
-        runtime.set_memory_limit(12 * 1024 * 1024);
-        runtime.set_max_stack_size(512 * 1024);
-        let deadline = Instant::now() + TIME_LIMIT;
-        runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
-        let context = Context::full(&runtime).map_err(|e| e.to_string())?;
-        let source = format!(
-            r#"(function (input) {{
-            "use strict";
-            const {{width,height,dark,state,event}} = input;
-            const result = (function() {{
-                {}
-            }})();
-            if (typeof result === "string") return {{svg:result, state}};
-            if (!result || typeof result.svg !== "string") throw new Error("Return an SVG fragment or an object with svg, caption and optional animate");
-            return {{svg:result.svg, state, caption:result.caption, animate:result.animate}};
-        }})"#,
-            self.javascript
-        );
-        let encoded = context.with(|ctx| {
-            let run = || -> rquickjs::Result<String> {
-                let draw: Function = ctx.eval(source)?;
-                let args = ctx.json_parse(input.to_string())?;
-                let result: rquickjs::Value = draw.call((args,))?;
-                ctx.json_stringify(result)?
-                    .ok_or(rquickjs::Error::Unknown)?
-                    .to_string()
-            };
-            run().map_err(|err| {
-                if Instant::now() >= deadline {
-                    return "Visualization exceeded its 100 ms JavaScript time limit".into();
-                }
-                let message = ctx
-                    .catch()
-                    .as_exception()
-                    .and_then(|e| e.message())
-                    .unwrap_or_else(|| err.to_string());
-                format!(
-                    "Visualization JavaScript failed: {}",
-                    message.chars().take(256).collect::<String>()
-                )
-            })
-        })?;
-        if encoded.len() > 128 * 1024 {
-            return Err("Visualization output exceeds 128 KiB".into());
-        }
-        serde_json::from_str(&encoded).map_err(|err| format!("Invalid visualization result: {err}"))
+/// Returns `true` if `bytes` carries the explicit `<meta name="cowork-viz-kind" content="html">`
+/// marker emitted by [`prepare_document`], distinguishing a raw HTML visualization from a
+/// structured `chart` document that happens to embed `cowork-chart` JSON.
+pub fn has_html_kind_marker(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let head = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // Only scan the leading 16 KiB header region to avoid scanning large inline scripts.
+    let prefix = truncate_utf8(head, 16 * 1024);
+    extract_meta_content(prefix, META_KIND_NAME)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case(META_KIND_HTML))
+}
+
+/// Validates and normalizes an author-supplied HTML document or fragment into a standalone
+/// UTF-8 HTML5 document ready to persist under `visualizations/<sha256>.html`.
+pub fn prepare_document(
+    raw_html: &str,
+    title: Option<&str>,
+    height: Option<u32>,
+) -> Result<String, String> {
+    if raw_html.len() > MAX_HTML_BYTES {
+        return Err(format!("html exceeds {MAX_HTML_BYTES} UTF-8 bytes"));
     }
+    if raw_html.as_bytes().contains(&0) {
+        return Err("html must not contain NUL bytes".into());
+    }
+    let body = raw_html.strip_prefix('\u{feff}').unwrap_or(raw_html);
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err("html must not be empty".into());
+    }
+    let clean_title = match title {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                None
+            } else if t.len() > MAX_TITLE_BYTES {
+                return Err(format!("title exceeds {MAX_TITLE_BYTES} UTF-8 bytes"));
+            } else if t.contains(char::is_control) {
+                return Err("title must be a single line without control characters".into());
+            } else {
+                Some(t)
+            }
+        }
+        None => None,
+    };
+    if let Some(h) = height
+        && !(MIN_HEIGHT..=MAX_HEIGHT).contains(&h)
+    {
+        return Err(format!(
+            "height must be between {MIN_HEIGHT} and {MAX_HEIGHT} pixels"
+        ));
+    }
+
+    let document = if is_full_document(trimmed) {
+        let mut meta = String::new();
+        if !has_html_kind_marker(body.as_bytes()) {
+            meta.push_str(&format!(
+                "<meta name=\"{META_KIND_NAME}\" content=\"{META_KIND_HTML}\">"
+            ));
+        }
+        if let Some(h) = height
+            && extract_meta_content(truncate_utf8(body, 16 * 1024), META_HEIGHT_NAME).is_none()
+        {
+            meta.push_str(&format!(
+                "<meta name=\"{META_HEIGHT_NAME}\" content=\"{h}\">"
+            ));
+        }
+        if let Some(t) = clean_title {
+            if extract_title_tag(body).is_none() {
+                meta.push_str(&format!("<title>{}</title>", escape_html_text(t)));
+            } else if extract_meta_content(truncate_utf8(body, 16 * 1024), META_TITLE_NAME)
+                .is_none()
+            {
+                meta.push_str(&format!(
+                    "<meta name=\"{META_TITLE_NAME}\" content=\"{}\">",
+                    escape_html_attr(t)
+                ));
+            }
+        }
+        if meta.is_empty() {
+            body.to_owned()
+        } else {
+            inject_into_head(body, &meta)
+        }
+    } else {
+        let mut meta = format!("<meta name=\"{META_KIND_NAME}\" content=\"{META_KIND_HTML}\">\n");
+        if let Some(h) = height {
+            meta.push_str(&format!(
+                "<meta name=\"{META_HEIGHT_NAME}\" content=\"{h}\">\n"
+            ));
+        }
+        let doc_title = escape_html_text(clean_title.unwrap_or("Visualization"));
+        format!(
+            concat!(
+                "<!doctype html>\n",
+                "<html lang=\"en\">\n",
+                "<head>\n",
+                "<meta charset=\"utf-8\">\n",
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+                "<title>{title}</title>\n",
+                "{meta}",
+                "<style>\n",
+                ":root {{ color-scheme: light dark; }}\n",
+                "*, *::before, *::after {{ box-sizing: border-box; }}\n",
+                "html, body {{ margin: 0; padding: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif; }}\n",
+                "</style>\n",
+                "</head>\n",
+                "<body>\n",
+                "{body}\n",
+                "</body>\n",
+                "</html>\n",
+            ),
+            title = doc_title,
+            meta = meta,
+            body = trimmed,
+        )
+    };
+
+    if document.len() > MAX_DOCUMENT_BYTES {
+        return Err(format!(
+            "Prepared HTML document exceeds {MAX_DOCUMENT_BYTES} UTF-8 bytes"
+        ));
+    }
+    Ok(document)
+}
+
+/// Returns the canonical custom-protocol URL for a WebView instance token.
+pub fn instance_url(token: &str) -> String {
+    format!("{CUSTOM_PROTOCOL_SCHEME}://localhost/{token}/index.html")
+}
+
+/// Returns the request path served for a WebView instance token.
+pub fn instance_path(token: &str) -> String {
+    format!("/{token}/index.html")
+}
+
+/// Returns `true` only when `url` matches the exact visualization document for `token`
+/// (with an optional `#fragment`, and no query string or path traversal).
+///
+/// On Windows, WebView2 rewrites `<scheme>://localhost/...` to `http(s)://<scheme>.localhost/...`.
+pub fn is_allowed_navigation(url: &str, token: &str, allow_windows_workaround: bool) -> bool {
+    let base = url.split_once('#').map_or(url, |(left, _)| left);
+    if base == instance_url(token) {
+        return true;
+    }
+    if allow_windows_workaround {
+        let suffix = format!("{CUSTOM_PROTOCOL_SCHEME}.localhost/{token}/index.html");
+        if base == format!("http://{suffix}") || base == format!("https://{suffix}") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses a strictly bounded height-report IPC message (`{"height":480}`) from the host script.
+/// Returns `None` for any oversized, malformed, non-finite, or unrecognized payload.
+pub fn parse_height_ipc(message: &str) -> Option<u32> {
+    if message.len() > MAX_IPC_MESSAGE_BYTES {
+        return None;
+    }
+    let trimmed = message.trim();
+    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?.trim();
+    let (key, val) = inner.split_once(':')?;
+    if key.trim() != "\"height\"" {
+        return None;
+    }
+    let val = val.trim();
+    if val.is_empty() || val.len() > 8 || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let height = val.parse::<u32>().ok()?;
+    Some(height.clamp(MIN_HEIGHT, MAX_HEIGHT))
+}
+
+fn is_full_document(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    starts_with_tag_ci(bytes, b"<!doctype") || starts_with_tag_ci(bytes, b"<html")
+}
+
+fn starts_with_tag_ci(bytes: &[u8], prefix: &[u8]) -> bool {
+    if bytes.len() < prefix.len() || !bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    bytes
+        .get(prefix.len())
+        .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+}
+
+fn find_open_tag_end(html: &str, tag_name: &str) -> Option<usize> {
+    let needle = format!("<{tag_name}");
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i..].starts_with(b"<!--")
+            && let Some(end) = html[i + 4..].find("-->")
+        {
+            i += 4 + end + 3;
+            continue;
+        }
+        if starts_with_tag_ci(&bytes[i..], needle.as_bytes()) {
+            let close = find_tag_close(html, i + needle.len())?;
+            return Some(close + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_tag_close(html: &str, mut i: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn inject_into_head(html: &str, snippet: &str) -> String {
+    if let Some(pos) = find_open_tag_end(html, "head") {
+        let mut out = String::with_capacity(html.len() + snippet.len() + 1);
+        out.push_str(&html[..pos]);
+        out.push('\n');
+        out.push_str(snippet);
+        out.push_str(&html[pos..]);
+        return out;
+    }
+    if let Some(pos) = find_open_tag_end(html, "html") {
+        let mut out = String::with_capacity(html.len() + snippet.len() + 15);
+        out.push_str(&html[..pos]);
+        out.push_str("\n<head>");
+        out.push_str(snippet);
+        out.push_str("</head>");
+        out.push_str(&html[pos..]);
+        return out;
+    }
+    format!("{snippet}\n{html}")
+}
+
+fn extract_title_tag(html: &str) -> Option<String> {
+    let prefix = truncate_utf8(html, 32 * 1024);
+    let start = find_open_tag_end(prefix, "title")?;
+    let rest = &prefix[start..];
+    let bytes = rest.as_bytes();
+    let needle = b"</title";
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if starts_with_tag_ci(&bytes[i..], needle) {
+            let content = rest[..i].trim();
+            return (!content.is_empty()).then(|| content.to_owned());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_meta_content(html: &str, target_name: &str) -> Option<String> {
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i + 5 <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i..].starts_with(b"<!--")
+            && let Some(end) = html[i + 4..].find("-->")
+        {
+            i += 4 + end + 3;
+            continue;
+        }
+        if starts_with_tag_ci(&bytes[i..], b"<meta")
+            && let Some(close) = find_tag_close(html, i + 5)
+        {
+            let attrs = &html[i + 5..close];
+            let mut name_matches = false;
+            let mut content = None;
+            for (k, v) in parse_attributes(attrs) {
+                if k.eq_ignore_ascii_case("name") {
+                    name_matches = v.eq_ignore_ascii_case(target_name);
+                } else if k.eq_ignore_ascii_case("content") {
+                    content = Some(v);
+                }
+            }
+            if name_matches {
+                return content.map(str::to_owned);
+            }
+            i = close + 1;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_attributes(attrs: &str) -> Vec<(&str, &str)> {
+    let bytes = attrs.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>')
+        {
+            i += 1;
+        }
+        if i == name_start {
+            break;
+        }
+        let name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let v = &attrs[v_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                v
+            } else {
+                let v_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                &attrs[v_start..i]
+            }
+        } else {
+            ""
+        };
+        out.push((name, value));
+    }
+    out
+}
+
+fn escape_html_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn escape_html_attr(s: &str) -> String {
+    escape_html_text(s)
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn decode_basic_entities(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&amp;", "&")
+}
+
+fn sanitize_title(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(truncate_utf8(&collapsed, MAX_TITLE_BYTES).trim().to_owned())
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn run(body: &str) -> Result<Frame, String> {
-        Script {
-            title: "Sample".into(),
-            javascript: body.into(),
-        }
-        .frame(&json!({}), Event::Init, false)
+
+    const ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn wraps_html_fragments_into_standalone_documents() {
+        let doc = prepare_document(
+            r#"<div id="app">Hello</div><script>document.getElementById('app').textContent = 'Hi'</script>"#,
+            Some("Greeting & <demo>"),
+            Some(500),
+        )
+        .unwrap();
+        assert!(doc.starts_with("<!doctype html>"));
+        assert!(doc.contains("<title>Greeting &amp; &lt;demo&gt;</title>"));
+        assert!(doc.contains("color-scheme: light dark"));
+        assert!(doc.contains("<script>"));
+        assert!(has_html_kind_marker(doc.as_bytes()));
+
+        let parsed = HtmlDocument::from_bytes(ID, doc.as_bytes()).unwrap();
+        assert_eq!(parsed.title, "Greeting & <demo>");
+        assert_eq!(parsed.initial_height, 500);
+        assert!(parsed.explicit_height);
     }
 
     #[test]
-    fn state_is_explicit_and_inputs_are_json_only() {
-        let chart=Script{title:"Counter".into(),javascript:r#"
-            if ([typeof document, typeof fetch, typeof process, typeof require, typeof tools, typeof WebSocket].some(x=>x!=='undefined')) throw Error('ambient capability');
-            state.n = (state.n || 0) + (event.type==='click' ? 1:0);
-            return {svg:'<circle cx="100" cy="100" r="12" fill="teal"/>',caption:String(state.n),animate:dark};
-        "#.into()};
-        let init = chart.frame(&json!({}), Event::Init, false).unwrap();
-        assert_eq!(init.caption, "0");
-        assert!(init.png().unwrap().starts_with(b"\x89PNG"));
-        let next = chart
-            .frame(&init.state, Event::Click { x: 100., y: 100. }, true)
-            .unwrap();
-        assert_eq!(next.caption, "1");
-        assert!(next.animate);
-        assert_eq!(next.state, json!({"n":1}));
+    fn preserves_full_documents_and_injects_metadata_into_head() {
+        let raw = "<!DOCTYPE html><html><head><title>Existing</title><style>body{color:red}</style></head><body><canvas id='c'></canvas></body></html>";
+        let doc = prepare_document(raw, Some("Override Title"), Some(640)).unwrap();
+        assert!(doc.contains("<title>Existing</title>"));
+        assert!(doc.contains("<canvas id='c'></canvas>"));
+        let parsed = HtmlDocument::from_bytes(ID, doc.as_bytes()).unwrap();
+        assert_eq!(parsed.title, "Override Title");
+        assert_eq!(parsed.initial_height, 640);
+        assert!(has_html_kind_marker(doc.as_bytes()));
     }
 
     #[test]
-    fn bad_scripts_and_unbounded_results_are_recoverable() {
-        for body in [
-            "while(true){}",
-            "throw Error('broken')",
-            "return '<script/>'",
-            "return '<rect onload=\"alert(1)\"/>'",
-            "state.s='z'.repeat(20000); return '<g/>'",
-            "return 'a'.repeat(200000)",
-            "return 12",
-            "return 'z'.repeat(32000000)",
+    fn extracts_existing_title_when_tool_title_is_omitted() {
+        let raw =
+            "<!doctype html><html><head><title>Solar System</title></head><body></body></html>";
+        let doc = prepare_document(raw, None, None).unwrap();
+        let parsed = HtmlDocument::from_bytes(ID, doc.as_bytes()).unwrap();
+        assert_eq!(parsed.title, "Solar System");
+        assert_eq!(parsed.initial_height, DEFAULT_HEIGHT);
+        assert!(!parsed.explicit_height);
+    }
+
+    #[test]
+    fn rejects_empty_nul_oversized_and_out_of_range_inputs() {
+        assert!(prepare_document("   \n ", None, None).is_err());
+        assert!(prepare_document("<div>\0</div>", None, None).is_err());
+        assert!(prepare_document(&"a".repeat(MAX_HTML_BYTES + 1), None, None).is_err());
+        assert!(prepare_document("<div/>", Some("bad\ntitle"), None).is_err());
+        assert!(prepare_document("<div/>", Some(&"a".repeat(MAX_TITLE_BYTES + 1)), None).is_err());
+        assert!(prepare_document("<div/>", None, Some(MIN_HEIGHT - 1)).is_err());
+        assert!(prepare_document("<div/>", None, Some(MAX_HEIGHT + 1)).is_err());
+        assert!(HtmlDocument::from_bytes("not-a-sha", b"<div/>").is_none());
+        assert!(HtmlDocument::from_bytes(ID, b"").is_none());
+        assert!(HtmlDocument::from_bytes(ID, b"\xff\xfe").is_none());
+    }
+
+    #[test]
+    fn allows_only_exact_instance_navigation_urls() {
+        let token = "abc123";
+        assert!(is_allowed_navigation(
+            "coworkviz://localhost/abc123/index.html",
+            token,
+            false
+        ));
+        assert!(is_allowed_navigation(
+            "coworkviz://localhost/abc123/index.html#section",
+            token,
+            false
+        ));
+        assert!(!is_allowed_navigation(
+            "http://coworkviz.localhost/abc123/index.html",
+            token,
+            false
+        ));
+        assert!(is_allowed_navigation(
+            "http://coworkviz.localhost/abc123/index.html",
+            token,
+            true
+        ));
+        assert!(is_allowed_navigation(
+            "https://coworkviz.localhost/abc123/index.html#top",
+            token,
+            true
+        ));
+        for blocked in [
+            "coworkviz://localhost/other/index.html",
+            "coworkviz://localhost/abc123/other.html",
+            "coworkviz://localhost/abc123/index.html?x=1",
+            "https://example.com",
+            "http://127.0.0.1:7337/ws",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "about:blank",
+            "data:text/html,hi",
         ] {
-            assert!(run(body).is_err(), "{body}");
+            assert!(!is_allowed_navigation(blocked, token, true), "{blocked}");
         }
-        assert!(run("return '<rect width=\"2\" height=\"2\"/>';").is_ok());
+    }
+
+    #[test]
+    fn parses_and_clamps_height_ipc_messages() {
+        assert_eq!(parse_height_ipc(r#"{"height":480}"#), Some(480));
+        assert_eq!(parse_height_ipc(r#" { "height" : 50 } "#), Some(MIN_HEIGHT));
+        assert_eq!(parse_height_ipc(r#"{"height":99999}"#), Some(MAX_HEIGHT));
+        for bad in [
+            "",
+            "{}",
+            r#"{"height":-10}"#,
+            r#"{"height":"480"}"#,
+            r#"{"height":480,"extra":1}"#,
+            r#"{"cmd":"open"}"#,
+            r#"{"height":480.5}"#,
+        ] {
+            assert_eq!(parse_height_ipc(bad), None, "{bad}");
+        }
+        assert_eq!(
+            parse_height_ipc(&" ".repeat(MAX_IPC_MESSAGE_BYTES + 1)),
+            None
+        );
     }
 }

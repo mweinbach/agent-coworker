@@ -6,7 +6,7 @@ pub const DATA_START: &str = r#"<script id="cowork-chart" type="application/json
 pub const DATA_END: &str = "</script>";
 
 pub fn path(id: &str) -> Option<String> {
-    super::visualization_path(id).map(|_| format!("visualizations/{id}.html"))
+    super::visualization_html_path(id)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

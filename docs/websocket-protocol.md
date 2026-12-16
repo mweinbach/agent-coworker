@@ -3586,29 +3586,17 @@ Message history response to `get_messages`.
 | `offset`    | `number`     | Start index of this slice               |
 | `limit`     | `number`     | Requested limit                         |
 
-**Visualization references in assistant text.** A model can place `[## visualization <id>]` outside code fences at the point where a figure belongs. The same ID can be used as the optional `visualization` string on a desktop `handoff` UI block. The built-in `visualize` tool returns the reference and, for models with image input, a PNG preview. The ID is the 64-character lowercase SHA-256 digest of the saved file. Resolve every format strictly inside the message's execution workspace and verify the digest before rendering.
+**Visualization references in assistant text.** A model can place `[## visualization <id>]` outside code fences at the point where a figure belongs. The same ID can be used as the optional `visualization` string on a desktop `handoff` UI block. The built-in `visualize` tool returns the reference (and, for structured `chart` inputs on vision-capable models, a PNG preview). The ID is the 64-character lowercase SHA-256 digest of the saved file. Resolve every format strictly inside the message's execution workspace (rejecting symlinks and directory traversal) and verify the digest before rendering.
 
-- The `html` input accepts a self-contained SVG and saves a static `visualizations/<id>.png`. Its preview is the saved file.
-- The `chart` input accepts a title, `bar` or `line` kind, category labels, named numeric series, and an optional unit and target. It saves a portable `visualizations/<id>.html` with a separate PNG preview for the model. Native clients read and validate the JSON payload in the `cowork-chart` data element and draw their own interactive controls.
-- The `javascript` input saves a JSON object containing `title` and `javascript` in `visualizations/<id>.json`. Cowork runs the function body in a fresh QuickJS context on a worker thread. The model sees a PNG of the initial frame. The script receives `width` (720), `height` (360), `dark`, a mutable JSON object named `state` and an `event` object. Return a string of inner SVG elements or `{svg, caption, animate}`. The renderer owns the outer SVG and validates every frame. Set `animate` to true to offer native Play and Pause controls.
+- The `html` input accepts a real, self-contained HTML5 document (`<!doctype html>…`) or fragment (HTML, CSS, Flexbox/Grid, JavaScript, Canvas/WebGL, inline SVG, forms, tables) up to 512 KiB UTF-8, with optional `title` and `height` (120–1200 px, default 420). Fragments are wrapped in a minimal standalone HTML5 document with `color-scheme: light dark`, and saved to `visualizations/<id>.html` with `<meta name="cowork-viz-kind" content="html">`.
 
-  The first event is `init`. Pointer events are `move` and `click` with logical `x` and `y`, plus `leave`. A `key` event supplies an arrow key name such as `ArrowRight` or `Enter`. Playback supplies `tick` events with `dt` in seconds. Only `state` survives between events. Reset and reopening the application start a fresh session. Generated code has no DOM, filesystem, network, imports or tool bindings. The runtime allows 32 KiB of source, 16 KiB of JSON state, a 12 MiB JavaScript heap and a 100 ms JavaScript deadline per event. The VM runs inside the host process and provides no OS-level isolation.
+  The Rune desktop app renders each verified HTML document live inside a sandboxed OS WebView (WKWebView on macOS, WebView2 on Windows, WebKitGTK on Linux X11) hosted via `NativeView` with a bounded pool of live sessions, auto-resizing (capped at 1200 px inline), Reload, Open in browser, and a full-window Expand view with page zoom. Each WebView runs in an ephemeral/incognito context and loads only its own per-instance custom protocol URL (`coworkviz://localhost/<token>/index.html`) served with a strict `Content-Security-Policy` HTTP header (`default-src 'none'`, `script-src 'unsafe-inline' blob:`, `style-src 'unsafe-inline' blob:`, `img-src data: blob:`, `font-src data:`, `media-src data: blob:`, `worker-src blob:`, `connect-src 'none'`, `frame-src 'none'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`, `sandbox allow-scripts allow-forms`). Navigation away from the document, popups, downloads, permissions, clipboard access, autoplay, and drag-drop navigation are all denied. On environments without inline child WebView support (such as Linux Wayland or headless runs), the viewer displays a fallback card with an Open in browser action.
 
-  This example moves a dot to the clicked position. It also responds to the left and right arrow keys after the drawing receives focus.
+- The `chart` input accepts a title, `bar` or `line` kind, category labels, named numeric series, and an optional unit and target. It saves a portable `visualizations/<id>.html` with a separate PNG preview for vision-capable models. Native clients read and validate the JSON payload in the `cowork-chart` data element (when the `cowork-viz-kind: html` marker is absent) and draw their own interactive controls.
 
-  ```js
-  state.x ??= width / 2
-  if (event.type === "click") state.x = event.x
-  if (event.type === "key" && event.key === "ArrowLeft") state.x -= 10
-  if (event.type === "key" && event.key === "ArrowRight") state.x += 10
-  state.x = Math.max(16, Math.min(width - 16, state.x))
-  return {
-    svg: `<circle cx="${state.x}" cy="${height / 2}" r="16" fill="#0d9488"/>`,
-    caption: `Click or use the arrow keys to move the dot. X = ${Math.round(state.x)}`
-  }
-  ```
+- Legacy `visualizations/<id>.png` files remain readable by the desktop viewer as static expandable images.
 
-Treat the ID as opaque. Never run scripts from HTML or SVG, follow URLs, or substitute an arbitrary path. Clients without the workspace or format support can keep the surrounding text and show the figure as unavailable.
+Treat the ID as opaque. Never substitute an arbitrary path or relax the WebView sandbox to reach local files, `localhost` RPC endpoints, or external origins. Clients without the workspace or format support can keep the surrounding text and show the figure as unavailable.
 
 ---
 

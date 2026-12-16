@@ -331,10 +331,32 @@ jobs:
         shell: bash
         run: cargo install cargo-packager --version 0.11.8 --locked
 
+      - name: Pre-seed executable AppRun for AppImage
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          APPIMAGE_ARCH: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}
+        run: |
+          set -euo pipefail
+          # cargo-packager 0.11.8 downloads AppRun with mode 0764 (0744 after cp under umask 022),
+          # which newer appimagetool builds reject unless it is at least 0755. It skips downloading
+          # when the file already exists in its cache directory.
+          cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
+          apprun_path="$cache_dir/AppRun-${APPIMAGE_ARCH}"
+          mkdir -p "$cache_dir"
+          if [[ ! -s "$apprun_path" ]]; then
+            curl -fsSL --retry 3 --retry-delay 2 -o "$apprun_path" \
+              "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-${APPIMAGE_ARCH}"
+          fi
+          chmod 0755 "$apprun_path"
+
       - name: Package Cowork Rune (${{ matrix.platform_key }})
         shell: bash
         env:
           COWORK_APP_VERSION: ${{ needs.validate.outputs.version }}
+          # Prevent Git Bash (MSYS2) on Windows from rewriting base64 values starting with `/`
+          # (such as Ed25519 keys) into POSIX paths before spawning native `bun.exe`.
+          MSYS2_ENV_CONV_EXCL: "COWORK_UPDATER_PUBKEY;COWORK_UPDATER_SIGNING_KEY;WIN_CSC_LINK;WIN_CSC_KEY_PASSWORD;WINDOWS_CERTIFICATE_THUMBPRINT;WINDOWS_SIGN_COMMAND;WINDOWS_SIGN_PUBLISHER;COWORK_SENTRY_DSN;COWORK_POSTHOG_KEY;COWORK_POSTHOG_HOST"
           # Base64 Ed25519 public key compiled into cowork-desktop. The matching signing key never
           # reaches packaging: latest.json is signed once, in assemble-candidate.
           COWORK_UPDATER_PUBKEY: ${{ vars.COWORK_UPDATER_PUBKEY }}

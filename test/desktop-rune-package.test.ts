@@ -1538,6 +1538,9 @@ describe("Windows Authenticode signing policy, Ed25519 key CLI checks, and legac
     );
     expect(workflow).toContain('"$out_dir"/*-mac.zip');
     expect(workflow).toContain('"$out_dir"/*.tar.zst');
+    expect(workflow).toContain("MSYS2_ENV_CONV_EXCL:");
+    expect(workflow).toContain("COWORK_UPDATER_PUBKEY;COWORK_UPDATER_SIGNING_KEY");
+    expect(workflow).toContain('chmod 0755 "$apprun_path"');
     expect(workflow).toContain("Verify Linux packaged artifacts");
     expect(workflow).toContain('dpkg-deb -c "$deb_path"');
     expect(workflow).toContain("usr/lib/cowork-desktop/binaries/cowork-server-");

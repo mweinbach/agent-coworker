@@ -30,6 +30,10 @@ const ROW_H: f32 = layout::NAV_ROW_HEIGHT;
 /// Space between sections, so each reads as its own group without dividers.
 const SECTION_GAP: f32 = 10.0;
 const PROJECT_LABEL_X: f32 = layout::ROW_PX + layout::ROW_ICON + layout::ROW_GAP;
+/// X-coordinate of a project folder icon's centre, where the nested tree guide sits.
+const PROJECT_GUIDE_X: f32 = layout::ROW_PX + layout::ROW_ICON / 2.0;
+/// Left edge of rows nested under a project, so their label lines up with [`PROJECT_LABEL_X`].
+const PROJECT_CHILDREN_X: f32 = PROJECT_LABEL_X - layout::ROW_PX;
 /// Left padding of a project's header row, so its 24 pt folder button centres its glyph where a
 /// [`NavRow`] centres its 18 pt icon.
 const PROJECT_HEADER_PL: f32 = layout::ROW_PX + (layout::ROW_ICON - 24.0) / 2.0;
@@ -268,6 +272,10 @@ fn build_sidebar_inner(s: &AppState, k: &Kit, t: &ThemeTokens, allow_spinners: b
         .gap(SECTION_GAP)
         .growth(motion.fold_growth_spec());
 
+    let has_project_chats = threads
+        .iter()
+        .any(|tr| projects.iter().any(|ws| ws.id == tr.effective_project_id()));
+
     for &section_key in &s.desktop_settings.sidebar_section_order {
         match section_key {
             SidebarSectionKey::Pinned => {
@@ -285,7 +293,7 @@ fn build_sidebar_inner(s: &AppState, k: &Kit, t: &ThemeTokens, allow_spinners: b
                 }
             }
             SidebarSectionKey::Chats => {
-                sections_stack = sections_stack.child(build_chats_section(
+                if let Some(sec) = build_chats_section(
                     s,
                     k,
                     nk,
@@ -293,9 +301,13 @@ fn build_sidebar_inner(s: &AppState, k: &Kit, t: &ThemeTokens, allow_spinners: b
                     &threads,
                     &one_off_ids,
                     primary_one_off,
+                    has_project_chats,
+                    pending_filter,
                     active_thread_id,
                     allow_spinners,
-                ));
+                ) {
+                    sections_stack = sections_stack.child(sec);
+                }
             }
             SidebarSectionKey::Workspaces => {
                 sections_stack = sections_stack.child(build_workspaces_section(
@@ -484,7 +496,7 @@ fn build_collapsible_section(
         .fold_glide(motion.fold_spring())
         .fold_feather(14.0)
         .child(header.build(k, t));
-    if !collapsed {
+    if !collapsed && !rows.is_empty() {
         sec = sec.child(
             col()
                 .key(format!("{section_key}-body"))
@@ -631,9 +643,11 @@ fn build_chats_section(
     threads: &[&ThreadRecord],
     one_off_ids: &HashSet<&str>,
     primary_one_off: Option<&str>,
+    has_project_chats: bool,
+    pending_filter: bool,
     active_thread_id: Option<&str>,
     allow_spinners: bool,
-) -> El {
+) -> Option<El> {
     let chat_threads: Vec<&ThreadRecord> = threads
         .iter()
         .copied()
@@ -654,6 +668,7 @@ fn build_chats_section(
     });
 
     let search_active = !s.sidebar_search.trim().is_empty();
+    let filter_active = search_active || pending_filter;
     let mut sections: Vec<&ThreadSection> = primary_one_off
         .map(|project_id| {
             s.thread_sections
@@ -663,6 +678,31 @@ fn build_chats_section(
         })
         .unwrap_or_default();
     sections.sort_by_key(|section| section.position);
+
+    if chat_threads.is_empty() && sections.is_empty() {
+        let has_any_chats =
+            !threads.is_empty() || s.threads.iter().any(ThreadRecord::is_standard_chat);
+        if filter_active {
+            if has_any_chats {
+                return None;
+            }
+        } else if has_project_chats {
+            // Keep the section header (with its hover `+` button) so standalone chats stay
+            // reachable, without a contradictory "No chats yet" row or an empty toggle chevron.
+            return Some(
+                col()
+                    .key("section-chats")
+                    .role("group")
+                    .label("Chats")
+                    .w_full()
+                    .gap(1.0)
+                    .fold_glide(s.motion_tokens().fold_spring())
+                    .fold_feather(14.0)
+                    .child(NavHeader::new("Chats").action(add_btn).build(k, t)),
+            );
+        }
+    }
+
     let unsectioned: Vec<&ThreadRecord> = chat_threads
         .iter()
         .copied()
@@ -730,7 +770,7 @@ fn build_chats_section(
         }
     }
 
-    build_collapsible_section(
+    Some(build_collapsible_section(
         s,
         k,
         t,
@@ -739,7 +779,7 @@ fn build_chats_section(
         SidebarSectionKey::Chats,
         Some(add_btn),
         rows,
-    )
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -914,6 +954,7 @@ fn build_workspaces_section(
             );
 
         if !collapsed {
+            let mut ws_children = Vec::new();
             let mut sections: Vec<&ThreadSection> = s
                 .thread_sections
                 .iter()
@@ -926,7 +967,7 @@ fn build_workspaces_section(
                     .copied()
                     .filter(|thread| thread.section_id.as_deref() == Some(section.id.as_str()))
                     .collect();
-                ws_group = ws_group.child(build_thread_section(
+                ws_children.push(build_thread_section(
                     s,
                     nk,
                     t,
@@ -986,13 +1027,33 @@ fn build_workspaces_section(
                 ));
             }
             if !ws_rows.is_empty() {
-                ws_group = ws_group.child(
+                ws_children.push(
                     col()
                         .key(format!("ws-threads-{}", ws.id))
                         .w_full()
                         .gap(1.0)
                         .transition(rune::Transition::none())
                         .children(ws_rows),
+                );
+            }
+            if !ws_children.is_empty() {
+                ws_group = ws_group.child(
+                    row()
+                        .key(format!("ws-children-{}", ws.id))
+                        .w_full()
+                        .pl(PROJECT_GUIDE_X - 0.5)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .gap(1.0)
+                                // `border_sides` paints inside the box and takes no layout space.
+                                .pl(PROJECT_CHILDREN_X - (PROJECT_GUIDE_X - 0.5))
+                                .border_sides([0.0, 0.0, 0.0, 1.0], t.border_muted)
+                                .transition(rune::Transition::none())
+                                .children(ws_children),
+                        ),
                 );
             }
         }
@@ -1531,8 +1592,12 @@ mod tests {
         assert!(rt.presented("thread-close-chosen").is_none());
         assert!(rt.presented("thread-status-mark").is_none());
         let title = rt.presented("thread-chosen/label").unwrap().0;
+        let section_x = rt.presented("section-projects").unwrap().0[0];
         assert_eq!(title[0] - row[0], layout::ROW_PX);
-        assert!(title[0] < rt.presented("ws-ws/label").unwrap().0[0]);
+        assert_eq!(row[0], section_x + PROJECT_CHILDREN_X);
+        assert_eq!(title[0], rt.presented("ws-ws/label").unwrap().0[0]);
+        assert!(row[0] > section_x);
+        assert!(rt.presented("ws-children-ws").is_some());
         let x = action[0] + action[2] / 2.0;
         let y = action[1] + action[3] / 2.0;
         assert_eq!(y, row[1] + row[3] / 2.0);
@@ -1662,5 +1727,129 @@ mod tests {
         assert!(rt.presented("pinned-thread-actions-th-42").is_some());
         assert!(rt.presented("thread-th-42").is_some());
         assert!(rt.presented("thread-actions-th-42").is_some());
+    }
+
+    fn render_chats_section(state: AppState) -> rune::Runtime<AppState> {
+        let mut rt = rune::Runtime::new(
+            state,
+            |s, _: &mut rune::Cx<AppState>| {
+                let (k, t) = crate::theme::build_kit(false, false, false);
+                let pending_filter = s.shell_ui.needs_input_only && pending_input_count(s) > 0;
+                let threads = filtered_threads(s, s.sidebar_search.as_str(), pending_filter);
+                let (projects, one_off_ids, primary_one_off) = split_workspaces(s);
+                let has_project_chats = threads
+                    .iter()
+                    .any(|tr| projects.iter().any(|ws| ws.id == tr.effective_project_id()));
+                let section = build_chats_section(
+                    s,
+                    &k,
+                    &nav_kit(&k, &t),
+                    &t,
+                    &threads,
+                    &one_off_ids,
+                    primary_one_off,
+                    has_project_chats,
+                    pending_filter,
+                    s.route().active_thread_id.as_deref(),
+                    false,
+                );
+                col()
+                    .w_full()
+                    .h_full()
+                    .padding(7.0)
+                    .fill(t.sidebar_bg)
+                    .children(section)
+            },
+            (266.0, 140.0),
+            rune::Env::new(false, 2.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn chats_section_shows_empty_hint_only_when_workspace_has_no_chats() {
+        let rt = render_chats_section(AppState::default());
+        assert!(rt.presented("section-chats").is_some());
+        assert!(rt.presented("chats-empty").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.text.as_deref() == Some("No chats yet"))
+        );
+    }
+
+    #[test]
+    fn chats_section_omits_empty_hint_when_project_chat_exists() {
+        let mut s = AppState::default();
+        s.workspaces
+            .push(WorkspaceRecord::new("ws", "Cowork", "/tmp/cowork", 1));
+        s.threads.push(ThreadRecord {
+            id: "proj-chat".into(),
+            workspace_id: "ws".into(),
+            title: "Research cowork UX".into(),
+            ..Default::default()
+        });
+        let rt = render_chats_section(s);
+        assert!(rt.presented("section-chats").is_some());
+        assert!(rt.presented("new-oneoff-chat").is_some());
+        assert!(rt.presented("chats-empty").is_none());
+        assert!(rt.presented("section-chats-body").is_none());
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.text.as_deref() == Some("No chats yet"))
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.key.as_deref() == Some("disclosure"))
+        );
+    }
+
+    #[test]
+    fn chats_section_hides_when_filter_excludes_all_standalone_chats() {
+        let mut s = AppState::default();
+        s.workspaces.push(WorkspaceRecord {
+            id: "oneoff".into(),
+            name: "Chats".into(),
+            path: "/tmp/chats".into(),
+            one_off_chat: true,
+            ..Default::default()
+        });
+        s.threads.push(ThreadRecord {
+            id: "solo".into(),
+            workspace_id: "oneoff".into(),
+            title: "Grocery list".into(),
+            ..Default::default()
+        });
+        s.sidebar_search = "nonexistent".into();
+        let rt = render_chats_section(s);
+        assert!(rt.presented("section-chats").is_none());
+        assert!(rt.presented("chats-empty").is_none());
+    }
+
+    #[test]
+    fn chats_section_renders_standalone_chats_normally() {
+        let mut s = AppState::default();
+        s.workspaces.push(WorkspaceRecord {
+            id: "oneoff".into(),
+            name: "Chats".into(),
+            path: "/tmp/chats".into(),
+            one_off_chat: true,
+            ..Default::default()
+        });
+        s.threads.push(ThreadRecord {
+            id: "solo".into(),
+            workspace_id: "oneoff".into(),
+            title: "Quick question".into(),
+            ..Default::default()
+        });
+        let rt = render_chats_section(s);
+        assert!(rt.presented("section-chats").is_some());
+        assert!(rt.presented("thread-solo").is_some());
+        assert!(rt.presented("chats-empty").is_none());
     }
 }

@@ -17,9 +17,12 @@
 //! ]);
 //! ```
 
-use rune::{El, Icon, LoopSpec, TextStyle, Tx, col, el, rich, row, spacer, text};
+use rune::{
+    Direction, El, Icon, MotionIntent, ScrollSpec, TextStyle, Transition, Tx, col, el, rich, row,
+    spacer, text,
+};
 use rune_kit::Kit;
-use rune_kit::syntax::{Highlight, Paint, Syntax, SyntaxTheme};
+use rune_kit::syntax::{Highlight, Highlighter, Paint, Syntax, SyntaxTheme};
 
 use super::badges::Tone;
 use super::surfaces::{content_card, hairline};
@@ -127,7 +130,7 @@ pub fn working_dots(t: &ThemeTokens) -> El {
             .size(4.5, 4.5)
             .radius(layout::RADIUS_PILL)
             .fill(t.accent)
-            .looping(LoopSpec::opacity(1.2, f64::from(i) * 0.2, 0.35, 1.0))
+            .looping(rune::LoopSpec::opacity(1.2, f64::from(i) * 0.2, 0.35, 1.0))
     };
     row()
         .key("working-dots")
@@ -368,13 +371,15 @@ pub fn trace_card(t: &ThemeTokens, cells: impl IntoIterator<Item = El>) -> El {
     content_card(t, body)
 }
 
-/// A step cell: "Read  spec.md ›" — muted verb, base-ink object, an optional status word
-/// ("Failed" in danger), the `+N −N` diffstat and an inline chevron right after them. Pressing
-/// the line toggles `body`, which shows in the same cell under the line while `open`.
+/// A step cell: "Read  spec.md                              ›" — muted verb, base-ink object,
+/// an optional status word ("Failed" in danger), the `+N −N` diffstat, and a chevron flush right
+/// (matching [`TraceNote`]). Pressing the header line toggles `body`, which shows in the same
+/// cell under the line while `open`.
 pub struct TraceStep {
     line: Line,
     chevron: Chevron,
     body: Option<El>,
+    body_transition: Option<(Transition, MotionIntent)>,
     help: Option<String>,
     on_toggle: Option<Handler>,
 }
@@ -389,6 +394,7 @@ impl TraceStep {
             },
             chevron: Chevron::None,
             body: None,
+            body_transition: None,
             help: None,
             on_toggle: None,
         }
@@ -431,6 +437,13 @@ impl TraceStep {
         self
     }
 
+    /// Transition attached to the collapsible `step-body` wrapper itself so in-flow collapse
+    /// (`hold_layout`) shrinks and clips exiting content without bleeding over sibling rows.
+    pub fn body_transition(mut self, transition: Transition, intent: MotionIntent) -> Self {
+        self.body_transition = Some((transition, intent));
+        self
+    }
+
     /// Tooltip text on the line, also read as its description ("Took 2s").
     pub fn help(mut self, help: impl Into<String>) -> Self {
         self.help = Some(help.into());
@@ -462,8 +475,18 @@ impl TraceStep {
             .gap(VERB_GAP)
             .px(CELL_PX)
             .py(CELL_PY)
-            .children(self.line.children(k, t, self.chevron))
+            .children(self.line.children(k, t, Chevron::None))
             .child(spacer());
+        if let Some(chev) = chevron_el(k, t, self.chevron) {
+            head = head.child(
+                row()
+                    .key("step-chevron")
+                    .h(22.0)
+                    .center_y()
+                    .shrink()
+                    .child(chev),
+            );
+        }
         if let Chevron::Disclosure(open) = self.chevron {
             head = head.expanded(open);
         }
@@ -477,26 +500,30 @@ impl TraceStep {
             ),
             None => head,
         };
-        let mut cell = col().w_full().min_w(0.0).child(head);
+        let mut cell = col().w_full().min_w(0.0).clip_rounded(0.0).child(head);
         if let Some(body) = self.body {
-            cell = cell.child(
-                col()
-                    .key("step-body")
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(layout::SPACE_MD)
-                    .px(CELL_PX)
-                    .pt(2.0)
-                    .pb(CELL_PX)
-                    .child(body),
-            );
+            let mut body_wrap = col()
+                .key("step-body")
+                .w_full()
+                .min_w(0.0)
+                .gap(layout::SPACE_MD)
+                .px(CELL_PX)
+                .pt(2.0)
+                .pb(CELL_PX)
+                .clip_rounded(0.0)
+                .child(body);
+            if let Some((transition, intent)) = self.body_transition {
+                body_wrap = body_wrap.transition(transition).motion_intent(intent);
+            }
+            cell = cell.child(body_wrap);
         }
         cell
     }
 }
 
-/// A reasoning cell: `content` (muted text, wrapping or cut to one line) with a chevron at the
-/// far right that shows or hides the rest.
+/// A reasoning cell: when closed, a single muted preview line with a chevron flush right; when
+/// open, a dedicated hoverable header row (with the chevron flush right) above clean,
+/// non-interactive, selectable body prose so hovering or selecting text never lights up the card.
 pub struct TraceNote {
     content: El,
     open: Option<bool>,
@@ -527,7 +554,7 @@ impl TraceNote {
         self
     }
 
-    /// Called when the chevron (or the cut-down line) is pressed.
+    /// Called when the header row (or the cut-down line) is pressed.
     pub fn on_toggle(mut self, f: impl Fn(&mut AppState) + 'static) -> Self {
         self.on_toggle = Some(handler(f));
         self
@@ -535,24 +562,22 @@ impl TraceNote {
 
     /// Builds the cell.
     pub fn build(self, k: &Kit, t: &ThemeTokens) -> El {
-        let mut cell = row()
-            .key("note")
-            .w_full()
-            .min_w(0.0)
-            .items_start()
-            .gap(layout::SPACE_MD)
-            .px(CELL_PX)
-            .py(CELL_PY)
-            .child(
-                col()
-                    .key("note-body")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(self.content),
-            );
         let Some(open) = self.open else {
-            return cell;
+            return col()
+                .key("note")
+                .w_full()
+                .min_w(0.0)
+                .px(CELL_PX)
+                .py(CELL_PY)
+                .child(
+                    col()
+                        .key("note-body")
+                        .w_full()
+                        .min_w(0.0)
+                        .child(self.content),
+                );
         };
+        let label = self.label.unwrap_or_else(|| "Thinking".to_string());
         let chevron = row()
             .key("note-chevron")
             .h(22.0)
@@ -560,19 +585,177 @@ impl TraceNote {
             .shrink()
             // Open notes point down (⌄), cut-down notes point right (›).
             .children(chevron_el(k, t, Chevron::Disclosure(open)));
-        cell = cell.child(chevron);
-        cell = cell
-            .role("button")
-            .expanded(open)
-            .label(self.label.unwrap_or_else(|| "Thinking".to_string()));
-        match self.on_toggle {
-            Some(h) => attach_press(
-                k.interactive_with(cell.focusable(true), t.hover, t.pressed),
-                Some(h),
-            ),
-            None => cell,
+
+        if !open {
+            let mut header = row()
+                .key("note-header")
+                .role("button")
+                .expanded(false)
+                .label(label)
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(layout::SPACE_MD)
+                .px(CELL_PX)
+                .py(CELL_PY)
+                .child(
+                    col()
+                        .key("note-body")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(self.content),
+                )
+                .child(chevron);
+            if let Some(h) = self.on_toggle {
+                header = attach_press(
+                    k.interactive_with(header.focusable(true), t.hover, t.pressed),
+                    Some(h),
+                );
+            }
+            return col()
+                .key("note")
+                .w_full()
+                .min_w(0.0)
+                .clip_rounded(0.0)
+                .child(header);
         }
+
+        let mut header = row()
+            .key("note-header")
+            .role("button")
+            .expanded(true)
+            .label(label.clone())
+            .w_full()
+            .min_w(0.0)
+            .center_y()
+            .gap(layout::SPACE_MD)
+            .px(CELL_PX)
+            .py(CELL_PY)
+            .child(
+                text(label)
+                    .font(trace_font(t))
+                    .color(t.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0)
+                    .a11y_hidden(),
+            )
+            .child(spacer())
+            .child(chevron);
+        if let Some(h) = self.on_toggle {
+            header = attach_press(
+                k.interactive_with(header.focusable(true), t.hover, t.pressed),
+                Some(h),
+            );
+        }
+        col()
+            .key("note")
+            .w_full()
+            .min_w(0.0)
+            .clip_rounded(0.0)
+            .child(header)
+            .child(
+                col()
+                    .key("note-body")
+                    .w_full()
+                    .min_w(0.0)
+                    .px(CELL_PX)
+                    .pt(2.0)
+                    .pb(CELL_PX)
+                    .child(self.content),
+            )
     }
+}
+
+/// A bordered, rounded, syntax-highlighted code or JSON panel with a pinned header outside its
+/// bounded vertical scroll container. Used for Code Mode/Visualize previews and raw payloads.
+#[allow(clippy::too_many_arguments)]
+pub fn code_block(
+    k: &Kit,
+    t: &ThemeTokens,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    lang: &str,
+    code: &str,
+    max_height: f32,
+    header_trailing: Vec<El>,
+    notice: Option<El>,
+) -> El {
+    let key = key.into();
+    let theme = SyntaxTheme::from_kit(k);
+    let highlights = Highlighter::builtin().highlight(Some(lang), code);
+    let spans = theme.spans(&highlights, 0);
+    let font = trace_mono(t);
+    let header = row()
+        .key(format!("{key}:header"))
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .gap(layout::SPACE_SM)
+        .px(layout::SPACE_MD)
+        .py(6.0)
+        .child(
+            text(label.into())
+                .font(t.ui_small)
+                .color(t.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(spacer())
+        .children(header_trailing);
+
+    // Ensure the header stays compact and clearly separated from scrollable code.
+    let mut box_el = col()
+        .key(key.clone())
+        .dir(Direction::Ltr)
+        .w_full()
+        .min_w(0.0)
+        .radius(COMMAND_RADIUS)
+        .border(1.0, t.border_muted)
+        .border_layout()
+        .clip_rounded(COMMAND_RADIUS)
+        .child(header)
+        .child(hairline(t));
+    if let Some(notice_el) = notice {
+        box_el = box_el
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(layout::SPACE_MD)
+                    .py(6.0)
+                    .fill(t.fill_soft)
+                    .child(notice_el),
+            )
+            .child(hairline(t));
+    }
+    let body = col()
+        .key(format!("{key}:scroll"))
+        .w_full()
+        .min_w(0.0)
+        .max_h(max_height)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(12.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .px(layout::SPACE_MD)
+                .py(10.0)
+                .child(
+                    rich(code.to_string(), spans)
+                        .font(font)
+                        .color(t.text_base)
+                        .wrap_anywhere()
+                        .selectable(true)
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        );
+    box_el.child(k.scroll_bar(body))
 }
 
 /// A command as the trace shows it: a hairline-bordered rounded mono block with a muted `$`
@@ -765,5 +948,72 @@ mod tests {
         for (range, _) in shell_highlights(cmd) {
             assert!(cmd.is_char_boundary(range.start) && cmd.is_char_boundary(range.end));
         }
+    }
+
+    #[test]
+    fn trace_cells_align_chevrons_flush_right_and_scope_note_hover_to_header() {
+        use rune::{Cx, Env, Runtime};
+
+        fn view(_: &AppState, _: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(false, false, false);
+            col().w_full().padding(16.0).child(trace_card(
+                &t,
+                [
+                    TraceNote::new(
+                        text("Body prose line 1\nBody prose line 2").font(trace_font(&t)),
+                    )
+                    .open(true)
+                    .label("Thinking")
+                    .on_toggle(|_| {})
+                    .build(&k, &t),
+                    TraceStep::new("Code Mode")
+                        .status("Failed", Tone::Danger)
+                        .open(false)
+                        .on_toggle(|_| {})
+                        .build(&k, &t),
+                    code_block(
+                        &k,
+                        &t,
+                        "raw-payload:t1",
+                        "Raw payload",
+                        "json",
+                        &"{\n  \"a\": \"line\"\n}\n".repeat(40),
+                        240.0,
+                        vec![],
+                        None,
+                    ),
+                ],
+            ))
+        }
+
+        let mut rt = Runtime::new(
+            AppState::default(),
+            view,
+            (640.0, 900.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let note_chev = rt.presented("note-chevron").expect("note chevron").0;
+        let step_chev = rt.presented("step-chevron").expect("step chevron").0;
+        assert!(
+            (note_chev[0] - step_chev[0]).abs() < 1.0,
+            "note chevron ({note_chev:?}) and step chevron ({step_chev:?}) must align flush right"
+        );
+        let note_hdr = rt.presented("note-header").expect("note header").0;
+        let note_body = rt.presented("note-body").expect("note body").0;
+        assert!(
+            note_body[1] >= note_hdr[1] + note_hdr[3] - 0.5,
+            "open TraceNote header ({note_hdr:?}) must sit above non-interactive body ({note_body:?})"
+        );
+        let scroll_rect = rt.presented("raw-payload:t1:scroll").expect("raw scroll").0;
+        let header_rect = rt.presented("raw-payload:t1:header").expect("raw header").0;
+        assert!(
+            scroll_rect[3] <= 240.5,
+            "code_block scroll viewport must honor max_height, got {scroll_rect:?}"
+        );
+        assert!(
+            scroll_rect[1] >= header_rect[1] + header_rect[3] - 0.5,
+            "code_block header ({header_rect:?}) must stay outside scrollable body ({scroll_rect:?})"
+        );
     }
 }

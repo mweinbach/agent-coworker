@@ -18,10 +18,10 @@ use serde_json::Value;
 use crate::actions::{Action, ChatAction, ShellAction};
 use crate::state::{AppState, ChatInteraction, FeedItem, ThreadAgentSummary, ToolRunStatus};
 use crate::theme::{ThemeTokens, layout};
-use crate::views::base::trace::{WORKING_SLOT, trace_font, trace_mono};
+use crate::views::base::trace::{WORKING_SLOT, code_block, trace_font, trace_mono};
 use crate::views::base::{
     Tone, TraceNote, TraceStep, TraceSummary, command_block, ghost_button, quiet_button,
-    secondary_button, trace_card, trace_detail_text, trace_output,
+    secondary_button, trace_card, trace_detail_text, trace_output, working_dots,
 };
 
 use super::attachments::{decode_image_from_uri, fitted_image, image_placeholder};
@@ -32,14 +32,26 @@ use super::model::{
     awaiting_tool_approval, command_line, command_script, extract_tool_diff,
     format_duration_compact, format_tool_card, group_line_stats, image_read_path,
     item_is_streaming, item_timestamp_ms, middle_truncate_path, step_kind, step_object, step_verb,
-    tool_diff_fingerprint, tool_file_path, tool_line_stats, tool_text_output, truncate_text,
+    tool_code_preview, tool_diff_fingerprint, tool_file_path, tool_line_stats, tool_text_output,
+    truncate_text,
 };
 use super::row_version::{
     hash_activity_item_ui, hash_feed_item_or_rev, item_has_images, item_has_math, resolve_item_rev,
     row_copied_key,
 };
 
-const RAW_JSON_PREVIEW_LIMIT: usize = 12_000;
+/// Safe pretty-printed JSON budget rendered directly inside the bounded scrollable raw payload
+/// viewer; covers max `visualize` HTML (64 KiB) and `codeMode` scripts (32 KiB) intact.
+const RAW_JSON_SAFE_LIMIT: usize = 100_000;
+/// Progressive per-string character caps applied only when a raw payload exceeds
+/// `RAW_JSON_SAFE_LIMIT`, keeping top-level keys (`input`, `output`, `error`) valid and visible.
+const RAW_JSON_FIELD_LIMITS: [usize; 4] = [8_000, 2_000, 500, 200];
+/// Safe unescaped source preview budget inside the bounded code viewer.
+const CODE_PREVIEW_SAFE_LIMIT: usize = 100_000;
+/// Maximum height of formatted Code Mode / Visualize previews before internal scrolling.
+const CODE_PREVIEW_MAX_HEIGHT: f32 = 280.0;
+/// Maximum height of the raw JSON payload viewer body before internal scrolling.
+const RAW_JSON_MAX_HEIGHT: f32 = 340.0;
 /// Characters of command output shown under a command block.
 const OUTPUT_PREVIEW_LIMIT: usize = 8_000;
 /// Reasoning up to this long shows in full by default; longer reasoning starts cut to a line.
@@ -90,6 +102,17 @@ impl ActivityCardContext<'_> {
     }
 }
 
+fn live_group_phrase(group: &ActivityGroup, ctx: &ActivityCardContext<'_>) -> String {
+    let active_agents = active_child_agent_labels(ctx.agents);
+    let action = group.current_action(ctx.feed);
+    match active_agents.len() {
+        0 => action,
+        _ if action != "Thinking" => action,
+        1 => "Running subagent".to_string(),
+        n => format!("Running {n} subagents"),
+    }
+}
+
 /// Only mounted cards need summaries. Keep live cards and interactive diffs responsive while
 /// reusing their settled steps; an entirely settled card can be reused as a unit.
 pub(super) fn build_activity_group_card(
@@ -103,6 +126,9 @@ pub(super) fn build_activity_group_card(
     let expanded = s
         .chat_ui
         .is_activity_expanded(&group.id, group.default_open);
+    let group_user_opened =
+        s.chat_ui.expanded_activity_groups.get(&group.id).copied() == Some(true);
+    let keep_reasoning_open = group.is_live && group_user_opened;
     let open_diff = |item: &FeedItem| s.chat_ui.has_open_diff(item, ctx.pending_interactions);
     let interactive = group.is_live
         || (expanded
@@ -118,38 +144,82 @@ pub(super) fn build_activity_group_card(
             .child(build_group_summary(s, k, t, group, expanded, ctx));
 
         if expanded {
-            let mut cells = Vec::with_capacity(group.indices.len());
+            let mut cells = Vec::with_capacity(group.indices.len() + usize::from(group.is_live));
             for (pos, &index) in group.indices.iter().enumerate() {
                 let item = &ctx.feed[index];
                 let cell_key = format!("{}:node:{pos}", group.id);
                 let build_cell = || {
                     let cell = match item {
-                        FeedItem::Reasoning { .. } => build_reasoning_cell(s, k, t, item, ctx),
+                        FeedItem::Reasoning { .. } => {
+                            build_reasoning_cell(s, k, t, item, ctx, keep_reasoning_open)
+                        }
                         _ => build_step_cell(s, k, t, item, ctx),
                     };
                     cell.key(cell_key.as_str())
                 };
                 let cell = if interactive && !item_is_streaming(item) && !open_diff(item) {
-                    memo(cell_key.as_str(), ctx.version(s, &[index], pos), build_cell)
+                    memo(
+                        cell_key.as_str(),
+                        ctx.version(s, &[index], (pos, keep_reasoning_open)),
+                        build_cell,
+                    )
                 } else {
                     build_cell()
                 };
                 cells.push(cell);
             }
+            if group.is_live {
+                let phrase = live_group_phrase(group, ctx);
+                let footer_label = if let Some(FeedItem::Tool { timestamp_ms, .. }) =
+                    group.active_tool(ctx.feed)
+                    && *timestamp_ms > 0
+                {
+                    let tool_elapsed =
+                        ((s.live_clock_secs() * 1000.0) as i64 - *timestamp_ms).max(0);
+                    if tool_elapsed >= 1000 {
+                        format!("{phrase}… {}", format_duration_compact(tool_elapsed))
+                    } else {
+                        format!("{phrase}…")
+                    }
+                } else {
+                    format!("{phrase}…")
+                };
+                cells.push(
+                    row()
+                        .key(format!("{}:live-footer", group.id))
+                        .w_full()
+                        .min_w(0.0)
+                        .center_y()
+                        .gap(layout::SPACE_SM)
+                        .px(12.0)
+                        .py(8.0)
+                        .child(working_dots(t))
+                        .child(
+                            text(footer_label)
+                                .font(trace_font(t))
+                                .color(t.text_muted)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        ),
+                );
+            }
             let motion = s.motion_tokens();
-            let body = trace_card(t, cells)
-                .key(format!("group-body:{}", group.id))
-                .transition(motion.disclosure_body_transition())
-                .motion_intent(motion.overshoot_intent());
+            let disclosure_tr = motion.disclosure_body_transition().hold_layout();
+            let body = trace_card(t, cells).key(format!("group-body:{}", group.id));
             card = card.child(if group.is_live {
                 row()
                     .key(format!("group-body-row:{}", group.id))
                     .w_full()
                     .min_w(0.0)
+                    .clip_rounded(0.0)
+                    .transition(disclosure_tr)
+                    .motion_intent(motion.overshoot_intent())
                     .child(el().w(WORKING_SLOT))
                     .child(col().grow(1.0).min_w(0.0).child(body))
             } else {
-                body
+                body.transition(disclosure_tr)
+                    .motion_intent(motion.overshoot_intent())
             });
         }
 
@@ -170,7 +240,8 @@ pub(super) fn build_activity_group_card(
     }
 }
 
-/// The group's one-line summary: the live phrase with elapsed time while it runs; a lone
+/// The group's one-line summary: the live phrase while it runs (showing elapsed time only for an
+/// active tool's own duration so it never duplicates or lags behind the outer turn timer); a lone
 /// step's own line ("Read  default.png"); otherwise the summary sentence. All end with the
 /// group's `+N −N` and a chevron; a failed turn adds Retry.
 fn build_group_summary(
@@ -190,18 +261,7 @@ fn build_group_summary(
 
     let mut summary = if group.is_live {
         let active_agents = active_child_agent_labels(ctx.agents);
-        let action = group.current_action(ctx.feed);
-        let phrase = match active_agents.len() {
-            0 => action,
-            _ if action != "Thinking" => action,
-            1 => "Running subagent".to_string(),
-            n => format!("Running {n} subagents"),
-        };
-        let elapsed_ms = if started_at_ms > 0 {
-            ((s.live_clock_secs() * 1000.0) as i64 - started_at_ms).max(0)
-        } else {
-            0
-        };
+        let phrase = live_group_phrase(group, ctx);
         let indicator = s.chat_ui.working_orbs.slot(ctx.is_agent_viewer).show(
             ctx.thread_id,
             t.dark,
@@ -209,8 +269,15 @@ fn build_group_summary(
             s.app_elapsed_secs,
         );
         let mut live = TraceSummary::new(phrase).working(indicator);
-        if elapsed_ms >= 1000 {
-            live = live.meta(format_duration_compact(elapsed_ms));
+        // Only time the active tool using its own start timestamp; outer TurnWork already shows
+        // the live turn timer, so inner "Thinking" must not tick a second, offset counter.
+        if let Some(FeedItem::Tool { timestamp_ms, .. }) = group.active_tool(ctx.feed)
+            && *timestamp_ms > 0
+        {
+            let tool_elapsed_ms = ((s.live_clock_secs() * 1000.0) as i64 - *timestamp_ms).max(0);
+            if tool_elapsed_ms >= 1000 {
+                live = live.meta(format_duration_compact(tool_elapsed_ms));
+            }
         }
         if !active_agents.is_empty() {
             live = live.help(active_agents.join(", "));
@@ -272,10 +339,45 @@ fn build_group_summary(
     }
 
     let toggle_id = group.id.clone();
+    // Pin currently streaming reasoning notes open when the user expands a live group so they
+    // don't abruptly auto-collapse to one line when streaming finishes and the next tool starts.
+    let pin_reasoning_ids: Vec<String> = if !expanded && group.is_live {
+        group
+            .items(ctx.feed)
+            .filter_map(|item| match item {
+                FeedItem::Reasoning {
+                    id,
+                    streaming: true,
+                    ..
+                } if !s
+                    .chat_ui
+                    .expanded_reasoning_sections
+                    .contains(&format!("reason:{id}:closed")) =>
+                {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     summary
         .diff_stat(added, removed)
         .open(expanded)
-        .on_toggle(move |s: &mut AppState| s.chat_ui.toggle_activity(&toggle_id, expanded))
+        .on_toggle(move |s: &mut AppState| {
+            if !expanded {
+                for rid in &pin_reasoning_ids {
+                    let closed = format!("reason:{rid}:closed");
+                    if !s.chat_ui.expanded_reasoning_sections.contains(&closed) {
+                        s.chat_ui
+                            .expanded_reasoning_sections
+                            .insert(format!("reason:{rid}:open"));
+                    }
+                }
+            }
+            s.chat_ui.toggle_activity(&toggle_id, expanded);
+        })
         .build(k, t)
         .key(format!("group-hdr:{}", group.id))
 }
@@ -307,31 +409,24 @@ fn build_reasoning_cell(
     t: &ThemeTokens,
     item: &FeedItem,
     ctx: &ActivityCardContext<'_>,
+    keep_open: bool,
 ) -> El {
     let FeedItem::Reasoning {
         id,
         content,
-        mode,
         streaming,
         ..
     } = item
     else {
         return col().w_full();
     };
-    let default_open = *streaming || content.chars().count() <= REASONING_OPEN_CHARS;
+    if content.trim().is_empty() {
+        return TraceNote::new(text("Thinking").font(trace_font(t)).color(t.text_muted))
+            .build(k, t);
+    }
+    let default_open = *streaming || keep_open || content.chars().count() <= REASONING_OPEN_CHARS;
     let open = s.chat_ui.is_reasoning_open(id, default_open);
-    let body = if content.trim().is_empty() {
-        text(
-            if mode.is_empty() {
-                "Thinking"
-            } else {
-                mode.as_str()
-            }
-            .to_string(),
-        )
-        .font(trace_font(t))
-        .color(t.text_muted)
-    } else if open {
+    let body = if open {
         let quiet = muted_tokens(t);
         desktop_markdown(
             k,
@@ -358,11 +453,7 @@ fn build_reasoning_cell(
     let toggle_id = id.clone();
     TraceNote::new(col().key(format!("reason:{id}")).w_full().child(body))
         .open(open)
-        .label(if mode.is_empty() {
-            "Thinking"
-        } else {
-            mode.as_str()
-        })
+        .label("Thinking")
         .on_toggle(move |s: &mut AppState| s.chat_ui.toggle_reasoning(&toggle_id, open))
         .build(k, t)
 }
@@ -475,7 +566,12 @@ fn build_step_cell(
                 }
             });
             if expanded {
+                let motion = s.motion_tokens();
                 step.body(build_step_body(s, k, t, kind, item, ctx))
+                    .body_transition(
+                        motion.disclosure_body_transition().hold_layout(),
+                        motion.overshoot_intent(),
+                    )
             } else {
                 step
             }
@@ -510,14 +606,11 @@ fn build_step_body(
         return col().w_full();
     };
     let formatted = format_tool_card(tool_name, input, output.as_ref(), error.as_deref(), *status);
-    let motion = s.motion_tokens();
     let mut body = col()
         .key(format!("tool-details:{id}"))
         .w_full()
         .min_w(0.0)
-        .gap(10.0)
-        .transition(motion.disclosure_body_transition())
-        .motion_intent(motion.overshoot_intent());
+        .gap(10.0);
 
     if let Some(err_msg) = error.as_deref().filter(|e| !e.trim().is_empty()) {
         body = body.child(
@@ -541,14 +634,21 @@ fn build_step_body(
 
     let mut skip: Vec<&str> = vec!["Error"];
     let mut images_shown = false;
+    let copied_for_item = row_copied_key(ctx.copied_key, item);
     match kind {
         StepKind::Command => {
             if let Some(cmd) = command_line(input) {
                 body = body.child(command_block(k, t, &cmd));
             } else if let Some(code) = command_script(input) {
-                body = body.child(
-                    trace_output(t, truncate_text(code, OUTPUT_PREVIEW_LIMIT)).key("script"),
-                );
+                body = body.child(build_code_preview_block(
+                    k,
+                    t,
+                    id,
+                    "JavaScript",
+                    "javascript",
+                    code,
+                    copied_for_item,
+                ));
             }
             if let Some(out) = output.as_ref().and_then(tool_text_output) {
                 body = body.child(trace_output(t, truncate_text(&out, OUTPUT_PREVIEW_LIMIT)));
@@ -595,7 +695,19 @@ fn build_step_body(
         StepKind::Edit | StepKind::Create => {
             skip.push("File");
         }
-        _ => {}
+        _ => {
+            if let Some(preview) = tool_code_preview(tool_name, input) {
+                body = body.child(build_code_preview_block(
+                    k,
+                    t,
+                    id,
+                    preview.label,
+                    preview.lang,
+                    &preview.code,
+                    copied_for_item,
+                ));
+            }
+        }
     }
 
     let detail_rows: Vec<El> = formatted
@@ -666,7 +778,8 @@ fn build_step_body(
         id,
         input,
         output.as_ref(),
-        row_copied_key(ctx.copied_key, item),
+        error.as_deref(),
+        copied_for_item,
     ))
 }
 
@@ -1007,6 +1120,166 @@ fn build_diff_section_preview(
     preview
 }
 
+fn build_code_preview_block(
+    k: &Kit,
+    t: &ThemeTokens,
+    tool_id: &str,
+    label: &str,
+    lang: &str,
+    source: &str,
+    copied_key: Option<&str>,
+) -> El {
+    let copy_key = format!("tool:{tool_id}:code");
+    let copied = copied_key == Some(copy_key.as_str());
+    let copy_payload = source.to_string();
+    let copy_key_cb = copy_key.clone();
+    let copy_btn = ghost_button(if copied { "Copied" } else { "Copy code" })
+        .control_size(ControlSize::Small)
+        .icon(if copied { k.glyph.check } else { k.glyph.copy })
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            tx.copy(&copy_payload);
+            s.chat_ui.mark_copied(&copy_key_cb, s.now_secs);
+        })
+        .build(k)
+        .key(copy_key);
+
+    let total_chars = source.chars().count();
+    let (shown, notice) = if total_chars > CODE_PREVIEW_SAFE_LIMIT {
+        let omitted = total_chars - (CODE_PREVIEW_SAFE_LIMIT - 1);
+        (
+            truncate_text(source, CODE_PREVIEW_SAFE_LIMIT),
+            Some(
+                text(format!(
+                    "Showing first {} chars ({omitted} omitted). Copy code copies the full source.",
+                    CODE_PREVIEW_SAFE_LIMIT - 1
+                ))
+                .font(t.ui_small)
+                .color(t.warning)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+            ),
+        )
+    } else {
+        (source.to_string(), None)
+    };
+
+    code_block(
+        k,
+        t,
+        format!("code-preview:{tool_id}"),
+        label,
+        lang,
+        &shown,
+        CODE_PREVIEW_MAX_HEIGHT,
+        vec![copy_btn],
+        notice,
+    )
+}
+
+#[derive(Serialize)]
+struct RawToolPayload<'a> {
+    input: &'a Value,
+    output: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+}
+
+fn shrink_json_value(
+    value: &Value,
+    max_str_chars: usize,
+    max_array_items: Option<usize>,
+) -> (Value, usize) {
+    match value {
+        Value::String(s) => {
+            let len = s.chars().count();
+            if len > max_str_chars {
+                let omitted = len - max_str_chars;
+                let prefix: String = s.chars().take(max_str_chars).collect();
+                (
+                    Value::String(format!("{prefix}… [truncated {omitted} chars]")),
+                    omitted,
+                )
+            } else {
+                (value.clone(), 0)
+            }
+        }
+        Value::Array(items) => {
+            let cap = max_array_items.unwrap_or(items.len());
+            let mut omitted = 0usize;
+            let mut out = Vec::with_capacity(items.len().min(cap) + 1);
+            for item in items.iter().take(cap) {
+                let (shrunk, dropped) = shrink_json_value(item, max_str_chars, max_array_items);
+                out.push(shrunk);
+                omitted += dropped;
+            }
+            if items.len() > cap {
+                let dropped_items = items.len() - cap;
+                out.push(Value::String(format!(
+                    "… [truncated {dropped_items} items]"
+                )));
+                for item in items.iter().skip(cap) {
+                    omitted += serde_json::to_string(item).map_or(0, |s| s.chars().count());
+                }
+            }
+            (Value::Array(out), omitted)
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            let mut omitted = 0usize;
+            for (k, v) in map {
+                let (shrunk, dropped) = shrink_json_value(v, max_str_chars, max_array_items);
+                out.insert(k.clone(), shrunk);
+                omitted += dropped;
+            }
+            (Value::Object(out), omitted)
+        }
+        _ => (value.clone(), 0),
+    }
+}
+
+/// Formats a raw tool payload into `(full_pretty_json, valid_display_json, omitted_chars)`.
+/// Never slices serialized JSON mid-token: oversized payloads shrink leaf strings/arrays while
+/// keeping top-level `input`, `output`, and `error` keys intact and syntactically valid JSON.
+fn format_raw_payload_display(
+    input: &Value,
+    output: Option<&Value>,
+    error: Option<&str>,
+) -> (String, String, Option<usize>) {
+    let payload = RawToolPayload {
+        input,
+        output: output.unwrap_or(&Value::Null),
+        error: error.filter(|e| !e.trim().is_empty()).map(str::trim),
+    };
+    let full = serde_json::to_string_pretty(&payload)
+        .unwrap_or_else(|_| serde_json::to_string(&payload).unwrap_or_default());
+    if full.chars().count() <= RAW_JSON_SAFE_LIMIT {
+        return (full.clone(), full, None);
+    }
+
+    let raw_val = serde_json::to_value(&payload).unwrap_or(Value::Null);
+    for str_limit in RAW_JSON_FIELD_LIMITS {
+        let (candidate, omitted) = shrink_json_value(&raw_val, str_limit, None);
+        if let Ok(pretty) = serde_json::to_string_pretty(&candidate)
+            && pretty.chars().count() <= RAW_JSON_SAFE_LIMIT
+        {
+            return (full, pretty, (omitted > 0).then_some(omitted));
+        }
+    }
+    for array_cap in [64, 16, 4] {
+        let (candidate, omitted) = shrink_json_value(&raw_val, 200, Some(array_cap));
+        if let Ok(pretty) = serde_json::to_string_pretty(&candidate)
+            && pretty.chars().count() <= RAW_JSON_SAFE_LIMIT
+        {
+            return (full, pretty, (omitted > 0).then_some(omitted));
+        }
+    }
+    let (candidate, omitted) = shrink_json_value(&raw_val, 120, Some(1));
+    let pretty = serde_json::to_string_pretty(&candidate).unwrap_or_else(|_| full.clone());
+    (full, pretty, (omitted > 0).then_some(omitted))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_raw_io_section(
     s: &AppState,
     k: &Kit,
@@ -1014,92 +1287,65 @@ fn build_raw_io_section(
     tool_id: &str,
     input: &Value,
     output: Option<&Value>,
+    error: Option<&str>,
     copied_key: Option<&str>,
 ) -> El {
     let open = s.chat_ui.expanded_raw_io.contains(tool_id);
     let toggle_id = tool_id.to_string();
-
-    let mut root = col().w_full().gap(6.0).child(
-        row().w_full().items_center().child(
-            quiet_button(if open {
-                "Hide raw JSON"
-            } else {
-                "Show raw JSON"
-            })
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut AppState| {
-                if !s.chat_ui.expanded_raw_io.remove(&toggle_id) {
-                    s.chat_ui.expanded_raw_io.insert(toggle_id.clone());
-                }
-            })
-            .build(k)
-            .key(format!("raw-toggle:{tool_id}")),
-        ),
-    );
+    let toggle_btn = quiet_button(if open {
+        "Hide raw JSON"
+    } else {
+        "Show raw JSON"
+    })
+    .control_size(ControlSize::Small)
+    .on_press(move |s: &mut AppState| {
+        if !s.chat_ui.expanded_raw_io.remove(&toggle_id) {
+            s.chat_ui.expanded_raw_io.insert(toggle_id.clone());
+        }
+    })
+    .build(k)
+    .key(format!("raw-toggle:{tool_id}"));
 
     if !open {
-        return root;
+        return row().w_full().items_center().child(toggle_btn);
     }
 
-    #[derive(Serialize)]
-    struct RawToolPayload<'a> {
-        input: &'a Value,
-        output: &'a Value,
-    }
-    let payload = RawToolPayload {
-        input,
-        output: output.unwrap_or(&Value::Null),
-    };
-    let pretty = serde_json::to_string_pretty(&payload)
-        .unwrap_or_else(|_| serde_json::to_string(&payload).unwrap_or_default());
-    let truncated = truncate_text(&pretty, RAW_JSON_PREVIEW_LIMIT);
+    let (copy_payload, display_json, omitted) = format_raw_payload_display(input, output, error);
     let copy_key = format!("tool:{tool_id}:raw");
     let copied = copied_key == Some(copy_key.as_str());
-    let copy_payload = pretty;
     let copy_key_cb = copy_key.clone();
+    let copy_btn = ghost_button(if copied { "Copied" } else { "Copy JSON" })
+        .control_size(ControlSize::Small)
+        .icon(if copied { k.glyph.check } else { k.glyph.copy })
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            tx.copy(&copy_payload);
+            s.chat_ui.mark_copied(&copy_key_cb, s.now_secs);
+        })
+        .build(k)
+        .key(copy_key);
 
-    root = root.child(
-        col()
-            .dir(Direction::Ltr)
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .px(layout::SPACE_MD)
-            .py(10.0)
-            .radius(COMMAND_LIKE_RADIUS)
-            .border(1.0, t.border_muted)
-            .border_layout()
-            .clip_rounded(COMMAND_LIKE_RADIUS)
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .child(text("Raw payload").font(trace_font(t)).color(t.text_muted))
-                    .child(spacer())
-                    .child(
-                        ghost_button(if copied { "Copied" } else { "Copy JSON" })
-                            .control_size(ControlSize::Small)
-                            .icon(if copied { k.glyph.check } else { k.glyph.copy })
-                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                tx.copy(&copy_payload);
-                                s.chat_ui.mark_copied(&copy_key_cb, s.now_secs);
-                            })
-                            .build(k)
-                            .key(copy_key),
-                    ),
-            )
-            .child(
-                text(truncated)
-                    .font(trace_mono(t))
-                    .color(t.text_base)
-                    .wrap_anywhere()
-                    .selectable(true)
-                    .w_full()
-                    .min_w(0.0),
-            ),
-    );
+    let notice = omitted.map(|chars| {
+        text(format!(
+            "Shortened valid JSON preview ({chars} chars omitted). Copy JSON copies the full payload."
+        ))
+        .font(t.ui_small)
+        .color(t.warning)
+        .wrap()
+        .w_full()
+        .min_w(0.0)
+    });
 
-    root
+    code_block(
+        k,
+        t,
+        format!("raw-payload:{tool_id}"),
+        "Raw payload",
+        "json",
+        &display_json,
+        RAW_JSON_MAX_HEIGHT,
+        vec![toggle_btn, copy_btn],
+        notice,
+    )
 }
 
 /// The child agent a subagent tool started or waited on: `(agent_id, title)`.
@@ -1243,5 +1489,167 @@ mod tests {
         let fp_2 = s.chat_ui.tool_diff_fingerprints.get("call-1").copied();
         assert!(rev_2 > rev_1, "updated diff must bump tool_diff_rev");
         assert_ne!(fp_1, fp_2, "updated diff must update fingerprint");
+    }
+
+    #[test]
+    fn raw_payload_includes_error_keeps_large_json_complete_and_valid_when_shrunk() {
+        let medium = "a".repeat(25_000);
+        let (full, shown, omitted) = format_raw_payload_display(
+            &json!({ "code": medium }),
+            Some(&json!({ "ok": false })),
+            Some("Document types are not supported"),
+        );
+        assert_eq!(full, shown);
+        assert!(omitted.is_none());
+        let parsed: Value = serde_json::from_str(&shown).expect("medium JSON must be valid");
+        assert_eq!(parsed["error"], "Document types are not supported");
+        assert_eq!(parsed["output"]["ok"], false);
+
+        let huge = "x".repeat(150_000);
+        let (full_huge, shown_huge, omitted_huge) = format_raw_payload_display(
+            &json!({ "code": huge, "keep": "tail-field" }),
+            Some(&json!({ "status": "failed" })),
+            Some("Boom"),
+        );
+        assert!(omitted_huge.is_some());
+        assert!(full_huge.len() > shown_huge.len());
+        let parsed_full: Value = serde_json::from_str(&full_huge).expect("full copy JSON valid");
+        assert_eq!(
+            parsed_full["input"]["code"].as_str().unwrap().len(),
+            150_000
+        );
+        let parsed_shown: Value = serde_json::from_str(&shown_huge).expect("shrunk JSON valid");
+        assert_eq!(parsed_shown["input"]["keep"], "tail-field");
+        assert_eq!(parsed_shown["output"]["status"], "failed");
+        assert_eq!(parsed_shown["error"], "Boom");
+        assert!(
+            parsed_shown["input"]["code"]
+                .as_str()
+                .unwrap()
+                .contains("truncated")
+        );
+    }
+
+    #[test]
+    fn live_group_timers_pin_user_opened_reasoning_and_render_code_preview() {
+        use rune::{Cx, Env, Runtime};
+
+        fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(false, false, false);
+            let rt = &s.thread_runtime_by_id["th-1"];
+            let group = ActivityGroup {
+                id: "activity-r1".into(),
+                indices: (0..rt.feed.len()).collect(),
+                is_live: true,
+                is_retryable: false,
+                default_open: false,
+            };
+            let ctx = ActivityCardContext {
+                thread_id: "th-1",
+                is_agent_viewer: false,
+                workspace_id: None,
+                workspace_path: None,
+                feed: &rt.feed,
+                item_revs: &rt.item_revs,
+                pending_interactions: &[],
+                agents: &[],
+                external_cache: None,
+                copied_key: None,
+                shared_version: 0,
+            };
+            build_activity_group_card(s, &k, &t, "group:activity-r1", &group, &ctx)
+        }
+
+        let long_reasoning = "Detailed reasoning paragraph. ".repeat(30);
+        let mut s = AppState {
+            scene_mode: true,
+            now_secs: 18.25,
+            app_elapsed_secs: 18.25,
+            ..Default::default()
+        };
+        let rt_data = s.thread_runtime_by_id.entry("th-1".into()).or_default();
+        rt_data.push_feed_item(FeedItem::Reasoning {
+            id: "r1".into(),
+            content: long_reasoning,
+            mode: "reasoning".into(),
+            streaming: true,
+            timestamp_ms: 1_000,
+        });
+
+        let mut rt = Runtime::new(s, view, (760.0, 900.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        // Inner Thinking row must not show a duplicate ticking turn timer (17s).
+        let tree_thinking = rt.accessibility_json().to_string();
+        assert!(tree_thinking.contains("Thinking"));
+        assert!(!tree_thinking.contains("17s"));
+
+        // User opens the live group while reasoning r1 is streaming.
+        let trigger = rt.presented("trace-summary").expect("trace summary").0;
+        rt.pointer_down(trigger[0] + 10.0, trigger[1] + trigger[3] * 0.5);
+        rt.pointer_up(trigger[0] + 10.0, trigger[1] + trigger[3] * 0.5);
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .chat_ui
+                .expanded_reasoning_sections
+                .contains("reason:r1:open"),
+            "opening a live group must pin streaming reasoning open"
+        );
+        assert!(rt.presented("activity-r1:live-footer").is_some());
+
+        // Code Mode starts at 18_000ms (0.25s ago) and reasoning stops streaming.
+        rt.update(|s, _| {
+            let thread = s.thread_runtime_by_id.get_mut("th-1").unwrap();
+            if let FeedItem::Reasoning { streaming, .. } = &mut thread.feed[0] {
+                *streaming = false;
+            }
+            thread.push_feed_item(FeedItem::Tool {
+                id: "cm-1".into(),
+                tool_name: "codeMode".into(),
+                title: None,
+                call_id: None,
+                status: ToolRunStatus::Running,
+                input: json!({ "code": "const answer = 42;\nreturn answer;" }),
+                output: None,
+                error: None,
+                diff: None,
+                streaming: true,
+                timestamp_ms: 18_000,
+                completed_at_ms: None,
+                output_truncated: false,
+            });
+            s.chat_ui.toggle_tool("cm-1", false);
+        });
+        rt.frame(0.0);
+        let tree_running = rt.accessibility_json().to_string();
+        assert!(
+            tree_running.contains("Running Code Mode"),
+            "header must switch to active tool phrase"
+        );
+        assert!(
+            !tree_running.contains("17s"),
+            "frame 1 of Code Mode must not reuse the 17s reasoning elapsed time"
+        );
+        assert!(
+            rt.presented("code-preview:cm-1").is_some(),
+            "expanded Code Mode step must render formatted code preview"
+        );
+        assert!(
+            rt.elements().iter().any(|e| e
+                .text
+                .as_deref()
+                .is_some_and(|tx| tx.contains("Detailed reasoning"))),
+            "reasoning note pinned by user opening the group must not auto-collapse"
+        );
+
+        // Two seconds later, Code Mode timer reads 2s (not 19s).
+        rt.update(|s, _| {
+            s.now_secs = 20.1;
+            s.app_elapsed_secs = 20.1;
+        });
+        rt.frame(0.0);
+        let tree_2s = rt.accessibility_json().to_string();
+        assert!(tree_2s.contains("2s"));
+        assert!(!tree_2s.contains("19s"));
     }
 }

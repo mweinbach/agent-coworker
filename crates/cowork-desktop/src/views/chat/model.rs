@@ -479,18 +479,24 @@ impl ActivityGroup {
         self.indices.iter().map(|&i| &feed[i])
     }
 
-    pub fn current_action(&self, feed: &[FeedItem]) -> String {
-        self.items(feed)
-            .rev()
-            .find_map(|item| match item {
+    /// The latest pending/running tool step in this group, if any.
+    pub fn active_tool<'a>(&self, feed: &'a [FeedItem]) -> Option<&'a FeedItem> {
+        self.indices.iter().rev().map(|&i| &feed[i]).find(|item| {
+            matches!(
+                item,
                 FeedItem::Tool {
-                    tool_name,
                     status: ToolRunStatus::Pending | ToolRunStatus::Running,
                     ..
-                } => Some(live_phrase(step_kind(tool_name), tool_name)),
-                _ => None,
-            })
-            .unwrap_or_else(|| "Thinking".to_string())
+                }
+            )
+        })
+    }
+
+    pub fn current_action(&self, feed: &[FeedItem]) -> String {
+        match self.active_tool(feed) {
+            Some(FeedItem::Tool { tool_name, .. }) => live_phrase(step_kind(tool_name), tool_name),
+            _ => "Thinking".to_string(),
+        }
     }
 
     pub fn summary_label(&self, feed: &[FeedItem]) -> String {
@@ -900,6 +906,9 @@ fn tool_subject(tool_name: &str, input: &Value) -> String {
         "waitforagent" | "wait_for_agent" => json_str(input, &["agentId", "id", "target"])
             .map(str::to_string)
             .unwrap_or_default(),
+        "visualize" => json_str(input, &["title"])
+            .map(str::to_string)
+            .unwrap_or_default(),
         _ => json_str(
             input,
             &["path", "file_path", "url", "query", "command", "question"],
@@ -961,6 +970,7 @@ pub fn step_kind(tool_name: &str) -> StepKind {
         "todowrite" | "todo_write" | "update_plan" | "updateplan" => StepKind::Plan,
         "spawnagent" | "spawn_agent" => StepKind::Subagent,
         "waitforagent" | "wait_for_agent" => StepKind::WaitAgent,
+        "toolsearch" | "tool_search" | "codemode" | "code_mode" | "visualize" => StepKind::Other,
         _ if lower.starts_with("native") || has("mcp") => StepKind::Other,
         _ if has("todo") || has("plan") => StepKind::Plan,
         _ if has("agent") && has("wait") => StepKind::WaitAgent,
@@ -1105,6 +1115,7 @@ pub fn summary_sentence(steps: &[StepFact]) -> String {
             }),
         }
     }
+    let has_file_search = tallies.iter().any(|t| t.kind == StepKind::Search);
     let mut clauses: Vec<String> = tallies
         .iter()
         .enumerate()
@@ -1114,6 +1125,7 @@ pub fn summary_sentence(steps: &[StepFact]) -> String {
                 t.count,
                 (idx == 0).then_some(t.name).flatten(),
                 t.done,
+                has_file_search,
             )
         })
         .collect();
@@ -1133,7 +1145,13 @@ pub fn summary_sentence(steps: &[StepFact]) -> String {
     capitalize_first(&clauses.join(", "))
 }
 
-fn summary_clause(kind: StepKind, n: usize, name: Option<&str>, past: bool) -> String {
+fn summary_clause(
+    kind: StepKind,
+    n: usize,
+    name: Option<&str>,
+    past: bool,
+    has_file_search: bool,
+) -> String {
     let tense = |past_verb: &'static str, present_verb: &'static str| {
         if past { past_verb } else { present_verb }
     };
@@ -1147,7 +1165,8 @@ fn summary_clause(kind: StepKind, n: usize, name: Option<&str>, past: bool) -> S
         StepKind::Edit => counted(tense("edited", "editing"), "a file", "files"),
         StepKind::Create => counted(tense("created", "creating"), "a file", "files"),
         StepKind::Command => counted(tense("ran", "running"), "a command", "commands"),
-        StepKind::Search => counted(tense("ran", "running"), "a search", "searches"),
+        StepKind::Search if n == 1 => tense("searched files", "searching files").into(),
+        StepKind::Search => format!("{} {n} times", tense("searched files", "searching files")),
         StepKind::Fetch => counted(tense("fetched", "fetching"), "a page", "pages"),
         StepKind::Subagent => counted(tense("ran", "running"), "a subagent", "subagents"),
         StepKind::WaitAgent => counted(
@@ -1156,12 +1175,17 @@ fn summary_clause(kind: StepKind, n: usize, name: Option<&str>, past: bool) -> S
             "subagents",
         ),
         StepKind::Other => counted(tense("used", "using"), "a tool", "tools"),
-        StepKind::WebSearch if n == 1 => tense("searched the web", "searching the web").into(),
         StepKind::WebSearch => {
-            format!(
-                "{} {n} times",
+            let phrase = if has_file_search {
+                tense("queried the web", "querying the web")
+            } else {
                 tense("searched the web", "searching the web")
-            )
+            };
+            if n == 1 {
+                phrase.into()
+            } else {
+                format!("{phrase} {n} times")
+            }
         }
         StepKind::Plan => tense("updated plan", "updating plan").into(),
     }
@@ -1313,6 +1337,59 @@ pub fn image_read_path<'v>(tool_name: &str, input: &'v Value) -> Option<&'v str>
 /// script itself is JavaScript, not a command line.
 pub fn command_script(input: &Value) -> Option<&str> {
     json_str(input, &["code", "source"])
+}
+
+/// Formatted source code extracted from a `codeMode` or `visualize` tool call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCodePreview<'a> {
+    pub label: &'static str,
+    pub lang: &'static str,
+    pub code: Cow<'a, str>,
+}
+
+/// Extracts unescaped code/markup from `codeMode` or `visualize` inputs for bounded preview.
+pub fn tool_code_preview<'a>(tool_name: &str, input: &'a Value) -> Option<ToolCodePreview<'a>> {
+    let lower = tool_name.to_ascii_lowercase();
+    match lower.as_str() {
+        "codemode" | "code_mode" => {
+            let code = command_script(input)?;
+            Some(ToolCodePreview {
+                label: "JavaScript",
+                lang: "javascript",
+                code: Cow::Borrowed(code),
+            })
+        }
+        "visualize" => {
+            if let Some(js) = json_str(input, &["javascript"]) {
+                return Some(ToolCodePreview {
+                    label: "JavaScript",
+                    lang: "javascript",
+                    code: Cow::Borrowed(js),
+                });
+            }
+            if let Some(html) = json_str(input, &["html"]) {
+                let is_svg = html.trim_start().starts_with("<svg")
+                    || html.contains("<svg ")
+                    || html.contains("<svg>");
+                return Some(ToolCodePreview {
+                    label: if is_svg { "SVG" } else { "HTML" },
+                    lang: if is_svg { "xml" } else { "html" },
+                    code: Cow::Borrowed(html),
+                });
+            }
+            if let Some(chart) = input.get("chart").filter(|v| !v.is_null())
+                && let Ok(pretty) = serde_json::to_string_pretty(chart)
+            {
+                return Some(ToolCodePreview {
+                    label: "Chart",
+                    lang: "json",
+                    code: Cow::Owned(pretty),
+                });
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn command_shell(program: &str) -> bool {
@@ -3380,5 +3457,92 @@ mod tests {
         assert!(formatted.contains("**Report to main agent** · finished"));
         assert!(formatted.contains("> Tests pass"));
         assert!(formatted.contains("`src/lib.rs`"));
+    }
+
+    #[test]
+    fn tool_summary_avoids_repeating_search_and_reclassifies_tool_search() {
+        use StepKind::*;
+        use ToolRunStatus::Completed as Done;
+        assert_eq!(step_kind("toolSearch"), Other);
+        assert_eq!(step_kind("codeMode"), Other);
+        assert_eq!(step_kind("visualize"), Other);
+
+        let tool_search_and_web = [
+            fact(step_kind("codeMode"), Done, Some("Code Mode")),
+            fact(step_kind("toolSearch"), Done, Some("Tool Search")),
+            fact(step_kind("webSearch"), Done, None),
+            fact(step_kind("webSearch"), Done, None),
+        ];
+        assert_eq!(
+            summary_sentence(&tool_search_and_web),
+            "Used 2 tools, searched the web 2 times"
+        );
+
+        let file_and_web_search = [
+            fact(Other, Done, Some("Code Mode")),
+            fact(Search, Done, None),
+            fact(WebSearch, Done, None),
+            fact(WebSearch, Done, None),
+        ];
+        assert_eq!(
+            summary_sentence(&file_and_web_search),
+            "Used Code Mode, searched files, queried the web 2 times"
+        );
+    }
+
+    #[test]
+    fn tool_code_preview_extracts_code_mode_and_visualize_sources() {
+        let cm_input = json!({ "code": "const x = 1;\nreturn x;" });
+        let cm = tool_code_preview("codeMode", &cm_input).expect("codeMode preview");
+        assert_eq!(cm.label, "JavaScript");
+        assert_eq!(cm.lang, "javascript");
+        assert_eq!(cm.code, "const x = 1;\nreturn x;");
+
+        let vis_svg_input = json!({ "title": "Arch", "html": "<svg viewBox=\"0 0 10 10\"></svg>" });
+        let vis_svg =
+            tool_code_preview("visualize", &vis_svg_input).expect("visualize svg preview");
+        assert_eq!(vis_svg.label, "SVG");
+        assert_eq!(vis_svg.lang, "xml");
+        assert_eq!(
+            step_object(StepKind::Other, "visualize", &json!({ "title": "Arch" })),
+            "Arch"
+        );
+
+        let vis_js_input = json!({ "javascript": "return '<circle/>';" });
+        let vis_js = tool_code_preview("visualize", &vis_js_input).expect("visualize js preview");
+        assert_eq!(vis_js.label, "JavaScript");
+        assert_eq!(vis_js.lang, "javascript");
+
+        let vis_html_input = json!({ "html": "<figure>hi</figure>" });
+        let vis_html =
+            tool_code_preview("visualize", &vis_html_input).expect("visualize html preview");
+        assert_eq!(vis_html.label, "HTML");
+        assert_eq!(vis_html.lang, "html");
+    }
+
+    #[test]
+    fn active_tool_returns_latest_running_tool_item() {
+        use crate::{demo_reasoning, demo_tool};
+        let feed = [
+            demo_reasoning("r1", "Thinking", 1_000),
+            demo_tool(
+                "t1",
+                "codeMode",
+                ToolRunStatus::Running,
+                json!({ "code": "1" }),
+                None,
+                18_000,
+            ),
+        ];
+        let group = ActivityGroup {
+            id: "activity-r1".into(),
+            indices: vec![0, 1],
+            is_live: true,
+            is_retryable: false,
+            default_open: false,
+        };
+        let active = group.active_tool(&feed).expect("active tool");
+        assert_eq!(item_timestamp_ms(active), 18_000);
+        assert_eq!(group.current_action(&feed), "Running Code Mode");
     }
 }

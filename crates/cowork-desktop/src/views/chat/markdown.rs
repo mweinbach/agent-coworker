@@ -7,10 +7,15 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rune::{
-    Color, Cursor, El, ImageCache, LinkPaint, Span, TextStyle, Tx, col, icon, memo, row, text,
+    Color, Cursor, El, Family, ImageCache, LinkPaint, Span, TextStyle, Tx, col, icon, memo, row,
+    text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, MarkdownStyle};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Kit, Markdown, MarkdownStyle, ScrollBar, ScrollBarStyle,
+    TableShrink,
+};
 
 use crate::actions::{Action, NativeAction, ShellAction};
 use crate::state::AppState;
@@ -58,14 +63,8 @@ pub struct MarkdownHooks {
     pub math_scale: Option<f32>,
 }
 
-/// Derives `MarkdownStyle` aligned with cowork's Electron theme tokens and type scale.
-pub fn markdown_style(
-    k: &Kit,
-    t: &ThemeTokens,
-    compact: bool,
-    text_width: Option<f32>,
-) -> MarkdownStyle {
-    let body = if compact {
+fn markdown_body_font(k: &Kit, t: &ThemeTokens, compact: bool) -> TextStyle {
+    if compact {
         TextStyle {
             line_height: 19.0,
             ..k.ty.text_small
@@ -75,7 +74,17 @@ pub fn markdown_style(
             line_height: 22.4,
             ..t.body_lg
         }
-    };
+    }
+}
+
+/// Derives `MarkdownStyle` aligned with cowork's Electron theme tokens and type scale.
+pub fn markdown_style(
+    k: &Kit,
+    t: &ThemeTokens,
+    compact: bool,
+    text_width: Option<f32>,
+) -> MarkdownStyle {
+    let body = markdown_body_font(k, t, compact);
     let h1 = TextStyle {
         size: if compact { 15.0 } else { 18.0 },
         weight: 620.0,
@@ -114,6 +123,7 @@ pub fn markdown_style(
         .rule(t.border_muted)
         .table_row_hover(Some(t.hover))
         .table_column_rules(Some(t.border_muted))
+        .table_shrink(TableShrink::WidestFirst)
         .body_font(body)
         .heading_font(1, h1)
         .heading_font(2, h2)
@@ -1418,30 +1428,325 @@ impl SourceFrames {
     }
 }
 
+const TABLE_PAD_X: f32 = 10.0;
+const TABLE_BORDER_TOTAL: f32 = 2.0;
+const DEFAULT_TABLE_MIN_COL: f32 = 120.0;
+const READABLE_COL_CONTENT_FLOOR: f32 = 72.0;
+const TABLE_INLINE_CODE_SCALE: f32 = 0.9;
+const TABLE_INLINE_CODE_WEIGHT: f32 = 400.0;
+const TABLE_STRONG_WEIGHT: f32 = 670.0;
+const TABLE_INLINE_CODE_PAD: f32 = 1.5;
+const TABLE_EDGE_FADE: f32 = 24.0;
+
+#[derive(Debug, PartialEq)]
+enum TableSegment<'a> {
+    Markdown(&'a str),
+    Table(&'a str),
+}
+
+struct TableSplit<'a> {
+    segments: Vec<TableSegment<'a>>,
+    has_nested_table: bool,
+}
+
+fn md_table_options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+}
+
+/// Splits top-level GFM tables out of a Markdown chunk so each table can wrap prose within the
+/// chat column's actual width while still scrolling horizontally when genuinely wider than the
+/// viewport, without disabling horizontal scrolling on fenced code blocks in the same document.
+fn split_table_segments(src: &str) -> Option<TableSplit<'_>> {
+    if !src.contains('|') {
+        return None;
+    }
+
+    let mut segments = Vec::new();
+    let mut container_depth = 0usize;
+    let mut table_start: Option<usize> = None;
+    let mut has_nested_table = false;
+    let mut has_top_level_table = false;
+    let mut last = 0usize;
+
+    for (event, range) in Parser::new_ext(src, md_table_options()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_) | Tag::Item) => {
+                container_depth += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item) => {
+                container_depth = container_depth.saturating_sub(1);
+            }
+            Event::Start(Tag::Table(_)) => {
+                if container_depth == 0 {
+                    table_start = Some(range.start);
+                    has_top_level_table = true;
+                } else {
+                    has_nested_table = true;
+                }
+            }
+            Event::End(TagEnd::Table) => {
+                if container_depth == 0
+                    && let Some(start) = table_start.take()
+                {
+                    let before = src[last..start].trim_matches(['\n', '\r']);
+                    if !before.is_empty() {
+                        segments.push(TableSegment::Markdown(before));
+                    }
+                    let table_end = range.end.max(start);
+                    let table_src = src[start..table_end].trim_end_matches(['\n', '\r']);
+                    if !table_src.is_empty() {
+                        segments.push(TableSegment::Table(table_src));
+                    }
+                    last = table_end;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !has_top_level_table && !has_nested_table {
+        return None;
+    }
+    if has_top_level_table {
+        let tail = src[last..].trim_matches(['\n', '\r']);
+        if !tail.is_empty() {
+            segments.push(TableSegment::Markdown(tail));
+        }
+    }
+    Some(TableSplit {
+        segments,
+        has_nested_table,
+    })
+}
+
+fn table_has_ref_def(src: &str) -> bool {
+    let mut lines = Vec::new();
+    let mut offset = 0usize;
+    for line in src.split_inclusive('\n') {
+        lines.push((offset, line));
+        offset += line.len();
+    }
+    md_has_link_ref_def(&lines)
+}
+
+fn measure_table_cell_widths(
+    cell_text: &str,
+    spans: &[Span],
+    span_styles: &[rune::text::SpanStyle],
+    font: TextStyle,
+    code_pad: f32,
+) -> (f32, f32) {
+    if cell_text.is_empty() {
+        return (0.0, 0.0);
+    }
+    let (min_w, max_w) = if span_styles.is_empty() {
+        rune::text::content_widths(cell_text, spans, font)
+    } else {
+        rune::text::content_widths_styled(
+            cell_text,
+            spans,
+            span_styles,
+            font,
+            rune::text::RichLayoutOptions::default(),
+        )
+    };
+    (min_w + code_pad + 0.01, max_w + code_pad + 0.01)
+}
+
+/// Computes `(min_table_width, col_min_cap)` for a GFM table so prose columns wrap down to a
+/// readable floor while long unbreakable words/code tokens and wide multi-column tables stay
+/// intact inside a horizontal scroll container instead of clipping.
+fn measure_table_widths(table_src: &str, body_font: TextStyle, streaming: bool) -> (f32, f32) {
+    let tnum = |f: TextStyle| {
+        if f.features.is_empty() {
+            TextStyle {
+                features: "'tnum' 1",
+                ..f
+            }
+        } else {
+            f
+        }
+    };
+    let head_font = tnum(TextStyle {
+        weight: TABLE_STRONG_WEIGHT,
+        ..body_font
+    });
+    let row_font = tnum(body_font);
+
+    let mut head_cells: Vec<(f32, f32)> = Vec::new();
+    let mut body_rows: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut current_row: Vec<(f32, f32)> = Vec::new();
+    let mut in_head = false;
+    let mut in_cell = false;
+    let mut cell_text = String::new();
+    let mut spans: Vec<Span> = Vec::new();
+    let mut span_styles: Vec<rune::text::SpanStyle> = Vec::new();
+    let mut strong_start: Option<usize> = None;
+    let mut em_start: Option<usize> = None;
+    let mut code_pad = 0.0_f32;
+    let mut col_count = 0usize;
+
+    for event in Parser::new_ext(table_src, md_table_options()) {
+        match event {
+            Event::Start(Tag::TableHead) => {
+                in_head = true;
+                current_row.clear();
+            }
+            Event::End(TagEnd::TableHead) => {
+                col_count = col_count.max(current_row.len());
+                head_cells = std::mem::take(&mut current_row);
+                in_head = false;
+            }
+            Event::Start(Tag::TableRow) => {
+                current_row.clear();
+            }
+            Event::End(TagEnd::TableRow) => {
+                col_count = col_count.max(current_row.len());
+                body_rows.push(std::mem::take(&mut current_row));
+            }
+            Event::Start(Tag::TableCell) => {
+                in_cell = true;
+                cell_text.clear();
+                spans.clear();
+                span_styles.clear();
+                strong_start = None;
+                em_start = None;
+                code_pad = 0.0;
+            }
+            Event::End(TagEnd::TableCell) => {
+                let font = if in_head { head_font } else { row_font };
+                current_row.push(measure_table_cell_widths(
+                    &cell_text,
+                    &spans,
+                    &span_styles,
+                    font,
+                    code_pad,
+                ));
+                in_cell = false;
+            }
+            Event::Start(Tag::Strong) if in_cell => {
+                strong_start = Some(cell_text.len());
+            }
+            Event::End(TagEnd::Strong) if in_cell => {
+                if let Some(start) = strong_start.take()
+                    && cell_text.len() > start
+                {
+                    spans.push(Span::new(start, cell_text.len()).weight(TABLE_STRONG_WEIGHT));
+                }
+            }
+            Event::Start(Tag::Emphasis) if in_cell => {
+                em_start = Some(cell_text.len());
+            }
+            Event::End(TagEnd::Emphasis) if in_cell => {
+                if let Some(start) = em_start.take()
+                    && cell_text.len() > start
+                {
+                    spans.push(Span::new(start, cell_text.len()).italic());
+                }
+            }
+            Event::Text(s) if in_cell => {
+                cell_text.push_str(&s);
+            }
+            Event::Code(s) if in_cell => {
+                let start = cell_text.len();
+                cell_text.push_str(&s);
+                let end = cell_text.len();
+                if end > start {
+                    let font_size = if in_head {
+                        head_font.size
+                    } else {
+                        row_font.size
+                    };
+                    spans.push(
+                        Span::new(start, end)
+                            .size(font_size * TABLE_INLINE_CODE_SCALE)
+                            .weight(TABLE_INLINE_CODE_WEIGHT),
+                    );
+                    span_styles.push(rune::text::SpanStyle::new(start, end).family(Family::Mono));
+                    code_pad += 2.0 * TABLE_INLINE_CODE_PAD;
+                }
+            }
+            Event::SoftBreak | Event::HardBreak if in_cell => {
+                cell_text.push(' ');
+            }
+            _ => {}
+        }
+    }
+
+    if col_count == 0 {
+        return (0.0, DEFAULT_TABLE_MIN_COL);
+    }
+
+    let settled_rows = if streaming && !table_src.ends_with('\n') && body_rows.len() > 1 {
+        &body_rows[..body_rows.len() - 1]
+    } else {
+        &body_rows[..]
+    };
+
+    let mut fit = vec![0.0_f32; col_count];
+    let mut nat = vec![0.0_f32; col_count];
+    for (j, &(min_w, max_w)) in head_cells.iter().enumerate() {
+        fit[j] = fit[j].max(min_w);
+        nat[j] = nat[j].max(max_w);
+    }
+    for row_cells in settled_rows {
+        for (j, &(min_w, max_w)) in row_cells.iter().enumerate() {
+            fit[j] = fit[j].max(min_w);
+            nat[j] = nat[j].max(max_w);
+        }
+    }
+
+    let col_min_cap = fit
+        .iter()
+        .copied()
+        .fold(0.0_f32, f32::max)
+        .max(DEFAULT_TABLE_MIN_COL);
+    let content_floor_sum: f32 = fit
+        .iter()
+        .zip(&nat)
+        .map(|(&min_w, &max_w)| min_w.max(max_w.min(READABLE_COL_CONTENT_FLOOR)))
+        .sum();
+    let min_table_w =
+        (content_floor_sum + (col_count as f32) * (2.0 * TABLE_PAD_X) + TABLE_BORDER_TOTAL).ceil();
+    (min_table_w, col_min_cap)
+}
+
+fn table_scroll_bar_style(k: &Kit, t: &ThemeTokens) -> ScrollBarStyle {
+    ScrollBarStyle::from_kit(k)
+        .horizontal()
+        .always_visible()
+        .width(4.0)
+        .hover_width(6.0)
+        .track_inset(4.0)
+        .thumb(t.border_strong)
+        .thumb_hover(t.text_muted)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn desktop_markdown_chunk(
+fn build_markdown_el(
     k: &Kit,
     t: &ThemeTokens,
-    normalized: String,
+    src: String,
+    style: MarkdownStyle,
     key_prefix: &str,
-    compact: bool,
     streaming: bool,
+    scroll_wide: bool,
+    wrap_anywhere: bool,
     reduce_motion: bool,
     workspace_id: Option<&str>,
     workspace_path: Option<&str>,
     citations: &[CitationSource],
     external_cache: Option<Arc<ImageCache>>,
     hooks: &MarkdownHooks,
+    attach_source_frames: bool,
 ) -> El {
-    let style = markdown_style(k, t, compact, None);
-
     let ws_id_link = workspace_id.map(Rc::<str>::from);
     let ws_path_link = workspace_path.map(Rc::<str>::from);
     let ws_id_img = ws_id_link.clone();
     let ws_path_img = ws_path_link.clone();
     let ws_path_img_decode = ws_path_link.clone();
     let ws_path_code = ws_path_link.clone();
-    let citations_help = if !citations.is_empty() && normalized.contains(CITATION_SCHEME) {
+    let citations_help = if !citations.is_empty() && src.contains(CITATION_SCHEME) {
         citations.to_vec()
     } else {
         Vec::new()
@@ -1455,19 +1760,13 @@ fn desktop_markdown_chunk(
     let chip_hover_fg = t.text_base;
     let accent = t.accent;
 
-    // Ordinary paragraphs have neither a fence nor indentation for a code block.
-    let may_have_source = normalized.contains("```")
-        || normalized.contains("~~~")
-        || normalized.contains("    ")
-        || normalized.contains('\t');
-
     // Rune's Markdown renderer discards a pending or failed picture when it draws the
     // alt text. Retain those handles on this document until it is rebuilt or unmounted.
-    let pending = (external_cache.is_some() && normalized.contains("!["))
-        .then(|| Rc::new(RefCell::new(Vec::new())));
+    let pending =
+        (external_cache.is_some() && src.contains("![")).then(|| Rc::new(RefCell::new(Vec::new())));
     let pending_images = pending.clone();
 
-    let md = Markdown::new(normalized)
+    let md = Markdown::new(src)
         .style(style)
         .streaming(streaming)
         .reveal(if streaming {
@@ -1480,7 +1779,8 @@ fn desktop_markdown_chunk(
             0.0
         })
         .selectable(true)
-        .scroll_wide(true)
+        .scroll_wide(scroll_wide)
+        .wrap_anywhere(wrap_anywhere)
         .code_link(t.accent, move |inline_code| {
             resolve_workspace_code_link(inline_code, ws_path_code.as_deref())
         })
@@ -1588,7 +1888,7 @@ fn desktop_markdown_chunk(
                 Some(tx),
             );
         });
-    let md = if may_have_source {
+    let md = if attach_source_frames {
         let frames = Rc::new(SourceFrames {
             kit: k.clone(),
             tokens: *t,
@@ -1623,6 +1923,185 @@ fn desktop_markdown_chunk(
         return doc.data(pending.take());
     }
     doc
+}
+
+#[allow(clippy::too_many_arguments)]
+fn desktop_markdown_chunk(
+    k: &Kit,
+    t: &ThemeTokens,
+    normalized: String,
+    key_prefix: &str,
+    compact: bool,
+    streaming: bool,
+    reduce_motion: bool,
+    workspace_id: Option<&str>,
+    workspace_path: Option<&str>,
+    citations: &[CitationSource],
+    external_cache: Option<Arc<ImageCache>>,
+    hooks: &MarkdownHooks,
+) -> El {
+    let style = markdown_style(k, t, compact, None);
+    let body_font = markdown_body_font(k, t, compact);
+
+    // Ordinary paragraphs have neither a fence nor indentation for a code block.
+    let may_have_source = normalized.contains("```")
+        || normalized.contains("~~~")
+        || normalized.contains("    ")
+        || normalized.contains('\t');
+
+    if let Some(split) = split_table_segments(&normalized) {
+        let has_ref_def = table_has_ref_def(&normalized);
+        if !has_ref_def && !split.segments.is_empty() {
+            let count = split.segments.len();
+            let render_segment = |idx: usize, seg: TableSegment<'_>, prev_was_table: bool| {
+                let seg_key = format!("{key_prefix}:tbl:{idx}");
+                match seg {
+                    TableSegment::Markdown(md_src) => {
+                        let gap = if idx == 0 {
+                            0.0
+                        } else if prev_was_table {
+                            match leading_heading_level(md_src) {
+                                Some(1) => 28.0,
+                                Some(2) => 24.0,
+                                Some(_) => 20.0,
+                                None if compact => 10.0,
+                                None => 16.0,
+                            }
+                        } else {
+                            segment_gap(idx, Some(md_src), compact)
+                        };
+                        let seg_scroll_wide = !(split.has_nested_table && !may_have_source);
+                        build_markdown_el(
+                            k,
+                            t,
+                            md_src.to_owned(),
+                            style.clone(),
+                            &seg_key,
+                            streaming && idx + 1 == count,
+                            seg_scroll_wide,
+                            !seg_scroll_wide,
+                            reduce_motion,
+                            workspace_id,
+                            workspace_path,
+                            citations,
+                            external_cache.clone(),
+                            hooks,
+                            may_have_source,
+                        )
+                        .mt(gap)
+                    }
+                    TableSegment::Table(table_src) => {
+                        let gap = if idx == 0 {
+                            0.0
+                        } else if compact {
+                            8.0
+                        } else {
+                            12.0
+                        };
+                        let (min_table_w, col_min_cap) = measure_table_widths(
+                            table_src,
+                            body_font,
+                            streaming && idx + 1 == count,
+                        );
+                        let table_style = style
+                            .clone()
+                            .table_shrink(TableShrink::WidestFirst)
+                            .table_min_column(col_min_cap);
+                        let table_el = build_markdown_el(
+                            k,
+                            t,
+                            table_src.to_owned(),
+                            table_style,
+                            &seg_key,
+                            streaming && idx + 1 == count,
+                            false,
+                            false,
+                            reduce_motion,
+                            workspace_id,
+                            workspace_path,
+                            citations,
+                            external_cache.clone(),
+                            hooks,
+                            false,
+                        );
+                        col()
+                            .key(format!("{seg_key}:scroll"))
+                            .w_full()
+                            .min_w(0.0)
+                            .scroll_x()
+                            .scroll_edge_fade(TABLE_EDGE_FADE)
+                            // Avoid `w_full()` (`percent(1.0)`) on the direct child of `scroll_x()`,
+                            // which Rune rewrites to `max_content` in `unwrapped_width`. Using
+                            // `w_frac` keeps the child tied to the viewport width so prose wraps,
+                            // while `min_w(min_table_w)` overflows into horizontal scroll when the
+                            // table is genuinely wider than the viewport.
+                            .child(col().w_frac(0.999999).min_w(min_table_w).child(table_el))
+                            .scroll_bar_styled(table_scroll_bar_style(k, t))
+                            .mt(gap)
+                    }
+                }
+            };
+
+            let mut iter = split.segments.into_iter();
+            if count == 1
+                && let Some(seg) = iter.next()
+            {
+                return render_segment(0, seg, false);
+            }
+
+            let mut stack = col()
+                .key(format!("{key_prefix}:tables"))
+                .w_full()
+                .min_w(0.0);
+            let mut prev_was_table = false;
+            for (idx, seg) in iter.enumerate() {
+                let is_table = matches!(seg, TableSegment::Table(_));
+                stack = stack.child(render_segment(idx, seg, prev_was_table));
+                prev_was_table = is_table;
+            }
+            return stack;
+        }
+
+        // Fallback for nested tables or documents with link reference definitions when no code
+        // blocks require horizontal scrolling.
+        if !may_have_source {
+            return build_markdown_el(
+                k,
+                t,
+                normalized,
+                style,
+                key_prefix,
+                streaming,
+                false,
+                true,
+                reduce_motion,
+                workspace_id,
+                workspace_path,
+                citations,
+                external_cache,
+                hooks,
+                false,
+            );
+        }
+    }
+
+    build_markdown_el(
+        k,
+        t,
+        normalized,
+        style,
+        key_prefix,
+        streaming,
+        true,
+        false,
+        reduce_motion,
+        workspace_id,
+        workspace_path,
+        citations,
+        external_cache,
+        hooks,
+        may_have_source,
+    )
 }
 
 pub(super) fn is_allowed_external_url(raw: &str) -> bool {
@@ -2132,5 +2611,328 @@ mod tests {
             None,
             MarkdownHooks::default(),
         );
+    }
+
+    fn render_table_runtime(doc: &str, width: f32, dark: bool) -> rune::Runtime<(String, bool)> {
+        use rune::{Cx, Env, Runtime};
+        let mut rt = Runtime::new(
+            (doc.to_owned(), dark),
+            |s, _: &mut Cx<(String, bool)>| {
+                let (k, t) = crate::theme::build_kit(s.1, false, false);
+                col().w_full().child(desktop_markdown(
+                    &k,
+                    &t,
+                    &s.0,
+                    "tbl-test",
+                    false,
+                    false,
+                    true,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    MarkdownHooks::default(),
+                ))
+            },
+            (width, 900.0),
+            Env::new(dark, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.016);
+        rt
+    }
+
+    #[test]
+    fn three_column_prose_table_wraps_within_chat_width_without_clipping() {
+        let doc = concat!(
+            "Here is the breakdown:\n\n",
+            "| Layer | Responsibility | What \"Good\" Looks Like |\n",
+            "| :--- | :---: | ---: |\n",
+            "| **Sandbox** | Process and filesystem isolation | Isolated local VM/container with explicit read-only mounts and clear egress controls |\n",
+            "| **Permissions** | Runtime approval boundaries | Least-privilege by construction with concise, human-readable prompts for risky actions |\n",
+            "| **Memory** | Context isolation | Separate working contexts per thread and task so stale notes never pollute active runs |\n",
+            "| **Tools** | External integration | Standardized tool protocol with typed schemas, retries, and clean error reporting |\n",
+            "| **Orchestration** | Multi-agent planning | A coordinator decomposes work cleanly and verifies each subagent result before merging |\n\n",
+            "## Next Steps\n\n",
+            "Keep checking boundaries."
+        );
+
+        for (width, dark) in [(768.0, false), (768.0, true), (520.0, true)] {
+            let rt = render_table_runtime(doc, width, dark);
+            let elements = rt.elements();
+            let table = elements
+                .iter()
+                .find(|e| e.role == "table")
+                .unwrap_or_else(|| panic!("missing table at width={width} dark={dark}"));
+            assert!(
+                table.rect[0] >= -0.5 && table.rect[0] + table.rect[2] <= width + 0.5,
+                "table overflows width={width} dark={dark}: {:?}",
+                table.rect
+            );
+
+            let scroll_vp = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("tbl-test:tbl:1:scroll"))
+                .expect("table scroll viewport");
+            assert_eq!(scroll_vp.scroll_axes, [true, false]);
+            let overflow_x = table.rect[2] - scroll_vp.rect[2];
+            assert!(
+                overflow_x <= 0.5,
+                "3-column prose table should wrap instead of scrolling at width={width} dark={dark}: overflow_x={overflow_x}, table={:?}, vp={:?}",
+                table.rect,
+                scroll_vp.rect
+            );
+
+            let header = elements
+                .iter()
+                .find(|e| e.role == "columnheader" && e.key.as_deref() == Some("c2"))
+                .expect("third column header");
+            let body_cell = elements
+                .iter()
+                .find(|e| {
+                    e.role == "cell" && e.key.as_deref() == Some("c2") && e.rect[1] > header.rect[1]
+                })
+                .expect("third column body cell");
+            assert!(
+                body_cell.rect[0] + body_cell.rect[2] <= width + 0.5,
+                "col 3 clipped at width={width} dark={dark}: {:?}",
+                body_cell.rect
+            );
+            assert!(
+                (body_cell.visible[2] - body_cell.rect[2]).abs() <= 0.5,
+                "col 3 should be fully visible at width={width} dark={dark}: visible={:?} rect={:?}",
+                body_cell.visible,
+                body_cell.rect
+            );
+            assert!(
+                body_cell.rect[3] > header.rect[3] * 1.35,
+                "col 3 prose should wrap across lines at width={width} dark={dark}: body={:?} header={:?}",
+                body_cell.rect,
+                header.rect
+            );
+
+            // Alignment is preserved across header/body cells and heading gap follows the table.
+            let c0_hdr_text = elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some("Layer"))
+                .expect("col 0 header text");
+            let c0_hdr = elements
+                .iter()
+                .find(|e| e.role == "columnheader" && e.key.as_deref() == Some("c0"))
+                .expect("col 0 header");
+            let c1_hdr_text = elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some("Responsibility"))
+                .expect("col 1 header text");
+            let c1_hdr = elements
+                .iter()
+                .find(|e| e.role == "columnheader" && e.key.as_deref() == Some("c1"))
+                .expect("col 1 header");
+            let c2_hdr_text = elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some("What \"Good\" Looks Like"))
+                .expect("col 2 header text");
+            let left_gap = c0_hdr_text.rect[0] - c0_hdr.rect[0];
+            assert!(
+                (left_gap - TABLE_PAD_X).abs() <= 1.0,
+                "left-aligned col 0 should hug left padding: {left_gap}"
+            );
+            let center_left = c1_hdr_text.rect[0] - c1_hdr.rect[0];
+            let center_right =
+                (c1_hdr.rect[0] + c1_hdr.rect[2]) - (c1_hdr_text.rect[0] + c1_hdr_text.rect[2]);
+            assert!(
+                (center_left - center_right).abs() <= 2.0,
+                "center-aligned col 1 should be balanced: left={center_left} right={center_right}"
+            );
+            let right_gap =
+                (header.rect[0] + header.rect[2]) - (c2_hdr_text.rect[0] + c2_hdr_text.rect[2]);
+            assert!(
+                (right_gap - TABLE_PAD_X).abs() <= 1.0,
+                "right-aligned col 2 should hug right padding: {right_gap}"
+            );
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some("Next Steps"))
+            );
+        }
+
+        // Dynamic viewport resize re-wraps without stale fixed width state.
+        let mut rt = render_table_runtime(doc, 768.0, false);
+        rt.set_viewport((480.0, 900.0), 1.0);
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.032);
+        let resized_els = rt.elements();
+        let resized_tbl = resized_els
+            .iter()
+            .find(|e| e.role == "table")
+            .expect("resized table");
+        assert!(
+            resized_tbl.rect[2] <= 480.5,
+            "table re-wraps when viewport shrinks to 480: {:?}",
+            resized_tbl.rect
+        );
+    }
+
+    #[test]
+    fn five_column_prose_table_fits_inside_chat_column_without_clipping() {
+        let doc = concat!(
+            "| Area | Owner | Status | Priority | Summary |\n",
+            "| --- | --- | --- | --- | --- |\n",
+            "| Sandbox | Core | Ready | High | Runs commands in an isolated environment with explicit mounts |\n",
+            "| Tooling | Infra | Active | Medium | Exposes typed schemas and clear diagnostics for each call |\n"
+        );
+        let rt = render_table_runtime(doc, 768.0, true);
+        let els = rt.elements();
+        let tbl = els
+            .iter()
+            .find(|e| e.role == "table")
+            .expect("5-column table");
+        assert!(
+            tbl.rect[2] <= 768.5,
+            "5-column prose table should wrap inside 768px chat column: {:?}",
+            tbl.rect
+        );
+        let last_cell = els
+            .iter()
+            .find(|e| e.role == "cell" && e.key.as_deref() == Some("c4"))
+            .expect("5th column cell");
+        assert!(
+            last_cell.rect[0] + last_cell.rect[2] <= 768.5
+                && (last_cell.visible[2] - last_cell.rect[2]).abs() <= 0.5,
+            "5th column cell should not clip: rect={:?} visible={:?}",
+            last_cell.rect,
+            last_cell.visible
+        );
+    }
+
+    #[test]
+    fn wide_table_and_unbreakable_code_token_scroll_horizontally() {
+        let eight_col = concat!(
+            "| Col One | Col Two | Col Three | Col Four | Col Five | Col Six | Col Seven | Col Eight |\n",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |\n",
+            "| Alpha value | Beta value | Gamma value | Delta value | Epsilon value | Zeta value | Eta value | Theta value |\n"
+        );
+        let rt_wide = render_table_runtime(eight_col, 600.0, true);
+        let wide_els = rt_wide.elements();
+        let wide_vp = wide_els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("tbl-test:tbl:0:scroll"))
+            .expect("wide table scroll viewport");
+        let wide_tbl = wide_els
+            .iter()
+            .find(|e| e.role == "table")
+            .expect("wide table");
+        assert_eq!(wide_vp.scroll_axes, [true, false]);
+        assert!(
+            wide_vp.rect[2] <= 600.5,
+            "viewport stays bounded: {:?}",
+            wide_vp.rect
+        );
+        assert!(
+            wide_tbl.rect[2] > 650.0,
+            "8-column table preserves readable width and overflows viewport: {:?}",
+            wide_tbl.rect
+        );
+        let thumb = wide_els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("thumb"))
+            .expect("horizontal scrollbar thumb");
+        assert!(
+            thumb.rect[2] > 10.0 && thumb.opacity > 0.5,
+            "overflowing wide table shows horizontal scrollbar thumb: rect={:?} opacity={}",
+            thumb.rect,
+            thumb.opacity
+        );
+
+        let long_token = "very_long_namespace::extremely_long_configuration_identifier_without_breaks_1234567890";
+        let code_doc = format!(
+            "| Key | Notes | Symbol |\n| --- | --- | --- |\n| `a` | Short note | `{long_token}` |\n"
+        );
+        let rt_code = render_table_runtime(&code_doc, 480.0, false);
+        let code_els = rt_code.elements();
+        let code_vp = code_els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("tbl-test:tbl:0:scroll"))
+            .expect("code table scroll viewport");
+        let code_tbl = code_els
+            .iter()
+            .find(|e| e.role == "table")
+            .expect("code table");
+        assert_eq!(code_vp.scroll_axes, [true, false]);
+        assert!(
+            code_vp.rect[2] <= 480.5 && code_tbl.rect[2] > 500.0,
+            "unbreakable code token scrolls instead of hard clipping: vp={:?} tbl={:?}",
+            code_vp.rect,
+            code_tbl.rect
+        );
+        let sym_cell = code_els
+            .iter()
+            .find(|e| e.role == "cell" && e.key.as_deref() == Some("c2"))
+            .expect("symbol cell");
+        assert!(
+            sym_cell.rect[2] > 300.0,
+            "symbol column keeps room for the unbreakable token: {:?}",
+            sym_cell.rect
+        );
+    }
+
+    #[test]
+    fn small_table_and_code_block_coexist_cleanly() {
+        let doc = concat!(
+            "| Key | Val |\n",
+            "| --- | --- |\n",
+            "| *mode* | **fast** |\n\n",
+            "```rust\n",
+            "let very_long_line = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";\n",
+            "```\n"
+        );
+        let rt = render_table_runtime(doc, 768.0, false);
+        let els = rt.elements();
+        let tbl = els.iter().find(|e| e.role == "table").expect("small table");
+        assert!(
+            tbl.rect[2] < 300.0,
+            "small table stays compact: {:?}",
+            tbl.rect
+        );
+        let vp = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("tbl-test:tbl:0:scroll"))
+            .expect("small table viewport");
+        assert!(
+            tbl.rect[2] <= vp.rect[2] + 0.5,
+            "small table does not overflow viewport: tbl={:?} vp={:?}",
+            tbl.rect,
+            vp.rect
+        );
+        assert!(
+            els.iter()
+                .any(|e| e.key.as_deref() == Some("tbl-test:tbl:1:code:0:copy")),
+            "fenced code block keeps its copy header beside a split table"
+        );
+    }
+
+    #[test]
+    fn split_table_segments_handles_top_level_and_nested_tables() {
+        let nested = "- Item\n\n  | A | B |\n  | --- | --- |\n  | 1 | 2 |\n";
+        let split_nested = split_table_segments(nested).expect("nested table detected");
+        assert!(split_nested.has_nested_table);
+        assert!(split_nested.segments.is_empty());
+
+        let doc = "Intro\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nOutro";
+        let split = split_table_segments(doc).expect("top-level table detected");
+        assert!(!split.has_nested_table);
+        assert_eq!(split.segments.len(), 3);
+        assert_eq!(split.segments[0], TableSegment::Markdown("Intro"));
+        assert_eq!(
+            split.segments[1],
+            TableSegment::Table("| A | B |\n| --- | --- |\n| 1 | 2 |")
+        );
+        assert_eq!(split.segments[2], TableSegment::Markdown("Outro"));
+
+        let fenced = "```md\n| not | a | table |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n```";
+        assert!(split_table_segments(fenced).is_none());
     }
 }

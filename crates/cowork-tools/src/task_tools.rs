@@ -1,6 +1,9 @@
 //! Built-in Task Mode tools: `createTask`, `taskUpdate`, and `reviewTask`.
 //!
 //! Mirrors `src/tools/createTask.ts`, `src/tools/taskUpdate.ts`, and `src/tools/taskReview.ts`.
+//!
+//! **Deprecated:** Durable Task mode is deprecated and off by default. Do not build new
+//! features on top of these tools.
 
 use std::sync::OnceLock;
 

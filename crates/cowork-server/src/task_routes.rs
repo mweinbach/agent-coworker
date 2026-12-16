@@ -1,6 +1,10 @@
 //! Task Mode JSON-RPC routes (`task/*`, 26 methods), `WorkspaceTaskSubscribers`,
 //! `ServerTaskToolBridge`, `ServerTaskThreadFactory`, `ServerTaskContinuationDispatcher`,
 //! and `ServerTaskThreadQuiescer`.
+//!
+//! **Deprecated:** Durable Task mode is deprecated and off by default. Do not build new
+//! features on top of `task/*` routes; keep existing behavior working for opt-in users and
+//! existing databases until removal.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

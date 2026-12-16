@@ -105,11 +105,11 @@ The session runtime path does not currently enforce raw-loop strict validation s
 
 The native desktop app resolves the switches in **Settings → Desktop → Optional features** in `crates/cowork-desktop/src/state.rs`. The UI and native worker use the same resolver. For each of these three switches, an explicit environment value wins over the saved desktop preference, followed by the default of off. This applies to packaged and development builds. Use `1` to enable a feature or `0` to disable it.
 
-| Switch | Environment variable | Effect |
-| --- | --- | --- |
-| Tasks | `COWORK_ENABLE_TASKS` | Enables the Tasks sidebar and workspace server support for the task coordinator, `task/*` routes, and `createTask`. The desktop passes the setting when starting a workspace server. Restart Cowork after changing it for open workspaces. |
-| Canvas | `COWORK_ENABLE_CANVAS` | Opens supported Markdown, text, and source files in an editable pane beside chat. |
-| Remote access | `COWORK_ENABLE_REMOTE_ACCESS` | Makes the [phone pairing page](../mobile-remote-access.md) available. A separate action on that page starts the listener. |
+| Switch             | Environment variable          | Effect                                                                                                                                                                                                                                                                    |
+| ------------------ | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tasks (Deprecated) | `COWORK_ENABLE_TASKS`         | Deprecated and off by default. Enables the Tasks sidebar and workspace server support for the task coordinator, `task/*` routes, and `createTask`. The desktop passes the setting when starting a workspace server. Restart Cowork after changing it for open workspaces. |
+| Canvas             | `COWORK_ENABLE_CANVAS`        | Opens supported Markdown, text, and source files in an editable pane beside chat.                                                                                                                                                                                         |
+| Remote access      | `COWORK_ENABLE_REMOTE_ACCESS` | Makes the [phone pairing page](../mobile-remote-access.md) available. A separate action on that page starts the listener.                                                                                                                                                 |
 
 Other saved developer flag overrides apply only in development. The standalone server resolves its own flags in `crates/cowork-config/src/feature_flags.rs`. It reads environment overrides and skips local developer overrides when `COWORK_IS_PACKAGED=true`.
 

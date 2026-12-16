@@ -4,6 +4,9 @@
 //! independent reviewer verification, and terminal `quiesceTaskThreads`.
 //!
 //! Mirrors `src/server/tasks/TaskCoordinator.ts` and `src/server/tasks/TaskArtifacts.ts`.
+//!
+//! **Deprecated:** Durable Task mode is deprecated and off by default. Do not build new
+//! features on top of this module.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;

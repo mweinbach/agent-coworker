@@ -433,8 +433,8 @@ Both `turn/start` and `turn/steer` accept an optional `references` array so clie
 }
 ```
 
-- A **`skill`** reference is a *hard force*: the server loads the skill's `SKILL.md` body and appends it to the model-facing user/steer message as plain text. The user's visible message stays unchanged, and no synthetic tool-call or tool-result history is fabricated.
-- A **`plugin`** reference is *soft awareness*: it is resolved against the plugin catalog and rendered into a turn-scoped `## Referenced Plugins` system block listing the plugin's bundled skills, biasing the model toward them without force-loading any.
+- A **`skill`** reference is a _hard force_: the server loads the skill's `SKILL.md` body and appends it to the model-facing user/steer message as plain text. The user's visible message stays unchanged, and no synthetic tool-call or tool-result history is fabricated.
+- A **`plugin`** reference is _soft awareness_: it is resolved against the plugin catalog and rendered into a turn-scoped `## Referenced Plugins` system block listing the plugin's bundled skills, biasing the model toward them without force-loading any.
 
 The array is capped at 32 entries. Names that no longer resolve to an enabled skill / installed plugin at send time are skipped (the turn proceeds). Skill names take precedence over plugin names when a name matches both. The client derives `references` from the composer text against the live skill/plugin catalog; the typed text is sent unchanged as the user message.
 
@@ -758,7 +758,7 @@ Use `cowork/workspace/office/open` with `{ cwd?, path }` to read an editable Wor
 Each block has an opaque revision-specific `id`, a zero-based `page`, a `label`, `text`, `bold`, `italic`, `underline`, and optional `style` and `ranges`. A slide text box may also include a normalized `rect` with `x`, `y`, `width` and `height`. For example, a client can open a file with the following request.
 
 ```json
-{"id":"read-1","method":"cowork/workspace/office/open","params":{"path":"Review.docx"}}
+{ "id": "read-1", "method": "cowork/workspace/office/open", "params": { "path": "Review.docx" } }
 ```
 
 Send `cowork/workspace/office/save` with `{ cwd?, path, expectedFileVersion, changes, slideOrder?, saveAs? }`. Pass the previous `version` unchanged as `expectedFileVersion`. Each change identifies one block by `id` and may set `text`, `bold`, `italic`, `underline`, a Word paragraph `style` (`Normal`, `Title`, `Heading1`, or `Heading2`), and `ranges`. Ranges set bold, italic or underline within a half-open interval `[start, end)` in UTF-8 bytes of the updated text. They must be sorted, disjoint and on character boundaries. To reorder slides, pass a permutation of the original slide indices as `slideOrder`. For example, `[1, 0]` swaps the two slides in a two-slide deck. Each save accepts up to 50,000 block changes and 10,000 slide indices.
@@ -797,15 +797,18 @@ OpenAI native connectors are workspace-scoped ChatGPT apps owned by `codex app-s
 
 Cowork no longer injects a direct streamable HTTP MCP server at the ChatGPT Codex apps endpoint. Connector execution, connector discovery, and app enablement are delegated to `codex app-server`.
 
-### Task mode JSON-RPC methods
+### Task mode JSON-RPC methods (Deprecated)
 
-> **Feature flag.** The entire durable Tasks surface — every `task/*` method below and the model's
-> `createTask` tool — is gated behind the `tasks` feature flag, which defaults **off**. When disabled,
-> `task/*` methods are not registered and the router returns `methodNotFound` (`-32601`), and `createTask`
-> is absent from the tool set. Enable it in development via the `COWORK_ENABLE_TASKS=1` env var (the
-> desktop app passes this to its sidecar server when the dev-only `tasks` flag is toggled on). Packaged
-> production builds ignore locally flipped flag overrides and resolve every flag to its build-time
-> default, so a flag flipped in development never leaks into a production build.
+> **Deprecated.** Durable Task mode (`task/*` and the model's `createTask`, `taskUpdate`, and
+> `reviewTask` tools) is deprecated and off by default. Do not build new features on top of this
+> surface; it remains documented for compatibility with opt-in users and existing databases.
+>
+> **Feature flag.** When disabled, `task/*` methods are not registered and the router returns
+> `methodNotFound` (`-32601`), and `createTask` is absent from the tool set. In the native desktop
+> app, users can toggle `tasks` in **Settings → Desktop → Optional features** (in both development
+> and packaged builds) unless overridden by `COWORK_ENABLE_TASKS` (`1` or `0`), which wins over the
+> saved preference. The standalone server resolves `COWORK_ENABLE_TASKS` and skips local developer
+> overrides when `COWORK_IS_PACKAGED=true`.
 
 Task mode is an explicit, project-scoped work mode alongside standard chat. Creating a task creates a dedicated root session, but task-owned sessions are omitted from `thread/list` and workspace chat bootstrap results. Clients discover and open them through `task/*`; they may still use `thread/read`, `thread/resume`, and `turn/*` after obtaining a task thread's `sessionId` from the task record. Task-owned sessions must be preserved by clients outside ordinary chat-list reconciliation. Once a task reaches `completed`, `failed`, or `cancelled`, its task threads reject `turn/start` and `turn/steer` with `task_locked` until an explicit lifecycle operation (`task/reopen` or `task/retry`) moves it back into active work. That terminal rejection is server-authoritative and returned as a JSON-RPC error with code `-32600` plus `error.data: { "category": "task_locked", "source": "session", "lockKind": "terminal_task_thread", "taskId": string, "taskStatus": "completed" | "cancelled" | "failed" }`; clients should render the task read-only and offer only the matching lifecycle action. The model can create the same object with its one-shot `createTask` tool after collecting a complete brief. Successful chat promotion links the source session, locks that source chat until the task reaches `completed`, `failed`, or `cancelled`, and emits `task/created` so clients can switch to the task workspace. Active source-chat lock rejections use `error.data: { "category": "task_locked", "source": "session", "lockKind": "active_source_chat", "taskId": string, "taskStatus": TaskStatus, "taskTitle": string }`; clients should navigate to/open the active task instead of offering terminal Reopen/Retry actions.
 
@@ -920,7 +923,7 @@ runtime state are evaluated together.
 
 Task preflight runs the same checks as chat — a task turn executes through the same provider, model,
 and runtime — and adds no task-only check id. It differs in one place: `project_access` applies the
-same authorization `task/create` applies, so a `cwd` that is not an authorized *project* workspace
+same authorization `task/create` applies, so a `cwd` that is not an authorized _project_ workspace
 (a one-off quick chat workspace, for example) is reported as `blocked` here instead of failing at
 `task/create`. Pass the same `provider`/`model` you intend to pass to `task/create`; omit both when
 you intend to let the server defaults apply.
@@ -1034,16 +1037,16 @@ Ask/approval prompts still arrive as server requests, but the harness also emits
 
 ### JSON-RPC error codes
 
-| Code | Name | Meaning |
-| --- | --- | --- |
-| `-32700` | `parseError` | Malformed JSON frame |
-| `-32600` | `invalidRequest` | Message is not a valid JSON-RPC-lite envelope |
-| `-32601` | `methodNotFound` | No handler registered for the requested method |
-| `-32602` | `invalidParams` | Missing or invalid parameters for the method |
-| `-32603` | `internalError` | Unexpected server-side error while handling the request |
-| `-32001` | `serverOverloaded` | Bounded-queue overload; retryable with backoff (see below) |
-| `-32002` | `notInitialized` | Request arrived before the `initialize`/`initialized` handshake completed |
-| `-32003` | `alreadyInitialized` | A second `initialize` was received on an already-initialized connection |
+| Code     | Name                 | Meaning                                                                   |
+| -------- | -------------------- | ------------------------------------------------------------------------- |
+| `-32700` | `parseError`         | Malformed JSON frame                                                      |
+| `-32600` | `invalidRequest`     | Message is not a valid JSON-RPC-lite envelope                             |
+| `-32601` | `methodNotFound`     | No handler registered for the requested method                            |
+| `-32602` | `invalidParams`      | Missing or invalid parameters for the method                              |
+| `-32603` | `internalError`      | Unexpected server-side error while handling the request                   |
+| `-32001` | `serverOverloaded`   | Bounded-queue overload; retryable with backoff (see below)                |
+| `-32002` | `notInitialized`     | Request arrived before the `initialize`/`initialized` handshake completed |
+| `-32003` | `alreadyInitialized` | A second `initialize` was received on an already-initialized connection   |
 
 Terminal task-thread `turn/start` and `turn/steer` rejections use `-32600` with structured
 `error.data` `{ "category": "task_locked", "source": "session", "lockKind": "terminal_task_thread",
@@ -1102,9 +1105,11 @@ The remainder of this document describes the JSON-RPC method and notification pa
 ## Protocol v7 Notes
 
 Changes in `7.51`:
+
 - `cowork/workspace/office/open` and `cowork/workspace/office/save` add versioned DOCX and PPTX editing and non-overwriting Save As.
 
 Changes in `7.50`:
+
 - Threads add project membership, custom sections, and a persistent manual unread marker.
   `thread/project/set`, `thread/unread/set`, `thread/section/set`, `thread/section/upsert`,
   and `thread/section/delete` are registered; project moves never change tool execution cwd.
@@ -1112,6 +1117,7 @@ Changes in `7.50`:
   project's ordered `sections` and thread organization metadata.
 
 Changes in `7.49`:
+
 - `ping` and the legacy `cowork/mcp/list` alias are now registered methods. `ping` takes no
   params and returns `{}`.
 - The `harnessContext` notification was removed from the notification list; it was declared
@@ -1130,6 +1136,7 @@ Changes in `7.49`:
   25MB inline-attachment and 100MB upload budgets after base64 encoding.
 
 Changes in `7.48`:
+
 - `cowork/provider/runtime/status` for `antigravity-acp` reports `source: "system"` when a
   compatible installed `agy` (>= 1.5.0) is used, and `pinnedVersion` is the Antigravity CLI
   release pinned in this build. Managed installs take that release's version, archive URL, and
@@ -1143,6 +1150,7 @@ Changes in `7.48`:
   Cowork runs `agy` with an isolated `--gemini-dir`.
 
 Changes in `7.47`:
+
 - `turn/steer` now claims `clientMessageId` with an exact payload fingerprint and returns a stable
   `steerRequestId`; exact response-loss retries replay the original acceptance without duplicating
   guidance.
@@ -1150,15 +1158,18 @@ Changes in `7.47`:
   error. A drop releases the provisional claim so the exact client submission remains retryable.
 
 Changes in `7.46`:
+
 - Added negotiated `toolRetryLineage` support. Opted-in clients may send exact failed projected
   tool item IDs in `turn/start.retry`; confirmed replacements carry additive `retryOf` lineage
   through live notifications and persisted snapshots. Legacy clients retain the prior strict wire
   shape.
 
 Changes in `7.45`:
+
 - Added `thread/fork` for creating seeded thread forks, optionally in managed git worktrees under `~/.cowork/worktrees`. Forking requires both the `turns` and `conversations` permissions on the mobile H3 transport.
 
 Changes in `7.44`:
+
 - Added `thread/pinned/set` and `thread/archived/set` for server-persisted thread metadata. Metadata setters require both the `turns` and `conversations` permissions on the mobile H3 transport and return thread summaries with optional `pinned`, `pinnedAt`, `archived`, and `archivedAt` fields.
 
 Changes in `7.43`:
@@ -1569,13 +1580,13 @@ models expose Cowork's hardcoded model-aware tiers, where `dynamic` means no exp
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `id` | `string` | Method identifier (e.g. `"api_key"`, `"oauth_cli"`, `"exa_api_key"`) |
-| `type` | `"api" \| "oauth"` | Auth method category |
-| `label` | `string` | Human-readable label |
-| `oauthMode` | `"auto" \| "code"` | Optional. Only present for OAuth methods |
-| `fields` | `Array<{ id, label, kind, required?, secret?, placeholder? }>?` | Optional structured credential fields for non-OAuth methods |
+| Field       | Type                                                            | Description                                                          |
+| ----------- | --------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `id`        | `string`                                                        | Method identifier (e.g. `"api_key"`, `"oauth_cli"`, `"exa_api_key"`) |
+| `type`      | `"api" \| "oauth"`                                              | Auth method category                                                 |
+| `label`     | `string`                                                        | Human-readable label                                                 |
+| `oauthMode` | `"auto" \| "code"`                                              | Optional. Only present for OAuth methods                             |
+| `fields`    | `Array<{ id, label, kind, required?, secret?, placeholder? }>?` | Optional structured credential fields for non-OAuth methods          |
 
 ### ProviderAuthChallenge
 
@@ -1588,12 +1599,12 @@ models expose Cowork's hardcoded model-aware tiers, where `dynamic` means no exp
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `method` | `"auto" \| "code"` | Whether the flow completes automatically or requires a code |
-| `instructions` | `string` | Human-readable instructions |
-| `url` | `string?` | Optional OAuth URL |
-| `command` | `string?` | Optional CLI command |
+| Field          | Type               | Description                                                 |
+| -------------- | ------------------ | ----------------------------------------------------------- |
+| `method`       | `"auto" \| "code"` | Whether the flow completes automatically or requires a code |
+| `instructions` | `string`           | Human-readable instructions                                 |
+| `url`          | `string?`          | Optional OAuth URL                                          |
+| `command`      | `string?`          | Optional CLI command                                        |
 
 ### ProviderStatus
 
@@ -1629,20 +1640,20 @@ models expose Cowork's hardcoded model-aware tiers, where `dynamic` means no exp
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `provider` | `ProviderName` | Provider identifier |
-| `authorized` | `boolean` | Whether the provider is immediately usable. For local providers like LM Studio this can be `true` based on reachability rather than stored auth |
-| `verified` | `boolean` | Whether credentials have been verified working |
-| `mode` | `"missing" \| "error" \| "api_key" \| "oauth" \| "oauth_pending" \| "local" \| "credentials"` | Current auth/connection mode |
-| `account` | `{ email?: string, name?: string } \| null` | Account info if available |
-| `message` | `string` | Human-readable status message |
-| `checkedAt` | `string` | ISO 8601 timestamp of last check |
-| `methodId` | `string?` | Optional active auth/config method identifier |
-| `savedApiKeyMasks` | `Record<string, string>?` | Optional masked key values keyed by method id. Never includes raw secrets |
-| `savedFieldMasks` | `Record<string, string>?` | Optional masked saved structured credential values keyed by field id |
-| `usage` | `{ planType?: string, accountId?: string, email?: string, rateLimits: ProviderRateLimitSnapshot[] }?` | Optional backend usage snapshot data, currently populated for Codex app-server account verification |
-| `tokenRecoverable` | `boolean?` | When `authorized` is `false`, indicates the token is expired but a refresh token exists. Clients should avoid persisting a "not connected" state when this is `true`, since the next refresh attempt may succeed |
+| Field              | Type                                                                                                  | Description                                                                                                                                                                                                      |
+| ------------------ | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `provider`         | `ProviderName`                                                                                        | Provider identifier                                                                                                                                                                                              |
+| `authorized`       | `boolean`                                                                                             | Whether the provider is immediately usable. For local providers like LM Studio this can be `true` based on reachability rather than stored auth                                                                  |
+| `verified`         | `boolean`                                                                                             | Whether credentials have been verified working                                                                                                                                                                   |
+| `mode`             | `"missing" \| "error" \| "api_key" \| "oauth" \| "oauth_pending" \| "local" \| "credentials"`         | Current auth/connection mode                                                                                                                                                                                     |
+| `account`          | `{ email?: string, name?: string } \| null`                                                           | Account info if available                                                                                                                                                                                        |
+| `message`          | `string`                                                                                              | Human-readable status message                                                                                                                                                                                    |
+| `checkedAt`        | `string`                                                                                              | ISO 8601 timestamp of last check                                                                                                                                                                                 |
+| `methodId`         | `string?`                                                                                             | Optional active auth/config method identifier                                                                                                                                                                    |
+| `savedApiKeyMasks` | `Record<string, string>?`                                                                             | Optional masked key values keyed by method id. Never includes raw secrets                                                                                                                                        |
+| `savedFieldMasks`  | `Record<string, string>?`                                                                             | Optional masked saved structured credential values keyed by field id                                                                                                                                             |
+| `usage`            | `{ planType?: string, accountId?: string, email?: string, rateLimits: ProviderRateLimitSnapshot[] }?` | Optional backend usage snapshot data, currently populated for Codex app-server account verification                                                                                                              |
+| `tokenRecoverable` | `boolean?`                                                                                            | When `authorized` is `false`, indicates the token is expired but a refresh token exists. Clients should avoid persisting a "not connected" state when this is `true`, since the next refresh attempt may succeed |
 
 ### TodoItem
 
@@ -1654,11 +1665,11 @@ models expose Cowork's hardcoded model-aware tiers, where `dynamic` means no exp
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `content` | `string` | Todo text |
-| `status` | `"pending" \| "in_progress" \| "completed"` | Current status |
-| `activeForm` | `string` | Present-continuous description shown during progress |
+| Field        | Type                                        | Description                                          |
+| ------------ | ------------------------------------------- | ---------------------------------------------------- |
+| `content`    | `string`                                    | Todo text                                            |
+| `status`     | `"pending" \| "in_progress" \| "completed"` | Current status                                       |
+| `activeForm` | `string`                                    | Present-continuous description shown during progress |
 
 ### CommandInfo
 
@@ -1671,12 +1682,12 @@ models expose Cowork's hardcoded model-aware tiers, where `dynamic` means no exp
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `name` | `string` | Command name |
-| `description` | `string?` | Optional description |
-| `source` | `"command" \| "mcp" \| "skill"` | Where the command comes from |
-| `hints` | `string[]` | Trigger hints (e.g. slash command aliases) |
+| Field         | Type                            | Description                                |
+| ------------- | ------------------------------- | ------------------------------------------ |
+| `name`        | `string`                        | Command name                               |
+| `description` | `string?`                       | Optional description                       |
+| `source`      | `"command" \| "mcp" \| "skill"` | Where the command comes from               |
+| `hints`       | `string[]`                      | Trigger hints (e.g. slash command aliases) |
 
 ### SkillEntry
 
@@ -1699,15 +1710,15 @@ models expose Cowork's hardcoded model-aware tiers, where `dynamic` means no exp
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `name` | `string` | Skill name |
-| `path` | `string` | Filesystem path to SKILL.md |
-| `source` | `"project" \| "user" \| "global" \| "built-in"` | Skill source tier |
-| `enabled` | `boolean` | Whether the skill is active |
-| `triggers` | `string[]` | Trigger patterns |
-| `description` | `string` | Skill description |
-| `interface` | `object?` | Optional UI metadata: `displayName?`, `shortDescription?`, `iconSmall?`, `iconLarge?`, `defaultPrompt?`, `agents?` |
+| Field         | Type                                            | Description                                                                                                        |
+| ------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `name`        | `string`                                        | Skill name                                                                                                         |
+| `path`        | `string`                                        | Filesystem path to SKILL.md                                                                                        |
+| `source`      | `"project" \| "user" \| "global" \| "built-in"` | Skill source tier                                                                                                  |
+| `enabled`     | `boolean`                                       | Whether the skill is active                                                                                        |
+| `triggers`    | `string[]`                                      | Trigger patterns                                                                                                   |
+| `description` | `string`                                        | Skill description                                                                                                  |
+| `interface`   | `object?`                                       | Optional UI metadata: `displayName?`, `shortDescription?`, `iconSmall?`, `iconLarge?`, `defaultPrompt?`, `agents?` |
 
 ### SkillInstallationEntry
 
@@ -1748,7 +1759,13 @@ Represents one concrete installed copy on disk. Unlike `SkillEntry`, this does *
 ```json
 {
   "scopes": [
-    { "scope": "project", "skillsDir": "/workspace/.cowork/skills", "disabledSkillsDir": "/workspace/.cowork/disabled-skills", "writable": true, "readable": true }
+    {
+      "scope": "project",
+      "skillsDir": "/workspace/.cowork/skills",
+      "disabledSkillsDir": "/workspace/.cowork/disabled-skills",
+      "writable": true,
+      "readable": true
+    }
   ],
   "effectiveSkills": ["...SkillInstallationEntry"],
   "installations": ["...SkillInstallationEntry"]
@@ -1764,7 +1781,12 @@ Contains both:
 
 ```json
 {
-  "source": { "kind": "github_repo", "raw": "example/skills", "displaySource": "https://github.com/example/skills", "repo": "example/skills" },
+  "source": {
+    "kind": "github_repo",
+    "raw": "example/skills",
+    "displaySource": "https://github.com/example/skills",
+    "repo": "example/skills"
+  },
   "targetScope": "project",
   "candidates": [
     {
@@ -1824,14 +1846,14 @@ Represents whether a managed plugin can be refreshed from its recorded install s
 }
 ```
 
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `runId` | `string` | Yes | Non-empty run identifier |
-| `taskId` | `string` | No | Optional task identifier |
-| `objective` | `string` | Yes | Non-empty objective text |
-| `acceptanceCriteria` | `string[]` | Yes | Array of strings (can be empty) |
-| `constraints` | `string[]` | Yes | Array of strings (can be empty) |
-| `metadata` | `Record<string, string>` | No | Optional key-value metadata (all values must be strings) |
+| Field                | Type                     | Required | Description                                              |
+| -------------------- | ------------------------ | -------- | -------------------------------------------------------- |
+| `runId`              | `string`                 | Yes      | Non-empty run identifier                                 |
+| `taskId`             | `string`                 | No       | Optional task identifier                                 |
+| `objective`          | `string`                 | Yes      | Non-empty objective text                                 |
+| `acceptanceCriteria` | `string[]`               | Yes      | Array of strings (can be empty)                          |
+| `constraints`        | `string[]`               | Yes      | Array of strings (can be empty)                          |
+| `metadata`           | `Record<string, string>` | No       | Optional key-value metadata (all values must be strings) |
 
 ### SessionBackupPublicState
 
@@ -1859,27 +1881,27 @@ Backups are opt-in. In git workspaces, clients and agents should prefer git-nati
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `status` | `"initializing" \| "ready" \| "disabled" \| "failed"` | Backup system status |
-| `sessionId` | `string` | Session identifier |
-| `workingDirectory` | `string` | Project working directory |
-| `backupDirectory` | `string \| null` | Backup storage path |
-| `createdAt` | `string` | ISO 8601 timestamp |
-| `originalSnapshot` | `{ kind: "pending" \| "directory" \| "tar_gz" }` | Original state snapshot info |
-| `checkpoints` | `SessionBackupPublicCheckpoint[]` | List of checkpoints (see below) |
-| `failureReason` | `string?` | Present when `status` is `"failed"` |
+| Field              | Type                                                  | Description                         |
+| ------------------ | ----------------------------------------------------- | ----------------------------------- |
+| `status`           | `"initializing" \| "ready" \| "disabled" \| "failed"` | Backup system status                |
+| `sessionId`        | `string`                                              | Session identifier                  |
+| `workingDirectory` | `string`                                              | Project working directory           |
+| `backupDirectory`  | `string \| null`                                      | Backup storage path                 |
+| `createdAt`        | `string`                                              | ISO 8601 timestamp                  |
+| `originalSnapshot` | `{ kind: "pending" \| "directory" \| "tar_gz" }`      | Original state snapshot info        |
+| `checkpoints`      | `SessionBackupPublicCheckpoint[]`                     | List of checkpoints (see below)     |
+| `failureReason`    | `string?`                                             | Present when `status` is `"failed"` |
 
 **SessionBackupPublicCheckpoint:**
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `id` | `string` | Checkpoint identifier (e.g. `"cp-0001"`) |
-| `index` | `number` | Sequential index |
-| `createdAt` | `string` | ISO 8601 timestamp |
-| `trigger` | `"initial" \| "auto" \| "manual"` | What triggered this checkpoint |
-| `changed` | `boolean` | Whether files changed since last checkpoint |
-| `patchBytes` | `number` | Size of the patch data |
+| Field        | Type                              | Description                                 |
+| ------------ | --------------------------------- | ------------------------------------------- |
+| `id`         | `string`                          | Checkpoint identifier (e.g. `"cp-0001"`)    |
+| `index`      | `number`                          | Sequential index                            |
+| `createdAt`  | `string`                          | ISO 8601 timestamp                          |
+| `trigger`    | `"initial" \| "auto" \| "manual"` | What triggered this checkpoint              |
+| `changed`    | `boolean`                         | Whether files changed since last checkpoint |
+| `patchBytes` | `number`                          | Size of the patch data                      |
 
 ### WorkspaceBackupPublicEntry
 
@@ -1904,25 +1926,25 @@ Backups are opt-in. In git workspaces, clients and agents should prefer git-nati
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `targetSessionId` | `string` | Session identifier that owns the backup directory |
-| `title` | `string \| null` | Session title when the session record still exists |
-| `provider` | `string \| null` | Session provider when known |
-| `model` | `string \| null` | Session model when known |
-| `lifecycle` | `"active" \| "closed" \| "deleted"` | Session lifecycle as seen by the admin/control layer |
-| `status` | `"initializing" \| "ready" \| "disabled" \| "failed"` | Backup health status |
-| `workingDirectory` | `string` | Workspace path this backup belongs to |
-| `backupDirectory` | `string \| null` | Backup storage directory |
-| `originalSnapshotKind` | `"pending" \| "directory" \| "tar_gz"` | Original snapshot storage kind |
-| `originalSnapshotBytes` | `number \| null` | Bytes used by the original snapshot |
-| `checkpointBytesTotal` | `number \| null` | Bytes used by checkpoint snapshots (deduplicated by snapshot artifact) |
-| `totalBytes` | `number \| null` | Total bytes used by this backup directory |
-| `checkpoints` | `SessionBackupPublicCheckpoint[]` | Checkpoint list using the same shape as `SessionBackupPublicState` |
-| `createdAt` | `string` | ISO 8601 timestamp |
-| `updatedAt` | `string` | Latest relevant timestamp for sorting/display |
-| `closedAt` | `string?` | Present when the backup metadata was closed |
-| `failureReason` | `string?` | Present when `status` is `"failed"` |
+| Field                   | Type                                                  | Description                                                            |
+| ----------------------- | ----------------------------------------------------- | ---------------------------------------------------------------------- |
+| `targetSessionId`       | `string`                                              | Session identifier that owns the backup directory                      |
+| `title`                 | `string \| null`                                      | Session title when the session record still exists                     |
+| `provider`              | `string \| null`                                      | Session provider when known                                            |
+| `model`                 | `string \| null`                                      | Session model when known                                               |
+| `lifecycle`             | `"active" \| "closed" \| "deleted"`                   | Session lifecycle as seen by the admin/control layer                   |
+| `status`                | `"initializing" \| "ready" \| "disabled" \| "failed"` | Backup health status                                                   |
+| `workingDirectory`      | `string`                                              | Workspace path this backup belongs to                                  |
+| `backupDirectory`       | `string \| null`                                      | Backup storage directory                                               |
+| `originalSnapshotKind`  | `"pending" \| "directory" \| "tar_gz"`                | Original snapshot storage kind                                         |
+| `originalSnapshotBytes` | `number \| null`                                      | Bytes used by the original snapshot                                    |
+| `checkpointBytesTotal`  | `number \| null`                                      | Bytes used by checkpoint snapshots (deduplicated by snapshot artifact) |
+| `totalBytes`            | `number \| null`                                      | Total bytes used by this backup directory                              |
+| `checkpoints`           | `SessionBackupPublicCheckpoint[]`                     | Checkpoint list using the same shape as `SessionBackupPublicState`     |
+| `createdAt`             | `string`                                              | ISO 8601 timestamp                                                     |
+| `updatedAt`             | `string`                                              | Latest relevant timestamp for sorting/display                          |
+| `closedAt`              | `string?`                                             | Present when the backup metadata was closed                            |
+| `failureReason`         | `string?`                                             | Present when `status` is `"failed"`                                    |
 
 ### WorkspaceBackupDeltaPreview
 
@@ -1948,23 +1970,23 @@ Backups are opt-in. In git workspaces, clients and agents should prefer git-nati
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `targetSessionId` | `string` | Session identifier that owns the backup directory |
-| `checkpointId` | `string` | Selected checkpoint identifier |
-| `baselineLabel` | `string` | Human-readable baseline for the comparison (`Original snapshot` or the prior checkpoint ID) |
-| `currentLabel` | `string` | Human-readable label for the selected checkpoint |
-| `counts` | `{ added: number; modified: number; deleted: number }` | Aggregate file-change counts for the full delta |
-| `files` | `WorkspaceBackupDeltaFile[]` | Changed-file preview list |
-| `truncated` | `boolean` | Whether the file list was capped even though the counts reflect the full delta |
+| Field             | Type                                                   | Description                                                                                 |
+| ----------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
+| `targetSessionId` | `string`                                               | Session identifier that owns the backup directory                                           |
+| `checkpointId`    | `string`                                               | Selected checkpoint identifier                                                              |
+| `baselineLabel`   | `string`                                               | Human-readable baseline for the comparison (`Original snapshot` or the prior checkpoint ID) |
+| `currentLabel`    | `string`                                               | Human-readable label for the selected checkpoint                                            |
+| `counts`          | `{ added: number; modified: number; deleted: number }` | Aggregate file-change counts for the full delta                                             |
+| `files`           | `WorkspaceBackupDeltaFile[]`                           | Changed-file preview list                                                                   |
+| `truncated`       | `boolean`                                              | Whether the file list was capped even though the counts reflect the full delta              |
 
 ### WorkspaceBackupDeltaFile
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `path` | `string` | Workspace-relative path for the changed entry |
-| `change` | `"added" \| "modified" \| "deleted"` | Change classification |
-| `kind` | `"file" \| "directory" \| "symlink"` | Filesystem entry kind |
+| Field    | Type                                 | Description                                   |
+| -------- | ------------------------------------ | --------------------------------------------- |
+| `path`   | `string`                             | Workspace-relative path for the changed entry |
+| `change` | `"added" \| "modified" \| "deleted"` | Change classification                         |
+| `kind`   | `"file" \| "directory" \| "symlink"` | Filesystem entry kind                         |
 
 ### ApprovalRiskCode
 
@@ -2030,24 +2052,24 @@ the specific blocked capability widened.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `sessionId` | `string` | Session identifier |
-| `totalTurns` | `number` | Total number of recorded turns |
-| `totalPromptTokens` | `number` | Cumulative prompt/input tokens, including cached input when reported by the provider |
-| `totalCompletionTokens` | `number` | Cumulative completion/output tokens. For reasoning models, this is the billable output bucket and can include reasoning tokens |
-| `totalCachedPromptTokens` | `number?` | Cumulative cache-read/cached prompt tokens. Cache-read tokens are a subset of `totalPromptTokens`, not additional tokens |
-| `totalCacheWritePromptTokens` | `number?` | Cumulative cache-write/cache-creation prompt tokens when the provider exposes them. Cache-write tokens are a subset of `totalPromptTokens`, not additional tokens |
-| `totalReasoningOutputTokens` | `number?` | Cumulative reasoning output tokens. Reasoning tokens are tracked as a subset/breakdown of output tokens unless a provider documents a separate billing bucket |
-| `totalTokens` | `number` | Cumulative total tokens |
-| `estimatedTotalCostUsd` | `number \| null` | Cumulative estimated cost in USD |
-| `costBreakdown` | `UsageCostBreakdown?` | Estimated cost split across input, cached input, cache-write input, output, and unattributed provider-estimate buckets. Omitted when total session cost is unavailable |
-| `costTrackingAvailable` | `boolean` | Whether cost tracking is active for this session |
-| `byModel` | `ModelUsageSummary[]` | Usage breakdown by model |
-| `turns` | `TurnCostEntry[]` | Detailed log of turns in this session |
-| `budgetStatus` | `BudgetStatus` | Current budget configuration and status |
-| `createdAt` | `string` | ISO 8601 creation timestamp |
-| `updatedAt` | `string` | ISO 8601 last update timestamp |
+| Field                         | Type                  | Description                                                                                                                                                            |
+| ----------------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sessionId`                   | `string`              | Session identifier                                                                                                                                                     |
+| `totalTurns`                  | `number`              | Total number of recorded turns                                                                                                                                         |
+| `totalPromptTokens`           | `number`              | Cumulative prompt/input tokens, including cached input when reported by the provider                                                                                   |
+| `totalCompletionTokens`       | `number`              | Cumulative completion/output tokens. For reasoning models, this is the billable output bucket and can include reasoning tokens                                         |
+| `totalCachedPromptTokens`     | `number?`             | Cumulative cache-read/cached prompt tokens. Cache-read tokens are a subset of `totalPromptTokens`, not additional tokens                                               |
+| `totalCacheWritePromptTokens` | `number?`             | Cumulative cache-write/cache-creation prompt tokens when the provider exposes them. Cache-write tokens are a subset of `totalPromptTokens`, not additional tokens      |
+| `totalReasoningOutputTokens`  | `number?`             | Cumulative reasoning output tokens. Reasoning tokens are tracked as a subset/breakdown of output tokens unless a provider documents a separate billing bucket          |
+| `totalTokens`                 | `number`              | Cumulative total tokens                                                                                                                                                |
+| `estimatedTotalCostUsd`       | `number \| null`      | Cumulative estimated cost in USD                                                                                                                                       |
+| `costBreakdown`               | `UsageCostBreakdown?` | Estimated cost split across input, cached input, cache-write input, output, and unattributed provider-estimate buckets. Omitted when total session cost is unavailable |
+| `costTrackingAvailable`       | `boolean`             | Whether cost tracking is active for this session                                                                                                                       |
+| `byModel`                     | `ModelUsageSummary[]` | Usage breakdown by model                                                                                                                                               |
+| `turns`                       | `TurnCostEntry[]`     | Detailed log of turns in this session                                                                                                                                  |
+| `budgetStatus`                | `BudgetStatus`        | Current budget configuration and status                                                                                                                                |
+| `createdAt`                   | `string`              | ISO 8601 creation timestamp                                                                                                                                            |
+| `updatedAt`                   | `string`              | ISO 8601 last update timestamp                                                                                                                                         |
 
 ### ModelUsageSummary
 
@@ -2073,19 +2095,19 @@ the specific blocked capability widened.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `provider` | `ProviderName` | Provider identifier used for the turns in this bucket |
-| `model` | `string` | Model identifier used for the turns in this bucket |
-| `turns` | `number` | Number of recorded turns for this provider/model pair |
-| `totalPromptTokens` | `number` | Prompt/input tokens accumulated for this provider/model pair, including cached input when reported |
-| `totalCompletionTokens` | `number` | Completion/output tokens accumulated for this provider/model pair |
-| `totalCachedPromptTokens` | `number?` | Cache-read/cached prompt tokens accumulated for this provider/model pair, as a subset of prompt tokens |
-| `totalCacheWritePromptTokens` | `number?` | Cache-write/cache-creation prompt tokens accumulated for this provider/model pair, as a subset of prompt tokens |
-| `totalReasoningOutputTokens` | `number?` | Reasoning output tokens accumulated for this provider/model pair, as a subset/breakdown of output tokens |
-| `totalTokens` | `number` | Total tokens accumulated for this provider/model pair |
-| `estimatedCostUsd` | `number \| null` | Estimated cumulative cost for this provider/model pair |
-| `costBreakdown` | `UsageCostBreakdown?` | Estimated cost split across input, cached input, cache-write input, output, and unattributed provider-estimate buckets. Omitted when this model's cost is unavailable |
+| Field                         | Type                  | Description                                                                                                                                                           |
+| ----------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `provider`                    | `ProviderName`        | Provider identifier used for the turns in this bucket                                                                                                                 |
+| `model`                       | `string`              | Model identifier used for the turns in this bucket                                                                                                                    |
+| `turns`                       | `number`              | Number of recorded turns for this provider/model pair                                                                                                                 |
+| `totalPromptTokens`           | `number`              | Prompt/input tokens accumulated for this provider/model pair, including cached input when reported                                                                    |
+| `totalCompletionTokens`       | `number`              | Completion/output tokens accumulated for this provider/model pair                                                                                                     |
+| `totalCachedPromptTokens`     | `number?`             | Cache-read/cached prompt tokens accumulated for this provider/model pair, as a subset of prompt tokens                                                                |
+| `totalCacheWritePromptTokens` | `number?`             | Cache-write/cache-creation prompt tokens accumulated for this provider/model pair, as a subset of prompt tokens                                                       |
+| `totalReasoningOutputTokens`  | `number?`             | Reasoning output tokens accumulated for this provider/model pair, as a subset/breakdown of output tokens                                                              |
+| `totalTokens`                 | `number`              | Total tokens accumulated for this provider/model pair                                                                                                                 |
+| `estimatedCostUsd`            | `number \| null`      | Estimated cumulative cost for this provider/model pair                                                                                                                |
+| `costBreakdown`               | `UsageCostBreakdown?` | Estimated cost split across input, cached input, cache-write input, output, and unattributed provider-estimate buckets. Omitted when this model's cost is unavailable |
 
 ### UsageCostBreakdown
 
@@ -2099,13 +2121,13 @@ the specific blocked capability widened.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `inputCostUsd` | `number` | Estimated spend for uncached input tokens |
-| `cachedInputCostUsd` | `number` | Estimated spend for cache-read/cached input tokens |
-| `cacheWriteInputCostUsd` | `number` | Estimated spend for cache-write/cache-creation input tokens |
-| `outputCostUsd` | `number` | Estimated spend for output/completion tokens |
-| `otherCostUsd` | `number` | Estimated spend that could not be attributed to a local pricing bucket, usually runtime-provided cost for uncatalogued models |
+| Field                    | Type     | Description                                                                                                                   |
+| ------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `inputCostUsd`           | `number` | Estimated spend for uncached input tokens                                                                                     |
+| `cachedInputCostUsd`     | `number` | Estimated spend for cache-read/cached input tokens                                                                            |
+| `cacheWriteInputCostUsd` | `number` | Estimated spend for cache-write/cache-creation input tokens                                                                   |
+| `outputCostUsd`          | `number` | Estimated spend for output/completion tokens                                                                                  |
+| `otherCostUsd`           | `number` | Estimated spend that could not be attributed to a local pricing bucket, usually runtime-provided cost for uncatalogued models |
 
 ### TurnCostEntry
 
@@ -2146,17 +2168,17 @@ the specific blocked capability widened.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `turnId` | `string` | Turn identifier |
-| `turnIndex` | `number` | Zero-based turn index inside the session snapshot |
-| `timestamp` | `string` | ISO 8601 timestamp for when the turn usage was recorded |
-| `provider` | `ProviderName` | Provider used for this turn |
-| `model` | `string` | Model used for this turn |
-| `usage` | `TurnUsage` | Raw usage counters and optional turn-level estimate metadata |
-| `estimatedCostUsd` | `number \| null` | Estimated cost for this turn after pricing resolution |
-| `costBreakdown` | `UsageCostBreakdown \| null?` | Estimated turn cost split by billable bucket when available |
-| `pricing` | `ModelPricing \| null` | Pricing entry used for this estimate, or `null` when unavailable |
+| Field              | Type                          | Description                                                      |
+| ------------------ | ----------------------------- | ---------------------------------------------------------------- |
+| `turnId`           | `string`                      | Turn identifier                                                  |
+| `turnIndex`        | `number`                      | Zero-based turn index inside the session snapshot                |
+| `timestamp`        | `string`                      | ISO 8601 timestamp for when the turn usage was recorded          |
+| `provider`         | `ProviderName`                | Provider used for this turn                                      |
+| `model`            | `string`                      | Model used for this turn                                         |
+| `usage`            | `TurnUsage`                   | Raw usage counters and optional turn-level estimate metadata     |
+| `estimatedCostUsd` | `number \| null`              | Estimated cost for this turn after pricing resolution            |
+| `costBreakdown`    | `UsageCostBreakdown \| null?` | Estimated turn cost split by billable bucket when available      |
+| `pricing`          | `ModelPricing \| null`        | Pricing entry used for this estimate, or `null` when unavailable |
 
 ### TurnUsage
 
@@ -2172,15 +2194,15 @@ the specific blocked capability widened.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `promptTokens` | `number` | Prompt/input tokens reported for the turn, including cached input when reported |
-| `completionTokens` | `number` | Completion/output tokens reported for the turn. For OpenAI/Codex reasoning models this includes reasoning output tokens |
-| `totalTokens` | `number` | Total tokens reported for the turn |
-| `cachedPromptTokens` | `number` | Cache-read/cached prompt tokens when the provider exposes them. Must be treated as a subset of `promptTokens`, not added to `totalTokens` again |
+| Field                    | Type     | Description                                                                                                                                              |
+| ------------------------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `promptTokens`           | `number` | Prompt/input tokens reported for the turn, including cached input when reported                                                                          |
+| `completionTokens`       | `number` | Completion/output tokens reported for the turn. For OpenAI/Codex reasoning models this includes reasoning output tokens                                  |
+| `totalTokens`            | `number` | Total tokens reported for the turn                                                                                                                       |
+| `cachedPromptTokens`     | `number` | Cache-read/cached prompt tokens when the provider exposes them. Must be treated as a subset of `promptTokens`, not added to `totalTokens` again          |
 | `cacheWritePromptTokens` | `number` | Cache-write/cache-creation prompt tokens when the provider exposes them. Must be treated as a subset of `promptTokens`, not added to `totalTokens` again |
-| `reasoningOutputTokens` | `number` | Reasoning output tokens when the provider exposes them. Treat as a subset/breakdown of `completionTokens` unless the provider documents separate billing |
-| `estimatedCostUsd` | `number` | Runtime-provided turn estimate when available |
+| `reasoningOutputTokens`  | `number` | Reasoning output tokens when the provider exposes them. Treat as a subset/breakdown of `completionTokens` unless the provider documents separate billing |
+| `estimatedCostUsd`       | `number` | Runtime-provided turn estimate when available                                                                                                            |
 
 ### ModelPricing
 
@@ -2197,16 +2219,16 @@ the specific blocked capability widened.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `inputPerMillion` | `number` | USD cost per 1M prompt/input tokens |
-| `outputPerMillion` | `number` | USD cost per 1M completion/output tokens |
-| `cachedInputPerMillion` | `number` | USD cost per 1M cache-read/cached prompt/input tokens when discounted pricing exists |
-| `cacheWriteInputPerMillion` | `number` | USD cost per 1M cache-write/cache-creation prompt/input tokens when discounted pricing exists |
-| `longContextThresholdTokens` | `number` | Prompt/input token count above which this pricing entry uses long-context rates |
-| `longContextInputPerMillion` | `number` | USD cost per 1M prompt/input tokens when long-context pricing applies |
-| `longContextOutputPerMillion` | `number` | USD cost per 1M completion/output tokens when long-context pricing applies |
-| `longContextCachedInputPerMillion` | `number` | USD cost per 1M cached prompt/input tokens when long-context pricing applies |
+| Field                              | Type     | Description                                                                                   |
+| ---------------------------------- | -------- | --------------------------------------------------------------------------------------------- |
+| `inputPerMillion`                  | `number` | USD cost per 1M prompt/input tokens                                                           |
+| `outputPerMillion`                 | `number` | USD cost per 1M completion/output tokens                                                      |
+| `cachedInputPerMillion`            | `number` | USD cost per 1M cache-read/cached prompt/input tokens when discounted pricing exists          |
+| `cacheWriteInputPerMillion`        | `number` | USD cost per 1M cache-write/cache-creation prompt/input tokens when discounted pricing exists |
+| `longContextThresholdTokens`       | `number` | Prompt/input token count above which this pricing entry uses long-context rates               |
+| `longContextInputPerMillion`       | `number` | USD cost per 1M prompt/input tokens when long-context pricing applies                         |
+| `longContextOutputPerMillion`      | `number` | USD cost per 1M completion/output tokens when long-context pricing applies                    |
+| `longContextCachedInputPerMillion` | `number` | USD cost per 1M cached prompt/input tokens when long-context pricing applies                  |
 
 ### BudgetStatus
 
@@ -2221,21 +2243,20 @@ the specific blocked capability widened.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `configured` | `boolean` | Whether any budget thresholds are set |
-| `warnAtUsd` | `number \| null` | Warning threshold in USD |
-| `stopAtUsd` | `number \| null` | Hard stop threshold in USD |
-| `warningTriggered` | `boolean` | Whether the warning threshold has been reached |
-| `stopTriggered` | `boolean` | Whether the stop threshold has been exceeded |
-| `currentCostUsd` | `number \| null` | Current cumulative cost |
+| Field              | Type             | Description                                    |
+| ------------------ | ---------------- | ---------------------------------------------- |
+| `configured`       | `boolean`        | Whether any budget thresholds are set          |
+| `warnAtUsd`        | `number \| null` | Warning threshold in USD                       |
+| `stopAtUsd`        | `number \| null` | Hard stop threshold in USD                     |
+| `warningTriggered` | `boolean`        | Whether the warning threshold has been reached |
+| `stopTriggered`    | `boolean`        | Whether the stop threshold has been exceeded   |
+| `currentCostUsd`   | `number \| null` | Current cumulative cost                        |
 
 ---
 
 ## Session event payload shapes
 
 These `SessionEvent` payloads are internal server/session shapes. JSON-RPC clients may see them inside `{ "event": ... }` or `{ "events": [...] }` result envelopes for selected `cowork/*` methods, and persisted desktop/session artifacts may store the same shapes. They are not a standalone WebSocket protocol.
-
 
 ### server_hello
 
@@ -2271,27 +2292,27 @@ Initial handshake event sent immediately on WebSocket connection.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"server_hello"` | — |
-| `sessionId` | `string` | The session identifier. Use this for all subsequent messages |
-| `protocolVersion` | `string?` | Protocol version |
-| `capabilities` | `object?` | Optional capabilities object. Currently: `{ modelStreamChunk: "v1" }` |
-| `config` | `PublicConfig` | Session config: `provider`, `model`, `workingDirectory`, and optionally `outputDirectory` |
-| `sessionKind` | `"root" \| "agent"` | Session identity. Present for both root and child sessions |
-| `parentSessionId` | `string?` | Present only for child sessions |
-| `role` | `"default" \| "explorer" \| "research" \| "worker" \| "reviewer"?` | Present only for child sessions |
-| `mode` | `"collaborative" \| "delegate"?` | Child-agent mode |
-| `depth` | `number?` | Child-agent nesting depth |
-| `effectiveModel` | `string?` | Effective child model |
-| `executionState` | `"pending_init" \| "running" \| "completed" \| "errored" \| "closed"?` | Child-agent execution state |
-| `isResume` | `boolean?` | Present and `true` only when resuming a disconnected session |
-| `resumedFromStorage` | `boolean?` | Present and `true` on cold resume (rehydrated from persisted store) |
-| `busy` | `boolean?` | Whether the session is mid-turn (only on resume) |
-| `turnId` | `string?` | Active turn identifier when resuming into a busy session |
-| `messageCount` | `number?` | Number of messages in history (only on resume) |
-| `hasPendingAsk` | `boolean?` | Whether there's a pending `ask` prompt (only on resume) |
-| `hasPendingApproval` | `boolean?` | Whether there's a pending `approval` prompt (only on resume) |
+| Field                | Type                                                                   | Description                                                                               |
+| -------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `type`               | `"server_hello"`                                                       | —                                                                                         |
+| `sessionId`          | `string`                                                               | The session identifier. Use this for all subsequent messages                              |
+| `protocolVersion`    | `string?`                                                              | Protocol version                                                                          |
+| `capabilities`       | `object?`                                                              | Optional capabilities object. Currently: `{ modelStreamChunk: "v1" }`                     |
+| `config`             | `PublicConfig`                                                         | Session config: `provider`, `model`, `workingDirectory`, and optionally `outputDirectory` |
+| `sessionKind`        | `"root" \| "agent"`                                                    | Session identity. Present for both root and child sessions                                |
+| `parentSessionId`    | `string?`                                                              | Present only for child sessions                                                           |
+| `role`               | `"default" \| "explorer" \| "research" \| "worker" \| "reviewer"?`     | Present only for child sessions                                                           |
+| `mode`               | `"collaborative" \| "delegate"?`                                       | Child-agent mode                                                                          |
+| `depth`              | `number?`                                                              | Child-agent nesting depth                                                                 |
+| `effectiveModel`     | `string?`                                                              | Effective child model                                                                     |
+| `executionState`     | `"pending_init" \| "running" \| "completed" \| "errored" \| "closed"?` | Child-agent execution state                                                               |
+| `isResume`           | `boolean?`                                                             | Present and `true` only when resuming a disconnected session                              |
+| `resumedFromStorage` | `boolean?`                                                             | Present and `true` on cold resume (rehydrated from persisted store)                       |
+| `busy`               | `boolean?`                                                             | Whether the session is mid-turn (only on resume)                                          |
+| `turnId`             | `string?`                                                              | Active turn identifier when resuming into a busy session                                  |
+| `messageCount`       | `number?`                                                              | Number of messages in history (only on resume)                                            |
+| `hasPendingAsk`      | `boolean?`                                                             | Whether there's a pending `ask` prompt (only on resume)                                   |
+| `hasPendingApproval` | `boolean?`                                                             | Whether there's a pending `approval` prompt (only on resume)                              |
 
 ---
 
@@ -2307,11 +2328,11 @@ Current runtime session settings. Sent on connection and after `set_enable_mcp`.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"session_settings"` | — |
-| `sessionId` | `string` | Session identifier |
-| `enableMcp` | `boolean` | Whether MCP tool loading is enabled |
+| Field       | Type                 | Description                         |
+| ----------- | -------------------- | ----------------------------------- |
+| `type`      | `"session_settings"` | —                                   |
+| `sessionId` | `string`             | Session identifier                  |
+| `enableMcp` | `boolean`            | Whether MCP tool loading is enabled |
 
 ---
 
@@ -2340,24 +2361,24 @@ Canonical session metadata snapshot. Sent on connection and whenever title, prov
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"session_info"` | — |
-| `sessionId` | `string` | Session identifier |
-| `title` | `string` | Session title (defaults to `"New conversation"`) |
-| `titleSource` | `"default" \| "model" \| "heuristic" \| "manual"` | How the title was generated |
-| `titleModel` | `string \| null` | Model used for title generation, or `null` |
-| `createdAt` | `string` | ISO 8601 session creation timestamp |
-| `updatedAt` | `string` | ISO 8601 last update timestamp |
-| `provider` | `ProviderName` | Current provider |
-| `model` | `string` | Current model |
-| `sessionKind` | `"root" \| "agent"?` | Session identity |
-| `parentSessionId` | `string?` | Present only for child sessions |
-| `role` | `"default" \| "explorer" \| "research" \| "worker" \| "reviewer"?` | Present only for child sessions |
-| `mode` | `"collaborative" \| "delegate"?` | Child-agent mode |
-| `depth` | `number?` | Child-agent nesting depth |
-| `effectiveModel` | `string?` | Effective child model |
-| `executionState` | `"pending_init" \| "running" \| "completed" \| "errored" \| "closed"?` | Child-agent execution state |
+| Field             | Type                                                                   | Description                                      |
+| ----------------- | ---------------------------------------------------------------------- | ------------------------------------------------ |
+| `type`            | `"session_info"`                                                       | —                                                |
+| `sessionId`       | `string`                                                               | Session identifier                               |
+| `title`           | `string`                                                               | Session title (defaults to `"New conversation"`) |
+| `titleSource`     | `"default" \| "model" \| "heuristic" \| "manual"`                      | How the title was generated                      |
+| `titleModel`      | `string \| null`                                                       | Model used for title generation, or `null`       |
+| `createdAt`       | `string`                                                               | ISO 8601 session creation timestamp              |
+| `updatedAt`       | `string`                                                               | ISO 8601 last update timestamp                   |
+| `provider`        | `ProviderName`                                                         | Current provider                                 |
+| `model`           | `string`                                                               | Current model                                    |
+| `sessionKind`     | `"root" \| "agent"?`                                                   | Session identity                                 |
+| `parentSessionId` | `string?`                                                              | Present only for child sessions                  |
+| `role`            | `"default" \| "explorer" \| "research" \| "worker" \| "reviewer"?`     | Present only for child sessions                  |
+| `mode`            | `"collaborative" \| "delegate"?`                                       | Child-agent mode                                 |
+| `depth`           | `number?`                                                              | Child-agent nesting depth                        |
+| `effectiveModel`  | `string?`                                                              | Effective child model                            |
+| `executionState`  | `"pending_init" \| "running" \| "completed" \| "errored" \| "closed"?` | Child-agent execution state                      |
 
 ---
 
@@ -2395,13 +2416,13 @@ Layered MCP server snapshot with auth status, source attribution, and file diagn
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"mcp_servers"` | — |
-| `sessionId` | `string` | Session identifier |
-| `servers` | `Array<MCPServerConfig & { source, inherited, authMode, authScope, authMessage }>` | Effective servers with layer/auth metadata. `enabled: false` servers remain listed but are skipped when agent turns load MCP tools. `MCPServerConfig` accepts an optional `icon` (image URL or `data:` URI) that round-trips through `cowork/mcp/server/upsert`; plugin-provided servers fall back to the owning plugin's `composerIcon`/`logo` when no explicit icon is set. Entries may also carry `serverIcons?: Array<{ src, mimeType?, sizes?, theme? }>`: the icons the server itself reported in its MCP `serverInfo` once Cowork has connected to or validated it, always as `data:image/...;base64,` URIs (the server fetches `https:` icons through its SSRF-safe fetcher, at most 128 KiB, image types only). `serverIcons` is read-only and never part of upserted config; prefer `icon` when both are present. |
-| `files` | `Array<{ source, path, exists, editable, legacy, parseError?, serverCount }>` | File-level diagnostics per layer |
-| `warnings` | `string[]` | Optional non-fatal parse warnings |
+| Field       | Type                                                                               | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ----------- | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`      | `"mcp_servers"`                                                                    | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `sessionId` | `string`                                                                           | Session identifier                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `servers`   | `Array<MCPServerConfig & { source, inherited, authMode, authScope, authMessage }>` | Effective servers with layer/auth metadata. `enabled: false` servers remain listed but are skipped when agent turns load MCP tools. `MCPServerConfig` accepts an optional `icon` (image URL or `data:` URI) that round-trips through `cowork/mcp/server/upsert`; plugin-provided servers fall back to the owning plugin's `composerIcon`/`logo` when no explicit icon is set. Entries may also carry `serverIcons?: Array<{ src, mimeType?, sizes?, theme? }>`: the icons the server itself reported in its MCP `serverInfo` once Cowork has connected to or validated it, always as `data:image/...;base64,` URIs (the server fetches `https:` icons through its SSRF-safe fetcher, at most 128 KiB, image types only). `serverIcons` is read-only and never part of upserted config; prefer `icon` when both are present. |
+| `files`     | `Array<{ source, path, exists, editable, legacy, parseError?, serverCount }>`      | File-level diagnostics per layer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `warnings`  | `string[]`                                                                         | Optional non-fatal parse warnings                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 MCP registry writes, validation, and authentication are accepted while model turns are running. They serialize independently of provider connection/turn state. For MCP-enabled turns, the harness exposes stable `toolSearch` and `mcpCall` tools: each operation resolves the latest effective server configuration and credentials, so existing sessions discover and call newly connected tools without a new model session. Workspace changes remain workspace-scoped; user changes follow the normal layering in every workspace. Removed/disabled servers disappear from discovery and cannot receive new calls. Replacing a server preserves outstanding calls until they finish, while unchanged connections are reused. The per-session `enableMcp` setting still changes between turns. See [the MCP guide](mcp-guide.md#deferred-tool-search-and-live-connections) for tool arguments and lifecycle details.
 
@@ -2426,17 +2447,17 @@ Result of `mcp_server_validate` (or best-effort auto-validation after save/auth 
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"mcp_server_validation"` | — |
-| `sessionId` | `string` | Session identifier |
-| `name` | `string` | Server name |
-| `ok` | `boolean` | Validation status |
-| `mode` | `"none" \| "missing" \| "api_key" \| "oauth" \| "oauth_pending" \| "error"` | Effective auth mode |
-| `message` | `string` | Validation detail |
-| `toolCount` | `number?` | Tools discovered on success |
-| `latencyMs` | `number?` | Validation duration in milliseconds |
-| `serverIcons` | `Array<{ src, mimeType?, sizes?, theme? }>?` | Icons the server reported in its `serverInfo`, as `data:` URIs (see `mcp_servers`) |
+| Field         | Type                                                                        | Description                                                                        |
+| ------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `type`        | `"mcp_server_validation"`                                                   | —                                                                                  |
+| `sessionId`   | `string`                                                                    | Session identifier                                                                 |
+| `name`        | `string`                                                                    | Server name                                                                        |
+| `ok`          | `boolean`                                                                   | Validation status                                                                  |
+| `mode`        | `"none" \| "missing" \| "api_key" \| "oauth" \| "oauth_pending" \| "error"` | Effective auth mode                                                                |
+| `message`     | `string`                                                                    | Validation detail                                                                  |
+| `toolCount`   | `number?`                                                                   | Tools discovered on success                                                        |
+| `latencyMs`   | `number?`                                                                   | Validation duration in milliseconds                                                |
+| `serverIcons` | `Array<{ src, mimeType?, sizes?, theme? }>?`                                | Icons the server reported in its `serverInfo`, as `data:` URIs (see `mcp_servers`) |
 
 ---
 
@@ -2458,11 +2479,11 @@ MCP OAuth challenge payload for browser/manual code completion.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"mcp_server_auth_challenge"` | — |
-| `sessionId` | `string` | Session identifier |
-| `name` | `string` | Server name |
+| Field       | Type                                         | Description              |
+| ----------- | -------------------------------------------- | ------------------------ |
+| `type`      | `"mcp_server_auth_challenge"`                | —                        |
+| `sessionId` | `string`                                     | Session identifier       |
+| `name`      | `string`                                     | Server name              |
 | `challenge` | `{ method, instructions, url?, expiresAt? }` | OAuth challenge metadata |
 
 ---
@@ -2482,14 +2503,14 @@ Result for MCP auth operations (`mcp_server_auth_callback` / `mcp_server_auth_se
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"mcp_server_auth_result"` | — |
-| `sessionId` | `string` | Session identifier |
-| `name` | `string` | Server name |
-| `ok` | `boolean` | Auth operation status |
-| `mode` | `"none" \| "missing" \| "api_key" \| "oauth" \| "oauth_pending" \| "error"` | Optional resulting auth mode |
-| `message` | `string` | Result detail |
+| Field       | Type                                                                        | Description                  |
+| ----------- | --------------------------------------------------------------------------- | ---------------------------- |
+| `type`      | `"mcp_server_auth_result"`                                                  | —                            |
+| `sessionId` | `string`                                                                    | Session identifier           |
+| `name`      | `string`                                                                    | Server name                  |
+| `ok`        | `boolean`                                                                   | Auth operation status        |
+| `mode`      | `"none" \| "missing" \| "api_key" \| "oauth" \| "oauth_pending" \| "error"` | Optional resulting auth mode |
+| `message`   | `string`                                                                    | Result detail                |
 
 ---
 
@@ -2506,8 +2527,19 @@ Provider catalog metadata. Sent on connection and after model changes.
       "id": "openai",
       "name": "OpenAI",
       "models": [
-        { "id": "gpt-5.4", "displayName": "GPT-5.4", "knowledgeCutoff": "August 2025", "supportsImageInput": true },
-        { "id": "gpt-5.6-experimental", "displayName": "GPT 5.6 Experimental", "knowledgeCutoff": "Unknown", "supportsImageInput": false, "enabled": false }
+        {
+          "id": "gpt-5.4",
+          "displayName": "GPT-5.4",
+          "knowledgeCutoff": "August 2025",
+          "supportsImageInput": true
+        },
+        {
+          "id": "gpt-5.6-experimental",
+          "displayName": "GPT 5.6 Experimental",
+          "knowledgeCutoff": "Unknown",
+          "supportsImageInput": false,
+          "enabled": false
+        }
       ],
       "defaultModel": "gpt-5.4"
     },
@@ -2515,24 +2547,35 @@ Provider catalog metadata. Sent on connection and after model changes.
       "id": "lmstudio",
       "name": "LM Studio",
       "models": [
-        { "id": "local/qwen-2.5", "displayName": "Qwen 2.5 Local", "knowledgeCutoff": "Unknown", "supportsImageInput": false }
+        {
+          "id": "local/qwen-2.5",
+          "displayName": "Qwen 2.5 Local",
+          "knowledgeCutoff": "Unknown",
+          "supportsImageInput": false
+        }
       ],
       "defaultModel": "local/qwen-2.5",
       "state": "ready"
     }
   ],
-  "default": { "openai": "gpt-5.4", "lmstudio": "local/qwen-2.5", "opencode-go": "glm-5", "opencode-zen": "glm-5", "google": "gemini-3.1-pro-preview" },
+  "default": {
+    "openai": "gpt-5.4",
+    "lmstudio": "local/qwen-2.5",
+    "opencode-go": "glm-5",
+    "opencode-zen": "glm-5",
+    "google": "gemini-3.1-pro-preview"
+  },
   "connected": ["openai", "lmstudio", "opencode-go", "opencode-zen"]
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"provider_catalog"` | — |
-| `sessionId` | `string` | Session identifier |
-| `all` | `ProviderCatalogEntry[]` | All available providers with their models |
-| `default` | `Record<string, string>` | Default model per provider (includes current session's selection) |
-| `connected` | `string[]` | Provider IDs that are currently usable. For local providers like LM Studio this can be based on reachability rather than stored auth |
+| Field       | Type                     | Description                                                                                                                          |
+| ----------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `type`      | `"provider_catalog"`     | —                                                                                                                                    |
+| `sessionId` | `string`                 | Session identifier                                                                                                                   |
+| `all`       | `ProviderCatalogEntry[]` | All available providers with their models                                                                                            |
+| `default`   | `Record<string, string>` | Default model per provider (includes current session's selection)                                                                    |
+| `connected` | `string[]`               | Provider IDs that are currently usable. For local providers like LM Studio this can be based on reachability rather than stored auth |
 
 Provider discovery checks existing Codex, Claude Code, and Antigravity CLI sign-ins when no
 explicit credentials are configured. A detected client is listed in `connected` and reported
@@ -2557,18 +2600,23 @@ Auth method registry for all providers.
     "opencode-go": [{ "id": "api_key", "type": "api", "label": "API key" }],
     "opencode-zen": [{ "id": "api_key", "type": "api", "label": "API key" }],
     "codex-cli": [
-      { "id": "oauth_cli", "type": "oauth", "label": "Sign in with ChatGPT (browser)", "oauthMode": "auto" },
+      {
+        "id": "oauth_cli",
+        "type": "oauth",
+        "label": "Sign in with ChatGPT (browser)",
+        "oauthMode": "auto"
+      },
       { "id": "api_key", "type": "api", "label": "API key" }
     ]
   }
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"provider_auth_methods"` | — |
-| `sessionId` | `string` | Session identifier |
-| `methods` | `Record<string, ProviderAuthMethod[]>` | Auth methods keyed by provider name |
+| Field       | Type                                   | Description                         |
+| ----------- | -------------------------------------- | ----------------------------------- |
+| `type`      | `"provider_auth_methods"`              | —                                   |
+| `sessionId` | `string`                               | Session identifier                  |
+| `methods`   | `Record<string, ProviderAuthMethod[]>` | Auth methods keyed by provider name |
 
 ---
 
@@ -2589,13 +2637,13 @@ Auth challenge payload returned after `provider_auth_authorize`.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"provider_auth_challenge"` | — |
-| `sessionId` | `string` | Session identifier |
-| `provider` | `ProviderName` | Provider this challenge is for |
-| `methodId` | `string` | Auth method identifier |
-| `challenge` | `ProviderAuthChallenge` | Challenge details (see [ProviderAuthChallenge](#providerauthchallenge)) |
+| Field       | Type                        | Description                                                             |
+| ----------- | --------------------------- | ----------------------------------------------------------------------- |
+| `type`      | `"provider_auth_challenge"` | —                                                                       |
+| `sessionId` | `string`                    | Session identifier                                                      |
+| `provider`  | `ProviderName`              | Provider this challenge is for                                          |
+| `methodId`  | `string`                    | Auth method identifier                                                  |
+| `challenge` | `ProviderAuthChallenge`     | Challenge details (see [ProviderAuthChallenge](#providerauthchallenge)) |
 
 ---
 
@@ -2615,15 +2663,15 @@ Auth completion result after `provider_auth_callback`, `provider_auth_set_api_ke
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"provider_auth_result"` | — |
-| `sessionId` | `string` | Session identifier |
-| `provider` | `ProviderName` | Provider |
-| `methodId` | `string` | Auth method identifier |
-| `ok` | `boolean` | Whether auth succeeded |
-| `mode` | `"api_key" \| "oauth" \| "oauth_pending"` | Optional. Present on success |
-| `message` | `string` | Human-readable result message |
+| Field       | Type                                      | Description                   |
+| ----------- | ----------------------------------------- | ----------------------------- |
+| `type`      | `"provider_auth_result"`                  | —                             |
+| `sessionId` | `string`                                  | Session identifier            |
+| `provider`  | `ProviderName`                            | Provider                      |
+| `methodId`  | `string`                                  | Auth method identifier        |
+| `ok`        | `boolean`                                 | Whether auth succeeded        |
+| `mode`      | `"api_key" \| "oauth" \| "oauth_pending"` | Optional. Present on success  |
+| `message`   | `string`                                  | Human-readable result message |
 
 ---
 
@@ -2650,13 +2698,14 @@ Current provider connection/auth status list. Sent on connection, after auth cha
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"provider_status"` | — |
-| `sessionId` | `string` | Session identifier |
-| `providers` | `ProviderStatus[]` | Status for each provider (see [ProviderStatus](#providerstatus)) |
+| Field       | Type                | Description                                                      |
+| ----------- | ------------------- | ---------------------------------------------------------------- |
+| `type`      | `"provider_status"` | —                                                                |
+| `sessionId` | `string`            | Session identifier                                               |
+| `providers` | `ProviderStatus[]`  | Status for each provider (see [ProviderStatus](#providerstatus)) |
 
 Notes:
+
 - `savedApiKeyMasks` values are always masked and never include raw secret values.
 - `savedFieldMasks` values are always masked or pre-redacted summaries; raw credential values are never emitted.
 
@@ -2667,21 +2716,33 @@ Notes:
 Busy/idle state transitions for an agent turn with context.
 
 ```json
-{ "type": "session_busy", "sessionId": "...", "busy": true, "turnId": "turn-abc", "cause": "user_message" }
+{
+  "type": "session_busy",
+  "sessionId": "...",
+  "busy": true,
+  "turnId": "turn-abc",
+  "cause": "user_message"
+}
 ```
 
 ```json
-{ "type": "session_busy", "sessionId": "...", "busy": false, "turnId": "turn-abc", "outcome": "completed" }
+{
+  "type": "session_busy",
+  "sessionId": "...",
+  "busy": false,
+  "turnId": "turn-abc",
+  "outcome": "completed"
+}
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"session_busy"` | — |
-| `sessionId` | `string` | Session identifier |
-| `busy` | `boolean` | `true` when a turn starts, `false` when it ends |
-| `turnId` | `string?` | Unique turn identifier (present on both busy=true and busy=false) |
-| `cause` | `"user_message" \| "command"?` | What triggered the turn (present on busy=true) |
-| `outcome` | `"completed" \| "cancelled" \| "error"?` | How the turn ended (present on busy=false) |
+| Field       | Type                                     | Description                                                       |
+| ----------- | ---------------------------------------- | ----------------------------------------------------------------- |
+| `type`      | `"session_busy"`                         | —                                                                 |
+| `sessionId` | `string`                                 | Session identifier                                                |
+| `busy`      | `boolean`                                | `true` when a turn starts, `false` when it ends                   |
+| `turnId`    | `string?`                                | Unique turn identifier (present on both busy=true and busy=false) |
+| `cause`     | `"user_message" \| "command"?`           | What triggered the turn (present on busy=true)                    |
+| `outcome`   | `"completed" \| "cancelled" \| "error"?` | How the turn ended (present on busy=false)                        |
 
 ---
 
@@ -2690,17 +2751,23 @@ Busy/idle state transitions for an agent turn with context.
 Acknowledges that a `steer_message` was accepted for the active turn. The steer is not yet part of persistent history when this event is emitted; it is only committed if and when the runtime drains it at a safe step boundary.
 
 ```json
-{ "type": "steer_accepted", "sessionId": "...", "turnId": "turn-abc", "text": "Use a shorter answer", "clientMessageId": "steer-1" }
+{
+  "type": "steer_accepted",
+  "sessionId": "...",
+  "turnId": "turn-abc",
+  "text": "Use a shorter answer",
+  "clientMessageId": "steer-1"
+}
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"steer_accepted"` | — |
-| `sessionId` | `string` | Session identifier |
-| `turnId` | `string` | Active turn identifier |
-| `text` | `string` | Accepted steer text |
-| `clientMessageId` | `string?` | Echoed from the original `steer_message` if provided |
-| `steerRequestId` | `string?` | Stable server-generated JSON-RPC correlation id for matching a `turn/steer` acceptance, materialization, or later dropped-queue error |
+| Field             | Type               | Description                                                                                                                           |
+| ----------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`            | `"steer_accepted"` | —                                                                                                                                     |
+| `sessionId`       | `string`           | Session identifier                                                                                                                    |
+| `turnId`          | `string`           | Active turn identifier                                                                                                                |
+| `text`            | `string`           | Accepted steer text                                                                                                                   |
+| `clientMessageId` | `string?`          | Echoed from the original `steer_message` if provided                                                                                  |
+| `steerRequestId`  | `string?`          | Stable server-generated JSON-RPC correlation id for matching a `turn/steer` acceptance, materialization, or later dropped-queue error |
 
 ---
 
@@ -2712,11 +2779,11 @@ Tool or runtime log line.
 { "type": "log", "sessionId": "...", "line": "[tool:bash] Running: ls -la" }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"log"` | — |
+| Field       | Type     | Description        |
+| ----------- | -------- | ------------------ |
+| `type`      | `"log"`  | —                  |
 | `sessionId` | `string` | Session identifier |
-| `line` | `string` | Log line text |
+| `line`      | `string` | Log line text      |
 
 ---
 
@@ -2734,11 +2801,11 @@ Current todo state list. Sent whenever the todo list changes.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"todos"` | — |
-| `sessionId` | `string` | Session identifier |
-| `todos` | `TodoItem[]` | Full todo list (see [TodoItem](#todoitem)) |
+| Field       | Type         | Description                                |
+| ----------- | ------------ | ------------------------------------------ |
+| `type`      | `"todos"`    | —                                          |
+| `sessionId` | `string`     | Session identifier                         |
+| `todos`     | `TodoItem[]` | Full todo list (see [TodoItem](#todoitem)) |
 
 ---
 
@@ -2756,15 +2823,16 @@ Internal session event recorded when the harness asks the user for text or optio
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"ask"` | — |
-| `sessionId` | `string` | Session identifier |
-| `requestId` | `string` | Unique request ID, mirrored in the JSON-RPC server request |
-| `question` | `string` | The question to present to the user |
-| `options` | `string[]?` | Optional list of suggested options |
+| Field       | Type        | Description                                                |
+| ----------- | ----------- | ---------------------------------------------------------- |
+| `type`      | `"ask"`     | —                                                          |
+| `sessionId` | `string`    | Session identifier                                         |
+| `requestId` | `string`    | Unique request ID, mirrored in the JSON-RPC server request |
+| `question`  | `string`    | The question to present to the user                        |
+| `options`   | `string[]?` | Optional list of suggested options                         |
 
 Client guidance:
+
 - Use `"[skipped]"` as an explicit skip response when the user dismisses/skips.
 - Do not send blank answers. Blank/whitespace JSON-RPC responses are rejected and the same ask is re-sent.
 
@@ -2794,16 +2862,16 @@ For a sandbox-denial escalation the event also carries `detail` (a short, safe-t
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"approval"` | — |
-| `sessionId` | `string` | Session identifier |
-| `requestId` | `string` | Unique request ID, mirrored in the JSON-RPC server request |
-| `command` | `string` | The shell command (or action) awaiting approval |
-| `dangerous` | `boolean` | `true` for a sandbox escape (running outside the sandbox); `false` for an ordinary approval |
-| `reasonCode` | `ApprovalRiskCode` | `"sandbox_denied_escalation"` for a sandbox escape, else `"requires_manual_review"` (see [ApprovalRiskCode](#approvalriskcode)) |
-| `detail` | `string` (optional) | Human-readable reason the command was blocked; present for sandbox escalations only |
-| `category` | `"filesystem" \| "network"` (optional) | Sandbox-denial classification; present for sandbox escalations only |
+| Field        | Type                                   | Description                                                                                                                     |
+| ------------ | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `type`       | `"approval"`                           | —                                                                                                                               |
+| `sessionId`  | `string`                               | Session identifier                                                                                                              |
+| `requestId`  | `string`                               | Unique request ID, mirrored in the JSON-RPC server request                                                                      |
+| `command`    | `string`                               | The shell command (or action) awaiting approval                                                                                 |
+| `dangerous`  | `boolean`                              | `true` for a sandbox escape (running outside the sandbox); `false` for an ordinary approval                                     |
+| `reasonCode` | `ApprovalRiskCode`                     | `"sandbox_denied_escalation"` for a sandbox escape, else `"requires_manual_review"` (see [ApprovalRiskCode](#approvalriskcode)) |
+| `detail`     | `string` (optional)                    | Human-readable reason the command was blocked; present for sandbox escalations only                                             |
+| `category`   | `"filesystem" \| "network"` (optional) | Sandbox-denial classification; present for sandbox escalations only                                                             |
 
 ---
 
@@ -2823,11 +2891,11 @@ Updated session public config after a JSON-RPC model/config method or other runt
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"config_updated"` | — |
-| `sessionId` | `string` | Session identifier |
-| `config` | `PublicConfig` | Updated config (same shape as `server_hello.config`) |
+| Field       | Type               | Description                                          |
+| ----------- | ------------------ | ---------------------------------------------------- |
+| `type`      | `"config_updated"` | —                                                    |
+| `sessionId` | `string`           | Session identifier                                   |
+| `config`    | `PublicConfig`     | Updated config (same shape as `server_hello.config`) |
 
 ---
 
@@ -2846,11 +2914,11 @@ Tool metadata list response to `list_tools`.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"tools"` | — |
-| `sessionId` | `string` | Session identifier |
-| `tools` | `Array<{ name: string; description: string }>` | Sorted list of effective tools with name and first line of description. For `codex-cli`, this reports the hybrid boundary: Cowork coordination tools are listed, while Cowork local shell/file/search/web tools are omitted because Codex app-server owns them natively. Note: MCP tools are loaded dynamically during turns and not included in this list |
+| Field       | Type                                           | Description                                                                                                                                                                                                                                                                                                                                                |
+| ----------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`      | `"tools"`                                      | —                                                                                                                                                                                                                                                                                                                                                          |
+| `sessionId` | `string`                                       | Session identifier                                                                                                                                                                                                                                                                                                                                         |
+| `tools`     | `Array<{ name: string; description: string }>` | Sorted list of effective tools with name and first line of description. For `codex-cli`, this reports the hybrid boundary: Cowork coordination tools are listed, while Cowork local shell/file/search/web tools are omitted because Codex app-server owns them natively. Note: MCP tools are loaded dynamically during turns and not included in this list |
 
 ---
 
@@ -2863,16 +2931,21 @@ Command metadata list response to `list_commands`.
   "type": "commands",
   "sessionId": "...",
   "commands": [
-    { "name": "review", "description": "Run a code review", "source": "skill", "hints": ["/review"] }
+    {
+      "name": "review",
+      "description": "Run a code review",
+      "source": "skill",
+      "hints": ["/review"]
+    }
   ]
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"commands"` | — |
-| `sessionId` | `string` | Session identifier |
-| `commands` | `CommandInfo[]` | Available commands (see [CommandInfo](#commandinfo)) |
+| Field       | Type            | Description                                          |
+| ----------- | --------------- | ---------------------------------------------------- |
+| `type`      | `"commands"`    | —                                                    |
+| `sessionId` | `string`        | Session identifier                                   |
+| `commands`  | `CommandInfo[]` | Available commands (see [CommandInfo](#commandinfo)) |
 
 ---
 
@@ -2885,16 +2958,23 @@ Skill metadata list response to `list_skills`. Also sent after skill enable/disa
   "type": "skills_list",
   "sessionId": "...",
   "skills": [
-    { "name": "commit", "path": "...", "source": "global", "enabled": true, "triggers": ["/commit"], "description": "Create a git commit" }
+    {
+      "name": "commit",
+      "path": "...",
+      "source": "global",
+      "enabled": true,
+      "triggers": ["/commit"],
+      "description": "Create a git commit"
+    }
   ]
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"skills_list"` | — |
-| `sessionId` | `string` | Session identifier |
-| `skills` | `SkillEntry[]` | All skills including disabled ones (see [SkillEntry](#skillentry)) |
+| Field       | Type            | Description                                                        |
+| ----------- | --------------- | ------------------------------------------------------------------ |
+| `type`      | `"skills_list"` | —                                                                  |
+| `sessionId` | `string`        | Session identifier                                                 |
+| `skills`    | `SkillEntry[]`  | All skills including disabled ones (see [SkillEntry](#skillentry)) |
 
 ---
 
@@ -2906,17 +2986,24 @@ Skill content payload response to `read_skill`.
 {
   "type": "skill_content",
   "sessionId": "...",
-  "skill": { "name": "commit", "path": "...", "source": "global", "enabled": true, "triggers": ["/commit"], "description": "..." },
+  "skill": {
+    "name": "commit",
+    "path": "...",
+    "source": "global",
+    "enabled": true,
+    "triggers": ["/commit"],
+    "description": "..."
+  },
   "content": "# Commit Skill\n\nCreate a git commit..."
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"skill_content"` | — |
-| `sessionId` | `string` | Session identifier |
-| `skill` | `SkillEntry` | Skill metadata (see [SkillEntry](#skillentry)) |
-| `content` | `string` | Skill file content (front matter stripped) |
+| Field       | Type              | Description                                    |
+| ----------- | ----------------- | ---------------------------------------------- |
+| `type`      | `"skill_content"` | —                                              |
+| `sessionId` | `string`          | Session identifier                             |
+| `skill`     | `SkillEntry`      | Skill metadata (see [SkillEntry](#skillentry)) |
+| `content`   | `string`          | Skill file content (front matter stripped)     |
 
 ---
 
@@ -2938,14 +3025,14 @@ Full skills catalog snapshot for the desktop skills manager.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"skills_catalog"` | — |
-| `sessionId` | `string` | Session identifier |
-| `catalog` | `SkillCatalogSnapshot` | Full catalog snapshot |
-| `mutationBlocked` | `boolean` | Whether install/update/delete/enable/disable/copy are currently blocked |
-| `clearedMutationPendingKeys` | `string[]?` | Optional pending mutation keys completed by this refresh; omit on plain catalog reads |
-| `mutationBlockedReason` | `string?` | Optional explanation when blocked |
+| Field                        | Type                   | Description                                                                           |
+| ---------------------------- | ---------------------- | ------------------------------------------------------------------------------------- |
+| `type`                       | `"skills_catalog"`     | —                                                                                     |
+| `sessionId`                  | `string`               | Session identifier                                                                    |
+| `catalog`                    | `SkillCatalogSnapshot` | Full catalog snapshot                                                                 |
+| `mutationBlocked`            | `boolean`              | Whether install/update/delete/enable/disable/copy are currently blocked               |
+| `clearedMutationPendingKeys` | `string[]?`            | Optional pending mutation keys completed by this refresh; omit on plain catalog reads |
+| `mutationBlockedReason`      | `string?`              | Optional explanation when blocked                                                     |
 
 Feature-owned built-in skills (`task`, `memories`) never appear in `catalog.installations` or `catalog.effectiveSkills`: they are backend services gated by their features (the `tasks` feature flag and `advancedMemory` respectively), only discoverable to agents while the owning feature is enabled, and never user-toggleable through skill management. User- or project-installed skills that share those names are unaffected.
 
@@ -2969,13 +3056,13 @@ Full plugin catalog snapshot for the desktop plugin manager.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"plugins_catalog"` | — |
-| `sessionId` | `string` | Session identifier |
-| `catalog` | `PluginCatalogSnapshot` | Plugin catalog snapshot |
-| `availablePluginsPartial` | `boolean?` | True when `availablePlugins` only reflects a local snapshot and clients should keep stable cached marketplace-only rows until an authoritative remote refresh arrives |
-| `clearedMutationPendingKeys` | `string[]?` | Optional pending plugin mutation keys completed by this refresh; omit on plain catalog reads |
+| Field                        | Type                    | Description                                                                                                                                                           |
+| ---------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`                       | `"plugins_catalog"`     | —                                                                                                                                                                     |
+| `sessionId`                  | `string`                | Session identifier                                                                                                                                                    |
+| `catalog`                    | `PluginCatalogSnapshot` | Plugin catalog snapshot                                                                                                                                               |
+| `availablePluginsPartial`    | `boolean?`              | True when `availablePlugins` only reflects a local snapshot and clients should keep stable cached marketplace-only rows until an authoritative remote refresh arrives |
+| `clearedMutationPendingKeys` | `string[]?`             | Optional pending plugin mutation keys completed by this refresh; omit on plain catalog reads                                                                          |
 
 ---
 
@@ -3013,22 +3100,22 @@ Configured marketplace registry snapshot (built-in marketplace first, then user-
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"marketplaces_list"` | — |
-| `sessionId` | `string` | Session identifier |
-| `marketplaces` | `MarketplaceListEntry[]` | Configured marketplaces, built-in first |
-| `marketplaces[].id` | `string` | Lowercase-normalized owner/repo identity |
-| `marketplaces[].repo` | `string` | GitHub owner/repo slug |
-| `marketplaces[].ref` | `string` | Git ref the manifest is read from (default `main`) |
-| `marketplaces[].url` | `string` | `https://github.com/{repo}/tree/{ref}` |
-| `marketplaces[].marketplacePath` | `string` | Manifest path inside the repo |
-| `marketplaces[].builtIn` | `boolean` | True only for the implicit built-in marketplace (not removable) |
-| `marketplaces[].displayName` | `string?` | Marketplace display name from its fetched manifest; omitted when the fetch failed |
-| `marketplaces[].pluginCount` | `number?` | Plugin entry count from the fetched manifest; omitted when the fetch failed |
-| `marketplaces[].skillCount` | `number?` | Skill entry count from the fetched manifest; omitted when the fetch failed |
-| `marketplaces[].fetchError` | `string?` | Manifest fetch/parse error; present only when the fetch failed |
-| `marketplaces[].addedAt` | `string?` | ISO timestamp when the user added the marketplace; absent for the built-in entry |
+| Field                            | Type                     | Description                                                                       |
+| -------------------------------- | ------------------------ | --------------------------------------------------------------------------------- |
+| `type`                           | `"marketplaces_list"`    | —                                                                                 |
+| `sessionId`                      | `string`                 | Session identifier                                                                |
+| `marketplaces`                   | `MarketplaceListEntry[]` | Configured marketplaces, built-in first                                           |
+| `marketplaces[].id`              | `string`                 | Lowercase-normalized owner/repo identity                                          |
+| `marketplaces[].repo`            | `string`                 | GitHub owner/repo slug                                                            |
+| `marketplaces[].ref`             | `string`                 | Git ref the manifest is read from (default `main`)                                |
+| `marketplaces[].url`             | `string`                 | `https://github.com/{repo}/tree/{ref}`                                            |
+| `marketplaces[].marketplacePath` | `string`                 | Manifest path inside the repo                                                     |
+| `marketplaces[].builtIn`         | `boolean`                | True only for the implicit built-in marketplace (not removable)                   |
+| `marketplaces[].displayName`     | `string?`                | Marketplace display name from its fetched manifest; omitted when the fetch failed |
+| `marketplaces[].pluginCount`     | `number?`                | Plugin entry count from the fetched manifest; omitted when the fetch failed       |
+| `marketplaces[].skillCount`      | `number?`                | Skill entry count from the fetched manifest; omitted when the fetch failed        |
+| `marketplaces[].fetchError`      | `string?`                | Manifest fetch/parse error; present only when the fetch failed                    |
+| `marketplaces[].addedAt`         | `string?`                | ISO timestamp when the user added the marketplace; absent for the built-in entry  |
 
 ---
 
@@ -3093,30 +3180,30 @@ Everything one configured marketplace includes, annotated with local installed s
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"marketplace_detail"` | — |
-| `sessionId` | `string` | Session identifier |
-| `detail.source` | `MarketplaceListEntry` | Same entry shape as a `marketplaces_list` item for the requested id (counts always present since the manifest fetch succeeded) |
-| `detail.plugins` | `array` | Every plugin entry in the manifest, manifest order |
-| `detail.plugins[].name` | `string` | Plugin id from the manifest |
-| `detail.plugins[].displayName` | `string` | Manifest `interface.displayName`, falling back to `name` |
-| `detail.plugins[].category` | `string?` | Manifest category |
-| `detail.plugins[].icon` | `string?` | Manifest icon/logo URL or `data:` URI |
-| `detail.plugins[].installed` | `boolean` | True when an installed plugin with the same id records this marketplace as its provenance |
-| `detail.plugins[].enabled` | `boolean?` | Present only when installed |
-| `detail.plugins[].installSource` | `string?` | GitHub tree URL for `cowork/plugins/install`; present only when not installed |
-| `detail.plugins[].skills` | `string[]` | Bundled skill raw names of the installed copy; empty when not installed |
-| `detail.plugins[].mcpServers` | `string[]` | Bundled MCP server names of the installed copy; empty when not installed |
-| `detail.skills` | `array` | Every standalone skill entry in the manifest, manifest order |
-| `detail.skills[].installed` | `boolean` | True when a standalone installation matches by origin repo + name (or recorded install source) |
-| `detail.skills[].enabled` | `boolean?` | Present only when installed |
-| `detail.skills[].installSource` | `string?` | GitHub tree URL for `cowork/skills/install`; present only when not installed |
-| `detail.connectors` | `array` | MCP servers contributed by this marketplace's installed plugins; connectors of uninstalled plugins are unknowable from the manifest |
-| `detail.connectors[].name` | `string` | MCP server name |
-| `detail.connectors[].pluginName` | `string` | Owning plugin id |
-| `detail.connectors[].pluginDisplayName` | `string` | Owning plugin display name |
-| `detail.connectors[].installed` | `boolean` | Always `true` (only installed plugins contribute connectors) |
+| Field                                   | Type                   | Description                                                                                                                         |
+| --------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `type`                                  | `"marketplace_detail"` | —                                                                                                                                   |
+| `sessionId`                             | `string`               | Session identifier                                                                                                                  |
+| `detail.source`                         | `MarketplaceListEntry` | Same entry shape as a `marketplaces_list` item for the requested id (counts always present since the manifest fetch succeeded)      |
+| `detail.plugins`                        | `array`                | Every plugin entry in the manifest, manifest order                                                                                  |
+| `detail.plugins[].name`                 | `string`               | Plugin id from the manifest                                                                                                         |
+| `detail.plugins[].displayName`          | `string`               | Manifest `interface.displayName`, falling back to `name`                                                                            |
+| `detail.plugins[].category`             | `string?`              | Manifest category                                                                                                                   |
+| `detail.plugins[].icon`                 | `string?`              | Manifest icon/logo URL or `data:` URI                                                                                               |
+| `detail.plugins[].installed`            | `boolean`              | True when an installed plugin with the same id records this marketplace as its provenance                                           |
+| `detail.plugins[].enabled`              | `boolean?`             | Present only when installed                                                                                                         |
+| `detail.plugins[].installSource`        | `string?`              | GitHub tree URL for `cowork/plugins/install`; present only when not installed                                                       |
+| `detail.plugins[].skills`               | `string[]`             | Bundled skill raw names of the installed copy; empty when not installed                                                             |
+| `detail.plugins[].mcpServers`           | `string[]`             | Bundled MCP server names of the installed copy; empty when not installed                                                            |
+| `detail.skills`                         | `array`                | Every standalone skill entry in the manifest, manifest order                                                                        |
+| `detail.skills[].installed`             | `boolean`              | True when a standalone installation matches by origin repo + name (or recorded install source)                                      |
+| `detail.skills[].enabled`               | `boolean?`             | Present only when installed                                                                                                         |
+| `detail.skills[].installSource`         | `string?`              | GitHub tree URL for `cowork/skills/install`; present only when not installed                                                        |
+| `detail.connectors`                     | `array`                | MCP servers contributed by this marketplace's installed plugins; connectors of uninstalled plugins are unknowable from the manifest |
+| `detail.connectors[].name`              | `string`               | MCP server name                                                                                                                     |
+| `detail.connectors[].pluginName`        | `string`               | Owning plugin id                                                                                                                    |
+| `detail.connectors[].pluginDisplayName` | `string`               | Owning plugin display name                                                                                                          |
+| `detail.connectors[].installed`         | `boolean`              | Always `true` (only installed plugins contribute connectors)                                                                        |
 
 ---
 
@@ -3133,12 +3220,12 @@ Detailed metadata and content payload for one installation copy.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"skill_installation"` | — |
-| `sessionId` | `string` | Session identifier |
-| `installation` | `SkillInstallationEntry \| null` | Detailed installation metadata or `null` when not found |
-| `content` | `string \| null` | Skill file content with front matter stripped when readable |
+| Field          | Type                             | Description                                                 |
+| -------------- | -------------------------------- | ----------------------------------------------------------- |
+| `type`         | `"skill_installation"`           | —                                                           |
+| `sessionId`    | `string`                         | Session identifier                                          |
+| `installation` | `SkillInstallationEntry \| null` | Detailed installation metadata or `null` when not found     |
+| `content`      | `string \| null`                 | Skill file content with front matter stripped when readable |
 
 ---
 
@@ -3154,7 +3241,11 @@ Preview payload emitted in response to `skill_install_preview` and after success
   "sessionId": "...",
   "fromUserPreviewRequest": true,
   "preview": {
-    "source": { "kind": "github_repo", "raw": "example/skills", "displaySource": "https://github.com/example/skills" },
+    "source": {
+      "kind": "github_repo",
+      "raw": "example/skills",
+      "displaySource": "https://github.com/example/skills"
+    },
     "targetScope": "project",
     "candidates": [],
     "warnings": []
@@ -3162,12 +3253,12 @@ Preview payload emitted in response to `skill_install_preview` and after success
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"skill_install_preview"` | — |
-| `sessionId` | `string` | Session identifier |
-| `fromUserPreviewRequest` | `boolean?` | `true` for the direct reply to client `skill_install_preview`; `false` after successful `skill_install` / `skill_installation_update`. Omitted on older servers — treat as `true`. |
-| `preview` | `SkillInstallPreview` | Install preview payload |
+| Field                    | Type                      | Description                                                                                                                                                                        |
+| ------------------------ | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`                   | `"skill_install_preview"` | —                                                                                                                                                                                  |
+| `sessionId`              | `string`                  | Session identifier                                                                                                                                                                 |
+| `fromUserPreviewRequest` | `boolean?`                | `true` for the direct reply to client `skill_install_preview`; `false` after successful `skill_install` / `skill_installation_update`. Omitted on older servers — treat as `true`. |
+| `preview`                | `SkillInstallPreview`     | Install preview payload                                                                                                                                                            |
 
 ---
 
@@ -3186,11 +3277,11 @@ Update-check result for a managed installation.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"skill_installation_update_check"` | — |
-| `sessionId` | `string` | Session identifier |
-| `result` | `SkillUpdateCheckResult` | Update-check result |
+| Field       | Type                                | Description         |
+| ----------- | ----------------------------------- | ------------------- |
+| `type`      | `"skill_installation_update_check"` | —                   |
+| `sessionId` | `string`                            | Session identifier  |
+| `result`    | `SkillUpdateCheckResult`            | Update-check result |
 
 ---
 
@@ -3210,11 +3301,11 @@ Update-check result for a managed plugin.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"plugin_update_check"` | — |
-| `sessionId` | `string` | Session identifier |
-| `result` | `PluginUpdateCheckResult` | Update-check result |
+| Field       | Type                      | Description         |
+| ----------- | ------------------------- | ------------------- |
+| `type`      | `"plugin_update_check"`   | —                   |
+| `sessionId` | `string`                  | Session identifier  |
+| `result`    | `PluginUpdateCheckResult` | Update-check result |
 
 ---
 
@@ -3248,14 +3339,15 @@ Backup/checkpoint state. Sent in response to backup operations and after automat
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"session_backup_state"` | — |
-| `sessionId` | `string` | Session identifier |
-| `reason` | `"requested" \| "auto_checkpoint" \| "manual_checkpoint" \| "restore" \| "delete"` | What triggered this state emission |
-| `backup` | `SessionBackupPublicState` | Full backup state (see [SessionBackupPublicState](#sessionbackuppublicstate)) |
+| Field       | Type                                                                               | Description                                                                   |
+| ----------- | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `type`      | `"session_backup_state"`                                                           | —                                                                             |
+| `sessionId` | `string`                                                                           | Session identifier                                                            |
+| `reason`    | `"requested" \| "auto_checkpoint" \| "manual_checkpoint" \| "restore" \| "delete"` | What triggered this state emission                                            |
+| `backup`    | `SessionBackupPublicState`                                                         | Full backup state (see [SessionBackupPublicState](#sessionbackuppublicstate)) |
 
 Notes:
+
 - New backups seed `cp-0001` immediately from the session-start snapshot with `trigger: "initial"`.
 - When backups are turned off for a live session, `backup.status` is `"disabled"` and both `backupDirectory` and `checkpoints` are empty.
 - Workspace backup JSON-RPC methods remain registered for compatibility. If `backupsEnabled` is false, they return a `backup_error` instead of initializing backup state or scanning backup directories.
@@ -3290,12 +3382,12 @@ Workspace-scoped backup snapshot for the control session's current `workingDirec
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"workspace_backups"` | — |
-| `sessionId` | `string` | Control-session identifier |
-| `workspacePath` | `string` | Workspace path this snapshot covers |
-| `backups` | `WorkspaceBackupPublicEntry[]` | One entry per backup directory for the workspace |
+| Field           | Type                           | Description                                      |
+| --------------- | ------------------------------ | ------------------------------------------------ |
+| `type`          | `"workspace_backups"`          | —                                                |
+| `sessionId`     | `string`                       | Control-session identifier                       |
+| `workspacePath` | `string`                       | Workspace path this snapshot covers              |
+| `backups`       | `WorkspaceBackupPublicEntry[]` | One entry per backup directory for the workspace |
 
 ---
 
@@ -3327,17 +3419,17 @@ Changed-file preview for a specific workspace backup checkpoint.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"workspace_backup_delta"` | — |
-| `sessionId` | `string` | Control-session identifier |
-| `targetSessionId` | `string` | Session identifier that owns the backup directory |
-| `checkpointId` | `string` | Selected checkpoint identifier |
-| `baselineLabel` | `string` | Comparison baseline label |
-| `currentLabel` | `string` | Selected checkpoint label |
-| `counts` | `{ added: number; modified: number; deleted: number }` | Aggregate file-change counts for the full delta |
-| `files` | `WorkspaceBackupDeltaFile[]` | Changed-file preview list |
-| `truncated` | `boolean` | Whether the preview file list was capped |
+| Field             | Type                                                   | Description                                       |
+| ----------------- | ------------------------------------------------------ | ------------------------------------------------- |
+| `type`            | `"workspace_backup_delta"`                             | —                                                 |
+| `sessionId`       | `string`                                               | Control-session identifier                        |
+| `targetSessionId` | `string`                                               | Session identifier that owns the backup directory |
+| `checkpointId`    | `string`                                               | Selected checkpoint identifier                    |
+| `baselineLabel`   | `string`                                               | Comparison baseline label                         |
+| `currentLabel`    | `string`                                               | Selected checkpoint label                         |
+| `counts`          | `{ added: number; modified: number; deleted: number }` | Aggregate file-change counts for the full delta   |
+| `files`           | `WorkspaceBackupDeltaFile[]`                           | Changed-file preview list                         |
+| `truncated`       | `boolean`                                              | Whether the preview file list was capped          |
 
 ---
 
@@ -3362,18 +3454,18 @@ Token usage data for a completed turn. Emitted after the final assistant output 
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"turn_usage"` | — |
-| `sessionId` | `string` | Session identifier |
-| `turnId` | `string` | Turn this usage belongs to |
-| `usage.promptTokens` | `number` | Total input tokens consumed, including cached prompt tokens when the provider reports them |
-| `usage.completionTokens` | `number` | Output tokens generated. For OpenAI/Codex reasoning models this includes reasoning output tokens |
-| `usage.totalTokens` | `number` | Total tokens |
-| `usage.cachedPromptTokens` | `number` | Cache-read/cached input tokens reported for the turn, when available. This is a subset of `usage.promptTokens` |
-| `usage.cacheWritePromptTokens` | `number` | Cache-write/cache-creation input tokens reported for the turn, when available. This is a subset of `usage.promptTokens` |
-| `usage.reasoningOutputTokens` | `number` | Reasoning output tokens reported for the turn, when available. This is a subset/breakdown of `usage.completionTokens` for current OpenAI/Codex usage |
-| `usage.estimatedCostUsd` | `number` | Turn cost estimate in USD when the runtime can provide one |
+| Field                          | Type           | Description                                                                                                                                          |
+| ------------------------------ | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`                         | `"turn_usage"` | —                                                                                                                                                    |
+| `sessionId`                    | `string`       | Session identifier                                                                                                                                   |
+| `turnId`                       | `string`       | Turn this usage belongs to                                                                                                                           |
+| `usage.promptTokens`           | `number`       | Total input tokens consumed, including cached prompt tokens when the provider reports them                                                           |
+| `usage.completionTokens`       | `number`       | Output tokens generated. For OpenAI/Codex reasoning models this includes reasoning output tokens                                                     |
+| `usage.totalTokens`            | `number`       | Total tokens                                                                                                                                         |
+| `usage.cachedPromptTokens`     | `number`       | Cache-read/cached input tokens reported for the turn, when available. This is a subset of `usage.promptTokens`                                       |
+| `usage.cacheWritePromptTokens` | `number`       | Cache-write/cache-creation input tokens reported for the turn, when available. This is a subset of `usage.promptTokens`                              |
+| `usage.reasoningOutputTokens`  | `number`       | Reasoning output tokens reported for the turn, when available. This is a subset/breakdown of `usage.completionTokens` for current OpenAI/Codex usage |
+| `usage.estimatedCostUsd`       | `number`       | Turn cost estimate in USD when the runtime can provide one                                                                                           |
 
 ---
 
@@ -3412,11 +3504,11 @@ Accumulated session usage and budget status. Sent in response to `get_session_us
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"session_usage"` | — |
-| `sessionId` | `string` | Session identifier |
-| `usage` | `SessionUsageSnapshot \| null` | Cumulative usage snapshot (see [SessionUsageSnapshot](#sessionusagesnapshot)), or `null` when tracking is unavailable |
+| Field       | Type                           | Description                                                                                                           |
+| ----------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| `type`      | `"session_usage"`              | —                                                                                                                     |
+| `sessionId` | `string`                       | Session identifier                                                                                                    |
+| `usage`     | `SessionUsageSnapshot \| null` | Cumulative usage snapshot (see [SessionUsageSnapshot](#sessionusagesnapshot)), or `null` when tracking is unavailable |
 
 ---
 
@@ -3434,13 +3526,13 @@ Structured soft-budget alert emitted when cumulative tracked cost first reaches 
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"budget_warning"` | — |
-| `sessionId` | `string` | Session identifier |
-| `currentCostUsd` | `number` | Current cumulative tracked cost in USD when the warning fired |
-| `thresholdUsd` | `number` | Warning threshold that was crossed |
-| `message` | `string` | Human-readable alert message |
+| Field            | Type               | Description                                                   |
+| ---------------- | ------------------ | ------------------------------------------------------------- |
+| `type`           | `"budget_warning"` | —                                                             |
+| `sessionId`      | `string`           | Session identifier                                            |
+| `currentCostUsd` | `number`           | Current cumulative tracked cost in USD when the warning fired |
+| `thresholdUsd`   | `number`           | Warning threshold that was crossed                            |
+| `message`        | `string`           | Human-readable alert message                                  |
 
 ---
 
@@ -3458,14 +3550,13 @@ Structured hard-budget alert emitted when cumulative tracked cost first reaches 
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"budget_exceeded"` | — |
-| `sessionId` | `string` | Session identifier |
-| `currentCostUsd` | `number` | Current cumulative tracked cost in USD when the hard stop fired |
-| `thresholdUsd` | `number` | Hard-stop threshold that was crossed |
-| `message` | `string` | Human-readable alert message |
-
+| Field            | Type                | Description                                                     |
+| ---------------- | ------------------- | --------------------------------------------------------------- |
+| `type`           | `"budget_exceeded"` | —                                                               |
+| `sessionId`      | `string`            | Session identifier                                              |
+| `currentCostUsd` | `number`            | Current cumulative tracked cost in USD when the hard stop fired |
+| `thresholdUsd`   | `number`            | Hard-stop threshold that was crossed                            |
+| `message`        | `string`            | Human-readable alert message                                    |
 
 ---
 
@@ -3487,14 +3578,14 @@ Message history response to `get_messages`.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"messages"` | — |
-| `sessionId` | `string` | Session identifier |
-| `messages` | `unknown[]` | Slice of runtime `ModelMessage` objects |
-| `total` | `number` | Total number of messages in history |
-| `offset` | `number` | Start index of this slice |
-| `limit` | `number` | Requested limit |
+| Field       | Type         | Description                             |
+| ----------- | ------------ | --------------------------------------- |
+| `type`      | `"messages"` | —                                       |
+| `sessionId` | `string`     | Session identifier                      |
+| `messages`  | `unknown[]`  | Slice of runtime `ModelMessage` objects |
+| `total`     | `number`     | Total number of messages in history     |
+| `offset`    | `number`     | Start index of this slice               |
+| `limit`     | `number`     | Requested limit                         |
 
 **Visualization references in assistant text.** A model can place `[## visualization <id>]` outside code fences at the point where a figure belongs. The same ID can be used as the optional `visualization` string on a desktop `handoff` UI block. The built-in `visualize` tool returns the reference and, for models with image input, a PNG preview. The ID is the 64-character lowercase SHA-256 digest of the saved file. Resolve every format strictly inside the message's execution workspace and verify the digest before rendering.
 
@@ -3544,28 +3635,28 @@ Persisted session list response to `list_sessions`.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"sessions"` | — |
-| `sessionId` | `string` | Session identifier |
-| `sessions` | `PersistedSessionSummary[]` | List sorted by `updatedAt` descending |
+| Field       | Type                        | Description                           |
+| ----------- | --------------------------- | ------------------------------------- |
+| `type`      | `"sessions"`                | —                                     |
+| `sessionId` | `string`                    | Session identifier                    |
+| `sessions`  | `PersistedSessionSummary[]` | List sorted by `updatedAt` descending |
 
 **PersistedSessionSummary:**
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `sessionId` | `string` | Session identifier |
-| `title` | `string` | Session title |
-| `titleSource` | `"default" \| "model" \| "heuristic" \| "manual"` | Session title provenance |
-| `titleModel` | `string \| null` | Model recorded when the title came from a model-generated title path |
-| `provider` | `ProviderName` | Provider |
-| `model` | `string` | Model |
-| `createdAt` | `string` | ISO 8601 creation timestamp |
-| `updatedAt` | `string` | ISO 8601 last update timestamp |
-| `messageCount` | `number` | Number of messages in history |
-| `lastEventSeq` | `number` | Latest persisted server-event sequence number when the session store is SQLite-backed. Summaries produced from legacy per-session JSON files only (no session DB) use `0` here—there is no event log; use `messageCount` / `updatedAt` for ordering and staleness. |
-| `hasPendingAsk` | `boolean` | Whether the session is currently waiting on an ask prompt |
-| `hasPendingApproval` | `boolean` | Whether the session is currently waiting on an approval prompt |
+| Field                | Type                                              | Description                                                                                                                                                                                                                                                        |
+| -------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `sessionId`          | `string`                                          | Session identifier                                                                                                                                                                                                                                                 |
+| `title`              | `string`                                          | Session title                                                                                                                                                                                                                                                      |
+| `titleSource`        | `"default" \| "model" \| "heuristic" \| "manual"` | Session title provenance                                                                                                                                                                                                                                           |
+| `titleModel`         | `string \| null`                                  | Model recorded when the title came from a model-generated title path                                                                                                                                                                                               |
+| `provider`           | `ProviderName`                                    | Provider                                                                                                                                                                                                                                                           |
+| `model`              | `string`                                          | Model                                                                                                                                                                                                                                                              |
+| `createdAt`          | `string`                                          | ISO 8601 creation timestamp                                                                                                                                                                                                                                        |
+| `updatedAt`          | `string`                                          | ISO 8601 last update timestamp                                                                                                                                                                                                                                     |
+| `messageCount`       | `number`                                          | Number of messages in history                                                                                                                                                                                                                                      |
+| `lastEventSeq`       | `number`                                          | Latest persisted server-event sequence number when the session store is SQLite-backed. Summaries produced from legacy per-session JSON files only (no session DB) use `0` here—there is no event log; use `messageCount` / `updatedAt` for ordering and staleness. |
+| `hasPendingAsk`      | `boolean`                                         | Whether the session is currently waiting on an ask prompt                                                                                                                                                                                                          |
+| `hasPendingApproval` | `boolean`                                         | Whether the session is currently waiting on an approval prompt                                                                                                                                                                                                     |
 
 ---
 
@@ -3620,46 +3711,46 @@ Materialized harness-owned snapshot response to `get_session_snapshot`.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"session_snapshot"` | — |
-| `sessionId` | `string` | Requester/control session identifier |
-| `targetSessionId` | `string` | Hydrated persisted root session |
-| `snapshot` | `SessionSnapshot` | Canonical materialized session snapshot |
+| Field             | Type                 | Description                             |
+| ----------------- | -------------------- | --------------------------------------- |
+| `type`            | `"session_snapshot"` | —                                       |
+| `sessionId`       | `string`             | Requester/control session identifier    |
+| `targetSessionId` | `string`             | Hydrated persisted root session         |
+| `snapshot`        | `SessionSnapshot`    | Canonical materialized session snapshot |
 
 **SessionSnapshot:**
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `sessionId` | `string` | Persisted session identifier |
-| `title` | `string` | Session title |
-| `titleSource` | `"default" \| "model" \| "heuristic" \| "manual"` | Session title provenance |
-| `titleModel` | `string \| null` | Model recorded when the title came from the model-title path |
-| `provider` | `ProviderName` | Provider |
-| `model` | `string` | Model |
-| `sessionKind` | `"root" \| "agent"` | Session kind |
-| `parentSessionId` | `string \| null` | Parent session for agent sessions |
-| `role` | `string \| null` | Agent role when `sessionKind` is `"agent"` |
-| `mode` | `string \| null` | Agent mode when present |
-| `depth` | `number \| null` | Agent depth when present |
-| `nickname` | `string \| null` | Optional agent nickname |
-| `requestedModel` | `string \| null` | Requested model, if recorded |
-| `effectiveModel` | `string \| null` | Effective model, if recorded |
-| `requestedReasoningEffort` | `string \| null` | Requested reasoning effort, if recorded |
-| `effectiveReasoningEffort` | `string \| null` | Effective reasoning effort, if recorded |
-| `executionState` | `string \| null` | Agent execution state, when present |
-| `lastMessagePreview` | `string \| null` | Latest assistant preview |
-| `createdAt` | `string` | ISO 8601 creation timestamp |
-| `updatedAt` | `string` | ISO 8601 last update timestamp |
-| `messageCount` | `number` | Number of persisted model/user messages |
-| `lastEventSeq` | `number` | Latest persisted server-event sequence number |
-| `feed` | `SessionFeedItem[]` | Materialized feed ready for thin-client rendering |
-| `agents` | `PersistentAgentSummary[]` | Child-agent summaries for root sessions |
-| `todos` | `TodoItem[]` | Latest todo state |
-| `sessionUsage` | `SessionUsageSnapshot \| null` | Full session usage snapshot |
-| `lastTurnUsage` | `{ turnId: string; usage: TurnUsage } \| null` | Latest turn usage shortcut |
-| `hasPendingAsk` | `boolean` | Whether the session is awaiting ask input |
-| `hasPendingApproval` | `boolean` | Whether the session is awaiting approval input |
+| Field                      | Type                                              | Description                                                  |
+| -------------------------- | ------------------------------------------------- | ------------------------------------------------------------ |
+| `sessionId`                | `string`                                          | Persisted session identifier                                 |
+| `title`                    | `string`                                          | Session title                                                |
+| `titleSource`              | `"default" \| "model" \| "heuristic" \| "manual"` | Session title provenance                                     |
+| `titleModel`               | `string \| null`                                  | Model recorded when the title came from the model-title path |
+| `provider`                 | `ProviderName`                                    | Provider                                                     |
+| `model`                    | `string`                                          | Model                                                        |
+| `sessionKind`              | `"root" \| "agent"`                               | Session kind                                                 |
+| `parentSessionId`          | `string \| null`                                  | Parent session for agent sessions                            |
+| `role`                     | `string \| null`                                  | Agent role when `sessionKind` is `"agent"`                   |
+| `mode`                     | `string \| null`                                  | Agent mode when present                                      |
+| `depth`                    | `number \| null`                                  | Agent depth when present                                     |
+| `nickname`                 | `string \| null`                                  | Optional agent nickname                                      |
+| `requestedModel`           | `string \| null`                                  | Requested model, if recorded                                 |
+| `effectiveModel`           | `string \| null`                                  | Effective model, if recorded                                 |
+| `requestedReasoningEffort` | `string \| null`                                  | Requested reasoning effort, if recorded                      |
+| `effectiveReasoningEffort` | `string \| null`                                  | Effective reasoning effort, if recorded                      |
+| `executionState`           | `string \| null`                                  | Agent execution state, when present                          |
+| `lastMessagePreview`       | `string \| null`                                  | Latest assistant preview                                     |
+| `createdAt`                | `string`                                          | ISO 8601 creation timestamp                                  |
+| `updatedAt`                | `string`                                          | ISO 8601 last update timestamp                               |
+| `messageCount`             | `number`                                          | Number of persisted model/user messages                      |
+| `lastEventSeq`             | `number`                                          | Latest persisted server-event sequence number                |
+| `feed`                     | `SessionFeedItem[]`                               | Materialized feed ready for thin-client rendering            |
+| `agents`                   | `PersistentAgentSummary[]`                        | Child-agent summaries for root sessions                      |
+| `todos`                    | `TodoItem[]`                                      | Latest todo state                                            |
+| `sessionUsage`             | `SessionUsageSnapshot \| null`                    | Full session usage snapshot                                  |
+| `lastTurnUsage`            | `{ turnId: string; usage: TurnUsage } \| null`    | Latest turn usage shortcut                                   |
+| `hasPendingAsk`            | `boolean`                                         | Whether the session is awaiting ask input                    |
+| `hasPendingApproval`       | `boolean`                                         | Whether the session is awaiting approval input               |
 
 ---
 
@@ -3689,11 +3780,11 @@ Confirmation that a persistent child session was created.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"agent_spawned"` | — |
-| `sessionId` | `string` | Parent session identifier |
-| `agent` | `PersistentAgentSummary` | Newly created child session |
+| Field       | Type                     | Description                 |
+| ----------- | ------------------------ | --------------------------- |
+| `type`      | `"agent_spawned"`        | —                           |
+| `sessionId` | `string`                 | Parent session identifier   |
+| `agent`     | `PersistentAgentSummary` | Newly created child session |
 
 ---
 
@@ -3725,35 +3816,35 @@ Persistent child-session list response to `agent_list_get`.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"agent_list"` | — |
-| `sessionId` | `string` | Parent session identifier |
-| `agents` | `PersistentAgentSummary[]` | Child sessions sorted by `updatedAt` descending |
+| Field       | Type                       | Description                                     |
+| ----------- | -------------------------- | ----------------------------------------------- |
+| `type`      | `"agent_list"`             | —                                               |
+| `sessionId` | `string`                   | Parent session identifier                       |
+| `agents`    | `PersistentAgentSummary[]` | Child sessions sorted by `updatedAt` descending |
 
 **PersistentAgentSummary:**
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `agentId` | `string` | Child session identifier |
-| `parentSessionId` | `string` | Parent/root session identifier |
-| `role` | `"default" \| "explorer" \| "research" \| "worker" \| "reviewer"` | Child-agent role |
-| `mode` | `"collaborative" \| "delegate"` | Agent mode |
-| `depth` | `number` | Child-agent nesting depth |
-| `requestedModel` | `string?` | Requested child model override |
-| `effectiveModel` | `string` | Effective child model |
-| `requestedReasoningEffort` | `string?` | Requested reasoning override |
-| `effectiveReasoningEffort` | `string?` | Effective reasoning setting |
-| `title` | `string` | Current child-session title |
-| `provider` | `ProviderName` | Current provider |
-| `createdAt` | `string` | ISO 8601 creation timestamp |
-| `updatedAt` | `string` | ISO 8601 last update timestamp |
-| `lifecycleState` | `"active" \| "closed"` | Persisted child-session state |
-| `executionState` | `"pending_init" \| "running" \| "completed" \| "errored" \| "closed"` | Current execution state |
-| `busy` | `boolean` | Whether the child session is mid-turn in memory |
-| `lastMessagePreview` | `string?` | Latest assistant preview text |
-| `sessionUsage` | `SessionUsageSnapshot \| null?` | Compact child-session usage snapshot, when the child session has reported usage |
-| `lastTurnUsage` | `TurnUsage \| null?` | Latest child-session turn usage shortcut, when available |
+| Field                      | Type                                                                  | Description                                                                     |
+| -------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `agentId`                  | `string`                                                              | Child session identifier                                                        |
+| `parentSessionId`          | `string`                                                              | Parent/root session identifier                                                  |
+| `role`                     | `"default" \| "explorer" \| "research" \| "worker" \| "reviewer"`     | Child-agent role                                                                |
+| `mode`                     | `"collaborative" \| "delegate"`                                       | Agent mode                                                                      |
+| `depth`                    | `number`                                                              | Child-agent nesting depth                                                       |
+| `requestedModel`           | `string?`                                                             | Requested child model override                                                  |
+| `effectiveModel`           | `string`                                                              | Effective child model                                                           |
+| `requestedReasoningEffort` | `string?`                                                             | Requested reasoning override                                                    |
+| `effectiveReasoningEffort` | `string?`                                                             | Effective reasoning setting                                                     |
+| `title`                    | `string`                                                              | Current child-session title                                                     |
+| `provider`                 | `ProviderName`                                                        | Current provider                                                                |
+| `createdAt`                | `string`                                                              | ISO 8601 creation timestamp                                                     |
+| `updatedAt`                | `string`                                                              | ISO 8601 last update timestamp                                                  |
+| `lifecycleState`           | `"active" \| "closed"`                                                | Persisted child-session state                                                   |
+| `executionState`           | `"pending_init" \| "running" \| "completed" \| "errored" \| "closed"` | Current execution state                                                         |
+| `busy`                     | `boolean`                                                             | Whether the child session is mid-turn in memory                                 |
+| `lastMessagePreview`       | `string?`                                                             | Latest assistant preview text                                                   |
+| `sessionUsage`             | `SessionUsageSnapshot \| null?`                                       | Compact child-session usage snapshot, when the child session has reported usage |
+| `lastTurnUsage`            | `TurnUsage \| null?`                                                  | Latest child-session turn usage shortcut, when available                        |
 
 ---
 
@@ -3855,17 +3946,17 @@ Result event emitted after an `agent_wait` request resolves or times out.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"agent_wait_result"` | — |
-| `sessionId` | `string` | Root session identifier |
-| `agentIds` | `string[]` | Requested child-agent identifiers from the matching `agent_wait` call |
-| `timedOut` | `boolean` | `true` when the wait window elapsed before the requested wait condition was satisfied |
-| `mode` | `"any" \| "all"` | Wait mode used for this request |
-| `agents` | `PersistentAgentSummary[]` | Latest known child summaries for the requested ids, returned in request order even on timeout |
-| `readyAgentIds` | `string[]` | Requested child ids currently in a terminal state (`completed`, `errored`, or `closed`) |
-| `erroredAgentIds` | `string[]` | Ready child ids that failed; their partial assistant text must not be treated as a successful result |
-| `inspections` | `AgentWaitInspection[]` | Optional rich results for ready child agents, present only when `includeFinalMessage` or `includeReport` was requested |
+| Field             | Type                       | Description                                                                                                            |
+| ----------------- | -------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `type`            | `"agent_wait_result"`      | —                                                                                                                      |
+| `sessionId`       | `string`                   | Root session identifier                                                                                                |
+| `agentIds`        | `string[]`                 | Requested child-agent identifiers from the matching `agent_wait` call                                                  |
+| `timedOut`        | `boolean`                  | `true` when the wait window elapsed before the requested wait condition was satisfied                                  |
+| `mode`            | `"any" \| "all"`           | Wait mode used for this request                                                                                        |
+| `agents`          | `PersistentAgentSummary[]` | Latest known child summaries for the requested ids, returned in request order even on timeout                          |
+| `readyAgentIds`   | `string[]`                 | Requested child ids currently in a terminal state (`completed`, `errored`, or `closed`)                                |
+| `erroredAgentIds` | `string[]`                 | Ready child ids that failed; their partial assistant text must not be treated as a successful result                   |
+| `inspections`     | `AgentWaitInspection[]`    | Optional rich results for ready child agents, present only when `includeFinalMessage` or `includeReport` was requested |
 
 ---
 
@@ -3907,19 +3998,19 @@ Live progress for a `workflow` tool run. Dry runs do not emit this event. Projec
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"workflow_progress"` | — |
-| `sessionId` | `string` | Root session identifier |
-| `progress.runId` | `string` | Host-minted run id (`wf_…`) |
-| `progress.name` | `string` | From script `meta.name` (falls back to `"workflow"`) |
-| `progress.phases` | `string[]` | Declared `meta.phases`, in order |
-| `progress.currentPhase` | `string \| null` | Active phase title, or `null` before the first `phase()` |
-| `progress.agents` | `object[]` | One row per attempted `agent()` call: `index`, `label`, `phase`, `state` (`queued`/`running`/`completed`/`errored`/`cached`), `agentId`, `usdCost`, and optional `error`. Calls rejected before spawn still receive an errored row. |
-| `progress.logs` | `string[]` | Lines the script emitted via `log()` |
-| `progress.spentUsd` | `number` | Cumulative USD spend across agents in this run |
-| `progress.error` | `string` | Optional terminal diagnostic for an errored or cancelled run |
-| `progress.outcome` | `"completed" \| "errored" \| "cancelled"` | Present only on the final emission for the run |
+| Field                   | Type                                      | Description                                                                                                                                                                                                                         |
+| ----------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`                  | `"workflow_progress"`                     | —                                                                                                                                                                                                                                   |
+| `sessionId`             | `string`                                  | Root session identifier                                                                                                                                                                                                             |
+| `progress.runId`        | `string`                                  | Host-minted run id (`wf_…`)                                                                                                                                                                                                         |
+| `progress.name`         | `string`                                  | From script `meta.name` (falls back to `"workflow"`)                                                                                                                                                                                |
+| `progress.phases`       | `string[]`                                | Declared `meta.phases`, in order                                                                                                                                                                                                    |
+| `progress.currentPhase` | `string \| null`                          | Active phase title, or `null` before the first `phase()`                                                                                                                                                                            |
+| `progress.agents`       | `object[]`                                | One row per attempted `agent()` call: `index`, `label`, `phase`, `state` (`queued`/`running`/`completed`/`errored`/`cached`), `agentId`, `usdCost`, and optional `error`. Calls rejected before spawn still receive an errored row. |
+| `progress.logs`         | `string[]`                                | Lines the script emitted via `log()`                                                                                                                                                                                                |
+| `progress.spentUsd`     | `number`                                  | Cumulative USD spend across agents in this run                                                                                                                                                                                      |
+| `progress.error`        | `string`                                  | Optional terminal diagnostic for an errored or cancelled run                                                                                                                                                                        |
+| `progress.outcome`      | `"completed" \| "errored" \| "cancelled"` | Present only on the final emission for the run                                                                                                                                                                                      |
 
 ---
 
@@ -3931,11 +4022,11 @@ Confirmation of session deletion response to `delete_session`.
 { "type": "session_deleted", "sessionId": "...", "targetSessionId": "old-session-id" }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"session_deleted"` | — |
-| `sessionId` | `string` | Session identifier |
-| `targetSessionId` | `string` | ID of the deleted session |
+| Field             | Type                | Description               |
+| ----------------- | ------------------- | ------------------------- |
+| `type`            | `"session_deleted"` | —                         |
+| `sessionId`       | `string`            | Session identifier        |
+| `targetSessionId` | `string`            | ID of the deleted session |
 
 ---
 
@@ -4005,59 +4096,59 @@ Current runtime config. Sent on connection and after `set_config`.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"session_config"` | — |
-| `sessionId` | `string` | Session identifier |
-| `config.yolo` | `boolean` | YOLO mode: all approvals are auto-approved (no prompts) and unscoped, non-read-only sessions run shell commands outside the OS sandbox with full access |
-| `config.observabilityEnabled` | `boolean` | Whether observability is enabled |
-| `config.backupsEnabled` | `boolean` | Whether advanced backups are enabled for the live session after applying any session-scoped override. Defaults to `false`. |
-| `config.defaultBackupsEnabled` | `boolean` | The persisted workspace backup default from the harness/core config, before any live session override is applied. Defaults to `false`. |
-| `config.advancedMemory` | `boolean` | Whether file-based advanced memory is enabled for the live session. This is a global persisted default, not a per-workspace toggle. Defaults to `false`. |
-| `config.memoryGenerationModel` | `string` | Explicit model id or `provider:modelId` ref used for advanced-memory generation; omitted when the session inherits the active model. |
-| `config.toolOutputOverflowChars` | `number \| null` | Effective character threshold for when oversized tool outputs start spilling into `.ModelScratchpad`; `null` disables spill files. Spill results still keep a fixed inline preview (currently the first 5,000 characters). The `skill` tool and all file content returned by `read` (including skill references and script source) stay inline regardless of this threshold. |
-| `config.defaultToolOutputOverflowChars` | `number \| null` | Persisted workspace overflow default when explicitly configured; omitted when the session is inheriting the built-in or user-level default |
-| `config.preferredChildModel` | `string` | Normalized same-provider fallback model identifier used for legacy/default suggestion state |
-| `config.childModelRoutingMode` | `"same-provider" \| "cross-provider-allowlist"` | Workspace child-routing policy |
-| `config.preferredChildModelRef` | `string` | Canonical preferred child target ref shown in workspace/UI suggestions |
-| `config.allowedChildModelRefs` | `string[]` | Exact cross-provider child target refs allowed for this workspace |
-| `config.maxSteps` | `number` | Maximum steps per turn |
-| `config.toolCalling` | `{ codeMode: boolean, deferredToolSearch: boolean, strategy: "auto" \| "native" \| "harness" }` | Effective deferred tool-search, programmatic tool-calling (`codeMode`), and execution strategy settings |
-| `config.providerOptions` | `object?` | Editable provider options when configured. The editable sections are `openai`, `codex-cli`, `google`, `lmstudio`, `anthropic`, `bedrock`, `together`, `fireworks`, `firepass`, `opencode-go`, `opencode-zen`, `claude-sdk` and `antigravity-acp`; the same sections are written to the workspace config when a default is saved, and `clearProviderOptions: true` deletes them. Endpoint, header and credential overrides are never editable (except a loopback `lmstudio.baseUrl`) |
-| `config.userName` | `string` | Effective user name |
-| `config.userProfile` | `object` | Effective user profile metadata used for prompt injection |
-| `config.userProfile.instructions` | `string` | Effective profile instructions |
-| `config.userProfile.work` | `string` | Effective profile work/job context |
-| `config.userProfile.details` | `string` | Effective profile details |
-| `config.providerOptions.openai.reasoningEffort` | `"none" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh"` | Current editable OpenAI reasoning effort |
-| `config.providerOptions.openai.reasoningSummary` | `"auto" \| "concise" \| "detailed"` | Current editable OpenAI reasoning summary |
-| `config.providerOptions.openai.textVerbosity` | `"low" \| "medium" \| "high"` | Current editable OpenAI verbosity |
-| `config.providerOptions.codex-cli.reasoningEffort` | `"none" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh"` | Current editable Codex CLI reasoning effort |
-| `config.providerOptions.codex-cli.reasoningSummary` | `"auto" \| "concise" \| "detailed"` | Current editable Codex CLI reasoning summary |
-| `config.providerOptions.codex-cli.textVerbosity` | `"low" \| "medium" \| "high"` | Current editable Codex CLI verbosity forwarded to Codex app-server as `model_verbosity` |
-| `config.providerOptions.codex-cli.webSearchBackend` | `"native" \| "exa" \| "parallel"` | Legacy Codex web search backend preference. Hybrid Codex app-server turns use Codex-native web search/fetch; local Exa/Parallel tools are reserved for non-Codex providers |
-| `config.providerOptions.codex-cli.webSearchMode` | `"disabled" \| "cached" \| "live"` | Codex native web-search mode forwarded to Codex app-server as `web_search` |
-| `config.providerOptions.codex-cli.webSearch.contextSize` | `"low" \| "medium" \| "high"` | Codex native web-search context size forwarded to Codex app-server as `tools.web_search.context_size` |
-| `config.providerOptions.codex-cli.webSearch.allowedDomains` | `string[]` | Codex native web-search allowed domains forwarded to Codex app-server as `tools.web_search.allowed_domains` |
-| `config.providerOptions.codex-cli.webSearch.location` | `{ country?, region?, city?, timezone? }` | Codex native web-search approximate location forwarded to Codex app-server as `tools.web_search.location` |
-| `config.providerOptions.google.nativeWebSearch` | `boolean` | Current Gemini built-in Google Search toggle |
-| `config.providerOptions.google.nativeWebSearchTypes` | `Array<"web_search" \| "image_search">` | Optional explicit Gemini search grounding types; web search is the default, with image search added by default only for image models that support Google image-search grounding |
-| `config.providerOptions.google.nativeImageSearch` | `boolean` | Convenience image-search opt-out when `nativeWebSearchTypes` is not explicit; ignored on models that do not support image-search grounding |
-| `config.providerOptions.google.nativeUrlContext` | `boolean` | Gemini built-in URL Context toggle; defaults to the native-search setting when web access is authorized |
-| `config.providerOptions.google.nativeFileSearch` | `string[] \| { enabled?, storeNames?, fileSearchStoreNames?, topK?, metadataFilter? }` | Explicit Gemini File Search store configuration. At least one store name is required before the tool is sent |
-| `config.providerOptions.google.nativeGoogleMaps` | `boolean \| { enabled?, enableWidget?, latitude?, longitude? }` | Explicit Gemini Maps tool configuration. Coordinates are optional user-location context and are only sent when configured |
-| `config.providerOptions.google.nativeMcpServer(s)` | — | Not editable or reported here: a remote MCP server carries an endpoint, headers and a credential, so it is honored only from the user config or built-in defaults (never from a workspace `.cowork/config.json`); `cowork/session/defaults/apply` rejects it and `cowork/session/config/set` drops it |
-| `config.providerOptions.google.thinkingConfig.thinkingLevel` | `"minimal" \| "low" \| "medium" \| "high" \| "xhigh"` | Current explicit Gemini `thinking_level` override when set. Omitted means the workspace is using Gemini's dynamic default; unsupported levels are dropped or downgraded per model |
-| `config.providerOptions.google.responseFormat` | `unknown` | Optional Gemini Interactions `response_format` payload for structured responses |
-| `config.providerOptions.google.responseMimeType` | `string` | Optional Gemini Interactions `response_mime_type` such as application/json |
-| `config.providerOptions.lmstudio.baseUrl` | `string` | Current LM Studio base URL override |
-| `config.providerOptions.lmstudio.contextLength` | `number` | Current requested LM Studio context length override |
-| `config.providerOptions.lmstudio.autoLoad` | `boolean` | Current LM Studio eager-load toggle |
-| `config.providerOptions.lmstudio.reloadOnContextMismatch` | `boolean` | Current LM Studio reload-on-context-mismatch toggle |
-| `config.providerOptions.lmstudio.reasoningEffort` | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | Current LM Studio reasoning effort |
-| `config.providerOptions.anthropic.effort` / `.reasoningEffort` | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | Current Anthropic effort |
-| `config.providerOptions.anthropic.thinking` | `{ type?: "adaptive" \| "enabled" \| "disabled", budgetTokens?: number }` | Current Anthropic thinking mode and budget |
-| `config.providerOptions.<bedrock \| together \| fireworks \| firepass \| opencode-go \| opencode-zen \| claude-sdk \| antigravity-acp>.reasoningEffort` / `.effort` | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | Current reasoning effort for that provider |
+| Field                                                                                                                                                               | Type                                                                                            | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`                                                                                                                                                              | `"session_config"`                                                                              | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `sessionId`                                                                                                                                                         | `string`                                                                                        | Session identifier                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `config.yolo`                                                                                                                                                       | `boolean`                                                                                       | YOLO mode: all approvals are auto-approved (no prompts) and unscoped, non-read-only sessions run shell commands outside the OS sandbox with full access                                                                                                                                                                                                                                                                                                                             |
+| `config.observabilityEnabled`                                                                                                                                       | `boolean`                                                                                       | Whether observability is enabled                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `config.backupsEnabled`                                                                                                                                             | `boolean`                                                                                       | Whether advanced backups are enabled for the live session after applying any session-scoped override. Defaults to `false`.                                                                                                                                                                                                                                                                                                                                                          |
+| `config.defaultBackupsEnabled`                                                                                                                                      | `boolean`                                                                                       | The persisted workspace backup default from the harness/core config, before any live session override is applied. Defaults to `false`.                                                                                                                                                                                                                                                                                                                                              |
+| `config.advancedMemory`                                                                                                                                             | `boolean`                                                                                       | Whether file-based advanced memory is enabled for the live session. This is a global persisted default, not a per-workspace toggle. Defaults to `false`.                                                                                                                                                                                                                                                                                                                            |
+| `config.memoryGenerationModel`                                                                                                                                      | `string`                                                                                        | Explicit model id or `provider:modelId` ref used for advanced-memory generation; omitted when the session inherits the active model.                                                                                                                                                                                                                                                                                                                                                |
+| `config.toolOutputOverflowChars`                                                                                                                                    | `number \| null`                                                                                | Effective character threshold for when oversized tool outputs start spilling into `.ModelScratchpad`; `null` disables spill files. Spill results still keep a fixed inline preview (currently the first 5,000 characters). The `skill` tool and all file content returned by `read` (including skill references and script source) stay inline regardless of this threshold.                                                                                                        |
+| `config.defaultToolOutputOverflowChars`                                                                                                                             | `number \| null`                                                                                | Persisted workspace overflow default when explicitly configured; omitted when the session is inheriting the built-in or user-level default                                                                                                                                                                                                                                                                                                                                          |
+| `config.preferredChildModel`                                                                                                                                        | `string`                                                                                        | Normalized same-provider fallback model identifier used for legacy/default suggestion state                                                                                                                                                                                                                                                                                                                                                                                         |
+| `config.childModelRoutingMode`                                                                                                                                      | `"same-provider" \| "cross-provider-allowlist"`                                                 | Workspace child-routing policy                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `config.preferredChildModelRef`                                                                                                                                     | `string`                                                                                        | Canonical preferred child target ref shown in workspace/UI suggestions                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `config.allowedChildModelRefs`                                                                                                                                      | `string[]`                                                                                      | Exact cross-provider child target refs allowed for this workspace                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `config.maxSteps`                                                                                                                                                   | `number`                                                                                        | Maximum steps per turn                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `config.toolCalling`                                                                                                                                                | `{ codeMode: boolean, deferredToolSearch: boolean, strategy: "auto" \| "native" \| "harness" }` | Effective deferred tool-search, programmatic tool-calling (`codeMode`), and execution strategy settings                                                                                                                                                                                                                                                                                                                                                                             |
+| `config.providerOptions`                                                                                                                                            | `object?`                                                                                       | Editable provider options when configured. The editable sections are `openai`, `codex-cli`, `google`, `lmstudio`, `anthropic`, `bedrock`, `together`, `fireworks`, `firepass`, `opencode-go`, `opencode-zen`, `claude-sdk` and `antigravity-acp`; the same sections are written to the workspace config when a default is saved, and `clearProviderOptions: true` deletes them. Endpoint, header and credential overrides are never editable (except a loopback `lmstudio.baseUrl`) |
+| `config.userName`                                                                                                                                                   | `string`                                                                                        | Effective user name                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `config.userProfile`                                                                                                                                                | `object`                                                                                        | Effective user profile metadata used for prompt injection                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `config.userProfile.instructions`                                                                                                                                   | `string`                                                                                        | Effective profile instructions                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `config.userProfile.work`                                                                                                                                           | `string`                                                                                        | Effective profile work/job context                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `config.userProfile.details`                                                                                                                                        | `string`                                                                                        | Effective profile details                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `config.providerOptions.openai.reasoningEffort`                                                                                                                     | `"none" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh"`                                 | Current editable OpenAI reasoning effort                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `config.providerOptions.openai.reasoningSummary`                                                                                                                    | `"auto" \| "concise" \| "detailed"`                                                             | Current editable OpenAI reasoning summary                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `config.providerOptions.openai.textVerbosity`                                                                                                                       | `"low" \| "medium" \| "high"`                                                                   | Current editable OpenAI verbosity                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `config.providerOptions.codex-cli.reasoningEffort`                                                                                                                  | `"none" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh"`                                 | Current editable Codex CLI reasoning effort                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `config.providerOptions.codex-cli.reasoningSummary`                                                                                                                 | `"auto" \| "concise" \| "detailed"`                                                             | Current editable Codex CLI reasoning summary                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `config.providerOptions.codex-cli.textVerbosity`                                                                                                                    | `"low" \| "medium" \| "high"`                                                                   | Current editable Codex CLI verbosity forwarded to Codex app-server as `model_verbosity`                                                                                                                                                                                                                                                                                                                                                                                             |
+| `config.providerOptions.codex-cli.webSearchBackend`                                                                                                                 | `"native" \| "exa" \| "parallel"`                                                               | Legacy Codex web search backend preference. Hybrid Codex app-server turns use Codex-native web search/fetch; local Exa/Parallel tools are reserved for non-Codex providers                                                                                                                                                                                                                                                                                                          |
+| `config.providerOptions.codex-cli.webSearchMode`                                                                                                                    | `"disabled" \| "cached" \| "live"`                                                              | Codex native web-search mode forwarded to Codex app-server as `web_search`                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `config.providerOptions.codex-cli.webSearch.contextSize`                                                                                                            | `"low" \| "medium" \| "high"`                                                                   | Codex native web-search context size forwarded to Codex app-server as `tools.web_search.context_size`                                                                                                                                                                                                                                                                                                                                                                               |
+| `config.providerOptions.codex-cli.webSearch.allowedDomains`                                                                                                         | `string[]`                                                                                      | Codex native web-search allowed domains forwarded to Codex app-server as `tools.web_search.allowed_domains`                                                                                                                                                                                                                                                                                                                                                                         |
+| `config.providerOptions.codex-cli.webSearch.location`                                                                                                               | `{ country?, region?, city?, timezone? }`                                                       | Codex native web-search approximate location forwarded to Codex app-server as `tools.web_search.location`                                                                                                                                                                                                                                                                                                                                                                           |
+| `config.providerOptions.google.nativeWebSearch`                                                                                                                     | `boolean`                                                                                       | Current Gemini built-in Google Search toggle                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `config.providerOptions.google.nativeWebSearchTypes`                                                                                                                | `Array<"web_search" \| "image_search">`                                                         | Optional explicit Gemini search grounding types; web search is the default, with image search added by default only for image models that support Google image-search grounding                                                                                                                                                                                                                                                                                                     |
+| `config.providerOptions.google.nativeImageSearch`                                                                                                                   | `boolean`                                                                                       | Convenience image-search opt-out when `nativeWebSearchTypes` is not explicit; ignored on models that do not support image-search grounding                                                                                                                                                                                                                                                                                                                                          |
+| `config.providerOptions.google.nativeUrlContext`                                                                                                                    | `boolean`                                                                                       | Gemini built-in URL Context toggle; defaults to the native-search setting when web access is authorized                                                                                                                                                                                                                                                                                                                                                                             |
+| `config.providerOptions.google.nativeFileSearch`                                                                                                                    | `string[] \| { enabled?, storeNames?, fileSearchStoreNames?, topK?, metadataFilter? }`          | Explicit Gemini File Search store configuration. At least one store name is required before the tool is sent                                                                                                                                                                                                                                                                                                                                                                        |
+| `config.providerOptions.google.nativeGoogleMaps`                                                                                                                    | `boolean \| { enabled?, enableWidget?, latitude?, longitude? }`                                 | Explicit Gemini Maps tool configuration. Coordinates are optional user-location context and are only sent when configured                                                                                                                                                                                                                                                                                                                                                           |
+| `config.providerOptions.google.nativeMcpServer(s)`                                                                                                                  | —                                                                                               | Not editable or reported here: a remote MCP server carries an endpoint, headers and a credential, so it is honored only from the user config or built-in defaults (never from a workspace `.cowork/config.json`); `cowork/session/defaults/apply` rejects it and `cowork/session/config/set` drops it                                                                                                                                                                               |
+| `config.providerOptions.google.thinkingConfig.thinkingLevel`                                                                                                        | `"minimal" \| "low" \| "medium" \| "high" \| "xhigh"`                                           | Current explicit Gemini `thinking_level` override when set. Omitted means the workspace is using Gemini's dynamic default; unsupported levels are dropped or downgraded per model                                                                                                                                                                                                                                                                                                   |
+| `config.providerOptions.google.responseFormat`                                                                                                                      | `unknown`                                                                                       | Optional Gemini Interactions `response_format` payload for structured responses                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `config.providerOptions.google.responseMimeType`                                                                                                                    | `string`                                                                                        | Optional Gemini Interactions `response_mime_type` such as application/json                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `config.providerOptions.lmstudio.baseUrl`                                                                                                                           | `string`                                                                                        | Current LM Studio base URL override                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `config.providerOptions.lmstudio.contextLength`                                                                                                                     | `number`                                                                                        | Current requested LM Studio context length override                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `config.providerOptions.lmstudio.autoLoad`                                                                                                                          | `boolean`                                                                                       | Current LM Studio eager-load toggle                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `config.providerOptions.lmstudio.reloadOnContextMismatch`                                                                                                           | `boolean`                                                                                       | Current LM Studio reload-on-context-mismatch toggle                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `config.providerOptions.lmstudio.reasoningEffort`                                                                                                                   | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"`             | Current LM Studio reasoning effort                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `config.providerOptions.anthropic.effort` / `.reasoningEffort`                                                                                                      | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"`             | Current Anthropic effort                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `config.providerOptions.anthropic.thinking`                                                                                                                         | `{ type?: "adaptive" \| "enabled" \| "disabled", budgetTokens?: number }`                       | Current Anthropic thinking mode and budget                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `config.providerOptions.<bedrock \| together \| fireworks \| firepass \| opencode-go \| opencode-zen \| claude-sdk \| antigravity-acp>.reasoningEffort` / `.effort` | `"none" \| "minimal" \| "light" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"`             | Current reasoning effort for that provider                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ---
 
@@ -4081,16 +4172,16 @@ Current memory entries for workspace/user scopes.
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"memory_list"` | — |
-| `sessionId` | `string` | Session identifier |
-| `memories` | `Array<object>` | Current memory entries |
-| `memories[].id` | `string` | Memory identifier |
-| `memories[].scope` | `"workspace" \| "user"` | Memory scope |
-| `memories[].content` | `string` | Memory text |
-| `memories[].createdAt` | `string` | ISO timestamp |
-| `memories[].updatedAt` | `string` | ISO timestamp |
+| Field                  | Type                    | Description            |
+| ---------------------- | ----------------------- | ---------------------- |
+| `type`                 | `"memory_list"`         | —                      |
+| `sessionId`            | `string`                | Session identifier     |
+| `memories`             | `Array<object>`         | Current memory entries |
+| `memories[].id`        | `string`                | Memory identifier      |
+| `memories[].scope`     | `"workspace" \| "user"` | Memory scope           |
+| `memories[].content`   | `string`                | Memory text            |
+| `memories[].createdAt` | `string`                | ISO timestamp          |
+| `memories[].updatedAt` | `string`                | ISO timestamp          |
 
 ---
 
@@ -4099,15 +4190,20 @@ Current memory entries for workspace/user scopes.
 File upload confirmation response to `upload_file` or `cowork/session/file/upload`.
 
 ```json
-{ "type": "file_uploaded", "sessionId": "...", "filename": "image.png", "path": "/path/to/uploads/image.png" }
+{
+  "type": "file_uploaded",
+  "sessionId": "...",
+  "filename": "image.png",
+  "path": "/path/to/uploads/image.png"
+}
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"file_uploaded"` | — |
-| `sessionId` | `string` | Session identifier |
-| `filename` | `string` | Sanitized filename |
-| `path` | `string` | Absolute path where the file was written |
+| Field       | Type              | Description                              |
+| ----------- | ----------------- | ---------------------------------------- |
+| `type`      | `"file_uploaded"` | —                                        |
+| `sessionId` | `string`          | Session identifier                       |
+| `filename`  | `string`          | Sanitized filename                       |
+| `path`      | `string`          | Absolute path where the file was written |
 
 ---
 
@@ -4125,13 +4221,13 @@ Structured error event. Can be emitted in response to any client message or duri
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `"error"` | — |
-| `sessionId` | `string` | Session identifier |
-| `message` | `string` | Human-readable error description |
-| `code` | `ServerErrorCode` | Machine-readable error code (see [ServerErrorCode](#servererrorcode)) |
-| `source` | `ServerErrorSource` | Error origin (see [ServerErrorSource](#servererrorsource)) |
-| `data` | `ServerErrorData?` | Optional structured error payload, for example task lock data with `lockKind`, `taskId`, and `taskStatus` |
-| `clientMessageId` | `string?` | Original client id when the error drops an already accepted queued steer |
-| `steerRequestId` | `string?` | Stable correlation id when the error is a direct or asynchronous `turn/steer` outcome |
+| Field             | Type                | Description                                                                                               |
+| ----------------- | ------------------- | --------------------------------------------------------------------------------------------------------- |
+| `type`            | `"error"`           | —                                                                                                         |
+| `sessionId`       | `string`            | Session identifier                                                                                        |
+| `message`         | `string`            | Human-readable error description                                                                          |
+| `code`            | `ServerErrorCode`   | Machine-readable error code (see [ServerErrorCode](#servererrorcode))                                     |
+| `source`          | `ServerErrorSource` | Error origin (see [ServerErrorSource](#servererrorsource))                                                |
+| `data`            | `ServerErrorData?`  | Optional structured error payload, for example task lock data with `lockKind`, `taskId`, and `taskStatus` |
+| `clientMessageId` | `string?`           | Original client id when the error drops an already accepted queued steer                                  |
+| `steerRequestId`  | `string?`           | Stable correlation id when the error is a direct or asynchronous `turn/steer` outcome                     |

@@ -3,6 +3,9 @@
 //!
 //! Mirrors `src/server/tasks/taskReviewPolicy.ts` and directive/context types
 //! in `src/shared/tasks.ts`.
+//!
+//! **Deprecated:** Durable Task mode is deprecated and off by default. Do not build new
+//! features on top of this module.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;

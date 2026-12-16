@@ -129,8 +129,8 @@ fn optional_features(s: &AppState, k: &Kit, t: &ThemeTokens) -> rune::El {
     let features = [
         (
             "tasks",
-            "Tasks",
-            "Track work across conversations and review task results. Restart Cowork to apply changes to open workspaces.",
+            "Tasks (Deprecated)",
+            "Deprecated: track work across conversations and review task results. Off by default and slated for removal or replacement. Restart Cowork to apply changes to open workspaces.",
         ),
         (
             "canvas",

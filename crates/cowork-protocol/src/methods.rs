@@ -161,6 +161,7 @@ pub const REQUEST_METHODS: &[&str] = &[
     "cowork/workspace/office/open",
     "cowork/workspace/office/save",
     "cowork/workspace/presentation/preview",
+    // Deprecated: durable Task mode (`task/*`) is off by default. Do not add new task routes.
     "task/create",
     "task/list",
     "task/read",
@@ -338,6 +339,7 @@ pub const RESULT_METHODS: &[&str] = &[
     "cowork/workspace/office/open",
     "cowork/workspace/office/save",
     "cowork/workspace/presentation/preview",
+    // Deprecated: durable Task mode (`task/*`) is off by default. Do not add new task routes.
     "task/create",
     "task/list",
     "task/read",

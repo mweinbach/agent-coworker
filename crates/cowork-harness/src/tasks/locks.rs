@@ -1,6 +1,9 @@
 //! Session and task lock registry (`active_source_chat` and `terminal_task_thread`).
 //!
 //! Mirrors `src/server/session/taskLocks.ts`.
+//!
+//! **Deprecated:** Durable Task mode is deprecated and off by default. Do not build new
+//! features on top of this module.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;

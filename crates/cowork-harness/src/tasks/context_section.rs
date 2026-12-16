@@ -1,6 +1,9 @@
 //! Renders the `## Active Task` system-prompt section for task-mode threads.
 //!
 //! Mirrors `src/sessionContext/renderTaskContextSection.ts`.
+//!
+//! **Deprecated:** Durable Task mode is deprecated and off by default. Do not build new
+//! features on top of this module.
 
 use cowork_storage::{
     MAX_TASK_REVIEW_ROUNDS, TaskContextSnapshot, get_pending_task_review,

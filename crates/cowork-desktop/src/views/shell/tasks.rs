@@ -1,5 +1,8 @@
 //! Tasks & Workflow Runs views (`TaskView`, `NewTaskLanding`, `TaskQuestionsCard`,
 //! `ArtifactReviewCard`, `TaskContextSidebar`, `WorkflowRunsPanel`).
+//!
+//! **Deprecated (Tasks only):** Durable Task mode is deprecated and off by default. Do not
+//! build new features on top of the Tasks views; `WorkflowRunsPanel` is unaffected.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

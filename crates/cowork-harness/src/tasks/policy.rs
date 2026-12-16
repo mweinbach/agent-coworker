@@ -2,6 +2,9 @@
 //! prompts, media-type mapping, and typed coordinator errors.
 //!
 //! Mirrors `src/server/tasks/taskPolicy.ts`.
+//!
+//! **Deprecated:** Durable Task mode is deprecated and off by default. Do not build new
+//! features on top of this module.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

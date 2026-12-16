@@ -77,8 +77,8 @@ pub const KNOWN_FEATURE_FLAGS: &[FeatureFlagMeta] = &[
     },
     FeatureFlagMeta {
         id: "tasks",
-        label: "Tasks",
-        description: "Organize project tasks, review work items and track artifact versions.",
+        label: "Tasks (Deprecated)",
+        description: "Deprecated: organize project tasks, review work items and track artifact versions. Off by default.",
         default_enabled: false,
         restart_required: true,
         packaged_forced_off: false,

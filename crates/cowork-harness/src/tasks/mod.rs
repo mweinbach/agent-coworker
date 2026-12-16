@@ -1,5 +1,8 @@
 //! Durable Project Task Mode orchestration (`TaskCoordinator`), lock enforcement,
 //! system-prompt context rendering, and artifact preview/comparison services.
+//!
+//! **Deprecated:** Durable Task mode is deprecated and off by default. Do not build new
+//! features on top of `cowork_harness::tasks`.
 
 pub mod context_section;
 pub mod coordinator;

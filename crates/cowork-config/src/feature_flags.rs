@@ -53,6 +53,7 @@ pub struct FeatureFlags {
     pub workspace_lifecycle: bool,
     pub open_ai_native_connectors: bool,
     pub canvas: bool,
+    /// Deprecated: durable Task mode is off by default and slated for removal or replacement.
     pub tasks: bool,
     pub workflows: bool,
 }

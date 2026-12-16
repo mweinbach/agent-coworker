@@ -1,6 +1,9 @@
 //! Full SQLite task repository methods on `SessionDb` over the 16 task tables.
 //!
 //! Mirrors `src/server/sessionDb/tasks.ts` and the task methods on `src/server/sessionDb.ts`.
+//!
+//! **Deprecated:** Durable Task mode is deprecated and off by default. Keep these methods
+//! compatible with existing databases, but do not build new features on top of them.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;

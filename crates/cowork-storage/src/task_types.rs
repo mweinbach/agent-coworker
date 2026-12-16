@@ -1,4 +1,7 @@
 //! Durable Task Mode types matching `src/shared/tasks.ts` and `src/server/sessionDb/tasks.ts`.
+//!
+//! **Deprecated:** Durable Task mode is deprecated and off by default. Do not build new
+//! features on top of these types.
 
 use std::collections::{BTreeMap, HashSet};
 

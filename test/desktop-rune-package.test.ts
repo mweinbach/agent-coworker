@@ -54,6 +54,7 @@ import {
   validateUpdaterFragment,
 } from "../scripts/desktop_rune_release_manifest";
 import { parseFlagValue, resolveBuildTarget } from "../scripts/releaseBuildUtils";
+import { hostPlatform } from "../src/platform/host";
 import { scratchRoots } from "../src/platform/scratchRoots";
 import { buildSidecarManifest, resolveStagedBinariesDir } from "../src/platform/sidecar";
 
@@ -286,12 +287,12 @@ describe("desktop_rune_package CLI and build config helpers", () => {
         "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64",
       ]);
       expect(await fs.readdir(cacheDir)).toEqual(["AppRun-x86_64"]);
-      if (process.platform !== "win32") {
+      if (hostPlatform() !== "win32") {
         expect((await fs.stat(downloadedPath)).mode & 0o777).toBe(0o755);
       }
 
       // Existing cached AppRun with cargo-packager's 0764 mode is chmodded without re-downloading.
-      if (process.platform !== "win32") {
+      if (hostPlatform() !== "win32") {
         await fs.chmod(downloadedPath, 0o764);
       }
       await ensureLinuxAppRunExecutable({
@@ -301,7 +302,7 @@ describe("desktop_rune_package CLI and build config helpers", () => {
           throw new Error("should not re-download existing AppRun");
         },
       });
-      if (process.platform !== "win32") {
+      if (hostPlatform() !== "win32") {
         expect((await fs.stat(downloadedPath)).mode & 0o777).toBe(0o755);
       }
 

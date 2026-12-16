@@ -1,11 +1,15 @@
 import { createHash } from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { which } from "../src/platform/exec";
 import { hostArch, hostPlatform } from "../src/platform/host";
+import {
+  isAbsolute as isStyleAbsolute,
+  join as joinStyle,
+  resolve as resolveStyle,
+} from "../src/platform/pathString";
 import { home } from "../src/platform/paths";
 import { scratchRoots } from "../src/platform/scratchRoots";
 import {
@@ -968,17 +972,17 @@ const LINUX_APPRUN_SHA256 = {
 
 export function resolveCargoPackagerAppImageCacheDir(
   env: NodeJS.ProcessEnv = process.env,
-  fallbackHomeDir: string = os.homedir(),
+  fallbackHomeDir: string = home({}, "linux"),
 ): string {
   const xdg = env.XDG_CACHE_HOME?.trim();
   // Matches `dirs::cache_dir()` on Linux: uses `$XDG_CACHE_HOME` only when absolute,
   // otherwise `$HOME/.cache` (ignoring `COWORK_HOME_OVERRIDE`, which `cargo-packager` ignores).
-  if (xdg && path.posix.isAbsolute(xdg)) {
-    return path.posix.join(xdg, ".cargo-packager", "AppImage");
+  if (xdg && isStyleAbsolute(xdg, "posix")) {
+    return joinStyle("posix", xdg, ".cargo-packager", "AppImage");
   }
   const envHome = env.HOME?.trim();
-  const homeDir = envHome ? path.posix.resolve(envHome) : fallbackHomeDir;
-  return path.posix.join(homeDir, ".cache", ".cargo-packager", "AppImage");
+  const homeDir = envHome ? resolveStyle(envHome, "posix") : fallbackHomeDir;
+  return joinStyle("posix", homeDir, ".cache", ".cargo-packager", "AppImage");
 }
 
 async function downloadAppRunBytes(url: string): Promise<Uint8Array> {

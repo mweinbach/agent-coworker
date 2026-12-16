@@ -51,7 +51,7 @@ describe("docs checker parity", () => {
     expect(wsProtocol).toContain("### TurnCostEntry");
     expect(wsProtocol).toContain("### TurnUsage");
     expect(wsProtocol).toContain("### ModelPricing");
-    expect(wsProtocol).toContain("| `usage` | `SessionUsageSnapshot \\| null` |");
+    expect(wsProtocol).toMatch(/\|\s*`usage`\s*\|\s*`SessionUsageSnapshot \\\| null`\s*\|/);
   });
 
   test("extractMarkdownLinks returns local doc links", () => {

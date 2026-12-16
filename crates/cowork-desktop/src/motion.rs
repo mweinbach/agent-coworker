@@ -253,6 +253,39 @@ impl MotionTokens {
         }
     }
 
+    /// Crisp enter/exit spring pair for anchored popovers, dropdown menus, and floating pills.
+    ///
+    /// Enter stays taut and responsive (`0.18s` Expressive with gentle damping, `0.16s` critically
+    /// damped Standard); exit runs on `effects.fast` (`0.10s`, `bounce = 0.0`) so dismissing a
+    /// popover gives a real smooth tuck-and-fade that clears before underlying hover feels ghostly.
+    pub const fn popover_pair(self) -> SpringPair {
+        if self.reduced {
+            SpringPair::new(self.effects.fast, self.effects.fast)
+        } else {
+            let enter = match self.style {
+                MotionStyle::Expressive => Spring::new(0.18, 0.12),
+                MotionStyle::Standard => Spring::new(0.16, 0.0),
+            };
+            SpringPair::new(enter, self.effects.fast)
+        }
+    }
+
+    /// Crisp enter/exit spring pair for centered modal cards, command palette, and dialogs.
+    ///
+    /// Enter settles quickly without a bouncy slap; exit is strictly critically damped and short
+    /// (`0.11s`) so closing feels responsive with no opaque hang.
+    pub const fn overlay_card_pair(self) -> SpringPair {
+        if self.reduced {
+            SpringPair::new(self.effects.fast, self.effects.fast)
+        } else {
+            let enter = match self.style {
+                MotionStyle::Expressive => Spring::new(0.20, 0.10),
+                MotionStyle::Standard => Spring::new(0.18, 0.0),
+            };
+            SpringPair::new(enter, Spring::new(0.11, 0.0))
+        }
+    }
+
     /// Non-overshooting enter/exit spring pair for backdrop scrims and pure opacity transitions.
     pub const fn scrim_pair(self) -> SpringPair {
         SpringPair::new(self.effects.default, self.effects.fast)
@@ -320,63 +353,115 @@ impl MotionTokens {
         }
     }
 
-    /// Anchored modal/palette card transition: solid physical scale morph (`0.90 -> 1.0` with
-    /// top-weighted anchor and subtle drop) without fading from invisible or clipping hit targets;
-    /// pure opacity crossfade under Reduce Motion.
+    /// Anchored modal/palette card transition: crisp Spotlight-style fade + gentle scale
+    /// (`0.96 -> 1.0`, top-weighted anchor and subtle `-8pt` drop) on open and fast critically
+    /// damped tuck-and-fade on close; pure opacity crossfade under Reduce Motion.
     pub fn overlay_card_transition(self) -> Transition {
         if self.reduced {
-            Transition::opacity().springs(self.overlay_pair())
+            Transition::opacity().springs(self.overlay_card_pair())
         } else {
             let enter = Effect {
-                opacity: 1.0,
-                scale: 0.90,
-                anchor: Vec2::new(0.5, 0.15),
-                offset: Vec2::new(0.0, -10.0),
+                opacity: 0.0,
+                scale: 0.96,
+                anchor: Vec2::new(0.5, 0.35),
+                offset: Vec2::new(0.0, -8.0),
                 ..Effect::IDENTITY
             };
             let exit = Effect {
-                scale: 0.92,
-                anchor: Vec2::new(0.5, 0.15),
-                offset: Vec2::new(0.0, -8.0),
+                opacity: 0.0,
+                scale: 0.96,
+                anchor: Vec2::new(0.5, 0.35),
+                offset: Vec2::new(0.0, -6.0),
                 ..Effect::IDENTITY
             };
             Transition {
                 insertion: enter,
                 removal: exit,
                 pop_layout: true,
-                springs: self.overlay_pair(),
+                springs: self.overlay_card_pair(),
             }
         }
     }
 
-    /// Adaptive edge drawer transition: solid edge slide + origin-anchored morph scale + reveal
-    /// without fading from transparent (opacity-only under Reduce Motion).
+    /// Centered full-window dialog layer transition (for `rune_kit::Dialog` layer wrappers):
+    /// subtle fade + center-anchored scale (`0.96 -> 1.0`) and crisp critically damped exit;
+    /// pure opacity crossfade under Reduce Motion.
+    pub fn dialog_layer_transition(self) -> Transition {
+        if self.reduced {
+            Transition::opacity().springs(self.overlay_card_pair())
+        } else {
+            let enter = Effect {
+                opacity: 0.0,
+                scale: 0.96,
+                anchor: Vec2::new(0.5, 0.5),
+                offset: Vec2::new(0.0, -6.0),
+                ..Effect::IDENTITY
+            };
+            let exit = Effect {
+                opacity: 0.0,
+                scale: 0.96,
+                anchor: Vec2::new(0.5, 0.5),
+                offset: Vec2::new(0.0, -4.0),
+                ..Effect::IDENTITY
+            };
+            Transition {
+                insertion: enter,
+                removal: exit,
+                pop_layout: true,
+                springs: self.overlay_card_pair(),
+            }
+        }
+    }
+
+    /// Builds a `rune_kit::Dialog` and upgrades its scrim and layer container (when open) with
+    /// Cowork's zero-overshoot scrim fade and crisp modal card open/close transitions.
+    pub fn build_dialog(
+        self,
+        dialog: rune_kit::Dialog,
+        k: &rune_kit::Kit,
+        overlays: &mut Vec<rune::El>,
+    ) {
+        let before = overlays.len();
+        dialog.build(k, overlays);
+        let added = overlays.len() - before;
+        if added >= 2 {
+            let scrim_el = std::mem::replace(&mut overlays[before], rune::el());
+            overlays[before] = scrim_el.transition(self.scrim_transition());
+            let layer_el = std::mem::replace(&mut overlays[before + 1], rune::el());
+            overlays[before + 1] = layer_el
+                .transition(self.dialog_layer_transition())
+                .motion_intent(self.overshoot_intent());
+        } else if added == 1 {
+            let layer_el = std::mem::replace(&mut overlays[before], rune::el());
+            overlays[before] = layer_el
+                .transition(self.dialog_layer_transition())
+                .motion_intent(self.overshoot_intent());
+        }
+    }
+
+    /// Adaptive edge drawer transition: flush full-height edge slide + soft edge reveal at full
+    /// opacity on a critically damped spring (opacity-only under Reduce Motion).
     pub fn drawer_transition(self, edge: Edge) -> Transition {
         if self.reduced {
-            Transition::opacity().springs(self.overlay_pair())
+            Transition::opacity().springs(self.overlay_card_pair())
         } else {
-            let anchor = match edge {
-                Edge::Leading => Vec2::new(0.0, 0.5),
-                Edge::Trailing => Vec2::new(1.0, 0.5),
-                Edge::Top => Vec2::new(0.5, 0.0),
-                Edge::Bottom => Vec2::new(0.5, 1.0),
-            };
             let eff = Effect {
                 opacity: 1.0,
-                scale: 0.92,
-                anchor,
+                scale: 1.0,
                 offset_fraction: edge.direction(),
                 reveal: Some(Reveal {
                     edge,
-                    feather: 18.0,
+                    feather: 12.0,
                 }),
                 ..Effect::IDENTITY
             };
+            let enter = Spring::new((self.spatial.pane.duration * 0.85).max(0.18), 0.0);
+            let exit = Spring::new(0.18, 0.0);
             Transition {
                 insertion: eff,
                 removal: eff,
                 pop_layout: true,
-                springs: self.overlay_pair(),
+                springs: SpringPair::new(enter, exit),
             }
         }
     }
@@ -426,22 +511,21 @@ impl MotionTokens {
         }
     }
 
-    /// Collapsible section / folder / panel grow-and-morph transition: solid full-opacity soft
-    /// vertical wipe (`Edge::Top`), top-anchored scale morph (`0.90 -> 1.0`), gentle `-8pt`
-    /// unfold, and analytical in-flow collapse (`.hold_layout()`) so siblings below glide
-    /// smoothly instead of fading or popping. Opacity-only under Reduce Motion.
+    /// Collapsible section / folder / panel grow transition: solid full-opacity soft vertical
+    /// wipe (`Edge::Top`), gentle `-6pt` unfold, zero horizontal pinch (`scale: 1.0`), and
+    /// analytical in-flow collapse (`.hold_layout()`) on critically damped springs. Opacity-only
+    /// under Reduce Motion.
     pub fn section_grow_transition(self) -> Transition {
         if self.reduced {
             Transition::opacity().springs(SpringPair::new(self.effects.fast, self.effects.fast))
         } else {
             let eff = Effect {
                 opacity: 1.0,
-                scale: 0.90,
-                anchor: Vec2::new(0.5, 0.0),
-                offset: Vec2::new(0.0, -8.0),
+                scale: 1.0,
+                offset: Vec2::new(0.0, -6.0),
                 reveal: Some(Reveal {
                     edge: Edge::Top,
-                    feather: 18.0,
+                    feather: 14.0,
                 }),
                 ..Effect::IDENTITY
             };
@@ -449,60 +533,71 @@ impl MotionTokens {
                 insertion: eff,
                 removal: eff,
                 pop_layout: false,
-                springs: SpringPair::new(self.spatial.fast, self.effects.fast),
+                springs: SpringPair::new(self.fold_spring(), self.effects.fast),
             }
         }
     }
 
-    /// Collapsible horizontal/vertical bar or tab-strip morph-and-grow reveal from `edge`:
-    /// solid full-opacity origin-anchored scale (`0.92 -> 1.0`) + directional glide + analytical
-    /// in-flow collapse (`.hold_layout()`) without clipping buttons during entrance. Opacity-only
+    /// Collapsible horizontal/vertical bar or tab-strip reveal from `edge`: solid full-opacity
+    /// directional glide + soft edge wipe with zero horizontal/vertical pinch (`scale: 1.0`) and
+    /// analytical in-flow collapse (`.hold_layout()`) on critically damped springs. Opacity-only
     /// under Reduce Motion.
     pub fn bar_reveal_transition(self, edge: Edge) -> Transition {
         if self.reduced {
             Transition::opacity().springs(SpringPair::new(self.effects.fast, self.effects.fast))
         } else {
-            let (anchor, offset) = match edge {
-                Edge::Leading => (Vec2::new(0.0, 0.5), Vec2::new(-6.0, 0.0)),
-                Edge::Trailing => (Vec2::new(1.0, 0.5), Vec2::new(6.0, 0.0)),
-                Edge::Top => (Vec2::new(0.5, 0.0), Vec2::new(0.0, -6.0)),
-                Edge::Bottom => (Vec2::new(0.5, 1.0), Vec2::new(0.0, 6.0)),
+            let offset = match edge {
+                Edge::Leading => Vec2::new(-4.0, 0.0),
+                Edge::Trailing => Vec2::new(4.0, 0.0),
+                Edge::Top => Vec2::new(0.0, -4.0),
+                Edge::Bottom => Vec2::new(0.0, 4.0),
             };
             let eff = Effect {
                 opacity: 1.0,
-                scale: 0.92,
-                anchor,
+                scale: 1.0,
                 offset,
+                reveal: Some(Reveal {
+                    edge,
+                    feather: 10.0,
+                }),
                 ..Effect::IDENTITY
             };
             Transition {
                 insertion: eff,
                 removal: eff,
                 pop_layout: false,
-                springs: self.overlay_pair(),
+                springs: SpringPair::new(self.fold_spring(), self.effects.fast),
             }
         }
     }
 
-    /// Floating pill / toast affordance transition (solid physical pop-morph `0.78 -> 1.0` + lift;
-    /// opacity-only under Reduce Motion).
+    /// Floating pill / toast affordance transition (solid physical pop-morph `0.86 -> 1.0` + lift
+    /// with crisp popover open/close pacing; opacity-only under Reduce Motion).
     pub fn floating_pill_transition(self) -> Transition {
         if self.reduced {
-            Transition::opacity().springs(self.overlay_pair())
+            Transition::opacity().springs(self.popover_pair())
         } else {
-            let eff = Effect {
+            let enter = Effect {
                 opacity: 1.0,
-                scale: 0.78,
+                scale: 0.86,
                 small_scale: true,
                 anchor: Vec2::new(0.5, 1.0),
-                offset: Vec2::new(0.0, 10.0),
+                offset: Vec2::new(0.0, 6.0),
+                ..Effect::IDENTITY
+            };
+            let exit = Effect {
+                opacity: 0.0,
+                scale: 0.88,
+                small_scale: true,
+                anchor: Vec2::new(0.5, 1.0),
+                offset: Vec2::new(0.0, 4.0),
                 ..Effect::IDENTITY
             };
             Transition {
-                insertion: eff,
-                removal: eff,
+                insertion: enter,
+                removal: exit,
                 pop_layout: true,
-                springs: self.overlay_pair(),
+                springs: self.popover_pair(),
             }
         }
     }
@@ -512,20 +607,20 @@ impl MotionTokens {
         Transition::opacity().springs(self.scrim_pair())
     }
 
-    /// Inline banner, notice, and callout entrance/exit: solid top-anchored reveal + scale morph
-    /// + in-flow collapse (opacity-only under Reduce Motion).
+    /// Inline banner, notice, and callout entrance/exit: solid top-down reveal + gentle `-6pt`
+    /// unfold with zero horizontal pinch (`scale: 1.0`) and in-flow collapse on critically damped
+    /// springs (opacity-only under Reduce Motion).
     pub fn banner_transition(self) -> Transition {
         if self.reduced {
-            Transition::opacity().springs(self.overlay_pair())
+            Transition::opacity().springs(SpringPair::new(self.effects.fast, self.effects.fast))
         } else {
             let eff = Effect {
                 opacity: 1.0,
-                scale: 0.92,
-                anchor: Vec2::new(0.5, 0.0),
-                offset: Vec2::new(0.0, -8.0),
+                scale: 1.0,
+                offset: Vec2::new(0.0, -6.0),
                 reveal: Some(Reveal {
                     edge: Edge::Top,
-                    feather: 16.0,
+                    feather: 12.0,
                 }),
                 ..Effect::IDENTITY
             };
@@ -533,27 +628,26 @@ impl MotionTokens {
                 insertion: eff,
                 removal: eff,
                 pop_layout: false,
-                springs: self.overlay_pair(),
+                springs: SpringPair::new(self.fold_spring(), self.effects.fast),
             }
         }
     }
 
-    /// Expanding disclosure / collapsible body transition: solid full-opacity top-anchored
-    /// grow/morph wipe (`0.92 -> 1.0`) + upward unfold + analytical in-flow collapse
-    /// (`.hold_layout()`), driven by `spatial.fast` enter and `effects.fast` exit (opacity-only
-    /// under Reduce Motion).
+    /// Expanding disclosure / collapsible body transition: solid full-opacity top-down curtain
+    /// wipe with zero horizontal pinch (`scale: 1.0`), gentle `-4pt` unfold, and analytical
+    /// in-flow collapse (`.hold_layout()`), driven by critically damped springs so inline prose
+    /// and bordered cards never squeeze inward or wobble (opacity-only under Reduce Motion).
     pub fn disclosure_body_transition(self) -> Transition {
         if self.reduced {
             Transition::opacity().springs(SpringPair::new(self.effects.fast, self.effects.fast))
         } else {
             let eff = Effect {
                 opacity: 1.0,
-                scale: 0.92,
-                anchor: Vec2::new(0.5, 0.0),
-                offset: Vec2::new(0.0, -6.0),
+                scale: 1.0,
+                offset: Vec2::new(0.0, -4.0),
                 reveal: Some(Reveal {
                     edge: Edge::Top,
-                    feather: 16.0,
+                    feather: 12.0,
                 }),
                 ..Effect::IDENTITY
             };
@@ -561,81 +655,63 @@ impl MotionTokens {
                 insertion: eff,
                 removal: eff,
                 pop_layout: false,
-                springs: SpringPair::new(self.spatial.fast, self.effects.fast),
+                springs: SpringPair::new(self.fold_spring(), Spring::new(0.14, 0.0)),
             }
         }
     }
 
-    /// Anchored dropdown / menu card transition: cohesive top-anchored bloom morph (`scale: 0.78`,
-    /// `-8pt` glide, near-solid `0.94` start) keeping borders, shadow, and rows intact and
-    /// immediately clickable on frame 1 (opacity-only under Reduce Motion).
-    pub fn popover_menu_transition(self) -> Transition {
+    fn popover_transition_for_origin(self, origin: Vec2, offset: Vec2) -> Transition {
         if self.reduced {
-            Transition::opacity().springs(self.overlay_pair())
+            Transition::opacity().springs(self.popover_pair())
         } else {
             let enter = Effect {
-                opacity: 0.94,
-                scale: 0.78,
-                small_scale: true,
-                anchor: Vec2::new(0.18, 0.0),
-                offset: Vec2::new(0.0, -8.0),
+                opacity: 1.0,
+                scale: 0.94,
+                anchor: origin,
+                offset,
                 ..Effect::IDENTITY
             };
             let exit = Effect {
-                scale: 0.84,
-                small_scale: true,
-                anchor: Vec2::new(0.18, 0.0),
-                offset: Vec2::new(0.0, -6.0),
+                opacity: 0.0,
+                scale: 0.95,
+                anchor: origin,
+                offset,
                 ..Effect::IDENTITY
             };
             Transition {
                 insertion: enter,
                 removal: exit,
                 pop_layout: true,
-                springs: self.overlay_pair(),
+                springs: self.popover_pair(),
             }
         }
     }
 
-    /// Direction-aware origin-anchored popover bloom transition: scales gently (`0.90 -> 1.0`)
-    /// at full opacity from the contact edge on open without `small_scale` distortion or sideways
-    /// swoop, and unmounts cleanly on dismiss (`Spring::NONE`) so underlying controls never light
-    /// up behind a fading card. Opacity-only enter under Reduce Motion.
+    /// Anchored dropdown / menu card transition: crisp top-anchored bloom (`scale: 0.94 -> 1.0`,
+    /// `-4pt` glide, solid `1.0` opacity, no `small_scale` distortion) with fast critically damped
+    /// tuck-and-fade on close (opacity-only under Reduce Motion).
+    pub fn popover_menu_transition(self) -> Transition {
+        self.popover_transition_for_origin(Vec2::new(0.18, 0.0), Vec2::new(0.0, -4.0))
+    }
+
+    /// Direction-aware origin-anchored popover bloom transition: scales gently (`0.94 -> 1.0`)
+    /// at full opacity from the contact edge center on open without `small_scale` distortion or
+    /// sideways swoop, and closes with a crisp fast critically damped fade + tuck back toward the
+    /// anchor edge (`effects.fast`, `0.10s`). Opacity-only under Reduce Motion.
     pub fn anchored_popover_transition(self, opens_upward: bool) -> Transition {
-        if self.reduced {
-            Transition {
-                insertion: Effect::opacity(0.0),
-                removal: Effect::IDENTITY,
-                pop_layout: true,
-                springs: SpringPair::new(self.overlay_pair().enter, Spring::NONE),
-            }
+        let (anchor_y, offset_y) = if opens_upward {
+            (1.0, 4.0)
         } else {
-            let (anchor_y, enter_y) = if opens_upward {
-                (1.0, 6.0)
-            } else {
-                (0.0, -6.0)
-            };
-            let enter = Effect {
-                opacity: 1.0,
-                scale: 0.90,
-                anchor: Vec2::new(0.5, anchor_y),
-                offset: Vec2::new(0.0, enter_y),
-                ..Effect::IDENTITY
-            };
-            Transition {
-                insertion: enter,
-                removal: Effect::IDENTITY,
-                pop_layout: true,
-                springs: SpringPair::new(self.overlay_pair().enter, Spring::NONE),
-            }
-        }
+            (0.0, -4.0)
+        };
+        self.popover_transition_for_origin(Vec2::new(0.5, anchor_y), Vec2::new(0.0, offset_y))
     }
 
     /// Mounts a custom anchored popover (`El::anchored_fit`) with a calm, solid contact-edge
-    /// bloom (`0.90 -> 1.0`, zero sideways swoop on top/bottom popovers, immediate clean unmount
-    /// on dismiss so underlying hover states never bleed through), without stamping
-    /// `El::instant_changes()` on the container so interactive controls inside (sliders,
-    /// checkmarks, toggles) keep their spring physics.
+    /// bloom (`0.94 -> 1.0`, zero sideways swoop on top/bottom popovers) and a crisp fast
+    /// critically damped fade-and-tuck close, without stamping `El::instant_changes()` on the
+    /// container so interactive controls inside (sliders, checkmarks, toggles) keep their spring
+    /// physics.
     pub fn anchored_popover(
         self,
         content: rune::El,
@@ -665,36 +741,14 @@ impl MotionTokens {
             Align::End => 0.84,
         };
         let (origin, enter_off) = match side {
-            Side::Top => (Vec2::new(0.5, 1.0), Vec2::new(0.0, 6.0)),
-            Side::Bottom => (Vec2::new(0.5, 0.0), Vec2::new(0.0, -6.0)),
-            Side::Left => (Vec2::new(1.0, along), Vec2::new(6.0, 0.0)),
-            Side::Right => (Vec2::new(0.0, along), Vec2::new(-6.0, 0.0)),
-        };
-        let tr = if self.reduced {
-            Transition {
-                insertion: Effect::opacity(0.0),
-                removal: Effect::IDENTITY,
-                pop_layout: true,
-                springs: SpringPair::new(self.overlay_pair().enter, Spring::NONE),
-            }
-        } else {
-            let enter = Effect {
-                opacity: 1.0,
-                scale: 0.90,
-                anchor: origin,
-                offset: enter_off,
-                ..Effect::IDENTITY
-            };
-            Transition {
-                insertion: enter,
-                removal: Effect::IDENTITY,
-                pop_layout: true,
-                springs: SpringPair::new(self.overlay_pair().enter, Spring::NONE),
-            }
+            Side::Top => (Vec2::new(0.5, 1.0), Vec2::new(0.0, 4.0)),
+            Side::Bottom => (Vec2::new(0.5, 0.0), Vec2::new(0.0, -4.0)),
+            Side::Left => (Vec2::new(1.0, along), Vec2::new(4.0, 0.0)),
+            Side::Right => (Vec2::new(0.0, along), Vec2::new(-4.0, 0.0)),
         };
         content
             .anchored_fit(anchor_key, side, align, gap)
-            .transition(tr)
+            .transition(self.popover_transition_for_origin(origin, enter_off))
             .motion_intent(self.overshoot_intent())
     }
 
@@ -739,19 +793,19 @@ impl MotionTokens {
     }
 
     /// Inline card entrance/exit transition (approvals, ask prompts, feedback panels): solid
-    /// physical scale-and-reveal morph rather than fading from invisible.
+    /// top-down reveal + gentle upward lift with zero horizontal pinch (`scale: 1.0`) on
+    /// critically damped springs (opacity-only under Reduce Motion).
     pub fn inline_card_transition(self) -> Transition {
         if self.reduced {
-            Transition::opacity().springs(self.overlay_pair())
+            Transition::opacity().springs(SpringPair::new(self.effects.fast, self.effects.fast))
         } else {
             let eff = Effect {
                 opacity: 1.0,
-                scale: 0.92,
-                anchor: Vec2::new(0.5, 0.0),
-                offset: Vec2::new(0.0, 8.0),
+                scale: 1.0,
+                offset: Vec2::new(0.0, 6.0),
                 reveal: Some(Reveal {
                     edge: Edge::Top,
-                    feather: 18.0,
+                    feather: 14.0,
                 }),
                 ..Effect::IDENTITY
             };
@@ -759,7 +813,7 @@ impl MotionTokens {
                 insertion: eff,
                 removal: eff,
                 pop_layout: false,
-                springs: self.overlay_pair(),
+                springs: SpringPair::new(self.fold_spring(), self.effects.fast),
             }
         }
     }
@@ -1250,5 +1304,111 @@ mod tests {
         assert_eq!(MotionStyle::parse("apple"), Some(MotionStyle::Standard));
         assert_eq!(MotionStyle::parse("m3"), Some(MotionStyle::Expressive));
         assert_eq!(MotionStyle::parse("unknown"), None);
+    }
+
+    #[test]
+    fn popovers_have_fast_animated_close_and_zero_small_scale_distortion() {
+        for tokens in [EXPRESSIVE, STANDARD] {
+            let pop = tokens.popover_pair();
+            assert_ne!(pop.enter, Spring::NONE);
+            assert_ne!(pop.exit, Spring::NONE);
+            assert_eq!(
+                pop.exit.bounce, 0.0,
+                "popover exit must be critically damped"
+            );
+            assert!(
+                pop.exit.duration <= 0.12,
+                "popover exit must stay fast: {:?}",
+                pop.exit
+            );
+
+            for tr in [
+                tokens.anchored_popover_transition(true),
+                tokens.anchored_popover_transition(false),
+                tokens.popover_menu_transition(),
+            ] {
+                assert_ne!(tr.springs.enter, Spring::NONE);
+                assert_ne!(tr.springs.exit, Spring::NONE);
+                assert_eq!(tr.springs.exit.bounce, 0.0);
+                assert!(!tr.insertion.small_scale && !tr.removal.small_scale);
+                assert!(tr.insertion.scale >= 0.92 && tr.insertion.scale < 1.0);
+                assert!(tr.removal.scale >= 0.92 && tr.removal.scale < 1.0);
+                assert_eq!(tr.insertion.opacity, 1.0);
+                assert_eq!(tr.removal.opacity, 0.0);
+                assert_eq!(tr.insertion.offset.x, 0.0);
+                assert_eq!(tr.removal.offset.x, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn inline_disclosures_and_drawers_never_pinch_horizontally_or_bounce() {
+        for tokens in [EXPRESSIVE, STANDARD] {
+            for (name, tr) in [
+                ("disclosure_body", tokens.disclosure_body_transition()),
+                ("section_grow", tokens.section_grow_transition()),
+                ("banner", tokens.banner_transition()),
+                ("inline_card", tokens.inline_card_transition()),
+                ("bar_reveal", tokens.bar_reveal_transition(Edge::Top)),
+                ("drawer", tokens.drawer_transition(Edge::Leading)),
+            ] {
+                assert_eq!(
+                    tr.insertion.scale, 1.0,
+                    "{name} must not scale/pinch horizontally"
+                );
+                assert_eq!(
+                    tr.removal.scale, 1.0,
+                    "{name} must not scale/pinch on close"
+                );
+                assert_eq!(
+                    tr.springs.enter.bounce, 0.0,
+                    "{name} enter must be critically damped"
+                );
+                assert_eq!(
+                    tr.springs.exit.bounce, 0.0,
+                    "{name} exit must be critically damped"
+                );
+                assert_ne!(tr.springs.enter, Spring::NONE);
+                assert_ne!(tr.springs.exit, Spring::NONE);
+            }
+
+            let card = tokens.overlay_card_transition();
+            assert_eq!(card.insertion.opacity, 0.0);
+            assert_eq!(card.removal.opacity, 0.0);
+            assert!(card.insertion.scale >= 0.95 && card.insertion.scale < 1.0);
+            assert_eq!(card.springs.exit.bounce, 0.0);
+            assert!(card.springs.exit.duration <= 0.12);
+        }
+    }
+
+    #[test]
+    fn reduced_motion_disables_spatial_travel_and_scale_across_transitions() {
+        for tr in [
+            REDUCED.anchored_popover_transition(true),
+            REDUCED.anchored_popover_transition(false),
+            REDUCED.popover_menu_transition(),
+            REDUCED.overlay_card_transition(),
+            REDUCED.dialog_layer_transition(),
+            REDUCED.disclosure_body_transition(),
+            REDUCED.section_grow_transition(),
+            REDUCED.banner_transition(),
+            REDUCED.inline_card_transition(),
+            REDUCED.bar_reveal_transition(Edge::Top),
+            REDUCED.drawer_transition(Edge::Leading),
+            REDUCED.floating_pill_transition(),
+        ] {
+            assert!(
+                tr.insertion.is_opacity_only(),
+                "reduced enter must be opacity-only: {:?}",
+                tr.insertion
+            );
+            assert!(
+                tr.removal.is_opacity_only(),
+                "reduced exit must be opacity-only: {:?}",
+                tr.removal
+            );
+            assert_eq!(tr.springs.enter.bounce, 0.0);
+            assert_eq!(tr.springs.exit.bounce, 0.0);
+        }
     }
 }

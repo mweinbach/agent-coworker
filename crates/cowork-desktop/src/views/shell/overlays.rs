@@ -66,6 +66,7 @@ pub fn build_overlays(
     }
     match scene {
         Some("confirm") => push_external_url_dialog(
+            s.motion_tokens(),
             Some("https://example.com/docs?ref=cowork"),
             k,
             t,
@@ -81,12 +82,14 @@ pub fn build_overlays(
 
     push_lmstudio_start_modal(s, k, t, &mut subview_overlays);
     push_external_url_dialog(
+        s.motion_tokens(),
         s.pending_external_url.as_deref(),
         k,
         t,
         &mut subview_overlays,
     );
     push_confirm_dialog(
+        s.motion_tokens(),
         s.pending_confirm_dialog.as_ref(),
         k,
         t,
@@ -228,14 +231,20 @@ fn dialog_footer(actions: impl IntoIterator<Item = El>) -> El {
         .children(actions)
 }
 
-fn push_external_url_dialog(url: Option<&str>, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
+fn push_external_url_dialog(
+    motion: crate::motion::MotionTokens,
+    url: Option<&str>,
+    k: &Kit,
+    t: &ThemeTokens,
+    layer: &mut Vec<El>,
+) {
     let Some(url) = url else {
         return;
     };
     let domain = extract_external_url_domain(url);
     let desc = format!("Review the destination domain ({domain}) before opening in your browser.");
 
-    Dialog::new("confirm-external-url-dialog", "Open external link?")
+    let dialog = Dialog::new("confirm-external-url-dialog", "Open external link?")
         .open(true)
         .width(440.0)
         .fit()
@@ -263,11 +272,12 @@ fn push_external_url_dialog(url: Option<&str>, k: &Kit, t: &ThemeTokens, layer: 
                         .build(k),
                 ])),
             t,
-        ))
-        .build(k, layer);
+        ));
+    motion.build_dialog(dialog, k, layer);
 }
 
 fn push_confirm_dialog(
+    motion: crate::motion::MotionTokens,
     pending: Option<&ConfirmDialogRequest>,
     k: &Kit,
     t: &ThemeTokens,
@@ -292,7 +302,7 @@ fn push_confirm_dialog(
     let id_confirm = pending.id.clone();
     let msg = (!pending.message.trim().is_empty()).then_some(pending.message.as_str());
 
-    Dialog::new("shell-confirm-dialog", pending.title.clone())
+    let dialog = Dialog::new("shell-confirm-dialog", pending.title.clone())
         .open(true)
         .width(420.0)
         .fit()
@@ -328,8 +338,8 @@ fn push_confirm_dialog(
                 .build(k),
             ]),
             t,
-        ))
-        .build(k, layer);
+        ));
+    motion.build_dialog(dialog, k, layer);
 }
 
 fn push_lmstudio_start_modal(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
@@ -404,7 +414,7 @@ fn push_lmstudio_start_modal(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut
             ),
     );
 
-    Dialog::new("lmstudio-start-dialog", "Start LM Studio server?")
+    let dialog = Dialog::new("lmstudio-start-dialog", "Start LM Studio server?")
         .open(true)
         .width(440.0)
         .fit()
@@ -412,8 +422,8 @@ fn push_lmstudio_start_modal(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut
         .on_close(|s: &mut AppState| {
             s.dispatch(Action::Shell(ShellAction::DismissLmStudioStartModal));
         })
-        .child(padded_dialog_body(Some(&desc), body, t))
-        .build(k, layer);
+        .child(padded_dialog_body(Some(&desc), body, t));
+    s.motion_tokens().build_dialog(dialog, k, layer);
 }
 
 pub(crate) fn collect_search_overlay_items(s: &AppState) -> Vec<SearchOverlayItem> {
@@ -782,6 +792,7 @@ fn build_sidebar_search_overlay(
     Some(palette::search_sheet(
         k,
         t,
+        s.motion_tokens(),
         col()
             .key("sidebar-search-overlay-backdrop")
             .modal(true, |s: &mut AppState| {
@@ -846,7 +857,7 @@ fn push_delete_thread_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, lay
             .build(k),
     ]);
 
-    Dialog::new("delete-thread-dialog", "Delete chat permanently?")
+    let dialog = Dialog::new("delete-thread-dialog", "Delete chat permanently?")
         .open(true)
         .width(420.0)
         .fit()
@@ -854,8 +865,8 @@ fn push_delete_thread_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, lay
         .on_close(|s: &mut AppState| {
             s.shell_ui.pending_delete_thread_id = None;
         })
-        .child(padded_dialog_body(Some(&desc), footer, t))
-        .build(k, layer);
+        .child(padded_dialog_body(Some(&desc), footer, t));
+    s.motion_tokens().build_dialog(dialog, k, layer);
 }
 
 fn push_new_thread_section_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
@@ -903,7 +914,7 @@ fn push_new_thread_section_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer:
             })
             .build(k),
     ]);
-    Dialog::new("new-thread-section-dialog", "New section")
+    let dialog = Dialog::new("new-thread-section-dialog", "New section")
         .open(true)
         .width(420.0)
         .fit()
@@ -919,8 +930,8 @@ fn push_new_thread_section_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer:
                 .child(input)
                 .child(footer),
             t,
-        ))
-        .build(k, layer);
+        ));
+    s.motion_tokens().build_dialog(dialog, k, layer);
 }
 
 fn push_trash_entry_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
@@ -958,7 +969,7 @@ fn push_trash_entry_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer
                 .key("trash-entry-confirm-btn"),
         ]));
 
-    Dialog::new("trash-entry-dialog", "Move to Trash")
+    let dialog = Dialog::new("trash-entry-dialog", "Move to Trash")
         .open(true)
         .width(440.0)
         .fit()
@@ -966,8 +977,8 @@ fn push_trash_entry_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer
         .on_close(|s: &mut AppState| {
             s.shell_ui.pending_trash_entry = None;
         })
-        .child(padded_dialog_body(Some(&desc), body, t))
-        .build(k, layer);
+        .child(padded_dialog_body(Some(&desc), body, t));
+    s.motion_tokens().build_dialog(dialog, k, layer);
 }
 
 fn find_workflow_run<'a>(s: &'a AppState, run_id: &str) -> Option<&'a WorkflowRunView> {
@@ -1059,7 +1070,7 @@ fn push_workflow_run_detail_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer
             })
             .build(k)]));
 
-    Dialog::new("workflow-run-detail-dialog", run.workflow_name.as_str())
+    let dialog = Dialog::new("workflow-run-detail-dialog", run.workflow_name.as_str())
         .open(true)
         .width(500.0)
         .fit()
@@ -1071,8 +1082,8 @@ fn push_workflow_run_detail_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer
             Some("Workflow execution summary and runtime metadata."),
             body,
             t,
-        ))
-        .build(k, layer);
+        ));
+    s.motion_tokens().build_dialog(dialog, k, layer);
 }
 
 #[cfg(test)]

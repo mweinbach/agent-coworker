@@ -1801,7 +1801,10 @@ fn build_model_selector(
                     .child(surface.transition(motion.overlay_card_transition())),
             );
         } else {
-            overlays.push(scrim("composer-model-picker-scrim", close_model_picker));
+            overlays.push(
+                scrim("composer-model-picker-scrim", close_model_picker)
+                    .transition(rune::Transition::none()),
+            );
             overlays.push(
                 motion
                     .anchored_popover(surface, "chat-composer-card", Placement::TopEnd, 8.0)
@@ -2294,9 +2297,12 @@ fn build_reasoning_selector(
                 None,
             ));
 
-        overlays.push(scrim("composer-reasoning-scrim", |s: &mut AppState| {
-            s.chat_ui.reasoning_open = false;
-        }));
+        overlays.push(
+            scrim("composer-reasoning-scrim", |s: &mut AppState| {
+                s.chat_ui.reasoning_open = false;
+            })
+            .transition(rune::Transition::none()),
+        );
         overlays.push(
             motion
                 .anchored_popover(
@@ -3722,15 +3728,26 @@ mod tests {
             "selected and unselected rows must align reasoning icon column: {reasoning_xs:?}"
         );
 
-        // Dismiss via outside press and verify immediate unmount without lingering fade.
+        // Dismiss via outside press: popover plays its crisp fast close animation and unmounts
+        // cleanly without lingering fade.
         rt.pointer_move(20.0, 20.0);
         rt.pointer_down(20.0, 20.0);
         rt.pointer_up(20.0, 20.0);
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.chat_ui.model_combobox.is_open());
+        let (_, exit_op) = rt
+            .presented("composer-model-picker-content")
+            .expect("dismissed popover should animate its fast close");
+        assert!(
+            exit_op > 0.0 && exit_op < 1.0,
+            "dismissed popover should be fading out smoothly on frame 1 (op={exit_op})"
+        );
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
         assert!(
             rt.presented("composer-model-picker-content").is_none(),
-            "dismissed popover must unmount cleanly without lingering fade"
+            "dismissed popover must finish closing quickly and unmount cleanly"
         );
 
         click(&mut rt, "composer-reasoning-select-trigger");

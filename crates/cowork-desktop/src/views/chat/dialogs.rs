@@ -45,7 +45,7 @@ pub fn build_cancel_subagents_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<E
     let tid_keep = tid.clone();
     let tid_all = tid;
 
-    Dialog::new("cancel-subagents-dialog", "Stop running subagents?")
+    let dialog = Dialog::new("cancel-subagents-dialog", "Stop running subagents?")
         .open(true)
         .width(460.0)
         .fit()
@@ -106,8 +106,8 @@ pub fn build_cancel_subagents_dialog(s: &AppState, k: &Kit, overlays: &mut Vec<E
                                 .key("cancel-subagents-all"),
                         ),
                 ),
-        )
-        .build(k, overlays);
+        );
+    s.motion_tokens().build_dialog(dialog, k, overlays);
 }
 
 fn close_cancel_subagents_dialog(s: &mut AppState) {

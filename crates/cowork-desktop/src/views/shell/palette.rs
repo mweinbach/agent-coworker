@@ -113,7 +113,13 @@ pub(super) fn submit_highlight(s: &mut AppState, tx: &mut rune::Tx) {
 
 /// Constrain both search surfaces to the available window. The header and footer stay
 /// pinned while the results take the remaining height, even below the usual sheet size.
-pub(super) fn search_sheet(k: &Kit, t: &ThemeTokens, backdrop: El, panel: El) -> El {
+pub(super) fn search_sheet(
+    k: &Kit,
+    t: &ThemeTokens,
+    motion: crate::motion::MotionTokens,
+    backdrop: El,
+    panel: El,
+) -> El {
     backdrop
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(t.scrim)
@@ -121,7 +127,7 @@ pub(super) fn search_sheet(k: &Kit, t: &ThemeTokens, backdrop: El, panel: El) ->
         .pb(layout::SPACE_LG)
         .px(layout::SPACE_LG)
         .items_center()
-        .transition(rune::Transition::none())
+        .transition(motion.scrim_transition())
         .child(
             dialog_sheet(
                 k,
@@ -131,11 +137,12 @@ pub(super) fn search_sheet(k: &Kit, t: &ThemeTokens, backdrop: El, panel: El) ->
                     .max_h(520.0)
                     .min_h(0.0)
                     .shrink()
-                    .continuous_corners(),
+                    .continuous_corners()
+                    .instant_changes(),
             )
             .fill(t.popover_bg)
-            .transition(rune::Transition::none())
-            .instant_changes(),
+            .transition(motion.overlay_card_transition())
+            .motion_intent(motion.overshoot_intent()),
         )
 }
 
@@ -283,6 +290,7 @@ pub fn build_command_palette(
     Some(search_sheet(
         k,
         t,
+        s.motion_tokens(),
         col()
             .key("command-palette-backdrop")
             .modal(true, |s: &mut AppState| {

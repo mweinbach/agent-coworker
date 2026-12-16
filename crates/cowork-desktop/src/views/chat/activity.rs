@@ -144,6 +144,8 @@ pub(super) fn build_activity_group_card(
             .child(build_group_summary(s, k, t, group, expanded, ctx));
 
         if expanded {
+            let motion = s.motion_tokens();
+            let fold_spring = motion.fold_spring();
             let mut cells = Vec::with_capacity(group.indices.len() + usize::from(group.is_live));
             for (pos, &index) in group.indices.iter().enumerate() {
                 let item = &ctx.feed[index];
@@ -156,6 +158,8 @@ pub(super) fn build_activity_group_card(
                         _ => build_step_cell(s, k, t, item, ctx),
                     };
                     cell.key(cell_key.as_str())
+                        .fold_glide(fold_spring)
+                        .fold_feather(12.0)
                 };
                 let cell = if interactive && !item_is_streaming(item) && !open_diff(item) {
                     memo(
@@ -204,29 +208,33 @@ pub(super) fn build_activity_group_card(
                         ),
                 );
             }
-            let motion = s.motion_tokens();
-            let disclosure_tr = motion.disclosure_body_transition().hold_layout();
-            let body = trace_card(t, cells).key(format!("group-body:{}", group.id));
+            // Nest a `fold_growth_spec` stack inside the outer `fold_glide` row so toggling the
+            // group header folds `card` smoothly AND toggling individual notes, steps, or raw
+            // payloads folds their own cell height smoothly in flow without `RowLayout::Snaps`
+            // collapsing descendants instantaneously.
+            let body = trace_card(t, cells)
+                .key(format!("group-body:{}", group.id))
+                .growth(motion.fold_growth_spec())
+                .transition(rune::Transition::none());
             card = card.child(if group.is_live {
                 row()
                     .key(format!("group-body-row:{}", group.id))
                     .w_full()
                     .min_w(0.0)
                     .clip_rounded(0.0)
-                    .transition(disclosure_tr)
-                    .motion_intent(motion.overshoot_intent())
+                    .transition(rune::Transition::none())
                     .child(el().w(WORKING_SLOT))
                     .child(col().grow(1.0).min_w(0.0).child(body))
             } else {
-                body.transition(disclosure_tr)
-                    .motion_intent(motion.overshoot_intent())
+                body
             });
         }
 
         if group.is_live {
             card.streaming(true)
         } else {
-            card.arrives_whole()
+            card.fold_glide(s.motion_tokens().fold_spring())
+                .fold_feather(14.0)
         }
     };
     if interactive {
@@ -454,6 +462,7 @@ fn build_reasoning_cell(
     TraceNote::new(col().key(format!("reason:{id}")).w_full().child(body))
         .open(open)
         .label("Thinking")
+        .body_transition(rune::Transition::none(), rune::MotionIntent::NONE)
         .on_toggle(move |s: &mut AppState| s.chat_ui.toggle_reasoning(&toggle_id, open))
         .build(k, t)
 }
@@ -566,12 +575,8 @@ fn build_step_cell(
                 }
             });
             if expanded {
-                let motion = s.motion_tokens();
                 step.body(build_step_body(s, k, t, kind, item, ctx))
-                    .body_transition(
-                        motion.disclosure_body_transition().hold_layout(),
-                        motion.overshoot_intent(),
-                    )
+                    .body_transition(rune::Transition::none(), rune::MotionIntent::NONE)
             } else {
                 step
             }
@@ -1292,6 +1297,11 @@ fn build_raw_io_section(
 ) -> El {
     let open = s.chat_ui.expanded_raw_io.contains(tool_id);
     let toggle_id = tool_id.to_string();
+    let toggle_key = if open {
+        format!("raw-hide:{tool_id}")
+    } else {
+        format!("raw-toggle:{tool_id}")
+    };
     let toggle_btn = quiet_button(if open {
         "Hide raw JSON"
     } else {
@@ -1304,10 +1314,23 @@ fn build_raw_io_section(
         }
     })
     .build(k)
-    .key(format!("raw-toggle:{tool_id}"));
+    .key(toggle_key);
+
+    let mut container = col()
+        .key(format!("raw-io:{tool_id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(0.0);
 
     if !open {
-        return row().w_full().items_center().child(toggle_btn);
+        return container.child(
+            row()
+                .key(format!("raw-toggle-row:{tool_id}"))
+                .w_full()
+                .items_center()
+                .transition(rune::Transition::none())
+                .child(toggle_btn),
+        );
     }
 
     let (copy_payload, display_json, omitted) = format_raw_payload_display(input, output, error);
@@ -1335,17 +1358,26 @@ fn build_raw_io_section(
         .min_w(0.0)
     });
 
-    code_block(
-        k,
-        t,
-        format!("raw-payload:{tool_id}"),
-        "Raw payload",
-        "json",
-        &display_json,
-        RAW_JSON_MAX_HEIGHT,
-        vec![toggle_btn, copy_btn],
-        notice,
-    )
+    container = container.child(
+        col()
+            .key(format!("raw-payload-wrap:{tool_id}"))
+            .w_full()
+            .min_w(0.0)
+            .clip_rounded(0.0)
+            .transition(rune::Transition::none())
+            .child(code_block(
+                k,
+                t,
+                format!("raw-payload:{tool_id}"),
+                "Raw payload",
+                "json",
+                &display_json,
+                RAW_JSON_MAX_HEIGHT,
+                vec![toggle_btn, copy_btn],
+                notice,
+            )),
+    );
+    container
 }
 
 /// The child agent a subagent tool started or waited on: `(agent_id, title)`.

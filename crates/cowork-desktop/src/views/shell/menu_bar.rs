@@ -806,7 +806,7 @@ pub fn build_menu_bar_strip(
             .cursor(Cursor::Pointer)
             .keeps_text_selection()
             .transition(motion.bar_reveal_transition(rune::Edge::Leading))
-            .motion_intent(motion.overshoot_intent())
+            .motion_intent(rune::MotionIntent::NONE)
             // A toolbar button: clear at rest, the pressed wash while its menu is open.
             .fill(crate::views::base::ghost_trigger_fill(t, open))
             .hover(if open { t.pressed } else { t.hover })
@@ -839,7 +839,7 @@ pub fn build_menu_bar_strip(
         .gap(1.0)
         .center_y()
         .transition(motion.bar_reveal_transition(rune::Edge::Top))
-        .motion_intent(motion.overshoot_intent());
+        .motion_intent(rune::MotionIntent::NONE);
 
     for (idx, menu) in STATIC_TOP_MENUS.iter().enumerate() {
         let is_open = open_idx == Some(idx);
@@ -1221,6 +1221,7 @@ pub fn push_menu_bar_overlay(
             col()
                 .key(MENU_DROPDOWN_SCOPE_KEY)
                 .absolute(0.0, 0.0)
+                .transition(rune::Transition::identity().springs(motion.popover_pair()))
                 .modal_tx(true, |s: &mut AppState, tx: &mut Tx| {
                     dismiss_menu_bar(s, tx, true);
                 })

@@ -528,6 +528,7 @@ pub struct TraceNote {
     content: El,
     open: Option<bool>,
     label: Option<String>,
+    body_transition: Option<(Transition, MotionIntent)>,
     on_toggle: Option<Handler>,
 }
 
@@ -538,6 +539,7 @@ impl TraceNote {
             content,
             open: None,
             label: None,
+            body_transition: None,
             on_toggle: None,
         }
     }
@@ -551,6 +553,13 @@ impl TraceNote {
     /// The disclosure button's accessible name ("Thinking").
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    /// Transition attached to the collapsible `note-body` sibling wrapper so opening and closing
+    /// unfold/collapse smoothly in flow without moving `note-body` inside or out of `note-header`.
+    pub fn body_transition(mut self, transition: Transition, intent: MotionIntent) -> Self {
+        self.body_transition = Some((transition, intent));
         self
     }
 
@@ -586,32 +595,37 @@ impl TraceNote {
             // Open notes point down (⌄), cut-down notes point right (›).
             .children(chevron_el(k, t, Chevron::Disclosure(open)));
 
+        let mut header = row()
+            .key("note-header")
+            .role("button")
+            .expanded(open)
+            .label(label.clone())
+            .w_full()
+            .min_w(0.0)
+            .center_y()
+            .gap(layout::SPACE_MD)
+            .px(CELL_PX)
+            .py(CELL_PY);
+        if let Some(h) = self.on_toggle {
+            header = attach_press(
+                k.interactive_with(header.focusable(true), t.hover, t.pressed),
+                Some(h),
+            );
+        }
+
         if !open {
-            let mut header = row()
-                .key("note-header")
-                .role("button")
-                .expanded(false)
-                .label(label)
-                .w_full()
-                .min_w(0.0)
-                .center_y()
-                .gap(layout::SPACE_MD)
-                .px(CELL_PX)
-                .py(CELL_PY)
+            // Keep closed preview keyed distinctly (`note-preview`) so `note-body` never
+            // reparents between inside `note-header` and sibling of `note-header`.
+            header = header
                 .child(
                     col()
-                        .key("note-body")
+                        .key("note-preview")
                         .grow(1.0)
                         .min_w(0.0)
+                        .transition(Transition::none())
                         .child(self.content),
                 )
                 .child(chevron);
-            if let Some(h) = self.on_toggle {
-                header = attach_press(
-                    k.interactive_with(header.focusable(true), t.hover, t.pressed),
-                    Some(h),
-                );
-            }
             return col()
                 .key("note")
                 .w_full()
@@ -620,33 +634,31 @@ impl TraceNote {
                 .child(header);
         }
 
-        let mut header = row()
-            .key("note-header")
-            .role("button")
-            .expanded(true)
-            .label(label.clone())
-            .w_full()
-            .min_w(0.0)
-            .center_y()
-            .gap(layout::SPACE_MD)
-            .px(CELL_PX)
-            .py(CELL_PY)
+        header = header
             .child(
                 text(label)
+                    .key("note-title")
                     .font(trace_font(t))
                     .color(t.text_muted)
                     .truncate()
                     .shrink()
                     .min_w(0.0)
+                    .transition(Transition::none())
                     .a11y_hidden(),
             )
             .child(spacer())
             .child(chevron);
-        if let Some(h) = self.on_toggle {
-            header = attach_press(
-                k.interactive_with(header.focusable(true), t.hover, t.pressed),
-                Some(h),
-            );
+        let mut body_wrap = col()
+            .key("note-body")
+            .w_full()
+            .min_w(0.0)
+            .px(CELL_PX)
+            .pt(2.0)
+            .pb(CELL_PX)
+            .clip_rounded(0.0)
+            .child(self.content);
+        if let Some((transition, intent)) = self.body_transition {
+            body_wrap = body_wrap.transition(transition).motion_intent(intent);
         }
         col()
             .key("note")
@@ -654,16 +666,7 @@ impl TraceNote {
             .min_w(0.0)
             .clip_rounded(0.0)
             .child(header)
-            .child(
-                col()
-                    .key("note-body")
-                    .w_full()
-                    .min_w(0.0)
-                    .px(CELL_PX)
-                    .pt(2.0)
-                    .pb(CELL_PX)
-                    .child(self.content),
-            )
+            .child(body_wrap)
     }
 }
 
@@ -1015,5 +1018,101 @@ mod tests {
             scroll_rect[1] >= header_rect[1] + header_rect[3] - 0.5,
             "code_block header ({header_rect:?}) must stay outside scrollable body ({scroll_rect:?})"
         );
+    }
+
+    #[test]
+    fn trace_note_animates_open_and_close_without_reparenting_note_body() {
+        use rune::{Cx, Env, Runtime};
+
+        fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(false, false, false);
+            let motion = s.motion_tokens();
+            let open = s.chat_ui.is_reasoning_open("n1", false);
+            let content = if open {
+                text("Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6")
+                    .font(trace_font(&t))
+                    .wrap()
+            } else {
+                text("Line 1").font(trace_font(&t)).truncate()
+            };
+            col().w_full().padding(16.0).child(trace_card(
+                &t,
+                [TraceNote::new(content)
+                    .open(open)
+                    .label("Thinking")
+                    .body_transition(
+                        motion.disclosure_body_transition().hold_layout(),
+                        MotionIntent::NONE,
+                    )
+                    .on_toggle(|s: &mut AppState| {
+                        let cur = s.chat_ui.is_reasoning_open("n1", false);
+                        s.chat_ui.toggle_reasoning("n1", cur);
+                    })
+                    .build(&k, &t)],
+            ))
+        }
+
+        let mut rt = Runtime::new(
+            AppState::default(),
+            view,
+            (640.0, 480.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        // Closed note uses `note-preview`, never `note-body`.
+        assert!(rt.presented("note-preview").is_some());
+        assert!(rt.presented("note-body").is_none());
+        let closed_w = rt.presented("note-header").expect("header").0[2];
+
+        // Open note: `note-body` enters smoothly at full width below `note-header`.
+        rt.update(|s, _| s.chat_ui.toggle_reasoning("n1", false));
+        let mut saw_open_anim = false;
+        let mut open_body_h = 0.0_f32;
+        for _ in 0..35 {
+            rt.frame(1.0 / 60.0);
+            if let Some((r, _)) = rt.presented("note-body") {
+                assert!(
+                    (r[2] - closed_w).abs() < 1.5,
+                    "note-body must not pinch horizontally during open: got {}, expected {closed_w}",
+                    r[2]
+                );
+                open_body_h = r[3];
+            }
+            if let Some((hdr, _)) = rt.presented("note-header")
+                && let Some((body, _)) = rt.presented("note-body")
+                && body[1] < hdr[1] + hdr[3] - 0.1
+            {
+                saw_open_anim = true;
+            }
+        }
+        assert!(saw_open_anim || open_body_h > 80.0);
+        assert!(rt.presented("note-preview").is_none());
+        assert!(open_body_h > 80.0);
+
+        // Close note: `note-body` shrinks smoothly in flow while `note-preview` appears in header.
+        rt.update(|s, _| s.chat_ui.toggle_reasoning("n1", true));
+        let mut saw_shrink = false;
+        for _ in 0..35 {
+            rt.frame(1.0 / 60.0);
+            if let Some((r, _)) = rt.presented("note-body") {
+                assert!(
+                    (r[2] - closed_w).abs() < 1.5,
+                    "note-body must not pinch horizontally during close: got {}, expected {closed_w}",
+                    r[2]
+                );
+                if r[3] < open_body_h - 5.0 && r[3] > 5.0 {
+                    saw_shrink = true;
+                }
+            }
+        }
+        assert!(
+            saw_shrink,
+            "closing TraceNote must smoothly collapse note-body height"
+        );
+        assert!(
+            rt.presented("note-body").is_none(),
+            "closed TraceNote body must unmount"
+        );
+        assert!(rt.presented("note-preview").is_some());
     }
 }

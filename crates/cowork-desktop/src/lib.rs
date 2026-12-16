@@ -2309,8 +2309,8 @@ mod motion_and_theme_runtime_tests {
         run.idle(0.1);
         run.step();
 
-        // 1. Open Model Picker via real trigger click and verify cohesive trigger-origin bloom
-        //    morph (solid opacity >= 0.90, no blank-box flight or rotated trigger labels).
+        // 1. Open Model Picker via real trigger click and verify crisp solid trigger-origin bloom
+        //    (opacity >= 0.99, zero horizontal swoop) AND fast smooth fade-and-tuck close.
         let (closed_model_label_rect, _) = run
             .rt
             .presented("composer-model-picker-label")
@@ -2325,38 +2325,77 @@ mod motion_and_theme_runtime_tests {
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
         });
-        let mut saw_model_bloom = false;
+        let mut model_open_samples = Vec::new();
         let mut min_model_enter_op = 1.0_f32;
         for _ in 0..40 {
             run.step();
             if let Some((r, op)) = run.rt.presented("composer-model-picker-content") {
                 min_model_enter_op = min_model_enter_op.min(op);
-                if r[2] < 495.0 {
-                    saw_model_bloom = true;
-                }
+                model_open_samples.push((r, op));
             }
         }
+        let settled_model_rect = run
+            .rt
+            .presented("composer-model-picker-content")
+            .expect("model picker popover content should be presented")
+            .0;
+        let settled_model_cx = settled_model_rect[0] + settled_model_rect[2] * 0.5;
+        let saw_model_bloom = model_open_samples
+            .iter()
+            .any(|(r, _)| r[2] < settled_model_rect[2] - 4.0);
         assert!(
             saw_model_bloom,
-            "Model Picker must physically bloom/grow from its trigger corner rather than snapping"
+            "Model Picker must physically bloom/grow from its anchor edge rather than snapping: settled={settled_model_rect:?} samples={model_open_samples:?}"
         );
         assert!(
-            min_model_enter_op >= 0.90,
-            "Model Picker must stay near-solid while blooming open (min opacity {min_model_enter_op})"
+            min_model_enter_op >= 0.99,
+            "Model Picker must stay solid while blooming open (min opacity {min_model_enter_op})"
         );
-        assert!(
-            run.rt.presented("composer-model-picker-content").is_some(),
-            "model picker popover content should be presented"
-        );
+        for (r, _) in &model_open_samples {
+            let cx = r[0] + r[2] * 0.5;
+            assert!(
+                (cx - settled_model_cx).abs() < 1.0,
+                "Model Picker must not swoop horizontally on open: cx={cx} settled_cx={settled_model_cx}"
+            );
+        }
 
-        // 2. Dismiss Model Picker via scrim (verifying trigger label stays upright & unshifted),
-        //    then open Reasoning Selector popover and verify cohesive bloom morph.
+        // 2. Dismiss Model Picker via scrim and verify real fast animated close (no snap-out,
+        //    no horizontal swoop, clean unmount), plus upright unshifted trigger label.
         run.act("close model picker via scrim", |rt| {
             rt.pointer_move(20.0, 20.0);
             rt.pointer_down(20.0, 20.0);
             rt.pointer_up(20.0, 20.0);
         });
-        run.play(0.5);
+        let mut model_close_samples = Vec::new();
+        for _ in 0..30 {
+            run.step();
+            if let Some((r, op)) = run.rt.presented("composer-model-picker-content") {
+                model_close_samples.push((r, op));
+            }
+        }
+        assert!(
+            model_close_samples
+                .iter()
+                .any(|(_, op)| *op > 0.05 && *op < 0.95),
+            "Model Picker must animate smoothly on close instead of snapping out: {model_close_samples:?}"
+        );
+        assert!(
+            model_close_samples
+                .iter()
+                .any(|(r, _)| r[2] < settled_model_rect[2] - 2.0),
+            "Model Picker must tuck slightly on close: settled={settled_model_rect:?} samples={model_close_samples:?}"
+        );
+        for (r, _) in &model_close_samples {
+            let cx = r[0] + r[2] * 0.5;
+            assert!(
+                (cx - settled_model_cx).abs() < 1.0,
+                "Model Picker must not swoop horizontally on close: cx={cx} settled_cx={settled_model_cx}"
+            );
+        }
+        assert!(
+            run.rt.presented("composer-model-picker-content").is_none(),
+            "Model Picker must finish closing quickly and unmount"
+        );
         let (reclosed_model_label_rect, _) = run
             .rt
             .presented("composer-model-picker-label")
@@ -2377,29 +2416,39 @@ mod motion_and_theme_runtime_tests {
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
         });
-        let mut saw_reasoning_bloom = false;
+        let mut reasoning_open_samples = Vec::new();
         let mut min_reasoning_enter_op = 1.0_f32;
         for _ in 0..40 {
             run.step();
             if let Some((r, op)) = run.rt.presented("composer-reasoning-popover") {
                 min_reasoning_enter_op = min_reasoning_enter_op.min(op);
-                if r[2] < 260.0 {
-                    saw_reasoning_bloom = true;
-                }
+                reasoning_open_samples.push((r, op));
             }
         }
+        let settled_reasoning_rect = run
+            .rt
+            .presented("composer-reasoning-popover")
+            .expect("reasoning popover should be presented")
+            .0;
+        let settled_reasoning_cx = settled_reasoning_rect[0] + settled_reasoning_rect[2] * 0.5;
+        let saw_reasoning_bloom = reasoning_open_samples
+            .iter()
+            .any(|(r, _)| r[2] < settled_reasoning_rect[2] - 2.0);
         assert!(
             saw_reasoning_bloom,
-            "Reasoning Selector must physically bloom/grow from its trigger corner"
+            "Reasoning Selector must physically bloom/grow from its anchor edge: settled={settled_reasoning_rect:?} samples={reasoning_open_samples:?}"
         );
         assert!(
-            min_reasoning_enter_op >= 0.90,
-            "Reasoning Selector must stay near-solid while blooming open (min opacity {min_reasoning_enter_op})"
+            min_reasoning_enter_op >= 0.99,
+            "Reasoning Selector must stay solid while blooming open (min opacity {min_reasoning_enter_op})"
         );
-        assert!(
-            run.rt.presented("composer-reasoning-popover").is_some(),
-            "reasoning popover should be presented"
-        );
+        for (r, _) in &reasoning_open_samples {
+            let cx = r[0] + r[2] * 0.5;
+            assert!(
+                (cx - settled_reasoning_cx).abs() < 1.0,
+                "Reasoning Selector must not swoop horizontally on open: cx={cx} settled_cx={settled_reasoning_cx}"
+            );
+        }
 
         // 3. Click the High detent stop inside the reasoning popover to verify spring settle.
         run.act("click high reasoning stop", |rt| {
@@ -2424,13 +2473,29 @@ mod motion_and_theme_runtime_tests {
             "clicking stop 2 must select High effort"
         );
 
-        // 4. Dismiss reasoning popover and confirm clean settle + upright trigger label.
+        // 4. Dismiss reasoning popover and confirm smooth animated close, clean settle & upright trigger label.
         run.act("close reasoning popover", |rt| {
             rt.pointer_move(20.0, 20.0);
             rt.pointer_down(20.0, 20.0);
             rt.pointer_up(20.0, 20.0);
         });
-        run.play(0.65);
+        let mut reasoning_close_samples = Vec::new();
+        for _ in 0..30 {
+            run.step();
+            if let Some((r, op)) = run.rt.presented("composer-reasoning-popover") {
+                reasoning_close_samples.push((r, op));
+            }
+        }
+        assert!(
+            reasoning_close_samples
+                .iter()
+                .any(|(_, op)| *op > 0.05 && *op < 0.95),
+            "Reasoning Selector must animate smoothly on close instead of snapping out: {reasoning_close_samples:?}"
+        );
+        assert!(
+            run.rt.presented("composer-reasoning-popover").is_none(),
+            "Reasoning Selector must finish closing quickly and unmount"
+        );
         assert!(
             run.rt.presented("composer-reasoning-label").is_some(),
             "reasoning trigger label must remain mounted and crisp after dismiss"
@@ -3022,6 +3087,448 @@ mod motion_and_theme_runtime_tests {
             bad.is_empty(),
             "right inspector open/close should settle cleanly without lingering wakes: {bad:?}"
         );
+    }
+
+    #[test]
+    fn activity_group_note_step_and_raw_json_animate_without_pinch_or_teleport() {
+        let mut s = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        s.onboarding.completed = true;
+        s.shell_ui.viewport_width = 1100.0;
+        s.desktop_settings.theme = ThemePreference::Dark;
+        s.desktop_settings.reduce_motion = false;
+        s.workspaces.push(state::WorkspaceRecord {
+            id: "ws-anim".to_string(),
+            name: "Anim".to_string(),
+            path: "/tmp/anim".to_string(),
+            ..Default::default()
+        });
+        s.active_workspace_id = Some("ws-anim".to_string());
+        s.workspace_socket_by_id
+            .insert("ws-anim".to_string(), ws::WsConnectionState::Connected);
+        s.threads.push(state::ThreadRecord {
+            id: "th-anim".to_string(),
+            title: "Animation test".to_string(),
+            workspace_id: "ws-anim".to_string(),
+            ..Default::default()
+        });
+        s.nav = router::NavigationHistory::new(router::NavigationSnapshot {
+            active_thread_id: Some("th-anim".to_string()),
+            ..Default::default()
+        });
+        let mut rt_state = state::ThreadRuntime {
+            hydrated: true,
+            ..Default::default()
+        };
+        rt_state.feed.push(demo_reasoning(
+            "r-anim",
+            &"Checking transition springs carefully.\n\n".repeat(12),
+            1_700_000_001_000,
+        ));
+        rt_state.feed.push(demo_tool(
+            "t-anim",
+            "bash",
+            state::ToolRunStatus::Completed,
+            serde_json::json!({ "command": "cargo test --workspace" }),
+            Some(serde_json::json!({ "exitCode": 0, "stdout": "ok\n".repeat(20) })),
+            1_700_000_002_000,
+        ));
+        rt_state.sync_item_revs();
+        s.thread_runtime_by_id
+            .insert("th-anim".to_string(), rt_state);
+
+        let rt = Runtime::new(s, root_view, (1100.0, 820.0), Env::new(true, 2.0));
+        let mut run = Run::new(rt, 60.0);
+        run.idle(0.1);
+        run.step();
+
+        // 1. Open activity group and verify smooth physical height fold with constant full width
+        //    (zero horizontal pinch).
+        let closed_card_h = run
+            .rt
+            .presented("group:activity-r-anim")
+            .expect("group:activity-r-anim mounted")
+            .0[3];
+        run.act("open activity group", |rt| {
+            rt.update(|s, _| {
+                s.chat_ui
+                    .expanded_activity_groups
+                    .insert("activity-r-anim".to_string(), true);
+            });
+        });
+        let mut group_open_hs = Vec::new();
+        let mut group_open_ws = Vec::new();
+        for _ in 0..35 {
+            run.step();
+            if let Some((r, _)) = run.rt.presented("group:activity-r-anim") {
+                group_open_ws.push(r[2]);
+                group_open_hs.push(r[3]);
+            }
+        }
+        let open_card_h = *group_open_hs.last().expect("group:activity-r-anim open");
+        let full_w = *group_open_ws.last().expect("group:activity-r-anim width");
+        assert!(
+            group_open_hs
+                .iter()
+                .any(|&h| h > closed_card_h + 2.0 && h < open_card_h - 2.0),
+            "activity group must physically fold height open: closed={closed_card_h} open={open_card_h} samples={group_open_hs:?}"
+        );
+        for &w in &group_open_ws {
+            assert!(
+                (w - full_w).abs() < 1.5,
+                "activity group must not pinch horizontally on open: got {w}, full {full_w}"
+            );
+        }
+
+        // 2. Open TraceNote (`r-anim`) and verify its fold_glide cell expands & collapses smoothly
+        //    while keeping full width and moving the sibling step smoothly without jumping.
+        let closed_note_h = run
+            .rt
+            .presented("activity-r-anim:node:0")
+            .expect("note cell mounted")
+            .0[3];
+        run.act("open reasoning note", |rt| {
+            rt.update(|s, _| s.chat_ui.toggle_reasoning("r-anim", false));
+        });
+        let mut note_open_hs = Vec::new();
+        for _ in 0..35 {
+            run.step();
+            if let Some((r, _)) = run.rt.presented("activity-r-anim:node:0") {
+                assert!(
+                    (r[2] - full_w).abs() < 1.5,
+                    "note cell must stay full width on open: got {} vs {full_w}",
+                    r[2]
+                );
+                note_open_hs.push(r[3]);
+            }
+        }
+        let open_note_h = *note_open_hs.last().expect("note cell open");
+        assert!(
+            note_open_hs
+                .iter()
+                .any(|&h| h > closed_note_h + 4.0 && h < open_note_h - 4.0),
+            "TraceNote cell must smoothly fold height open: closed={closed_note_h} open={open_note_h} samples={note_open_hs:?}"
+        );
+        run.act("close reasoning note", |rt| {
+            rt.update(|s, _| s.chat_ui.toggle_reasoning("r-anim", true));
+        });
+        let mut note_close_hs = Vec::new();
+        for _ in 0..35 {
+            run.step();
+            if let Some((r, _)) = run.rt.presented("activity-r-anim:node:0") {
+                assert!(
+                    (r[2] - full_w).abs() < 1.5,
+                    "note cell must stay full width on close: got {} vs {full_w}",
+                    r[2]
+                );
+                note_close_hs.push(r[3]);
+            }
+        }
+        assert!(
+            note_close_hs
+                .iter()
+                .any(|&h| h < open_note_h - 4.0 && h > closed_note_h + 4.0),
+            "TraceNote cell must smoothly fold height closed: closed={closed_note_h} open={open_note_h} samples={note_close_hs:?}"
+        );
+        assert!(run.rt.presented("note-body").is_none());
+
+        // 3. Open TraceStep (`t-anim`) and Raw payload JSON; verify distinct keys, full width,
+        //    and smooth physical height fold on both open and close.
+        let closed_step_h = run
+            .rt
+            .presented("activity-r-anim:node:1")
+            .expect("step cell mounted")
+            .0[3];
+        run.act("open tool step", |rt| {
+            rt.update(|s, _| s.chat_ui.toggle_tool("t-anim", false));
+        });
+        let mut step_open_hs = Vec::new();
+        for _ in 0..35 {
+            run.step();
+            if let Some((r, _)) = run.rt.presented("activity-r-anim:node:1") {
+                assert!(
+                    (r[2] - full_w).abs() < 1.5,
+                    "step cell must stay full width on open: got {} vs {full_w}",
+                    r[2]
+                );
+                step_open_hs.push(r[3]);
+            }
+        }
+        let open_step_h = *step_open_hs.last().expect("step cell open");
+        assert!(
+            step_open_hs
+                .iter()
+                .any(|&h| h > closed_step_h + 4.0 && h < open_step_h - 4.0),
+            "TraceStep cell must smoothly fold height open: closed={closed_step_h} open={open_step_h} samples={step_open_hs:?}"
+        );
+        assert!(run.rt.presented("raw-toggle:t-anim").is_some());
+        run.act("open raw json", |rt| {
+            rt.update(|s, _| {
+                s.chat_ui.expanded_raw_io.insert("t-anim".to_string());
+            });
+        });
+        let mut raw_open_hs = Vec::new();
+        for _ in 0..35 {
+            run.step();
+            if let Some((r, _)) = run.rt.presented("activity-r-anim:node:1") {
+                assert!(
+                    (r[2] - full_w).abs() < 1.5,
+                    "step cell must not pinch horizontally while opening raw json: got {} vs {full_w}",
+                    r[2]
+                );
+                raw_open_hs.push(r[3]);
+            }
+        }
+        assert!(
+            run.rt.presented("raw-hide:t-anim").is_some(),
+            "open raw payload header must host distinct raw-hide key"
+        );
+        assert!(run.rt.presented("raw-toggle:t-anim").is_none());
+        let open_raw_step_h = *raw_open_hs.last().expect("step cell with raw json open");
+        assert!(
+            raw_open_hs
+                .iter()
+                .any(|&h| h > open_step_h + 4.0 && h < open_raw_step_h - 4.0),
+            "Raw payload JSON must smoothly fold step height open: before={open_step_h} open={open_raw_step_h} samples={raw_open_hs:?}"
+        );
+        run.act("close raw json", |rt| {
+            rt.update(|s, _| {
+                s.chat_ui.expanded_raw_io.remove("t-anim");
+            });
+        });
+        let mut raw_close_hs = Vec::new();
+        for _ in 0..35 {
+            run.step();
+            if let Some((r, _)) = run.rt.presented("activity-r-anim:node:1") {
+                assert!(
+                    (r[2] - full_w).abs() < 1.5,
+                    "step cell must not pinch horizontally while closing raw json: got {} vs {full_w}",
+                    r[2]
+                );
+                raw_close_hs.push(r[3]);
+            }
+        }
+        assert!(
+            raw_close_hs
+                .iter()
+                .any(|&h| h < open_raw_step_h - 4.0 && h > open_step_h + 4.0),
+            "Raw payload JSON must smoothly fold step height closed: before={open_step_h} open={open_raw_step_h} samples={raw_close_hs:?}"
+        );
+        assert!(run.rt.presented("raw-payload-wrap:t-anim").is_none());
+        assert!(run.rt.presented("raw-toggle:t-anim").is_some());
+
+        // 4. Close activity group and verify smooth height collapse with zero pinch.
+        let before_close_card_h = run
+            .rt
+            .presented("group:activity-r-anim")
+            .expect("group:activity-r-anim open before close")
+            .0[3];
+        run.act("close activity group", |rt| {
+            rt.update(|s, _| {
+                s.chat_ui
+                    .expanded_activity_groups
+                    .insert("activity-r-anim".to_string(), false);
+            });
+        });
+        let mut group_close_hs = Vec::new();
+        for _ in 0..35 {
+            run.step();
+            if let Some((r, _)) = run.rt.presented("group:activity-r-anim") {
+                assert!(
+                    (r[2] - full_w).abs() < 1.5,
+                    "activity group must not pinch horizontally on close: got {} vs {full_w}",
+                    r[2]
+                );
+                group_close_hs.push(r[3]);
+            }
+        }
+        assert!(
+            group_close_hs
+                .iter()
+                .any(|&h| h < before_close_card_h - 4.0 && h > closed_card_h + 4.0),
+            "activity group must smoothly fold height closed: closed={closed_card_h} open={before_close_card_h} samples={group_close_hs:?}"
+        );
+        assert!(run.rt.presented("group-body:activity-r-anim").is_none());
+
+        run.quiet();
+        run.play(0.25);
+        let findings = run.finish();
+        let bad: Vec<_> = findings
+            .iter()
+            .filter(|f| matches!(f.kind, "never-settles" | "wakes-after-end"))
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "activity/note/step/raw disclosures must settle cleanly: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn command_palette_and_search_overlay_animate_open_and_close_cleanly() {
+        let rt = boot_desktop_runtime(ThemePreference::Dark);
+        let mut run = Run::new(rt, 60.0);
+        run.idle(0.1);
+        run.step();
+
+        for (label, card_key, open_label, close_label, open_fn, close_fn) in [
+            (
+                "command palette",
+                "command-palette-card",
+                "open command palette",
+                "close command palette",
+                (|s: &mut AppState| {
+                    s.dispatch(Action::Shell(ShellAction::SetCommandPaletteOpen(true)))
+                }) as fn(&mut AppState),
+                (|s: &mut AppState| {
+                    s.dispatch(Action::Shell(ShellAction::SetCommandPaletteOpen(false)))
+                }) as fn(&mut AppState),
+            ),
+            (
+                "search overlay",
+                "sidebar-search-overlay-card",
+                "open search overlay",
+                "close search overlay",
+                |s: &mut AppState| s.shell_ui.search_overlay_open = true,
+                |s: &mut AppState| s.shell_ui.search_overlay_open = false,
+            ),
+        ] {
+            run.act(open_label, |rt| {
+                rt.update(|s, _| open_fn(s));
+            });
+            let mut open_samples = Vec::new();
+            for _ in 0..40 {
+                run.step();
+                if let Some((r, op)) = run.rt.presented(card_key) {
+                    open_samples.push((r, op));
+                }
+            }
+            let settled_w = open_samples
+                .last()
+                .unwrap_or_else(|| panic!("{label}: {card_key} missing"))
+                .0[2];
+            assert!(
+                open_samples
+                    .iter()
+                    .any(|(r, op)| r[2] < settled_w - 2.0 && *op > 0.05 && *op < 0.95),
+                "{label} must animate scale + opacity on open: settled_w={settled_w} samples={open_samples:?}"
+            );
+
+            run.act(close_label, |rt| {
+                rt.update(|s, _| close_fn(s));
+            });
+            let mut close_samples = Vec::new();
+            for _ in 0..30 {
+                run.step();
+                if let Some((r, op)) = run.rt.presented(card_key) {
+                    close_samples.push((r, op));
+                }
+            }
+            assert!(
+                close_samples.iter().any(|(_, op)| *op > 0.05 && *op < 0.95),
+                "{label} must animate opacity smoothly on close: {close_samples:?}"
+            );
+            assert!(
+                run.rt.presented(card_key).is_none(),
+                "{label} must finish closing and unmount"
+            );
+        }
+
+        run.quiet();
+        run.play(0.25);
+        let findings = run.finish();
+        let bad: Vec<_> = findings
+            .iter()
+            .filter(|f| matches!(f.kind, "never-settles" | "wakes-after-end"))
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "command palette and search overlay must settle cleanly: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn reduce_motion_disables_spatial_travel_and_scale_on_open_and_close() {
+        let mut rt = boot_chat_demo_runtime();
+        rt.update(|s, _| s.desktop_settings.reduce_motion = true);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // 1. Model picker popover: constant width & position (no scale/offset), pure opacity fade.
+        let (btn, _) = rt
+            .presented("composer-model-picker-button")
+            .expect("model picker trigger");
+        rt.pointer_move(btn[0] + btn[2] * 0.5, btn[1] + btn[3] * 0.5);
+        rt.pointer_down(btn[0] + btn[2] * 0.5, btn[1] + btn[3] * 0.5);
+        rt.pointer_up(btn[0] + btn[2] * 0.5, btn[1] + btn[3] * 0.5);
+        let mut pop_rects = Vec::new();
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+            if let Some((r, _)) = rt.presented("composer-model-picker-content") {
+                pop_rects.push(r);
+            }
+        }
+        let ref_rect = *pop_rects.last().expect("popover mounted");
+        for r in &pop_rects {
+            for axis in 0..4 {
+                assert!(
+                    (r[axis] - ref_rect[axis]).abs() < 0.5,
+                    "Reduce Motion popover must not scale or travel: {r:?} vs {ref_rect:?}"
+                );
+            }
+        }
+        rt.update(|s, _| {
+            let _ = s
+                .chat_ui
+                .model_combobox
+                .step(rune_kit::ComboboxEvent::Close);
+        });
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+            if let Some((r, _)) = rt.presented("composer-model-picker-content") {
+                for axis in 0..4 {
+                    assert!(
+                        (r[axis] - ref_rect[axis]).abs() < 0.5,
+                        "Reduce Motion popover close must not scale or travel: {r:?} vs {ref_rect:?}"
+                    );
+                }
+            }
+        }
+        assert!(rt.presented("composer-model-picker-content").is_none());
+
+        // 2. Command palette: constant width & position on open and close under Reduce Motion.
+        rt.update(|s, _| s.dispatch(Action::Shell(ShellAction::SetCommandPaletteOpen(true))));
+        let mut pal_rects = Vec::new();
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+            if let Some((r, _)) = rt.presented("command-palette-card") {
+                pal_rects.push(r);
+            }
+        }
+        let pal_ref = *pal_rects.last().expect("palette card mounted");
+        for r in &pal_rects {
+            for axis in 0..4 {
+                assert!(
+                    (r[axis] - pal_ref[axis]).abs() < 0.5,
+                    "Reduce Motion palette must not scale or travel: {r:?} vs {pal_ref:?}"
+                );
+            }
+        }
+        rt.update(|s, _| s.dispatch(Action::Shell(ShellAction::SetCommandPaletteOpen(false))));
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+            if let Some((r, _)) = rt.presented("command-palette-card") {
+                for axis in 0..4 {
+                    assert!(
+                        (r[axis] - pal_ref[axis]).abs() < 0.5,
+                        "Reduce Motion palette close must not scale or travel: {r:?} vs {pal_ref:?}"
+                    );
+                }
+            }
+        }
+        assert!(rt.presented("command-palette-card").is_none());
     }
 }
 

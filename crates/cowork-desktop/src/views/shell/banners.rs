@@ -114,7 +114,7 @@ pub fn build_primary_content(
                 .py(layout::ROW_GAP)
                 .gap(layout::SPACE_SM)
                 .transition(motion.banner_transition())
-                .motion_intent(motion.overshoot_intent())
+                .motion_intent(rune::MotionIntent::NONE)
                 .children(top_banners),
         );
     }

@@ -289,7 +289,7 @@ fn push_left_drawer_overlay(
                     .pt(left_drawer_top)
                     .fill(t.popover_bg)
                     .transition(motion.drawer_transition(rune::Edge::Leading))
-                    .motion_intent(motion.overshoot_intent())
+                    .motion_intent(rune::MotionIntent::NONE)
                     .child(sidebar_el)
                     .child(
                         el().key("adaptive-left-drawer-divider")
@@ -703,7 +703,7 @@ fn build_workspace_split_frame(
                                 .pt(right_drawer_top)
                                 .fill(t.popover_bg)
                                 .transition(motion.drawer_transition(rune::Edge::Trailing))
-                                .motion_intent(motion.overshoot_intent())
+                                .motion_intent(rune::MotionIntent::NONE)
                                 .child(right_panel_el)
                                 .child(
                                     el().key("adaptive-right-drawer-divider")

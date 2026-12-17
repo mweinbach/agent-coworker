@@ -99,60 +99,6 @@ impl ThinkingOrb {
             .label(self.label())
     }
 
-    /// Stream the 20 pt variant into an existing Rune image. Unlike rebuilding a
-    /// canvas, replacing its pixels does not invalidate the virtual transcript.
-    pub(crate) fn paint_inline(self, target: &rune::Pixels, dark: bool, elapsed: Option<f64>) {
-        use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
-
-        let frame = self.frame(OrbSize::Inline, elapsed);
-        let side = OrbSize::Inline.points() as u32 * 2;
-        let mut image = Pixmap::new(side, side).unwrap();
-        let scale = Transform::from_scale(2.0, 2.0);
-        let ink = |white: f64, alpha: f64| {
-            let g = gray(white, dark);
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(g, g, g, (alpha * 255.0).round() as u8);
-            paint
-        };
-        for line in frame.lines {
-            let mut path = PathBuilder::new();
-            path.move_to(line.start[0] as f32, line.start[1] as f32);
-            path.line_to(line.end[0] as f32, line.end[1] as f32);
-            let stroke = Stroke {
-                width: line.width as f32,
-                ..Default::default()
-            };
-            image.stroke_path(
-                &path.finish().unwrap(),
-                &ink(0.42, line.alpha),
-                &stroke,
-                scale,
-                None,
-            );
-        }
-        for dot in frame.dots {
-            let [x, y, _] = dot.point.map(|v| v as f32);
-            let circle = PathBuilder::from_circle(x, y, dot.radius as f32).unwrap();
-            image.fill_path(
-                &circle,
-                &ink(dot.white, dot.alpha),
-                FillRule::Winding,
-                scale,
-                None,
-            );
-        }
-        // tiny-skia writes premultiplied RGBA; Rune Pixels expects straight alpha.
-        let mut rgba = image.take();
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            let a = u32::from(pixel[3]);
-            if a != 0 && a != 255 {
-                let g = ((u32::from(pixel[0]) * 255 + a / 2) / a) as u8;
-                pixel[..3].fill(g);
-            }
-        }
-        target.set(side, side, rgba);
-    }
-
     // The three presets are independently tuned, not scaled copies. Each tuple
     // gives clock speed, particle density, and radius multiplier, in size order.
     fn preset(self, size: OrbSize) -> (f64, f64, f64) {

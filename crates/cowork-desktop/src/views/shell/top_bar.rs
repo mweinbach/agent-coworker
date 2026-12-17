@@ -274,52 +274,135 @@ pub fn build_toolbar(
     let active_thread_id = s.route().active_thread_id.as_deref();
     let show_topbar_stop = is_busy && active_thread_id.is_some() && (narrow || !composer_has_stop);
 
-    let heading_ver = {
-        let mut h = DefaultHasher::new();
-        (
-            t.dark,
-            s.effective_reduced_transparency(),
-            s.effective_high_contrast(),
-            std::mem::discriminant(&s.desktop_settings.accent_palette),
-            s.desktop_settings.motion_style,
-            s.ui_scale.to_bits(),
-            (compact, mode),
-            workspace_label,
-            title,
-            (is_busy, show_topbar_stop),
-            active_thread_id,
-            reduce_motion,
-        )
-            .hash(&mut h);
-        h.finish()
-    };
+    let usage = active_rt.and_then(|rt| rt.usage.as_ref().map(|summary| (rt, summary)));
+    let capped = usage.is_some_and(|(rt, _)| rt.usage_hard_cap_reached);
+    let popover_open = s.shell_ui.toolbar_popover_open;
 
-    let heading = memo("topbar-thread-meta", heading_ver, || {
-        let mut heading = row().gap(6.0).center_y().shrink().min_w(0.0);
-
-        if !compact && let Some(ws_name) = workspace_label {
-            heading = heading
-                .child(
-                    text(ws_name.to_owned())
-                        .font(k.ty.ui)
-                        .color(t.text_muted)
-                        .max_w(180.0)
-                        .truncate(),
-                )
-                .child(text("/").font(k.ty.ui).color(t.text_faint));
-        }
+    let heading = {
+        let mut heading = row().gap(4.0).center_y().shrink().min_w(0.0);
 
         if !mode.icons_only() {
-            heading = heading.child(
+            let mut label_row = row()
+                .key("topbar-title-trigger")
+                .ml(-6.0)
+                .gap(5.0)
+                .px(6.0)
+                .py(3.0)
+                .radius(layout::RADIUS_SM)
+                .center_y()
+                .shrink()
+                .min_w(0.0)
+                .focusable(true)
+                .cursor(rune::Cursor::Pointer)
+                .role("button")
+                .label(format!("{title} details"))
+                .help("Thread details, tokens & cost")
+                .fill(if popover_open && !mode.actions_menu() {
+                    t.pressed
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.shell_ui.toolbar_popover_open = !s.shell_ui.toolbar_popover_open;
+                    tx.settle();
+                });
+            label_row = k.interactive_with(label_row, t.hover, t.pressed);
+
+            if !compact && let Some(ws_name) = workspace_label {
+                label_row = label_row
+                    .child(
+                        text(ws_name.to_owned())
+                            .font(k.ty.ui)
+                            .color(t.text_muted)
+                            .max_w(160.0)
+                            .truncate(),
+                    )
+                    .child(text("/").font(k.ty.ui).color(t.text_faint));
+            }
+            label_row = label_row.child(
                 text(title.to_owned())
                     .key("topbar-title")
                     .font(k.ty.ui_medium)
-                    .color(k.c.text_base)
+                    .color(if capped { t.danger } else { k.c.text_base })
                     .min_w(0.0)
                     .shrink()
-                    .truncate()
-                    .help(title.to_owned()),
+                    .truncate(),
             );
+            label_row = label_row.child(rune::icon(k.glyph.chevron_down, 12.0).color(t.text_faint));
+
+            if !mode.actions_menu() {
+                let body = if !popover_open {
+                    el()
+                } else {
+                    let mut content = col().w_full().gap(8.0);
+                    // Thread metadata summary (title, workspace, model/provider).
+                    let mut meta = col().w_full().gap(2.0).child(
+                        text(title.to_owned())
+                            .font(k.ty.ui_medium)
+                            .color(t.text_base)
+                            .wrap()
+                            .w_full(),
+                    );
+                    if let Some(ws_name) = workspace_label {
+                        meta = meta.child(
+                            text(ws_name.to_owned())
+                                .font(t.caption)
+                                .color(t.text_muted)
+                                .truncate(),
+                        );
+                    }
+                    if let Some(tr) = active_thread {
+                        let model_line = match (
+                            tr.provider.as_deref().filter(|s| !s.is_empty()),
+                            tr.model.as_deref().filter(|s| !s.is_empty()),
+                        ) {
+                            (Some(p), Some(m)) => Some(format!("{p} · {m}")),
+                            (None, Some(m)) => Some(m.to_string()),
+                            _ => None,
+                        };
+                        if let Some(line) = model_line {
+                            meta = meta
+                                .child(text(line).font(t.caption).color(t.text_faint).truncate());
+                        }
+                    }
+                    content = content.child(meta).child(hairline(t));
+                    if let Some((rt, u)) = usage {
+                        content = content.child(usage_body(s, rt, u, k, t));
+                    } else {
+                        content = content.child(
+                            text("No token usage recorded yet.")
+                                .font(t.caption)
+                                .color(t.text_muted),
+                        );
+                    }
+                    k.scroll_bar(
+                        content
+                            .key("thread-menu-scroll")
+                            .shrink()
+                            .min_h(0.0)
+                            .scroll(ScrollSpec {
+                                stick_bottom: false,
+                            })
+                            .scroll_edge_fade(6.0),
+                    )
+                };
+                let before_overlays = layer.len();
+                let trigger = Popover::new("topbar-usage-popover")
+                    .trigger(label_row)
+                    .width(320.0)
+                    .placement(Placement::BottomStart)
+                    .open(popover_open)
+                    .on_close(|s: &mut AppState| {
+                        s.shell_ui.toolbar_popover_open = false;
+                    })
+                    .child(body)
+                    .build(k, layer);
+                s.motion_tokens()
+                    .polish_pushed_popover_since(layer, before_overlays, false);
+                heading = heading.child(trigger);
+            } else {
+                heading = heading.child(label_row);
+            }
         }
 
         if is_busy && mode == ToolbarMode::Full {
@@ -331,7 +414,6 @@ pub fn build_toolbar(
                     .color(Tone::Accent.ink(t))
                     .build(k)
             };
-            // An accent status badge with a leading spinner (the base badge has no icon slot).
             heading = heading.child(
                 row()
                     .key("topbar-busy-indicator")
@@ -368,7 +450,7 @@ pub fn build_toolbar(
             );
         }
         heading
-    });
+    };
 
     // The smallest title bar fits two targets. An idle application menu button gives way to
     // them; a menu in use keeps its anchor and takes the leading target instead.
@@ -412,11 +494,8 @@ pub fn build_toolbar(
         toolbar = toolbar.leading(heading);
     }
 
-    let usage = active_rt.and_then(|rt| rt.usage.as_ref().map(|summary| (rt, summary)));
-    if mode.actions_menu() || usage.is_some() {
-        toolbar = toolbar.trailing(build_thread_popover(s, usage, mode, k, t, layer));
-    }
     if mode.actions_menu() {
+        toolbar = toolbar.trailing(build_thread_popover(s, usage, mode, k, t, layer));
         return append_caption_reserve(toolbar, chrome);
     }
 
@@ -449,40 +528,28 @@ pub fn build_toolbar(
     };
 
     let trailing_actions = memo("topbar-trailing-actions", trailing_ver, || {
-        let quick_chat_btn = ToolbarButton::new(&icons::POPOUT, "Quick Chat")
-            .help("Quick Chat")
-            .on_click(|s: &mut AppState| {
-                s.dispatch(Action::Shell(ShellAction::OpenQuickChatWindow));
-            })
-            .build(k, t)
-            .key("topbar-quick-chat");
-
-        // The pane toggle holds the soft pressed wash while its pane is shown (ref: Files).
-        let inspector_btn = ToolbarButton::new(&shell::INSPECTOR, "Inspector")
-            .toggled(inspector_open || canvas_max)
-            .help(if canvas_active {
-                if inspector_open || canvas_max {
-                    "Hide canvas"
+        // Keep the button inside a wrapper row so memo never overwrites its key.
+        row().center_y().child(
+            ToolbarButton::new(&shell::INSPECTOR, "Sidebar")
+                .toggled(inspector_open || canvas_max)
+                .help(if canvas_active {
+                    if inspector_open || canvas_max {
+                        "Hide canvas"
+                    } else {
+                        "Show canvas"
+                    }
+                } else if inspector_open {
+                    "Hide sidebar"
                 } else {
-                    "Show canvas"
-                }
-            } else if inspector_open {
-                "Hide context sidebar"
-            } else {
-                "Show context sidebar"
-            })
-            .shortcut(crate::shortcut_label("Opt+Cmd+I"))
-            .on_click(move |s: &mut AppState| {
-                super::state::toggle_right_inspector(s);
-            })
-            .build(k, t)
-            .key("topbar-inspector-toggle");
-
-        row()
-            .gap(2.0)
-            .center_y()
-            .child(quick_chat_btn)
-            .child(inspector_btn)
+                    "Show sidebar"
+                })
+                .shortcut(crate::shortcut_label("Opt+Cmd+I"))
+                .on_click(move |s: &mut AppState| {
+                    super::state::toggle_right_inspector(s);
+                })
+                .build(k, t)
+                .key("topbar-inspector-toggle"),
+        )
     });
 
     toolbar = toolbar.trailing(trailing_actions);
@@ -864,27 +931,18 @@ mod tests {
     }
 
     #[test]
-    fn usage_chip_omits_em_dash_when_cost_is_unknown() {
-        let mut rt = Runtime::new(
-            busy_chat_state(None),
-            test_root,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+    fn title_dropdown_shows_token_usage_and_cost_and_hides_top_bar_chip() {
+        let mut s = busy_chat_state(Some(0.42));
+        s.shell_ui.toolbar_popover_open = true;
+        let mut rt = Runtime::new(s, test_root, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.find("topbar-usage-chip").is_some());
-        assert!(element_text_contains(&rt, "35.4k tok"));
-        assert!(!element_text_contains(&rt, "— · "));
-
-        let mut rt_priced = Runtime::new(
-            busy_chat_state(Some(0.42)),
-            test_root,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
-        rt_priced.frame(0.0);
-        assert!(rt_priced.find("topbar-usage-chip").is_some());
-        assert!(element_text_contains(&rt_priced, "$0.42 · 35.4k tok"));
+        assert!(rt.find("topbar-usage-chip").is_none());
+        assert!(rt.find("topbar-quick-chat").is_none());
+        assert!(rt.find("topbar-title-trigger").is_some());
+        assert!(rt.find("topbar-inspector-toggle").is_some());
+        assert!(element_text_contains(&rt, "Session tokens"));
+        assert!(element_text_contains(&rt, "34.0k in · 1.4k out"));
+        assert!(element_text_contains(&rt, "$0.42"));
     }
 
     #[test]

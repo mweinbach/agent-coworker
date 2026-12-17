@@ -18,22 +18,70 @@ struct Picture {
 pub(crate) struct ImageViewer {
     picture: Option<Picture>,
     pub(super) chart: Option<super::interactive_chart::Expanded>,
+    pub(super) html: Option<super::html_render::Expanded>,
     zoom: ImageZoom,
 }
 
 impl ImageViewer {
     pub(crate) fn is_open(&self) -> bool {
-        self.picture.is_some() || self.chart.is_some()
+        self.picture.is_some() || self.chart.is_some() || self.html.is_some()
+    }
+
+    pub(super) fn is_html_expanded(&self, key: &str) -> bool {
+        self.html.as_ref().is_some_and(|h| h.key == key)
+    }
+
+    pub(super) fn expanded_html_key(&self) -> Option<&str> {
+        self.html.as_ref().map(|h| h.key.as_str())
+    }
+
+    pub(crate) fn open_image(&mut self, thread: String, image: Image, label: String) {
+        self.chart = None;
+        self.html = None;
+        self.picture = Some(Picture {
+            image,
+            label,
+            thread,
+            backing: None,
+        });
+        self.zoom.reset();
+    }
+
+    pub(crate) fn open_html(
+        &mut self,
+        thread: String,
+        key: String,
+        attachment_id: String,
+        title: String,
+        workspace_id: Option<String>,
+    ) {
+        self.chart = None;
+        self.picture = None;
+        self.html = Some(super::html_render::Expanded::new(
+            thread,
+            key,
+            attachment_id,
+            title,
+            workspace_id,
+        ));
     }
 
     pub(crate) fn close(&mut self) {
         self.chart = None;
+        self.html = None;
         if self.picture.take().is_some() {
             self.zoom.reset();
         }
     }
 
     pub(crate) fn poll(&mut self, thread: Option<&str>, now: f64, tx: &mut Tx) -> bool {
+        if let Some(html) = &self.html {
+            if Some(html.thread.as_str()) != thread {
+                self.close();
+                return true;
+            }
+            return false;
+        }
         if let Some(chart) = &self.chart {
             if Some(chart.thread.as_str()) != thread {
                 self.close();
@@ -58,6 +106,9 @@ impl ImageViewer {
         k: &Kit,
         t: &ThemeTokens,
     ) -> Option<El> {
+        if let Some(html) = &self.html {
+            return Some(html.overlay(s, k, t, cx.window_size()));
+        }
         if let Some(chart) = &self.chart {
             return Some(chart.overlay(&s.chat_ui.charts, k, t, cx.window_size()));
         }

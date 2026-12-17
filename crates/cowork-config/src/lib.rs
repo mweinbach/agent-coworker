@@ -74,10 +74,11 @@ pub use paths::{
     canonical_key, canonicalize_sync, cowork_home, crosses_protected_metadata,
     ensure_ai_coworker_home, ensure_private_dir_sync, env_map_from_process, fs_case_sensitivity,
     get_ai_coworker_paths, get_one_off_chats_root, harden_private_file_sync, host_platform,
-    is_inside, is_inside_with_options, is_path_inside_one_off_chats_root, normalize_lexical_path,
-    path_has_link_component, project_memory_cowork_dir, project_memory_db_path, resolve_home_dir,
-    same_path, same_workspace_path, strip_windows_verbatim_prefix, user_memory_db_path,
-    windows_path_compare_key, write_text_file_atomic,
+    html_render_scoped_token, is_inside, is_inside_with_options, is_path_inside_one_off_chats_root,
+    normalize_lexical_path, path_has_link_component, project_memory_cowork_dir,
+    project_memory_db_path, resolve_home_dir, same_path, same_workspace_path,
+    strip_windows_verbatim_prefix, user_memory_db_path, windows_path_compare_key,
+    write_text_file_atomic,
 };
 pub use provider_specs::{
     ModelsDevMapping, ProviderAuthMethod, ProviderAuthMethodField, ProviderDiscoveryMode,
@@ -90,17 +91,19 @@ pub use providers::{
 };
 pub use stores::{
     CachedModelDiscoveryModel, CachedModelReasoning, ConnectionMode, ConnectionStore,
-    CustomModelEntry, CustomModelStore, DEFAULT_MODEL_DISCOVERY_CACHE_TTL_MS,
+    CustomModelEntry, CustomModelStore, DEFAULT_MODEL_DISCOVERY_CACHE_TTL_MS, ModelCompactionMode,
     ModelDiscoveryCacheFile, ModelDiscoveryResult, ModelDiscoverySource, ModelPreferenceEntry,
     ModelPreferenceUpdate, ModelPreferencesStore, StoredConnection, ToolApiKeys,
     clear_model_discovery_cache, delete_custom_model, get_saved_provider_api_key,
     is_model_discovery_cache_fresh, model_discovery_cache_path, normalize_custom_model_id,
     parse_connection_store_json, read_connection_store, read_connection_store_for_update_sync,
     read_connection_store_sync, read_custom_model_store, read_custom_model_store_sync,
-    read_model_discovery_cache, read_model_discovery_cache_sync, read_model_preferences_store,
+    read_model_compaction_mode_for_root_sync, read_model_discovery_cache,
+    read_model_discovery_cache_sync, read_model_preferences_store,
     read_model_preferences_store_sync, remove_provider_connection, remove_provider_custom_models,
-    reset_model_preferences, save_provider_connection, set_model_preferences, upsert_custom_model,
-    write_connection_store, write_model_discovery_cache, write_model_preferences_store,
+    reset_model_preferences, save_provider_connection, set_model_compaction, set_model_preferences,
+    upsert_custom_model, write_connection_store, write_model_discovery_cache,
+    write_model_preferences_store,
 };
 
 /// Environment variable overriding the canonical `~/.cowork` home directory.

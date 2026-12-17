@@ -75,6 +75,36 @@ describe("provider request schema rejects", () => {
     });
   });
 
+  test("model setCompaction trims model id and restricts mode to disabled or auto", () => {
+    const schema = jsonRpcControlRequestSchemas["cowork/provider/model/setCompaction"];
+    expect(
+      schema.parse({
+        provider: "google",
+        model: "  gemini-2.5-pro  ",
+        compaction: "auto",
+      }),
+    ).toEqual({
+      provider: "google",
+      model: "gemini-2.5-pro",
+      compaction: "auto",
+    });
+    expect(
+      schema.parse({
+        provider: "google",
+        model: "gemini-2.5-pro",
+        compaction: "disabled",
+      }),
+    ).toEqual({
+      provider: "google",
+      model: "gemini-2.5-pro",
+      compaction: "disabled",
+    });
+    rejects(schema, { provider: "google", model: "   ", compaction: "auto" });
+    rejects(schema, { provider: "google", model: "gemini-2.5-pro", compaction: "off" });
+    rejects(schema, { provider: "chatgpt", model: "gemini-2.5-pro", compaction: "auto" });
+    rejects(schema, { provider: "google", model: "gemini-2.5-pro", compaction: "auto", extra: 1 });
+  });
+
   test("LM Studio start timeout must be a positive integer up to 60000", () => {
     const schema = jsonRpcControlRequestSchemas["cowork/provider/lmstudio/local/start"];
     expect(schema.parse({ timeoutMs: 1 })).toEqual({ timeoutMs: 1 });

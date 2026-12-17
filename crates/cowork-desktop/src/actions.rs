@@ -331,6 +331,12 @@ pub enum SettingsAction {
         model: String,
         enabled: bool,
     },
+    SetModelCompaction {
+        workspace_id: String,
+        provider: String,
+        model: String,
+        compaction: cowork_config::ModelCompactionMode,
+    },
     UpsertMcpServer {
         workspace_id: String,
         name: String,
@@ -492,6 +498,7 @@ pub enum SettingsAction {
     CheckProviderRuntime {
         workspace_id: String,
         provider: String,
+        check_latest: bool,
     },
     UpdateProviderRuntime {
         workspace_id: String,
@@ -707,6 +714,11 @@ pub enum NativeAction {
     ListWorkspaceFiles {
         workspace_id: String,
         dir: String,
+    },
+    CopyDroppedFilesToWorkspace {
+        workspace_id: String,
+        dir: String,
+        paths: Vec<PathBuf>,
     },
     LoadFilePreview {
         workspace_id: String,
@@ -924,6 +936,13 @@ pub enum NativeCommand {
         dir: String,
         show_hidden: bool,
     },
+    CopyDroppedFilesToWorkspace {
+        workspace_id: String,
+        workspace_root: String,
+        dir: String,
+        paths: Vec<PathBuf>,
+        show_hidden: bool,
+    },
     ReadFilePreview {
         request_id: String,
         workspace_id: String,
@@ -1054,6 +1073,16 @@ pub enum StoreEvent {
         workspace_id: String,
         path: String,
         result: Result<FilePreviewState, String>,
+    },
+    PdfPageRendered {
+        doc_id: u64,
+        page: usize,
+        scale_bucket: u32,
+        result: Result<(u32, u32, Vec<u8>), String>,
+    },
+    PdfPageScrolled {
+        doc_id: u64,
+        page: usize,
     },
     ImageBytesLoaded {
         request_id: String,

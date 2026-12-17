@@ -25,7 +25,7 @@ fn setup() -> (tempfile::TempDir, ToolExecutionContext) {
 }
 
 async fn run(ctx: &ToolExecutionContext, args: Value) -> ToolResult<ToolOutput> {
-    create_builtin_tools(ctx)["visualize"]
+    VisualizeTool
         .execute(args.as_object().unwrap().clone(), ctx)
         .await
 }
@@ -65,7 +65,9 @@ async fn preview_is_the_saved_png_even_through_code_mode_and_overflow() {
     assert_eq!(fs::read(ctx.working_directory.join(&path)).unwrap(), bytes);
     assert!(direct.as_text().unwrap().contains("Lead time"));
 
-    let catalog = DeferredToolCatalog::new(create_builtin_tools(&ctx));
+    let mut base = create_builtin_tools(&ctx);
+    base.insert("visualize".to_owned(), Arc::new(VisualizeTool));
+    let catalog = DeferredToolCatalog::new(base);
     let mode = CodeModeTool::new(catalog, None);
     let code = format!(
         "return await tools.visualize({});",
@@ -370,8 +372,7 @@ async fn html_wrapped_svg_with_drop_shadow_filter_renders_and_schema_documents_l
     .to_string();
     assert!(err.contains("<svg>"), "{err}");
 
-    let tools = create_builtin_tools(&ctx);
-    let schema = tools["visualize"].input_schema();
+    let schema = VisualizeTool.input_schema();
     let html_desc = schema["properties"]["html"]["description"]
         .as_str()
         .unwrap();
@@ -379,10 +380,78 @@ async fn html_wrapped_svg_with_drop_shadow_filter_renders_and_schema_documents_l
     assert!(html_desc.contains("<feDropShadow>"), "{html_desc}");
     assert!(html_desc.contains("Unsupported:"), "{html_desc}");
     assert!(
-        tools["visualize"]
+        VisualizeTool
             .description()
             .contains("call visualize directly"),
         "{}",
-        tools["visualize"].description()
+        VisualizeTool.description()
+    );
+}
+
+#[tokio::test]
+async fn quick_chat_allows_visualize_artifacts_but_keeps_cowork_home_protected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cowork_home = home.join(".cowork");
+    let one_off_ws = cowork_home.join("chats").join("oneoff-test-chat");
+    let sibling_ws = cowork_home.join("chats").join("oneoff-other-chat");
+    let auth_dir = cowork_home.join("auth");
+    fs::create_dir_all(&one_off_ws).unwrap();
+    fs::create_dir_all(&sibling_ws).unwrap();
+    fs::create_dir_all(&auth_dir).unwrap();
+
+    let ctx = ToolExecutionContext::new_for_tests(
+        fs::canonicalize(&home).unwrap(),
+        fs::canonicalize(&one_off_ws).unwrap(),
+        ProviderName::Openai,
+        "gpt-5.4",
+    );
+
+    // Interactive chart and SVG visualizations succeed in the Quick chat's own workspace.
+    let chart_out = run(
+        &ctx,
+        json!({
+            "chart": {
+                "kind": "bar",
+                "title": "Scores",
+                "labels": ["A", "B"],
+                "series": [{ "name": "Run 1", "values": [10, 20] }]
+            }
+        }),
+    )
+    .await
+    .expect("visualize chart must succeed in Quick chat");
+    assert!(chart_out.as_text().unwrap().contains("[## visualization "));
+
+    let svg_out = run(&ctx, json!({ "html": FIGURE }))
+        .await
+        .expect("visualize svg must succeed in Quick chat");
+    let (rel, bytes) = preview(&svg_out);
+    assert_eq!(fs::read(ctx.working_directory.join(&rel)).unwrap(), bytes);
+
+    // General write guard still blocks cowork_home, including this chat's visualizations/ dir.
+    assert!(
+        crate::context::assert_write_path_allowed(&one_off_ws.join(&rel), &ctx).is_err(),
+        "general writes under cowork_home must remain blocked"
+    );
+    assert!(
+        assert_visualization_write_path_allowed(&one_off_ws.join("notes.txt"), &ctx).is_err(),
+        "visualize guard must not allow non-visualization paths in Quick chat"
+    );
+    assert!(
+        assert_visualization_write_path_allowed(
+            &sibling_ws.join("visualizations").join("x.html"),
+            &ctx
+        )
+        .is_err(),
+        "visualize guard must not allow sibling chat visualization dirs"
+    );
+    assert!(
+        assert_visualization_write_path_allowed(
+            &auth_dir.join("visualizations").join("x.html"),
+            &ctx
+        )
+        .is_err(),
+        "visualize guard must not allow auth/ paths"
     );
 }

@@ -54,7 +54,7 @@ pub use system_prompt::{
 };
 pub use title::{
     RemoteTitleOptions, generate_heuristic_session_title, generate_remote_session_title,
-    preferred_title_model_for_provider,
+    plain_title, preferred_title_model_for_provider,
 };
 pub use turn_runner::{
     CodexBridgeCatalog, MAX_TOOL_RETRY_TARGETS, SharedTurnCostTracker,

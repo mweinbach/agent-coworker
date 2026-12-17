@@ -643,6 +643,9 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
             cancel_rx: None,
             dns_override_for_tests: None,
             mcp_sampler: None,
+            html_preview_bridge: Some(
+                Arc::new(crate::html_preview::ServerHtmlPreviewBridge::new()),
+            ),
         };
 
         // Install cancellation before the Codex bridge clones `tool_ctx`, so Stop reaches

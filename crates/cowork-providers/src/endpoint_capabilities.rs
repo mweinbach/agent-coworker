@@ -19,7 +19,16 @@ pub const COWORK_NATIVE_TOOL_CALLING_OPTION_KEY: &str = "__coworkNativeToolCalli
 
 /// Core workspace tools kept eagerly loaded (`defer_loading: false`) when native tool search is
 /// enabled, matching Cowork's harness `CORE_EAGER_TOOLS`.
-pub const NATIVE_EAGER_CORE_TOOLS: &[&str] = &["bash", "read", "write", "edit", "glob", "grep"];
+pub const NATIVE_EAGER_CORE_TOOLS: &[&str] = &[
+    "bash",
+    "read",
+    "write",
+    "edit",
+    "glob",
+    "grep",
+    "html_render",
+    "html_preview",
+];
 
 /// Tools that must never be invoked from inside a provider-hosted code execution container
 /// (interactive prompts, harness-only dispatch, or a preview the model must see directly).
@@ -30,6 +39,8 @@ const NON_PROGRAMMATIC_TOOL_NAMES: &[&str] = &[
     "mcpCall",
     "codeMode",
     "visualize",
+    "html_render",
+    "html_preview",
 ];
 
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";

@@ -12,11 +12,13 @@
 //!   when `COWORK_DESKTOP_PARENT_MANAGED=1`.
 //! - **Mobile TLS & OpenTunnel**: `--mobile-h3` `rustls` + `rcgen` pairing metadata and admin routes.
 
+pub mod apple_title;
 pub mod default_global_skills;
 pub mod desktop_state_normalize;
 pub mod desktop_state_watcher;
 pub mod desktop_transcript_inbox;
 pub mod extension_mcp_agent_routes;
+pub mod html_preview;
 pub mod http_desktop;
 pub mod http_fs;
 pub mod jsonrpc;
@@ -155,6 +157,9 @@ pub enum ServerSubcommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Internal offscreen macOS WKWebView HTML preview helper (`cowork-server __html-preview`).
+    #[command(name = "__html-preview", hide = true)]
+    HtmlPreview,
     /// Internal JSON-RPC schema & protocol manifest exporter (`cowork-server __export-jsonrpc-schema`).
     #[command(name = "__export-jsonrpc-schema", hide = true)]
     ExportJsonRpcSchema {

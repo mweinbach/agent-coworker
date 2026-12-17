@@ -1,0 +1,740 @@
+//! Unified OpenCode-style right-side tabbed rail hosting `Files`, `Context`,
+//! `Sources & Plugins`, and inline file previews inside one shared pane.
+
+use rune::{Align, Color, Cursor, El, Side, col, el, icon, row, text};
+use rune_kit::{Kit, scrim, shell};
+
+use crate::actions::{Action, NativeAction, ShellAction};
+use crate::state::AppState;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{MenuRow, ToolbarButton, menu_card};
+use crate::views::chat::icons as chat_icons;
+use crate::views::chat::state::{CitationSource, SourcesDrawerState, ToolSourceEntry};
+
+use super::{banners, context_sidebar, icons};
+
+/// A tab hosted inside the right-side panel.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SideTab {
+    Files,
+    Context,
+    Sources,
+    File { path: String, title: String },
+}
+
+impl SideTab {
+    pub fn key_id(&self) -> String {
+        match self {
+            SideTab::Files => "files".to_string(),
+            SideTab::Context => "context".to_string(),
+            SideTab::Sources => "sources".to_string(),
+            SideTab::File { path, .. } => format!("file:{path}"),
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            SideTab::Files => "Files",
+            SideTab::Context => "Context",
+            SideTab::Sources => "Sources & Plugins",
+            SideTab::File { title, path } => {
+                if title.trim().is_empty() {
+                    path.rsplit(['/', '\\']).next().unwrap_or(path.as_str())
+                } else {
+                    title.as_str()
+                }
+            }
+        }
+    }
+
+    fn glyph(&self) -> &'static rune::Icon {
+        match self {
+            SideTab::Files => &icons::FOLDER,
+            SideTab::Context => &shell::INSPECTOR,
+            SideTab::Sources => &chat_icons::GLOBE,
+            SideTab::File { path, .. } => icons::file_type_icon(path).0,
+        }
+    }
+
+    fn icon_color(&self, t: &ThemeTokens, fallback: Color) -> Color {
+        match self {
+            SideTab::File { path, .. } => icons::file_type_icon(path).1.color(t),
+            _ => fallback,
+        }
+    }
+}
+
+fn ensure_right_rail_open(s: &mut AppState) {
+    if super::state::right_rail_uses_overlay(s) {
+        s.shell_ui.right_overlay_open = true;
+        s.shell_ui.left_overlay_open = false;
+    } else {
+        s.context_sidebar.set_open(true);
+    }
+}
+
+fn ensure_root_files_loaded(s: &mut AppState) {
+    if s.explorer_entries_by_dir.contains_key(".") {
+        return;
+    }
+    if let Some(ws_id) = s.active_workspace_id.clone() {
+        s.dispatch(Action::Native(NativeAction::ListWorkspaceFiles {
+            workspace_id: ws_id,
+            dir: ".".to_string(),
+        }));
+    }
+}
+
+/// Opens or focuses the `Files` tab in the right side rail and triggers an instant load if needed.
+pub fn open_files_tab(s: &mut AppState) {
+    if !s.shell_ui.side_tabs.contains(&SideTab::Files) {
+        s.shell_ui.side_tabs.insert(0, SideTab::Files);
+    }
+    s.shell_ui.active_side_tab = Some(SideTab::Files);
+    s.shell_ui.side_tab_add_open = false;
+    ensure_right_rail_open(s);
+    ensure_root_files_loaded(s);
+}
+
+fn preserve_default_files_tab(s: &mut AppState) {
+    if s.shell_ui.side_tabs.is_empty() {
+        s.shell_ui.side_tabs.push(SideTab::Files);
+        ensure_root_files_loaded(s);
+    }
+}
+
+/// Opens or focuses the `Context` tab in the right side rail, preserving the default `Files` tab
+/// if the sidebar was opened to its default state.
+pub fn open_context_tab(s: &mut AppState) {
+    preserve_default_files_tab(s);
+    if !s.shell_ui.side_tabs.contains(&SideTab::Context) {
+        s.shell_ui.side_tabs.push(SideTab::Context);
+    }
+    s.shell_ui.active_side_tab = Some(SideTab::Context);
+    s.shell_ui.side_tab_add_open = false;
+    ensure_right_rail_open(s);
+}
+
+/// Opens or focuses a file / image / PDF / media preview tab in the right side rail,
+/// ensuring `Files` stays available in the tab bar alongside it.
+pub fn open_file_tab(s: &mut AppState, path: String, title: String) {
+    if !s.shell_ui.side_tabs.contains(&SideTab::Files) {
+        s.shell_ui.side_tabs.insert(0, SideTab::Files);
+    }
+    let tab = SideTab::File { path, title };
+    if !s.shell_ui.side_tabs.contains(&tab) {
+        s.shell_ui.side_tabs.push(tab.clone());
+    }
+    s.shell_ui.active_side_tab = Some(tab);
+    s.shell_ui.side_tab_add_open = false;
+    ensure_right_rail_open(s);
+    ensure_root_files_loaded(s);
+}
+
+/// Opens or focuses the `Sources & Plugins` tab for the given assistant message.
+pub fn open_sources_tab(
+    s: &mut AppState,
+    message_id: String,
+    sources: Vec<CitationSource>,
+    tools: Vec<ToolSourceEntry>,
+) {
+    s.agent_viewer = None;
+    s.chat_ui.active_mention_popover = None;
+    s.chat_ui.active_citation_popover = None;
+    s.chat_ui.active_sources_drawer = Some(SourcesDrawerState {
+        message_id,
+        sources,
+        tools,
+    });
+    preserve_default_files_tab(s);
+    if !s.shell_ui.side_tabs.contains(&SideTab::Sources) {
+        s.shell_ui.side_tabs.push(SideTab::Sources);
+    }
+    s.shell_ui.active_side_tab = Some(SideTab::Sources);
+    s.shell_ui.side_tab_add_open = false;
+    ensure_right_rail_open(s);
+}
+
+/// Toggles the `Sources & Plugins` tab for `message_id`: closes it when already focused
+/// for that exact message, otherwise opens/updates it.
+pub fn toggle_sources_tab(
+    s: &mut AppState,
+    message_id: String,
+    sources: Vec<CitationSource>,
+    tools: Vec<ToolSourceEntry>,
+) {
+    let rail_open = if super::state::right_rail_uses_overlay(s) {
+        s.shell_ui.right_overlay_open
+    } else {
+        s.context_sidebar.is_open()
+    };
+    let same_msg = s
+        .chat_ui
+        .active_sources_drawer
+        .as_ref()
+        .is_some_and(|d| d.message_id == message_id);
+    if rail_open && same_msg && s.shell_ui.active_side_tab == Some(SideTab::Sources) {
+        close_side_tab(s, &SideTab::Sources);
+    } else {
+        open_sources_tab(s, message_id, sources, tools);
+    }
+}
+
+/// Closes a single tab in the right side rail, clearing its backing state and collapsing the rail
+/// if no tabs remain.
+pub fn close_side_tab(s: &mut AppState, target: &SideTab) {
+    let (mut tabs, current_active) = effective_side_tabs(s);
+    let Some(pos) = tabs.iter().position(|tab| tab == target) else {
+        return;
+    };
+    tabs.remove(pos);
+
+    match target {
+        SideTab::Sources => {
+            s.chat_ui.active_sources_drawer = None;
+        }
+        SideTab::File { path, .. } => {
+            s.shell_ui.open_file_previews.remove(path);
+            s.shell_ui.preview_maximized = false;
+            if s.active_file_preview
+                .as_ref()
+                .is_some_and(|p| p.path == *path)
+            {
+                s.dispatch(Action::Shell(ShellAction::CloseFilePreview));
+            }
+        }
+        SideTab::Files | SideTab::Context => {}
+    }
+
+    s.shell_ui.side_tabs = tabs;
+    s.shell_ui.side_tab_add_open = false;
+    if current_active.as_ref() == Some(target) {
+        let next = if s.shell_ui.side_tabs.is_empty() {
+            None
+        } else {
+            let next_idx = pos.min(s.shell_ui.side_tabs.len() - 1);
+            Some(s.shell_ui.side_tabs[next_idx].clone())
+        };
+        if let Some(SideTab::File { path, .. }) = &next
+            && let Some(cached) = s.shell_ui.open_file_previews.get(path).cloned()
+        {
+            s.active_file_preview = Some(cached);
+            s.sync_preview_ui();
+        }
+        s.shell_ui.active_side_tab = next;
+    }
+
+    if s.shell_ui.side_tabs.is_empty() {
+        s.shell_ui.right_overlay_open = false;
+        s.context_sidebar.set_open(false);
+    }
+}
+
+/// Computes the consistent list of open tabs and the active tab by combining explicit tab state
+/// with live backing state (`active_sources_drawer`, `active_file_preview`). Defaults to `Files`.
+pub fn effective_side_tabs(s: &AppState) -> (Vec<SideTab>, Option<SideTab>) {
+    let mut tabs: Vec<SideTab> = s
+        .shell_ui
+        .side_tabs
+        .iter()
+        .filter(|tab| match tab {
+            SideTab::Files | SideTab::Context => true,
+            SideTab::Sources => s.chat_ui.active_sources_drawer.is_some(),
+            SideTab::File { path, .. } => {
+                s.shell_ui.open_file_previews.contains_key(path)
+                    || s.active_file_preview
+                        .as_ref()
+                        .is_some_and(|p| p.path == *path)
+            }
+        })
+        .cloned()
+        .collect();
+
+    if s.chat_ui.active_sources_drawer.is_some() && !tabs.contains(&SideTab::Sources) {
+        tabs.push(SideTab::Sources);
+    }
+
+    if let Some(preview) = s.active_file_preview.as_ref()
+        && !super::state::has_active_canvas_target(s)
+        && s.shell_ui
+            .side_tabs
+            .iter()
+            .any(|tab| matches!(tab, SideTab::File { path, .. } if path == &preview.path))
+    {
+        let title = if preview.title.trim().is_empty() {
+            preview
+                .path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(preview.path.as_str())
+                .to_string()
+        } else {
+            preview.title.clone()
+        };
+        let file_tab = SideTab::File {
+            path: preview.path.clone(),
+            title,
+        };
+        if !tabs.contains(&file_tab) {
+            tabs.push(file_tab);
+        }
+    }
+
+    if tabs.is_empty() {
+        tabs.push(SideTab::Files);
+    }
+
+    let active = s
+        .shell_ui
+        .active_side_tab
+        .as_ref()
+        .filter(|a| tabs.contains(a))
+        .cloned()
+        .or_else(|| tabs.last().cloned());
+
+    (tabs, active)
+}
+
+/// Builds the unified right-side tabbed panel (OpenCode-style tab strip + active tab body).
+pub fn build_side_tabs_panel(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) -> El {
+    let (tabs, active_opt) = effective_side_tabs(s);
+    let active = active_opt.unwrap_or(SideTab::Files);
+
+    let mut tab_strip = row().key("side-tabs-strip").center_y().gap(4.0);
+
+    for tab in &tabs {
+        let is_active = *tab == active;
+        let tab_for_select = tab.clone();
+        let tab_for_close = tab.clone();
+        let key_id = tab.key_id();
+        let fg = if is_active { t.text_base } else { t.text_muted };
+        let fill = if is_active {
+            t.fill_soft
+        } else {
+            Color::TRANSPARENT
+        };
+
+        let mut pill = k
+            .interactive_with(
+                row()
+                    .key(format!("side-tab:{key_id}"))
+                    .h(28.0)
+                    .max_w(220.0)
+                    .items_center()
+                    .gap(5.0)
+                    .pl(7.0)
+                    .pr(if is_active { 4.0 } else { 7.0 })
+                    .radius(layout::RADIUS_MD)
+                    .fill(fill)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .role("tab")
+                    .label(tab.label().to_string())
+                    .on_press(move |s: &mut AppState| {
+                        s.shell_ui.side_tab_add_open = false;
+                        if let SideTab::File { path, .. } = &tab_for_select
+                            && let Some(cached) = s.shell_ui.open_file_previews.get(path).cloned()
+                        {
+                            s.active_file_preview = Some(cached);
+                            s.sync_preview_ui();
+                        }
+                        s.shell_ui.active_side_tab = Some(tab_for_select.clone());
+                        if tab_for_select == SideTab::Files {
+                            ensure_root_files_loaded(s);
+                        }
+                    }),
+                t.hover,
+                t.pressed,
+            )
+            .child(icon(tab.glyph(), 13.0).color(tab.icon_color(t, fg)))
+            .child(
+                text(tab.label().to_string())
+                    .font(k.ty.small_medium)
+                    .color(fg)
+                    .truncate()
+                    .shrink(),
+            );
+        if is_active {
+            let close_btn = k
+                .interactive_with(
+                    el().key(format!("side-tab-close:{key_id}"))
+                        .size(16.0, 16.0)
+                        .shrink()
+                        .radius(4.0)
+                        .center()
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .role("button")
+                        .label(format!("Close {}", tab.label()))
+                        .help(format!("Close {}", tab.label()))
+                        .on_press(move |s: &mut AppState| {
+                            close_side_tab(s, &tab_for_close);
+                        }),
+                    t.pressed,
+                    t.pressed,
+                )
+                .child(icon(k.glyph.close, 10.0).color(t.text_muted));
+            pill = pill.child(close_btn);
+        }
+        tab_strip = tab_strip.child(pill);
+    }
+
+    let add_btn = ToolbarButton::new(&icons::PLUS, "Open tab")
+        .muted(true)
+        .open(s.shell_ui.side_tab_add_open)
+        .help("Open tab")
+        .on_click(|s: &mut AppState| {
+            s.shell_ui.side_tab_add_open = !s.shell_ui.side_tab_add_open;
+        })
+        .build(k, t)
+        .key("side-tabs-add");
+
+    if s.shell_ui.side_tab_add_open {
+        let mut menu_rows = vec![
+            MenuRow::new("Files")
+                .icon(&icons::FOLDER)
+                .selected(tabs.contains(&SideTab::Files))
+                .on_click(|s: &mut AppState| {
+                    open_files_tab(s);
+                })
+                .build(k, t)
+                .key("side-tab-add-files"),
+            MenuRow::new("Context")
+                .icon(&shell::INSPECTOR)
+                .selected(tabs.contains(&SideTab::Context))
+                .on_click(|s: &mut AppState| {
+                    open_context_tab(s);
+                })
+                .build(k, t)
+                .key("side-tab-add-context"),
+        ];
+        if s.chat_ui.active_sources_drawer.is_some() {
+            menu_rows.push(
+                MenuRow::new("Sources & Plugins")
+                    .icon(&chat_icons::GLOBE)
+                    .selected(tabs.contains(&SideTab::Sources))
+                    .on_click(|s: &mut AppState| {
+                        preserve_default_files_tab(s);
+                        s.shell_ui.side_tab_add_open = false;
+                        if !s.shell_ui.side_tabs.contains(&SideTab::Sources) {
+                            s.shell_ui.side_tabs.push(SideTab::Sources);
+                        }
+                        s.shell_ui.active_side_tab = Some(SideTab::Sources);
+                    })
+                    .build(k, t)
+                    .key("side-tab-add-sources"),
+            );
+        }
+        // Use a transparent scrim + non-modal menu rather than `.modal(true, ..)` so Rune does not
+        // hide `NativeViewPlacement::Above` inline HTML/visualization WebViews in the chat feed.
+        layer.push(scrim("side-tabs-add-scrim", |s: &mut AppState| {
+            s.shell_ui.side_tab_add_open = false;
+        }));
+        let menu = menu_card(k, t, menu_rows)
+            .key("side-tabs-add-menu")
+            .focus_group()
+            .anchored_fit("side-tabs-add", Side::Bottom, Align::End, 6.0);
+        layer.push(menu);
+        s.motion_tokens().polish_pushed_popover(layer, false);
+    }
+
+    let tab_scroll = row()
+        .key("side-tabs-scroll")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .center_y()
+        .scroll_x()
+        .child(tab_strip);
+
+    let is_overlay = super::state::right_rail_uses_overlay(s);
+    // Reserve space on the trailing edge for the permanently pinned window sidebar toggle.
+    let trailing_pad = if is_overlay { 8.0 } else { 40.0 };
+    let mut tab_bar = row()
+        .key("side-tabs-bar")
+        .w_full()
+        .h(layout::SHELL_TOOLBAR_HEIGHT)
+        .pl(8.0)
+        .pr(trailing_pad)
+        .gap(4.0)
+        .center_y()
+        .window_drag()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border_muted)
+        .child(tab_scroll)
+        .child(add_btn);
+
+    if is_overlay {
+        let collapse_btn = ToolbarButton::new(&shell::INSPECTOR, "Close sidebar")
+            .muted(true)
+            .help("Close sidebar")
+            .on_click(|s: &mut AppState| {
+                s.shell_ui.side_tab_add_open = false;
+                s.shell_ui.right_overlay_open = false;
+                s.context_sidebar.set_open(false);
+            })
+            .build(k, t)
+            .key("side-tabs-collapse");
+        tab_bar = tab_bar.child(collapse_btn);
+    }
+
+    let body = match &active {
+        SideTab::Files => context_sidebar::build_files_tab_body(s, k, t, layer),
+        SideTab::Context => context_sidebar::build_context_sidebar_body(s, k, t, layer),
+        SideTab::Sources => crate::views::chat::sources_drawer::build_sources_drawer_body(s, k, t)
+            .unwrap_or_else(|| context_sidebar::build_files_tab_body(s, k, t, layer)),
+        SideTab::File { path, .. } => {
+            let preview = s
+                .active_file_preview
+                .as_ref()
+                .filter(|p| p.path == *path)
+                .or_else(|| s.shell_ui.open_file_previews.get(path));
+            if let Some(preview) = preview {
+                banners::build_inline_file_preview(s, preview, k, t, true)
+            } else {
+                context_sidebar::build_files_tab_body(s, k, t, layer)
+            }
+        }
+    };
+
+    col()
+        .key("side-tabs-panel")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(t.panel_bg)
+        .child(tab_bar)
+        .child(
+            col()
+                .key("side-tabs-body")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(body),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{FilePreviewState, ThreadRecord, UsageSummary};
+
+    #[test]
+    fn opening_context_from_default_sidebar_keeps_files_tab() {
+        let mut s = AppState::default();
+        s.shell_ui.viewport_width = 1280.0;
+        // Sidebar opens with empty side_tabs, showing default Files.
+        assert!(s.shell_ui.side_tabs.is_empty());
+        open_context_tab(&mut s);
+        let (tabs, active) = effective_side_tabs(&s);
+        assert_eq!(tabs, vec![SideTab::Files, SideTab::Context]);
+        assert_eq!(active, Some(SideTab::Context));
+
+        // Explicitly closing Files keeps it closed when opening another tab.
+        close_side_tab(&mut s, &SideTab::Files);
+        open_sources_tab(&mut s, "m-1".into(), Vec::new(), Vec::new());
+        let (tabs, active) = effective_side_tabs(&s);
+        assert_eq!(tabs, vec![SideTab::Context, SideTab::Sources]);
+        assert_eq!(active, Some(SideTab::Sources));
+    }
+
+    #[test]
+    fn file_type_icons_cover_major_formats() {
+        assert_eq!(
+            icons::file_type_icon("chart.png").0.name,
+            "cowork-file-image"
+        );
+        assert_eq!(icons::file_type_icon("logo.svg").0.name, "cowork-file-svg");
+        assert_eq!(icons::file_type_icon("spec.pdf").0.name, "cowork-file-pdf");
+        assert_eq!(
+            icons::file_type_icon("brief.docx").0.name,
+            "cowork-file-doc"
+        );
+        assert_eq!(
+            icons::file_type_icon("sheet.xlsx").0.name,
+            "cowork-file-spreadsheet"
+        );
+        assert_eq!(
+            icons::file_type_icon("deck.pptx").0.name,
+            "cowork-file-presentation"
+        );
+        assert_eq!(
+            icons::file_type_icon("README.md").0.name,
+            "cowork-file-markdown"
+        );
+        assert_eq!(icons::file_type_icon("main.rs").0.name, "cowork-file-code");
+        assert_eq!(
+            icons::file_type_icon("config.json").0.name,
+            "cowork-file-json"
+        );
+        assert_eq!(
+            icons::file_type_icon("bundle.zip").0.name,
+            "cowork-file-archive"
+        );
+        assert_eq!(
+            icons::file_type_icon("clip.mp3").0.name,
+            "cowork-file-audio"
+        );
+        assert_eq!(
+            icons::file_type_icon("demo.mp4").0.name,
+            "cowork-file-video"
+        );
+        assert_eq!(
+            icons::file_type_icon("app.sqlite").0.name,
+            "cowork-file-database"
+        );
+    }
+
+    #[test]
+    fn side_tabs_default_to_files_and_separate_context() {
+        let mut s = AppState::default();
+        s.shell_ui.viewport_width = 1280.0;
+
+        let (tabs, active) = effective_side_tabs(&s);
+        assert_eq!(tabs, vec![SideTab::Files]);
+        assert_eq!(active, Some(SideTab::Files));
+
+        open_files_tab(&mut s);
+        open_context_tab(&mut s);
+        assert!(s.context_sidebar.is_open());
+        assert_eq!(s.shell_ui.active_side_tab, Some(SideTab::Context));
+
+        open_sources_tab(&mut s, "m-1".into(), Vec::new(), Vec::new());
+        assert_eq!(s.shell_ui.side_tabs.len(), 3);
+        assert_eq!(s.shell_ui.active_side_tab, Some(SideTab::Sources));
+
+        s.active_file_preview = Some(FilePreviewState {
+            workspace_id: "ws-1".into(),
+            path: "/tmp/demo.png".into(),
+            title: "demo.png".into(),
+            ..Default::default()
+        });
+        s.shell_ui.open_file_previews.insert(
+            "/tmp/demo.png".into(),
+            s.active_file_preview.clone().unwrap(),
+        );
+        open_file_tab(&mut s, "/tmp/demo.png".into(), "demo.png".into());
+        let pdf_preview = FilePreviewState {
+            workspace_id: "ws-1".into(),
+            path: "/tmp/report.pdf".into(),
+            title: "report.pdf".into(),
+            ..Default::default()
+        };
+        s.shell_ui
+            .open_file_previews
+            .insert("/tmp/report.pdf".into(), pdf_preview.clone());
+        s.active_file_preview = Some(pdf_preview);
+        open_file_tab(&mut s, "/tmp/report.pdf".into(), "report.pdf".into());
+        let (tabs, active) = effective_side_tabs(&s);
+        assert_eq!(tabs.len(), 5);
+        assert_eq!(
+            active,
+            Some(SideTab::File {
+                path: "/tmp/report.pdf".into(),
+                title: "report.pdf".into(),
+            })
+        );
+        close_side_tab(
+            &mut s,
+            &SideTab::File {
+                path: "/tmp/report.pdf".into(),
+                title: "report.pdf".into(),
+            },
+        );
+        let (tabs, active) = effective_side_tabs(&s);
+        assert_eq!(tabs.len(), 4);
+        assert_eq!(
+            active,
+            Some(SideTab::File {
+                path: "/tmp/demo.png".into(),
+                title: "demo.png".into(),
+            })
+        );
+
+        close_side_tab(&mut s, &SideTab::Sources);
+        assert!(s.chat_ui.active_sources_drawer.is_none());
+        assert!(s.context_sidebar.is_open());
+
+        close_side_tab(
+            &mut s,
+            &SideTab::File {
+                path: "/tmp/demo.png".into(),
+                title: "demo.png".into(),
+            },
+        );
+        assert_eq!(s.shell_ui.active_side_tab, Some(SideTab::Context));
+
+        close_side_tab(&mut s, &SideTab::Context);
+        assert_eq!(s.shell_ui.active_side_tab, Some(SideTab::Files));
+
+        close_side_tab(&mut s, &SideTab::Files);
+        assert!(!s.context_sidebar.is_open());
+    }
+
+    #[test]
+    fn renders_unified_side_tabs_and_title_usage_dropdown() {
+        use rune::{Cx, Env, Runtime};
+
+        let mut s = AppState::default();
+        s.onboarding.completed = true;
+        s.shell_ui.viewport_width = 1280.0;
+        s.threads.push(ThreadRecord {
+            id: "t-1".into(),
+            title: "New Google Gemini Model Releases".into(),
+            provider: Some("google".into()),
+            model: Some("gemini-4-helium-eap".into()),
+            ..Default::default()
+        });
+        s.dispatch(Action::Navigate(crate::actions::NavAction::OpenThread(
+            "t-1".into(),
+        )));
+        let rt_state = s.thread_runtime_by_id.entry("t-1".into()).or_default();
+        rt_state.usage = Some(UsageSummary {
+            input_tokens: 1_240_000,
+            output_tokens: 62_000,
+            cached_tokens: 890_000,
+            estimated_cost_usd: Some(1.84),
+            ..Default::default()
+        });
+        open_files_tab(&mut s);
+        open_context_tab(&mut s);
+        open_sources_tab(
+            &mut s,
+            "m-1".into(),
+            vec![CitationSource {
+                url: "https://vertexaisearch.cloud.google.com/grounding-api-redirect/tok1".into(),
+                title: Some("9to5google.com".into()),
+                domain: None,
+            }],
+            vec![ToolSourceEntry {
+                id: "tz-1".into(),
+                tool_name: "mcp__gmail__read_message".into(),
+                title: None,
+                status: crate::state::ToolRunStatus::Completed,
+                input: serde_json::json!({}),
+                output: None,
+                error: None,
+            }],
+        );
+        s.shell_ui.toolbar_popover_open = true;
+
+        fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(false, false, false);
+            crate::views::shell::view(state, cx, &k, &t)
+        }
+
+        let mut rt = Runtime::new(s, view, (1280.0, 760.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        assert!(rt.find("topbar-quick-chat").is_none());
+        assert!(rt.find("topbar-usage-chip").is_none());
+        assert!(rt.find("topbar-title-trigger").is_some());
+        assert!(rt.find("topbar-inspector-toggle").is_some());
+        assert!(rt.find("side-tabs-bar").is_some());
+        assert!(rt.find("side-tab:files").is_some());
+        assert!(rt.find("side-tab:context").is_some());
+        assert!(rt.find("side-tab:sources").is_some());
+        assert!(rt.find("side-tabs-add").is_some());
+    }
+}

@@ -16,11 +16,40 @@ use crate::stores::normalize_custom_model_id;
 
 const MODEL_PREFERENCES_STORE_FILENAME: &str = "model-preferences.json";
 
+/// Per-model server-side context compaction preference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelCompactionMode {
+    #[default]
+    Disabled,
+    Auto,
+}
+
+impl ModelCompactionMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "disabled" => Some(Self::Disabled),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelPreferenceEntry {
     pub id: String,
-    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<ModelCompactionMode>,
     pub updated_at: String,
 }
 
@@ -45,6 +74,22 @@ impl ModelPreferencesStore {
             updated_at: Utc::now().to_rfc3339(),
             providers: BTreeMap::new(),
         }
+    }
+
+    /// Returns the stored context compaction mode for `(provider, model_id)` (`Disabled` by default).
+    pub fn compaction_mode(&self, provider: ProviderName, model_id: &str) -> ModelCompactionMode {
+        if !provider.supports_model_compaction() {
+            return ModelCompactionMode::Disabled;
+        }
+        let target = model_id.trim();
+        if target.is_empty() {
+            return ModelCompactionMode::Disabled;
+        }
+        self.providers
+            .get(&provider)
+            .and_then(|entries| entries.iter().find(|entry| entry.id == target))
+            .and_then(|entry| entry.compaction)
+            .unwrap_or(ModelCompactionMode::Disabled)
     }
 }
 
@@ -110,9 +155,27 @@ fn parse_model_preferences_store_json(
             let Some(id_raw) = eobj.get("id").and_then(Value::as_str) else {
                 continue;
             };
-            let Some(enabled) = eobj.get("enabled").and_then(Value::as_bool) else {
-                continue;
+            let enabled = match eobj.get("enabled") {
+                None => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => continue,
             };
+            let compaction = if prov.supports_model_compaction() {
+                match eobj.get("compaction") {
+                    None => None,
+                    Some(Value::String(raw_mode)) => match ModelCompactionMode::parse(raw_mode) {
+                        Some(ModelCompactionMode::Auto) => Some(ModelCompactionMode::Auto),
+                        Some(ModelCompactionMode::Disabled) => None,
+                        None => continue,
+                    },
+                    Some(_) => continue,
+                }
+            } else {
+                None
+            };
+            if enabled.is_none() && compaction.is_none() {
+                continue;
+            }
             let Some(ts) = eobj
                 .get("updatedAt")
                 .and_then(Value::as_str)
@@ -128,6 +191,7 @@ fn parse_model_preferences_store_json(
                 ModelPreferenceEntry {
                     id,
                     enabled,
+                    compaction,
                     updated_at: ts.to_string(),
                 },
             );
@@ -146,27 +210,49 @@ fn parse_model_preferences_store_json(
     })
 }
 
-pub fn read_model_preferences_store_sync(paths: &AiCoworkerPaths) -> Result<ModelPreferencesStore> {
-    let file_path = model_preferences_store_path(paths);
-    let raw = match fs::read_to_string(&file_path) {
+fn read_model_preferences_store_from_file_sync(file_path: &Path) -> Result<ModelPreferencesStore> {
+    let raw = match fs::read_to_string(file_path) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(ModelPreferencesStore::empty());
         }
         Err(source) => {
             return Err(ConfigError::Io {
-                path: file_path,
+                path: file_path.to_path_buf(),
                 source,
             });
         }
     };
-    match parse_model_preferences_store_json(&raw, &file_path) {
+    match parse_model_preferences_store_json(&raw, file_path) {
         Ok(store) => Ok(store),
         Err(ConfigError::InvalidJson { .. } | ConfigError::Validation(_)) => {
             Ok(ModelPreferencesStore::empty())
         }
         Err(e) => Err(e),
     }
+}
+
+pub fn read_model_preferences_store_sync(paths: &AiCoworkerPaths) -> Result<ModelPreferencesStore> {
+    read_model_preferences_store_from_file_sync(&model_preferences_store_path(paths))
+}
+
+/// Reads the persisted compaction mode for `(provider, model_id)` under a Cowork home root
+/// directory (`<root_dir>/config/model-preferences.json`), defaulting to `Disabled` on missing
+/// or unreadable stores.
+pub fn read_model_compaction_mode_for_root_sync(
+    root_dir: &Path,
+    provider: ProviderName,
+    model_id: &str,
+) -> ModelCompactionMode {
+    if !provider.supports_model_compaction() {
+        return ModelCompactionMode::Disabled;
+    }
+    let file_path = root_dir
+        .join("config")
+        .join(MODEL_PREFERENCES_STORE_FILENAME);
+    read_model_preferences_store_from_file_sync(&file_path)
+        .map(|store| store.compaction_mode(provider, model_id))
+        .unwrap_or(ModelCompactionMode::Disabled)
 }
 
 /// Strict read used before mutating `model-preferences.json`: fails closed on corrupt or
@@ -236,11 +322,13 @@ pub async fn set_model_preferences(
                 list.drain(..).map(|e| (e.id.clone(), e)).collect();
             for item in models {
                 let id = normalize_custom_model_id(&item.id, "model id")?;
+                let existing_compaction = by_id.get(&id).and_then(|e| e.compaction);
                 by_id.insert(
                     id.clone(),
                     ModelPreferenceEntry {
                         id,
-                        enabled: item.enabled,
+                        enabled: Some(item.enabled),
+                        compaction: existing_compaction,
                         updated_at: now.clone(),
                     },
                 );
@@ -248,6 +336,70 @@ pub async fn set_model_preferences(
             let mut sorted: Vec<ModelPreferenceEntry> = by_id.into_values().collect();
             sorted.sort_by(|a, b| a.id.cmp(&b.id));
             store.providers.insert(provider, sorted);
+            store.updated_at = now;
+            write_model_preferences_store(paths, &store).await
+        },
+        FileLockOptions {
+            lock_root: Some(lock_root),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Updates the server-side context compaction preference for a single model, preserving any
+/// existing `enabled` override without forcing one when none was set.
+pub async fn set_model_compaction(
+    paths: &AiCoworkerPaths,
+    provider: ProviderName,
+    model_id: &str,
+    compaction: ModelCompactionMode,
+) -> Result<()> {
+    if !provider.supports_model_compaction() {
+        return Err(ConfigError::UnsupportedProvider(
+            provider.as_str().to_string(),
+            "context compaction",
+        ));
+    }
+    let id = normalize_custom_model_id(model_id, "model id")?;
+    let file_path = model_preferences_store_path(paths);
+    let lock_root = file_lock_root_for_cowork_home(&paths.root_dir);
+
+    with_file_lock(
+        &file_path,
+        || async {
+            let mut store = read_model_preferences_store_for_update_sync(paths)?;
+            let now = Utc::now().to_rfc3339();
+            let mut by_id: HashMap<String, ModelPreferenceEntry> = store
+                .providers
+                .remove(&provider)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| (e.id.clone(), e))
+                .collect();
+            let existing_enabled = by_id.get(&id).and_then(|e| e.enabled);
+            let next_compaction = match compaction {
+                ModelCompactionMode::Auto => Some(ModelCompactionMode::Auto),
+                ModelCompactionMode::Disabled => None,
+            };
+            if existing_enabled.is_none() && next_compaction.is_none() {
+                by_id.remove(&id);
+            } else {
+                by_id.insert(
+                    id.clone(),
+                    ModelPreferenceEntry {
+                        id: id.clone(),
+                        enabled: existing_enabled,
+                        compaction: next_compaction,
+                        updated_at: now.clone(),
+                    },
+                );
+            }
+            if !by_id.is_empty() {
+                let mut sorted: Vec<ModelPreferenceEntry> = by_id.into_values().collect();
+                sorted.sort_by(|a, b| a.id.cmp(&b.id));
+                store.providers.insert(provider, sorted);
+            }
             store.updated_at = now;
             write_model_preferences_store(paths, &store).await
         },
@@ -288,4 +440,112 @@ pub async fn reset_model_preferences(
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::get_ai_coworker_paths;
+
+    #[tokio::test]
+    async fn compaction_preference_round_trips_and_preserves_enabled_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = get_ai_coworker_paths(Some(dir.path()), &HashMap::new());
+
+        // Unsupported provider rejected.
+        assert!(
+            set_model_compaction(
+                &paths,
+                ProviderName::Openai,
+                "gpt-5",
+                ModelCompactionMode::Auto
+            )
+            .await
+            .is_err()
+        );
+
+        // Setting auto without an enabled override leaves `enabled` unset.
+        set_model_compaction(
+            &paths,
+            ProviderName::Google,
+            "gemini-2.5-pro",
+            ModelCompactionMode::Auto,
+        )
+        .await
+        .unwrap();
+        let store = read_model_preferences_store(&paths).await.unwrap();
+        assert_eq!(
+            store.compaction_mode(ProviderName::Google, "gemini-2.5-pro"),
+            ModelCompactionMode::Auto
+        );
+        assert_eq!(store.providers[&ProviderName::Google][0].enabled, None);
+        assert_eq!(
+            read_model_compaction_mode_for_root_sync(
+                &paths.root_dir,
+                ProviderName::Google,
+                "gemini-2.5-pro"
+            ),
+            ModelCompactionMode::Auto
+        );
+
+        // Toggling `enabled` preserves `compaction`.
+        set_model_preferences(
+            &paths,
+            ProviderName::Google,
+            &[ModelPreferenceUpdate {
+                id: "gemini-2.5-pro".into(),
+                enabled: false,
+            }],
+        )
+        .await
+        .unwrap();
+        let store = read_model_preferences_store(&paths).await.unwrap();
+        assert_eq!(
+            store.compaction_mode(ProviderName::Google, "gemini-2.5-pro"),
+            ModelCompactionMode::Auto
+        );
+        assert_eq!(
+            store.providers[&ProviderName::Google][0].enabled,
+            Some(false)
+        );
+
+        // Disabling compaction preserves the `enabled` override.
+        set_model_compaction(
+            &paths,
+            ProviderName::Google,
+            "gemini-2.5-pro",
+            ModelCompactionMode::Disabled,
+        )
+        .await
+        .unwrap();
+        let store = read_model_preferences_store(&paths).await.unwrap();
+        assert_eq!(
+            store.compaction_mode(ProviderName::Google, "gemini-2.5-pro"),
+            ModelCompactionMode::Disabled
+        );
+        assert_eq!(
+            store.providers[&ProviderName::Google][0].enabled,
+            Some(false)
+        );
+
+        // Disabling compaction on a model without an `enabled` override prunes the entry.
+        set_model_compaction(
+            &paths,
+            ProviderName::Google,
+            "gemini-2.5-flash",
+            ModelCompactionMode::Auto,
+        )
+        .await
+        .unwrap();
+        set_model_compaction(
+            &paths,
+            ProviderName::Google,
+            "gemini-2.5-flash",
+            ModelCompactionMode::Disabled,
+        )
+        .await
+        .unwrap();
+        let store = read_model_preferences_store(&paths).await.unwrap();
+        assert_eq!(store.providers[&ProviderName::Google].len(), 1);
+    }
 }

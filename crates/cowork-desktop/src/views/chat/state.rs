@@ -18,11 +18,12 @@ pub const DEFAULT_VISIBLE_FEED_COUNT: usize = 80;
 pub const FEED_OLDER_PAGE_SIZE: usize = 60;
 const COPY_FEEDBACK_DURATION_SECS: f64 = 1.6;
 
-/// Resolved external source attached to an assistant citation chip or sources drawer.
+/// Resolved external source attached to an assistant citation chip or sources popover.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CitationSource {
     pub url: String,
     pub title: Option<String>,
+    pub domain: Option<String>,
 }
 
 /// Active inline citation carousel popover state.
@@ -31,6 +32,26 @@ pub struct CitationPopoverState {
     pub anchor_key: String,
     pub sources: Vec<CitationSource>,
     pub active_index: usize,
+}
+
+/// Tool or MCP call captured in an assistant turn and displayed in the Sources sidebar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolSourceEntry {
+    pub id: String,
+    pub tool_name: String,
+    pub title: Option<String>,
+    pub status: ToolRunStatus,
+    pub input: serde_json::Value,
+    pub output: Option<serde_json::Value>,
+    pub error: Option<String>,
+}
+
+/// Active right-side Sources drawer opened from an assistant message footer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourcesDrawerState {
+    pub message_id: String,
+    pub sources: Vec<CitationSource>,
+    pub tools: Vec<ToolSourceEntry>,
 }
 
 /// Active clicked `@`-mention overview popover state inside a user message bubble.
@@ -235,6 +256,7 @@ impl CanvasUiState {
 pub struct ChatUiState {
     pub(crate) comparison: Option<super::comparison::ComparisonView>,
     pub(crate) charts: super::interactive_chart::Charts,
+    pub(crate) html_renders: super::html_render::HtmlRenders,
     pub(crate) working_orbs: super::working::WorkingOrbs,
     pub(crate) image_viewer: super::image_preview::ImageViewer,
     /// Explicit open/closed overrides for grouped activity cards, keyed by group ID.
@@ -261,8 +283,8 @@ pub struct ChatUiState {
     pub(super) empty_diff_state: DiffState,
     /// Error feed row IDs whose full text is expanded.
     pub expanded_errors: HashSet<String>,
-    /// Assistant message IDs whose bottom `Sources` carousel is expanded.
-    pub open_citation_sources: HashSet<String>,
+    /// Currently open right-side `Sources` drawer for an assistant message.
+    pub active_sources_drawer: Option<SourcesDrawerState>,
     /// Currently open citation chip carousel popover.
     pub active_citation_popover: Option<CitationPopoverState>,
     /// Currently open clicked `@`-mention detail popover.
@@ -329,6 +351,7 @@ impl Default for ChatUiState {
             comparison: None,
             image_viewer: Default::default(),
             charts: Default::default(),
+            html_renders: Default::default(),
             working_orbs: Default::default(),
             expanded_activity_groups: HashMap::new(),
             expanded_reasoning_sections: HashSet::new(),
@@ -341,7 +364,7 @@ impl Default for ChatUiState {
             tool_diff_rev: HashMap::new(),
             empty_diff_state: DiffState::new(Vec::new()),
             expanded_errors: HashSet::new(),
-            open_citation_sources: HashSet::new(),
+            active_sources_drawer: None,
             active_citation_popover: None,
             active_mention_popover: None,
             mention_active_index: 0,

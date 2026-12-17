@@ -76,6 +76,7 @@ struct SeedMessage {
     role: &'static str,
     ts: String,
     text: String,
+    annotations: Vec<Value>,
 }
 
 /// Persisted user/assistant text messages the journal does not cover.
@@ -134,7 +135,58 @@ fn unjournaled_seed_messages(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(fallback_ts)
                 .to_owned();
-            Some(SeedMessage { id, role, ts, text })
+            let mut annotations: Vec<Value> = msg
+                .get("annotations")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if role == "assistant"
+                && let Some(arr) = msg.get("content").and_then(Value::as_array)
+            {
+                for part in arr {
+                    if is_reasoning_part(part) {
+                        continue;
+                    }
+                    if let Some(cits) = part.get("citations").and_then(Value::as_array) {
+                        for c in cits {
+                            if let Some(url) = c
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|u| !u.is_empty())
+                            {
+                                let mut ann = Map::new();
+                                ann.insert("type".to_owned(), json!("url_citation"));
+                                ann.insert("url".to_owned(), json!(url));
+                                if let Some(title) = c
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    ann.insert("title".to_owned(), json!(title));
+                                }
+                                if let Some(cited) = c
+                                    .get("citedText")
+                                    .or_else(|| c.get("cited_text"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    ann.insert("cited_text".to_owned(), json!(cited));
+                                }
+                                annotations.push(Value::Object(ann));
+                            }
+                        }
+                    }
+                }
+            }
+            Some(SeedMessage {
+                id,
+                role,
+                ts,
+                text,
+                annotations,
+            })
         })
         .collect()
 }
@@ -161,7 +213,11 @@ fn seed_projected_turn(seed: Vec<SeedMessage>) -> Option<ProjectedTurn> {
                     "content": [{ "type": "text", "text": m.text }],
                 })
             } else {
-                json!({ "id": m.id, "type": "agentMessage", "text": m.text })
+                let mut item = json!({ "id": m.id, "type": "agentMessage", "text": m.text });
+                if !m.annotations.is_empty() {
+                    item["annotations"] = Value::Array(m.annotations);
+                }
+                item
             }
         })
         .collect();
@@ -1672,13 +1728,26 @@ impl ServerRuntimeState {
                     }
                     Some("agentMessage") => {
                         let text = obj.get("text").and_then(Value::as_str).unwrap_or_default();
-                        feed.push(json!({
+                        let mut entry = json!({
                             "id": id,
                             "kind": "message",
                             "role": "assistant",
                             "ts": ts,
                             "text": text,
-                        }));
+                        });
+                        if let Some(ann) = obj
+                            .get("annotations")
+                            .filter(|a| a.as_array().is_some_and(|a| !a.is_empty()))
+                        {
+                            entry["annotations"] = ann.clone();
+                        }
+                        if let Some(cits) = obj
+                            .get("citations")
+                            .filter(|c| c.as_array().is_some_and(|c| !c.is_empty()))
+                        {
+                            entry["citations"] = cits.clone();
+                        }
+                        feed.push(entry);
                     }
                     Some("reasoning") => {
                         let text = obj.get("text").and_then(Value::as_str).unwrap_or_default();
@@ -1727,8 +1796,21 @@ impl ServerRuntimeState {
                         if let Some(args) = obj.get("args").or_else(|| obj.get("input")) {
                             tool_item.insert("args".to_owned(), args.clone());
                         }
+                        if let Some(title) = obj
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            tool_item.insert("title".to_owned(), json!(title));
+                        }
                         if let Some(res) = obj.get("result").or_else(|| obj.get("output")) {
                             tool_item.insert("result".to_owned(), res.clone());
+                        }
+                        if let Some(cits) = obj
+                            .get("citations")
+                            .filter(|c| c.as_array().is_some_and(|c| !c.is_empty()))
+                        {
+                            tool_item.insert("citations".to_owned(), cits.clone());
                         }
                         if let Some(retry_of) = obj
                             .get("retryOf")
@@ -1805,13 +1887,17 @@ impl ServerRuntimeState {
         if !seed.is_empty() {
             let journal_items = std::mem::take(&mut feed);
             feed.extend(seed.into_iter().map(|m| {
-                json!({
+                let mut entry = json!({
                     "id": m.id,
                     "kind": "message",
                     "role": m.role,
                     "ts": m.ts,
                     "text": m.text,
-                })
+                });
+                if !m.annotations.is_empty() {
+                    entry["annotations"] = Value::Array(m.annotations);
+                }
+                entry
             }));
             feed.extend(journal_items);
         }
@@ -4307,6 +4393,9 @@ impl ServerRuntimeState {
             }
             return Err(e.to_string());
         }
+        let cowork_home =
+            cowork_config::get_ai_coworker_paths(Some(&self.homedir), &self.env).root_dir;
+        cowork_tools::delete_session_html_renders(&cowork_home, &tree_ids);
         let state_id = self.get_or_create_workspace_state_id(cwd);
         Ok(json!({
             "type": "session_deleted",
@@ -6349,6 +6438,30 @@ fn apply_session_config_to_project_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seed_messages_preserve_assistant_citations_as_url_citation_annotations() {
+        let messages = vec![json!({
+            "id": "a1",
+            "role": "assistant",
+            "content": [{
+                "type": "text",
+                "text": "Found it.",
+                "citations": [{
+                    "url": "https://docs.rs/tokio",
+                    "title": "Tokio Docs",
+                    "citedText": "async runtime"
+                }]
+            }]
+        })];
+        let seed =
+            unjournaled_seed_messages("th-1", &messages, None, false, "2026-01-01T00:00:00Z");
+        assert_eq!(seed.len(), 1);
+        assert_eq!(seed[0].annotations.len(), 1);
+        assert_eq!(seed[0].annotations[0]["type"], "url_citation");
+        assert_eq!(seed[0].annotations[0]["url"], "https://docs.rs/tokio");
+        assert_eq!(seed[0].annotations[0]["title"], "Tokio Docs");
+    }
 
     #[test]
     fn seed_messages_skip_thinking_and_reasoning_parts() {

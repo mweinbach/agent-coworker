@@ -16,6 +16,7 @@
 pub mod chart;
 pub mod envelope;
 pub mod file_change;
+pub mod html_render;
 pub mod methods;
 pub mod notifications;
 pub mod office;
@@ -60,14 +61,15 @@ pub use schemas::{
     ProviderCapabilitiesCheckParams, ProviderCatalogReadParams, ProviderCodexAppServerStatusParams,
     ProviderCodexAppServerUpdateParams, ProviderCustomModelAddParams,
     ProviderCustomModelDeleteParams, ProviderLmStudioLocalStartParams,
-    ProviderLmStudioLocalStatusParams, ProviderModelPreferencePatch,
-    ProviderModelResetEnabledParams, ProviderModelSetEnabledParams, ProviderRuntimeStatusParams,
-    ProviderRuntimeUpdateParams, ProviderStatusRefreshParams, ReplayHealth,
-    RuntimeDiagnosticsDbLocks, RuntimeDiagnosticsJournal, RuntimeDiagnosticsPayload,
-    RuntimeDiagnosticsProgress, RuntimeDiagnosticsReadParams, RuntimeDiagnosticsReadResult,
-    RuntimeDiagnosticsSendQueue, RuntimeDiagnosticsStartup, RuntimeLibreOfficeCheckParams,
-    RuntimeLibreOfficeCheckResult, RuntimeLibreOfficeSmokeStatus, RuntimeLibreOfficeStatusView,
-    ServerInfo, ServerRequestReceiptResponse, ServerRequestResolvedParams, SessionConfigSetParams,
+    ProviderLmStudioLocalStatusParams, ProviderModelCompactionMode, ProviderModelPreferencePatch,
+    ProviderModelResetEnabledParams, ProviderModelSetCompactionParams,
+    ProviderModelSetEnabledParams, ProviderRuntimeStatusParams, ProviderRuntimeUpdateParams,
+    ProviderStatusRefreshParams, ReplayHealth, RuntimeDiagnosticsDbLocks,
+    RuntimeDiagnosticsJournal, RuntimeDiagnosticsPayload, RuntimeDiagnosticsProgress,
+    RuntimeDiagnosticsReadParams, RuntimeDiagnosticsReadResult, RuntimeDiagnosticsSendQueue,
+    RuntimeDiagnosticsStartup, RuntimeLibreOfficeCheckParams, RuntimeLibreOfficeCheckResult,
+    RuntimeLibreOfficeSmokeStatus, RuntimeLibreOfficeStatusView, ServerInfo,
+    ServerRequestReceiptResponse, ServerRequestResolvedParams, SessionConfigSetParams,
     SessionDefaultsApplyParams, SessionDeleteParams, SessionFileUploadParams,
     SessionHarnessContextGetParams, SessionHarnessContextSetParams, SessionModelSetParams,
     SessionStateReadParams, SessionTitleSetParams, SessionUsageBudgetSetParams,

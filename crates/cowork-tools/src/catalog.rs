@@ -19,6 +19,7 @@ use crate::context::{
     normalize_and_validate_args,
 };
 use crate::fs_tools::{EditTool, ReadTool, WriteTool};
+use crate::html_render::{HtmlPreviewTool, HtmlRenderTool};
 use crate::interactive::{AskUserQuestionTool, SkillTool, TodoWriteTool};
 use crate::mcp_tools::{
     McpCallTool, McpToolSearchTool, SearchableToolEntry, mcp_access_enabled,
@@ -28,7 +29,6 @@ use crate::memory::{ManageMemoryTool, MemoryTool, ReadPastConversationTool, Reca
 use crate::search_tools::{GlobTool, GrepTool};
 use crate::task_tools::{CreateTaskTool, ReviewTaskTool, TaskUpdateTool};
 use crate::thread_tools::ThreadManagementTool;
-use crate::visualize::VisualizeTool;
 use crate::web::{WebFetchTool, WebSearchTool};
 use crate::workflow::WorkflowTool;
 
@@ -73,14 +73,11 @@ pub fn create_builtin_tools(ctx: &ToolExecutionContext) -> ToolMap {
     if !ctx.read_only_role {
         register(Arc::new(WriteTool));
         register(Arc::new(EditTool));
-        if !matches!(
-            ctx.sandbox_policy,
-            cowork_sandbox::SandboxPolicy::ReadOnly { .. }
-                | cowork_sandbox::SandboxPolicy::NoProjectWrite { .. }
-        ) {
-            register(Arc::new(VisualizeTool));
-        }
     }
+    // html_render and html_preview store artifacts under thread-owned cowork_home without
+    // mutating the workspace, so read-only sandboxes and plan-style turns may use them.
+    register(Arc::new(HtmlPreviewTool));
+    register(Arc::new(HtmlRenderTool));
     register(Arc::new(GlobTool));
     register(Arc::new(GrepTool));
     register(Arc::new(WebFetchTool));

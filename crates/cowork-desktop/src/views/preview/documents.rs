@@ -1,18 +1,23 @@
 //! Inline document previews. Only the native file reader opens the selected file.
 //! Page changes reuse its checked bytes, even if the path later changes.
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::actions::{Action, NativeAction, ShellAction, StoreEvent};
 use crate::state::{AppState, FilePreviewState, PreviewImage};
-use crate::theme::ThemeTokens;
-use crate::views::base::ghost_button;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::base::{ToolbarButton, composer_shadows, hairline};
 use crate::views::chat::{attachments, markdown::markdown_style};
+use crate::views::shell::icons as shell_icons;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
-use rune::{El, Key, Pixels, SurfaceFit, col, el, memo, row, text};
-use rune_kit::{ControlSize, Kit, Markdown};
+use rune::{
+    Color, El, Key, MagnifyEvent, Pixels, ScrollPos, SurfaceFit, Tx, col, el, memo, row, text,
+};
+use rune_kit::{Kit, Markdown};
 
 /// Embedded Word images are resolved on the same worker as the checked ZIP.
 #[derive(Clone, Debug)]
@@ -44,230 +49,1027 @@ impl PartialEq for WordImages {
 }
 impl Eq for WordImages {}
 
-/// The PDF stays in memory only while the preview or a page request is active.
+const PDF_PAGE_PADDING: f32 = 20.0;
+const PDF_PAGE_GAP: f32 = 16.0;
+const PDF_MIN_ZOOM: f32 = 0.4;
+const PDF_MAX_ZOOM: f32 = 3.0;
+const PDF_ZOOM_STEPS: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
+const PDF_MAX_CACHED_PAGES: usize = 16;
+const PDF_MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const PDF_MAX_WORKERS: usize = 2;
+const PDF_SCALE_BUCKETS: &[u32] = &[800, 1200, 1600, 2000, 2600];
+const PDF_INITIAL_BUCKET: u32 = 1600;
+const PDF_DEFAULT_VIEWPORT: (f32, f32) = (640.0, 720.0);
+const PDF_SCROLL_KEY: &str = "pdf-scroll";
+const PDF_TOOLBAR_HEIGHT: f32 = 36.0;
+
+static NEXT_PDF_DOC_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PdfZoomMode {
+    #[default]
+    FitWidth,
+    FitPage,
+    Custom,
+}
+
+#[derive(Clone)]
+struct CachedPdfPage {
+    page: usize,
+    scale_bucket: u32,
+    pixels: Pixels,
+    byte_len: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct PdfPageCache {
+    entries: Vec<CachedPdfPage>,
+    pending: Vec<(usize, u32)>,
+    in_flight: HashSet<(usize, u32)>,
+    errors: HashMap<usize, String>,
+    active_workers: usize,
+    tick: u64,
+    rev: u64,
+}
+
+impl PdfPageCache {
+    fn touch(&mut self, page: usize) -> Option<(u32, Pixels)> {
+        let next_tick = self.tick.wrapping_add(1);
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.page == page) {
+            self.tick = next_tick;
+            entry.last_used = next_tick;
+            return Some((entry.scale_bucket, entry.pixels.clone()));
+        }
+        None
+    }
+
+    fn has_bucket_or_better(&self, page: usize, bucket: u32) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.page == page && e.scale_bucket >= bucket)
+    }
+
+    fn insert(&mut self, page: usize, scale_bucket: u32, pixels: Pixels, byte_len: usize) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.page == page) {
+            if existing.scale_bucket > scale_bucket {
+                return;
+            }
+            existing.scale_bucket = scale_bucket;
+            existing.pixels = pixels;
+            existing.byte_len = byte_len;
+            existing.last_used = tick;
+        } else {
+            self.entries.push(CachedPdfPage {
+                page,
+                scale_bucket,
+                pixels,
+                byte_len,
+                last_used: tick,
+            });
+        }
+        self.errors.remove(&page);
+        self.evict();
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    fn evict(&mut self) {
+        let mut total_bytes: usize = self.entries.iter().map(|e| e.byte_len).sum();
+        while self.entries.len() > PDF_MAX_CACHED_PAGES
+            || (total_bytes > PDF_MAX_CACHE_BYTES && self.entries.len() > 1)
+        {
+            let Some((oldest_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            else {
+                break;
+            };
+            let removed = self.entries.swap_remove(oldest_idx);
+            total_bytes = total_bytes.saturating_sub(removed.byte_len);
+        }
+    }
+}
+
+/// Shared render context passed to scroll/layout observers without holding `&mut AppState`.
+#[derive(Clone)]
+struct PdfRenderHandle {
+    doc_id: u64,
+    data: Arc<Vec<u8>>,
+    page_dims: Arc<Vec<(f32, f32)>>,
+    cache: Arc<Mutex<PdfPageCache>>,
+    scroll_y_bits: Arc<AtomicU32>,
+    last_reported_page: Arc<AtomicUsize>,
+    event_tx: tokio::sync::mpsc::UnboundedSender<StoreEvent>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl PdfRenderHandle {
+    fn enqueue_pages(
+        &self,
+        target_pages: impl IntoIterator<Item = (usize, u32)>,
+        focus_page: usize,
+    ) {
+        let mut spawn_count = 0;
+        {
+            let Ok(mut cache) = self.cache.lock() else {
+                return;
+            };
+            for (page, bucket) in target_pages {
+                if page >= self.page_dims.len() {
+                    continue;
+                }
+                if cache.has_bucket_or_better(page, bucket) {
+                    continue;
+                }
+                if cache
+                    .in_flight
+                    .iter()
+                    .any(|&(p, b)| p == page && b >= bucket)
+                {
+                    continue;
+                }
+                // Upgrade queued bucket if the same page is already waiting at a lower resolution.
+                if let Some(pos) = cache.pending.iter().position(|&(p, _)| p == page) {
+                    if cache.pending[pos].1 < bucket {
+                        cache.pending[pos].1 = bucket;
+                    }
+                    continue;
+                }
+                cache.pending.push((page, bucket));
+            }
+            // Keep the queue sorted so the page closest to what the user is viewing renders next.
+            cache.pending.sort_by_key(|&(p, _)| p.abs_diff(focus_page));
+            while cache.active_workers < PDF_MAX_WORKERS && !cache.pending.is_empty() {
+                cache.active_workers += 1;
+                spawn_count += 1;
+            }
+        }
+        for _ in 0..spawn_count {
+            let doc_id = self.doc_id;
+            let data = Arc::clone(&self.data);
+            let cache_weak: Weak<Mutex<PdfPageCache>> = Arc::downgrade(&self.cache);
+            let tx = self.event_tx.clone();
+            let wake = self.wake.clone();
+            let spawned = std::thread::Builder::new()
+                .name("cowork-pdf-page".into())
+                .spawn(move || {
+                    loop {
+                        let next_job = {
+                            let Some(cache_arc) = cache_weak.upgrade() else {
+                                break;
+                            };
+                            let Ok(mut cache) = cache_arc.lock() else {
+                                break;
+                            };
+                            let Some(job) = cache.pending.first().copied() else {
+                                cache.active_workers = cache.active_workers.saturating_sub(1);
+                                break;
+                            };
+                            cache.pending.remove(0);
+                            cache.in_flight.insert(job);
+                            job
+                        };
+                        let (page, bucket) = next_job;
+                        let data_for_render = Arc::clone(&data);
+                        let result = std::panic::catch_unwind(move || {
+                            render_pdf_page(&data_for_render, page, bucket)
+                        })
+                        .unwrap_or_else(|_| Err("This page could not be drawn.".into()));
+                        if let Some(cache_arc) = cache_weak.upgrade()
+                            && let Ok(mut cache) = cache_arc.lock()
+                        {
+                            cache.in_flight.remove(&next_job);
+                        }
+                        if tx
+                            .send(StoreEvent::PdfPageRendered {
+                                doc_id,
+                                page,
+                                scale_bucket: bucket,
+                                result,
+                            })
+                            .is_err()
+                        {
+                            if let Some(cache_arc) = cache_weak.upgrade()
+                                && let Ok(mut cache) = cache_arc.lock()
+                            {
+                                cache.active_workers = cache.active_workers.saturating_sub(1);
+                            }
+                            break;
+                        }
+                        if let Some(wake) = wake.as_ref() {
+                            wake();
+                        }
+                    }
+                });
+            if spawned.is_err()
+                && let Ok(mut cache) = self.cache.lock()
+            {
+                cache.active_workers = cache.active_workers.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// The PDF stays in memory only while the preview is open; pages render lazily into a bounded LRU cache.
 #[derive(Clone)]
 pub struct PdfPreview {
+    doc_id: u64,
     data: Arc<Vec<u8>>,
-    page: usize,
-    count: usize,
-    pixels: Pixels,
-    magnified: bool,
-    page_error: Option<String>,
+    page_dims: Arc<Vec<(f32, f32)>>,
+    current_page: usize,
+    zoom_mode: PdfZoomMode,
+    /// Relative to fit-width when `zoom_mode == PdfZoomMode::Custom`.
+    zoom: f32,
+    viewport: (f32, f32),
+    cache: Arc<Mutex<PdfPageCache>>,
+    cache_rev: u64,
+    scroll_y_bits: Arc<AtomicU32>,
+    last_reported_page: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for PdfPreview {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PdfPreview")
-            .field("page", &self.page)
-            .field("count", &self.count)
-            .field("size", &self.pixels.size())
+            .field("doc_id", &self.doc_id)
+            .field("page", &self.current_page)
+            .field("count", &self.page_dims.len())
+            .field("zoom_mode", &self.zoom_mode)
+            .field("zoom", &self.zoom)
+            .field("viewport", &self.viewport)
+            .field("cache_rev", &self.cache_rev)
             .finish_non_exhaustive()
     }
 }
 
 impl PartialEq for PdfPreview {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.data, &other.data)
-            && self.page == other.page
-            && self.magnified == other.magnified
-            && self.page_error == other.page_error
+        self.doc_id == other.doc_id
+            && self.current_page == other.current_page
+            && self.zoom_mode == other.zoom_mode
+            && self.zoom.to_bits() == other.zoom.to_bits()
+            && self.viewport.0.to_bits() == other.viewport.0.to_bits()
+            && self.viewport.1.to_bits() == other.viewport.1.to_bits()
+            && self.cache_rev == other.cache_rev
     }
 }
 impl Eq for PdfPreview {}
 
+fn quantize_scale_bucket(target_long_side: f32) -> u32 {
+    let clamped = target_long_side.clamp(400.0, 2600.0);
+    for &bucket in PDF_SCALE_BUCKETS {
+        if (bucket as f32) >= clamped {
+            return bucket;
+        }
+    }
+    *PDF_SCALE_BUCKETS.last().unwrap_or(&PDF_INITIAL_BUCKET)
+}
+
+fn render_pdf_page(
+    data: &Arc<Vec<u8>>,
+    page: usize,
+    max_long_side: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let pdf =
+        Pdf::new(Arc::clone(data)).map_err(|_| "The file is invalid or password protected.")?;
+    let selected = pdf.pages().get(page).ok_or("The page is unavailable.")?;
+    let (width, height) = selected.render_dimensions();
+    if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
+        return Err("The page size is invalid.".into());
+    }
+    let scale = ((max_long_side as f32) / width.max(height)).min(4.0);
+    if width.min(height) * scale < 1. {
+        return Err("The page is too narrow to render.".into());
+    }
+    let raster = hayro::render(
+        selected,
+        &hayro::RenderCache::new(),
+        &Default::default(),
+        &Default::default(),
+        &hayro::PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: WHITE,
+        },
+    );
+    Ok((
+        raster.width().into(),
+        raster.height().into(),
+        raster.data_as_u8_slice().to_vec(),
+    ))
+}
+
 impl PdfPreview {
     pub(crate) fn new(bytes: Vec<u8>) -> Result<Self, String> {
-        std::panic::catch_unwind(move || Self::load_page(Arc::new(bytes), 0, false))
-            .unwrap_or_else(|_| Err("This page could not be drawn.".into()))
+        let data = Arc::new(bytes);
+        let doc_data = Arc::clone(&data);
+        let page_dims = std::panic::catch_unwind(move || -> Result<Vec<(f32, f32)>, String> {
+            let pdf =
+                Pdf::new(doc_data).map_err(|_| "The file is invalid or password protected.")?;
+            let pages = pdf.pages();
+            if pages.is_empty() {
+                return Err("The document has no pages.".into());
+            }
+            let mut dims = Vec::with_capacity(pages.len());
+            for i in 0..pages.len() {
+                let p = pages.get(i).ok_or("The page is unavailable.")?;
+                let (w, h) = p.render_dimensions();
+                if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {
+                    dims.push((612.0, 792.0));
+                } else {
+                    dims.push((w, h));
+                }
+            }
+            Ok(dims)
+        })
+        .unwrap_or_else(|_| Err("This document could not be opened.".into()))?;
+
+        let first_data = Arc::clone(&data);
+        let (w, h, rgba) =
+            std::panic::catch_unwind(move || render_pdf_page(&first_data, 0, PDF_INITIAL_BUCKET))
+                .unwrap_or_else(|_| Err("This page could not be drawn.".into()))?;
+        let byte_len = rgba.len();
+        let pixels = Pixels::from_rgba(w, h, rgba);
+        let mut cache = PdfPageCache::default();
+        cache.insert(0, PDF_INITIAL_BUCKET, pixels, byte_len);
+        let cache_rev = cache.rev;
+
+        Ok(Self {
+            doc_id: NEXT_PDF_DOC_ID.fetch_add(1, Ordering::Relaxed),
+            data,
+            page_dims: Arc::new(page_dims),
+            current_page: 0,
+            zoom_mode: PdfZoomMode::FitWidth,
+            zoom: 1.0,
+            viewport: PDF_DEFAULT_VIEWPORT,
+            cache: Arc::new(Mutex::new(cache)),
+            cache_rev,
+            scroll_y_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            last_reported_page: Arc::new(AtomicUsize::new(0)),
+        })
     }
 
-    fn load_page(data: Arc<Vec<u8>>, page: usize, magnified: bool) -> Result<Self, String> {
-        let pdf =
-            Pdf::new(data.clone()).map_err(|_| "The file is invalid or password protected.")?;
-        let count = pdf.pages().len();
-        let selected = pdf.pages().get(page).ok_or("The page is unavailable.")?;
-        let (width, height) = selected.render_dimensions();
-        if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
-            return Err("The page size is invalid.".into());
+    pub(crate) fn page_count(&self) -> usize {
+        self.page_dims.len()
+    }
+
+    fn displayed_page_size(
+        page_dims: &[(f32, f32)],
+        page: usize,
+        viewport: (f32, f32),
+        zoom_mode: PdfZoomMode,
+        zoom: f32,
+    ) -> (f32, f32) {
+        let (nat_w, nat_h) = page_dims.get(page).copied().unwrap_or((612.0, 792.0));
+        // Reserve 2 pt for the sheet's left/right hairline border so Fit Width never overflows.
+        let avail_w = (viewport.0 - PDF_PAGE_PADDING * 2.0 - 2.0).max(160.0);
+        let avail_h = (viewport.1 - PDF_PAGE_PADDING * 2.0 - 2.0).max(160.0);
+        let fit_w_scale = avail_w / nat_w;
+        let scale = match zoom_mode {
+            PdfZoomMode::FitWidth => fit_w_scale,
+            PdfZoomMode::FitPage => fit_w_scale.min(avail_h / nat_h),
+            PdfZoomMode::Custom => fit_w_scale * zoom.clamp(PDF_MIN_ZOOM, PDF_MAX_ZOOM),
+        };
+        ((nat_w * scale).max(1.0), (nat_h * scale).max(1.0))
+    }
+
+    fn effective_zoom(&self) -> f32 {
+        match self.zoom_mode {
+            PdfZoomMode::FitWidth => 1.0,
+            PdfZoomMode::FitPage => {
+                let (nat_w, nat_h) = self
+                    .page_dims
+                    .get(self.current_page)
+                    .copied()
+                    .unwrap_or((612.0, 792.0));
+                let avail_w = (self.viewport.0 - PDF_PAGE_PADDING * 2.0 - 2.0).max(160.0);
+                let avail_h = (self.viewport.1 - PDF_PAGE_PADDING * 2.0 - 2.0).max(160.0);
+                let fit_w = avail_w / nat_w;
+                let fit_p = fit_w.min(avail_h / nat_h);
+                (fit_p / fit_w).clamp(PDF_MIN_ZOOM, PDF_MAX_ZOOM)
+            }
+            PdfZoomMode::Custom => self.zoom.clamp(PDF_MIN_ZOOM, PDF_MAX_ZOOM),
         }
-        // Limit a single rendered page to 1800 px on its longer side. Never
-        // allocate an entire document's worth of bitmaps for a long report.
-        let scale = (1800.0 / width.max(height)).min(2.5);
-        if width.min(height) * scale < 1. {
-            return Err("The page is too narrow to render.".into());
+    }
+
+    fn zoom_label(&self) -> String {
+        match self.zoom_mode {
+            PdfZoomMode::FitWidth => "Fit".into(),
+            PdfZoomMode::FitPage => "Page".into(),
+            PdfZoomMode::Custom => format!("{}%", (self.zoom * 100.0).round() as i32),
         }
-        let raster = hayro::render(
-            selected,
-            &hayro::RenderCache::new(),
-            &Default::default(),
-            &Default::default(),
-            &hayro::PixmapSettings {
-                x_scale: scale,
-                y_scale: scale,
-                bg_color: WHITE,
-            },
+    }
+
+    fn page_top_y(
+        page_dims: &[(f32, f32)],
+        target_page: usize,
+        viewport: (f32, f32),
+        zoom_mode: PdfZoomMode,
+        zoom: f32,
+    ) -> f32 {
+        let mut y = PDF_PAGE_PADDING;
+        for idx in 0..target_page.min(page_dims.len()) {
+            let (_, h) = Self::displayed_page_size(page_dims, idx, viewport, zoom_mode, zoom);
+            y += h + PDF_PAGE_GAP;
+        }
+        y
+    }
+
+    fn page_at_scroll_y(
+        page_dims: &[(f32, f32)],
+        scroll_y: f32,
+        viewport: (f32, f32),
+        zoom_mode: PdfZoomMode,
+        zoom: f32,
+    ) -> usize {
+        if page_dims.is_empty() {
+            return 0;
+        }
+        let focus_y = scroll_y.max(0.0) + viewport.1 * 0.4;
+        let mut y = PDF_PAGE_PADDING;
+        for idx in 0..page_dims.len() {
+            let (_, h) = Self::displayed_page_size(page_dims, idx, viewport, zoom_mode, zoom);
+            let bottom = y + h + PDF_PAGE_GAP * 0.5;
+            if focus_y <= bottom {
+                return idx;
+            }
+            y += h + PDF_PAGE_GAP;
+        }
+        page_dims.len() - 1
+    }
+
+    fn visible_page_range(
+        page_dims: &[(f32, f32)],
+        scroll_y: f32,
+        viewport: (f32, f32),
+        zoom_mode: PdfZoomMode,
+        zoom: f32,
+    ) -> std::ops::RangeInclusive<usize> {
+        if page_dims.is_empty() {
+            return 0..=0;
+        }
+        let top = scroll_y.max(0.0);
+        let bottom = top + viewport.1.max(200.0);
+        let mut y = PDF_PAGE_PADDING;
+        let mut first = None;
+        let mut last = 0;
+        for idx in 0..page_dims.len() {
+            let (_, h) = Self::displayed_page_size(page_dims, idx, viewport, zoom_mode, zoom);
+            let page_bottom = y + h;
+            if page_bottom >= top && y <= bottom {
+                if first.is_none() {
+                    first = Some(idx);
+                }
+                last = idx;
+            }
+            y += h + PDF_PAGE_GAP;
+        }
+        let start = first.unwrap_or(0).saturating_sub(1);
+        let end = (last + 1).min(page_dims.len() - 1);
+        start..=end
+    }
+
+    fn bucket_for_page(
+        page_dims: &[(f32, f32)],
+        page: usize,
+        viewport: (f32, f32),
+        zoom_mode: PdfZoomMode,
+        zoom: f32,
+    ) -> u32 {
+        let (w, h) = Self::displayed_page_size(page_dims, page, viewport, zoom_mode, zoom);
+        quantize_scale_bucket(w.max(h) * 2.0)
+    }
+
+    fn render_handle(&self, s: &AppState) -> PdfRenderHandle {
+        PdfRenderHandle {
+            doc_id: self.doc_id,
+            data: Arc::clone(&self.data),
+            page_dims: Arc::clone(&self.page_dims),
+            cache: Arc::clone(&self.cache),
+            scroll_y_bits: Arc::clone(&self.scroll_y_bits),
+            last_reported_page: Arc::clone(&self.last_reported_page),
+            event_tx: s.services.event_tx.clone(),
+            wake: s.services.poll_waker.clone(),
+        }
+    }
+
+    fn cached_page_pixels(&self, page: usize) -> Option<Pixels> {
+        self.cache.lock().ok()?.touch(page).map(|(_, p)| p)
+    }
+
+    fn cached_page_error(&self, page: usize) -> Option<String> {
+        self.cache.lock().ok()?.errors.get(&page).cloned()
+    }
+
+    fn queue_visible_pages(&self, handle: &PdfRenderHandle, scroll_y: f32) {
+        let range = Self::visible_page_range(
+            &self.page_dims,
+            scroll_y,
+            self.viewport,
+            self.zoom_mode,
+            self.zoom,
         );
-        // The opaque white page makes the premultiplied pixels straight RGBA.
-        let pixels = Pixels::from_rgba(
-            raster.width().into(),
-            raster.height().into(),
-            raster.data_as_u8_slice().to_vec(),
+        let focus = Self::page_at_scroll_y(
+            &self.page_dims,
+            scroll_y,
+            self.viewport,
+            self.zoom_mode,
+            self.zoom,
         );
-        Ok(Self {
-            data,
-            page,
-            count,
-            pixels,
-            magnified,
-            page_error: None,
-        })
+        let jobs: Vec<(usize, u32)> = range
+            .map(|p| {
+                (
+                    p,
+                    Self::bucket_for_page(
+                        &self.page_dims,
+                        p,
+                        self.viewport,
+                        self.zoom_mode,
+                        self.zoom,
+                    ),
+                )
+            })
+            .collect();
+        handle.enqueue_pages(jobs, focus);
+    }
+
+    pub(crate) fn apply_rendered_page(
+        &mut self,
+        doc_id: u64,
+        page: usize,
+        scale_bucket: u32,
+        result: Result<(u32, u32, Vec<u8>), String>,
+    ) -> bool {
+        if self.doc_id != doc_id {
+            return false;
+        }
+        let Ok(mut cache) = self.cache.lock() else {
+            return false;
+        };
+        match result {
+            Ok((w, h, rgba)) => {
+                let byte_len = rgba.len();
+                let pixels = Pixels::from_rgba(w, h, rgba);
+                cache.insert(page, scale_bucket, pixels, byte_len);
+            }
+            Err(err) => {
+                cache.errors.insert(page, err);
+                cache.rev = cache.rev.wrapping_add(1);
+            }
+        }
+        self.cache_rev = cache.rev;
+        true
+    }
+
+    pub(crate) fn apply_scrolled_page(&mut self, doc_id: u64, page: usize) -> bool {
+        if self.doc_id != doc_id || page >= self.page_dims.len() || self.current_page == page {
+            return false;
+        }
+        self.current_page = page;
+        self.last_reported_page.store(page, Ordering::Relaxed);
+        true
     }
 }
 
-fn request_page(s: &mut AppState, delta: isize) {
-    if s.active_file_preview_request_id.is_some() {
-        return;
+fn active_pdf_mut(s: &mut AppState) -> Option<&mut PdfPreview> {
+    match s
+        .active_file_preview
+        .as_mut()
+        .and_then(|p| p.image.as_mut())
+    {
+        Some(PreviewImage::Pdf(pdf)) => Some(pdf),
+        _ => None,
     }
-    let Some(mut preview) = s.active_file_preview.clone() else {
+}
+
+pub(crate) fn sync_active_pdf_to_tab(s: &mut AppState) {
+    let Some(preview) = s.active_file_preview.as_ref() else {
         return;
     };
-    let Some(PreviewImage::Pdf(pdf)) = preview.image.as_ref() else {
+    if matches!(preview.image, Some(PreviewImage::Pdf(_)))
+        && let Some(slot) = s.shell_ui.open_file_previews.get_mut(&preview.path)
+    {
+        *slot = preview.clone();
+    }
+}
+
+fn jump_to_page(s: &mut AppState, target: usize, tx: &mut Tx) {
+    let Some(handle) = active_pdf_mut(s).map(|pdf| (pdf.clone(), pdf.current_page)) else {
         return;
     };
-    let page = pdf.page.saturating_add_signed(delta);
-    if page >= pdf.count || page == pdf.page {
+    let (snapshot, _) = handle;
+    let clamped = target.min(snapshot.page_count().saturating_sub(1));
+    let target_y = (PdfPreview::page_top_y(
+        &snapshot.page_dims,
+        clamped,
+        snapshot.viewport,
+        snapshot.zoom_mode,
+        snapshot.zoom,
+    ) - PDF_PAGE_PADDING)
+        .max(0.0);
+    let render_handle = snapshot.render_handle(s);
+    if let Some(pdf) = active_pdf_mut(s) {
+        pdf.current_page = clamped;
+        pdf.last_reported_page.store(clamped, Ordering::Relaxed);
+        pdf.scroll_y_bits
+            .store(target_y.to_bits(), Ordering::Relaxed);
+        pdf.queue_visible_pages(&render_handle, target_y);
+    }
+    sync_active_pdf_to_tab(s);
+    tx.scroll_to_y(PDF_SCROLL_KEY, target_y);
+}
+
+fn apply_zoom_change(s: &mut AppState, next_mode: PdfZoomMode, next_zoom: f32, tx: &mut Tx) {
+    let render_handle = {
+        let Some(pdf) = active_pdf_mut(s) else {
+            return;
+        };
+        pdf.clone()
+    }
+    .render_handle(s);
+
+    let scroll_y_after = {
+        let Some(pdf) = active_pdf_mut(s) else {
+            return;
+        };
+        let old_scroll = f32::from_bits(pdf.scroll_y_bits.load(Ordering::Relaxed));
+        let anchor_page = PdfPreview::page_at_scroll_y(
+            &pdf.page_dims,
+            old_scroll,
+            pdf.viewport,
+            pdf.zoom_mode,
+            pdf.zoom,
+        );
+        let old_top = PdfPreview::page_top_y(
+            &pdf.page_dims,
+            anchor_page,
+            pdf.viewport,
+            pdf.zoom_mode,
+            pdf.zoom,
+        );
+        let (_, old_h) = PdfPreview::displayed_page_size(
+            &pdf.page_dims,
+            anchor_page,
+            pdf.viewport,
+            pdf.zoom_mode,
+            pdf.zoom,
+        );
+        let frac = ((old_scroll - (old_top - PDF_PAGE_PADDING)) / old_h.max(1.0)).clamp(0.0, 1.0);
+
+        pdf.zoom_mode = next_mode;
+        pdf.zoom = next_zoom.clamp(PDF_MIN_ZOOM, PDF_MAX_ZOOM);
+
+        let new_top = PdfPreview::page_top_y(
+            &pdf.page_dims,
+            anchor_page,
+            pdf.viewport,
+            pdf.zoom_mode,
+            pdf.zoom,
+        );
+        let (_, new_h) = PdfPreview::displayed_page_size(
+            &pdf.page_dims,
+            anchor_page,
+            pdf.viewport,
+            pdf.zoom_mode,
+            pdf.zoom,
+        );
+        let new_y = ((new_top - PDF_PAGE_PADDING) + frac * new_h).max(0.0);
+        pdf.scroll_y_bits.store(new_y.to_bits(), Ordering::Relaxed);
+        pdf.current_page = anchor_page;
+        pdf.last_reported_page.store(anchor_page, Ordering::Relaxed);
+        pdf.queue_visible_pages(&render_handle, new_y);
+        new_y
+    };
+    sync_active_pdf_to_tab(s);
+    tx.scroll_to_instant(PDF_SCROLL_KEY, 0.0, scroll_y_after);
+}
+
+fn step_zoom(s: &mut AppState, dir: i32, tx: &mut Tx) {
+    let Some(cur) = active_pdf_mut(s).map(|p| p.effective_zoom()) else {
         return;
+    };
+    let next = if dir > 0 {
+        PDF_ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|&z| z > cur + 0.01)
+            .unwrap_or(PDF_MAX_ZOOM)
+    } else {
+        PDF_ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&z| z < cur - 0.01)
+            .unwrap_or(PDF_MIN_ZOOM)
+    };
+    apply_zoom_change(s, PdfZoomMode::Custom, next, tx);
+}
+
+fn toggle_fit_mode(s: &mut AppState, tx: &mut Tx) {
+    let Some(mode) = active_pdf_mut(s).map(|p| p.zoom_mode) else {
+        return;
+    };
+    let next = match mode {
+        PdfZoomMode::FitWidth => PdfZoomMode::FitPage,
+        PdfZoomMode::FitPage | PdfZoomMode::Custom => PdfZoomMode::FitWidth,
+    };
+    apply_zoom_change(s, next, 1.0, tx);
+}
+
+fn handle_pdf_magnify(s: &mut AppState, ev: MagnifyEvent, tx: &mut Tx) -> bool {
+    let Some(cur) = active_pdf_mut(s).map(|p| p.effective_zoom()) else {
+        return false;
+    };
+    if !ev.delta.is_finite() || ev.delta.abs() < f32::EPSILON {
+        return true;
     }
-    let request_id = format!("pdf-{}", uuid::Uuid::new_v4());
-    let tx = s.services.event_tx.clone();
-    let wake = s.services.poll_waker.clone();
-    s.active_file_preview_request_id = Some(request_id.clone());
-    // A page transition uses the existing preview request ID check. A late
-    // completion can never overwrite a newer file or reopen a closed preview.
-    let worker = std::thread::Builder::new()
-        .name("cowork-pdf-page".into())
-        .spawn(move || {
-            let Some(PreviewImage::Pdf(pdf)) = preview.image.as_mut() else {
-                return;
-            };
-            let data = pdf.data.clone();
-            let zoom = pdf.magnified;
-            match std::panic::catch_unwind(move || PdfPreview::load_page(data, page, zoom)) {
-                Ok(Ok(next)) => *pdf = next,
-                Ok(Err(message)) => pdf.page_error = Some(message),
-                Err(_) => pdf.page_error = Some("This page could not be drawn.".into()),
-            }
-            let event = StoreEvent::FilePreviewLoaded {
-                request_id,
-                workspace_id: preview.workspace_id.clone(),
-                path: preview.path.clone(),
-                result: Ok(preview),
-            };
-            if tx.send(event).is_ok()
-                && let Some(wake) = wake
-            {
-                wake();
-            }
-        });
-    if worker.is_err() {
-        s.active_file_preview_request_id = None;
-        if let Some(preview) = s.active_file_preview.as_mut() {
-            preview.error = Some("Could not start the PDF reader.".into());
-        }
+    let factor = (1.0 + ev.delta).clamp(0.5, 2.0);
+    let next = (cur * factor).clamp(PDF_MIN_ZOOM, PDF_MAX_ZOOM);
+    if (next - cur).abs() > 0.005 {
+        apply_zoom_change(s, PdfZoomMode::Custom, next, tx);
     }
+    true
 }
 
 pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens) -> El {
-    let loading = s.active_file_preview_request_id.is_some();
-    let status = if loading {
-        "Loading…".into()
-    } else {
-        format!("{} / {}", pdf.page + 1, pdf.count)
-    };
-    let controls = row()
+    let count = pdf.page_count();
+    let current = pdf.current_page.min(count.saturating_sub(1));
+    let eff_zoom = pdf.effective_zoom();
+    let handle = pdf.render_handle(s);
+    let zoom_label = pdf.zoom_label();
+
+    let zoom_reset_btn = k.interactive_with(
+        row()
+            .key("pdf-zoom")
+            .role("button")
+            .label(format!("Zoom {zoom_label}, click to change fit mode"))
+            .help("Toggle fit width / fit page (⌘0)")
+            .focusable(true)
+            .h(26.0)
+            .min_w(44.0)
+            .px(8.0)
+            .center()
+            .radius(layout::RADIUS_SM)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| toggle_fit_mode(s, tx))
+            .child(text(zoom_label).font(t.label).color(t.text_base)),
+        t.hover,
+        t.pressed,
+    );
+
+    let toolbar = row()
+        .key("pdf-toolbar")
         .w_full()
+        .h(PDF_TOOLBAR_HEIGHT)
+        .px(8.0)
+        .gap(2.0)
         .center_y()
-        .gap(6.)
-        .px(8.)
-        .py(6.)
+        .fill(t.panel_bg)
         .child(
-            ghost_button("Previous")
-                .control_size(ControlSize::Small)
-                .disabled(loading || pdf.page == 0)
-                .on_press(|s: &mut AppState| request_page(s, -1))
-                .build(k)
+            ToolbarButton::new(&shell_icons::ARROW_LEFT, "Previous page")
+                .muted(true)
+                .disabled(current == 0)
+                .on_click_tx(move |s, tx| jump_to_page(s, current.saturating_sub(1), tx))
+                .build(k, t)
                 .key("pdf-previous"),
         )
-        .child(text(status).font(t.caption).color(t.text_muted))
         .child(
-            ghost_button("Next")
-                .control_size(ControlSize::Small)
-                .disabled(loading || pdf.page + 1 == pdf.count)
-                .on_press(|s: &mut AppState| request_page(s, 1))
-                .build(k)
+            el().key("pdf-page-counter").min_w(48.0).center().child(
+                text(format!("{} / {count}", current + 1))
+                    .font(t.label)
+                    .color(t.text_muted),
+            ),
+        )
+        .child(
+            ToolbarButton::new(&shell_icons::ARROW_RIGHT, "Next page")
+                .muted(true)
+                .disabled(current + 1 >= count)
+                .on_click_tx(move |s, tx| jump_to_page(s, current + 1, tx))
+                .build(k, t)
                 .key("pdf-next"),
         )
-        .child(el().grow(1.))
+        .child(el().grow(1.0))
         .child(
-            ghost_button(if pdf.magnified { "Fit page" } else { "Zoom in" })
-                .control_size(ControlSize::Small)
-                .disabled(loading)
-                .on_press(|s: &mut AppState| {
-                    if let Some(PreviewImage::Pdf(pdf)) = s
-                        .active_file_preview
-                        .as_mut()
-                        .and_then(|p| p.image.as_mut())
-                    {
-                        pdf.magnified = !pdf.magnified;
-                    }
-                })
-                .build(k)
-                .key("pdf-zoom"),
+            ToolbarButton::new(&shell_icons::ZOOM_OUT, "Zoom out")
+                .muted(true)
+                .shortcut("cmd+-")
+                .disabled(eff_zoom <= PDF_MIN_ZOOM + 0.01)
+                .on_click_tx(|s, tx| step_zoom(s, -1, tx))
+                .build(k, t)
+                .key("pdf-zoom-out"),
+        )
+        .child(zoom_reset_btn)
+        .child(
+            ToolbarButton::new(&shell_icons::ZOOM_IN, "Zoom in")
+                .muted(true)
+                .shortcut("cmd+=")
+                .disabled(eff_zoom >= PDF_MAX_ZOOM - 0.01)
+                .on_click_tx(|s, tx| step_zoom(s, 1, tx))
+                .build(k, t)
+                .key("pdf-zoom-in"),
         );
-    let page = el()
-        .key("pdf-page")
-        .role("image")
-        .label(format!("PDF page {} of {}", pdf.page + 1, pdf.count))
-        .pixels_fit(&pdf.pixels, SurfaceFit::Fit);
-    let stage = el()
-        .key(format!("pdf-view-{}-{}", pdf.page, pdf.magnified))
-        .w_full()
-        .grow(1.)
-        .min_w(0.)
-        .min_h(0.)
-        .shrink()
-        .focusable(true)
-        .on_key(|s: &mut AppState, e, _| {
-            let step = match e.key {
-                Key::Left | Key::PageUp => -1,
-                Key::Right | Key::PageDown => 1,
-                _ => return false,
-            };
-            request_page(s, step);
-            true
-        });
-    let stage = if pdf.magnified {
-        let (w, h) = pdf.pixels.size();
-        // Zoom relative to the pane so even a small PDF grows visibly.
-        stage
-            .scroll_xy()
-            .items_start()
-            .child(page.w_frac(1.6).aspect_ratio(w as f32 / h as f32))
+
+    let shadows = composer_shadows(t);
+    let max_page_w = (0..count)
+        .map(|i| {
+            PdfPreview::displayed_page_size(
+                &pdf.page_dims,
+                i,
+                pdf.viewport,
+                pdf.zoom_mode,
+                pdf.zoom,
+            )
+            .0
+        })
+        .fold(0.0_f32, f32::max);
+    let content_w = max_page_w + PDF_PAGE_PADDING * 2.0;
+    let stack = col()
+        .key(format!("pdf-pages-{}", pdf.doc_id))
+        .items_center()
+        .px(PDF_PAGE_PADDING)
+        .py(PDF_PAGE_PADDING)
+        .gap(PDF_PAGE_GAP)
+        .transition(rune::Transition::none())
+        .instant_changes();
+    let mut stack = if content_w > pdf.viewport.0 {
+        stack.w(content_w)
     } else {
-        stage.child(page.w_full().h_full())
+        stack.w_full()
     };
-    let mut pane = col()
+
+    for page_idx in 0..count {
+        let (pw, ph) = PdfPreview::displayed_page_size(
+            &pdf.page_dims,
+            page_idx,
+            pdf.viewport,
+            pdf.zoom_mode,
+            pdf.zoom,
+        );
+        let page_key = if page_idx == current {
+            "pdf-page".to_string()
+        } else {
+            format!("pdf-page-{page_idx}")
+        };
+        let mut sheet = el()
+            .key(page_key)
+            .w(pw)
+            .h(ph)
+            .fill(Color::WHITE)
+            .border(1.0, t.border_muted)
+            .clip_rounded(2.0)
+            .radius(2.0)
+            .transition(rune::Transition::none())
+            .role("image")
+            .label(format!("PDF page {} of {count}", page_idx + 1));
+        for sh in shadows {
+            sheet = sheet.shadow(sh.y, sh.blur, sh.color);
+        }
+        if let Some(pixels) = pdf.cached_page_pixels(page_idx) {
+            sheet = sheet.pixels_fit(&pixels, SurfaceFit::Fit);
+        } else if let Some(err) = pdf.cached_page_error(page_idx) {
+            sheet = sheet
+                .center()
+                .padding(16.0)
+                .child(text(err).font(t.caption).color(t.danger).wrap().center());
+        } else {
+            sheet = sheet.center().child(
+                text(format!("Page {}", page_idx + 1))
+                    .font(t.caption)
+                    .color(Color::BLACK.alpha(0.35)),
+            );
+        }
+        stack = stack.child(sheet);
+    }
+
+    let handle_layout = handle.clone();
+    let handle_scroll = handle;
+    let zoom_mode = pdf.zoom_mode;
+    let zoom = pdf.zoom;
+    let viewport_for_scroll = pdf.viewport;
+
+    let canvas_bg = if t.dark { t.app_bg } else { t.sidebar_bg };
+    let scroller = col()
+        .key(PDF_SCROLL_KEY)
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(canvas_bg)
+        .focusable(true)
+        .scroll_xy()
+        .on_layout_tx(move |s: &mut AppState, rect, tx| {
+            let (w, h) = (rect[2], rect[3]);
+            if w <= 1.0 || h <= 1.0 {
+                tx.live_only();
+                return;
+            }
+            let scroll_y = {
+                let Some(pdf) = active_pdf_mut(s) else {
+                    tx.live_only();
+                    return;
+                };
+                let changed = (pdf.viewport.0 - w).abs() > 0.5 || (pdf.viewport.1 - h).abs() > 0.5;
+                pdf.viewport = (w, h);
+                let y = f32::from_bits(pdf.scroll_y_bits.load(Ordering::Relaxed));
+                pdf.queue_visible_pages(&handle_layout, y);
+                if !changed {
+                    tx.live_only();
+                    return;
+                }
+                y
+            };
+            sync_active_pdf_to_tab(s);
+            let _ = scroll_y;
+        })
+        .on_scroll_offset(move |pos: ScrollPos| {
+            let y = pos.offset[1].max(0.0);
+            handle_scroll
+                .scroll_y_bits
+                .store(y.to_bits(), Ordering::Relaxed);
+            let vp = if pos.viewport[0] > 1.0 && pos.viewport[1] > 1.0 {
+                (pos.viewport[0], pos.viewport[1])
+            } else {
+                viewport_for_scroll
+            };
+            let page =
+                PdfPreview::page_at_scroll_y(&handle_scroll.page_dims, y, vp, zoom_mode, zoom);
+            let prev = handle_scroll
+                .last_reported_page
+                .swap(page, Ordering::Relaxed);
+            let range =
+                PdfPreview::visible_page_range(&handle_scroll.page_dims, y, vp, zoom_mode, zoom);
+            let jobs: Vec<(usize, u32)> = range
+                .map(|p| {
+                    (
+                        p,
+                        PdfPreview::bucket_for_page(
+                            &handle_scroll.page_dims,
+                            p,
+                            vp,
+                            zoom_mode,
+                            zoom,
+                        ),
+                    )
+                })
+                .collect();
+            handle_scroll.enqueue_pages(jobs, page);
+            if prev != page {
+                let _ = handle_scroll.event_tx.send(StoreEvent::PdfPageScrolled {
+                    doc_id: handle_scroll.doc_id,
+                    page,
+                });
+                if let Some(wake) = handle_scroll.wake.as_ref() {
+                    wake();
+                }
+            }
+        })
+        .on_magnify(handle_pdf_magnify)
+        .on_key(move |s: &mut AppState, e, tx| {
+            if e.is_command('=') || e.is_command('+') {
+                step_zoom(s, 1, tx);
+                return true;
+            }
+            if e.is_command('-') {
+                step_zoom(s, -1, tx);
+                return true;
+            }
+            if e.is_command('0') {
+                apply_zoom_change(s, PdfZoomMode::FitWidth, 1.0, tx);
+                return true;
+            }
+            match e.key {
+                Key::Left | Key::PageUp => {
+                    jump_to_page(s, current.saturating_sub(1), tx);
+                    true
+                }
+                Key::Right | Key::PageDown => {
+                    jump_to_page(s, current + 1, tx);
+                    true
+                }
+                Key::Home => {
+                    jump_to_page(s, 0, tx);
+                    true
+                }
+                Key::End => {
+                    jump_to_page(s, count.saturating_sub(1), tx);
+                    true
+                }
+                _ => false,
+            }
+        })
+        .child(stack);
+
+    col()
         .key("pdf-preview")
         .w_full()
         .h_full()
-        .min_h(0.)
-        .min_w(0.)
-        .padding(8.)
-        .child(controls);
-    if let Some(error) = &pdf.page_error {
-        pane = pane.child(text(error).font(t.caption).color(t.danger).wrap());
-    }
-    pane.child(stage)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(toolbar)
+        .child(hairline(t))
+        .child(k.scroll_bar(scroller).w_full().grow(1.0).min_h(0.0))
 }
 
 /// Use Rune's language table and cached, size-limited lexers in both the
@@ -653,18 +1455,41 @@ mod tests {
         let bytes = two_page_pdf();
         let mut rt = runtime(read_file("report.pdf", &bytes, DEFAULT_PREVIEW_MAX_BYTES));
         let fitted = rect(&rt, "pdf-page");
-        assert_eq!((page(&rt).page, page(&rt).count), (0, 2));
-        assert_eq!(&page(&rt).pixels.rgba()[..4], &[255, 0, 0, 255]);
-        click(&mut rt, "pdf-zoom");
-        assert!(page(&rt).magnified);
-        assert!(
-            rect(&rt, "pdf-page")[2] > fitted[2],
-            "zoom must enlarge the page"
+        assert_eq!((page(&rt).current_page, page(&rt).page_count()), (0, 2));
+        assert_eq!(page(&rt).zoom_mode, PdfZoomMode::FitWidth);
+        assert_eq!(
+            &page(&rt).cached_page_pixels(0).unwrap().rgba()[..4],
+            &[255, 0, 0, 255]
         );
+        // Zoom in enlarges the page beyond fit-width and keeps page 0 anchored.
+        click(&mut rt, "pdf-zoom-in");
+        assert_eq!(page(&rt).zoom_mode, PdfZoomMode::Custom);
+        assert!(page(&rt).zoom > 1.0);
+        let zoomed_w = rect(&rt, "pdf-page")[2];
+        assert!(
+            zoomed_w > fitted[2],
+            "zoom in must enlarge the page: fitted={fitted:?} zoomed_w={zoomed_w}"
+        );
+        // Zoom out returns to fit-width (100%) and shrinks back.
+        click(&mut rt, "pdf-zoom-out");
+        let after_out = rect(&rt, "pdf-page")[2];
+        assert!(
+            after_out < zoomed_w,
+            "zoom out must shrink page: fitted={fitted:?} zoomed_w={zoomed_w} after_out={after_out} zoom={}",
+            page(&rt).zoom
+        );
+        // Toggle fit mode button resets custom zoom back to FitWidth, then FitPage.
+        click(&mut rt, "pdf-zoom");
+        assert_eq!(page(&rt).zoom_mode, PdfZoomMode::FitWidth);
+        click(&mut rt, "pdf-zoom");
+        assert_eq!(page(&rt).zoom_mode, PdfZoomMode::FitPage);
+        click(&mut rt, "pdf-zoom");
+        assert_eq!(page(&rt).zoom_mode, PdfZoomMode::FitWidth);
+        // Jump to page 2 and verify background worker renders page 1 (green) and caches page 0 (red).
         click(&mut rt, "pdf-next");
-        assert!(rt.state.active_file_preview_request_id.is_some());
+        assert_eq!(page(&rt).current_page, 1);
         let start = Instant::now();
-        while rt.state.active_file_preview_request_id.is_some() {
+        while page(&rt).cached_page_pixels(1).is_none() {
             assert!(
                 start.elapsed() < Duration::from_secs(5),
                 "page worker did not respond"
@@ -675,9 +1500,89 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        assert_eq!(page(&rt).page, 1);
-        assert!(page(&rt).magnified);
-        assert_eq!(&page(&rt).pixels.rgba()[..4], &[0, 255, 0, 255]);
+        assert_eq!(
+            &page(&rt).cached_page_pixels(1).unwrap().rgba()[..4],
+            &[0, 255, 0, 255]
+        );
+        assert_eq!(
+            &page(&rt).cached_page_pixels(0).unwrap().rgba()[..4],
+            &[255, 0, 0, 255],
+            "previous page must remain cached"
+        );
+    }
+
+    #[test]
+    fn pdf_scales_inside_side_tab_on_open_resize_and_zoom() {
+        let bytes = two_page_pdf();
+        let preview = read_file("report.pdf", &bytes, DEFAULT_PREVIEW_MAX_BYTES);
+        let path = preview.path.clone();
+        let title = preview.title.clone();
+        let mut state = AppState {
+            scene_mode: true,
+            active_file_preview: Some(preview.clone()),
+            ..Default::default()
+        };
+        state
+            .shell_ui
+            .open_file_previews
+            .insert(path.clone(), preview);
+        crate::views::shell::side_tabs::open_file_tab(&mut state, path.clone(), title);
+        state.sync_preview_ui();
+
+        fn render_tab(s: &AppState, cx: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(cx.system_dark(), false, false);
+            let mut layer = Vec::new();
+            let panel =
+                crate::views::shell::side_tabs::build_side_tabs_panel(s, &k, &t, &mut layer);
+            let pane_w = if s.shell_ui.preview_maximized {
+                900.0
+            } else {
+                420.0
+            };
+            row()
+                .w_full()
+                .h_full()
+                .child(col().w(pane_w).h(600.0).child(panel))
+        }
+
+        let mut rt = Runtime::new(state, render_tab, (1000., 700.), Env::new(false, 1.));
+        rt.frame(0.);
+        rt.frame(0.05);
+        let narrow = rect(&rt, "pdf-page");
+        let expected_narrow = 420.0 - PDF_PAGE_PADDING * 2.0 - 2.0;
+        assert!(
+            (narrow[2] - expected_narrow).abs() < 1.5,
+            "narrow side tab must fit width: got {narrow:?}, expected ~{expected_narrow}"
+        );
+        assert!(
+            (narrow[2] / narrow[3] - 1.25).abs() < 0.02,
+            "aspect ratio must match 100x80 PDF: {narrow:?}"
+        );
+
+        // Widen the side tab (e.g. pane drag or maximize): page must scale up immediately.
+        rt.update(|s, _| s.shell_ui.preview_maximized = true);
+        rt.frame(0.);
+        rt.frame(0.05);
+        let wide = rect(&rt, "pdf-page");
+        let expected_wide = 900.0 - PDF_PAGE_PADDING * 2.0 - 2.0;
+        assert!(
+            (wide[2] - expected_wide).abs() < 1.5,
+            "wide side tab must scale up to fit width: got {wide:?}, expected ~{expected_wide}"
+        );
+
+        // Zoom in must update both active preview and side tab cache copy.
+        click(&mut rt, "pdf-zoom-in");
+        let zoomed = rect(&rt, "pdf-page");
+        assert!(
+            zoomed[2] > wide[2] + 50.0,
+            "zoom in inside side tab must enlarge page: wide={wide:?} zoomed={zoomed:?}"
+        );
+        let cached = rt.state.shell_ui.open_file_previews.get(&path).unwrap();
+        let Some(PreviewImage::Pdf(cached_pdf)) = &cached.image else {
+            panic!("cached side tab must stay PDF");
+        };
+        assert_eq!(cached_pdf.zoom_mode, PdfZoomMode::Custom);
+        assert!((cached_pdf.viewport.0 - 900.0).abs() < 1.5);
     }
 
     #[test]

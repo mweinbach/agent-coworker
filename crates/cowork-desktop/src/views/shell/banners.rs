@@ -594,13 +594,26 @@ pub(crate) fn build_inline_file_preview(
     let maximized = s.shell_ui.preview_maximized;
 
     // The pane band (ref: the Files pane): file glyph and title, then ghost toolbar actions.
-    let glyph = if preview.spreadsheet.is_some() {
-        &chat_icons::SPREADSHEET
+    let (glyph, tone) = if preview.spreadsheet.is_some() {
+        (
+            &icons::FILE_SPREADSHEET as &'static rune::Icon,
+            icons::FileIconTone::Success,
+        )
+    } else if preview.presentation.is_some() {
+        (
+            &icons::FILE_PRESENTATION as &'static rune::Icon,
+            icons::FileIconTone::Warning,
+        )
+    } else if matches!(preview.image, Some(crate::state::PreviewImage::Pdf(_))) {
+        (
+            &icons::FILE_PDF as &'static rune::Icon,
+            icons::FileIconTone::Danger,
+        )
     } else {
-        &icons::FILE_TEXT
+        icons::file_type_icon(&preview.path)
     };
     let mut header =
-        PaneHeader::new(title).leading(icon(glyph, layout::ICON_SM).color(t.text_muted));
+        PaneHeader::new(title).leading(icon(glyph, layout::ICON_SM).color(tone.color(t)));
     let format = if preview.path.to_ascii_lowercase().ends_with(".docx") {
         Some("DOCX")
     } else if matches!(preview.image, Some(crate::state::PreviewImage::Pdf(_))) {
@@ -765,7 +778,14 @@ pub(crate) fn build_inline_file_preview(
         .fill(t.panel_bg)
         // `PaneHeader` draws its own hairline under the band.
         .child(header)
-        .child(el().grow(1.0).shrink().min_h(0.0).w_full().child(body))
+        .child(
+            el().grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .min_h(0.0)
+                .w_full()
+                .child(body),
+        )
 }
 
 #[cfg(test)]

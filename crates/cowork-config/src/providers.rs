@@ -81,6 +81,11 @@ impl ProviderName {
         !matches!(self, Self::Lmstudio)
     }
 
+    /// Providers supporting per-model server-side context compaction preferences.
+    pub fn supports_model_compaction(&self) -> bool {
+        matches!(self, Self::Google)
+    }
+
     /// Whether the provider is offered to users (`userFacing` in `config/providers.json`).
     pub fn is_user_facing(&self) -> bool {
         self.spec().user_facing

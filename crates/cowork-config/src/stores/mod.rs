@@ -21,7 +21,8 @@ pub use discovery_cache::{
     read_model_discovery_cache, read_model_discovery_cache_sync, write_model_discovery_cache,
 };
 pub use model_preferences::{
-    ModelPreferenceEntry, ModelPreferenceUpdate, ModelPreferencesStore,
-    read_model_preferences_store, read_model_preferences_store_sync, reset_model_preferences,
+    ModelCompactionMode, ModelPreferenceEntry, ModelPreferenceUpdate, ModelPreferencesStore,
+    read_model_compaction_mode_for_root_sync, read_model_preferences_store,
+    read_model_preferences_store_sync, reset_model_preferences, set_model_compaction,
     set_model_preferences, write_model_preferences_store,
 };

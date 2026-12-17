@@ -16,10 +16,12 @@ use uuid::Uuid;
 
 use crate::context::{
     BuiltinTool, ToolError, ToolExecutionContext, ToolOutput, ToolResult,
-    assert_write_path_allowed, normalize_and_validate_args,
+    assert_visualization_write_path_allowed, normalize_and_validate_args,
 };
 use crate::fs_tools::model_supports_image_input;
-use crate::mutation::{assert_can_mutate, authorize_file_change, with_cancellable_file_lock};
+use crate::mutation::{
+    assert_can_mutate, authorize_visualization_change, with_cancellable_file_lock,
+};
 
 const MAX_TITLE_BYTES: usize = 256;
 
@@ -162,7 +164,7 @@ impl BuiltinTool for VisualizeTool {
         let expected = std::fs::canonicalize(&ctx.working_directory)
             .map_err(store_error)?
             .join(rel);
-        let authorized = authorize_file_change(&path, ctx, self.name()).await?;
+        let authorized = authorize_visualization_change(&path, ctx, self.name()).await?;
         if authorized != expected {
             return Err(ToolError::PathDenied(
                 "Visualization destination changed".into(),
@@ -187,7 +189,7 @@ impl BuiltinTool for VisualizeTool {
                 )
                 .map_err(store_error)?;
                 if directory_id(&current_root)? != root_id
-                    || assert_write_path_allowed(&path, &worker_ctx)? != authorized
+                    || assert_visualization_write_path_allowed(&path, &worker_ctx)? != authorized
                 {
                     return Err(ToolError::PathDenied(
                         "Visualization destination changed".into(),

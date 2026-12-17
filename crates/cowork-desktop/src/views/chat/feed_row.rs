@@ -23,13 +23,13 @@ use super::attachments::user_attachment_group;
 use super::components::{canvas_request_pill, mention_rich_text};
 use super::icons;
 use super::markdown::{
-    MarkdownHooks, citation_sources_carousel, desktop_markdown, is_allowed_external_url,
+    MarkdownHooks, citation_sources_trigger, desktop_markdown, is_allowed_external_url,
 };
 use super::model::{
-    MentionCatalog, MentionItem, build_visible_user_message, display_domain,
-    format_agent_run_message_text, truncate_text,
+    MentionCatalog, MentionItem, build_visible_user_message, format_agent_run_message_text,
+    format_source_display, truncate_text,
 };
-use super::state::{CitationPopoverState, CitationSource, MentionPopoverState};
+use super::state::{CitationPopoverState, CitationSource, MentionPopoverState, ToolSourceEntry};
 
 const MAX_COLLAPSED_ERROR_CHARS: usize = 240;
 
@@ -45,6 +45,8 @@ pub struct FeedRowContext<'a> {
     /// An assistant note with an activity group right after it. It reads as a line of prose
     /// between trace groups, so it carries no copy bar and reserves no space for one.
     pub interim_note: bool,
+    /// Tool and MCP calls executed during this assistant message's turn.
+    pub turn_tools: &'a [ToolSourceEntry],
 }
 
 /// Converts protocol citation sources into the compact format consumed by `markdown.rs`.
@@ -58,6 +60,7 @@ pub(super) fn to_chat_citations(sources: &[crate::state::CitationSource]) -> Vec
                 .clone()
                 .or_else(|| src.label.clone())
                 .or_else(|| src.domain.clone()),
+            domain: src.domain.clone(),
         })
         .collect()
 }
@@ -110,8 +113,16 @@ pub fn build_feed_row(
             build_diagnostic_row(k, t, id, "system", message, false).arrives_whole()
         }
         FeedItem::Todos { id, items, .. } => build_todos_row(k, t, id, items).arrives_whole(),
-        FeedItem::Reasoning { id, .. } | FeedItem::Tool { id, .. } => {
-            // Standalone reasoning/tool items are normally grouped via `ActivityGroup`.
+        FeedItem::Tool { id, .. } => {
+            if let Some(reference) = super::model::html_render_ref(item) {
+                super::html_render::inline_view(s, k, t, &reference, ctx.workspace_id, id)
+            } else {
+                // Standalone tool items are normally grouped via `ActivityGroup`.
+                col().key(format!("row:{id}")).w_full().max_w(768.0)
+            }
+        }
+        FeedItem::Reasoning { id, .. } => {
+            // Standalone reasoning items are normally grouped via `ActivityGroup`.
             col().key(format!("row:{id}")).w_full().max_w(768.0)
         }
     }
@@ -342,41 +353,84 @@ fn build_assistant_message_row(
         .gap(8.0)
         .child(col().key(md_anchor).w_full().child(md_el));
 
-    if let Some(carousel) = citation_sources_carousel(
-        k,
-        t,
-        &chat_citations,
-        id,
-        s.chat_ui.open_citation_sources.contains(id),
-        |s: &mut AppState, msg_id: String| {
-            if !s.chat_ui.open_citation_sources.remove(&msg_id) {
-                s.chat_ui.open_citation_sources.insert(msg_id);
-            }
-        },
-    ) {
-        container = container.child(carousel);
-    }
-
-    if !body_text.trim().is_empty() && !ctx.interim_note {
-        if !streaming {
-            container = container.child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .group_opacity(if copied { 1.0 } else { 0.0 }, 1.0)
-                    .child(build_copy_chip_button(
-                        k,
-                        t,
-                        copy_key,
-                        body_text.into_owned(),
-                        copied,
-                        "Copy response",
-                    )),
-            );
+    let show_copy = !body_text.trim().is_empty() && !ctx.interim_note;
+    let sources_open = s
+        .chat_ui
+        .active_sources_drawer
+        .as_ref()
+        .is_some_and(|p| p.message_id == id)
+        && s.shell_ui.active_side_tab == Some(crate::views::shell::side_tabs::SideTab::Sources)
+        && if crate::views::shell::state::right_rail_uses_overlay(s) {
+            s.shell_ui.right_overlay_open
         } else {
-            // Reserve the copy-action bar's height during streaming to prevent a layout jump on completion.
-            container = container.child(el().w_full().h(24.0).a11y_hidden());
+            s.context_sidebar.is_open()
+        };
+    let summary = if streaming || (chat_citations.is_empty() && ctx.turn_tools.is_empty()) {
+        None
+    } else {
+        let s_data = super::sources_drawer::summarize_turn_sources(&chat_citations, ctx.turn_tools);
+        (!s_data.is_empty()).then_some(s_data)
+    };
+    let sources_chip = summary.and_then(|summary_data| {
+        let total_count = summary_data.chip_count();
+        let cached_favicons: Vec<(String, rune::Image)> = summary_data
+            .web_sites
+            .iter()
+            .filter_map(|g| {
+                let img = super::favicons::get_favicon(
+                    &g.favicon_domain,
+                    ctx.external_cache.as_deref(),
+                    s.services.waker.as_ref(),
+                    false,
+                )?;
+                Some((g.favicon_domain.clone(), img))
+            })
+            .take(3)
+            .collect();
+        let msg_id = id.to_string();
+        let sources_for_toggle = chat_citations.clone();
+        let tools_for_toggle = ctx.turn_tools.to_vec();
+        citation_sources_trigger(
+            k,
+            t,
+            total_count,
+            format!("msg:{id}:sources-trigger"),
+            sources_open,
+            cached_favicons,
+            move |s: &mut AppState| {
+                crate::views::shell::side_tabs::toggle_sources_tab(
+                    s,
+                    msg_id.clone(),
+                    sources_for_toggle.clone(),
+                    tools_for_toggle.clone(),
+                );
+            },
+        )
+    });
+
+    if !streaming && (show_copy || sources_chip.is_some()) {
+        let mut footer = row()
+            .w_full()
+            .items_center()
+            .gap(4.0)
+            .group_opacity(if copied || sources_open { 1.0 } else { 0.0 }, 1.0);
+        if show_copy {
+            footer = footer.child(build_copy_chip_button(
+                k,
+                t,
+                copy_key,
+                body_text.into_owned(),
+                copied,
+                "Copy response",
+            ));
         }
+        if let Some(chip) = sources_chip {
+            footer = footer.child(chip);
+        }
+        container = container.child(footer);
+    } else if show_copy && streaming {
+        // Reserve the footer action bar's height during streaming to prevent a layout jump on completion.
+        container = container.child(el().w_full().h(24.0).a11y_hidden());
     }
 
     container
@@ -856,14 +910,24 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
         let total = pop.sources.len();
         let active_idx = pop.active_index.min(total - 1);
         let source = &pop.sources[active_idx];
-        let domain = display_domain(&source.url);
-        let title_text = source
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .unwrap_or(&domain)
-            .to_string();
+        let display = format_source_display(
+            &source.url,
+            source.title.as_deref(),
+            source.domain.as_deref(),
+        );
+        let domain = display.secondary.clone().unwrap_or_else(|| {
+            if display.is_redirect {
+                "Google Search".into()
+            } else {
+                display.primary.clone()
+            }
+        });
+        let title_text = display.primary.clone();
+        let url_line = if display.is_redirect {
+            None
+        } else {
+            Some(source.url.clone())
+        };
         let url_open = source.url.clone();
 
         let close_btn = IconButton::new(k.glyph.close)
@@ -942,14 +1006,16 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
                     .color(t.text_base)
                     .wrap()
                     .w_full(),
-            )
-            .child(
-                text(source.url.clone())
+            );
+        if let Some(url_text) = url_line {
+            body = body.child(
+                text(url_text)
                     .font(t.ui_small)
                     .color(t.text_faint)
                     .truncate()
                     .w_full(),
             );
+        }
         if is_allowed_external_url(&url_open) {
             body = k
                 .interactive_with(body.focusable(true), t.hover, t.pressed)
@@ -1000,6 +1066,7 @@ mod tests {
                 is_agent_viewer: false,
                 copied_key: None,
                 interim_note: false,
+                turn_tools: &[],
             };
             build_user_message_row(&k, &t, "request", &s.0, &s.1, &ctx)
         }
@@ -1162,6 +1229,7 @@ mod tests {
                 is_agent_viewer: false,
                 copied_key: None,
                 interim_note: false,
+                turn_tools: &[],
             };
             let item = s.thread_runtime_by_id["th-1"].feed[1].clone();
             build_feed_row(s, &k, &t, &item, &ctx)
@@ -1229,6 +1297,7 @@ mod tests {
             is_agent_viewer: true,
             copied_key: None,
             interim_note: false,
+            turn_tools: &[],
         };
         assert!(error_row_retry_thread_id(&rt.state, "err-1", &viewer_ctx).is_none());
         let _ = (k, t);
@@ -1306,6 +1375,7 @@ mod tests {
                 is_agent_viewer: false,
                 copied_key: None,
                 interim_note: false,
+                turn_tools: &[],
             };
             let item = s.thread_runtime_by_id["th-1"].feed[1].clone();
             build_feed_row(s, &k, &t, &item, &ctx)
@@ -1376,6 +1446,7 @@ mod tests {
                 is_agent_viewer: false,
                 copied_key: None,
                 interim_note: false,
+                turn_tools: &[],
             };
             let _ = s;
             build_user_message_row(
@@ -1428,5 +1499,264 @@ mod tests {
             bubble_op > 0.95,
             "hovering the user bubble must reveal Copy (opacity={bubble_op})"
         );
+    }
+
+    #[test]
+    fn sources_pill_shares_footer_row_and_popover_hides_grounding_redirect_hosts() {
+        use rune::{Cx, Env, Runtime};
+
+        fn sample_citations() -> Vec<crate::state::CitationSource> {
+            let domains = [
+                "9to5google.com",
+                "karlobag.eu",
+                "cyberscoop.com",
+                "zdnet.com",
+                "toolai.io",
+                "maccus.fr",
+                "google.com",
+                "digitbin.com",
+                "thedefiant.io",
+                "unite.ai",
+                "cellcog.ai",
+                "mlq.ai",
+                "unite.ai",
+                "google.com",
+                "thedefiant.io",
+                "wiz.io",
+                "reddit.com",
+                "venturebeat.com",
+                "9to5google.com",
+                "datacamp.com",
+            ];
+            domains
+                .into_iter()
+                .enumerate()
+                .map(|(i, domain)| crate::state::CitationSource {
+                    label: None,
+                    title: Some(domain.to_string()),
+                    url: format!(
+                        "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQToken{i}"
+                    ),
+                    domain: None,
+                    snippet: None,
+                    reference_id: None,
+                })
+                .collect()
+        }
+
+        fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(false, false, false);
+            let turn_tools = vec![
+                ToolSourceEntry {
+                    id: "tool-mcp-1".into(),
+                    tool_name: "mcp__gmail__read_message".into(),
+                    title: None,
+                    status: crate::state::ToolRunStatus::Completed,
+                    input: serde_json::json!({}),
+                    output: None,
+                    error: None,
+                },
+                ToolSourceEntry {
+                    id: "tool-mcp-2".into(),
+                    tool_name: "mcp__gmail__send_message".into(),
+                    title: None,
+                    status: crate::state::ToolRunStatus::Completed,
+                    input: serde_json::json!({}),
+                    output: None,
+                    error: None,
+                },
+                ToolSourceEntry {
+                    id: "tool-viz-1".into(),
+                    tool_name: "visualize".into(),
+                    title: None,
+                    status: crate::state::ToolRunStatus::Completed,
+                    input: serde_json::json!({ "title": "Release timeline" }),
+                    output: None,
+                    error: None,
+                },
+                ToolSourceEntry {
+                    id: "tool-web-1".into(),
+                    tool_name: "nativeWebSearch".into(),
+                    title: None,
+                    status: crate::state::ToolRunStatus::Completed,
+                    input: serde_json::json!({ "queries": ["Gemini Live Duplex 1"] }),
+                    output: None,
+                    error: None,
+                },
+            ];
+            let ctx = FeedRowContext {
+                workspace_id: None,
+                workspace_path: None,
+                catalog: &MentionCatalog::default(),
+                external_cache: None,
+                is_agent_viewer: false,
+                copied_key: None,
+                interim_note: false,
+                turn_tools: &turn_tools,
+            };
+            let citations = sample_citations();
+            let row_el = build_assistant_message_row(
+                s,
+                &k,
+                &t,
+                "a-1",
+                "*(Note: If you also saw headlines about **Gemini Decision 2**, that model launched yesterday.)*",
+                &citations,
+                false,
+                &ctx,
+            );
+            let main_col = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .fill(t.panel_bg)
+                .justify_center()
+                .px(32.0)
+                .child(row_el);
+            let mut split = row().w_full().h_full().fill(t.panel_bg).child(main_col);
+            if let Some(drawer) =
+                crate::views::chat::sources_drawer::build_sources_drawer(s, &k, &t, Some(980.0))
+            {
+                split = split.child(drawer);
+            }
+            split
+        }
+
+        let mut rt = Runtime::new(
+            AppState::default(),
+            view,
+            (980.0, 560.0),
+            Env::new(false, 2.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        // At rest (unhovered), both Copy and Sources stay hidden.
+        let ([sx, sy, sw, sh], rest_sop) = rt
+            .presented("msg:a-1:sources-trigger")
+            .expect("sources chip mounted");
+        let ([cx, cy, cw, ch], rest_cop) = rt
+            .presented("msg:a-1:assistant-copy")
+            .expect("copy chip mounted");
+        assert!(
+            rest_sop < 0.05 && rest_cop < 0.05,
+            "footer actions hidden at rest"
+        );
+        let s_mid = sy + sh * 0.5;
+        let c_mid = cy + ch * 0.5;
+        assert!(
+            (s_mid - c_mid).abs() < 2.0,
+            "sources chip (mid={s_mid}) and copy button (mid={c_mid}) must share one footer row"
+        );
+        assert!(
+            sx >= cx + cw - 0.5,
+            "sources chip (x={sx}) must sit beside copy button (right={})",
+            cx + cw
+        );
+
+        let snap_dir = std::env::var("COWORK_WRITE_SOURCES_SNAP").ok();
+        let mut snap_gpu = snap_dir.as_ref().map(|_| {
+            use rune::render::{Gpu, OFFSCREEN_FORMAT, Renderer};
+            let gpu = Gpu::headless();
+            let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            (gpu, renderer)
+        });
+        let render_snap = |rt: &mut Runtime<AppState>,
+                           pair: &mut (rune::render::Gpu, rune::render::Renderer),
+                           dir: &str,
+                           name: &str| {
+            use rune::render::{Offscreen, write_png};
+            let (gpu, renderer) = pair;
+            let scale = rt.env().scale;
+            let dw = (980.0 * scale) as u32;
+            let dh = (560.0 * scale) as u32;
+            let target = Offscreen::new(&gpu.device, dw, dh);
+            renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+            renderer.prepare(
+                &gpu.device,
+                &gpu.queue,
+                &mut rt.text.atlas,
+                &rt.instances,
+                (dw, dh),
+            );
+            let (_, t) = crate::theme::build_kit(false, false, false);
+            let clear = [t.panel_bg.r, t.panel_bg.g, t.panel_bg.b, t.panel_bg.a];
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc, &target.view, clear);
+            target.copy(&mut enc);
+            renderer.submit(&gpu.queue, enc);
+            let rgba = target.read(&gpu.device);
+            std::fs::create_dir_all(dir).expect("mkdir");
+            write_png(
+                &std::path::Path::new(dir).join(format!("{name}.png")),
+                dw,
+                dh,
+                &rgba,
+            )
+            .expect("write png");
+        };
+
+        // Hover near the message: both Copy and Sources reveal together.
+        rt.pointer_move(cx + 10.0, cy - 20.0);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let (_, hover_sop) = rt
+            .presented("msg:a-1:sources-trigger")
+            .expect("sources chip mounted");
+        let (_, hover_cop) = rt
+            .presented("msg:a-1:assistant-copy")
+            .expect("copy chip mounted");
+        assert!(
+            hover_sop > 0.95 && hover_cop > 0.95,
+            "hovering message reveals both buttons"
+        );
+        if let (Some(dir), Some(pair)) = (snap_dir.as_deref(), snap_gpu.as_mut()) {
+            render_snap(&mut rt, pair, dir, "sources-hover");
+        }
+
+        // Click the Sources button to open the right-side Sources sidebar.
+        rt.pointer_move(sx + sw * 0.5, sy + sh * 0.5);
+        rt.pointer_down(sx + sw * 0.5, sy + sh * 0.5);
+        rt.pointer_up(sx + sw * 0.5, sy + sh * 0.5);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        assert!(
+            rt.state.chat_ui.active_sources_drawer.is_some(),
+            "clicking Sources must open active_sources_drawer"
+        );
+        let [dx, _dy, dw, dh] = rt
+            .presented("sources-drawer")
+            .expect("sources drawer mounted")
+            .0;
+        assert!(
+            dw >= 280.0 && dh >= 500.0,
+            "sources drawer fills right rail height"
+        );
+        assert!(dx > 500.0, "sources drawer sits on the trailing right side");
+        assert!(
+            rt.presented("sources-drawer-web-search").is_some()
+                && rt.presented("sources-drawer-row:0").is_some()
+                && rt.presented("sources-drawer-row:15").is_some()
+                && rt.presented("sources-drawer-row:16").is_none(),
+            "Web Search header + 16 grouped unique web sites"
+        );
+        assert!(
+            rt.presented("sources-drawer-tool:visualize").is_some()
+                && rt.presented("sources-drawer-tool:mcp:0").is_some()
+                && rt.presented("sources-drawer-tool:mcp:1").is_none(),
+            "Visualize appears once and multiple Gmail MCP calls collapse into one Gmail row"
+        );
+
+        if let (Some(dir), Some(pair)) = (snap_dir.as_deref(), snap_gpu.as_mut()) {
+            render_snap(&mut rt, pair, dir, "sources-drawer-open");
+        }
+
+        // Escape closes the drawer.
+        assert!(crate::views::shell::state::handle_escape(&mut rt.state));
+        assert!(rt.state.chat_ui.active_sources_drawer.is_none());
     }
 }

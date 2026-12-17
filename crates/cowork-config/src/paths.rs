@@ -562,6 +562,20 @@ pub fn user_memory_db_path(user_cowork_dir: &Path) -> PathBuf {
     user_cowork_dir.join(MEMORY_DB_FILE_NAME)
 }
 
+/// Derives a single-render capability token from `browser_access_token` and `attachment_id`.
+///
+/// The token authenticates only `GET /cowork/html-render/<attachment_id>` so an embedded iframe
+/// can never read or replay the server's master `browser_access_token` against `/rpc` or `/ws`.
+pub fn html_render_scoped_token(browser_access_token: &str, attachment_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"cowork-html-render-v1:");
+    hasher.update(browser_access_token.as_bytes());
+    hasher.update(b":");
+    hasher.update(attachment_id.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 /// Writes `contents` atomically via a sibling temporary file and applies optional POSIX mode.
 pub fn write_text_file_atomic(target: &Path, contents: &str, mode: Option<u32>) -> Result<()> {
     #[cfg(not(unix))]

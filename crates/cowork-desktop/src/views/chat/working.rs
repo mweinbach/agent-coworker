@@ -1,21 +1,18 @@
-//! One working indicator per feed, shared by its placeholder and live trace.
-//! A new appearance gets a fresh random choice, not a new choice per frame.
+//! Inline dot-wave working indicator shared by a feed's placeholder and live trace.
+//! Draws a crisp 3-dot harmonic wave into a 2x `tiny_skia` pixel buffer so animating it
+//! never invalidates the virtual transcript layout.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use rand::seq::IteratorRandom;
-use rune::{El, Pixels, Tx, el};
+use rune::{Color, El, Pixels, Tx, el};
 
-use crate::views::base::{OrbSize, ThinkingOrb};
+use crate::views::base::OrbSize;
 
-const OPTIONS: [ThinkingOrb; 5] = [
-    ThinkingOrb::Working,
-    ThinkingOrb::Searching,
-    ThinkingOrb::Solving,
-    ThinkingOrb::Connecting,
-    ThinkingOrb::Weaving,
-];
+/// Angular speed halfway between gallery Normal (1.0x = 4.2 rad/s) and Fast (1.45x = 6.09 rad/s).
+const DOT_WAVE_SPEED: f64 = 4.2 * 1.225;
+const DOT_WAVE_PHASE_STEP: f64 = 0.68;
+const FRAME_INTERVAL_SECS: f64 = 1.0 / 60.0;
 
 #[derive(Default)]
 pub(crate) struct WorkingOrbs {
@@ -34,11 +31,10 @@ impl WorkingOrbs {
                 && orb.visible.get()
                 && !orb.reduced.get()
             {
-                let interval = 1.0 / 30.0;
-                if now >= orb.last_frame.get() + interval {
+                if now >= orb.last_frame.get() + FRAME_INTERVAL_SECS {
                     orb.draw(now);
                 }
-                tx.wake_at(orb.last_frame.get() + interval);
+                tx.wake_at(orb.last_frame.get() + FRAME_INTERVAL_SECS);
             }
         }
     }
@@ -46,7 +42,6 @@ impl WorkingOrbs {
 
 #[derive(Default)]
 pub(super) struct Slot {
-    previous: Cell<Option<ThinkingOrb>>,
     // Only the rendered element owns the animation. Dropping a feed (navigation,
     // closing the agent drawer) stops its clock even without a visibility event.
     active: RefCell<Weak<Appearance>>,
@@ -54,19 +49,82 @@ pub(super) struct Slot {
 
 struct Appearance {
     thread_id: String,
-    mode: ThinkingOrb,
     pixels: Pixels,
     visible: Cell<bool>,
     reduced: Cell<bool>,
-    dark: Cell<bool>,
+    accent: Cell<[u8; 3]>,
     last_frame: Cell<f64>,
+}
+
+fn color_to_srgb8(color: Color) -> [u8; 3] {
+    let encode = |c: f32| (rune::color::srgb_encode(c.clamp(0.0, 1.0)) * 255.0).round() as u8;
+    [encode(color.r), encode(color.g), encode(color.b)]
+}
+
+fn paint_dot_wave(target: &Pixels, rgb: [u8; 3], elapsed: Option<f64>) {
+    use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+
+    let side = OrbSize::Inline.points() as u32 * 2;
+    let s = side as f64;
+    let mut image = Pixmap::new(side, side).unwrap();
+    let cy = s * 0.5;
+    let gap = s * 0.27;
+    let base_r = s * 0.095;
+
+    for i in -1..=1 {
+        let (lift, scale, alpha) = match elapsed {
+            Some(t) => {
+                let ph = t * DOT_WAVE_SPEED - f64::from(i) * DOT_WAVE_PHASE_STEP;
+                let s_ph = ph.sin();
+                (
+                    s_ph * s * 0.11,
+                    0.85 + 0.20 * s_ph.max(0.0),
+                    0.40 + 0.58 * (0.5 + 0.5 * s_ph),
+                )
+            }
+            // Reduced-motion resting pose: balanced center-weighted dots.
+            None => (
+                0.0,
+                if i == 0 { 1.0 } else { 0.88 },
+                if i == 0 { 0.92 } else { 0.48 },
+            ),
+        };
+        let cx = s * 0.5 + f64::from(i) * gap;
+        let cy_dot = cy - lift;
+        let r = base_r * scale;
+
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(rgb[0], rgb[1], rgb[2], (alpha * 255.0).round() as u8);
+        paint.anti_alias = true;
+        if let Some(circle) = PathBuilder::from_circle(cx as f32, cy_dot as f32, r as f32) {
+            image.fill_path(
+                &circle,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    // tiny-skia writes premultiplied RGBA; Rune Pixels expects straight alpha.
+    let mut rgba = image.take();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let a = u32::from(pixel[3]);
+        if a != 0 && a != 255 {
+            for ch in &mut pixel[..3] {
+                *ch = ((u32::from(*ch) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    target.set(side, side, rgba);
 }
 
 impl Appearance {
     fn draw(&self, now: f64) {
-        self.mode.paint_inline(
+        paint_dot_wave(
             &self.pixels,
-            self.dark.get(),
+            self.accent.get(),
             (!self.reduced.get()).then_some(now),
         );
         self.last_frame.set(now);
@@ -78,29 +136,23 @@ impl Slot {
         *self.active.borrow_mut() = Weak::new();
     }
 
-    pub(super) fn show(&self, thread_id: &str, dark: bool, reduced: bool, now: f64) -> El {
+    pub(super) fn show(&self, thread_id: &str, accent: Color, reduced: bool, now: f64) -> El {
+        let rgb = color_to_srgb8(accent);
         let active = self.active.borrow().upgrade();
         let orb = if let Some(orb) = active.filter(|orb| orb.thread_id == thread_id) {
-            if orb.dark.get() != dark || orb.reduced.get() != reduced {
-                orb.dark.set(dark);
+            if orb.accent.get() != rgb || orb.reduced.get() != reduced {
+                orb.accent.set(rgb);
                 orb.reduced.set(reduced);
                 orb.draw(now);
             }
             orb
         } else {
-            let mode = OPTIONS
-                .into_iter()
-                .filter(|&mode| Some(mode) != self.previous.get())
-                .choose(&mut rand::rng())
-                .expect("at least two working orb variants");
-            self.previous.set(Some(mode));
             let orb = Rc::new(Appearance {
                 thread_id: thread_id.to_owned(),
-                mode,
                 pixels: Pixels::new(),
                 visible: Cell::new(false),
                 reduced: Cell::new(reduced),
-                dark: Cell::new(dark),
+                accent: Cell::new(rgb),
                 last_frame: Cell::new(now),
             });
             orb.draw(now);
@@ -131,19 +183,12 @@ mod tests {
     use crate::state::{AppState, FeedItem, FeedMessageRole};
     use rune::{Env, Runtime};
 
-    fn active(rt: &Runtime<AppState>) -> Option<ThinkingOrb> {
-        rt.state
-            .chat_ui
-            .working_orbs
-            .main
-            .active
-            .borrow()
-            .upgrade()
-            .map(|orb| orb.mode)
+    fn active(rt: &Runtime<AppState>) -> Option<Rc<Appearance>> {
+        rt.state.chat_ui.working_orbs.main.active.borrow().upgrade()
     }
 
     #[test]
-    fn one_orb_per_uninterrupted_appearance() {
+    fn one_dot_wave_per_uninterrupted_appearance_and_animates_smoothly() {
         let mut s = AppState::default();
         crate::scene_chat_demo(&mut s);
         s.desktop_settings.reduce_motion = false;
@@ -154,7 +199,6 @@ mod tests {
         let mut rt = Runtime::new(s, crate::root_view, (1100.0, 760.0), Env::new(false, 2.0));
         rt.frame(0.0);
         let first = active(&rt).unwrap();
-        assert!(OPTIONS.contains(&first));
         assert!(rt.presented("working-orb:th-demo").is_some());
         let push = |rt: &mut Runtime<AppState>, item| {
             rt.update(|s, tx| {
@@ -167,29 +211,22 @@ mod tests {
             rt.frame(1.0 / 60.0);
         };
         push(&mut rt, crate::demo_reasoning("r1", "Thinking", 2));
-        assert_eq!(active(&rt), Some(first), "placeholder to trace");
+        assert!(
+            Rc::ptr_eq(&active(&rt).unwrap(), &first),
+            "placeholder to trace"
+        );
         push(&mut rt, crate::demo_reasoning("r2", "Still thinking", 3));
-        assert_eq!(active(&rt), Some(first), "trace update");
-        let pixels = rt
-            .state
-            .chat_ui
-            .working_orbs
-            .main
-            .active
-            .borrow()
-            .upgrade()
-            .unwrap()
-            .pixels
-            .clone();
+        assert!(Rc::ptr_eq(&active(&rt).unwrap(), &first), "trace update");
+        let pixels = first.pixels.clone();
         let before = pixels.to_rgba().unwrap();
         for i in 1..=10 {
             rt.update_if(|s, tx| crate::poll_app(s, f64::from(i) / 60.0, tx));
             rt.frame(1.0 / 60.0);
         }
-        assert_eq!(active(&rt), Some(first));
+        assert!(Rc::ptr_eq(&active(&rt).unwrap(), &first));
         assert!(
             pixels.to_rgba().unwrap() != before,
-            "the live orb must animate"
+            "the live dot wave must animate"
         );
         rt.update(|s, _| s.desktop_settings.reduce_motion = true);
         rt.frame(1.0 / 60.0);
@@ -197,13 +234,13 @@ mod tests {
         rt.update_if(|s, tx| crate::poll_app(s, 0.5, tx));
         rt.frame(1.0 / 60.0);
         assert!(pixels.to_rgba().unwrap() == frozen);
-        assert_eq!(active(&rt), Some(first));
+        assert!(Rc::ptr_eq(&active(&rt).unwrap(), &first));
         let mut reply = crate::demo_text("a", FeedMessageRole::Assistant, "Here's an update", 4);
         if let FeedItem::Message { streaming, .. } = &mut reply {
             *streaming = true;
         }
         push(&mut rt, reply);
-        assert_eq!(active(&rt), None);
+        assert!(active(&rt).is_none());
         assert!(rt.presented("working-orb:th-demo").is_none());
         rt.update(|s, _| {
             let thread = s.thread_runtime_by_id.get_mut("th-demo").unwrap();
@@ -214,10 +251,11 @@ mod tests {
         });
         rt.frame(1.0 / 60.0);
         let second = active(&rt).unwrap();
-        assert_ne!(first, second);
-        assert!(OPTIONS.contains(&second));
-        rt.update(|s, _| s.thread_runtime_by_id.get_mut("th-demo").unwrap().streaming = false);
+        assert!(!Rc::ptr_eq(&first, &second));
+        rt.update(|s, _| {
+            s.thread_runtime_by_id.get_mut("th-demo").unwrap().streaming = false;
+        });
         rt.frame(1.0 / 60.0);
-        assert_eq!(active(&rt), None);
+        assert!(active(&rt).is_none());
     }
 }

@@ -768,13 +768,8 @@ async fn google_discovery_filters_normalizes_sorts_and_avoids_eap_default() {
                 "supportedGenerationMethods": ["generateContent"]
             },
             {
-                "name": "models/gemini-4-hydrogen-compaction-eap",
-                "displayName": "[Confidential] Gemini 4 Hydrogen Compaction EAP",
-                "supportedGenerationMethods": ["generateContent"]
-            },
-            {
-                "name": "models/gemini-4-flash-compaction-eap",
-                "displayName": "[Confidential] Gemini 4 Flash Compaction EAP",
+                "name": "models/gemini-example-compaction-eap",
+                "displayName": "[Confidential] Gemini Example Compaction EAP",
                 "supportedGenerationMethods": ["generateContent"]
             },
             {
@@ -933,6 +928,7 @@ async fn google_discovery_filters_normalizes_sorts_and_avoids_eap_default() {
             "gemini-nano-banana-2.1",
             "gemini-4-cobalt-m-eap",
             "gemini-4-helium-eap",
+            "gemini-example-compaction-eap",
         ],
         "expected curated -> models.dev (newest first) -> other non-EAP -> EAP"
     );
@@ -989,8 +985,8 @@ async fn google_discovery_filters_normalizes_sorts_and_avoids_eap_default() {
                     "description": "[Confidential] Gemini 4 Cobalt-M EAP"
                 },
                 {
-                    "id": "gemini-4-hydrogen-compaction-eap",
-                    "displayName": "[Confidential] Gemini 4 Hydrogen Compaction EAP"
+                    "id": "gemini-example-compaction-eap",
+                    "displayName": "[Confidential] Gemini Example Compaction EAP"
                 },
                 {
                     "id": "gemini-robotics-er-2-preview",
@@ -1039,6 +1035,7 @@ async fn google_discovery_filters_normalizes_sorts_and_avoids_eap_default() {
             "gemini-4-carbon",
             "gemini-4-cobalt-m-eap",
             "gemini-4-secret-preview",
+            "gemini-example-compaction-eap",
         ]
     );
     assert_eq!(snap_google.default_model, "gemini-4-neon");

@@ -506,6 +506,7 @@ Currently implemented `cowork/*` methods include:
   - `cowork/provider/customModel/delete`
   - `cowork/provider/model/setEnabled`
   - `cowork/provider/model/resetEnabled`
+  - `cowork/provider/model/setCompaction`
 - creation readiness
   - `cowork/creation/preflight`
 - runtime diagnostics
@@ -2584,6 +2585,8 @@ Cowork login or signing out of the client. Antigravity uses its [official ACP in
 
 Model entries may carry an optional `enabled` flag. When absent, the model is enabled. `"enabled": false` means the model should be hidden from model pickers, but an explicit selection of a disabled model is still honored at turn time — disabling is a visibility preference, not a hard block. Defaults: open-model aggregator providers (Together AI, NVIDIA, MiniMax, Baseten, Fireworks, Fire Pass, OpenCode) enable a curated cross-provider set — Nemotron 3 Ultra, MiniMax M3, GLM 5.2, Kimi K2.6, DeepSeek V4 Pro, and DeepSeek V4 Flash (matched by model ID, including provider-specific spellings such as `kimi-k2p6`) — falling back to the model registry when a catalog carries none of them. Other providers enable their registry models; user-added custom models, Codex app-server models, and Antigravity ACP models are always enabled by default. Everything else starts disabled. Clients change preferences with `cowork/provider/model/setEnabled` (params: `cwd?`, `provider`, `models: [{ "id": string, "enabled": boolean }, ...]`) and clear a provider's overrides with `cowork/provider/model/resetEnabled` (params: `cwd?`, `provider`); both return the updated `provider_catalog` event as `{ "event": ... }`. LM Studio is excluded — its model visibility is a client-side concern.
 
+For providers that support per-model server-side context compaction (`google`), clients can toggle a model's compaction mode with `cowork/provider/model/setCompaction` (params: `cwd?`, `provider`, `model`, `compaction: "disabled" | "auto"`), returning the updated `provider_catalog` event as `{ "event": ... }`. Compaction defaults to `"disabled"` (omitted from the catalog); models set to `"auto"` carry `runtimeOptions.compaction = "auto"` and send `context_management: { "compaction": "auto" }` on requests. `cowork/provider/model/resetEnabled` and provider logout also clear compaction overrides.
+
 ---
 
 ### provider_auth_methods
@@ -3586,7 +3589,7 @@ Message history response to `get_messages`.
 | `offset`    | `number`     | Start index of this slice               |
 | `limit`     | `number`     | Requested limit                         |
 
-**Visualization references in assistant text.** A model can place `[## visualization <id>]` outside code fences at the point where a figure belongs. The same ID can be used as the optional `visualization` string on a desktop `handoff` UI block. The built-in `visualize` tool returns the reference and, for models with image input, a PNG preview. The ID is the 64-character lowercase SHA-256 digest of the saved file. Resolve every format strictly inside the message's execution workspace and verify the digest before rendering.
+**Inline HTML renders and legacy visualization references.** New turns use the built-in `html_preview` and `html_render` tools. `html_render` persists bootstrapped, self-contained HTML under `~/.cowork/html-renders/<attachmentId>.html` (served over `GET /cowork/html-render/<attachmentId>` with `Content-Security-Policy: sandbox ...` and an optional per-render `renderToken` query parameter) and returns `{ htmlRender: { attachmentId, title, height, heights? }, message }` in the tool output; clients embed the render directly from that tool result without a prose marker. Legacy `[## visualization <id>]` markers (and the optional `visualization` field on desktop `handoff` UI blocks) remain readable for existing transcripts: the ID is the 64-character lowercase SHA-256 digest of the saved workspace-local file under `visualizations/<id>.{png,html,json}` and must be verified strictly inside the message's execution workspace before rendering.
 
 - The `html` input accepts a self-contained SVG and saves a static `visualizations/<id>.png`. Its preview is the saved file.
 - The `chart` input accepts a title, `bar` or `line` kind, category labels, named numeric series, and an optional unit and target. It saves a portable `visualizations/<id>.html` with a separate PNG preview for the model. Native clients read and validate the JSON payload in the `cowork-chart` data element and draw their own interactive controls.

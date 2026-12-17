@@ -141,8 +141,47 @@ async fn handle_any_request(
         }
     };
 
-    apply_cors_headers(resp.headers_mut(), &req_headers);
+    if !pathname.starts_with(cowork_protocol::html_render::HTML_RENDER_ROUTE_PREFIX) {
+        apply_cors_headers(resp.headers_mut(), &req_headers);
+    }
     resp
+}
+
+fn handle_html_render_get(
+    state: &AppState,
+    attachment_id: &str,
+    query: Option<&str>,
+) -> Response<Body> {
+    if !cowork_protocol::html_render::is_valid_attachment_id(attachment_id) {
+        return plain_text(StatusCode::BAD_REQUEST, "Invalid HTML render ID");
+    }
+    let cowork_home =
+        cowork_config::get_ai_coworker_paths(Some(&state.runtime.homedir), &state.runtime.env)
+            .root_dir;
+    let Ok(Some(mut bytes)) = cowork_tools::read_html_render_file(&cowork_home, attachment_id)
+    else {
+        return plain_text(StatusCode::NOT_FOUND, "HTML render not found");
+    };
+    let is_fullscreen = query.is_some_and(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .any(|(k, _)| k == cowork_protocol::html_render::HTML_RENDER_FULLSCREEN_PARAM)
+    });
+    if is_fullscreen {
+        bytes.extend_from_slice(cowork_protocol::html_render::escape_script_tag().as_bytes());
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "sandbox allow-scripts allow-forms allow-popups allow-downloads; frame-ancestors 'self'",
+        )
+        .header("Cross-Origin-Resource-Policy", "same-origin")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .body(Body::from(bytes))
+        .unwrap()
 }
 
 /// Desktop JSON control body limit (4 MiB) for state/workspace routes; avoids buffering 140 MiB.
@@ -242,6 +281,13 @@ async fn dispatch_http_or_ws(
             &state.runtime.working_directory,
             state.runtime.desktop_service.as_deref(),
         );
+    }
+
+    if method == Method::GET
+        && let Some(attachment_id) =
+            pathname.strip_prefix(cowork_protocol::html_render::HTML_RENDER_ROUTE_PREFIX)
+    {
+        return handle_html_render_get(state, attachment_id, query);
     }
 
     if pathname.starts_with("/cowork/fs/") {

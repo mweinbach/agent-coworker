@@ -330,7 +330,7 @@ fn srgb_unit_to_linear(channel: f32) -> f32 {
     }
 }
 
-fn linear_to_srgb_channel(linear: f32) -> f32 {
+pub(crate) fn linear_to_srgb_channel(linear: f32) -> f32 {
     let c = linear.clamp(0.0, 1.0);
     if c <= 0.003_130_8 {
         c * 12.92

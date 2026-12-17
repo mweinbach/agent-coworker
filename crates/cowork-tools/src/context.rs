@@ -274,6 +274,52 @@ pub struct ToolExecutionContext {
     /// Runs MCP `sampling/createMessage` requests on the session's model (after the user approves
     /// each one); `None` where the session has no model connection to lend.
     pub mcp_sampler: Option<Arc<dyn McpSampler>>,
+    /// Renders inline HTML offscreen for `html_preview` screenshots and responsive height
+    /// measurements on `html_render`.
+    pub html_preview_bridge: Option<Arc<dyn HtmlPreviewBridge>>,
+}
+
+/// Request passed to [`HtmlPreviewBridge::preview`].
+#[derive(Debug, Clone)]
+pub struct HtmlPreviewRequest {
+    pub html: String,
+    pub width: u32,
+    pub appearance: Option<String>,
+    pub measure_widths: Vec<u32>,
+}
+
+/// Console log or uncaught error captured during an HTML preview render.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlPreviewConsoleMessage {
+    pub level: String,
+    pub text: String,
+}
+
+/// Result returned by [`HtmlPreviewBridge::preview`].
+#[derive(Debug, Clone)]
+pub struct HtmlPreviewResponse {
+    pub width: u32,
+    pub content_height: u32,
+    pub captured_height: u32,
+    pub console_messages: Vec<HtmlPreviewConsoleMessage>,
+    pub missing_images: Vec<String>,
+    pub screenshot_png: Vec<u8>,
+    pub screenshot_width: u32,
+    pub screenshot_height: u32,
+    pub heights: Vec<[u32; 2]>,
+}
+
+/// Host-supplied offscreen HTML previewer (e.g. macOS `WKWebView` helper subprocess).
+#[async_trait]
+pub trait HtmlPreviewBridge: Send + Sync {
+    async fn preview(&self, req: HtmlPreviewRequest) -> Result<HtmlPreviewResponse, String>;
+
+    /// Best-effort responsive height measurement across `widths` when publishing `html_render`.
+    async fn measure_heights(&self, html: String, widths: Vec<u32>) -> Vec<[u32; 2]> {
+        let _ = (html, widths);
+        Vec::new()
+    }
 }
 
 /// One MCP sampling request (`sampling/createMessage`) in provider-neutral form.
@@ -389,6 +435,7 @@ impl ToolExecutionContext {
             cancel_rx: None,
             dns_override_for_tests: None,
             mcp_sampler: None,
+            html_preview_bridge: None,
         }
     }
 
@@ -1226,6 +1273,29 @@ pub fn assert_write_path_allowed(path: &Path, ctx: &ToolExecutionContext) -> Too
     assert_write_path_allowed_with(path, ctx, &canonicalize_with_missing_tail)
 }
 
+/// Authorizes writes for the `visualize` tool. Matches [`assert_write_path_allowed`], except
+/// that in a Quick chat whose working directory is a direct child of `<cowork_home>/chats/`,
+/// the session's own `visualizations/` directory is allowed while every other path under
+/// `cowork_home` (credentials, config, DBs, sibling chats) stays blocked.
+pub(crate) fn assert_visualization_write_path_allowed(
+    path: &Path,
+    ctx: &ToolExecutionContext,
+) -> ToolResult<PathBuf> {
+    assert_write_path_allowed_impl(path, ctx, &canonicalize_with_missing_tail, false, true)
+}
+
+fn is_in_current_one_off_chat_visualizations(resolved: &Path, ctx: &ToolExecutionContext) -> bool {
+    let chats_root = canonicalize_with_missing_tail(&ctx.cowork_home.join("chats"));
+    let ws = canonicalize_with_missing_tail(&ctx.working_directory);
+    let Some(parent) = ws.parent() else {
+        return false;
+    };
+    if parent != chats_root || ws == chats_root {
+        return false;
+    }
+    is_within(resolved, &ws.join("visualizations"))
+}
+
 /// TS `assertCanSpill` (`src/runtime/pi/tools.ts`): authorizes a harness tool-output overflow
 /// spill to `path`. Read-only / no-project-write turns are refused outright; otherwise the
 /// concrete path must pass the same write gate as the `write`/`edit` tools (writable roots and
@@ -1250,7 +1320,7 @@ pub fn assert_spill_path_allowed(path: &Path, ctx: &ToolExecutionContext) -> Too
         )));
     }
     let resolved =
-        assert_write_path_allowed_impl(path, ctx, &canonicalize_with_missing_tail, true)?;
+        assert_write_path_allowed_impl(path, ctx, &canonicalize_with_missing_tail, true, false)?;
     assert_read_path_allowed(path, ctx)?;
     Ok(resolved)
 }
@@ -1262,7 +1332,7 @@ fn assert_write_path_allowed_with(
     ctx: &ToolExecutionContext,
     canonicalize: &dyn Fn(&Path) -> PathBuf,
 ) -> ToolResult<PathBuf> {
-    assert_write_path_allowed_impl(path, ctx, canonicalize, false)
+    assert_write_path_allowed_impl(path, ctx, canonicalize, false, false)
 }
 
 fn assert_write_path_allowed_impl(
@@ -1270,6 +1340,7 @@ fn assert_write_path_allowed_impl(
     ctx: &ToolExecutionContext,
     canonicalize: &dyn Fn(&Path) -> PathBuf,
     allow_harness_scratchpad: bool,
+    allow_one_off_visualization: bool,
 ) -> ToolResult<PathBuf> {
     // 1. Purely lexical checks (no filesystem access for the target).
     let lexical = normalize_lexical_path(path);
@@ -1339,7 +1410,9 @@ fn assert_write_path_allowed_impl(
             resolved.display()
         )));
     }
-    if is_within(&resolved, &ctx.cowork_home) {
+    let in_one_off_visualizations =
+        allow_one_off_visualization && is_in_current_one_off_chat_visualizations(&resolved, ctx);
+    if is_within(&resolved, &ctx.cowork_home) && !in_one_off_visualizations {
         return Err(ToolError::PathDenied(format!(
             "Write access to protected Cowork state directory is blocked: {}",
             resolved.display()

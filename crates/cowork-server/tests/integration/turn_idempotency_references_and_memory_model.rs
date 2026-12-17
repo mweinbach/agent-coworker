@@ -329,7 +329,12 @@ async fn start_turn(ws: &mut WsStream, id: &str, params: Value, notifs: &mut Vec
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn first_turn_broadcasts_a_short_title_then_persists_the_model_title() {
     let env = Env::new(vec![(0, chat_sse_text("The report is ready"))]).await;
-    let server = start_server(env.options()).await.unwrap();
+    let mut opts = env.options();
+    opts.env.insert(
+        cowork_server::apple_title::APPLE_FOUNDATION_TITLES_ENV.to_owned(),
+        "0".to_owned(),
+    );
+    let server = start_server(opts).await.unwrap();
     let mut ws = connect(server.ws_url()).await;
     let thread_id = start_thread(&mut ws, &env.workspace).await;
     let mut notifs = Vec::new();
@@ -394,6 +399,63 @@ async fn first_turn_broadcasts_a_short_title_then_persists_the_model_title() {
     assert_eq!(renamed["title"], "My notes");
     assert_eq!(renamed["titleSource"], "manual");
     assert!(renamed["titleModel"].is_null());
+    drop(ws);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_turn_uses_on_device_apple_foundation_model_when_available() {
+    if cowork_server::apple_title::availability()
+        != cowork_server::apple_title::AppleFoundationAvailability::Available
+    {
+        return;
+    }
+    let env = Env::new(vec![(0, chat_sse_text("Done"))]).await;
+    let server = start_server(env.options()).await.unwrap();
+    let mut ws = connect(server.ws_url()).await;
+    let thread_id = start_thread(&mut ws, &env.workspace).await;
+    let mut notifs = Vec::new();
+    let res = start_turn(
+        &mut ws,
+        "first-apple",
+        json!({
+            "threadId": thread_id,
+            "input": "Fix parse_thread_id in the SDK so it stops panicking on empty strings"
+        }),
+        &mut notifs,
+    )
+    .await;
+    let turn = res["result"]["turn"]["id"].as_str().unwrap();
+    await_turn_completed(&mut ws, turn, &mut notifs).await;
+
+    let is_title = |event: &Value| {
+        event["method"] == "cowork/session/info" && event["params"]["sessionId"] == thread_id
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !notifs
+            .iter()
+            .any(|e| is_title(e) && e["params"]["titleSource"] == "model")
+        {
+            if let WsMessage::Text(txt) = ws.next().await.unwrap().unwrap() {
+                notifs.push(serde_json::from_str(&txt).unwrap());
+            }
+        }
+    })
+    .await
+    .expect("missing Apple Foundation Models title upgrade");
+
+    let model_title = notifs
+        .iter()
+        .filter(|e| is_title(e))
+        .map(|e| &e["params"])
+        .find(|p| p["titleSource"] == "model")
+        .expect("model title event");
+    assert_eq!(
+        model_title["titleModel"],
+        cowork_server::apple_title::APPLE_FOUNDATION_TITLE_MODEL
+    );
+    let title = model_title["title"].as_str().unwrap();
+    assert!(!title.is_empty() && title.chars().count() <= 60, "{title}");
     drop(ws);
     server.shutdown().await;
 }

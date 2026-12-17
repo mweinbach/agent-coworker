@@ -427,6 +427,10 @@ fn fold_one_turn(
         out.push(ChatRenderItem::WorkHeader(work));
         if open {
             out.extend(turn);
+        } else {
+            out.extend(turn.into_iter().filter(|item| {
+                matches!(item, ChatRenderItem::Row(i) if html_render_ref(&feed[*i]).is_some())
+            }));
         }
         return;
     }
@@ -454,10 +458,20 @@ fn fold_one_turn(
     out.push(ChatRenderItem::WorkHeader(work));
     let mut turn = turn;
     let tail = turn.split_off(answer);
+    let mut visible_renders = Vec::new();
+    let mut folded = Vec::with_capacity(turn.len());
+    for item in turn {
+        if matches!(item, ChatRenderItem::Row(i) if html_render_ref(&feed[i]).is_some()) {
+            visible_renders.push(item);
+        } else {
+            folded.push(item);
+        }
+    }
     if open {
-        out.extend(turn);
+        out.extend(folded);
     }
     out.push(divider);
+    out.extend(visible_renders);
     out.extend(tail);
 }
 
@@ -550,8 +564,28 @@ pub(super) fn item_is_streaming(item: &FeedItem) -> bool {
     }
 }
 
+/// Extracts a validated inline HTML render reference from a completed `html_render` tool item.
+pub(super) fn html_render_ref(
+    item: &FeedItem,
+) -> Option<cowork_protocol::html_render::HtmlRenderRef> {
+    let FeedItem::Tool {
+        tool_name,
+        status: ToolRunStatus::Completed,
+        output,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    cowork_protocol::html_render::extract_html_render_ref(tool_name, output.as_ref())
+}
+
 fn is_activity(item: &FeedItem) -> bool {
-    matches!(item, FeedItem::Reasoning { .. } | FeedItem::Tool { .. })
+    match item {
+        FeedItem::Reasoning { .. } => true,
+        FeedItem::Tool { .. } => html_render_ref(item).is_none(),
+        _ => false,
+    }
 }
 
 fn chat_runs<'a>(
@@ -739,6 +773,12 @@ pub fn humanize_tool_name(name: &str) -> String {
         "todowrite" | "todo_write" => return "Plan checklist".to_string(),
         "spawnagent" | "spawn_agent" => return "Subagent".to_string(),
         "waitforagent" | "wait_for_agent" => return "Wait for subagent".to_string(),
+        _ if cowork_protocol::html_render::is_html_render_tool_name(name) => {
+            return "Render HTML".to_string();
+        }
+        _ if cowork_protocol::html_render::is_html_preview_tool_name(name) => {
+            return "Preview HTML".to_string();
+        }
         _ => {}
     }
     let compact = name
@@ -833,7 +873,7 @@ fn value_as_string(v: &Value) -> String {
 
 /// What a tool call acts on, in full (a command, path, query or target), or empty when its
 /// input names nothing. The view elides it for the available width.
-fn tool_subject(tool_name: &str, input: &Value) -> String {
+pub(super) fn tool_subject(tool_name: &str, input: &Value) -> String {
     let lower = tool_name.to_ascii_lowercase();
     match lower.as_str() {
         "bash" | "commandexecution" | "command_execution" => {
@@ -909,6 +949,13 @@ fn tool_subject(tool_name: &str, input: &Value) -> String {
         "visualize" => json_str(input, &["title"])
             .map(str::to_string)
             .unwrap_or_default(),
+        _ if cowork_protocol::html_render::is_html_render_tool_name(tool_name)
+            || cowork_protocol::html_render::is_html_preview_tool_name(tool_name) =>
+        {
+            json_str(input, &["title", "path"])
+                .map(str::to_string)
+                .unwrap_or_default()
+        }
         _ => json_str(
             input,
             &["path", "file_path", "url", "query", "command", "question"],
@@ -970,7 +1017,13 @@ pub fn step_kind(tool_name: &str) -> StepKind {
         "todowrite" | "todo_write" | "update_plan" | "updateplan" => StepKind::Plan,
         "spawnagent" | "spawn_agent" => StepKind::Subagent,
         "waitforagent" | "wait_for_agent" => StepKind::WaitAgent,
-        "toolsearch" | "tool_search" | "codemode" | "code_mode" | "visualize" => StepKind::Other,
+        "toolsearch" | "tool_search" | "codemode" | "code_mode" | "visualize" | "html_render"
+        | "html_preview" => StepKind::Other,
+        _ if cowork_protocol::html_render::is_html_render_tool_name(tool_name)
+            || cowork_protocol::html_render::is_html_preview_tool_name(tool_name) =>
+        {
+            StepKind::Other
+        }
         _ if lower.starts_with("native") || has("mcp") => StepKind::Other,
         _ if has("todo") || has("plan") => StepKind::Plan,
         _ if has("agent") && has("wait") => StepKind::WaitAgent,
@@ -1357,6 +1410,16 @@ pub fn tool_code_preview<'a>(tool_name: &str, input: &'a Value) -> Option<ToolCo
                 label: "JavaScript",
                 lang: "javascript",
                 code: Cow::Borrowed(code),
+            })
+        }
+        _ if cowork_protocol::html_render::is_html_render_tool_name(tool_name)
+            || cowork_protocol::html_render::is_html_preview_tool_name(tool_name) =>
+        {
+            let html = json_str(input, &["html"])?;
+            Some(ToolCodePreview {
+                label: "HTML",
+                lang: "html",
+                code: Cow::Borrowed(html),
             })
         }
         "visualize" => {
@@ -2858,6 +2921,235 @@ pub fn display_domain(site_url: &str) -> String {
         return host.strip_prefix("www.").unwrap_or(host).to_string();
     }
     site_url.to_string()
+}
+
+/// Returns `true` when `site_url` is an opaque Google Search grounding redirect URL
+/// whose host (`vertexaisearch.cloud.google.com`) should not be shown to users.
+pub fn is_grounding_redirect_url(site_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(site_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("vertexaisearch.cloud.google.com")
+        && parsed.path().starts_with("/grounding-api-redirect/")
+}
+
+/// Class-level source category shown in the Sources sidebar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolSourceKind {
+    WebSearch,
+    Visualize,
+    Mcp { server: String },
+    Other,
+}
+
+/// Formats an MCP server slug (e.g. `google_calendar`, `gmail`) into a clean display label.
+fn humanize_mcp_server_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "MCP".to_string();
+    }
+    // Preserve caller-supplied mixed-case names (e.g. "GitHub", "GoogleDrive").
+    if trimmed.chars().any(|c| c.is_ascii_uppercase()) && !trimmed.contains('_') {
+        return trimmed.to_string();
+    }
+    trimmed
+        .split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.to_ascii_lowercase().as_str() {
+            "github" => "GitHub".to_string(),
+            "youtube" => "YouTube".to_string(),
+            "mcp" => "MCP".to_string(),
+            "api" => "API".to_string(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Classifies a tool call into one of the high-level source classes surfaced in the Sources sidebar:
+/// `Web Search`, `Visualize`, one entry per MCP server, or `Other` (hidden from Sources).
+pub fn classify_tool_source(tool_name: &str, input: &Value) -> ToolSourceKind {
+    let lower = tool_name.to_ascii_lowercase();
+    if lower == "nativemcpservertool" {
+        let raw_server = json_str(input, &["server_name", "serverName"]).unwrap_or("MCP");
+        return ToolSourceKind::Mcp {
+            server: humanize_mcp_server_name(raw_server),
+        };
+    }
+    if let Some(rest) = tool_name.strip_prefix("mcp__")
+        && let Some((server, tool)) = rest.split_once("__")
+        && !server.is_empty()
+        && !tool.is_empty()
+    {
+        return ToolSourceKind::Mcp {
+            server: humanize_mcp_server_name(server),
+        };
+    }
+    if lower == "visualize"
+        || cowork_protocol::html_render::is_html_render_tool_name(tool_name)
+        || cowork_protocol::html_render::is_html_preview_tool_name(tool_name)
+        || (matches!(lower.as_str(), "codemode" | "code_mode")
+            && json_str(input, &["code"]).is_some_and(|code| {
+                code.contains("tools.visualize(")
+                    || code.contains("tools.html_render(")
+                    || code.contains("tools.html_preview(")
+            }))
+    {
+        return ToolSourceKind::Visualize;
+    }
+    if matches!(
+        lower.as_str(),
+        "websearch"
+            | "web_search"
+            | "nativewebsearch"
+            | "webfetch"
+            | "web_fetch"
+            | "nativeurlcontext"
+            | "nativegooglemaps"
+    ) {
+        return ToolSourceKind::WebSearch;
+    }
+    ToolSourceKind::Other
+}
+
+/// Extracts structured external `http(s)` links (with optional titles) from a tool's output
+/// and fetch-style input, capped to keep large payloads fast.
+pub fn extract_tool_urls(output: Option<&Value>, input: &Value) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    const MAX_LINKS: usize = 30;
+
+    let mut push = |url: &str, title: Option<&str>| {
+        if out.len() >= MAX_LINKS {
+            return;
+        }
+        let trimmed = url.trim();
+        let is_http = trimmed.starts_with("https://") || trimmed.starts_with("http://");
+        if !is_http || !seen.insert(trimmed.to_string()) {
+            return;
+        }
+        let clean_title = title
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        out.push((trimmed.to_string(), clean_title));
+    };
+
+    if let Some(url) = json_str(input, &["url"]) {
+        push(url, json_str(input, &["title"]));
+    }
+
+    fn walk(value: &Value, depth: usize, push: &mut impl FnMut(&str, Option<&str>)) {
+        if depth > 6 {
+            return;
+        }
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, depth + 1, push);
+                }
+            }
+            Value::Object(map) => {
+                let url = ["url", "uri", "sourceUrl", "source_url", "href"]
+                    .iter()
+                    .find_map(|k| map.get(*k).and_then(Value::as_str));
+                if let Some(u) = url {
+                    let title = ["title", "name", "label"]
+                        .iter()
+                        .find_map(|k| map.get(*k).and_then(Value::as_str));
+                    push(u, title);
+                }
+                for v in map.values() {
+                    if matches!(v, Value::Object(_) | Value::Array(_)) {
+                        walk(v, depth + 1, push);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(out_val) = output {
+        walk(out_val, 0, &mut push);
+    }
+    out
+}
+
+/// Human-friendly display labels computed for a citation source row or popover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceDisplay {
+    pub primary: String,
+    pub secondary: Option<String>,
+    pub is_redirect: bool,
+    pub tooltip: String,
+}
+
+fn normalize_domain_label(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    trimmed
+        .strip_prefix("www.")
+        .or_else(|| trimmed.strip_prefix("WWW."))
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+/// Formats a citation source for display, hiding opaque Google grounding redirect hosts
+/// and avoiding redundant `domain` / `title` duplication.
+pub fn format_source_display(
+    site_url: &str,
+    title: Option<&str>,
+    domain: Option<&str>,
+) -> SourceDisplay {
+    let trimmed_url = site_url.trim();
+    let is_redirect = is_grounding_redirect_url(trimmed_url);
+    let clean_title = title.map(str::trim).filter(|s| !s.is_empty());
+    let clean_domain = domain
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("vertexaisearch.cloud.google.com"));
+
+    if is_redirect {
+        let primary = clean_title
+            .or(clean_domain)
+            .unwrap_or("Google Search source")
+            .to_string();
+        let secondary = clean_domain
+            .filter(|d| normalize_domain_label(d) != normalize_domain_label(&primary))
+            .map(str::to_string);
+        let tooltip = format!("Open {primary} (via Google Search)");
+        return SourceDisplay {
+            primary,
+            secondary,
+            is_redirect: true,
+            tooltip,
+        };
+    }
+
+    let host = clean_domain
+        .map(|d| d.strip_prefix("www.").unwrap_or(d).to_string())
+        .unwrap_or_else(|| display_domain(trimmed_url));
+
+    let (primary, secondary) = match clean_title {
+        Some(t) if normalize_domain_label(t) != normalize_domain_label(&host) => {
+            (t.to_string(), Some(host))
+        }
+        _ => (host, None),
+    };
+
+    SourceDisplay {
+        primary,
+        secondary,
+        is_redirect: false,
+        tooltip: trimmed_url.to_string(),
+    }
 }
 
 /// Derives whether the active workspace runtime has an active WebSocket reconnect banner.

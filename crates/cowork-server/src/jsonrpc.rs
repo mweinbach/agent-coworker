@@ -19,14 +19,14 @@ use cowork_protocol::{
     ProviderCodexAppServerUpdateParams, ProviderCustomModelAddParams,
     ProviderCustomModelDeleteParams, ProviderLmStudioLocalStartParams,
     ProviderLmStudioLocalStatusParams, ProviderModelResetEnabledParams,
-    ProviderModelSetEnabledParams, ProviderRuntimeStatusParams, ProviderRuntimeUpdateParams,
-    ProviderStatusRefreshParams, RuntimeDiagnosticsReadParams, RuntimeLibreOfficeCheckParams,
-    ServerInfo, SessionConfigSetParams, SessionDefaultsApplyParams, SessionDeleteParams,
-    SessionFileUploadParams, SessionHarnessContextGetParams, SessionHarnessContextSetParams,
-    SessionModelSetParams, SessionStateReadParams, SessionTitleSetParams,
-    SessionUsageBudgetSetParams, ThreadArchivedSetParams, ThreadForkParams, ThreadHydrateParams,
-    ThreadListParams, ThreadPinnedSetParams, ThreadProjectSetParams, ThreadReadParams,
-    ThreadResumeParams, ThreadSectionDeleteParams, ThreadSectionSetParams,
+    ProviderModelSetCompactionParams, ProviderModelSetEnabledParams, ProviderRuntimeStatusParams,
+    ProviderRuntimeUpdateParams, ProviderStatusRefreshParams, RuntimeDiagnosticsReadParams,
+    RuntimeLibreOfficeCheckParams, ServerInfo, SessionConfigSetParams, SessionDefaultsApplyParams,
+    SessionDeleteParams, SessionFileUploadParams, SessionHarnessContextGetParams,
+    SessionHarnessContextSetParams, SessionModelSetParams, SessionStateReadParams,
+    SessionTitleSetParams, SessionUsageBudgetSetParams, ThreadArchivedSetParams, ThreadForkParams,
+    ThreadHydrateParams, ThreadListParams, ThreadPinnedSetParams, ThreadProjectSetParams,
+    ThreadReadParams, ThreadResumeParams, ThreadSectionDeleteParams, ThreadSectionSetParams,
     ThreadSectionUpsertParams, ThreadStartParams, ThreadUnreadSetParams, ThreadUnsubscribeParams,
     TransportDescriptor, TurnInterruptParams, TurnStartParams, TurnSteerParams,
     WorkspaceBootstrapParams, WorkspaceListParams, WorkspaceSwitchParams, error_codes,
@@ -1143,6 +1143,12 @@ async fn route_ready_request(
             let p: ProviderModelResetEnabledParams =
                 parse_params_required(method, req.params.as_ref())?;
             runtime.handle_provider_model_reset_enabled(&p).await
+        }
+
+        "cowork/provider/model/setCompaction" => {
+            let p: ProviderModelSetCompactionParams =
+                parse_params_required(method, req.params.as_ref())?;
+            runtime.handle_provider_model_set_compaction(&p).await
         }
 
         "cowork/connectors/openai-native/list" => {

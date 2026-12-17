@@ -747,6 +747,157 @@ async fn serves_all_17_provider_rpc_routes_and_3_openai_native_connector_routes(
         Some(default_openai.as_str())
     );
 
+    // 11b. model/setCompaction (Google only; preserves `enabled`, cleared by resetEnabled)
+    let set_comp_auto = ws_rpc(
+        &mut ws,
+        "r11b-auto",
+        "cowork/provider/model/setCompaction",
+        json!({
+            "cwd": cwd,
+            "provider": "google",
+            "model": "gemini-3.1-pro-preview",
+            "compaction": "auto"
+        }),
+    )
+    .await;
+    let google_after_auto = set_comp_auto["result"]["event"]["all"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "google")
+        .unwrap();
+    let model_after_auto = google_after_auto["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "gemini-3.1-pro-preview")
+        .unwrap();
+    assert_eq!(model_after_auto["runtimeOptions"]["compaction"], "auto");
+    assert!(model_after_auto.get("enabled").is_none());
+
+    // Toggling enabled preserves compaction.
+    let toggle_google = ws_rpc(
+        &mut ws,
+        "r11b-toggle",
+        "cowork/provider/model/setEnabled",
+        json!({
+            "cwd": cwd,
+            "provider": "google",
+            "models": [{ "id": "gemini-3.1-pro-preview", "enabled": false }]
+        }),
+    )
+    .await;
+    let model_after_toggle = toggle_google["result"]["event"]["all"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "google")
+        .unwrap()["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "gemini-3.1-pro-preview")
+        .unwrap();
+    assert_eq!(model_after_toggle["enabled"], false);
+    assert_eq!(model_after_toggle["runtimeOptions"]["compaction"], "auto");
+
+    // Disabling compaction omits it while preserving enabled=false.
+    let set_comp_off = ws_rpc(
+        &mut ws,
+        "r11b-off",
+        "cowork/provider/model/setCompaction",
+        json!({
+            "cwd": cwd,
+            "provider": "google",
+            "model": "gemini-3.1-pro-preview",
+            "compaction": "disabled"
+        }),
+    )
+    .await;
+    let model_after_off = set_comp_off["result"]["event"]["all"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "google")
+        .unwrap()["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "gemini-3.1-pro-preview")
+        .unwrap();
+    assert_eq!(model_after_off["enabled"], false);
+    assert!(
+        model_after_off
+            .pointer("/runtimeOptions/compaction")
+            .is_none()
+    );
+
+    // Unsupported provider and blank model are rejected.
+    let set_comp_openai = ws_rpc(
+        &mut ws,
+        "r11b-openai",
+        "cowork/provider/model/setCompaction",
+        json!({
+            "cwd": cwd,
+            "provider": "openai",
+            "model": "gpt-5.4",
+            "compaction": "auto"
+        }),
+    )
+    .await;
+    assert_eq!(set_comp_openai["error"]["code"], -32600);
+
+    let set_comp_blank = ws_rpc(
+        &mut ws,
+        "r11b-blank",
+        "cowork/provider/model/setCompaction",
+        json!({
+            "cwd": cwd,
+            "provider": "google",
+            "model": "   ",
+            "compaction": "auto"
+        }),
+    )
+    .await;
+    assert_eq!(set_comp_blank["error"]["code"], -32602);
+
+    // resetEnabled clears compaction override as well.
+    let _ = ws_rpc(
+        &mut ws,
+        "r11b-auto2",
+        "cowork/provider/model/setCompaction",
+        json!({
+            "cwd": cwd,
+            "provider": "google",
+            "model": "gemini-3.1-pro-preview",
+            "compaction": "auto"
+        }),
+    )
+    .await;
+    let reset_google = ws_rpc(
+        &mut ws,
+        "r11b-reset",
+        "cowork/provider/model/resetEnabled",
+        json!({ "cwd": cwd, "provider": "google" }),
+    )
+    .await;
+    let model_after_reset = reset_google["result"]["event"]["all"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "google")
+        .unwrap()["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "gemini-3.1-pro-preview")
+        .unwrap();
+    assert!(
+        model_after_reset
+            .pointer("/runtimeOptions/compaction")
+            .is_none()
+    );
+    assert!(model_after_reset.get("enabled").is_none());
     // 12 & 13. codexAppServer/status & codexAppServer/update
     let codex_st = ws_rpc(
         &mut ws,

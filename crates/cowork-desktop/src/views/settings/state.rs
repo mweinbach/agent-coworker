@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rune::TextEdit;
+use rune::{PointerPress, TextEdit};
 use rune_kit::shell::PaneState;
 use rune_kit::{ShortcutRecorderState, TreeModel};
 use serde_json::Value;
@@ -80,6 +80,14 @@ impl ToolAccessTab {
     }
 }
 
+/// Open right-click context menu for a model row inside the Manage Models dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ManageModelContextMenu {
+    pub provider: String,
+    pub model_id: String,
+    pub point: PointerPress,
+}
+
 /// Active sub-tab on the Subagents page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SubagentsTab {
@@ -142,6 +150,7 @@ pub struct SettingsUiState {
     pub provider_new_dialog_open: bool,
     pub manage_models_provider_id: Option<String>,
     pub manage_models_for: Option<String>,
+    pub manage_models_context_menu: Option<ManageModelContextMenu>,
     pub provider_search_edit: TextEdit,
     pub models_search_edit: TextEdit,
     pub api_key_edit: TextEdit,
@@ -375,6 +384,7 @@ impl Default for SettingsUiState {
             provider_new_dialog_open: false,
             manage_models_provider_id: None,
             manage_models_for: None,
+            manage_models_context_menu: None,
             provider_search_edit: TextEdit::new(""),
             models_search_edit: TextEdit::new(""),
             api_key_edit: TextEdit::new(""),

@@ -193,6 +193,11 @@ pub struct ShellUiState {
     pub preview_maximized: bool,
     pub left_overlay_open: bool,
     pub right_overlay_open: bool,
+    pub side_tabs: Vec<super::side_tabs::SideTab>,
+    pub active_side_tab: Option<super::side_tabs::SideTab>,
+    pub side_tab_add_open: bool,
+    pub files_drop_hover: bool,
+    pub open_file_previews: HashMap<String, crate::state::FilePreviewState>,
     pub inline_toast_claims: HashMap<String, usize>,
     pub renaming_file_key: Option<(String, String)>,
     pub renaming_file_edit: TextEdit,
@@ -387,6 +392,11 @@ impl Default for ShellUiState {
             preview_maximized: false,
             left_overlay_open: false,
             right_overlay_open: false,
+            side_tabs: Vec::new(),
+            active_side_tab: None,
+            side_tab_add_open: false,
+            files_drop_hover: false,
+            open_file_previews: HashMap::new(),
             inline_toast_claims: HashMap::new(),
             renaming_file_key: None,
             renaming_file_edit: TextEdit::new(""),
@@ -901,6 +911,7 @@ fn has_blocking_overlay_or_focused_input(s: &AppState) -> bool {
         || s.chat_ui.landing_target_open
         || s.chat_ui.model_combobox.is_open()
         || s.chat_ui.model_picker_search.focused
+        || s.chat_ui.active_sources_drawer.is_some()
         || s.chat_ui.active_citation_popover.is_some()
         || s.chat_ui.active_mention_popover.is_some()
         || s.composer_edit.focused
@@ -1098,6 +1109,14 @@ pub fn handle_escape(s: &mut AppState) -> bool {
     if s.chat_ui.cancel_subagents_open {
         s.chat_ui.cancel_subagents_open = false;
         s.chat_ui.cancel_subagents_thread_id = None;
+        return true;
+    }
+    if s.shell_ui.side_tab_add_open {
+        s.shell_ui.side_tab_add_open = false;
+        return true;
+    }
+    if s.chat_ui.active_sources_drawer.is_some() {
+        super::side_tabs::close_side_tab(s, &super::side_tabs::SideTab::Sources);
         return true;
     }
     if s.chat_ui.active_citation_popover.is_some() {

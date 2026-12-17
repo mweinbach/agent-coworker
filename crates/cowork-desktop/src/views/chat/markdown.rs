@@ -33,7 +33,7 @@ use super::math::{
     render_inline_math_paragraph, render_streaming_math_block, split_inline_math_chunks,
     split_math_blocks,
 };
-use super::model::display_domain;
+use super::model::{display_domain, format_source_display};
 use super::state::CitationSource;
 use super::visualization::{self, Segment};
 
@@ -1813,9 +1813,17 @@ fn build_markdown_el(
                 && let Ok(idx) = rest.parse::<usize>()
                 && let Some(source) = citations_help.get(idx)
             {
-                return Some(match &source.title {
-                    Some(title) if !title.trim().is_empty() => format!("{title} — {}", source.url),
-                    _ => source.url.clone(),
+                let display = format_source_display(
+                    &source.url,
+                    source.title.as_deref(),
+                    source.domain.as_deref(),
+                );
+                return Some(if display.is_redirect {
+                    display.tooltip
+                } else if let Some(domain) = display.secondary {
+                    format!("{} — {domain}", display.primary)
+                } else {
+                    display.tooltip
                 });
             }
             dest.strip_prefix(WORKSPACE_FILE_SCHEME)
@@ -2163,124 +2171,63 @@ fn dispatch_link_action(
     }
 }
 
-/// Renders the expandable bottom `Sources` pill and horizontal strip of external citation cards.
-pub fn citation_sources_carousel(
+/// Renders the subtle hover-row `Sources` chip placed beside `Copy` to open the Sources sidebar.
+pub fn citation_sources_trigger(
     k: &Kit,
     t: &ThemeTokens,
-    sources: &[CitationSource],
-    message_key: &str,
+    count: usize,
+    anchor_key: String,
     expanded: bool,
-    on_toggle: impl Fn(&mut AppState, String) + 'static,
+    cached_favicons: Vec<(String, rune::Image)>,
+    on_toggle: impl Fn(&mut AppState) + 'static,
 ) -> Option<El> {
-    if sources.is_empty() {
+    if count == 0 {
         return None;
     }
 
-    let toggle_key = message_key.to_string();
-    let count = sources.len();
-    let label = if count == 1 {
-        "1 source".to_string()
+    let label = format!("Sources & Plugins · {count}");
+    let fg = if expanded { t.text_base } else { t.text_faint };
+    let rest_fill = if expanded {
+        t.pressed
     } else {
-        format!("{count} sources")
+        rune::Color::TRANSPARENT
     };
 
-    let trigger = Button::new(label)
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .icon(&icons::GLOBE)
-        .expanded(expanded)
-        .on_press(move |s: &mut AppState| on_toggle(s, toggle_key.clone()))
-        .build(k);
+    let mut chip = k.interactive_with(
+        row()
+            .key(anchor_key)
+            .items_center()
+            .gap(5.0)
+            .px(6.0)
+            .py(3.0)
+            .radius(crate::theme::layout::RADIUS_SM)
+            .fill(rest_fill)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .label(label.clone())
+            .help("Open sources & plugins in sidebar")
+            .on_press(on_toggle),
+        t.hover,
+        t.pressed,
+    );
 
-    let mut container = col()
-        .key(format!("{message_key}:sources"))
-        .w_full()
-        .gap(8.0)
-        .child(row().items_center().child(trigger));
-
-    if expanded {
-        let exit_fade = if k.motion.disclosure == rune::Spring::NONE {
-            crate::motion::REDUCED.effects.fast
-        } else {
-            crate::motion::EXPRESSIVE.effects.fast
-        };
-        let mut strip = row()
-            .key(format!("{message_key}:sources-strip"))
-            .w_full()
-            .flex_wrap()
-            .gap(8.0)
-            .transition(
-                if k.motion.disclosure == rune::Spring::NONE {
-                    rune::Transition::opacity()
-                } else {
-                    rune::Transition::offset(0.0, -4.0).combined(rune::Transition::opacity())
-                }
-                .springs(rune::SpringPair::new(k.motion.disclosure, exit_fade)),
-            );
-        for (idx, source) in sources.iter().enumerate() {
-            let domain = display_domain(&source.url);
-            let title_text = source
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .unwrap_or(&domain)
-                .to_string();
-            let open_url = source.url.clone();
-
-            let mut card = col()
-                .key(format!("{message_key}:src:{idx}"))
-                .w(212.0)
-                .gap(4.0)
-                .px(10.0)
-                .py(8.0)
-                .radius(crate::theme::layout::RADIUS_BASE)
-                .fill(t.card_bg)
-                .focusable(true)
-                .border(1.0, t.border_muted)
-                .help(source.url.clone());
-            card = k.interactive_with(card, t.elevated_bg, t.pressed);
-            if k.motion.control != rune::Spring::NONE {
-                card = card.press_scale(0.98).scale_motion(k.motion.control);
+    if cached_favicons.is_empty() {
+        chip = chip.child(icon(&icons::GLOBE, 12.0).color(fg));
+    } else {
+        let mut stack = row().items_center();
+        for (i, (domain, img)) in cached_favicons.into_iter().take(3).enumerate() {
+            let mut tile = super::favicons::favicon_tile(k, t, &domain, 14.0, Some(img))
+                .border(1.0, t.panel_bg);
+            if i > 0 {
+                tile = tile.ml(-4.0);
             }
-            if is_allowed_external_url(&open_url) {
-                card = card
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut AppState| {
-                        s.dispatch(Action::Shell(ShellAction::RequestExternalUrl(
-                            open_url.clone(),
-                        )));
-                    });
-            }
-            card = card
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .gap(6.0)
-                        .child(icon(&icons::GLOBE, 12.0).color(t.text_muted))
-                        .child(
-                            text(domain)
-                                .font(k.ty.small_medium)
-                                .color(t.text_muted)
-                                .truncate()
-                                .grow(1.0),
-                        )
-                        .child(icon(&icons::EXTERNAL_LINK, 11.0).color(t.text_faint)),
-                )
-                .child(
-                    text(title_text)
-                        .font(k.ty.text_xsmall)
-                        .color(t.text_base)
-                        .wrap()
-                        .max_lines(2),
-                );
-            strip = strip.child(card);
+            stack = stack.child(tile);
         }
-        container = container.child(strip);
+        chip = chip.child(stack);
     }
 
-    Some(container)
+    Some(chip.child(text(label).font(k.ty.small_medium).color(fg)))
 }
 
 #[cfg(test)]
@@ -2359,10 +2306,52 @@ mod tests {
     }
 
     #[test]
+    fn format_source_display_hides_grounding_redirect_host_and_dedupes_domains() {
+        let redirect = crate::views::chat::model::format_source_display(
+            "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQExampleToken",
+            Some("9to5google.com"),
+            None,
+        );
+        assert!(redirect.is_redirect);
+        assert_eq!(redirect.primary, "9to5google.com");
+        assert_eq!(redirect.secondary, None);
+        assert!(!redirect.tooltip.contains("vertexaisearch"));
+
+        let redirect_with_title = crate::views::chat::model::format_source_display(
+            "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQExampleToken",
+            Some("Gemini release notes"),
+            Some("9to5google.com"),
+        );
+        assert_eq!(redirect_with_title.primary, "Gemini release notes");
+        assert_eq!(
+            redirect_with_title.secondary.as_deref(),
+            Some("9to5google.com")
+        );
+
+        let titled = crate::views::chat::model::format_source_display(
+            "https://www.docs.rs/tokio",
+            Some("Tokio Docs"),
+            None,
+        );
+        assert!(!titled.is_redirect);
+        assert_eq!(titled.primary, "Tokio Docs");
+        assert_eq!(titled.secondary.as_deref(), Some("docs.rs"));
+
+        let bare = crate::views::chat::model::format_source_display(
+            "https://www.example.com/post",
+            Some("example.com"),
+            None,
+        );
+        assert_eq!(bare.primary, "example.com");
+        assert_eq!(bare.secondary, None);
+    }
+
+    #[test]
     fn normalize_citation_links_rewrites_matching_urls_outside_fences() {
         let citations = vec![CitationSource {
             url: "https://docs.example.com/guide".to_string(),
             title: Some("Example Guide".to_string()),
+            domain: None,
         }];
         let input = "See [docs](https://docs.example.com/guide).\n```md\n[code](https://docs.example.com/guide)\n```";
         let normalized = normalize_citation_links(input, &citations);

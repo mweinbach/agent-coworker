@@ -10,6 +10,7 @@ pub mod code_mode_prompt;
 pub mod code_mode_tool;
 pub mod context;
 pub mod fs_tools;
+pub mod html_render;
 pub mod interactive;
 pub mod mcp_host;
 pub mod mcp_tools;
@@ -20,6 +21,7 @@ pub mod search_tools;
 pub mod task_tools;
 pub mod text_codec;
 pub mod thread_tools;
+#[allow(dead_code)]
 mod visualize;
 pub mod web;
 pub mod workflow;
@@ -41,7 +43,8 @@ pub use code_mode_tool::{
 };
 pub use context::{
     ASK_SKIP_TOKEN, AgentControlBridge, ApprovalDecisionRequest, ApprovalHandler,
-    BeforeToolInvocationHook, BuiltinTool, CostTrackerBridge, DnsOverrideFn, McpSampler,
+    BeforeToolInvocationHook, BuiltinTool, CostTrackerBridge, DnsOverrideFn, HtmlPreviewBridge,
+    HtmlPreviewConsoleMessage, HtmlPreviewRequest, HtmlPreviewResponse, McpSampler,
     McpSamplingMessage, McpSamplingRequest, McpSamplingResponse, StructuredQuestionOption,
     StructuredUserQuestion, TaskToolBridge, ThreadControlBridge, TodosUpdatedCallback, ToolError,
     ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult, WorkflowProgressCallback,
@@ -51,6 +54,7 @@ pub use context::{
     resolve_tool_path,
 };
 pub use fs_tools::{EditTool, ReadTool, WriteTool};
+pub use html_render::{delete_session_html_renders, html_renders_dir, read_html_render_file};
 pub use interactive::{
     AskUserQuestionTool, DiscoveredSkill, ParsedSkillFrontmatter, SkillInterfaceMetadata,
     SkillScope, SkillTool, TodoWriteTool, confine_skill_dir, discover_skills,
@@ -113,12 +117,13 @@ pub use workflow::{
 pub use worktree::{CreatedWorktree, WorktreeCreateOptions, WorktreeService};
 
 /// Canonical built-in tool identifiers registered by the harness.
-pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 31] = [
+pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 32] = [
     "bash",
     "read",
     "write",
     "edit",
-    "visualize",
+    "html_render",
+    "html_preview",
     "glob",
     "grep",
     "webFetch",

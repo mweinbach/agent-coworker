@@ -9,6 +9,7 @@ pub mod menu_bar;
 pub mod onboarding;
 pub mod overlays;
 pub mod palette;
+pub mod side_tabs;
 pub mod sidebar;
 pub mod split_frame;
 pub mod state;
@@ -614,12 +615,25 @@ fn build_workspace_split_frame(
             None,
         )
     } else {
-        let primary = banners::build_primary_content(s, k, t, main_subview, canvas_active);
+        let preview_in_side_tab = !canvas_active
+            && !s.shell_ui.preview_maximized
+            && s.active_file_preview.as_ref().is_some_and(|p| {
+                s.shell_ui.side_tabs.iter().any(
+                    |tab| matches!(tab, side_tabs::SideTab::File { path, .. } if path == &p.path),
+                )
+            });
+        let primary = banners::build_primary_content(
+            s,
+            k,
+            t,
+            main_subview,
+            canvas_active || preview_in_side_tab,
+        );
         let right = if canvas_active {
             canvas_content
                 .or_else(|| (!right_is_overlay).then(|| el().key("inspector-collapsed-empty")))
         } else if need_right_content {
-            Some(context_sidebar::build_context_sidebar(s, k, t, layer))
+            Some(side_tabs::build_side_tabs_panel(s, k, t, layer))
         } else if !right_is_overlay {
             Some(el().key("inspector-collapsed-empty"))
         } else {
@@ -1833,7 +1847,8 @@ mod tests {
         rt.set_viewport((1280.0, 780.0), 1.5);
         rt.frame(0.016);
         assert!(rt.find("sidebar-pane").is_some());
-        assert!(rt.find("topbar-quick-chat").is_some());
+        assert!(rt.find("topbar-quick-chat").is_none());
+        assert!(rt.find("topbar-inspector-toggle").is_some());
         assert!(rt.find("menu-bar-strip").is_some());
 
         rt.set_viewport((840.0, 780.0), 1.5);
@@ -1879,7 +1894,7 @@ mod tests {
                 let available = width - leading - trailing;
                 let small = available < if platform == Linux { 425.0 } else { 380.0 };
                 assert_eq!(rt.find("topbar-actions").is_some(), small);
-                assert_eq!(rt.find("topbar-usage-chip").is_some(), !small);
+                assert!(rt.find("topbar-usage-chip").is_none());
                 assert_eq!(
                     rt.find("menu-bar-hamburger").is_some(),
                     platform == Linux && available >= 150.0,
@@ -1897,7 +1912,7 @@ mod tests {
             press_shell(&mut rt, "topbar-inspector-toggle");
             assert!(!rt.state.shell_ui.toolbar_popover_open);
             assert!(rt.state.shell_ui.right_overlay_open);
-            assert!(rt.presented("context-sidebar-close").unwrap().0[1] >= 38.0);
+            assert!(rt.presented("side-tabs-collapse").unwrap().0[1] >= 38.0);
             assert!(state::handle_escape(&mut rt.state));
             rt.invalidate();
             settle_shell(&mut rt);

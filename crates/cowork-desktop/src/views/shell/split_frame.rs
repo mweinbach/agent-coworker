@@ -87,10 +87,16 @@ impl ShellToolbar {
     /// inline menu strip, busy pill) tracks `anchor_key`'s live drawn trailing edge 1:1 at
     /// `TOOLBAR_EDGE_PAD` points away and clamps cleanly at `min_leading_x` beside the pinned
     /// sidebar toggle/nav cluster without lagging or colliding during collapse/expand animations.
-    fn build_anchored(self, min_leading_x: f32, anchor_key: &str) -> El {
+    fn build_anchored(
+        self,
+        min_leading_x: f32,
+        anchor_key: &str,
+        right_reserve_w: f32,
+        width_spring: Spring,
+    ) -> El {
         // `El::anchored_in` insets its boundary by 8 pt on every side (`MARGIN`), so offsetting
         // `toolbar-title-bounds` left by 8 pt puts `left_min` at `min_leading_x` and `right_max`
-        // 8 pt before the trailing controls.
+        // 8 pt before the right inspector / trailing controls.
         const ANCHOR_MARGIN: f32 = 8.0;
         let left_reserve = (min_leading_x - ANCHOR_MARGIN).max(0.0);
         let leading = row()
@@ -123,14 +129,15 @@ impl ShellToolbar {
                     .child(leading),
             );
 
-        row()
+        // Keep the trailing toggle pinned at the top-right window corner, while letting clicks
+        // pass directly through to the inspector's top tab bar whenever the right rail is open.
+        let mut bar = row()
             .key("toolbar")
             .role("toolbar")
             .pin(Some(0.0), Some(0.0), Some(0.0), None)
             .h(TOOLBAR_HEIGHT)
             .pr(TOOLBAR_EDGE_PAD)
             .center_y()
-            .window_drag()
             .child(
                 el().key("toolbar-cluster-reserve")
                     .w(left_reserve)
@@ -138,14 +145,24 @@ impl ShellToolbar {
                     .a11y_hidden()
                     .inert(),
             )
-            .child(title_bounds)
-            .child(
-                row()
-                    .key("trailing")
-                    .gap(4.0)
-                    .center_y()
-                    .children(self.trailing),
-            )
+            .child(title_bounds);
+        if right_reserve_w > 0.0 {
+            bar = bar.child(
+                el().key("toolbar-inspector-reserve")
+                    .w(right_reserve_w)
+                    .h_full()
+                    .motion(width_spring)
+                    .a11y_hidden()
+                    .inert(),
+            );
+        }
+        bar.child(
+            row()
+                .key("trailing")
+                .gap(4.0)
+                .center_y()
+                .children(self.trailing),
+        )
     }
 }
 
@@ -455,10 +472,25 @@ impl FullBleedSplit {
         };
 
         let vibrancy = self.sidebar_vibrancy;
-        let inspector_animating = self
+        let inspector_shown_w = self
             .inspector
             .as_ref()
-            .is_some_and(|insp| !insp.settled_closed || insp.state.is_open() || insp.dragging);
+            .map(|insp| {
+                if insp.dragging {
+                    insp.rubber_band_width
+                        .unwrap_or_else(|| insp.state.shown_width())
+                } else {
+                    insp.state.shown_width()
+                }
+            })
+            .unwrap_or(0.0);
+        // Reserve space inside the anchored toolbar for the open right inspector's tab bar so
+        // pointer clicks pass straight through to the tabs while keeping the trailing toggle pinned.
+        let toolbar_right_reserve = if inspector_shown_w > 0.0 {
+            (inspector_shown_w - TOOLBAR_EDGE_PAD - TOGGLE_SIDE - CLUSTER_GAP).max(0.0)
+        } else {
+            0.0
+        };
         let sidebar_el = self.sidebar.map(|sb| {
             build_pane_slot(
                 "sidebar-pane",
@@ -493,10 +525,12 @@ impl FullBleedSplit {
                     .h(TOOLBAR_HEIGHT)
                     .window_drag()
                     .a11y_hidden(),
-                Some(
-                    self.toolbar
-                        .build_anchored(min_title_x, "sidebar-toolbar-anchor"),
-                ),
+                Some(self.toolbar.build_anchored(
+                    min_title_x,
+                    "sidebar-toolbar-anchor",
+                    toolbar_right_reserve,
+                    width_spring,
+                )),
             )
         } else {
             (self.toolbar.build(toolbar_pl, width_spring), None)
@@ -514,21 +548,6 @@ impl FullBleedSplit {
             .motion(width_spring)
             .child(self.main.grow(1.0).min_h(0.0));
 
-        let mut below = row()
-            .key("main-row")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .motion(if inspector_animating {
-                width_spring
-            } else {
-                Spring::NONE
-            })
-            .child(main_pane);
-        if let Some(insp) = inspector_el {
-            below = below.child(insp);
-        }
-
         let main_column = col()
             .key("main-column")
             .grow(1.0)
@@ -537,12 +556,17 @@ impl FullBleedSplit {
             .fill(k.c.bg_base)
             .motion(width_spring)
             .child(main_toolbar_el)
-            .child(below);
+            .child(main_pane);
 
         // `split` always spans the full viewport; omit `width_spring` so OS window resizes never lag.
+        // Hoisting `inspector_el` into `split` lets its tab bar sit right inside the top titlebar row.
         let mut split = row().key("split").w_full().h_full();
         if let Some(sb) = sidebar_el {
             split = split.child(sb);
+        }
+        split = split.child(main_column);
+        if let Some(insp) = inspector_el {
+            split = split.child(insp);
         }
 
         // With a vibrant sidebar the window is transparent: leave the root unpainted so the
@@ -557,7 +581,7 @@ impl FullBleedSplit {
             .w_full()
             .h_full()
             .fill(root_fill)
-            .child(split.child(main_column));
+            .child(split);
         if let Some(toolbar) = shell_toolbar_el {
             root = root.child(toolbar);
         }

@@ -2502,7 +2502,9 @@ impl ServerRuntimeState {
                 .interrupt("Turn interrupted by user");
         }
 
-        // Phase 1 session title generation: synchronous heuristic title when still at default!
+        // Phase 1 session title generation: synchronous heuristic title when still at default,
+        // followed immediately by on-device Apple Foundation Models in parallel with the turn.
+        let mut apple_title_task: Option<tokio::task::JoinHandle<()>> = None;
         if title_source_initial == SessionTitleSource::Default && !extracted.text.trim().is_empty()
         {
             let heuristic = generate_heuristic_session_title(&extracted.text);
@@ -2536,6 +2538,82 @@ impl ServerRuntimeState {
                         params: Some(info_evt),
                     }),
                 );
+            }
+
+            if crate::apple_title::is_enabled(&self.env) {
+                let live_title = Arc::clone(&live_arc);
+                let rt_title = Arc::clone(self);
+                let tid_title = params.thread_id.clone();
+                let cid_title = connection_id.to_owned();
+                let query_title = extracted.text.clone();
+                apple_title_task = Some(tokio::spawn(async move {
+                    let cur_src = live_title.lock().title_source;
+                    if matches!(
+                        cur_src,
+                        SessionTitleSource::Manual | SessionTitleSource::Model
+                    ) {
+                        return;
+                    }
+                    match crate::apple_title::generate_title(&query_title).await {
+                        crate::apple_title::AppleTitleAttempt::Generated(new_title) => {
+                            let evt = {
+                                let mut l = live_title.lock();
+                                if matches!(
+                                    l.title_source,
+                                    SessionTitleSource::Manual | SessionTitleSource::Model
+                                ) {
+                                    return;
+                                }
+                                l.title = new_title;
+                                l.title_source = SessionTitleSource::Model;
+                                l.title_model = Some(
+                                    crate::apple_title::APPLE_FOUNDATION_TITLE_MODEL.to_owned(),
+                                );
+                                l.updated_at = chrono::Utc::now()
+                                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                                json!({
+                                    "type": "session_info",
+                                    "sessionId": l.id,
+                                    "title": l.title,
+                                    "titleSource": l.title_source,
+                                    "titleModel": l.title_model,
+                                    "createdAt": l.created_at,
+                                    "updatedAt": l.updated_at,
+                                    "provider": l.provider,
+                                    "model": l.model,
+                                })
+                            };
+                            if let Err(error) = rt_title
+                                .persist_live_session(&live_title, "session_info")
+                                .await
+                            {
+                                tracing::warn!(
+                                    %error,
+                                    "Could not save the Apple Foundation Models session title"
+                                );
+                                return;
+                            }
+                            rt_title.broadcast_to_thread(
+                                &tid_title,
+                                Some(&cid_title),
+                                &JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
+                                    method: "cowork/session/info".to_owned(),
+                                    params: Some(evt),
+                                }),
+                            );
+                        }
+                        crate::apple_title::AppleTitleAttempt::Unavailable => {
+                            tracing::debug!(
+                                "Apple Foundation Models title generation unavailable; will fall back to remote title model"
+                            );
+                        }
+                        crate::apple_title::AppleTitleAttempt::Failed => {
+                            tracing::debug!(
+                                "Apple Foundation Models title generation failed; will fall back to remote title model"
+                            );
+                        }
+                    }
+                }));
             }
         }
 
@@ -2830,6 +2908,9 @@ impl ServerRuntimeState {
                     provider_options: merged_provider_opts.clone(),
                 }
                 .lend(),
+                html_preview_bridge: Some(Arc::new(
+                    crate::html_preview::ServerHtmlPreviewBridge::new(),
+                )),
             };
 
             let initial_continuation = stored_provider_state
@@ -3210,11 +3291,18 @@ impl ServerRuntimeState {
                         let cid_title = conn_id.clone();
                         let t_model = title_model.to_owned();
                         tokio::spawn(async move {
+                            // Prefer the in-flight on-device Apple model over making a remote call.
+                            if let Some(handle) = apple_title_task {
+                                let _ = handle.await;
+                            }
                             let (cur_src, cur_title) = {
                                 let l = live_title.lock();
                                 (l.title_source, l.title.clone())
                             };
-                            if cur_src == SessionTitleSource::Manual {
+                            if matches!(
+                                cur_src,
+                                SessionTitleSource::Manual | SessionTitleSource::Model
+                            ) {
                                 return;
                             }
                             let title_transport: Arc<dyn ProviderTransport> = match provider {
@@ -3248,7 +3336,10 @@ impl ServerRuntimeState {
                             if new_src == SessionTitleSource::Model {
                                 let evt = {
                                     let mut l = live_title.lock();
-                                    if l.title_source == SessionTitleSource::Manual {
+                                    if matches!(
+                                        l.title_source,
+                                        SessionTitleSource::Manual | SessionTitleSource::Model
+                                    ) {
                                         return;
                                     }
                                     l.title = new_title;

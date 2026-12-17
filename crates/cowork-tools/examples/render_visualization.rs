@@ -19,16 +19,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ProviderName::Openai,
         "gpt-5.4",
     );
-    let args = Map::from_iter([(
-        "html".to_owned(),
-        Value::String(std::fs::read_to_string(input)?),
-    )]);
-    let result = create_builtin_tools(&ctx)["visualize"]
+    let args = Map::from_iter([
+        (
+            "html".to_owned(),
+            Value::String(std::fs::read_to_string(input)?),
+        ),
+        ("title".to_owned(), Value::String("Example".to_owned())),
+        ("height".to_owned(), Value::from(400)),
+    ]);
+    let result = create_builtin_tools(&ctx)["html_render"]
         .execute(args, &ctx)
         .await?;
-    println!(
-        "{}",
-        result.as_text().ok_or("missing visualization marker")?
-    );
+    println!("{}", result.to_json_value());
     Ok(())
 }

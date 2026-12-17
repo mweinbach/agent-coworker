@@ -23,6 +23,10 @@ fn main() -> anyhow::Result<()> {
             let code = cowork_sandbox::run_sandbox_exec_cli(args);
             std::process::exit(code);
         }
+        Some(ServerSubcommand::HtmlPreview) => {
+            let code = cowork_server::html_preview::run_html_preview_cli();
+            std::process::exit(code);
+        }
         Some(ServerSubcommand::ExportJsonRpcSchema { manifest }) => {
             use std::io::{self, Write};
             let mut stdout = io::stdout().lock();

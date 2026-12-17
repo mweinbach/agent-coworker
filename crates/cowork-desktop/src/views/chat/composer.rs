@@ -24,9 +24,7 @@ use crate::state::{
     draft_attachment_preview,
 };
 use crate::theme::{ThemeTokens, layout};
-use crate::views::base::{
-    self, EmptyState, MenuRow, Tone, ToolbarButton, Trailing, menu_section_label,
-};
+use crate::views::base::{self, EmptyState, Tone, ToolbarButton};
 use crate::ws::WsConnectionState;
 
 use super::attachments::{
@@ -1005,9 +1003,13 @@ fn quiet_trigger(s: &AppState, t: &ThemeTokens, key: &'static str, open: bool) -
         .frame_motion(rune::Anim::INSTANT)
 }
 
-const MODEL_POPOVER_WIDTH: f32 = 540.0;
-const MODEL_RAIL_WIDTH: f32 = 200.0;
-const MODEL_LIST_HEIGHT: f32 = 264.0;
+const MODEL_POPOVER_WIDTH: f32 = 576.0;
+const MODEL_RAIL_WIDTH: f32 = 188.0;
+const MODEL_LIST_HEIGHT: f32 = 308.0;
+const MODEL_PANE_PAD: f32 = 8.0;
+const MODEL_ROW_HEIGHT: f32 = 32.0;
+const MODEL_ROW_PX: f32 = 8.0;
+const MODEL_FOOTER_NOTE_HEIGHT: f32 = 42.0;
 const EFFORT_POPOVER_WIDTH: f32 = 280.0;
 
 fn picker_width(window_width: f32, preferred: f32) -> f32 {
@@ -1101,11 +1103,14 @@ fn provider_badge_tile(k: &Kit, t: &ThemeTokens, provider_id: &str, provider_nam
     };
     let (bg, fg) = match provider_id.trim().to_ascii_lowercase().as_str() {
         "google" => (Tone::Info.fill(k, t), Tone::Info.ink(t)),
-        "codex-cli" | "openai" => (Tone::Success.fill(k, t), Tone::Success.ink(t)),
+        "codex-cli" | "openai" | "nvidia" => (Tone::Success.fill(k, t), Tone::Success.ink(t)),
         "claude-sdk" | "claude-code" | "anthropic" => {
             (Tone::Accent.fill(k, t), Tone::Accent.ink(t))
         }
-        "antigravity-acp" => {
+        "minimax" | "bedrock" | "fireworks" | "firepass" => {
+            (Tone::Warning.fill(k, t), Tone::Warning.ink(t))
+        }
+        "antigravity-acp" | "together" => {
             let violet = if t.dark {
                 Color::srgb_u8(0xa5, 0xa4, 0xf3)
             } else {
@@ -1113,9 +1118,183 @@ fn provider_badge_tile(k: &Kit, t: &ThemeTokens, provider_id: &str, provider_nam
             };
             (k.alpha(violet, if t.dark { 0.20 } else { 0.12 }), violet)
         }
+        "lmstudio" | "opencode-go" | "opencode-zen" => {
+            let teal = if t.dark {
+                Color::srgb_u8(0x5e, 0xd4, 0xcb)
+            } else {
+                Color::srgb_u8(0x0f, 0x76, 0x6e)
+            };
+            (k.alpha(teal, if t.dark { 0.20 } else { 0.12 }), teal)
+        }
         _ => (t.fill_soft, t.text_muted),
     };
-    base::monogram_tile(t, layout::ROW_ICON, text(mono).font(font).color(fg)).fill(bg)
+    base::monogram_tile(t, layout::ROW_ICON, text(mono).font(font).color(fg))
+        .radius(5.0)
+        .fill(bg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_provider_rail_row(
+    k: &Kit,
+    t: &ThemeTokens,
+    name: String,
+    badge: El,
+    count: usize,
+    compact: bool,
+    selected: bool,
+    on_click: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let label_style = rune::TextStyle {
+        weight: if selected { 500.0 } else { 400.0 },
+        ..t.body
+    };
+    let count_style = t.caption.features("'tnum' 1");
+    let mut r = row()
+        .role("menuitem")
+        .label(name.clone())
+        .w_full()
+        .h(MODEL_ROW_HEIGHT)
+        .px(MODEL_ROW_PX)
+        .gap(8.0)
+        .center_y()
+        .radius(layout::RADIUS_MD)
+        .focusable(true);
+    if compact {
+        r = r.help(name.clone());
+    } else {
+        r = r.description(count.to_string()).child(badge.a11y_hidden());
+    }
+    r = r.child(
+        text(name)
+            .key("label")
+            .font(label_style)
+            .color(t.text_base)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate()
+            .a11y_hidden(),
+    );
+    if !compact {
+        r = r.child(
+            text(count.to_string())
+                .key("detail")
+                .font(count_style)
+                .color(if selected { t.text_muted } else { t.text_faint })
+                .shrink()
+                .a11y_hidden(),
+        );
+    }
+    if selected {
+        r = r
+            .fill(if t.dark {
+                k.alpha(Color::WHITE, 0.09)
+            } else {
+                t.popover_bg
+            })
+            .border(
+                1.0,
+                if t.dark {
+                    k.alpha(Color::WHITE, 0.06)
+                } else {
+                    k.alpha(t.text_base, 0.07)
+                },
+            );
+    }
+    let r = if selected {
+        k.interactive_with(
+            r,
+            k.alpha(t.text_base, if t.dark { 0.11 } else { 0.03 }),
+            k.alpha(t.text_base, if t.dark { 0.14 } else { 0.06 }),
+        )
+    } else {
+        k.interactive(r)
+    };
+    r.cursor(Cursor::Pointer).on_press(on_click)
+}
+
+fn model_section_header(t: &ThemeTokens, label: String, is_first: bool) -> El {
+    el().w_full()
+        .px(MODEL_ROW_PX)
+        .pt(if is_first { 4.0 } else { 12.0 })
+        .pb(4.0)
+        .role("heading")
+        .child(text(label).font(t.label).color(t.text_muted))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_model_option_row(
+    k: &Kit,
+    t: &ThemeTokens,
+    label: String,
+    is_selected: bool,
+    is_highlighted: bool,
+    reasoning_help: Option<String>,
+    on_click: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let mut r = row()
+        .role("menuitemradio")
+        .label(label.clone())
+        .checked(is_selected)
+        .w_full()
+        .h(MODEL_ROW_HEIGHT)
+        .px(MODEL_ROW_PX)
+        .gap(6.0)
+        .center_y()
+        .radius(layout::RADIUS_MD)
+        .focusable(true);
+    if let Some(ref h) = reasoning_help {
+        r = r.help(h.clone()).description(h.clone());
+    }
+    let label_style = rune::TextStyle {
+        weight: if is_selected { 500.0 } else { 400.0 },
+        ..t.body
+    };
+    r = r.child(
+        text(label)
+            .key("label")
+            .font(label_style)
+            .color(t.text_base)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate()
+            .a11y_hidden(),
+    );
+    if let Some(h) = reasoning_help {
+        let icon_ink = if is_selected {
+            t.accent
+        } else if is_highlighted {
+            t.text_muted
+        } else {
+            k.alpha(t.text_faint, 0.78)
+        };
+        r = r.child(
+            row()
+                .key("reasoning")
+                .size(18.0, 18.0)
+                .center()
+                .shrink()
+                .help(h)
+                .child(icon(&icons::LIGHTBULB, 13.5).color(icon_ink)),
+        );
+    }
+    let check_slot = if is_selected {
+        row()
+            .key("check")
+            .size(16.0, 16.0)
+            .center()
+            .shrink()
+            .a11y_hidden()
+            .child(icon(&base::icons::CHECK, 14.0).color(t.text_base))
+    } else {
+        el().size(16.0, 16.0).shrink().a11y_hidden()
+    };
+    r = r.child(check_slot);
+    if is_highlighted {
+        r = r.fill(t.pressed);
+    }
+    k.interactive(r).cursor(Cursor::Pointer).on_press(on_click)
 }
 
 /// Strips a leading `[Confidential]` tag from a model label for the compact composer trigger,
@@ -1979,37 +2158,36 @@ fn build_model_selector(
     let search_bar =
         base::menu_search_input(search_field, clear_search, k, t).key("composer-model-search-bar");
 
-    // Left provider rail: menu rows with a monogram tile and a provider count; the filtered
-    // provider holds the pressed wash.
+    // Left provider rail: subtly tinted master column with monogram tiles and small tabular
+    // counts; the active filter lifts into a crisp neutral pill.
     let total_models: usize = groups.iter().map(|g| g.models.len()).sum();
     let all_selected = active_filter.is_none();
-    let mut rail_items = col().w_full().padding(layout::MENU_PADDING);
-    let provider_row = |name: String, badge: El, count: usize| {
-        if compact {
-            MenuRow::new(name.clone()).help(name)
-        } else {
-            MenuRow::new(name)
-                .leading(badge)
-                .trailing(Trailing::Detail(count.to_string()))
-        }
-    };
+    let mut rail_items = col().w_full().padding(MODEL_PANE_PAD).gap(2.0);
 
     rail_items = rail_items.child(
-        provider_row(
+        build_provider_rail_row(
+            k,
+            t,
             "All providers".into(),
             base::monogram_tile(
                 t,
                 layout::ROW_ICON,
                 icon(&icons::GRID_2X2, 11.0).color(t.text_muted),
-            ),
+            )
+            .radius(5.0)
+            .fill(if all_selected {
+                k.alpha(t.text_base, if t.dark { 0.12 } else { 0.07 })
+            } else {
+                t.fill_soft
+            }),
             total_models,
+            compact,
+            all_selected,
+            |s: &mut AppState| {
+                s.chat_ui.model_provider_filter = None;
+                s.chat_ui.model_picker_search.clear();
+            },
         )
-        .active(all_selected)
-        .on_click(|s: &mut AppState| {
-            s.chat_ui.model_provider_filter = None;
-            s.chat_ui.model_picker_search.clear();
-        })
-        .build(k, t)
         .key("model-rail:all"),
     );
 
@@ -2021,17 +2199,24 @@ fn build_model_selector(
         let pid_click = pid.clone();
 
         rail_items = rail_items.child(
-            provider_row(pname, badge, g.models.len())
-                .active(selected)
-                .on_click(move |s: &mut AppState| {
+            build_provider_rail_row(
+                k,
+                t,
+                pname,
+                badge,
+                g.models.len(),
+                compact,
+                selected,
+                move |s: &mut AppState| {
                     s.chat_ui.model_provider_filter = Some(pid_click.clone());
                     s.chat_ui.model_picker_search.clear();
-                })
-                .build(k, t)
-                .key(format!("model-rail:{pid}")),
+                },
+            )
+            .key(format!("model-rail:{pid}")),
         );
     }
 
+    let rail_fill = k.alpha(t.text_base, if t.dark { 0.03 } else { 0.024 });
     let rail_pane = col()
         .key("composer-model-rail")
         .w(if compact {
@@ -2041,19 +2226,21 @@ fn build_model_selector(
         })
         .h(list_h)
         .shrink()
+        .fill(rail_fill)
         .border_sides([0.0, 1.0, 0.0, 0.0], t.border_muted)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .scroll_edge_fade(12.0)
+        .scroll_edge_fade(16.0)
         .child(rail_items);
 
-    // Right models list: quiet provider section labels over menu rows; the current model shows
-    // the trailing check, the keyboard highlight the pressed wash.
+    // Right models list: quiet provider section labels over compact option rows; the current
+    // model uses medium weight + trailing check, and the keyboard highlight holds the pressed wash.
     let show_group_headers = !query.trim().is_empty() || active_filter.is_none();
     let mut models_list = col()
         .w_full()
-        .padding(layout::MENU_PADDING)
+        .padding(MODEL_PANE_PAD)
+        .gap(1.0)
         .instant_changes();
     if visible_groups.is_empty() {
         models_list = models_list.child(
@@ -2063,12 +2250,12 @@ fn build_model_selector(
                 .build(k, t),
         );
     } else {
-        for (provider, models) in &visible_groups {
+        for (group_idx, (provider, models)) in visible_groups.iter().enumerate() {
             if show_group_headers {
-                models_list = models_list.child(menu_section_label(
-                    k,
+                models_list = models_list.child(model_section_header(
                     t,
                     provider_display_name(provider).to_string(),
+                    group_idx == 0,
                 ));
             }
             for model in models {
@@ -2077,45 +2264,40 @@ fn build_model_selector(
                 let is_highlighted = highlighted_id.as_deref() == Some(opt_id.as_str());
                 let supports_think =
                     model.supports_reasoning || !model.reasoning_efforts.is_empty();
-                let pid_pick = provider.id.clone();
-                let mid_pick = model.id.clone();
-                let ck_pick = key_choose.clone();
-                let tid_pick = tid_choose.clone();
-
-                let mut mrow = MenuRow::new(model_display_label(model).to_string())
-                    .selected(is_selected)
-                    .active(is_highlighted);
-                if supports_think {
-                    let reasoning_help = if model.reasoning_efforts.is_empty() {
+                let reasoning_help = supports_think.then(|| {
+                    if model.reasoning_efforts.is_empty() {
                         "Supports configurable reasoning effort".to_string()
                     } else {
                         format!(
                             "Supports reasoning effort ({})",
                             model.reasoning_efforts.join(", ")
                         )
-                    };
-                    mrow = mrow.help(reasoning_help.clone()).trailing(Trailing::El(
-                        row()
-                            .key("reasoning")
-                            .size(layout::ICON_SM, layout::ICON_SM)
-                            .center()
-                            .shrink()
-                            .help(reasoning_help)
-                            .child(icon(&icons::SIGNAL_BARS, 12.0).color(t.text_muted)),
-                    ));
-                }
+                    }
+                });
+                let pid_pick = provider.id.clone();
+                let mid_pick = model.id.clone();
+                let ck_pick = key_choose.clone();
+                let tid_pick = tid_choose.clone();
+
                 models_list = models_list.child(
-                    mrow.on_click(move |s: &mut AppState| {
-                        close_model_picker(s);
-                        apply_model_selection(
-                            s,
-                            &ck_pick,
-                            tid_pick.as_deref(),
-                            pid_pick.clone(),
-                            mid_pick.clone(),
-                        );
-                    })
-                    .build(k, t)
+                    build_model_option_row(
+                        k,
+                        t,
+                        model_display_label(model).to_string(),
+                        is_selected,
+                        is_highlighted,
+                        reasoning_help,
+                        move |s: &mut AppState| {
+                            close_model_picker(s);
+                            apply_model_selection(
+                                s,
+                                &ck_pick,
+                                tid_pick.as_deref(),
+                                pid_pick.clone(),
+                                mid_pick.clone(),
+                            );
+                        },
+                    )
                     .key(format!("model-opt:{opt_id}")),
                 );
             }
@@ -2131,45 +2313,58 @@ fn build_model_selector(
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .scroll_edge_fade(12.0)
+            .scroll_edge_fade(16.0)
             .child(models_list),
     );
 
     let split_body = row().w_full().h(list_h).child(rail_pane).child(models_pane);
 
-    // Footer: reasoning effort slider (or a quiet note) and the Manage… action.
+    // Footer: reasoning effort slider (or a quiet vertically centered note) and Manage… action.
     let manage_btn = base::quiet_button("Manage…")
+        .icon(&crate::views::shell::icons::SETTINGS)
         .control_size(ControlSize::Small)
         .on_press(manage)
         .build(k)
         .key("composer-model-manage");
 
+    let footer_fill = k.alpha(t.text_base, if t.dark { 0.02 } else { 0.018 });
+    let footer_px = 14.0;
     let footer_band = || {
         col()
             .key("composer-model-footer")
             .w_full()
             .gap(6.0)
-            .px(MENU_CONTENT_PX)
-            .pt(layout::SPACE_SM)
+            .px(footer_px)
+            .pt(10.0)
             .pb(layout::SPACE_MD)
+            .fill(footer_fill)
             .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
     };
     let footer_note = |note: &'static str, manage: El| {
-        footer_band().child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(layout::SPACE_SM)
-                .child(
-                    text(note)
-                        .font(t.body)
-                        .color(t.text_muted)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(manage),
-        )
+        row()
+            .key("composer-model-footer")
+            .w_full()
+            .h(MODEL_FOOTER_NOTE_HEIGHT)
+            .px(footer_px)
+            .items_center()
+            .gap(6.0)
+            .fill(footer_fill)
+            .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
+            .child(
+                icon(&base::icons::INFO, 13.0)
+                    .color(t.text_faint)
+                    .shrink()
+                    .a11y_hidden(),
+            )
+            .child(
+                text(note)
+                    .font(t.ui_small)
+                    .color(t.text_faint)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(manage)
     };
 
     let effort_footer = if let Some(active_model) = resolved {
@@ -2182,7 +2377,7 @@ fn build_model_selector(
                 active_model.default_reasoning_effort.as_deref(),
             );
             let reasoning_disabled = ctx.input_disabled || ctx.streaming || ctx.non_draft_locked;
-            let track_w = picker_w - 2.0 - 2.0 * MENU_CONTENT_PX;
+            let track_w = picker_w - 2.0 - 2.0 * footer_px;
             let title = if compact {
                 "Effort"
             } else {
@@ -3201,6 +3396,7 @@ mod tests {
                     supports_reasoning: true,
                     reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
                     default_reasoning_effort: None,
+                    compaction: Default::default(),
                 },
                 ProviderModelSummary {
                     id: "text-embedding-3".to_string(),
@@ -3210,6 +3406,7 @@ mod tests {
                     supports_reasoning: false,
                     reasoning_efforts: vec![],
                     default_reasoning_effort: None,
+                    compaction: Default::default(),
                 },
             ],
             ..Default::default()

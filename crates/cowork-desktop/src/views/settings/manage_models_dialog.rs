@@ -1,5 +1,6 @@
 //! Manage Models dialog (`apps/desktop/src/ui/settings/pages/ManageModelsDialog.tsx`).
 
+use cowork_config::ModelCompactionMode;
 use rune::{El, ScrollSpec, col, el, row, text};
 use rune_kit::{Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Kit};
 
@@ -7,11 +8,13 @@ use crate::actions::{Action, SettingsAction};
 use crate::state::{AppState, ProviderModelSummary, ProviderSummary};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
-    FilledField, Tone, ghost_button, search_field, secondary_button, status_badge,
+    FilledField, MenuRow, Tone, context_menu_at, ghost_button, menu_section_label, search_field,
+    secondary_button, status_badge,
 };
 use crate::views::settings::icons;
 use crate::views::settings::primitives::contains_ascii_ci;
 use crate::views::settings::providers_utils::model_display_name;
+use crate::views::settings::state::ManageModelContextMenu;
 
 /// Filters a provider's model list by case-insensitive ID or display name query.
 pub fn filter_provider_models<'a>(
@@ -32,6 +35,13 @@ pub fn filter_provider_models<'a>(
 pub fn can_add_custom_model(provider_id: &str) -> bool {
     cowork_config::ProviderName::parse(provider_id)
         .map(|provider| provider.supports_custom_model_ids())
+        .unwrap_or(false)
+}
+
+/// Returns whether a provider exposes per-model server-side context compaction settings.
+pub fn can_configure_compaction(provider_id: &str) -> bool {
+    cowork_config::ProviderName::parse(provider_id)
+        .map(|provider| provider.supports_model_compaction())
         .unwrap_or(false)
 }
 
@@ -63,9 +73,10 @@ pub fn push_overlay(
     let enabled_count = all_models.iter().filter(|m| m.enabled).count();
     let visible_models = filter_provider_models(all_models, &s.settings_ui.models_search_edit.text);
     let can_mutate = active_ws_id.is_some();
+    let supports_compaction = can_configure_compaction(provider_id);
 
     let mut search_bar = row().w_full().items_center().flex_wrap().gap(8.0).child(
-        el().grow(1.0).min_w(160.0).max_w(240.0).child(
+        el().grow(1.0).min_w(140.0).child(
             search_field(&s.settings_ui.models_search_edit, "Search models...")
                 .label(format!("Search {provider_label} models"))
                 .on_edit(|s: &mut AppState| &mut s.settings_ui.models_search_edit)
@@ -104,7 +115,8 @@ pub fn push_overlay(
                         }));
                     }
                 })
-                .build(k),
+                .build(k)
+                .key("manage-models-enable-all-btn"),
         );
 
         let ws_dis = ws_id.to_string();
@@ -132,6 +144,7 @@ pub fn push_overlay(
             ghost_button("Reset defaults")
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
+                    s.settings_ui.manage_models_context_menu = None;
                     s.dispatch(Action::Settings(
                         SettingsAction::ResetProviderModelPreferences {
                             workspace_id: ws_reset.clone(),
@@ -140,6 +153,27 @@ pub fn push_overlay(
                     ));
                 })
                 .build(k),
+        );
+
+        let refreshing = s.is_provider_catalog_refreshing(ws_id);
+        let ws_refresh = ws_id.to_string();
+        search_bar = search_bar.child(
+            secondary_button(if refreshing {
+                "Refreshing…"
+            } else {
+                "Refresh"
+            })
+            .control_size(ControlSize::Small)
+            .icon(&icons::REFRESH_CCW)
+            .disabled(refreshing)
+            .on_press(move |s: &mut AppState| {
+                s.settings_ui.manage_models_context_menu = None;
+                s.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
+                    workspace_id: ws_refresh.clone(),
+                }));
+            })
+            .build(k)
+            .key("manage-models-refresh-btn"),
         );
     }
 
@@ -182,62 +216,92 @@ pub fn push_overlay(
                 );
             }
 
+            let checkbox = Checkbox::new(model.enabled)
+                .disabled(!can_mutate)
+                .build(k)
+                .key(format!("manage-model-checkbox-{}", model.id))
+                .focusable(false)
+                .a11y_hidden();
+
+            let has_delete = model.custom && active_ws_id.is_some();
+            let mut toggle_area = row()
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .gap(10.0)
+                .px(10.0)
+                .py(7.0)
+                .role("checkbox")
+                .checked(model.enabled)
+                .label(format!(
+                    "{} {}",
+                    if model.enabled { "Disable" } else { "Enable" },
+                    model.id
+                ))
+                .disabled(!can_mutate)
+                .focusable(can_mutate)
+                .child(checkbox)
+                .child(label_col);
+
+            if supports_compaction && model.compaction == ModelCompactionMode::Auto {
+                toggle_area = toggle_area.child(status_badge(k, t, "Compaction: Auto", Tone::Info));
+            }
+            if model.supports_reasoning {
+                toggle_area = toggle_area.child(status_badge(k, t, "Reasoning", Tone::Neutral));
+            }
+            if model.custom {
+                toggle_area = toggle_area.child(status_badge(k, t, "Custom", Tone::Success));
+            }
+            if let Some(ws_id) = ws_toggle {
+                toggle_area = toggle_area.on_press(move |s: &mut AppState| {
+                    s.dispatch(Action::Settings(SettingsAction::SetModelEnabled {
+                        workspace_id: ws_id.clone(),
+                        provider: prov_toggle.clone(),
+                        model: mid_toggle.clone(),
+                        enabled: next_enabled,
+                    }));
+                });
+            }
+
             let mut model_row = row()
                 .key(format!("manage-model-row-{}", model.id))
                 .w_full()
                 .items_center()
-                .justify_between()
-                .gap(10.0)
-                .px(10.0)
-                .py(7.0)
                 .radius(layout::RADIUS_MD)
-                .hover(t.hover)
-                .child(
-                    Checkbox::new(model.enabled)
-                        .label(format!(
-                            "{} {}",
-                            if model.enabled { "Disable" } else { "Enable" },
-                            model.id
-                        ))
-                        .hide_label()
-                        .disabled(!can_mutate)
-                        .on_toggle(move |s: &mut AppState| {
-                            if let Some(ws_id) = &ws_toggle {
-                                s.dispatch(Action::Settings(SettingsAction::SetModelEnabled {
-                                    workspace_id: ws_id.clone(),
-                                    provider: prov_toggle.clone(),
-                                    model: mid_toggle.clone(),
-                                    enabled: next_enabled,
-                                }));
-                            }
+                .child(toggle_area);
+            if has_delete && let Some(ws_del) = active_ws_id.map(str::to_owned) {
+                let prov_del = provider_id.to_string();
+                let mid_del = model.id.clone();
+                model_row = model_row.pr(6.0).child(
+                    IconButton::new(&icons::TRASH)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .label(format!("Remove custom model {}", model.id))
+                        .on_press(move |s: &mut AppState| {
+                            s.dispatch(Action::Settings(SettingsAction::DeleteCustomModel {
+                                workspace_id: ws_del.clone(),
+                                provider: prov_del.clone(),
+                                model_id: mid_del.clone(),
+                            }));
                         })
-                        .build(k),
-                )
-                .child(label_col);
-
-            if model.supports_reasoning {
-                model_row = model_row.child(status_badge(k, t, "Reasoning", Tone::Neutral));
+                        .build(k)
+                        .key(format!("manage-model-delete-{}", model.id)),
+                );
             }
-            if model.custom {
-                model_row = model_row.child(status_badge(k, t, "Custom", Tone::Success));
-                if let Some(ws_del) = active_ws_id.map(str::to_owned) {
-                    let prov_del = provider_id.to_string();
-                    let mid_del = model.id.clone();
-                    model_row = model_row.child(
-                        IconButton::new(&icons::TRASH)
-                            .variant(IconButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .label(format!("Remove custom model {}", model.id))
-                            .on_press(move |s: &mut AppState| {
-                                s.dispatch(Action::Settings(SettingsAction::DeleteCustomModel {
-                                    workspace_id: ws_del.clone(),
-                                    provider: prov_del.clone(),
-                                    model_id: mid_del.clone(),
-                                }));
-                            })
-                            .build(k),
-                    );
-                }
+            if can_mutate {
+                model_row = k.interactive_with(model_row, t.hover, t.pressed);
+            }
+
+            if supports_compaction {
+                let prov_ctx = provider_id.to_string();
+                let mid_ctx = model.id.clone();
+                model_row = model_row.on_secondary_press(move |s: &mut AppState, pt, _| {
+                    s.settings_ui.manage_models_context_menu = Some(ManageModelContextMenu {
+                        provider: prov_ctx.clone(),
+                        model_id: mid_ctx.clone(),
+                        point: pt,
+                    });
+                });
             }
 
             list_col = list_col.child(model_row);
@@ -255,8 +319,13 @@ pub fn push_overlay(
             .child(list_col),
     );
 
+    let compaction_hint = if supports_compaction {
+        " Right-click a model to set context compaction."
+    } else {
+        ""
+    };
     let header_summary = text(format!(
-        "{enabled_count} of {} enabled. Enabled models appear in model pickers; disabling never blocks a model that is already selected.",
+        "{enabled_count} of {} enabled. Enabled models appear in model pickers; disabling never blocks a model that is already selected.{compaction_hint}",
         all_models.len()
     ))
     .font(t.body)
@@ -332,6 +401,7 @@ pub fn push_overlay(
             ghost_button("Done")
                 .on_press(|s: &mut AppState| {
                     s.settings_ui.manage_models_provider_id = None;
+                    s.settings_ui.manage_models_context_menu = None;
                 })
                 .build(k),
         ),
@@ -346,7 +416,60 @@ pub fn push_overlay(
     .fit()
     .on_close(|s: &mut AppState| {
         s.settings_ui.manage_models_provider_id = None;
+        s.settings_ui.manage_models_context_menu = None;
     })
     .child(body)
     .build(k, overlays);
+
+    if supports_compaction
+        && let Some(menu) = s
+            .settings_ui
+            .manage_models_context_menu
+            .as_ref()
+            .filter(|m| m.provider == provider_id)
+        && let Some(model) = all_models.iter().find(|m| m.id == menu.model_id)
+    {
+        let current = model.compaction;
+        let close = |s: &mut AppState| {
+            s.settings_ui.manage_models_context_menu = None;
+        };
+        let make_row = |label: &str, mode: ModelCompactionMode| {
+            let ws_opt = active_ws_id.map(str::to_owned);
+            let prov_opt = provider_id.to_string();
+            let mid_opt = model.id.clone();
+            MenuRow::new(label)
+                .selected(current == mode)
+                .disabled(!can_mutate)
+                .on_click(move |s: &mut AppState| {
+                    close(s);
+                    if current != mode
+                        && let Some(ws_id) = &ws_opt
+                    {
+                        s.dispatch(Action::Settings(SettingsAction::SetModelCompaction {
+                            workspace_id: ws_id.clone(),
+                            provider: prov_opt.clone(),
+                            model: mid_opt.clone(),
+                            compaction: mode,
+                        }));
+                    }
+                })
+                .build(k, t)
+                .key(format!("manage-model-compaction-{}", mode.as_str()))
+        };
+        let rows = vec![
+            menu_section_label(k, t, "Context compaction"),
+            make_row("Disabled", ModelCompactionMode::Disabled),
+            make_row("Auto", ModelCompactionMode::Auto),
+        ];
+        overlays.push(context_menu_at(
+            format!("manage-model-ctx-{}", model.id),
+            menu.point.x,
+            menu.point.y,
+            rows,
+            close,
+            k,
+            t,
+        ));
+        s.motion_tokens().polish_pushed_popover(overlays, false);
+    }
 }

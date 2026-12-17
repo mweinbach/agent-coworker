@@ -234,12 +234,11 @@ pub(super) fn build_activity_group_card(
             });
         }
 
-        if group.is_live {
-            card.streaming(true)
-        } else {
-            card.fold_glide(s.motion_tokens().fold_spring())
-                .fold_feather(14.0)
-        }
+        // Use fold_glide (which implies arrives_whole and lands off-screen height instantly)
+        // for live groups too so expanding a tall live trace doesn't crawl at Rune's
+        // streaming-text speed cap.
+        card.fold_glide(s.motion_tokens().fold_spring())
+            .fold_feather(14.0)
     };
     if interactive {
         build()
@@ -276,7 +275,7 @@ fn build_group_summary(
         let phrase = live_group_phrase(group, ctx);
         let indicator = s.chat_ui.working_orbs.slot(ctx.is_agent_viewer).show(
             ctx.thread_id,
-            t.dark,
+            t.accent,
             s.effective_reduce_motion(),
             s.app_elapsed_secs,
         );

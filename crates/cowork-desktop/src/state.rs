@@ -24,15 +24,15 @@ use cowork_protocol::{
     ProviderCatalogReadParams, ProviderCodexAppServerStatusParams,
     ProviderCodexAppServerUpdateParams, ProviderCustomModelAddParams,
     ProviderCustomModelDeleteParams, ProviderLmStudioLocalStartParams,
-    ProviderLmStudioLocalStatusParams, ProviderModelPreferencePatch,
-    ProviderModelResetEnabledParams, ProviderModelSetEnabledParams, ProviderRuntimeStatusParams,
-    ProviderRuntimeUpdateParams, ProviderStatusRefreshParams, RuntimeDiagnosticsReadParams,
-    RuntimeDiagnosticsReadResult, RuntimeLibreOfficeCheckParams, RuntimeLibreOfficeCheckResult,
-    SessionConfigSetParams, SessionDefaultsApplyParams, SessionDeleteParams, SessionModelSetParams,
-    SessionTitleSetParams, ThreadArchivedSetParams, ThreadForkParams, ThreadHydrateParams,
-    ThreadListParams, ThreadPinnedSetParams, ThreadResumeParams, ThreadStartParams,
-    TurnAttachmentInputPart, TurnInput, TurnInterruptParams, TurnReference, TurnRetrySpec,
-    TurnStartParams, TurnSteerParams,
+    ProviderLmStudioLocalStatusParams, ProviderModelCompactionMode, ProviderModelPreferencePatch,
+    ProviderModelResetEnabledParams, ProviderModelSetCompactionParams,
+    ProviderModelSetEnabledParams, ProviderRuntimeStatusParams, ProviderRuntimeUpdateParams,
+    ProviderStatusRefreshParams, RuntimeDiagnosticsReadParams, RuntimeDiagnosticsReadResult,
+    RuntimeLibreOfficeCheckParams, RuntimeLibreOfficeCheckResult, SessionConfigSetParams,
+    SessionDefaultsApplyParams, SessionDeleteParams, SessionModelSetParams, SessionTitleSetParams,
+    ThreadArchivedSetParams, ThreadForkParams, ThreadHydrateParams, ThreadListParams,
+    ThreadPinnedSetParams, ThreadResumeParams, ThreadStartParams, TurnAttachmentInputPart,
+    TurnInput, TurnInterruptParams, TurnReference, TurnRetrySpec, TurnStartParams, TurnSteerParams,
 };
 use rune::TextEdit;
 use rune_kit::PaneState;
@@ -433,6 +433,8 @@ pub enum ServerLifecycleState {
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceRuntime {
     pub server_state: ServerLifecycleState,
+    #[serde(skip)]
+    pub browser_access_token: Option<String>,
     pub capabilities: Option<Value>,
     pub config: Option<Value>,
     pub control_session_config: Option<Value>,
@@ -1495,6 +1497,8 @@ pub struct ProviderModelSummary {
     pub reasoning_efforts: Vec<String>,
     #[serde(default)]
     pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub compaction: cowork_config::ModelCompactionMode,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2590,6 +2594,8 @@ pub struct AppState {
     pub(crate) pending_task_artifact_rpcs: HashMap<u64, PendingTaskArtifactRpc>,
     pub(crate) pending_task_questions_rpcs: HashMap<u64, PendingTaskQuestionsRpc>,
     pub(crate) pending_workspace_list_rpcs: HashMap<u64, (String, u64)>,
+    pub(crate) pending_provider_catalog_refresh_rpcs: HashMap<u64, String>,
+    pub(crate) pending_provider_runtime_status_rpcs: HashMap<u64, (String, String)>,
     pub(crate) workspace_list_refresh_queued: HashSet<String>,
     pub(crate) workspace_mutation_seq: u64,
     pub(crate) pending_removed_workspace_ids: HashSet<String>,
@@ -2779,6 +2785,8 @@ impl Default for AppState {
             pending_task_artifact_rpcs: HashMap::new(),
             pending_task_questions_rpcs: HashMap::new(),
             pending_workspace_list_rpcs: HashMap::new(),
+            pending_provider_catalog_refresh_rpcs: HashMap::new(),
+            pending_provider_runtime_status_rpcs: HashMap::new(),
             workspace_list_refresh_queued: HashSet::new(),
             workspace_mutation_seq: 0,
             pending_removed_workspace_ids: HashSet::new(),
@@ -3113,6 +3121,20 @@ impl AppState {
         raw.to_string()
     }
 
+    fn ensure_active_explorer_root_loaded(&mut self) {
+        if self.explorer_entries_by_dir.contains_key(".") {
+            return;
+        }
+        if let Some(ws_id) = self.active_workspace_id.clone()
+            && self.workspace_path(&ws_id).is_some()
+        {
+            self.dispatch(Action::Native(NativeAction::ListWorkspaceFiles {
+                workspace_id: ws_id,
+                dir: ".".to_string(),
+            }));
+        }
+    }
+
     fn sync_active_explorer_dir(&mut self) {
         self.explorer_entries_by_dir.clear();
         self.bump_explorer_rev();
@@ -3126,6 +3148,9 @@ impl AppState {
             }
         }
         self.sync_watched_explorer_scope();
+        if !self.scene_mode {
+            self.ensure_active_explorer_root_loaded();
+        }
     }
 
     fn resolve_workspace_defaults_source(&self) -> Option<&WorkspaceRecord> {
@@ -6548,7 +6573,23 @@ impl AppState {
                 }
                 self.active_file_preview_request_id = None;
                 match result {
-                    Ok(preview) => self.active_file_preview = Some(preview),
+                    Ok(preview) => {
+                        let is_wide =
+                            preview.spreadsheet.is_some() || preview.presentation.is_some();
+                        let tab_path = preview.path.clone();
+                        let tab_title = preview.title.clone();
+                        if !is_wide && !crate::views::shell::state::has_active_canvas_target(self) {
+                            self.shell_ui
+                                .open_file_previews
+                                .insert(tab_path.clone(), preview.clone());
+                            self.active_file_preview = Some(preview);
+                            crate::views::shell::side_tabs::open_file_tab(
+                                self, tab_path, tab_title,
+                            );
+                        } else {
+                            self.active_file_preview = Some(preview);
+                        }
+                    }
                     Err(err) => {
                         if let Some(ref mut preview) = self.active_file_preview
                             && preview.path == path
@@ -6565,6 +6606,39 @@ impl AppState {
                     }
                 }
                 self.sync_preview_ui();
+            }
+            StoreEvent::PdfPageRendered {
+                doc_id,
+                page,
+                scale_bucket,
+                result,
+            } => {
+                let Some(crate::state::PreviewImage::Pdf(pdf)) = self
+                    .active_file_preview
+                    .as_mut()
+                    .and_then(|p| p.image.as_mut())
+                else {
+                    return false;
+                };
+                let changed = pdf.apply_rendered_page(doc_id, page, scale_bucket, result);
+                if changed {
+                    crate::views::preview::documents::sync_active_pdf_to_tab(self);
+                }
+                return changed;
+            }
+            StoreEvent::PdfPageScrolled { doc_id, page } => {
+                let Some(crate::state::PreviewImage::Pdf(pdf)) = self
+                    .active_file_preview
+                    .as_mut()
+                    .and_then(|p| p.image.as_mut())
+                else {
+                    return false;
+                };
+                let changed = pdf.apply_scrolled_page(doc_id, page);
+                if changed {
+                    crate::views::preview::documents::sync_active_pdf_to_tab(self);
+                }
+                return changed;
             }
             StoreEvent::ImageBytesLoaded {
                 request_id,
@@ -6598,6 +6672,9 @@ impl AppState {
                     .workspace_runtime_by_id
                     .entry(workspace_id.clone())
                     .or_default();
+                if browser_access_token.is_some() {
+                    rt.browser_access_token = browser_access_token.clone();
+                }
                 // A start can reuse a live server. Leave a healthy socket to that instance alone.
                 if matches!(&rt.server_state, ServerLifecycleState::Running { ws_url: url, .. } if url == &ws_url)
                     && self
@@ -6635,6 +6712,7 @@ impl AppState {
                     .workspace_runtime_by_id
                     .entry(workspace_id.clone())
                     .or_default();
+                rt.browser_access_token = None;
                 rt.server_state = ServerLifecycleState::Failed {
                     message: message.unwrap_or_else(|| format!("Server exited ({code:?})")),
                 };
@@ -6723,6 +6801,10 @@ impl AppState {
                     self.pending_task_questions_rpcs
                         .retain(|_, pending| pending.workspace_id != workspace_id);
                     self.pending_workspace_list_rpcs
+                        .retain(|_, (ws_id, _)| ws_id != &workspace_id);
+                    self.pending_provider_catalog_refresh_rpcs
+                        .retain(|_, ws_id| ws_id != &workspace_id);
+                    self.pending_provider_runtime_status_rpcs
                         .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                     self.workspace_list_refresh_queued.remove(&workspace_id);
                 }
@@ -7636,10 +7718,16 @@ impl AppState {
             ShellAction::ToggleContextSidebar => {
                 self.context_sidebar.toggle();
                 self.sync_watched_explorer_scope();
+                if self.context_sidebar.is_open() {
+                    self.ensure_active_explorer_root_loaded();
+                }
             }
             ShellAction::SetContextSidebarOpen(open) => {
                 self.context_sidebar.set_open(open);
                 self.sync_watched_explorer_scope();
+                if open {
+                    self.ensure_active_explorer_root_loaded();
+                }
             }
             ShellAction::SetSidebarSearch(query) => {
                 self.sidebar_search = query;
@@ -7738,13 +7826,47 @@ impl AppState {
             ShellAction::OpenFilePreview(preview) => {
                 self.pending_presentation_rpcs.clear();
                 self.active_file_preview_request_id = None;
+                let tab_path = preview.path.clone();
+                let tab_title = preview.title.clone();
                 self.active_file_preview = Some(*preview);
+                let is_wide_preview = self
+                    .active_file_preview
+                    .as_ref()
+                    .is_some_and(|p| p.spreadsheet.is_some() || p.presentation.is_some());
+                if !is_wide_preview && !crate::views::shell::state::has_active_canvas_target(self) {
+                    if let Some(preview) = self.active_file_preview.as_ref() {
+                        self.shell_ui
+                            .open_file_previews
+                            .insert(tab_path.clone(), preview.clone());
+                    }
+                    crate::views::shell::side_tabs::open_file_tab(self, tab_path, tab_title);
+                }
                 self.sync_preview_ui();
             }
             ShellAction::CloseFilePreview => {
+                let closed_path = self.active_file_preview.as_ref().map(|p| p.path.clone());
                 self.pending_presentation_rpcs.clear();
                 self.active_file_preview_request_id = None;
                 self.active_file_preview = None;
+                self.shell_ui.preview_maximized = false;
+                if let Some(path) = closed_path {
+                    self.shell_ui.open_file_previews.remove(&path);
+                    self.shell_ui.side_tabs.retain(|tab| {
+                        !matches!(tab, crate::views::shell::side_tabs::SideTab::File { path: p, .. } if p == &path)
+                    });
+                    if matches!(&self.shell_ui.active_side_tab, Some(crate::views::shell::side_tabs::SideTab::File { path: p, .. }) if p == &path)
+                    {
+                        self.shell_ui.active_side_tab = self.shell_ui.side_tabs.last().cloned();
+                        if let Some(crate::views::shell::side_tabs::SideTab::File {
+                            path: next_path,
+                            ..
+                        }) = &self.shell_ui.active_side_tab
+                        {
+                            self.active_file_preview =
+                                self.shell_ui.open_file_previews.get(next_path).cloned();
+                        }
+                    }
+                }
                 self.sync_preview_ui();
             }
             ShellAction::SetLandingWorkspace(ws_id) => {
@@ -10554,18 +10676,37 @@ impl AppState {
         ids
     }
 
+    /// Returns `true` while a live `cowork/provider/catalog/read` (`refresh: true`) is in flight
+    /// for `workspace_id`.
+    pub fn is_provider_catalog_refreshing(&self, workspace_id: &str) -> bool {
+        self.pending_provider_catalog_refresh_rpcs
+            .values()
+            .any(|ws_id| ws_id == workspace_id)
+    }
+
+    /// Returns `true` while a `cowork/provider/runtime/status` probe is in flight for `provider`.
+    pub fn is_provider_runtime_checking(&self, workspace_id: &str, provider: &str) -> bool {
+        self.pending_provider_runtime_status_rpcs
+            .values()
+            .any(|(ws_id, pid)| ws_id == workspace_id && pid == provider)
+    }
+
     fn request_provider_catalog(&mut self, workspace_id: &str, refresh: bool) {
         let cwd = self.workspace_path(workspace_id);
         let catalog_params = ProviderCatalogReadParams {
             cwd: cwd.clone(),
             refresh: Some(refresh),
         };
-        let _ = self.send_ws_typed(
+        if let Some(req_id) = self.send_ws_typed(
             workspace_id,
             "cowork/provider/catalog/read",
             &catalog_params,
             true,
-        );
+        ) && refresh
+        {
+            self.pending_provider_catalog_refresh_rpcs
+                .insert(req_id, workspace_id.to_owned());
+        }
         let status_params = ProviderStatusRefreshParams {
             cwd: cwd.clone(),
             refresh_bedrock_discovery: Some(false),
@@ -10819,6 +10960,32 @@ impl AppState {
                     false,
                 );
             }
+            SettingsAction::SetModelCompaction {
+                workspace_id,
+                provider,
+                model,
+                compaction,
+            } => {
+                let cwd = self.workspace_path(&workspace_id);
+                let compaction = match compaction {
+                    cowork_config::ModelCompactionMode::Disabled => {
+                        ProviderModelCompactionMode::Disabled
+                    }
+                    cowork_config::ModelCompactionMode::Auto => ProviderModelCompactionMode::Auto,
+                };
+                let params = ProviderModelSetCompactionParams {
+                    cwd,
+                    provider,
+                    model,
+                    compaction,
+                };
+                let _ = self.send_ws_typed(
+                    &workspace_id,
+                    "cowork/provider/model/setCompaction",
+                    &params,
+                    false,
+                );
+            }
             SettingsAction::AddCustomModel {
                 workspace_id,
                 provider,
@@ -10950,19 +11117,23 @@ impl AppState {
             SettingsAction::CheckProviderRuntime {
                 workspace_id,
                 provider,
+                check_latest,
             } => {
                 let cwd = self.workspace_path(&workspace_id);
                 let params = ProviderRuntimeStatusParams {
                     cwd,
-                    provider,
-                    check_latest: Some(true),
+                    provider: provider.clone(),
+                    check_latest: Some(check_latest),
                 };
-                let _ = self.send_ws_typed(
+                if let Some(req_id) = self.send_ws_typed(
                     &workspace_id,
                     "cowork/provider/runtime/status",
                     &params,
                     true,
-                );
+                ) {
+                    self.pending_provider_runtime_status_rpcs
+                        .insert(req_id, (workspace_id, provider));
+                }
             }
             SettingsAction::UpdateProviderRuntime {
                 workspace_id,
@@ -12335,6 +12506,10 @@ impl AppState {
                     .insert(workspace_id.clone());
                 self.pending_workspace_list_rpcs
                     .retain(|_, (ws_id, _)| ws_id != &workspace_id);
+                self.pending_provider_catalog_refresh_rpcs
+                    .retain(|_, ws_id| ws_id != &workspace_id);
+                self.pending_provider_runtime_status_rpcs
+                    .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                 self.workspace_list_refresh_queued.remove(&workspace_id);
                 self.workspace_order.retain(|id| id != &workspace_id);
                 self.collapsed_workspace_ids.remove(&workspace_id);
@@ -12574,6 +12749,25 @@ impl AppState {
                     });
                 }
             }
+            NativeAction::CopyDroppedFilesToWorkspace {
+                workspace_id,
+                dir,
+                paths,
+            } => {
+                if !paths.is_empty()
+                    && let Some(root) = self.workspace_path(&workspace_id)
+                {
+                    let show_hidden = self.desktop_settings.show_hidden_files;
+                    let resolved_dir = self.resolve_workspace_fs_path(&workspace_id, &dir);
+                    self.send_native(NativeCommand::CopyDroppedFilesToWorkspace {
+                        workspace_id,
+                        workspace_root: root,
+                        dir: resolved_dir,
+                        paths,
+                        show_hidden,
+                    });
+                }
+            }
             NativeAction::LoadFilePreview { workspace_id, path } => {
                 if let Some(root) = self.workspace_path(&workspace_id) {
                     let resolved_path = self.resolve_workspace_fs_path(&workspace_id, &path);
@@ -12586,8 +12780,6 @@ impl AppState {
                         if self.canvas_document.as_ref().is_some_and(|d| !d.dirty()) {
                             self.close_canvas_document();
                         }
-                        self.shell_ui.right_overlay_open = false;
-                        self.context_sidebar.set_open(false);
                         self.sync_watched_explorer_scope();
                         let request_id = self.next_tag("preview");
                         self.active_file_preview_request_id = Some(request_id.clone());
@@ -12688,6 +12880,10 @@ impl AppState {
         self.pending_task_artifact_rpcs
             .retain(|_, pending| pending.workspace_id != workspace_id);
         self.pending_workspace_list_rpcs
+            .retain(|_, (ws_id, _)| ws_id != workspace_id);
+        self.pending_provider_catalog_refresh_rpcs
+            .retain(|_, ws_id| ws_id != workspace_id);
+        self.pending_provider_runtime_status_rpcs
             .retain(|_, (ws_id, _)| ws_id != workspace_id);
         self.workspace_list_refresh_queued.remove(workspace_id);
         let rt = self
@@ -14807,7 +15003,12 @@ impl AppState {
             | "cowork/provider/customModel/add"
             | "cowork/provider/customModel/delete"
             | "cowork/provider/model/setEnabled"
-            | "cowork/provider/model/resetEnabled" => {
+            | "cowork/provider/model/resetEnabled"
+            | "cowork/provider/model/setCompaction" => {
+                if method == "cowork/provider/catalog/read" {
+                    self.pending_provider_catalog_refresh_rpcs
+                        .remove(&request_id);
+                }
                 self.apply_provider_catalog_event(&payload);
             }
             "cowork/provider/authMethods/read" => {
@@ -14865,6 +15066,10 @@ impl AppState {
                     .insert("codex-cli".to_string(), status_val);
             }
             "cowork/provider/runtime/status" | "cowork/provider/runtime/update" => {
+                if method == "cowork/provider/runtime/status" {
+                    self.pending_provider_runtime_status_rpcs
+                        .remove(&request_id);
+                }
                 if let Some(provider_id) = payload
                     .get("provider")
                     .and_then(Value::as_str)
@@ -15670,6 +15875,14 @@ impl AppState {
         if method == "workspace/list" {
             self.pending_workspace_list_rpcs.remove(&request_id);
             self.workspace_list_refresh_queued.remove(workspace_id);
+        }
+        if method == "cowork/provider/catalog/read" {
+            self.pending_provider_catalog_refresh_rpcs
+                .remove(&request_id);
+        }
+        if method == "cowork/provider/runtime/status" {
+            self.pending_provider_runtime_status_rpcs
+                .remove(&request_id);
         }
         if method == "task/questions/resolve" {
             self.pending_task_questions_rpcs.remove(&request_id);
@@ -21645,6 +21858,12 @@ fn parse_provider_model_summary(v: &Value) -> Option<ProviderModelSummary> {
         .get("supportsReasoning")
         .and_then(Value::as_bool)
         .unwrap_or_else(|| v.get("reasoning").is_some() || !reasoning_efforts.is_empty());
+    let compaction = v
+        .pointer("/runtimeOptions/compaction")
+        .or_else(|| v.get("compaction"))
+        .and_then(Value::as_str)
+        .and_then(cowork_config::ModelCompactionMode::parse)
+        .unwrap_or_default();
     Some(ProviderModelSummary {
         id,
         name,
@@ -21653,6 +21872,7 @@ fn parse_provider_model_summary(v: &Value) -> Option<ProviderModelSummary> {
         supports_reasoning,
         reasoning_efforts,
         default_reasoning_effort,
+        compaction,
     })
 }
 
@@ -27359,6 +27579,7 @@ mod tests {
                 supports_reasoning: true,
                 reasoning_efforts: vec![],
                 default_reasoning_effort: None,
+                compaction: Default::default(),
             }],
             ..ProviderSummary::default()
         }];
@@ -27418,7 +27639,7 @@ mod tests {
     }
 
     #[test]
-    fn load_file_preview_non_canvas_closes_context_sidebar() {
+    fn load_file_preview_non_canvas_keeps_side_tabs_rail_open() {
         let mut state = AppState::default();
         state.workspaces.push(WorkspaceRecord::new(
             "ws-1",
@@ -27433,8 +27654,9 @@ mod tests {
             workspace_id: "ws-1".to_string(),
             path: "report.pdf".to_string(),
         }));
-        assert!(!state.context_sidebar.is_open());
-        assert!(!state.shell_ui.right_overlay_open);
+        assert!(state.context_sidebar.is_open());
+        assert!(state.shell_ui.right_overlay_open);
+        assert!(state.active_file_preview_request_id.is_some());
     }
 
     #[test]
@@ -27455,6 +27677,7 @@ mod tests {
                 supports_reasoning: true,
                 reasoning_efforts: vec![],
                 default_reasoning_effort: None,
+                compaction: Default::default(),
             }],
             ..ProviderSummary::default()
         }];
@@ -27787,6 +28010,7 @@ mod tests {
                 supports_reasoning: true,
                 reasoning_efforts: vec![],
                 default_reasoning_effort: None,
+                compaction: Default::default(),
             }],
             ..ProviderSummary::default()
         }];
@@ -31839,6 +32063,7 @@ mod tests {
                             "xhigh".to_string(),
                         ],
                         default_reasoning_effort: None,
+                        compaction: Default::default(),
                     },
                     ProviderModelSummary {
                         id: "o3".to_string(),
@@ -31852,6 +32077,7 @@ mod tests {
                             "high".to_string(),
                         ],
                         default_reasoning_effort: None,
+                        compaction: Default::default(),
                     },
                     ProviderModelSummary {
                         id: "gpt-4o".to_string(),
@@ -31861,6 +32087,7 @@ mod tests {
                         supports_reasoning: false,
                         reasoning_efforts: Vec::new(),
                         default_reasoning_effort: None,
+                        compaction: Default::default(),
                     },
                 ],
                 ..ProviderSummary::default()
@@ -31882,6 +32109,7 @@ mod tests {
                         "max".to_string(),
                     ],
                     default_reasoning_effort: None,
+                    compaction: Default::default(),
                 }],
                 ..ProviderSummary::default()
             },

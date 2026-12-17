@@ -294,17 +294,25 @@ pub fn menu_search(
 pub fn menu_search_input(input: TextInput, trailing: Option<El>, k: &Kit, t: &ThemeTokens) -> El {
     let input = input
         .plain()
+        .leading_icon(&icons::SEARCH)
         .text_style(t.body)
         .width(None)
         .build(k)
         .key("menu-search-input")
         .grow(1.0)
         .min_w(0.0);
+    let pr = if trailing.is_some() {
+        layout::SPACE_SM + 2.0
+    } else {
+        layout::MENU_PADDING + layout::ROW_PX - layout::FIELD_PX
+    };
     row()
         .key("menu-search")
         .w_full()
         .h(layout::MENU_SEARCH_HEIGHT)
-        .px(layout::MENU_PADDING + layout::ROW_PX - layout::FIELD_PX)
+        .pl(layout::MENU_PADDING + layout::ROW_PX - layout::FIELD_PX)
+        .pr(pr)
+        .gap(layout::SPACE_XS)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border_muted)
         .child(input)

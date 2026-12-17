@@ -1674,6 +1674,8 @@ Model candidates above come from saved settings and cached discovery. Availabili
             "manageMemory",
             "readPastConversation",
             "visualize",
+            "html_render",
+            "html_preview",
             "workflow",
             "toolSearch",
             "toolCall",

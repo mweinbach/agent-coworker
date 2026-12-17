@@ -1,20 +1,20 @@
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use cowork_inference::{
-    CanonicalMessage, Citation, ContentBlock, ContinuationFingerprintInput, MediaKind, MediaSource,
-    MessageRole, ProviderContinuationState, ProviderNativeToolRole, ProviderOpaqueMeta,
-    ProviderTransportError, ReasoningStreamMode, StepBudget, StopReason, StreamEvent,
-    ToolResultPart, TurnUsage, compute_continuation_fingerprint, execute_step_with_sink,
-    extract_nested_citations, filter_persisted_assistant_history, parse_partial_json_object,
-    split_openai_tool_call_id, validate_continuation_state,
+    CanonicalMessage, Citation, ContentBlock, ContinuationFingerprintInput, GoogleSystemInputState,
+    MediaKind, MediaSource, MessageRole, ProviderContinuationState, ProviderNativeToolRole,
+    ProviderOpaqueMeta, ProviderTransportError, ReasoningStreamMode, StepBudget, StopReason,
+    StreamEvent, ToolResultPart, TurnUsage, compute_continuation_fingerprint,
+    execute_step_with_sink, extract_nested_citations, filter_persisted_assistant_history,
+    parse_partial_json_object, split_openai_tool_call_id, validate_continuation_state,
 };
 use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -25,6 +25,77 @@ use crate::transport::{
 };
 
 const DEFAULT_GOOGLE_API_VERSION: &str = "v1beta";
+const GOOGLE_COMPACTION_STEP_META_KEY: &str = "googleCompactionStep";
+const GOOGLE_COMPACTION_USAGE_META_KEY: &str = "googleCompactionUsage";
+const MAX_REJECTED_SYSTEM_INPUT_ENDPOINTS: usize = 512;
+
+static GOOGLE_SYSTEM_INPUT_REJECTED: OnceLock<parking_lot::RwLock<HashSet<String>>> =
+    OnceLock::new();
+
+fn rejected_system_input_cache() -> &'static parking_lot::RwLock<HashSet<String>> {
+    GOOGLE_SYSTEM_INPUT_REJECTED.get_or_init(|| parking_lot::RwLock::new(HashSet::new()))
+}
+
+fn system_input_cache_key(endpoint: &str, model_id: &str) -> String {
+    let norm_endpoint = endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
+    let norm_model = model_id
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
+    format!("{norm_endpoint}\n{norm_model}")
+}
+
+fn is_google_system_input_rejected(endpoint: &str, model_id: &str) -> bool {
+    rejected_system_input_cache()
+        .read()
+        .contains(&system_input_cache_key(endpoint, model_id))
+}
+
+fn record_google_system_input_rejected(endpoint: &str, model_id: &str) {
+    let mut cache = rejected_system_input_cache().write();
+    if cache.len() >= MAX_REJECTED_SYSTEM_INPUT_ENDPOINTS {
+        cache.clear();
+    }
+    cache.insert(system_input_cache_key(endpoint, model_id));
+}
+
+/// Whether `(endpoint, model_id)` supports Interactions API `system_input` mid-conversation
+/// updates (Preview, `v1beta` only, Gemini 4+ text/chat models).
+///
+/// If a compatible model or proxy still rejects `system_input` as unsupported, the transport
+/// records the rejection in memory and replays without `system_input`.
+fn google_model_supports_system_input(endpoint: &str, model_id: &str) -> bool {
+    if !endpoint
+        .trim_end_matches('/')
+        .ends_with("/v1beta/interactions")
+    {
+        return false;
+    }
+    let lower = model_id
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
+    let is_gemini_4_plus = matches!(lower.as_str(), "gemini-4" | "gemini-5")
+        || lower.starts_with("gemini-4-")
+        || lower.starts_with("gemini-4.")
+        || lower.starts_with("gemini-5-")
+        || lower.starts_with("gemini-5.");
+    if !is_gemini_4_plus {
+        return false;
+    }
+    let is_non_chat_variant = [
+        "-image",
+        "-tts",
+        "-audio",
+        "-robotics",
+        "-embedding",
+        "-transcribe",
+        "-computer-use",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    !is_non_chat_variant && !is_google_system_input_rejected(endpoint, &lower)
+}
 
 /// Summary of `repair_google_tool_call_signatures` over a replay transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -455,44 +526,67 @@ impl ProviderTransport for GoogleInteractionsTransport {
             .iter()
             .map(|t| serde_json::to_value(t).unwrap_or(Value::Null))
             .collect();
+        let tools_disabled =
+            crate::transport::request_disables_all_tools(&request.provider_options);
+        let current_function_tools: Vec<ToolDefinition> = if tools_disabled {
+            Vec::new()
+        } else {
+            request.tools.clone()
+        };
+        let requested_native_tools = build_google_native_tools(
+            &request.model_id,
+            &request.tools,
+            request.authorized_tool_names.as_deref(),
+            &request.provider_options,
+            tools_disabled,
+        );
+        let tool_choice = google_tool_choice(&request.provider_options);
+        let mut allow_system_input =
+            google_model_supports_system_input(&endpoint, &request.model_id);
+        let mut tier2_allow_system_input = allow_system_input;
 
-        // Check SHA-256 continuation fingerprint against candidate prefixes.
-        let mut tier1_previous_id: Option<String> = None;
-        let mut tier1_delta_messages: Option<Vec<CanonicalMessage>> = None;
+        let tier1_plan = resolve_google_tier1_plan(
+            &endpoint,
+            &request,
+            &tool_values,
+            &current_function_tools,
+            &requested_native_tools,
+            tool_choice,
+            allow_system_input,
+        );
 
-        if let Some(stored) = &request.continuation {
-            for (prefix, delta) in candidate_continuation_splits(&request.messages) {
-                let fp = compute_continuation_fingerprint(&ContinuationFingerprintInput {
-                    provider: "google",
-                    model_id: &request.model_id,
-                    system_prompt: &request.system_prompt,
-                    tools: &tool_values,
-                    authorized_tool_names: request.authorized_tool_names.as_deref(),
-                    canonical_prefix: prefix,
-                    stream_options: &request.provider_options,
-                });
-                if let Some(ProviderContinuationState::Google { interaction_id, .. }) =
-                    validate_continuation_state(Some(stored), "google", &request.model_id, &fp)
-                {
-                    tier1_previous_id = Some(interaction_id.clone());
-                    tier1_delta_messages = Some(delta.to_vec());
-                    break;
-                }
-            }
-        }
-
-        // Tier 1: Stateful delta request with `previous_interaction_id` (if valid).
-        if let (Some(prev_id), Some(delta_msgs)) = (&tier1_previous_id, &tier1_delta_messages) {
-            let tier1_body = build_google_interactions_payload(
+        // Tier 1: Stateful delta request with `previous_interaction_id` (if valid), preserving
+        // the chain's original top-level `system_instruction` and `tools` and carrying eligible
+        // prompt/function-tool changes in a single `system_input` step to keep the prefix cached.
+        if let Some(plan) = tier1_plan {
+            let tier1_body = build_google_interactions_payload_with_options(
                 Some(base_url),
                 &request.model_id,
-                &request.system_prompt,
-                delta_msgs,
-                &request.tools,
-                request.authorized_tool_names.as_deref(),
+                &plan.base_system_instruction,
+                &plan.delta_messages,
+                &plan.base_function_tools,
+                if plan.native_tools_stripped {
+                    &[]
+                } else {
+                    &requested_native_tools
+                },
                 &request.provider_options,
-                Some(prev_id),
+                Some(&plan.previous_interaction_id),
+                GooglePayloadOptions {
+                    step_ctx: plan.step_ctx,
+                    allow_system_input,
+                    leading_delta: plan.leading_delta,
+                },
             );
+            let tier1_used_system_input = payload_has_system_input(&tier1_body);
+            let tier1_seed = allow_system_input.then(|| GoogleChainSeed {
+                endpoint: endpoint.clone(),
+                base_system_instruction: plan.base_system_instruction,
+                base_function_tools: plan.base_function_tools,
+                current_function_tools: current_function_tools.clone(),
+                requested_native_tools: requested_native_tools.clone(),
+                initially_native_tools_stripped: plan.native_tools_stripped,
+            });
             let emitted_visible = Arc::new(AtomicBool::new(false));
             let vis_clone = Arc::clone(&emitted_visible);
             let mut wrapped_sink = |ev: StreamEvent| {
@@ -510,6 +604,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
                     tier1_body,
                     &request,
                     &tool_values,
+                    tier1_seed,
                     budget,
                     &mut wrapped_sink,
                 )
@@ -517,11 +612,32 @@ impl ProviderTransport for GoogleInteractionsTransport {
             {
                 Ok(res) => return Ok(res),
                 Err(err) => {
-                    let can_fallback = !emitted_visible.load(Ordering::SeqCst)
+                    let pre_output = !emitted_visible.load(Ordering::SeqCst)
                         && !err.is_abort
-                        && !budget.cancellation_token().is_cancelled()
+                        && !budget.cancellation_token().is_cancelled();
+                    let unsupported_sys_input =
+                        tier1_used_system_input && is_google_system_input_unsupported_error(&err);
+                    let sys_input_fallback = (tier1_used_system_input || plan.used_base_override)
+                        && is_google_system_input_request_error(&err, plan.used_base_override);
+                    if pre_output && unsupported_sys_input {
+                        tracing::warn!(
+                            "[google] system_input rejected as unsupported ({}); disabling for this model/endpoint and replaying",
+                            err.message
+                        );
+                        record_google_system_input_rejected(&endpoint, &request.model_id);
+                        allow_system_input = false;
+                        tier2_allow_system_input = false;
+                    } else if pre_output && sys_input_fallback && tier1_used_system_input {
+                        tracing::warn!(
+                            "[google] system_input request rejected ({}); retrying with full canonical replay",
+                            err.message
+                        );
+                        tier2_allow_system_input = false;
+                    }
+                    let can_fallback = pre_output
                         && (is_invalid_google_continuation_error(&err)
-                            || is_google_replay_compatibility_error(&err));
+                            || is_google_replay_compatibility_error(&err)
+                            || sys_input_fallback);
                     if !can_fallback {
                         return Err(err);
                     }
@@ -533,16 +649,32 @@ impl ProviderTransport for GoogleInteractionsTransport {
         // Tier 2: Full canonical history replay. Interactions carries thought signatures only on
         // `thought` and built-in tool steps, never on `function_call` / `function_result` steps,
         // so unsigned function calls need no signature repair and thoughts stay enabled.
-        let tier2_body = build_google_interactions_payload(
+        let make_fresh_seed = |supported: bool| {
+            supported.then(|| GoogleChainSeed {
+                endpoint: endpoint.clone(),
+                base_system_instruction: request.system_prompt.clone(),
+                base_function_tools: current_function_tools.clone(),
+                current_function_tools: current_function_tools.clone(),
+                requested_native_tools: requested_native_tools.clone(),
+                initially_native_tools_stripped: false,
+            })
+        };
+        let tier2_body = build_google_interactions_payload_with_options(
             Some(base_url),
             &request.model_id,
             &request.system_prompt,
             &request.messages,
-            &request.tools,
-            request.authorized_tool_names.as_deref(),
+            &current_function_tools,
+            &requested_native_tools,
             &request.provider_options,
             None,
+            GooglePayloadOptions {
+                step_ctx: GoogleStepContext::FullReplay,
+                allow_system_input: tier2_allow_system_input,
+                leading_delta: None,
+            },
         );
+        let tier2_used_system_input = payload_has_system_input(&tier2_body);
 
         let emitted_tier2 = Arc::new(AtomicBool::new(false));
         let vis_tier2 = Arc::clone(&emitted_tier2);
@@ -553,7 +685,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
             on_event(ev);
         };
 
-        match self
+        let tier2_outcome = self
             .run_single_tier(
                 base_url,
                 &endpoint,
@@ -561,50 +693,138 @@ impl ProviderTransport for GoogleInteractionsTransport {
                 tier2_body,
                 &request,
                 &tool_values,
+                make_fresh_seed(allow_system_input),
                 budget,
                 &mut tier2_sink,
             )
-            .await
-        {
-            Ok(res) => Ok(res),
-            Err(err) => {
-                let can_retry_tier3 = !emitted_tier2.load(Ordering::SeqCst)
-                    && !err.is_abort
-                    && !budget.cancellation_token().is_cancelled()
-                    && is_google_replay_compatibility_error(&err);
-                if !can_retry_tier3 {
-                    return Err(err);
-                }
+            .await;
 
-                // Tier 3: Sanitized text-only transcript replay (`sanitize_google_replay_messages`).
-                let sanitized = sanitize_google_replay_messages(&request.messages);
-                if sanitized.is_empty() || sanitized == request.messages {
-                    return Err(err);
+        let (tier2_err, emitted_before_tier3) = match tier2_outcome {
+            Ok(res) => return Ok(res),
+            Err(err) => {
+                let pre_output = !emitted_tier2.load(Ordering::SeqCst)
+                    && !err.is_abort
+                    && !budget.cancellation_token().is_cancelled();
+                if pre_output
+                    && tier2_used_system_input
+                    && is_google_system_input_request_error(&err, false)
+                {
+                    if is_google_system_input_unsupported_error(&err) {
+                        tracing::warn!(
+                            "[google] system_input rejected as unsupported on replay ({}); disabling for this model/endpoint",
+                            err.message
+                        );
+                        record_google_system_input_rejected(&endpoint, &request.model_id);
+                        allow_system_input = false;
+                    } else {
+                        tracing::warn!(
+                            "[google] system_input rejected on replay ({}); retrying replay with user_input",
+                            err.message
+                        );
+                    }
+                    let tier2_retry_body = build_google_interactions_payload_with_options(
+                        Some(base_url),
+                        &request.model_id,
+                        &request.system_prompt,
+                        &request.messages,
+                        &current_function_tools,
+                        &requested_native_tools,
+                        &request.provider_options,
+                        None,
+                        GooglePayloadOptions {
+                            step_ctx: GoogleStepContext::FullReplay,
+                            allow_system_input: false,
+                            leading_delta: None,
+                        },
+                    );
+                    let emitted_retry = Arc::new(AtomicBool::new(false));
+                    let vis_retry = Arc::clone(&emitted_retry);
+                    let mut retry_sink = |ev: StreamEvent| {
+                        if ev.is_visible_output() {
+                            vis_retry.store(true, Ordering::SeqCst);
+                        }
+                        on_event(ev);
+                    };
+                    match self
+                        .run_single_tier(
+                            base_url,
+                            &endpoint,
+                            &headers,
+                            tier2_retry_body,
+                            &request,
+                            &tool_values,
+                            make_fresh_seed(allow_system_input),
+                            budget,
+                            &mut retry_sink,
+                        )
+                        .await
+                    {
+                        Ok(res) => return Ok(res),
+                        Err(retry_err) => (retry_err, emitted_retry.load(Ordering::SeqCst)),
+                    }
+                } else {
+                    (err, emitted_tier2.load(Ordering::SeqCst))
                 }
-                let tier3_body = build_google_interactions_payload(
-                    Some(base_url),
-                    &request.model_id,
-                    &request.system_prompt,
-                    &sanitized,
-                    &request.tools,
-                    request.authorized_tool_names.as_deref(),
-                    &request.provider_options,
-                    None,
-                );
-                self.run_single_tier(
-                    base_url,
-                    &endpoint,
-                    &headers,
-                    tier3_body,
-                    &request,
-                    &tool_values,
-                    budget,
-                    on_event,
-                )
-                .await
             }
+        };
+
+        let can_retry_tier3 = !emitted_before_tier3
+            && !tier2_err.is_abort
+            && !budget.cancellation_token().is_cancelled()
+            && is_google_replay_compatibility_error(&tier2_err);
+        if !can_retry_tier3 {
+            return Err(tier2_err);
         }
+
+        // Tier 3: Sanitized text-only transcript replay (`sanitize_google_replay_messages`).
+        let sanitized = sanitize_google_replay_messages(&request.messages);
+        if sanitized.is_empty() || sanitized == request.messages {
+            return Err(tier2_err);
+        }
+        let tier3_body = build_google_interactions_payload_with_options(
+            Some(base_url),
+            &request.model_id,
+            &request.system_prompt,
+            &sanitized,
+            &current_function_tools,
+            &requested_native_tools,
+            &request.provider_options,
+            None,
+            GooglePayloadOptions::default(),
+        );
+        self.run_single_tier(
+            base_url,
+            &endpoint,
+            &headers,
+            tier3_body,
+            &request,
+            &tool_values,
+            None,
+            budget,
+            on_event,
+        )
+        .await
     }
+}
+
+struct GoogleChainSeed {
+    endpoint: String,
+    base_system_instruction: String,
+    base_function_tools: Vec<ToolDefinition>,
+    current_function_tools: Vec<ToolDefinition>,
+    requested_native_tools: Vec<Value>,
+    initially_native_tools_stripped: bool,
+}
+
+struct GoogleTier1Plan {
+    previous_interaction_id: String,
+    delta_messages: Vec<CanonicalMessage>,
+    step_ctx: GoogleStepContext,
+    base_system_instruction: String,
+    base_function_tools: Vec<ToolDefinition>,
+    native_tools_stripped: bool,
+    leading_delta: Option<GoogleSystemInputDelta>,
+    used_base_override: bool,
 }
 
 impl GoogleInteractionsTransport {
@@ -617,6 +837,7 @@ impl GoogleInteractionsTransport {
         wire_body: Value,
         request: &ProviderStepRequest,
         tool_values: &[Value],
+        chain_seed: Option<GoogleChainSeed>,
         budget: &StepBudget,
         sink: &mut S,
     ) -> Result<ProviderStepResult, ProviderTransportError> {
@@ -628,6 +849,8 @@ impl GoogleInteractionsTransport {
         let turn_id = request.turn_id.clone();
         let model_id = request.model_id.clone();
         let attempt_timeout_ms = request.policy.timeout_ms;
+        let stripped_native_tools = Arc::new(AtomicBool::new(false));
+        let stripped_native_tools_for_attempt = Arc::clone(&stripped_native_tools);
 
         let mut step_result = execute_step_with_sink(
             &request.policy,
@@ -641,6 +864,8 @@ impl GoogleInteractionsTransport {
                 let wire_body = Arc::clone(&wire_body);
                 let turn_id = turn_id.clone();
                 let model_id = model_id.clone();
+                let stripped_native_tools = Arc::clone(&stripped_native_tools_for_attempt);
+                stripped_native_tools.store(false, Ordering::SeqCst);
 
                 async move {
                     let timeout_dur = budget.attempt_timeout(attempt_timeout_ms)?;
@@ -677,6 +902,7 @@ impl GoogleInteractionsTransport {
                                     "[google] native tool request rejected ({}); retrying without native tools",
                                     err.message
                                 );
+                                stripped_native_tools.store(true, Ordering::SeqCst);
                                 downgraded_body = Some(stripped);
                             }
                             Err(err) => {
@@ -735,6 +961,7 @@ impl GoogleInteractionsTransport {
 
         if let Some(ProviderContinuationState::Google {
             request_fingerprint,
+            system_input_state,
             ..
         }) = &mut step_result.continuation
         {
@@ -752,6 +979,31 @@ impl GoogleInteractionsTransport {
                     canonical_prefix: &next_prefix,
                     stream_options: &request.provider_options,
                 });
+            *system_input_state = chain_seed.map(|seed| {
+                let context_fingerprint = compute_google_context_fingerprint(
+                    &seed.endpoint,
+                    &request.model_id,
+                    &next_prefix,
+                    &seed.requested_native_tools,
+                    &request.provider_options,
+                );
+                let active_system_prompt = (request.system_prompt != seed.base_system_instruction)
+                    .then(|| request.system_prompt.clone());
+                let active_function_tools = (!function_tools_equivalent(
+                    &seed.base_function_tools,
+                    &seed.current_function_tools,
+                ))
+                .then_some(seed.current_function_tools);
+                GoogleSystemInputState {
+                    context_fingerprint,
+                    base_system_instruction: seed.base_system_instruction,
+                    active_system_prompt,
+                    base_function_tools: seed.base_function_tools,
+                    active_function_tools,
+                    native_tools_stripped: seed.initially_native_tools_stripped
+                        || stripped_native_tools.load(Ordering::SeqCst),
+                }
+            });
         }
 
         Ok(step_result)
@@ -833,6 +1085,106 @@ fn is_google_replay_compatibility_error(err: &ProviderTransportError) -> bool {
         || lower.contains("not implemented")
         || (lower.contains("tool type of tool_call part")
             && lower.contains("does not match with tool call context"))
+}
+
+fn is_google_client_or_unimplemented_rejection(err: &ProviderTransportError, lower: &str) -> bool {
+    matches!(err.status, Some(400 | 422 | 501))
+        || matches!(
+            err.code.as_deref(),
+            Some("invalid_request" | "invalid_argument" | "unimplemented")
+        )
+        || lower.contains("400")
+        || lower.contains("not supported")
+        || lower.contains("unsupported")
+        || lower.contains("not implemented")
+        || lower.contains("unimplemented")
+}
+
+/// True when the upstream model or proxy explicitly reports that `system_input` (or the underlying
+/// `developer` role) is unsupported, so the caller should disable it for this `(endpoint, model)`.
+fn is_google_system_input_unsupported_error(err: &ProviderTransportError) -> bool {
+    let lower = err.message.to_ascii_lowercase();
+    if err.code.as_deref() == Some("model_not_found") || is_google_model_not_found_message(&lower) {
+        return false;
+    }
+    if !is_google_client_or_unimplemented_rejection(err, &lower) {
+        return false;
+    }
+    let mentions_step = lower.contains("system_input")
+        || lower.contains("added_tools")
+        || lower.contains("removed_tools");
+    let mentions_unsupported = [
+        "not supported",
+        "does not support",
+        "unsupported",
+        "doesn't serve",
+        "does not serve",
+        "unknown",
+        "unrecognized",
+        "unimplemented",
+        "not implemented",
+        "not enabled",
+        "not allowed",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if mentions_step && mentions_unsupported {
+        return true;
+    }
+    let mentions_developer_role = lower.contains("developer role")
+        || lower.contains("developer instruction")
+        || lower.contains("got developer")
+        || lower.contains("got 'developer'")
+        || lower.contains("got \"developer\"")
+        || lower.contains("role: developer");
+    let mentions_role_rejection = [
+        "not enabled",
+        "not supported",
+        "does not support",
+        "unsupported",
+        "valid role",
+        "invalid role",
+        "only supports",
+        "not allowed",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    mentions_developer_role && mentions_role_rejection
+}
+
+/// True when a request carrying a `system_input` step (or chaining over a diverged baseline after
+/// an earlier `system_input`) failed with a validation/support error that warrants resetting to a
+/// full canonical replay.
+fn is_google_system_input_request_error(
+    err: &ProviderTransportError,
+    include_tool_state_mismatch: bool,
+) -> bool {
+    if is_google_system_input_unsupported_error(err) {
+        return true;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    if err.code.as_deref() == Some("model_not_found") || is_google_model_not_found_message(&lower) {
+        return false;
+    }
+    if !is_google_client_or_unimplemented_rejection(err, &lower) {
+        return false;
+    }
+    if lower.contains("system_input")
+        || lower.contains("added_tools")
+        || lower.contains("removed_tools")
+    {
+        return true;
+    }
+    include_tool_state_mismatch
+        && (lower.contains("already active")
+            || lower.contains("not currently active")
+            || lower.contains("re-declar")
+            || (lower.contains("tool")
+                && (lower.contains("undeclared")
+                    || lower.contains("not declared")
+                    || lower.contains("does not match")
+                    || lower.contains("already declared")
+                    || lower.contains("removed tool"))))
 }
 
 fn history_has_disabled_code_execution(messages: &[CanonicalMessage]) -> bool {
@@ -996,6 +1348,89 @@ fn google_string_array(value: Option<&Value>) -> Vec<String> {
 
 fn google_opt<'a>(opts: &'a Map<String, Value>, camel: &str, snake: &str) -> Option<&'a Value> {
     read_google_opt(opts, camel).or_else(|| read_google_opt(opts, snake))
+}
+
+fn resolve_google_compaction_mode(
+    provider_options: &Map<String, Value>,
+    model_id: &str,
+) -> cowork_config::ModelCompactionMode {
+    if let Some(cm) = google_opt(provider_options, "contextManagement", "context_management")
+        .and_then(Value::as_object)
+        && let Some(raw) = cm.get("compaction").and_then(Value::as_str)
+    {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => return cowork_config::ModelCompactionMode::Auto,
+            "off" | "disabled" => return cowork_config::ModelCompactionMode::Disabled,
+            _ => {}
+        }
+    }
+    if let Some(root) = provider_options
+        .get("coworkHome")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return cowork_config::read_model_compaction_mode_for_root_sync(
+            std::path::Path::new(root),
+            cowork_config::ProviderName::Google,
+            model_id,
+        );
+    }
+    cowork_config::ModelCompactionMode::Disabled
+}
+
+fn is_same_google_model(stored: Option<&str>, current: &str) -> bool {
+    fn normalize(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        trimmed.strip_prefix("models/").unwrap_or(trimmed)
+    }
+    let current_norm = normalize(current);
+    !current_norm.is_empty()
+        && stored
+            .map(normalize)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|s| s.eq_ignore_ascii_case(current_norm))
+}
+
+fn is_valid_compaction_step(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| {
+        obj.get("type").and_then(Value::as_str) == Some("compaction")
+            && obj
+                .get("signature")
+                .and_then(Value::as_str)
+                .is_some_and(|sig| !sig.trim().is_empty())
+    })
+}
+
+fn is_google_compaction_block(block: &ContentBlock) -> bool {
+    matches!(
+        block,
+        ContentBlock::Thinking { provider_meta, .. }
+            if provider_meta.extra.contains_key(GOOGLE_COMPACTION_STEP_META_KEY)
+    )
+}
+
+fn google_compaction_step_for_replay<'a>(
+    origin: GoogleReplayOrigin,
+    stored_model: Option<&str>,
+    current_model: &str,
+    block: &'a ContentBlock,
+) -> Option<&'a Value> {
+    if origin != GoogleReplayOrigin::Google || !is_same_google_model(stored_model, current_model) {
+        return None;
+    }
+    let ContentBlock::Thinking {
+        redacted: true,
+        provider_meta,
+        ..
+    } = block
+    else {
+        return None;
+    };
+    provider_meta
+        .extra
+        .get(GOOGLE_COMPACTION_STEP_META_KEY)
+        .filter(|step| is_valid_compaction_step(step))
 }
 
 /// Optional Gemini File Search tool declaration. File search is explicit because it needs at
@@ -1255,6 +1690,701 @@ fn google_mcp_server_tools(opts: &Map<String, Value>) -> Vec<Value> {
     out
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum GoogleStepContext {
+    /// Full replay without `previous_interaction_id`.
+    #[default]
+    FullReplay,
+    /// Delta appended immediately after a stored interaction ending in `model_output`.
+    DeltaAfterModelOutput,
+    /// Delta appended after a stored interaction that did not end in `model_output` (for example
+    /// `function_call`, bare `compaction`, or `function_result`).
+    DeltaOther,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct GoogleSystemInputDelta {
+    text_parts: Vec<String>,
+    removed_tools: Vec<Value>,
+    added_tools: Vec<Value>,
+}
+
+impl GoogleSystemInputDelta {
+    fn is_empty(&self) -> bool {
+        self.text_parts.iter().all(|t| t.trim().is_empty())
+            && self.removed_tools.is_empty()
+            && self.added_tools.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct GooglePayloadOptions {
+    step_ctx: GoogleStepContext,
+    allow_system_input: bool,
+    leading_delta: Option<GoogleSystemInputDelta>,
+}
+
+fn function_tool_to_wire(tool: &ToolDefinition) -> Value {
+    json!({
+        "type": "function",
+        "name": tool.name,
+        "description": tool.description,
+        "parameters": tool.parameters,
+    })
+}
+
+fn has_duplicate_tool_names(tools: &[ToolDefinition]) -> bool {
+    let mut seen = HashSet::with_capacity(tools.len());
+    tools.iter().any(|t| !seen.insert(t.name.as_str()))
+}
+
+fn function_tools_equivalent(a: &[ToolDefinition], b: &[ToolDefinition]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let a_map: HashMap<&str, &ToolDefinition> = a.iter().map(|t| (t.name.as_str(), t)).collect();
+    if a_map.len() != a.len() {
+        return false;
+    }
+    let b_map: HashMap<&str, &ToolDefinition> = b.iter().map(|t| (t.name.as_str(), t)).collect();
+    b_map.len() == b.len() && a_map == b_map
+}
+
+/// Computes `(removed_tools, added_tools)` to transition from `active` to `current` custom
+/// `function` tools inside a Gemini `system_input` step.
+///
+/// Gemini processes `removed_tools` before `added_tools` in the same step, so a tool whose
+/// `description` or `parameters` changed in place appears in both lists.
+fn diff_function_tools(
+    active: &[ToolDefinition],
+    current: &[ToolDefinition],
+) -> (Vec<Value>, Vec<Value>) {
+    let active_by_name: BTreeMap<&str, &ToolDefinition> =
+        active.iter().map(|t| (t.name.as_str(), t)).collect();
+    let current_by_name: BTreeMap<&str, &ToolDefinition> =
+        current.iter().map(|t| (t.name.as_str(), t)).collect();
+
+    let mut removed_names: BTreeSet<&str> = BTreeSet::new();
+    let mut added_by_name: BTreeMap<&str, &ToolDefinition> = BTreeMap::new();
+
+    for (name, prev) in &active_by_name {
+        match current_by_name.get(name) {
+            None => {
+                removed_names.insert(*name);
+            }
+            Some(next)
+                if prev.description != next.description || prev.parameters != next.parameters =>
+            {
+                removed_names.insert(*name);
+                added_by_name.insert(*name, *next);
+            }
+            Some(_) => {}
+        }
+    }
+    for (name, next) in &current_by_name {
+        if !active_by_name.contains_key(name) {
+            added_by_name.insert(*name, *next);
+        }
+    }
+
+    let removed_tools = removed_names
+        .into_iter()
+        .map(|name| json!({ "type": "function", "name": name }))
+        .collect();
+    let added_tools = added_by_name
+        .into_values()
+        .map(function_tool_to_wire)
+        .collect();
+    (removed_tools, added_tools)
+}
+
+/// Gemini documents that `tool_choice` only governs tools in the initial top-level `tools` list,
+/// not functions added via `added_tools`. Skip `system_input` chaining when `tool_choice` is
+/// `"none"` and any current function tool is absent from or modified relative to `base`.
+fn has_added_or_modified_tool_relative_to_base(
+    base: &[ToolDefinition],
+    current: &[ToolDefinition],
+) -> bool {
+    let base_by_name: HashMap<&str, &ToolDefinition> =
+        base.iter().map(|t| (t.name.as_str(), t)).collect();
+    current.iter().any(|tool| {
+        base_by_name.get(tool.name.as_str()).is_none_or(|orig| {
+            orig.description != tool.description || orig.parameters != tool.parameters
+        })
+    })
+}
+
+fn google_tool_choice(provider_options: &Map<String, Value>) -> Option<&str> {
+    read_google_opt(provider_options, "toolChoice")
+        .and_then(Value::as_str)
+        .filter(|tc| matches!(*tc, "auto" | "any" | "none" | "validated"))
+}
+
+fn build_google_native_tools(
+    model_id: &str,
+    tools: &[ToolDefinition],
+    authorized_tool_names: Option<&[String]>,
+    provider_options: &Map<String, Value>,
+    tools_disabled: bool,
+) -> Vec<Value> {
+    if tools_disabled {
+        return Vec::new();
+    }
+    let mut native_tools = Vec::new();
+    // TS `buildGoogleStreamOptions`: `getGoogleNativeWebSearchFromProviderOptions` (default on).
+    let native_web_requested =
+        cowork_config::web_search_options::google_native_web_search_enabled(Some(provider_options));
+    let web_authorized = match authorized_tool_names {
+        Some(names) => names.iter().any(|n| n == "webSearch" || n == "webFetch"),
+        None => tools
+            .iter()
+            .any(|t| t.name == "webSearch" || t.name == "webFetch"),
+    };
+    if native_web_requested && web_authorized {
+        native_tools.push(json!({
+            "type": "google_search",
+            "search_types": google_native_search_types(provider_options, model_id),
+        }));
+    }
+    let url_context_requested = web_authorized
+        && google_option_bool(provider_options, "nativeUrlContext").unwrap_or(native_web_requested);
+    if url_context_requested {
+        native_tools.push(json!({ "type": "url_context" }));
+    }
+    if let Some(file_search) = google_file_search_tool(provider_options) {
+        native_tools.push(file_search);
+    }
+    if let Some(maps) = google_maps_tool(provider_options) {
+        native_tools.push(maps);
+    }
+    native_tools.extend(google_mcp_server_tools(provider_options));
+    native_tools
+}
+
+fn compute_google_context_fingerprint(
+    endpoint: &str,
+    model_id: &str,
+    canonical_prefix: &[CanonicalMessage],
+    requested_native_tools: &[Value],
+    provider_options: &Map<String, Value>,
+) -> String {
+    let norm_endpoint = endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
+    compute_continuation_fingerprint(&ContinuationFingerprintInput {
+        provider: "google-interactions-ctx",
+        model_id,
+        system_prompt: &norm_endpoint,
+        tools: requested_native_tools,
+        authorized_tool_names: None,
+        canonical_prefix,
+        stream_options: provider_options,
+    })
+}
+
+fn resolve_google_tier1_plan(
+    endpoint: &str,
+    request: &ProviderStepRequest,
+    tool_values: &[Value],
+    current_function_tools: &[ToolDefinition],
+    requested_native_tools: &[Value],
+    tool_choice: Option<&str>,
+    allow_system_input: bool,
+) -> Option<GoogleTier1Plan> {
+    let stored = request.continuation.as_ref()?;
+    let splits = candidate_continuation_splits(&request.messages);
+
+    // Pass 1: exact continuation fingerprint match (prompt, tools, and options unchanged).
+    for (prefix, delta) in &splits {
+        let fp = compute_continuation_fingerprint(&ContinuationFingerprintInput {
+            provider: "google",
+            model_id: &request.model_id,
+            system_prompt: &request.system_prompt,
+            tools: tool_values,
+            authorized_tool_names: request.authorized_tool_names.as_deref(),
+            canonical_prefix: prefix,
+            stream_options: &request.provider_options,
+        });
+        if let Some(ProviderContinuationState::Google {
+            interaction_id,
+            system_input_state,
+            ..
+        }) = validate_continuation_state(Some(stored), "google", &request.model_id, &fp)
+        {
+            let (base_system, base_tools, native_tools_stripped, used_base_override) =
+                match system_input_state {
+                    Some(state) => {
+                        let diverged = state.has_diverged_from_base();
+                        if diverged && !allow_system_input {
+                            return None;
+                        }
+                        if tool_choice == Some("none")
+                            && diverged
+                            && has_added_or_modified_tool_relative_to_base(
+                                &state.base_function_tools,
+                                current_function_tools,
+                            )
+                        {
+                            return None;
+                        }
+                        (
+                            state.base_system_instruction.clone(),
+                            state.base_function_tools.clone(),
+                            state.native_tools_stripped,
+                            diverged,
+                        )
+                    }
+                    None => (
+                        request.system_prompt.clone(),
+                        current_function_tools.to_vec(),
+                        false,
+                        false,
+                    ),
+                };
+            let step_ctx = if prefix_ends_with_model_output(prefix, &request.model_id) {
+                GoogleStepContext::DeltaAfterModelOutput
+            } else {
+                GoogleStepContext::DeltaOther
+            };
+            return Some(GoogleTier1Plan {
+                previous_interaction_id: interaction_id.clone(),
+                delta_messages: delta.to_vec(),
+                step_ctx,
+                base_system_instruction: base_system,
+                base_function_tools: base_tools,
+                native_tools_stripped,
+                leading_delta: None,
+                used_base_override,
+            });
+        }
+    }
+
+    // Pass 2: `system_input` mid-conversation delta match when only `system_prompt`, custom
+    // `function` tools, or non-wire `authorized_tool_names` changed.
+    if !allow_system_input {
+        return None;
+    }
+    let ProviderContinuationState::Google {
+        model,
+        interaction_id,
+        system_input_state: Some(state),
+        ..
+    } = stored
+    else {
+        return None;
+    };
+    if model != &request.model_id
+        || state.context_fingerprint.is_empty()
+        || has_duplicate_tool_names(&state.base_function_tools)
+        || has_duplicate_tool_names(state.effective_function_tools())
+        || has_duplicate_tool_names(current_function_tools)
+    {
+        return None;
+    }
+
+    for (prefix, delta) in &splits {
+        let ctx_fp = compute_google_context_fingerprint(
+            endpoint,
+            &request.model_id,
+            prefix,
+            requested_native_tools,
+            &request.provider_options,
+        );
+        if ctx_fp != state.context_fingerprint {
+            continue;
+        }
+        if tool_choice == Some("none")
+            && has_added_or_modified_tool_relative_to_base(
+                &state.base_function_tools,
+                current_function_tools,
+            )
+        {
+            continue;
+        }
+        let sys_delta =
+            format_system_prompt_delta(state.effective_system_prompt(), &request.system_prompt);
+        let (removed_tools, added_tools) =
+            diff_function_tools(state.effective_function_tools(), current_function_tools);
+        let needs_delta =
+            sys_delta.is_some() || !removed_tools.is_empty() || !added_tools.is_empty();
+        let prefix_ok = prefix_ends_with_model_output(prefix, &request.model_id);
+        if needs_delta && (!prefix_ok || !delta_supports_leading_system_input(delta)) {
+            continue;
+        }
+        let leading_delta = needs_delta.then(|| GoogleSystemInputDelta {
+            text_parts: sys_delta.into_iter().collect(),
+            removed_tools,
+            added_tools,
+        });
+        let used_base_override = needs_delta
+            || state.has_diverged_from_base()
+            || request.system_prompt != state.base_system_instruction
+            || !function_tools_equivalent(&state.base_function_tools, current_function_tools);
+        return Some(GoogleTier1Plan {
+            previous_interaction_id: interaction_id.clone(),
+            delta_messages: delta.to_vec(),
+            step_ctx: if prefix_ok {
+                GoogleStepContext::DeltaAfterModelOutput
+            } else {
+                GoogleStepContext::DeltaOther
+            },
+            base_system_instruction: state.base_system_instruction.clone(),
+            base_function_tools: state.base_function_tools.clone(),
+            native_tools_stripped: state.native_tools_stripped,
+            leading_delta,
+            used_base_override,
+        });
+    }
+
+    None
+}
+
+fn build_system_input_step(delta: GoogleSystemInputDelta) -> Option<Value> {
+    let content: Vec<Value> = delta
+        .text_parts
+        .into_iter()
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| json!({ "type": "text", "text": text }))
+        .collect();
+    if content.is_empty() && delta.removed_tools.is_empty() && delta.added_tools.is_empty() {
+        return None;
+    }
+    let mut step = Map::new();
+    step.insert(
+        "type".to_string(),
+        Value::String("system_input".to_string()),
+    );
+    if !content.is_empty() {
+        step.insert("content".to_string(), Value::Array(content));
+    }
+    if !delta.removed_tools.is_empty() {
+        step.insert(
+            "removed_tools".to_string(),
+            Value::Array(delta.removed_tools),
+        );
+    }
+    if !delta.added_tools.is_empty() {
+        step.insert("added_tools".to_string(), Value::Array(delta.added_tools));
+    }
+    Some(Value::Object(step))
+}
+
+fn payload_has_system_input(body: &Value) -> bool {
+    body.get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|steps| {
+            steps
+                .iter()
+                .any(|step| step.get("type").and_then(Value::as_str) == Some("system_input"))
+        })
+}
+
+fn system_message_text_only_parts(msg: &CanonicalMessage) -> Option<Vec<String>> {
+    let parts = rich_parts_from_blocks(&msg.content);
+    let mut texts = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part.get("type").and_then(Value::as_str) != Some("text") {
+            return None;
+        }
+        if let Some(text) = part.get("text").and_then(Value::as_str)
+            && !text.trim().is_empty()
+        {
+            texts.push(text.to_string());
+        }
+    }
+    Some(texts)
+}
+
+fn message_has_tool_result(msg: &CanonicalMessage) -> bool {
+    msg.role == MessageRole::Tool
+        && msg
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+}
+
+fn turn_has_function_result(messages: &[CanonicalMessage], start_idx: usize) -> bool {
+    for msg in &messages[start_idx..] {
+        if msg.role == MessageRole::Assistant {
+            break;
+        }
+        if message_has_tool_result(msg) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when the current non-assistant turn starting at `start_idx` contains at least one
+/// non-empty `MessageRole::User` message before any `Assistant` or `Tool` result step.
+fn turn_has_user_input(messages: &[CanonicalMessage], start_idx: usize) -> bool {
+    for msg in &messages[start_idx..] {
+        match msg.role {
+            MessageRole::User => {
+                if !rich_parts_from_blocks(&msg.content).is_empty() {
+                    return true;
+                }
+            }
+            MessageRole::System | MessageRole::Developer => {}
+            MessageRole::Assistant => return false,
+            MessageRole::Tool => {
+                if message_has_tool_result(msg) {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn prefix_ends_with_model_output(prefix: &[CanonicalMessage], model_id: &str) -> bool {
+    let Some(last) = prefix.last() else {
+        return false;
+    };
+    if last.role != MessageRole::Assistant {
+        return false;
+    }
+    let steps = convert_messages_to_interactions_steps(std::slice::from_ref(last), model_id);
+    steps
+        .last()
+        .and_then(|s| s.get("type"))
+        .and_then(Value::as_str)
+        == Some("model_output")
+}
+
+/// Gemini rejects `system_input` in the same request as `function_result` (in any order) or when
+/// not immediately followed by a `user_input` step.
+fn delta_supports_leading_system_input(delta: &[CanonicalMessage]) -> bool {
+    !delta.iter().any(message_has_tool_result) && turn_has_user_input(delta, 0)
+}
+
+struct PromptSection<'a> {
+    heading: Option<&'a str>,
+    occurrence: usize,
+    raw: String,
+    body_trimmed: String,
+}
+
+fn update_fence_state(line: &str, in_fence: &mut Option<(char, usize)>) {
+    let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
+    if leading_spaces > 3 {
+        return;
+    }
+    let rest = &line[leading_spaces..];
+    let Some(first) = rest.chars().next().filter(|c| matches!(*c, '`' | '~')) else {
+        return;
+    };
+    let run_len = rest.chars().take_while(|c| *c == first).count();
+    if run_len < 3 {
+        return;
+    }
+    let trailing = &rest[run_len..];
+    match *in_fence {
+        Some((ch, open_len))
+            if ch == first
+                && run_len >= open_len
+                && trailing.bytes().all(|b| matches!(b, b' ' | b'\t')) =>
+        {
+            *in_fence = None;
+        }
+        None if first != '`' || !trailing.contains('`') => {
+            *in_fence = Some((first, run_len));
+        }
+        _ => {}
+    }
+}
+
+fn parse_top_heading(line: &str) -> Option<&str> {
+    let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    if (rest.starts_with("# ") || rest.starts_with("## "))
+        && !rest.trim_start_matches('#').trim().is_empty()
+    {
+        Some(rest.trim_end())
+    } else {
+        None
+    }
+}
+
+fn flush_markdown_section<'a>(
+    sections: &mut Vec<PromptSection<'a>>,
+    counts: &mut HashMap<Option<&'a str>, usize>,
+    heading: Option<&'a str>,
+    lines: &mut Vec<&'a str>,
+) {
+    let raw = lines.join("\n");
+    let body_trimmed = raw.trim_end().to_string();
+    lines.clear();
+    if heading.is_none() && body_trimmed.trim().is_empty() {
+        return;
+    }
+    let occ = *counts.entry(heading).or_insert(0);
+    *counts.get_mut(&heading).expect("inserted") += 1;
+    sections.push(PromptSection {
+        heading,
+        occurrence: occ,
+        raw,
+        body_trimmed,
+    });
+}
+
+fn parse_markdown_sections<'a>(prompt: &'a str) -> Vec<PromptSection<'a>> {
+    let mut sections: Vec<PromptSection<'a>> = Vec::new();
+    let mut counts: HashMap<Option<&'a str>, usize> = HashMap::new();
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut cur_heading: Option<&'a str> = None;
+    let mut cur_lines: Vec<&'a str> = Vec::new();
+    let mut started = false;
+
+    for line in prompt.lines() {
+        let was_in_fence = in_fence.is_some();
+        update_fence_state(line, &mut in_fence);
+        if !was_in_fence
+            && in_fence.is_none()
+            && let Some(heading) = parse_top_heading(line)
+        {
+            if started {
+                flush_markdown_section(&mut sections, &mut counts, cur_heading, &mut cur_lines);
+            }
+            cur_heading = Some(heading);
+            started = true;
+            cur_lines.push(line);
+            continue;
+        }
+        started = true;
+        cur_lines.push(line);
+    }
+    if started {
+        flush_markdown_section(&mut sections, &mut counts, cur_heading, &mut cur_lines);
+    }
+    sections
+}
+
+fn format_section_label(heading: Option<&str>, occurrence: usize) -> String {
+    match heading {
+        Some(h) if occurrence == 0 => format!("`{h}`"),
+        Some(h) => format!("`{h}` (occurrence {})", occurrence + 1),
+        None => "introductory text before the first heading".to_string(),
+    }
+}
+
+/// Renders a concise, authoritative `system_input` text describing how `next` differs from `prev`.
+///
+/// Gemini retains the initial top-level `system_instruction` and all prior `system_input` steps in
+/// context, so updates must explicitly state what was added, replaced, or removed. For layered
+/// markdown prompts (such as Cowork's `#`/`##` sections), only changed sections are emitted.
+fn format_system_prompt_delta(prev: &str, next: &str) -> Option<String> {
+    if prev == next || prev.trim() == next.trim() {
+        return None;
+    }
+    let prev_trimmed = prev.trim();
+    let next_trimmed = next.trim();
+    if prev_trimmed.is_empty() {
+        return Some(next_trimmed.to_string());
+    }
+    if next_trimmed.is_empty() {
+        return Some(
+            "System instruction update: All earlier system instructions have been cleared and no longer apply. Ignore them going forward."
+                .to_string(),
+        );
+    }
+
+    let full_replacement = format!(
+        "System instruction update: Replace the earlier system instructions with the following (ignore any earlier system instructions that were removed or conflict with this):\n\n{next_trimmed}"
+    );
+
+    let prev_sections = parse_markdown_sections(prev);
+    let next_sections = parse_markdown_sections(next);
+    let both_headed = prev_sections.iter().any(|s| s.heading.is_some())
+        && next_sections.iter().any(|s| s.heading.is_some());
+    if both_headed {
+        let prev_map: HashMap<(Option<&str>, usize), &PromptSection<'_>> = prev_sections
+            .iter()
+            .map(|s| ((s.heading, s.occurrence), s))
+            .collect();
+        let next_map: HashMap<(Option<&str>, usize), &PromptSection<'_>> = next_sections
+            .iter()
+            .map(|s| ((s.heading, s.occurrence), s))
+            .collect();
+        let unchanged_count = next_sections
+            .iter()
+            .filter(|s| {
+                prev_map
+                    .get(&(s.heading, s.occurrence))
+                    .is_some_and(|p| p.body_trimmed == s.body_trimmed)
+            })
+            .count();
+
+        if unchanged_count > 0 {
+            let mut parts: Vec<String> = Vec::new();
+            for sec in &prev_sections {
+                if !next_map.contains_key(&(sec.heading, sec.occurrence)) {
+                    let label = format_section_label(sec.heading, sec.occurrence);
+                    parts.push(format!(
+                        "Removed section (ignore the earlier {label}; it no longer applies)."
+                    ));
+                }
+            }
+            for sec in &next_sections {
+                match prev_map.get(&(sec.heading, sec.occurrence)) {
+                    None => {
+                        parts.push(format!("Added section:\n{}", sec.raw.trim_end()));
+                    }
+                    Some(prev_sec) if prev_sec.body_trimmed != sec.body_trimmed => {
+                        let label = format_section_label(sec.heading, sec.occurrence);
+                        parts.push(format!(
+                            "Updated section (replaces the earlier {label}):\n{}",
+                            sec.raw.trim_end()
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            if !parts.is_empty() {
+                let delta = format!(
+                    "System instruction update: The active system instructions have changed. Apply the updates below on top of the earlier system instructions; unchanged sections remain in effect, and any conflicting earlier instructions are superseded.\n\n{}",
+                    parts.join("\n\n")
+                );
+                return Some(if delta.len() < full_replacement.len() {
+                    delta
+                } else {
+                    full_replacement
+                });
+            }
+            let prev_keys: Vec<_> = prev_sections
+                .iter()
+                .map(|s| (s.heading, s.occurrence))
+                .collect();
+            let next_keys: Vec<_> = next_sections
+                .iter()
+                .map(|s| (s.heading, s.occurrence))
+                .collect();
+            if prev_keys == next_keys {
+                return None;
+            }
+            return Some(full_replacement);
+        }
+    }
+
+    // Plain-text line-boundary append: avoid splitting mid-line where sentence meaning shifts.
+    let prev_end = prev.trim_end();
+    let next_end = next.trim_end();
+    if let Some(rest) = next_end.strip_prefix(prev_end)
+        && (rest.starts_with('\n') || rest.starts_with("\r\n"))
+    {
+        let added = rest.trim();
+        if !added.is_empty() {
+            return Some(format!(
+                "System instruction update: Additional system instructions (all earlier system instructions remain in effect unless superseded below):\n\n{added}"
+            ));
+        }
+    }
+
+    Some(full_replacement)
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_google_interactions_payload(
     base_url: Option<&str>,
@@ -1266,7 +2396,47 @@ fn build_google_interactions_payload(
     provider_options: &Map<String, Value>,
     previous_interaction_id: Option<&str>,
 ) -> Value {
-    let input_steps = convert_messages_to_interactions_steps(messages);
+    let tools_disabled = crate::transport::request_disables_all_tools(provider_options);
+    let function_tools: &[ToolDefinition] = if tools_disabled { &[] } else { tools };
+    let native_tools = build_google_native_tools(
+        model_id,
+        tools,
+        authorized_tool_names,
+        provider_options,
+        tools_disabled,
+    );
+    build_google_interactions_payload_with_options(
+        base_url,
+        model_id,
+        system_prompt,
+        messages,
+        function_tools,
+        &native_tools,
+        provider_options,
+        previous_interaction_id,
+        GooglePayloadOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_google_interactions_payload_with_options(
+    base_url: Option<&str>,
+    model_id: &str,
+    system_prompt: &str,
+    messages: &[CanonicalMessage],
+    function_tools: &[ToolDefinition],
+    native_tools: &[Value],
+    provider_options: &Map<String, Value>,
+    previous_interaction_id: Option<&str>,
+    options: GooglePayloadOptions,
+) -> Value {
+    let input_steps = convert_messages_to_interactions_steps_with_options(
+        messages,
+        model_id,
+        options.step_ctx,
+        options.allow_system_input,
+        options.leading_delta,
+    );
 
     let mut gen_cfg = Map::new();
     let effort_fallback = read_google_opt(provider_options, "reasoningEffort")
@@ -1323,61 +2493,11 @@ fn build_google_interactions_payload(
     {
         gen_cfg.insert("max_output_tokens".to_string(), json!(max_out));
     }
-    let tools_disabled = crate::transport::request_disables_all_tools(provider_options);
-    let mut wire_tools: Vec<Value> = if tools_disabled {
-        Vec::new()
-    } else {
-        tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
-                })
-            })
-            .collect()
-    };
-
-    // TS `buildGoogleStreamOptions`: `getGoogleNativeWebSearchFromProviderOptions` (default on).
-    let native_web_requested = !tools_disabled
-        && cowork_config::web_search_options::google_native_web_search_enabled(Some(
-            provider_options,
-        ));
-
-    let web_authorized = !tools_disabled
-        && match authorized_tool_names {
-            Some(names) => names.iter().any(|n| n == "webSearch" || n == "webFetch"),
-            None => tools
-                .iter()
-                .any(|t| t.name == "webSearch" || t.name == "webFetch"),
-        };
-
-    if native_web_requested && web_authorized {
-        wire_tools.push(json!({
-            "type": "google_search",
-            "search_types": google_native_search_types(provider_options, model_id),
-        }));
-    }
-    let url_context_requested = web_authorized
-        && google_option_bool(provider_options, "nativeUrlContext").unwrap_or(native_web_requested);
-    if url_context_requested {
-        wire_tools.push(json!({ "type": "url_context" }));
-    }
-    if !tools_disabled {
-        if let Some(file_search) = google_file_search_tool(provider_options) {
-            wire_tools.push(file_search);
-        }
-        if let Some(maps) = google_maps_tool(provider_options) {
-            wire_tools.push(maps);
-        }
-        wire_tools.extend(google_mcp_server_tools(provider_options));
-    }
+    let mut wire_tools: Vec<Value> = function_tools.iter().map(function_tool_to_wire).collect();
+    wire_tools.extend(native_tools.iter().cloned());
 
     if !wire_tools.is_empty()
-        && let Some(tc) = read_google_opt(provider_options, "toolChoice").and_then(Value::as_str)
-        && matches!(tc, "auto" | "any" | "none" | "validated")
+        && let Some(tc) = google_tool_choice(provider_options)
     {
         gen_cfg.insert("tool_choice".to_string(), Value::String(tc.to_string()));
     }
@@ -1421,6 +2541,14 @@ fn build_google_interactions_payload(
         body.insert(
             "cached_content".to_string(),
             Value::String(cached_content.to_string()),
+        );
+    }
+    if resolve_google_compaction_mode(provider_options, model_id)
+        == cowork_config::ModelCompactionMode::Auto
+    {
+        body.insert(
+            "context_management".to_string(),
+            json!({ "compaction": "auto" }),
         );
     }
 
@@ -1487,13 +2615,106 @@ fn google_response_format(section: &Map<String, Value>) -> Option<Value> {
     }
 }
 
-fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<Value> {
+fn convert_messages_to_interactions_steps(
+    messages: &[CanonicalMessage],
+    model_id: &str,
+) -> Vec<Value> {
+    convert_messages_to_interactions_steps_with_options(
+        messages,
+        model_id,
+        GoogleStepContext::FullReplay,
+        false,
+        None,
+    )
+}
+
+fn convert_messages_to_interactions_steps_with_options(
+    messages: &[CanonicalMessage],
+    model_id: &str,
+    step_ctx: GoogleStepContext,
+    allow_system_input: bool,
+    mut leading_delta: Option<GoogleSystemInputDelta>,
+) -> Vec<Value> {
+    // Treat the latest verified compaction step for the same Google model as the start of active
+    // context on stateless replay, dropping earlier steps while keeping local history intact.
+    let compaction_start = if step_ctx == GoogleStepContext::FullReplay {
+        messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(msg_idx, msg)| {
+                if msg.role != MessageRole::Assistant {
+                    return None;
+                }
+                let origin = google_replay_origin(msg);
+                msg.content
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, block)| {
+                        google_compaction_step_for_replay(
+                            origin,
+                            msg.model.as_deref(),
+                            model_id,
+                            block,
+                        )
+                        .is_some()
+                    })
+                    .map(|(block_idx, _)| (msg_idx, block_idx))
+            })
+    } else {
+        None
+    };
+
+    let at_system_input_boundary = |steps: &[Value]| match steps.last() {
+        None => matches!(
+            step_ctx,
+            GoogleStepContext::FullReplay | GoogleStepContext::DeltaAfterModelOutput
+        ),
+        Some(last) => last.get("type").and_then(Value::as_str) == Some("model_output"),
+    };
+
     let mut steps = Vec::new();
-    for msg in messages {
+    let mut msg_idx = compaction_start.map_or(0, |(start_msg, _)| start_msg);
+    while msg_idx < messages.len() {
+        let msg = &messages[msg_idx];
         match msg.role {
             MessageRole::System | MessageRole::Developer => {
+                if allow_system_input
+                    && at_system_input_boundary(&steps)
+                    && !turn_has_function_result(messages, msg_idx)
+                    && turn_has_user_input(messages, msg_idx)
+                    && system_message_text_only_parts(msg).is_some()
+                {
+                    let mut merged = leading_delta.take().unwrap_or_default();
+                    while msg_idx < messages.len()
+                        && matches!(
+                            messages[msg_idx].role,
+                            MessageRole::System | MessageRole::Developer
+                        )
+                    {
+                        let Some(texts) = system_message_text_only_parts(&messages[msg_idx]) else {
+                            break;
+                        };
+                        merged.text_parts.extend(texts);
+                        msg_idx += 1;
+                    }
+                    if let Some(step) = build_system_input_step(merged) {
+                        steps.push(step);
+                    }
+                    continue;
+                }
                 let parts = rich_parts_from_blocks(&msg.content);
                 if !parts.is_empty() {
+                    if allow_system_input
+                        && leading_delta.as_ref().is_some_and(|d| !d.is_empty())
+                        && at_system_input_boundary(&steps)
+                        && !turn_has_function_result(messages, msg_idx)
+                        && turn_has_user_input(messages, msg_idx)
+                        && let Some(step) = leading_delta.take().and_then(build_system_input_step)
+                    {
+                        steps.push(step);
+                    }
                     steps.push(json!({
                         "type": "user_input",
                         "content": parts,
@@ -1503,6 +2724,14 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
             MessageRole::User => {
                 let parts = rich_parts_from_blocks(&msg.content);
                 if !parts.is_empty() {
+                    if allow_system_input
+                        && leading_delta.as_ref().is_some_and(|d| !d.is_empty())
+                        && at_system_input_boundary(&steps)
+                        && !turn_has_function_result(messages, msg_idx)
+                        && let Some(step) = leading_delta.take().and_then(build_system_input_step)
+                    {
+                        steps.push(step);
+                    }
                     steps.push(json!({
                         "type": "user_input",
                         "content": parts,
@@ -1521,7 +2750,27 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                     }
                 };
 
-                for block in &msg.content {
+                let start_block = compaction_start
+                    .filter(|(start_msg, _)| *start_msg == msg_idx)
+                    .map(|(_, block_idx)| block_idx)
+                    .unwrap_or(0);
+                for (block_idx, block) in msg.content.iter().enumerate() {
+                    if block_idx < start_block {
+                        continue;
+                    }
+                    if let Some(step_val) = google_compaction_step_for_replay(
+                        origin,
+                        msg.model.as_deref(),
+                        model_id,
+                        block,
+                    ) {
+                        flush_model(&mut steps, &mut model_content);
+                        steps.push(step_val.clone());
+                        continue;
+                    }
+                    if is_google_compaction_block(block) {
+                        continue;
+                    }
                     match block {
                         ContentBlock::Text { text, .. } if !text.trim().is_empty() => {
                             model_content.push(json!({ "type": "text", "text": text }));
@@ -1724,6 +2973,7 @@ fn convert_messages_to_interactions_steps(messages: &[CanonicalMessage]) -> Vec<
                 }
             }
         }
+        msg_idx += 1;
     }
     steps
 }
@@ -2317,6 +3567,26 @@ enum GoogleSlotState {
         kind: MediaKind,
         source: MediaSource,
     },
+    Compaction {
+        step: Map<String, Value>,
+        signature: Option<String>,
+    },
+    /// Echoed input step (`system_input`, `user_input`, `function_result`) that must never be
+    /// projected into visible assistant output or persisted history.
+    Ignored,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GoogleCompactionUsage {
+    input_token_count: u64,
+    output_token_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    precompaction_token_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    postcompaction_token_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    precompaction_step_count: Option<u64>,
 }
 
 struct GoogleStreamState {
@@ -2333,6 +3603,7 @@ struct GoogleStreamState {
     /// (`providerToolCallsById` in `processEvent.ts`).
     native_call_slots: HashMap<String, usize>,
     usage: TurnUsage,
+    compaction_usage: Option<GoogleCompactionUsage>,
     failed_status: Option<String>,
     /// `Some(status)` once the terminal `interaction.complete` event arrived (status may be empty).
     completion_status: Option<String>,
@@ -2352,6 +3623,7 @@ impl GoogleStreamState {
             extra_blocks: BTreeMap::new(),
             native_call_slots: HashMap::new(),
             usage: TurnUsage::default(),
+            compaction_usage: None,
             failed_status: None,
             completion_status: None,
             invalid_tool_calls: Vec::new(),
@@ -2447,6 +3719,13 @@ impl GoogleStreamState {
                     }
                     if let Some(u) = inter.get("usage").and_then(Value::as_object) {
                         self.parse_usage(u);
+                    }
+                    if let Some(steps) = inter
+                        .get("steps")
+                        .or_else(|| inter.get("outputs"))
+                        .and_then(Value::as_array)
+                    {
+                        self.record_completed_compaction_steps(steps);
                     }
                 }
             }
@@ -2618,6 +3897,22 @@ impl GoogleStreamState {
                         signature,
                     },
                 );
+            }
+            "compaction" => {
+                let signature = c
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                self.slots.insert(
+                    idx,
+                    GoogleSlotState::Compaction {
+                        step: c.clone(),
+                        signature,
+                    },
+                );
+            }
+            "system_input" | "user_input" | "function_result" => {
+                self.slots.insert(idx, GoogleSlotState::Ignored);
             }
             "image" | "audio" | "video" | "document" => {
                 if let Some((kind, source)) = google_media_part(c) {
@@ -2878,6 +4173,9 @@ impl GoogleStreamState {
         d: &Map<String, Value>,
         emit: &mut dyn FnMut(StreamEvent),
     ) {
+        if matches!(self.slots.get(&idx), Some(GoogleSlotState::Ignored)) {
+            return;
+        }
         let d_type = d.get("type").and_then(Value::as_str).unwrap_or_default();
         match d_type {
             "text" => {
@@ -2997,6 +4295,21 @@ impl GoogleStreamState {
                                 signature: None,
                             });
                     if let GoogleSlotState::Thinking { signature, .. } = entry {
+                        *signature = Some(sig.to_string());
+                    }
+                }
+            }
+            "compaction_signature" => {
+                if let Some(sig) = d.get("signature").and_then(Value::as_str) {
+                    let entry = self.slots.entry(idx).or_insert_with(|| {
+                        let mut step = Map::new();
+                        step.insert("type".to_string(), Value::String("compaction".to_string()));
+                        GoogleSlotState::Compaction {
+                            step,
+                            signature: None,
+                        }
+                    });
+                    if let GoogleSlotState::Compaction { signature, .. } = entry {
                         *signature = Some(sig.to_string());
                     }
                 }
@@ -3310,8 +4623,63 @@ impl GoogleStreamState {
                 let block = self.finish_media(idx, kind, source, emit);
                 self.finished_blocks.insert(idx, block);
             }
+            GoogleSlotState::Compaction {
+                mut step,
+                signature,
+            } => {
+                if let Some(sig) = signature.filter(|s| !s.trim().is_empty()) {
+                    step.insert("type".to_string(), Value::String("compaction".to_string()));
+                    step.insert("signature".to_string(), Value::String(sig));
+                    self.finished_blocks
+                        .insert(idx, self.make_compaction_block(Value::Object(step)));
+                }
+            }
+            GoogleSlotState::Ignored => {}
         }
         Ok(())
+    }
+
+    fn make_compaction_block(&self, step: Value) -> ContentBlock {
+        let mut extra = Map::new();
+        extra.insert(GOOGLE_COMPACTION_STEP_META_KEY.to_string(), step);
+        ContentBlock::Thinking {
+            text: String::new(),
+            summary: None,
+            redacted: true,
+            signature: None,
+            provider_meta: ProviderOpaqueMeta {
+                google_interaction_id: self.interaction_id.clone(),
+                extra,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn record_completed_compaction_steps(&mut self, steps: &[Value]) {
+        for (idx, step) in steps.iter().enumerate() {
+            if !is_valid_compaction_step(step) {
+                continue;
+            }
+            if let Some(existing) = self.finished_blocks.get_mut(&idx)
+                && is_google_compaction_block(existing)
+                && let ContentBlock::Thinking { provider_meta, .. } = existing
+            {
+                provider_meta
+                    .extra
+                    .insert(GOOGLE_COMPACTION_STEP_META_KEY.to_string(), step.clone());
+                continue;
+            }
+            if !self
+                .finished_blocks
+                .values()
+                .any(is_google_compaction_block)
+                && !self.slots.contains_key(&idx)
+                && !self.finished_blocks.contains_key(&idx)
+            {
+                self.finished_blocks
+                    .insert(idx, self.make_compaction_block(step.clone()));
+            }
+        }
     }
 
     /// Surfaces a finished media item (generated images render as markdown text) and returns
@@ -3420,15 +4788,64 @@ impl GoogleStreamState {
             "toolUsePromptTokenCount",
         ])
         .unwrap_or(0);
-        let prompt = input.saturating_add(tool_use);
-        let completion = output.saturating_add(thoughts.unwrap_or(0));
-        let total = pick_u64(&[
+        let compaction_usage = u
+            .get("compaction_usage_metadata")
+            .or_else(|| u.get("compactionUsageMetadata"))
+            .and_then(Value::as_object)
+            .and_then(|meta| {
+                let pick_lenient = |keys: &[&str]| -> Option<u64> {
+                    keys.iter().find_map(|k| match meta.get(*k)? {
+                        Value::Number(n) => n.as_u64(),
+                        Value::String(s) => s.trim().parse::<u64>().ok(),
+                        _ => None,
+                    })
+                };
+                let input_token_count = pick_lenient(&["input_token_count", "inputTokenCount"]);
+                let output_token_count = pick_lenient(&["output_token_count", "outputTokenCount"]);
+                let precompaction_token_count =
+                    pick_lenient(&["precompaction_token_count", "precompactionTokenCount"]);
+                let postcompaction_token_count =
+                    pick_lenient(&["postcompaction_token_count", "postcompactionTokenCount"]);
+                let precompaction_step_count =
+                    pick_lenient(&["precompaction_step_count", "precompactionStepCount"]);
+                if input_token_count.is_none()
+                    && output_token_count.is_none()
+                    && precompaction_token_count.is_none()
+                    && postcompaction_token_count.is_none()
+                    && precompaction_step_count.is_none()
+                {
+                    return None;
+                }
+                Some(GoogleCompactionUsage {
+                    input_token_count: input_token_count.unwrap_or(0),
+                    output_token_count: output_token_count.unwrap_or(0),
+                    precompaction_token_count,
+                    postcompaction_token_count,
+                    precompaction_step_count,
+                })
+            });
+        // Compaction pass tokens are billed at standard input/output rates separately from the
+        // turn's `total_input_tokens` / `total_output_tokens` / `total_tokens`.
+        let (compaction_in, compaction_out) = compaction_usage
+            .as_ref()
+            .map(|c| (c.input_token_count, c.output_token_count))
+            .unwrap_or((0, 0));
+        self.compaction_usage = compaction_usage;
+
+        let base_prompt = input.saturating_add(tool_use);
+        let base_completion = output.saturating_add(thoughts.unwrap_or(0));
+        let base_total = pick_u64(&[
             "total_tokens",
             "totalTokens",
             "total_token_count",
             "totalTokenCount",
         ])
-        .unwrap_or_else(|| prompt.saturating_add(completion));
+        .unwrap_or_else(|| base_prompt.saturating_add(base_completion));
+        let prompt = base_prompt.saturating_add(compaction_in);
+        let completion = base_completion.saturating_add(compaction_out);
+        let total = base_total
+            .saturating_add(compaction_in)
+            .saturating_add(compaction_out);
 
         self.usage = TurnUsage {
             prompt_tokens: prompt,
@@ -3529,6 +4946,22 @@ impl GoogleStreamState {
             StopReason::Stop
         };
 
+        let mut assistant_extra = Map::new();
+        if let Some(ref cu) = self.compaction_usage {
+            tracing::info!(
+                model = %self.model_id,
+                input_token_count = cu.input_token_count,
+                output_token_count = cu.output_token_count,
+                precompaction_token_count = cu.precompaction_token_count,
+                postcompaction_token_count = cu.postcompaction_token_count,
+                precompaction_step_count = cu.precompaction_step_count,
+                "[google] server-side context compaction completed"
+            );
+            if let Ok(val) = serde_json::to_value(cu) {
+                assistant_extra.insert(GOOGLE_COMPACTION_USAGE_META_KEY.to_string(), val);
+            }
+        }
+
         let assistant = CanonicalMessage {
             id: self
                 .interaction_id
@@ -3543,6 +4976,7 @@ impl GoogleStreamState {
             stop_reason: Some(stop_reason),
             provider_meta: ProviderOpaqueMeta {
                 google_interaction_id: self.interaction_id.clone(),
+                extra: assistant_extra,
                 ..Default::default()
             },
             created_at: Utc::now().to_rfc3339(),
@@ -3556,6 +4990,7 @@ impl GoogleStreamState {
                 interaction_id: inter_id,
                 updated_at: Utc::now().to_rfc3339(),
                 request_fingerprint: next_fingerprint,
+                system_input_state: None,
             });
 
         Ok(ProviderStepResult {
@@ -3582,6 +5017,12 @@ fn is_google_length_status(status: &str) -> bool {
 /// same turn can be retried with function tools alone.
 fn is_google_native_tool_rejection(err: &ProviderTransportError) -> bool {
     let lower = err.message.to_ascii_lowercase();
+    if lower.contains("system_input")
+        || lower.contains("added_tools")
+        || lower.contains("removed_tools")
+    {
+        return false;
+    }
     let mentions_native_tool = [
         "google_search",
         "url_context",
@@ -4512,5 +5953,406 @@ mod interactions_wire_tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn google_model_system_input_gate_matches_v1beta_gemini_4_plus_chat_models() {
+        let v1beta = "https://generativelanguage.googleapis.com/v1beta/interactions";
+        let v1alpha = "https://generativelanguage.googleapis.com/v1alpha/interactions";
+        for supported in [
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-4-argon",
+            "gemini-4-argon-cyber-preview",
+            "gemini-4-cobalt-m-eap",
+            "models/gemini-4-neon",
+            "gemini-4.5-pro",
+            "gemini-5-pro",
+        ] {
+            assert!(
+                google_model_supports_system_input(v1beta, supported),
+                "{supported} should support system_input on v1beta"
+            );
+            assert!(
+                !google_model_supports_system_input(v1alpha, supported),
+                "{supported} must not emit system_input on v1alpha"
+            );
+        }
+        for unsupported in [
+            "gemini-3.8-flash",
+            "gemini-3.5-flash",
+            "gemini-3.1-pro-preview",
+            "gemini-2.5-pro",
+            "gemini-nano-banana-3",
+            "gemini-omni-1.2-flash",
+            "gemini-40-experimental",
+            "gemini-4-image",
+            "gemini-4-robotics",
+            "gemini-example-model",
+        ] {
+            assert!(
+                !google_model_supports_system_input(v1beta, unsupported),
+                "{unsupported} must not emit system_input"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_function_tools_tracks_add_remove_and_in_place_schema_updates() {
+        let a_v1 = ToolDefinition {
+            name: "alpha".to_string(),
+            description: "v1".to_string(),
+            parameters: json!({ "type": "object", "properties": { "x": { "type": "string" } } }),
+        };
+        let a_v2 = ToolDefinition {
+            name: "alpha".to_string(),
+            description: "v2".to_string(),
+            parameters: json!({ "type": "object", "properties": { "x": { "type": "integer" } } }),
+        };
+        let b = ToolDefinition {
+            name: "beta".to_string(),
+            description: "remove me".to_string(),
+            parameters: json!({ "type": "object" }),
+        };
+        let c = ToolDefinition {
+            name: "gamma".to_string(),
+            description: "add me".to_string(),
+            parameters: json!({ "type": "object" }),
+        };
+
+        // Reordering identical tools emits no delta.
+        let (rem_same, add_same) =
+            diff_function_tools(&[a_v1.clone(), b.clone()], &[b.clone(), a_v1.clone()]);
+        assert!(rem_same.is_empty());
+        assert!(add_same.is_empty());
+
+        // Add gamma, remove beta, update alpha in place (both removed_tools and added_tools).
+        let (rem, add) = diff_function_tools(&[a_v1, b], &[a_v2, c]);
+        assert_eq!(
+            rem,
+            vec![
+                json!({ "type": "function", "name": "alpha" }),
+                json!({ "type": "function", "name": "beta" }),
+            ]
+        );
+        assert_eq!(add.len(), 2);
+        assert_eq!(add[0]["name"], "alpha");
+        assert_eq!(add[0]["description"], "v2");
+        assert_eq!(add[1]["name"], "gamma");
+    }
+
+    #[test]
+    fn format_system_prompt_delta_emits_compact_section_diffs_and_respects_fences() {
+        let base_body = "You are Cowork. ".repeat(40);
+        let prev = format!(
+            "{base_body}\n\n## Workspace Map\n```\n## NotAHeading\nREADME.md\n```\n\n## Memory\n- Likes Rust\n\n## Referenced Plugins\n- alpha\n"
+        );
+        let next = format!(
+            "{base_body}\n\n## Workspace Map\n```\n## NotAHeading\nREADME.md\n```\n\n## Memory\n- Likes Rust and Go\n\n## Active Harness Context\n- Ship fast\n"
+        );
+        let delta = format_system_prompt_delta(&prev, &next).expect("delta expected");
+        assert!(
+            delta.len() < next.len(),
+            "delta should be smaller than full prompt"
+        );
+        assert!(delta.contains("`## Referenced Plugins`"), "{delta}");
+        assert!(
+            !delta.contains("- alpha"),
+            "removed body should not be repeated: {delta}"
+        );
+        assert!(delta.contains("## Memory\n- Likes Rust and Go"), "{delta}");
+        assert!(
+            delta.contains("## Active Harness Context\n- Ship fast"),
+            "{delta}"
+        );
+        assert!(
+            !delta.contains("## Workspace Map"),
+            "unchanged section omitted: {delta}"
+        );
+        assert!(
+            !delta.contains("NotAHeading"),
+            "fenced heading must not split: {delta}"
+        );
+
+        // Blank-line-only difference between sections emits no delta.
+        let prev_ws = "## A\nhello\n\n## B\nworld\n";
+        let next_ws = "## A\nhello\n## B\nworld";
+        assert!(format_system_prompt_delta(prev_ws, next_ws).is_none());
+
+        // Plain-text newline append emits only the appended instruction; mid-line edit replaces.
+        let appended = format_system_prompt_delta("Be helpful.", "Be helpful.\n\nReply in French.")
+            .expect("append delta");
+        assert!(appended.contains("Reply in French."));
+        assert!(!appended.contains("Be helpful."));
+
+        let midline = format_system_prompt_delta("Do not delete", "Do not delete files")
+            .expect("midline delta");
+        assert!(midline.contains("Do not delete files"));
+
+        // Clearing prompt explicitly revokes earlier instructions.
+        let cleared = format_system_prompt_delta("Be brief.", "   ").expect("clear delta");
+        assert!(cleared.contains("cleared"));
+    }
+
+    #[test]
+    fn system_input_step_conversion_enforces_placement_merging_and_text_only_rules() {
+        let mk = |role: MessageRole, blocks: Vec<ContentBlock>| CanonicalMessage {
+            id: "m".to_string(),
+            role,
+            content: blocks,
+            phase: None,
+            provider: Some("google".to_string()),
+            api: Some("google-interactions".to_string()),
+            model: Some("gemini-4-neon".to_string()),
+            stop_reason: None,
+            provider_meta: ProviderOpaqueMeta::default(),
+            created_at: "2026-12-16T00:00:00Z".to_string(),
+        };
+        let txt = |s: &str| ContentBlock::Text {
+            text: s.to_string(),
+            phase: None,
+            citations: Vec::new(),
+            provider_meta: ProviderOpaqueMeta::default(),
+        };
+        let img = ContentBlock::Media {
+            kind: MediaKind::Image,
+            source: MediaSource::Base64 {
+                mime_type: "image/png".to_string(),
+                data: "AAAA".to_string(),
+            },
+            provider_meta: ProviderOpaqueMeta::default(),
+        };
+        let compaction = ContentBlock::Thinking {
+            text: String::new(),
+            summary: None,
+            redacted: true,
+            signature: None,
+            provider_meta: ProviderOpaqueMeta {
+                extra: [(
+                    GOOGLE_COMPACTION_STEP_META_KEY.to_string(),
+                    json!({ "type": "compaction", "signature": "cmp_1" }),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+        };
+
+        // 1. Consecutive text-only System + Developer merge into one system_input with leading_delta.
+        let delta = vec![
+            mk(MessageRole::System, vec![txt("rule 1")]),
+            mk(MessageRole::Developer, vec![txt("rule 2")]),
+            mk(MessageRole::User, vec![txt("hello")]),
+            mk(MessageRole::System, vec![txt("after user")]),
+            mk(MessageRole::User, vec![txt("again")]),
+        ];
+        let steps = convert_messages_to_interactions_steps_with_options(
+            &delta,
+            "gemini-4-neon",
+            GoogleStepContext::DeltaAfterModelOutput,
+            true,
+            Some(GoogleSystemInputDelta {
+                text_parts: vec!["prompt delta".to_string()],
+                removed_tools: vec![json!({ "type": "function", "name": "old" })],
+                added_tools: Vec::new(),
+            }),
+        );
+        assert_eq!(
+            steps,
+            vec![
+                json!({
+                    "type": "system_input",
+                    "content": [
+                        { "type": "text", "text": "prompt delta" },
+                        { "type": "text", "text": "rule 1" },
+                        { "type": "text", "text": "rule 2" },
+                    ],
+                    "removed_tools": [{ "type": "function", "name": "old" }],
+                }),
+                json!({ "type": "user_input", "content": [{ "type": "text", "text": "hello" }] }),
+                json!({ "type": "user_input", "content": [{ "type": "text", "text": "after user" }] }),
+                json!({ "type": "user_input", "content": [{ "type": "text", "text": "again" }] }),
+            ]
+        );
+
+        // 2. Multimodal System message is lowered to user_input (system_input is text-only).
+        let mm = vec![
+            mk(MessageRole::System, vec![txt("look"), img]),
+            mk(MessageRole::User, vec![txt("what is this")]),
+        ];
+        let mm_steps = convert_messages_to_interactions_steps_with_options(
+            &mm,
+            "gemini-4-neon",
+            GoogleStepContext::FullReplay,
+            true,
+            None,
+        );
+        assert_eq!(mm_steps[0]["type"], "user_input");
+        assert_eq!(mm_steps[1]["type"], "user_input");
+
+        // 3. System without a following user_input stays user_input.
+        let solo = vec![mk(MessageRole::System, vec![txt("alone")])];
+        let solo_steps = convert_messages_to_interactions_steps_with_options(
+            &solo,
+            "gemini-4-neon",
+            GoogleStepContext::DeltaAfterModelOutput,
+            true,
+            None,
+        );
+        assert_eq!(solo_steps[0]["type"], "user_input");
+
+        // 4. System after bare compaction (no model_output) stays user_input; after compaction +
+        //    model_output it becomes system_input.
+        let bare_cmp = vec![
+            mk(MessageRole::Assistant, vec![compaction.clone()]),
+            mk(MessageRole::System, vec![txt("post-bare-cmp")]),
+            mk(MessageRole::User, vec![txt("hi")]),
+        ];
+        let bare_steps = convert_messages_to_interactions_steps_with_options(
+            &bare_cmp,
+            "gemini-4-neon",
+            GoogleStepContext::FullReplay,
+            true,
+            None,
+        );
+        assert_eq!(bare_steps[0]["type"], "compaction");
+        assert_eq!(bare_steps[1]["type"], "user_input");
+
+        let cmp_with_reply = vec![
+            mk(MessageRole::Assistant, vec![compaction, txt("ok")]),
+            mk(MessageRole::System, vec![txt("post-reply-cmp")]),
+            mk(MessageRole::User, vec![txt("hi")]),
+        ];
+        let reply_steps = convert_messages_to_interactions_steps_with_options(
+            &cmp_with_reply,
+            "gemini-4-neon",
+            GoogleStepContext::FullReplay,
+            true,
+            None,
+        );
+        assert_eq!(reply_steps[1]["type"], "model_output");
+        assert_eq!(reply_steps[2]["type"], "system_input");
+        assert_eq!(reply_steps[3]["type"], "user_input");
+
+        // 5. System right after function_result stays user_input.
+        let after_tool = vec![
+            mk(
+                MessageRole::Tool,
+                vec![ContentBlock::ToolResult {
+                    tool_call_id: "c1".to_string(),
+                    tool_name: Some("read".to_string()),
+                    content: vec![ToolResultPart::Text {
+                        text: "ok".to_string(),
+                    }],
+                    is_error: false,
+                    structured_meta: None,
+                    provider_meta: ProviderOpaqueMeta::default(),
+                }],
+            ),
+            mk(MessageRole::System, vec![txt("mid-loop")]),
+            mk(MessageRole::User, vec![txt("steer")]),
+        ];
+        let tool_steps = convert_messages_to_interactions_steps_with_options(
+            &after_tool,
+            "gemini-4-neon",
+            GoogleStepContext::DeltaOther,
+            true,
+            None,
+        );
+        assert_eq!(tool_steps[0]["type"], "function_result");
+        assert_eq!(tool_steps[1]["type"], "user_input");
+    }
+
+    #[test]
+    fn echoed_system_input_sse_step_and_deltas_are_ignored() {
+        let mut state = GoogleStreamState::new("t1".into(), "gemini-4-neon".into());
+        let mut emitted = Vec::new();
+        for raw in [
+            json!({ "event_type": "interaction.start", "interaction": { "id": "inter_echo" } }),
+            json!({
+                "event_type": "step.start",
+                "index": 0,
+                "step": { "type": "system_input", "content": [{ "type": "text", "text": "secret rule" }] }
+            }),
+            json!({
+                "event_type": "step.delta",
+                "index": 0,
+                "delta": { "type": "text", "text": "more secret rule" }
+            }),
+            json!({ "event_type": "step.stop", "index": 0 }),
+            json!({
+                "event_type": "step.start",
+                "index": 1,
+                "step": { "type": "user_input", "content": [{ "type": "text", "text": "hi" }] }
+            }),
+            json!({ "event_type": "step.stop", "index": 1 }),
+            json!({
+                "event_type": "step.start",
+                "index": 2,
+                "step": { "type": "model_output", "content": [{ "type": "text", "text": "Hello!" }] }
+            }),
+            json!({ "event_type": "step.stop", "index": 2 }),
+            json!({
+                "event_type": "interaction.complete",
+                "interaction": { "id": "inter_echo", "status": "completed" }
+            }),
+        ] {
+            let ev: GoogleSseEvent = serde_json::from_value(raw).unwrap();
+            state.handle_event(ev, &mut |e| emitted.push(e)).unwrap();
+        }
+        let res = state.finish(String::new()).unwrap();
+        assert_eq!(res.assistant.content.len(), 1);
+        match &res.assistant.content[0] {
+            ContentBlock::Text { text, .. } => assert_eq!(text, "Hello!"),
+            other => panic!("unexpected block: {other:?}"),
+        }
+        assert!(emitted.iter().all(|ev| match ev {
+            StreamEvent::TextDelta { delta, .. } => !delta.contains("secret"),
+            _ => true,
+        }));
+    }
+
+    #[test]
+    fn system_input_error_classifiers_separate_unsupported_from_placement_and_native_tools() {
+        let unsupported = http_error(
+            400,
+            Some("invalid_request"),
+            "unsupported input type \"system_input\"",
+        );
+        assert!(is_google_system_input_unsupported_error(&unsupported));
+        assert!(is_google_system_input_request_error(&unsupported, false));
+
+        let dev_role = http_error(
+            400,
+            None,
+            "Please use a valid role: user, model. (got developer)",
+        );
+        assert!(is_google_system_input_unsupported_error(&dev_role));
+        assert!(is_google_system_input_request_error(&dev_role, false));
+
+        let placement = http_error(
+            400,
+            Some("invalid_request"),
+            "system_input must come directly before a user_input step and can't be sent with function_result steps.",
+        );
+        assert!(!is_google_system_input_unsupported_error(&placement));
+        assert!(is_google_system_input_request_error(&placement, false));
+
+        let added_tool_err = http_error(
+            400,
+            Some("invalid_request"),
+            "added_tools tool type is not supported",
+        );
+        assert!(!is_google_native_tool_rejection(&added_tool_err));
+        assert!(is_google_system_input_unsupported_error(&added_tool_err));
+
+        let missing_model = http_error(
+            404,
+            Some("model_not_found"),
+            "Model 'gemini-4-missing' not found",
+        );
+        assert!(!is_google_system_input_unsupported_error(&missing_model));
+        assert!(!is_google_system_input_request_error(&missing_model, true));
     }
 }

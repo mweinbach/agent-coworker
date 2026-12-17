@@ -8,8 +8,8 @@ use cowork_storage::{FileLockOptions, with_file_lock_sync};
 use uuid::Uuid;
 
 use crate::context::{
-    ToolError, ToolExecutionContext, ToolResult, assert_write_path_allowed,
-    canonicalize_with_missing_tail,
+    ToolError, ToolExecutionContext, ToolResult, assert_visualization_write_path_allowed,
+    assert_write_path_allowed, canonicalize_with_missing_tail,
 };
 
 mod metadata;
@@ -96,6 +96,15 @@ fn assert_target_unchanged(
     authorized: &Path,
     ctx: &ToolExecutionContext,
 ) -> ToolResult<()> {
+    assert_target_unchanged_with(requested, authorized, ctx, assert_write_path_allowed)
+}
+
+fn assert_target_unchanged_with(
+    requested: &Path,
+    authorized: &Path,
+    ctx: &ToolExecutionContext,
+    check_path: fn(&Path, &ToolExecutionContext) -> ToolResult<PathBuf>,
+) -> ToolResult<()> {
     let changed = || {
         ToolError::PathDenied(format!(
             "File mutation blocked: path '{}' changed during mutation (was authorized as '{}').",
@@ -103,7 +112,7 @@ fn assert_target_unchanged(
             authorized.display()
         ))
     };
-    let rechecked = assert_write_path_allowed(requested, ctx)?;
+    let rechecked = check_path(requested, ctx)?;
     if rechecked != authorized {
         return Err(changed());
     }
@@ -366,8 +375,33 @@ pub(crate) async fn authorize_file_change(
     ctx: &ToolExecutionContext,
     tool_name: &str,
 ) -> ToolResult<PathBuf> {
+    authorize_change_with(target_path, ctx, tool_name, assert_write_path_allowed).await
+}
+
+/// Same approval and revalidation flow as [`authorize_file_change`], allowing a Quick chat's
+/// own `visualizations/` artifact directory under `<cowork_home>/chats/`.
+pub(crate) async fn authorize_visualization_change(
+    target_path: &Path,
+    ctx: &ToolExecutionContext,
+    tool_name: &str,
+) -> ToolResult<PathBuf> {
+    authorize_change_with(
+        target_path,
+        ctx,
+        tool_name,
+        assert_visualization_write_path_allowed,
+    )
+    .await
+}
+
+async fn authorize_change_with(
+    target_path: &Path,
+    ctx: &ToolExecutionContext,
+    tool_name: &str,
+    check_path: fn(&Path, &ToolExecutionContext) -> ToolResult<PathBuf>,
+) -> ToolResult<PathBuf> {
     assert_can_mutate(ctx, tool_name, target_path)?;
-    let resolved = assert_write_path_allowed(target_path, ctx)?;
+    let resolved = check_path(target_path, ctx)?;
     if let Some(handler) = &ctx.approval_handler
         && !ctx.yolo
     {
@@ -387,7 +421,7 @@ pub(crate) async fn authorize_file_change(
     // changed, the turn been stopped, or the chat been locked by a task while
     // it was pending.
     assert_can_mutate(ctx, tool_name, target_path)?;
-    assert_target_unchanged(target_path, &resolved, ctx)?;
+    assert_target_unchanged_with(target_path, &resolved, ctx, check_path)?;
     Ok(resolved)
 }
 

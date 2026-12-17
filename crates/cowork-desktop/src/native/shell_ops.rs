@@ -187,8 +187,20 @@ pub fn reveal_in_os(workspace_roots: &[PathBuf], requested_path: &Path) -> Resul
     let path_str = safe_path.to_string_lossy().into_owned();
 
     match host_platform() {
-        "darwin" => spawn_detached_os_command("open", &["-R".to_string(), path_str]),
-        "win32" => spawn_detached_os_command("explorer", &[format!("/select,{path_str}")]),
+        "darwin" => {
+            if safe_path.is_dir() {
+                spawn_detached_os_command("open", &[path_str])
+            } else {
+                spawn_detached_os_command("open", &["-R".to_string(), path_str])
+            }
+        }
+        "win32" => {
+            if safe_path.is_dir() {
+                spawn_detached_os_command("explorer", &[path_str])
+            } else {
+                spawn_detached_os_command("explorer", &[format!("/select,{path_str}")])
+            }
+        }
         _ => {
             let target = if safe_path.is_dir() {
                 path_str

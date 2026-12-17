@@ -4,13 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cowork_config::{
-    AiCoworkerPaths, ConnectionMode, FileLockOptions, ModelPreferenceUpdate, ProviderName,
-    StoredConnection, ToolApiKeys, ToolCallingStrategy, clear_model_discovery_cache,
+    AiCoworkerPaths, ConnectionMode, FileLockOptions, ModelCompactionMode, ModelPreferenceUpdate,
+    ProviderName, StoredConnection, ToolApiKeys, ToolCallingStrategy, clear_model_discovery_cache,
     delete_custom_model, file_lock_root_for_cowork_home, get_ai_coworker_paths,
     purge_provider_config_refs, read_connection_store, read_connection_store_for_update_sync,
     remove_provider_connection, remove_provider_custom_models, reset_model_preferences,
-    save_provider_connection, set_model_preferences, upsert_custom_model, with_file_lock,
-    workspace_config_path_is_confined, write_connection_store,
+    save_provider_connection, set_model_compaction, set_model_preferences, upsert_custom_model,
+    with_file_lock, workspace_config_path_is_confined, write_connection_store,
 };
 use cowork_protocol::{
     ConnectorsOpenAiNativeSetEnabledParams, JsonRpcLiteError, ProviderAuthAuthorizeParams,
@@ -19,7 +19,8 @@ use cowork_protocol::{
     ProviderCatalogReadParams, ProviderCodexAppServerStatusParams,
     ProviderCodexAppServerUpdateParams, ProviderCustomModelAddParams,
     ProviderCustomModelDeleteParams, ProviderLmStudioLocalStartParams,
-    ProviderLmStudioLocalStatusParams, ProviderModelResetEnabledParams,
+    ProviderLmStudioLocalStatusParams, ProviderModelCompactionMode,
+    ProviderModelResetEnabledParams, ProviderModelSetCompactionParams,
     ProviderModelSetEnabledParams, ProviderRuntimeStatusParams, ProviderRuntimeUpdateParams,
     ProviderStatusRefreshParams, error_codes,
 };
@@ -1972,6 +1973,33 @@ impl ServerRuntimeState {
         let provider = parse_provider_param(&params.provider)?;
         let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
         reset_model_preferences(&paths, provider)
+            .await
+            .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.to_string()))?;
+
+        let event = self.read_provider_catalog(&cwd, false).await;
+        Ok(json!({ "event": event }))
+    }
+
+    pub async fn handle_provider_model_set_compaction(
+        &self,
+        params: &ProviderModelSetCompactionParams,
+    ) -> Result<Value, JsonRpcLiteError> {
+        let cwd = self
+            .resolve_workspace_path(params.cwd.as_deref(), "cowork/provider/model/setCompaction")
+            .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
+        let provider = parse_provider_param(&params.provider)?;
+        if params.model.trim().is_empty() {
+            return Err(JsonRpcLiteError::new(
+                error_codes::INVALID_PARAMS,
+                "model must not be empty",
+            ));
+        }
+        let mode = match params.compaction {
+            ProviderModelCompactionMode::Disabled => ModelCompactionMode::Disabled,
+            ProviderModelCompactionMode::Auto => ModelCompactionMode::Auto,
+        };
+        let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
+        set_model_compaction(&paths, provider, &params.model, mode)
             .await
             .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.to_string()))?;
 

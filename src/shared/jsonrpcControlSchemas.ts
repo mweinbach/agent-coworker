@@ -1664,6 +1664,15 @@ const providerModelResetEnabledRequestSchema = z
   })
   .strict();
 
+const providerModelSetCompactionRequestSchema = z
+  .object({
+    cwd: optionalNonEmptyTrimmedStringSchema,
+    provider: providerNameSchema,
+    model: nonEmptyTrimmedStringSchema,
+    compaction: z.enum(["disabled", "auto"]),
+  })
+  .strict();
+
 const providerCodexAppServerStatusRequestSchema = z
   .object({
     cwd: optionalNonEmptyTrimmedStringSchema,
@@ -2360,6 +2369,7 @@ export const jsonRpcControlRequestSchemas = {
   "cowork/provider/customModel/delete": providerCustomModelMutationRequestSchema,
   "cowork/provider/model/setEnabled": providerModelSetEnabledRequestSchema,
   "cowork/provider/model/resetEnabled": providerModelResetEnabledRequestSchema,
+  "cowork/provider/model/setCompaction": providerModelSetCompactionRequestSchema,
   "cowork/mcp/servers/read": mcpServersReadRequestSchema,
   "cowork/mcp/server/upsert": mcpServerUpsertRequestSchema,
   "cowork/mcp/server/delete": mcpServerDeleteRequestSchema,
@@ -2471,6 +2481,7 @@ export const jsonRpcControlResultSchemas = {
   "cowork/provider/customModel/delete": sessionEventEnvelope(providerCatalogEventSchema),
   "cowork/provider/model/setEnabled": sessionEventEnvelope(providerCatalogEventSchema),
   "cowork/provider/model/resetEnabled": sessionEventEnvelope(providerCatalogEventSchema),
+  "cowork/provider/model/setCompaction": sessionEventEnvelope(providerCatalogEventSchema),
   "cowork/mcp/servers/read": sessionEventEnvelope(mcpServersEventSchema),
   "cowork/mcp/server/upsert": sessionEventEnvelope(mcpServersEventSchema),
   "cowork/mcp/server/delete": sessionEventEnvelope(mcpServersEventSchema),

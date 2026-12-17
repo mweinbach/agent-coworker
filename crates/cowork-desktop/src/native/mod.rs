@@ -63,7 +63,7 @@ use apply_desktop_state::apply_desktop_state_with_env;
 use cloud_sync::CloudSyncService;
 use crash_reporting::CrashReportingService;
 use diagnostics::{CreatedDiagnosticsBundle, DiagnosticsService, UploadedDiagnosticsBundle};
-use explorer::{list_workspace_directory, rename_workspace_entry};
+use explorer::{copy_dropped_paths_to_workspace, list_workspace_directory, rename_workspace_entry};
 use file_entry_rename::FileEntryRenamer;
 use file_preview_read::{DEFAULT_PREVIEW_MAX_BYTES, load_file_preview_state};
 use local_logs::{LocalLogFileName, LocalLogLevel, LocalLogger, strip_url_secrets};
@@ -1719,6 +1719,54 @@ impl NativeWorkerContext {
                         dir: dir_str,
                         entries,
                     });
+                });
+            }
+            NativeCommand::CopyDroppedFilesToWorkspace {
+                workspace_id,
+                workspace_root,
+                dir,
+                paths,
+                show_hidden,
+            } => {
+                let Ok(authorized_root) =
+                    self.authorize_explorer_workspace_root(&workspace_id, &workspace_root)
+                else {
+                    return;
+                };
+                let target_dir = resolve_workspace_scoped_path(&authorized_root, &dir);
+                let roots = vec![authorized_root];
+                let emit = self.emit.clone();
+                let logger = self.logger.clone();
+                let dir_str = dir;
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        copy_dropped_paths_to_workspace(&roots, &target_dir, &paths)?;
+                        list_workspace_directory(&roots, &target_dir, show_hidden)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(entries)) => {
+                            emit(StoreEvent::WorkspaceFilesListed {
+                                workspace_id,
+                                dir: dir_str,
+                                entries,
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            let meta =
+                                json!({ "workspaceId": workspace_id, "error": err.to_string() });
+                            logger.warn(
+                                "explorer",
+                                "failed to copy dropped files into workspace",
+                                Some(&meta),
+                            );
+                        }
+                        Err(err) => {
+                            let meta =
+                                json!({ "workspaceId": workspace_id, "error": err.to_string() });
+                            logger.error("explorer", "drop copy task panicked", Some(&meta));
+                        }
+                    }
                 });
             }
             NativeCommand::ReadFilePreview {

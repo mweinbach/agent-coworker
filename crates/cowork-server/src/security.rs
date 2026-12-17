@@ -58,6 +58,19 @@ pub fn is_protected_server_path(pathname: &str) -> bool {
 }
 
 /// Extracts `X-Cowork-Browser-Token` header first, falling back to `?coworkBrowserToken=` query param.
+fn read_query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+        if k == key {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 pub fn read_browser_access_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
     if let Some(hdr) = headers
         .get("x-cowork-browser-token")
@@ -141,9 +154,21 @@ pub fn evaluate_security_gate(
             };
         };
         let provided = read_browser_access_token(headers, query);
-        let token_matches = provided
+        let mut token_matches = provided
             .as_deref()
             .is_some_and(|p| bool::from(p.as_bytes().ct_eq(expected_token.as_bytes())));
+        if !token_matches
+            && *method == Method::GET
+            && let Some(attachment_id) =
+                pathname.strip_prefix(cowork_protocol::html_render::HTML_RENDER_ROUTE_PREFIX)
+            && cowork_protocol::html_render::is_valid_attachment_id(attachment_id)
+            && let Some(scoped) =
+                read_query_param(query, cowork_protocol::html_render::HTML_RENDER_TOKEN_PARAM)
+        {
+            let expected_scoped =
+                cowork_config::html_render_scoped_token(expected_token, attachment_id);
+            token_matches = bool::from(scoped.as_bytes().ct_eq(expected_scoped.as_bytes()));
+        }
         if !token_matches {
             return SecurityGateDecision::Reject {
                 status: StatusCode::UNAUTHORIZED,
@@ -157,4 +182,74 @@ pub fn evaluate_security_gate(
     }
 
     SecurityGateDecision::Allow
+}
+
+#[cfg(test)]
+mod html_render_security_tests {
+    use super::*;
+
+    #[test]
+    fn scoped_render_token_authorizes_only_matching_html_render_get() {
+        let master = "master-secret-token";
+        let id = "hr-0123456789abcdef0123456789abcdef-html";
+        let other_id = "hr-fedcba9876543210fedcba9876543210-html";
+        let scoped = cowork_config::html_render_scoped_token(master, id);
+        let path = format!("/cowork/html-render/{id}");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
+
+        assert!(matches!(
+            evaluate_security_gate(
+                &Method::GET,
+                &path,
+                Some(&format!("renderToken={scoped}")),
+                &headers,
+                true,
+                Some(master),
+            ),
+            SecurityGateDecision::Allow
+        ));
+        assert!(matches!(
+            evaluate_security_gate(
+                &Method::GET,
+                &format!("/cowork/html-render/{other_id}"),
+                Some(&format!("renderToken={scoped}")),
+                &headers,
+                true,
+                Some(master),
+            ),
+            SecurityGateDecision::Reject {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }
+        ));
+        assert!(matches!(
+            evaluate_security_gate(
+                &Method::POST,
+                "/rpc",
+                Some(&format!("renderToken={scoped}")),
+                &headers,
+                true,
+                Some(master),
+            ),
+            SecurityGateDecision::Reject {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }
+        ));
+        assert!(matches!(
+            evaluate_security_gate(
+                &Method::POST,
+                "/rpc",
+                Some(&format!("coworkBrowserToken={scoped}")),
+                &headers,
+                true,
+                Some(master),
+            ),
+            SecurityGateDecision::Reject {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }
+        ));
+    }
 }

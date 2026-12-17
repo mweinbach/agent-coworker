@@ -1,0 +1,897 @@
+//! Built-in `html_render` and `html_preview` tools matching t3code's inline HTML visual system.
+//!
+//! `html_render` stores bootstrapped, self-contained HTML under `<cowork_home>/html-renders/`
+//! (never mutating the caller's workspace, so read-only sandboxes and Quick chats may use it)
+//! and returns a structured `htmlRender` reference that clients mount directly from the tool
+//! result. `html_preview` delegates rendering to [`HtmlPreviewBridge`] (offscreen `WKWebView` on
+//! macOS) so the model can inspect a screenshot, measured height, console logs, and missing images
+//! before publishing.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use async_trait::async_trait;
+use cowork_config::ensure_private_dir_sync;
+use cowork_inference::{MediaKind, MediaSource, ToolResultPart};
+use cowork_protocol::html_render::{
+    HTML_PREVIEW_TOOL_NAME, HTML_RENDER_COLUMN_WIDTH, HTML_RENDER_LAYOUT_GUIDE,
+    HTML_RENDER_MAX_HEIGHT, HTML_RENDER_MAX_IMAGE_BYTES, HTML_RENDER_MAX_INLINE_CHARS,
+    HTML_RENDER_MAX_PAGE_BYTES, HTML_RENDER_MAX_TITLE_CHARS, HTML_RENDER_MAX_WIDTH,
+    HTML_RENDER_MEASURE_WIDTHS, HTML_RENDER_MIN_HEIGHT, HTML_RENDER_MIN_WIDTH,
+    HTML_RENDER_THEME_GUIDE, HTML_RENDER_TOOL_NAME, HtmlRenderRef, find_viewport_height_unit,
+    inject_bootstrap, is_valid_attachment_id, starts_with_html_document,
+};
+use cowork_sandbox::SandboxPolicy;
+use data_encoding::BASE64;
+use regex::Regex;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::context::{
+    BuiltinTool, HtmlPreviewRequest, ToolError, ToolExecutionContext, ToolOutput, ToolResult,
+    assert_read_path_allowed, normalize_and_validate_args,
+};
+use crate::fs_tools::model_supports_image_input;
+
+const RENDER_DIR_NAME: &str = "html-renders";
+const SESSION_INDEX_DIR_NAME: &str = "sessions";
+
+/// Directory under `<cowork_home>` where published inline HTML renders are stored.
+pub fn html_renders_dir(cowork_home: &Path) -> PathBuf {
+    cowork_home.join(RENDER_DIR_NAME)
+}
+
+/// Reads a persisted HTML render strictly by validated `attachment_id`, rejecting symlinks,
+/// non-regular files, and files exceeding [`HTML_RENDER_MAX_PAGE_BYTES`].
+pub fn read_html_render_file(
+    cowork_home: &Path,
+    attachment_id: &str,
+) -> io::Result<Option<Vec<u8>>> {
+    if !is_valid_attachment_id(attachment_id) {
+        return Ok(None);
+    }
+    let dir = html_renders_dir(cowork_home);
+    let path = dir.join(format!("{attachment_id}.html"));
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() || meta.len() > HTML_RENDER_MAX_PAGE_BYTES as u64 {
+        return Ok(None);
+    }
+    let mut file = fs::File::open(&path)?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    Read::by_ref(&mut file)
+        .take((HTML_RENDER_MAX_PAGE_BYTES as u64) + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > HTML_RENDER_MAX_PAGE_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
+fn session_index_key(session_id: &str) -> String {
+    hex::encode(Sha256::digest(session_id.as_bytes()))
+}
+
+/// Removes all persisted HTML renders owned by any of `session_ids`. Best-effort.
+pub fn delete_session_html_renders(cowork_home: &Path, session_ids: &[String]) {
+    let root = html_renders_dir(cowork_home);
+    let sessions_dir = root.join(SESSION_INDEX_DIR_NAME);
+    for session_id in session_ids {
+        if session_id.trim().is_empty() {
+            continue;
+        }
+        let bucket = sessions_dir.join(session_index_key(session_id));
+        let Ok(entries) = fs::read_dir(&bucket) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(id) = name.to_str()
+                && is_valid_attachment_id(id)
+            {
+                let _ = fs::remove_file(root.join(format!("{id}.html")));
+            }
+        }
+        let _ = fs::remove_dir_all(&bucket);
+    }
+}
+
+fn persist_html_render(
+    cowork_home: &Path,
+    session_id: &str,
+    attachment_id: &str,
+    bytes: &[u8],
+) -> ToolResult<()> {
+    let root = html_renders_dir(cowork_home);
+    ensure_private_dir_sync(&root)
+        .map_err(|e| ToolError::Execution(format!("Cannot create html-renders directory: {e}")))?;
+    let bucket = root
+        .join(SESSION_INDEX_DIR_NAME)
+        .join(session_index_key(session_id));
+    ensure_private_dir_sync(&bucket).map_err(|e| {
+        ToolError::Execution(format!("Cannot create html-renders session dir: {e}"))
+    })?;
+
+    let stage = root.join(format!(".stage-{}.tmp", Uuid::new_v4()));
+    let dest = root.join(format!("{attachment_id}.html"));
+    let write_res = (|| -> io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&stage)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&stage, &dest)?;
+        let marker = bucket.join(attachment_id);
+        let mut m_opts = OpenOptions::new();
+        m_opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            m_opts.mode(0o600);
+        }
+        let _ = m_opts.open(&marker);
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&stage);
+        return Err(ToolError::Execution(format!(
+            "Cannot store HTML render: {err}"
+        )));
+    }
+    Ok(())
+}
+
+fn allow_local_files(ctx: &ToolExecutionContext) -> bool {
+    !ctx.read_only_role && !matches!(ctx.sandbox_policy, SandboxPolicy::ReadOnly { .. })
+}
+
+fn is_single_link(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() == 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+fn format_mib(bytes: usize) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn read_html_file(raw_path: &str, ctx: &ToolExecutionContext) -> ToolResult<String> {
+    if !allow_local_files(ctx) {
+        return Err(ToolError::PathDenied(
+            "Pass inline `html` (and `data:` URIs for images) instead of a local `path`. Only writable sessions may pass a local file path.".into(),
+        ));
+    }
+    let path = Path::new(raw_path);
+    if !path.is_absolute() {
+        return Err(ToolError::InvalidArguments(
+            "`path` must be an absolute path to a full HTML document (.html or .htm).".into(),
+        ));
+    }
+    let resolved = assert_read_path_allowed(path, ctx)?;
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(ext.as_deref(), Some("html" | "htm")) {
+        return Err(ToolError::InvalidArguments(
+            "`path` must resolve to an .html or .htm file.".into(),
+        ));
+    }
+    let meta = fs::symlink_metadata(&resolved)
+        .map_err(|e| ToolError::InvalidArguments(format!("Cannot read {raw_path}: {e}")))?;
+    if !meta.is_file() || !is_single_link(&meta) {
+        return Err(ToolError::PathDenied(
+            "`path` must be a regular, unlinked HTML file (no symlinks or hard links).".into(),
+        ));
+    }
+    if meta.len() as usize > HTML_RENDER_MAX_PAGE_BYTES {
+        return Err(ToolError::InvalidArguments(format!(
+            "{raw_path} is {}; a page must be at most {}.",
+            format_mib(meta.len() as usize),
+            format_mib(HTML_RENDER_MAX_PAGE_BYTES)
+        )));
+    }
+    let bytes = fs::read(&resolved)
+        .map_err(|e| ToolError::InvalidArguments(format!("Cannot read {raw_path}: {e}")))?;
+    if bytes.len() > HTML_RENDER_MAX_PAGE_BYTES {
+        return Err(ToolError::InvalidArguments(format!(
+            "{raw_path} is {}; a page must be at most {}.",
+            format_mib(bytes.len()),
+            format_mib(HTML_RENDER_MAX_PAGE_BYTES)
+        )));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| ToolError::InvalidArguments(format!("{raw_path} is not valid UTF-8.")))?;
+    if !starts_with_html_document(&text) {
+        return Err(ToolError::InvalidArguments(
+            "`path` must point to a full HTML document starting with <!doctype html> or <html>."
+                .into(),
+        ));
+    }
+    Ok(text)
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0x02, 0x00])
+    {
+        return Some("image/x-icon");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if matches!(brand, b"avif" | b"avis" | b"mif1" | b"msf1") {
+            return Some("image/avif");
+        }
+    }
+    if let Ok(head) = std::str::from_utf8(&bytes[..bytes.len().min(4096)]) {
+        let trimmed = head.strip_prefix('\u{feff}').unwrap_or(head).trim_start();
+        if trimmed.contains("<svg") && !trimmed.to_ascii_lowercase().contains("<html") {
+            return Some("image/svg+xml");
+        }
+    }
+    None
+}
+
+static LOCAL_IMAGE_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:file://)?(/(?:[^\s"'`<>()\\?#]+/)*[^\s"'`<>()\\?#]+\.(?:png|jpe?g|gif|webp|avif|svg|bmp|ico))(#[-a-z0-9_.:]+)?"#)
+        .expect("valid local image path regex")
+});
+
+/// Replaces standalone local filesystem image paths with validated base64 `data:` URIs.
+fn inline_local_images(html: &str, ctx: &ToolExecutionContext) -> ToolResult<String> {
+    if !html.contains('/') {
+        return Ok(html.to_owned());
+    }
+    let mut denied: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut out = String::with_capacity(html.len());
+    let mut last = 0usize;
+    let can_read_local = allow_local_files(ctx);
+
+    for caps in LOCAL_IMAGE_PATH_RE.captures_iter(html) {
+        let whole = caps.get(0).unwrap();
+        let path_match = caps.get(1).unwrap();
+        let frag = caps.get(2).map_or("", |m| m.as_str());
+        let start = whole.start();
+
+        let preceded_ok = if start == 0 {
+            true
+        } else {
+            let prev = html.as_bytes()[start - 1];
+            matches!(
+                prev,
+                b'"' | b'\'' | b'`' | b'(' | b'=' | b' ' | b'\t' | b'\n' | b'\r' | b','
+            )
+        };
+        if !preceded_ok {
+            continue;
+        }
+        let raw_file = path_match.as_str();
+        if raw_file.starts_with("//") {
+            continue;
+        }
+        let explicit_file = whole.as_str().to_ascii_lowercase().starts_with("file://");
+        let looks_local_abs = explicit_file
+            || raw_file.starts_with("/Users/")
+            || raw_file.starts_with("/home/")
+            || raw_file.starts_with("/tmp/")
+            || raw_file.starts_with("/var/")
+            || raw_file.starts_with("/private/")
+            || raw_file.starts_with("/Volumes/")
+            || raw_file.starts_with("/opt/");
+        if !looks_local_abs && !Path::new(raw_file).exists() {
+            continue;
+        }
+        if is_inside_comment_or_text_attr(html, start) {
+            continue;
+        }
+        if !can_read_local {
+            if !denied.iter().any(|p| p == raw_file) {
+                denied.push(raw_file.to_owned());
+            }
+            continue;
+        }
+        let data_uri = if let Some(cached) = cache.get(raw_file) {
+            cached.clone()
+        } else {
+            let resolved = match assert_read_path_allowed(Path::new(raw_file), ctx) {
+                Ok(p) => p,
+                Err(_) => {
+                    if !missing.iter().any(|p| p == raw_file) {
+                        missing.push(raw_file.to_owned());
+                    }
+                    continue;
+                }
+            };
+            let meta = match fs::symlink_metadata(&resolved) {
+                Ok(m) if m.is_file() && is_single_link(&m) => m,
+                _ => {
+                    if !missing.iter().any(|p| p == raw_file) {
+                        missing.push(raw_file.to_owned());
+                    }
+                    continue;
+                }
+            };
+            if meta.len() as usize > HTML_RENDER_MAX_IMAGE_BYTES {
+                return Err(ToolError::InvalidArguments(format!(
+                    "{raw_file} is {}; each local image must be at most {}.",
+                    format_mib(meta.len() as usize),
+                    format_mib(HTML_RENDER_MAX_IMAGE_BYTES)
+                )));
+            }
+            let bytes = match fs::read(&resolved) {
+                Ok(b) => b,
+                Err(_) => {
+                    if !missing.iter().any(|p| p == raw_file) {
+                        missing.push(raw_file.to_owned());
+                    }
+                    continue;
+                }
+            };
+            if bytes.len() > HTML_RENDER_MAX_IMAGE_BYTES {
+                return Err(ToolError::InvalidArguments(format!(
+                    "{raw_file} is {}; each local image must be at most {}.",
+                    format_mib(bytes.len()),
+                    format_mib(HTML_RENDER_MAX_IMAGE_BYTES)
+                )));
+            }
+            let Some(mime) = sniff_image_mime(&bytes) else {
+                if !missing.iter().any(|p| p == raw_file) {
+                    missing.push(raw_file.to_owned());
+                }
+                continue;
+            };
+            let uri = format!("data:{mime};base64,{}", BASE64.encode(&bytes));
+            cache.insert(raw_file.to_owned(), uri.clone());
+            uri
+        };
+
+        out.push_str(&html[last..start]);
+        out.push_str(&data_uri);
+        if raw_file.to_ascii_lowercase().ends_with(".svg") && !frag.is_empty() {
+            out.push_str(frag);
+        }
+        last = whole.end();
+        if out.len() + (html.len() - last) > HTML_RENDER_MAX_PAGE_BYTES {
+            return Err(ToolError::InvalidArguments(format!(
+                "With its images inlined the page exceeds {}; use smaller images.",
+                format_mib(HTML_RENDER_MAX_PAGE_BYTES)
+            )));
+        }
+    }
+
+    if !denied.is_empty() {
+        return Err(ToolError::PathDenied(format!(
+            "Embed these images as data: URIs instead of local paths: {}. Only writable sessions may pass a local image path.",
+            denied.join(", ")
+        )));
+    }
+    if !missing.is_empty() {
+        return Err(ToolError::InvalidArguments(format!(
+            "These local images could not be read: {}. Use absolute paths to existing image files, or remove them.",
+            missing.join(", ")
+        )));
+    }
+
+    out.push_str(&html[last..]);
+    if out.len() > HTML_RENDER_MAX_PAGE_BYTES {
+        return Err(ToolError::InvalidArguments(format!(
+            "With its images inlined the page is {}; the limit is {}. Use smaller images.",
+            format_mib(out.len()),
+            format_mib(HTML_RENDER_MAX_PAGE_BYTES)
+        )));
+    }
+    Ok(out)
+}
+
+fn is_inside_comment_or_text_attr(html: &str, pos: usize) -> bool {
+    let prefix = &html[..pos];
+    if let Some(open) = prefix.rfind("<!--")
+        && prefix[open + 4..].rfind("-->").is_none()
+    {
+        return true;
+    }
+    if let Some(lt) = prefix.rfind('<')
+        && prefix[lt..].find('>').is_none()
+    {
+        let trimmed = prefix[lt..].trim_end();
+        let lower = trimmed.to_ascii_lowercase();
+        for attr in [
+            "title",
+            "alt",
+            "placeholder",
+            "aria-label",
+            "aria-description",
+        ] {
+            if let Some(idx) = lower.rfind(attr) {
+                let before_ok = idx == 0 || trimmed.as_bytes()[idx - 1].is_ascii_whitespace();
+                let after = trimmed[idx + attr.len()..].trim_start();
+                if before_ok && let Some(eq_rest) = after.strip_prefix('=') {
+                    let val_start = eq_rest.trim_start();
+                    if let Some(q) = val_start.chars().next().filter(|c| *c == '"' || *c == '\'')
+                        && !val_start[1..].contains(q)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn prepare_html_document(
+    html: Option<String>,
+    path: Option<String>,
+    ctx: &ToolExecutionContext,
+) -> ToolResult<String> {
+    let raw = match (html, path) {
+        (Some(inline), None) => {
+            if inline.trim().is_empty() {
+                return Err(ToolError::InvalidArguments(
+                    "`html` must not be empty.".into(),
+                ));
+            }
+            if inline.chars().count() > HTML_RENDER_MAX_INLINE_CHARS {
+                return Err(ToolError::InvalidArguments(format!(
+                    "`html` exceeds {HTML_RENDER_MAX_INLINE_CHARS} characters. Write the page to an .html file and pass `path` instead."
+                )));
+            }
+            inline
+        }
+        (None, Some(file_path)) => read_html_file(&file_path, ctx)?,
+        _ => {
+            return Err(ToolError::InvalidArguments(
+                "Provide exactly one of `html` or `path`.".into(),
+            ));
+        }
+    };
+    let inlined = inline_local_images(&raw, ctx)?;
+    if let Some(found) = find_viewport_height_unit(&inlined) {
+        return Err(ToolError::InvalidArguments(format!(
+            "The page uses a viewport height unit ({found}). The frame grows to fit the page, so a size that follows the viewport makes it grow again and again. Let content set height or use fixed pixel heights instead."
+        )));
+    }
+    Ok(inject_bootstrap(&inlined))
+}
+
+pub(crate) struct HtmlPreviewTool;
+
+#[async_trait]
+impl BuiltinTool for HtmlPreviewTool {
+    fn name(&self) -> &str {
+        HTML_PREVIEW_TOOL_NAME
+    }
+
+    fn description(&self) -> &str {
+        "Render a self-contained HTML page offscreen to inspect its screenshot, measured height, console output, and any missing images before calling html_render. Pass exactly one of html (inline HTML up to 512k chars) or path (absolute path to a full .html/.htm document)."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Absolute path to a full HTML document (.html or .htm), not a fragment."
+                },
+                "html": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": HTML_RENDER_MAX_INLINE_CHARS,
+                    "description": "Full, self-contained HTML document (inline CSS and JS)."
+                },
+                "width": {
+                    "type": "integer",
+                    "minimum": HTML_RENDER_MIN_WIDTH,
+                    "maximum": HTML_RENDER_MAX_WIDTH,
+                    "description": "Viewport width in CSS pixels (default 728)."
+                },
+                "appearance": {
+                    "type": "string",
+                    "enum": ["dark", "light"],
+                    "description": "Override theme appearance for the preview capture."
+                }
+            }
+        })
+    }
+
+    async fn execute(
+        &self,
+        raw: Map<String, Value>,
+        ctx: &ToolExecutionContext,
+    ) -> ToolResult<ToolOutput> {
+        let mut args = normalize_and_validate_args(&self.input_schema(), &raw)?;
+        let html = args
+            .remove("html")
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let path = args
+            .remove("path")
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let width = args
+            .get("width")
+            .and_then(Value::as_u64)
+            .unwrap_or(HTML_RENDER_COLUMN_WIDTH as u64)
+            .clamp(HTML_RENDER_MIN_WIDTH as u64, HTML_RENDER_MAX_WIDTH as u64)
+            as u32;
+        let appearance = args
+            .get("appearance")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        let prepared = prepare_html_document(html, path, ctx)?;
+
+        let Some(bridge) = ctx.html_preview_bridge.as_ref() else {
+            return Ok(ToolOutput::Json(json!({
+                "available": false,
+                "message": "html_preview is unavailable in this environment (currently macOS only). Call html_render directly with an estimated height."
+            })));
+        };
+
+        let resp = match bridge
+            .preview(HtmlPreviewRequest {
+                html: prepared,
+                width,
+                appearance,
+                measure_widths: Vec::new(),
+            })
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) if err == "unsupported_platform" => {
+                return Ok(ToolOutput::Json(json!({
+                    "available": false,
+                    "message": "html_preview is currently only available on macOS. Call html_render directly with an estimated height."
+                })));
+            }
+            Err(err) => return Err(ToolError::Execution(format!("HTML preview failed: {err}"))),
+        };
+
+        let mut summary = json!({
+            "width": resp.width,
+            "contentHeight": resp.content_height,
+            "capturedHeight": resp.captured_height,
+            "consoleMessages": resp.console_messages,
+        });
+        if !resp.missing_images.is_empty() {
+            summary["missingImages"] = json!(resp.missing_images);
+        }
+
+        if !model_supports_image_input(ctx) || resp.screenshot_png.is_empty() {
+            if !model_supports_image_input(ctx) {
+                summary["note"] =
+                    json!("This model does not support image input; screenshot omitted.");
+            }
+            return Ok(ToolOutput::Json(summary));
+        }
+
+        Ok(ToolOutput::Content(vec![
+            ToolResultPart::Text {
+                text: summary.to_string(),
+            },
+            ToolResultPart::Media {
+                kind: MediaKind::Image,
+                source: MediaSource::Base64 {
+                    mime_type: "image/png".into(),
+                    data: BASE64.encode(&resp.screenshot_png),
+                },
+            },
+        ]))
+    }
+}
+
+pub(crate) struct HtmlRenderTool;
+
+static HTML_RENDER_DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "Render a self-contained HTML page (HTML, CSS, SVG, Canvas, JS) inline above your reply for charts, diagrams, mockups, interactive calculators, tables, and visual answers. \
+Pass exactly one of html or path, plus title and height. Shown automatically — do not write a reference marker in your reply. \
+{HTML_RENDER_LAYOUT_GUIDE} {HTML_RENDER_THEME_GUIDE}"
+    )
+});
+
+#[async_trait]
+impl BuiltinTool for HtmlRenderTool {
+    fn name(&self) -> &str {
+        HTML_RENDER_TOOL_NAME
+    }
+
+    fn description(&self) -> &str {
+        &HTML_RENDER_DESCRIPTION
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["title", "height"],
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Absolute path to a full HTML document (.html or .htm), not a fragment."
+                },
+                "html": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": HTML_RENDER_MAX_INLINE_CHARS,
+                    "description": "Full, self-contained HTML document (inline CSS and JS)."
+                },
+                "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": HTML_RENDER_MAX_TITLE_CHARS,
+                    "description": "Short accessible title describing the rendered page (1-200 chars)."
+                },
+                "height": {
+                    "type": "integer",
+                    "minimum": HTML_RENDER_MIN_HEIGHT,
+                    "maximum": HTML_RENDER_MAX_HEIGHT,
+                    "description": "Initial frame height in CSS pixels (80-2000). Use contentHeight from html_preview when available."
+                }
+            }
+        })
+    }
+
+    async fn execute(
+        &self,
+        raw: Map<String, Value>,
+        ctx: &ToolExecutionContext,
+    ) -> ToolResult<ToolOutput> {
+        let mut args = normalize_and_validate_args(&self.input_schema(), &raw)?;
+        let html = args
+            .remove("html")
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let path = args
+            .remove("path")
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::InvalidArguments("`title` must not be empty.".into()))?
+            .to_owned();
+        if title.chars().count() > HTML_RENDER_MAX_TITLE_CHARS {
+            return Err(ToolError::InvalidArguments(format!(
+                "`title` exceeds {HTML_RENDER_MAX_TITLE_CHARS} characters."
+            )));
+        }
+        let height = args
+            .get("height")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ToolError::InvalidArguments("`height` is required.".into()))?
+            .clamp(HTML_RENDER_MIN_HEIGHT as u64, HTML_RENDER_MAX_HEIGHT as u64)
+            as u32;
+
+        let prepared = prepare_html_document(html, path, ctx)?;
+        let attachment_id = format!("hr-{}-html", Uuid::new_v4().simple());
+
+        if ctx.is_cancelled() {
+            return Err(ToolError::Execution("Turn was interrupted.".into()));
+        }
+        let cowork_home = ctx.cowork_home.clone();
+        let session_id = ctx.session_id.clone();
+        let id_clone = attachment_id.clone();
+        let bytes = prepared.as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || {
+            persist_html_render(&cowork_home, &session_id, &id_clone, &bytes)
+        })
+        .await
+        .map_err(|e| ToolError::Execution(e.to_string()))??;
+
+        let measured = if let Some(bridge) = ctx.html_preview_bridge.as_ref() {
+            let widths = HTML_RENDER_MEASURE_WIDTHS.to_vec();
+            let mut pairs = bridge.measure_heights(prepared, widths).await;
+            pairs.retain(|&[w, h]| w > 0 && h > 0);
+            pairs.sort_by_key(|p| p[0]);
+            pairs.dedup_by_key(|p| p[0]);
+            (!pairs.is_empty()).then_some(pairs)
+        } else {
+            None
+        };
+
+        let reference = HtmlRenderRef {
+            attachment_id,
+            title,
+            height,
+            heights: measured,
+        };
+        Ok(ToolOutput::Json(json!({
+            "htmlRender": reference,
+            "message": "Shown to the reader above your reply. Don't mention or describe the page; reply with only what it doesn't already say."
+        })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::create_builtin_tools;
+    use cowork_config::ProviderName;
+    use cowork_protocol::html_render::extract_html_render_ref;
+    use cowork_sandbox::SandboxPolicy;
+
+    fn test_ctx() -> (tempfile::TempDir, ToolExecutionContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let ctx = ToolExecutionContext::new_for_tests(
+            fs::canonicalize(&home).unwrap(),
+            fs::canonicalize(&ws).unwrap(),
+            ProviderName::Openai,
+            "gpt-5.4",
+        );
+        (tmp, ctx)
+    }
+
+    #[tokio::test]
+    async fn registered_in_read_only_and_no_project_write_sandboxes() {
+        let (_tmp, mut ctx) = test_ctx();
+        for policy in [
+            SandboxPolicy::ReadOnly { network: true },
+            SandboxPolicy::NoProjectWrite {
+                network: true,
+                project_roots: vec![ctx.working_directory.clone()],
+            },
+        ] {
+            ctx.sandbox_policy = policy;
+            let tools = create_builtin_tools(&ctx);
+            assert!(tools.contains_key("html_render"));
+            assert!(tools.contains_key("html_preview"));
+            assert!(!tools.contains_key("visualize"));
+        }
+    }
+
+    #[tokio::test]
+    async fn renders_persists_reads_and_deletes_with_session() {
+        let (_tmp, ctx) = test_ctx();
+        let tools = create_builtin_tools(&ctx);
+        let out = tools["html_render"]
+            .execute(
+                json!({
+                    "html": "<!doctype html><html><body><h1>Hi</h1></body></html>",
+                    "title": "Greeting",
+                    "height": 240
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let val = out.to_json_value();
+        let r = extract_html_render_ref("html_render", Some(&val)).unwrap();
+        assert_eq!(r.title, "Greeting");
+        assert_eq!(r.height, 240);
+        let stored = read_html_render_file(&ctx.cowork_home, &r.attachment_id)
+            .unwrap()
+            .expect("stored file");
+        let text = String::from_utf8(stored).unwrap();
+        assert!(text.contains("id=\"cowork-theme\""));
+        assert!(text.contains("<h1>Hi</h1>"));
+        assert!(
+            fs::read_dir(&ctx.working_directory)
+                .unwrap()
+                .next()
+                .is_none()
+        );
+
+        delete_session_html_renders(&ctx.cowork_home, std::slice::from_ref(&ctx.session_id));
+        assert!(
+            read_html_render_file(&ctx.cowork_home, &r.attachment_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_viewport_height_and_read_only_path() {
+        let (_tmp, mut ctx) = test_ctx();
+        let tools = create_builtin_tools(&ctx);
+        let err = tools["html_render"]
+            .execute(
+                json!({
+                    "html": "<!doctype html><style>body{height:100vh}</style><body>x</body>",
+                    "title": "Bad",
+                    "height": 200
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("100vh"), "{err}");
+
+        ctx.sandbox_policy = SandboxPolicy::ReadOnly { network: true };
+        let file = ctx.working_directory.join("page.html");
+        fs::write(&file, "<!doctype html><html><body>hi</body></html>").unwrap();
+        let err = tools["html_render"]
+            .execute(
+                json!({
+                    "path": file.to_string_lossy(),
+                    "title": "File",
+                    "height": 200
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("inline `html`"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn inlines_valid_local_png_and_skips_alt_and_comments() {
+        let (_tmp, ctx) = test_ctx();
+        let png = ctx.working_directory.join("pic.png");
+        fs::write(&png, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        let p = png.to_string_lossy();
+        let html = format!(
+            "<!doctype html><html><body><!-- {p} --><img src=\"{p}\" alt=\"{p}\"></body></html>"
+        );
+        let tools = create_builtin_tools(&ctx);
+        let out = tools["html_render"]
+            .execute(
+                json!({"html": html, "title": "Img", "height": 200})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let r = extract_html_render_ref("html_render", Some(&out.to_json_value())).unwrap();
+        let stored = String::from_utf8(
+            read_html_render_file(&ctx.cowork_home, &r.attachment_id)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(stored.contains("src=\"data:image/png;base64,"));
+        assert!(stored.contains(&format!("alt=\"{p}\"")));
+    }
+}

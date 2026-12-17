@@ -259,10 +259,123 @@ fn copy_authorized_upload_with(
     bail!("Too many colliding upload filenames in uploads directory")
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+fn unique_dest_path(target_dir: &Path, name: &str) -> Result<PathBuf> {
+    let candidate = target_dir.join(name);
+    if !candidate.exists() {
+        return Ok(candidate);
+    }
+    let path = Path::new(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let ext = path.extension().and_then(|e| e.to_str());
+    for i in 2..=1000u32 {
+        let alt = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({i}).{ext}"),
+            _ => format!("{stem} ({i})"),
+        };
+        let next = target_dir.join(alt);
+        if !next.exists() {
+            return Ok(next);
+        }
+    }
+    bail!("Too many colliding filenames in destination directory")
+}
+
+/// Copies OS-dropped files or folders into a validated workspace directory without overwriting
+/// existing entries (skips symlinks and missing paths).
+pub fn copy_dropped_paths_to_workspace(
+    workspace_roots: &[PathBuf],
+    target_dir: &Path,
+    sources: &[PathBuf],
+) -> Result<usize> {
+    let safe_dir = assert_path_within_roots(workspace_roots, target_dir, "dir")?;
+    let mut copied = 0usize;
+    for src in sources {
+        let Ok(meta) = fs::symlink_metadata(src) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(raw_name) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if validate_single_entry_name(raw_name, "name").is_err() {
+            continue;
+        }
+        let dst = unique_dest_path(&safe_dir, raw_name)?;
+        if meta.is_dir() {
+            // Avoid copying a directory into itself or a descendant.
+            if safe_dir.starts_with(src) {
+                continue;
+            }
+            copy_dir_recursive(src, &dst)?;
+            copied += 1;
+        } else if meta.is_file() {
+            fs::copy(src, &dst)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn copy_dropped_paths_copies_files_and_dirs_without_clobbering() {
+        let ws = tempdir().unwrap();
+        let src = tempdir().unwrap();
+        let file = src.path().join("notes.txt");
+        let sub = src.path().join("assets");
+        fs::write(&file, "first").unwrap();
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("icon.png"), "png").unwrap();
+
+        let roots = vec![ws.path().to_path_buf()];
+        let copied =
+            copy_dropped_paths_to_workspace(&roots, ws.path(), &[file.clone(), sub]).unwrap();
+        assert_eq!(copied, 2);
+        assert_eq!(
+            fs::read_to_string(ws.path().join("notes.txt")).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("assets/icon.png")).unwrap(),
+            "png"
+        );
+
+        fs::write(&file, "second").unwrap();
+        let copied_again = copy_dropped_paths_to_workspace(&roots, ws.path(), &[file]).unwrap();
+        assert_eq!(copied_again, 1);
+        assert_eq!(
+            fs::read_to_string(ws.path().join("notes.txt")).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("notes (2).txt")).unwrap(),
+            "second"
+        );
+    }
 
     #[test]
     fn hides_dotfiles_office_locks_and_node_modules_and_sorts_dirs_first() {

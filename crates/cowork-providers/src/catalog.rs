@@ -6,9 +6,9 @@ use std::time::Duration;
 use chrono::Utc;
 use cowork_config::{
     AiCoworkerPaths, CachedModelDiscoveryModel, CachedModelReasoning, ConnectionMode,
-    ConnectionStore, CustomModelEntry, LmStudioDiscoveryEndpoint, ModelDiscoveryCacheFile,
-    ModelDiscoveryResult, ModelDiscoverySource, ModelPreferenceEntry, ModelRegistry,
-    ProviderDiscoveryMode, ProviderName, ProviderWireProtocol, SupportedModel,
+    ConnectionStore, CustomModelEntry, LmStudioDiscoveryEndpoint, ModelCompactionMode,
+    ModelDiscoveryCacheFile, ModelDiscoveryResult, ModelDiscoverySource, ModelPreferenceEntry,
+    ModelRegistry, ProviderDiscoveryMode, ProviderName, ProviderWireProtocol, SupportedModel,
     get_ai_coworker_paths, is_model_discovery_cache_fresh, normalize_lmstudio_base_url,
     read_connection_store, read_custom_model_store, read_model_discovery_cache,
     read_model_preferences_store, resolve_lmstudio_discovery_endpoint, write_model_discovery_cache,
@@ -39,6 +39,10 @@ use crate::google_reasoning::{
 use crate::sse::build_http_client;
 
 const DEFAULT_DISCOVERY_TIMEOUT_MS: u64 = 10_000;
+
+/// `ProviderCatalogModelEntry::runtime_options` key recording a model's compaction mode when
+/// enabled (`"auto"`; omitted when `"disabled"`).
+pub const MODEL_COMPACTION_RUNTIME_OPTION_KEY: &str = "compaction";
 
 /// Masks a secret for display: `abcd...wxyz` for 20+ chars (at least 12 stay hidden),
 /// `****...yz` for 12-19 chars, and a fixed `****` below that.
@@ -297,7 +301,7 @@ fn model_deny_regex() -> &'static Regex {
 fn is_excluded_google_model(model_id: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[-_])(compaction|robotics|computer[-_ ]?use)(?:$|[-_])")
+        Regex::new(r"(?i)(?:^|[-_])(robotics|computer[-_ ]?use)(?:$|[-_])")
             .expect("valid google model exclude regex")
     });
     re.is_match(model_id.trim())
@@ -1475,8 +1479,47 @@ fn merge_custom_models_and_preferences(
     }
 
     let overrides: HashMap<String, bool> = preferences
-        .map(|prefs| prefs.iter().map(|p| (p.id.clone(), p.enabled)).collect())
+        .map(|prefs| {
+            prefs
+                .iter()
+                .filter_map(|p| p.enabled.map(|enabled| (p.id.clone(), enabled)))
+                .collect()
+        })
         .unwrap_or_default();
+
+    let compaction_overrides: HashMap<String, ModelCompactionMode> =
+        if provider.supports_model_compaction() {
+            preferences
+                .map(|prefs| {
+                    prefs
+                        .iter()
+                        .filter_map(|p| p.compaction.map(|mode| (p.id.clone(), mode)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+    for m in &mut entry.models {
+        match compaction_overrides.get(&m.id).copied() {
+            Some(ModelCompactionMode::Auto) => {
+                let mut ro = m.runtime_options.take().unwrap_or_default();
+                ro.insert(
+                    MODEL_COMPACTION_RUNTIME_OPTION_KEY.to_string(),
+                    Value::String(ModelCompactionMode::Auto.as_str().to_string()),
+                );
+                m.runtime_options = Some(ro);
+            }
+            Some(ModelCompactionMode::Disabled) | None => {
+                if let Some(mut ro) = m.runtime_options.take() {
+                    ro.remove(MODEL_COMPACTION_RUNTIME_OPTION_KEY);
+                    if !ro.is_empty() {
+                        m.runtime_options = Some(ro);
+                    }
+                }
+            }
+        }
+    }
 
     let discovery_authoritative = matches!(
         provider,
@@ -2998,8 +3041,9 @@ mod google_catalog_tests {
 
     #[test]
     fn google_exclusions_and_eap_classification_avoid_false_positives() {
-        assert!(is_excluded_google_model("gemini-4-hydrogen-compaction-eap"));
-        assert!(is_excluded_google_model("gemini-4-flash-compaction-eap"));
+        assert!(!is_excluded_google_model(
+            "gemini-example-compaction-preview"
+        ));
         assert!(is_excluded_google_model("gemini-robotics-er-2-preview"));
         assert!(is_excluded_google_model(
             "gemini-2.5-computer-use-preview-10-2025"
@@ -3080,17 +3124,20 @@ mod google_catalog_tests {
         let prefs = vec![
             ModelPreferenceEntry {
                 id: "gemini-3.1-pro-preview".into(),
-                enabled: false,
+                enabled: Some(false),
+                compaction: None,
                 updated_at: "2026-12-16T00:00:00Z".into(),
             },
             ModelPreferenceEntry {
                 id: "gemini-4-cobalt-m-eap".into(),
-                enabled: true,
+                enabled: Some(true),
+                compaction: None,
                 updated_at: "2026-12-16T00:00:00Z".into(),
             },
             ModelPreferenceEntry {
                 id: "gemini-4-carbon".into(),
-                enabled: true,
+                enabled: Some(true),
+                compaction: None,
                 updated_at: "2026-12-16T00:00:00Z".into(),
             },
         ];

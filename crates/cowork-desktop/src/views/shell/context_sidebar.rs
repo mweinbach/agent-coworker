@@ -17,7 +17,7 @@ use crate::state::{AppState, ThreadRuntime, WorkflowRunView};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
     EmptyState, ListRow, MenuRow, PaneHeader, ToolbarButton, Trailing, anchored_menu,
-    context_menu_at, danger_button, hairline, menu_separator, quiet_button, soft_badge,
+    context_menu_at, danger_button, hairline, menu_separator, soft_badge,
 };
 use crate::views::chat::components::{status_badge_for, status_presentation};
 use crate::views::shell::helpers::{
@@ -210,7 +210,13 @@ fn workspace_files_version(s: &AppState, t: &ThemeTokens) -> u64 {
     hash_theme_fp(s, t, &mut h);
     if let Some(ws) = s.active_workspace() {
         1u8.hash(&mut h);
-        (&ws.id, &ws.name).hash(&mut h);
+        (
+            &ws.id,
+            &ws.name,
+            ws.one_off_chat,
+            s.shell_ui.files_drop_hover,
+        )
+            .hash(&mut h);
         if s.explorer_rev != 0 {
             let root_len = lookup_explorer_entries(s, ".").map(<[_]>::len);
             (
@@ -338,19 +344,68 @@ fn context_sidebar_version(s: &AppState, t: &ThemeTokens, files_ver: u64) -> u64
     h.finish()
 }
 
+/// Renders the dedicated `Files` tab body inside the unified right-side tab panel.
+pub fn build_files_tab_body(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) -> El {
+    let files_card =
+        if s.shell_ui.file_context_menu.is_some() || s.shell_ui.renaming_file_key.is_some() {
+            build_workspace_files_card(s, k, t, layer, true)
+        } else {
+            let files_ver = workspace_files_version(s, t);
+            let memo_key = if s.active_workspace().is_some() {
+                "files-tab-card"
+            } else {
+                "files-tab-empty"
+            };
+            memo(memo_key, files_ver, || {
+                let mut empty_layer = Vec::new();
+                build_workspace_files_card(s, k, t, &mut empty_layer, false)
+            })
+        };
+
+    col()
+        .key("files-tab-scroll")
+        .w_full()
+        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(12.0)
+        .pb(layout::SPACE_MD)
+        .child(files_card)
+}
+
+/// Renders the right inspector sidebar panel body (without the outer `Context` header or Files),
+/// for embedding inside the unified right-side tab panel.
+pub fn build_context_sidebar_body(
+    s: &AppState,
+    k: &Kit,
+    t: &ThemeTokens,
+    _layer: &mut Vec<El>,
+) -> El {
+    let files_ver = workspace_files_version(s, t);
+    let ctx_ver = context_sidebar_version(s, t, files_ver);
+    memo("context-sidebar-body", ctx_ver, || {
+        let mut empty_layer = Vec::new();
+        build_context_sidebar_inner(s, k, t, &mut empty_layer, Some(files_ver), false)
+    })
+}
+
 /// Renders the right inspector sidebar panel for the active chat or task route.
+#[allow(dead_code)]
 pub fn build_context_sidebar(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) -> El {
     // Bypass memo while an interactive file context menu (which pushes to `layer`) or inline
     // file rename TextEdit is active so popup anchors and text edits stay live.
     if s.shell_ui.file_context_menu.is_some() || s.shell_ui.renaming_file_key.is_some() {
-        return build_context_sidebar_inner(s, k, t, layer, None).key("context-sidebar");
+        return build_context_sidebar_inner(s, k, t, layer, None, true).key("context-sidebar");
     }
 
     let files_ver = workspace_files_version(s, t);
     let ctx_ver = context_sidebar_version(s, t, files_ver);
     memo("context-sidebar", ctx_ver, || {
         let mut empty_layer = Vec::new();
-        build_context_sidebar_inner(s, k, t, &mut empty_layer, Some(files_ver))
+        build_context_sidebar_inner(s, k, t, &mut empty_layer, Some(files_ver), true)
     })
 }
 
@@ -360,23 +415,26 @@ fn build_context_sidebar_inner(
     t: &ThemeTokens,
     layer: &mut Vec<El>,
     files_memo_ver: Option<u64>,
+    show_header: bool,
 ) -> El {
     // The pane band: title, ghost close button, hairline under it. It keeps the toolbar's
     // height so it lines up with the main pane's title bar.
-    let header = PaneHeader::new("Context")
-        .action(
-            ToolbarButton::new(k.glyph.close, "Close context sidebar")
-                .muted(true)
-                .help("Close context sidebar")
-                .on_click(|s: &mut AppState| {
-                    close_context_inspector(s);
-                })
-                .build(k, t)
-                .key("context-sidebar-close"),
-        )
-        .build(k, t)
-        .key("context-sidebar-header")
-        .h(layout::SHELL_TOOLBAR_HEIGHT);
+    let header = show_header.then(|| {
+        PaneHeader::new("Context")
+            .action(
+                ToolbarButton::new(k.glyph.close, "Close context sidebar")
+                    .muted(true)
+                    .help("Close context sidebar")
+                    .on_click(|s: &mut AppState| {
+                        close_context_inspector(s);
+                    })
+                    .build(k, t)
+                    .key("context-sidebar-close"),
+            )
+            .build(k, t)
+            .key("context-sidebar-header")
+            .h(layout::SHELL_TOOLBAR_HEIGHT)
+    });
 
     let mut sections = Vec::new();
     if let Some(rt) = s.active_thread_runtime() {
@@ -396,27 +454,31 @@ fn build_context_sidebar_inner(
         sections.push(build_workflow_runs_card(context_runs, k, t));
     }
 
-    let files_card = match files_memo_ver {
-        Some(ver) => {
-            let memo_key = if s.active_workspace().is_some() {
-                "context-files-card"
-            } else {
-                "context-files-empty"
-            };
-            memo(memo_key, ver, || {
-                let mut empty_layer = Vec::new();
-                build_workspace_files_card(s, k, t, &mut empty_layer, false)
-            })
-        }
-        None => build_workspace_files_card(s, k, t, layer, true),
-    };
-    sections.push(files_card);
+    // When rendered as the standalone legacy inspector, include files; inside the tabbed
+    // rail, Files has its own dedicated tab.
+    if show_header {
+        let files_card = match files_memo_ver {
+            Some(ver) => {
+                let memo_key = if s.active_workspace().is_some() {
+                    "context-files-card"
+                } else {
+                    "context-files-empty"
+                };
+                memo(memo_key, ver, || {
+                    let mut empty_layer = Vec::new();
+                    build_workspace_files_card(s, k, t, &mut empty_layer, false)
+                })
+            }
+            None => build_workspace_files_card(s, k, t, layer, true),
+        };
+        sections.push(files_card);
+    }
 
     if sections.is_empty() {
         sections.push(
             EmptyState::new("No active context")
                 .icon(&icons::INFO)
-                .subtitle("Select a workspace or start a thread to inspect plans, subagents, workflow runs, and workspace files.")
+                .subtitle("Usage, plans, subagents, and workflow runs for this chat appear here.")
                 .build(k, t)
                 .key("context-empty"),
         );
@@ -431,7 +493,11 @@ fn build_context_sidebar_inner(
         stacked.push(section);
     }
 
-    col().w_full().h_full().min_h(0.0).child(header).child(
+    let mut root = col().w_full().h_full().min_h(0.0);
+    if let Some(h) = header {
+        root = root.child(h);
+    }
+    root.child(
         col()
             .key("context-sidebar-scroll")
             .w_full()
@@ -772,9 +838,6 @@ fn open_or_toggle_explorer_entry(s: &mut AppState, ws_id: &str, path: &str, is_d
         }
     } else {
         s.shell_ui.canvas_overlay_dismissed_key = None;
-        if !(s.is_canvas_enabled() && crate::views::chat::is_canvas_document_path(path)) {
-            close_context_inspector(s);
-        }
         s.dispatch(Action::Native(NativeAction::LoadFilePreview {
             workspace_id: ws_id.to_string(),
             path: path.to_string(),
@@ -1100,10 +1163,11 @@ fn push_explorer_tree(
         } else {
             false
         };
-        let file_glyph = if is_dir {
-            &glyphs::FOLDER
+        let (file_glyph, file_icon_color) = if is_dir {
+            (&glyphs::FOLDER as &'static rune::Icon, t.text_muted)
         } else {
-            &glyphs::FILE
+            let (glyph, tone) = icons::file_type_icon(&entry.name);
+            (glyph, tone.color(t))
         };
 
         let leading = if is_dir {
@@ -1134,6 +1198,8 @@ fn push_explorer_tree(
             let path_btn = entry.path.clone();
             let name_btn = entry.name.clone();
 
+            let abs_drag_path =
+                std::path::PathBuf::from(resolve_explorer_fs_path(s, ws_id, &entry.path));
             let mut item = row()
                 .key(format!("ws-file-{}", entry.path))
                 .w_full()
@@ -1146,6 +1212,13 @@ fn push_explorer_tree(
                 .hover_group()
                 .motion(k.motion.disclosure)
                 .hover(t.hover)
+                .drag_out(move |_: &AppState| {
+                    Some(
+                        rune::DragItem::new()
+                            .file(abs_drag_path.clone())
+                            .within_app(),
+                    )
+                })
                 .on_press(move |s: &mut AppState| {
                     open_or_toggle_explorer_entry(s, &ws_id_owned, &path, is_dir);
                 })
@@ -1159,7 +1232,7 @@ fn push_explorer_tree(
                     });
                 })
                 .child(leading)
-                .child(rune::icon(file_glyph, layout::ICON_SM).color(t.text_muted))
+                .child(rune::icon(file_glyph, layout::ICON_SM).color(file_icon_color))
                 .child(
                     text(entry.name.clone())
                         .font(t.body)
@@ -1211,9 +1284,40 @@ fn push_explorer_tree(
             if let Some(menu) = active_menu {
                 push_explorer_context_menu(s, menu, expanded, k, t, layer);
             }
-            let trailing_control = actions_btn;
-
-            item.child(trailing_control)
+            if is_dir {
+                let (open_icon, open_label) = if cfg!(target_os = "macos") {
+                    (&icons::FINDER, "Open in Finder")
+                } else if cfg!(target_os = "windows") {
+                    (&icons::WINDOWS_EXPLORER, "Open in File Explorer")
+                } else {
+                    (&icons::FOLDER, "Open in file manager")
+                };
+                let open_path = resolve_explorer_fs_path(s, ws_id, &entry.path);
+                let open_btn = IconButton::new(open_icon)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help(open_label)
+                    .on_press(move |s: &mut AppState| {
+                        s.dispatch(Action::Native(NativeAction::RevealInOs(open_path.clone())));
+                    })
+                    .build(k)
+                    .key(format!("ws-dir-open-os-{}", entry.path));
+                let open_btn = if menu_open_here {
+                    open_btn
+                } else {
+                    open_btn.group_opacity(0.0, 1.0)
+                };
+                item.child(
+                    row()
+                        .items_center()
+                        .gap(2.0)
+                        .shrink()
+                        .child(actions_btn)
+                        .child(open_btn),
+                )
+            } else {
+                item.child(actions_btn)
+            }
         };
 
         if !is_dir {
@@ -1317,35 +1421,10 @@ fn build_workspace_files_card(
         };
     };
 
-    let ws_id_refresh = ws.id.clone();
-    let refresh_btn = quiet_button("Refresh")
-        .control_size(ControlSize::Small)
-        .icon(&icons::REFRESH)
-        .on_press(move |s: &mut AppState| {
-            s.dispatch(Action::Native(NativeAction::ListWorkspaceFiles {
-                workspace_id: ws_id_refresh.clone(),
-                dir: ".".to_string(),
-            }));
-            let prefix = format!("{ws_id_refresh}::");
-            let expanded: Vec<String> = s
-                .explorer_expanded_dirs
-                .iter()
-                .filter_map(|key| key.strip_prefix(&prefix).map(str::to_owned))
-                .collect();
-            for dir in expanded {
-                s.dispatch(Action::Native(NativeAction::ListWorkspaceFiles {
-                    workspace_id: ws_id_refresh.clone(),
-                    dir,
-                }));
-            }
-        })
-        .build(k)
-        .key("context-files-refresh");
-
     let root_entries = lookup_explorer_entries(s, ".");
-    let body = match root_entries {
-        None => section_note(t, "Click refresh to browse workspace files."),
-        Some([]) => section_note(t, "Workspace folder is empty."),
+    let mut body = match root_entries {
+        None => section_note(t, "Loading files…"),
+        Some([]) => section_note(t, "Drop files here to add them to this folder."),
         Some(_) => {
             let mut rows = Vec::new();
             let mut budget = 120usize;
@@ -1371,20 +1450,62 @@ fn build_workspace_files_card(
                 .children(rows)
         }
     };
-
-    let card = context_section_unkeyed(
-        format!("Files · {}", ws.name),
-        &icons::FOLDER,
-        Some(refresh_btn),
-        body,
-        k,
-        t,
-    );
-    if apply_root_key {
-        card.key("context-files-card")
-    } else {
-        card
+    if s.shell_ui.files_drop_hover {
+        body = col().w_full().gap(layout::SPACE_XS).child(body).child(
+            row()
+                .w_full()
+                .px(layout::SPACE_SM)
+                .py(layout::SPACE_XS)
+                .radius(layout::RADIUS_SM)
+                .fill(t.accent_soft)
+                .child(
+                    text("Drop to copy into folder")
+                        .font(t.ui_small)
+                        .color(t.accent),
+                ),
+        );
     }
+
+    let ws_id_drop = ws.id.clone();
+    let mut card = col()
+        .role("group")
+        .w_full()
+        .grow(1.0)
+        .min_h(120.0)
+        .gap(layout::SPACE_SM)
+        .px(layout::SPACE_SM)
+        .py(layout::SPACE_SM)
+        .radius(layout::RADIUS_MD)
+        .border(
+            if s.shell_ui.files_drop_hover {
+                1.5
+            } else {
+                0.0
+            },
+            if s.shell_ui.files_drop_hover {
+                t.accent
+            } else {
+                rune::Color::TRANSPARENT
+            },
+        )
+        .on_drop_hover(|s: &mut AppState, over, _| {
+            s.shell_ui.files_drop_hover = over;
+        })
+        .on_drop_files(move |s: &mut AppState, files, _| {
+            s.shell_ui.files_drop_hover = false;
+            if !files.is_empty() {
+                s.dispatch(Action::Native(NativeAction::CopyDroppedFilesToWorkspace {
+                    workspace_id: ws_id_drop.clone(),
+                    dir: ".".to_string(),
+                    paths: files.to_vec(),
+                }));
+            }
+        })
+        .child(body);
+    if apply_root_key {
+        card = card.key("context-files-card");
+    }
+    card
 }
 
 #[cfg(test)]
@@ -1542,10 +1663,10 @@ mod tests {
             "Canvas-supported file replaces context rail cleanly without closing context preference"
         );
 
-        open_or_toggle_explorer_entry(&mut s, "ws-1", "budget.csv", false);
+        open_or_toggle_explorer_entry(&mut s, "ws-1", "report.pdf", false);
         assert!(
-            !s.context_sidebar.is_open() && !s.shell_ui.right_overlay_open,
-            "Non-canvas inline preview should close Context to avoid a 4-pane squeeze"
+            s.context_sidebar.is_open() && s.shell_ui.right_overlay_open,
+            "Opening a file from Files keeps the unified side-tab rail open for the new tab"
         );
     }
 
@@ -1562,10 +1683,10 @@ mod tests {
         s.dispatch(Action::Shell(ShellAction::SetContextSidebarOpen(true)));
         s.shell_ui.right_overlay_open = true;
 
-        open_or_toggle_explorer_entry(&mut s, "ws-1", "budget.csv", false);
+        open_or_toggle_explorer_entry(&mut s, "ws-1", "report.pdf", false);
         assert!(
-            !s.context_sidebar.is_open() && !s.shell_ui.right_overlay_open,
-            "Inline preview should close Context to avoid a 4-pane squeeze"
+            s.context_sidebar.is_open() && s.shell_ui.right_overlay_open,
+            "Opening a file from Files keeps the unified side-tab rail open for the new tab"
         );
         let mut s_menu = AppState::default();
         s_menu.workspaces.push(crate::state::WorkspaceRecord {

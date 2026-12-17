@@ -7,7 +7,9 @@ use super::desktop::{
 };
 use super::developer::{parse_libreoffice_status, resolve_workspace_overflow_config};
 use super::experiments::{KNOWN_FEATURE_FLAGS, is_flag_enabled, resolve_flag_enabled};
-use super::manage_models_dialog::{can_add_custom_model, filter_provider_models};
+use super::manage_models_dialog::{
+    can_add_custom_model, can_configure_compaction, filter_provider_models,
+};
 use super::mcp_server_draft::{
     McpDraftInput, build_mcp_server_config, draft_from_summary, parse_args_line, parse_env_lines,
     parse_header_lines,
@@ -2878,5 +2880,624 @@ fn client_sign_in_controls_follow_status_even_if_catalog_is_stale() {
             ..Default::default()
         };
         assert!(!is_provider_connected(&summary, Some(&signed_out), None));
+    }
+}
+#[test]
+fn manage_models_google_right_click_sets_compaction_and_other_providers_do_not() {
+    use crate::ws::WsConnectionState;
+    use cowork_config::ModelCompactionMode;
+    use rune::{El, Runtime};
+
+    assert!(can_configure_compaction("google"));
+    for other in ["openai", "anthropic", "bedrock", "lmstudio", "unknown"] {
+        assert!(!can_configure_compaction(other));
+    }
+
+    fn render(s: &AppState, cx: &mut rune::Cx<AppState>) -> El {
+        let (kit, _) = crate::theme::build_kit_with_accent(
+            false,
+            false,
+            false,
+            s.desktop_settings.accent_palette,
+        );
+        let out = crate::views::settings::view(s, cx, &kit);
+        rune::el()
+            .w_full()
+            .h_full()
+            .child(rune_kit::root(out.content, out.overlays))
+    }
+
+    fn right_click(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x, y);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    fn click(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    let mut s = AppState {
+        scene_mode: true,
+        active_workspace_id: Some("ws-1".into()),
+        ..Default::default()
+    };
+    s.workspaces.push(WorkspaceRecord {
+        id: "ws-1".into(),
+        name: "Demo".into(),
+        path: "/tmp/demo".into(),
+        ..Default::default()
+    });
+    s.workspace_socket_by_id
+        .insert("ws-1".into(), WsConnectionState::Connected);
+    s.provider_catalog = vec![
+        ProviderSummary {
+            id: "google".into(),
+            name: "Google".into(),
+            configured: true,
+            models: vec![ProviderModelSummary {
+                id: "gemini-example-model".into(),
+                name: "Gemini Example".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ProviderSummary {
+            id: "openai".into(),
+            name: "OpenAI".into(),
+            configured: true,
+            models: vec![ProviderModelSummary {
+                id: "gpt-5.4".into(),
+                name: "GPT-5.4".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    ];
+    s.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+        SettingsPageId::Models,
+    ))));
+    s.settings_ui.manage_models_provider_id = Some("google".into());
+
+    let mut rt = Runtime::new(s, render, (1100.0, 820.0), rune::Env::new(true, 1.0));
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .all(|e| e.text.as_deref() != Some("Compaction: Auto")),
+        "badge should be absent while compaction is disabled"
+    );
+
+    // Right-click Google model row -> menu opens with Disabled and Auto.
+    right_click(&mut rt, "manage-model-row-gemini-example-model");
+    assert!(rt.find("manage-model-compaction-disabled").is_some());
+    assert!(rt.find("manage-model-compaction-auto").is_some());
+
+    // Clicking already-selected Disabled closes menu without emitting an RPC.
+    click(&mut rt, "manage-model-compaction-disabled");
+    assert!(rt.state.settings_ui.manage_models_context_menu.is_none());
+    assert!(import_request(&rt.state, "cowork/provider/model/setCompaction").is_none());
+
+    // Right-click again and choose Auto -> emits setCompaction RPC and closes menu.
+    right_click(&mut rt, "manage-model-row-gemini-example-model");
+    click(&mut rt, "manage-model-compaction-auto");
+    assert!(rt.state.settings_ui.manage_models_context_menu.is_none());
+    let (req_id, params) = import_request(&rt.state, "cowork/provider/model/setCompaction")
+        .expect("expected cowork/provider/model/setCompaction RPC");
+    assert_eq!(params["provider"], "google");
+    assert_eq!(params["model"], "gemini-example-model");
+    assert_eq!(params["compaction"], "auto");
+
+    // Apply server catalog response containing runtimeOptions.compaction = "auto".
+    import_response(
+        &mut rt.state,
+        "ws-1",
+        req_id,
+        "cowork/provider/model/setCompaction",
+        serde_json::json!({
+            "event": {
+                "type": "provider_catalog",
+                "all": [
+                    {
+                        "id": "google",
+                        "name": "Google",
+                        "defaultModel": "gemini-example-model",
+                        "models": [{
+                            "id": "gemini-example-model",
+                            "displayName": "Gemini Example",
+                            "knowledgeCutoff": "Unknown",
+                            "supportsImageInput": false,
+                            "runtimeOptions": { "compaction": "auto" }
+                        }]
+                    },
+                    {
+                        "id": "openai",
+                        "name": "OpenAI",
+                        "defaultModel": "gpt-5.4",
+                        "models": [{
+                            "id": "gpt-5.4",
+                            "displayName": "GPT-5.4",
+                            "knowledgeCutoff": "Unknown",
+                            "supportsImageInput": true
+                        }]
+                    }
+                ],
+                "default": { "google": "gemini-example-model", "openai": "gpt-5.4" },
+                "connected": ["google", "openai"]
+            }
+        }),
+    );
+    assert_eq!(
+        rt.state.provider_catalog[0].models[0].compaction,
+        ModelCompactionMode::Auto
+    );
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Compaction: Auto")),
+        "Compaction: Auto badge should render once catalog updates"
+    );
+
+    // Non-Google provider rows do not open a compaction menu on right-click.
+    rt.state.settings_ui.manage_models_provider_id = Some("openai".into());
+    rt.invalidate();
+    rt.settle_all();
+    rt.frame(0.0);
+    right_click(&mut rt, "manage-model-row-gpt-5.4");
+    assert!(rt.state.settings_ui.manage_models_context_menu.is_none());
+    assert!(rt.find("manage-model-compaction-auto").is_none());
+    // Refresh button sits on the same toolbar row as "Enable all", requests a live catalog refresh
+    // (`refresh: true`), disables while in flight, and clears on response and error.
+    let (_, enable_y) = rt
+        .find("manage-models-enable-all-btn")
+        .expect("missing Enable all button");
+    let (_, refresh_y) = rt
+        .find("manage-models-refresh-btn")
+        .expect("missing Refresh button");
+    assert!(
+        (enable_y - refresh_y).abs() < 2.0,
+        "Refresh button should share one toolbar row with Enable all (enable_y={enable_y}, refresh_y={refresh_y})"
+    );
+    click(&mut rt, "manage-models-refresh-btn");
+    assert!(rt.state.is_provider_catalog_refreshing("ws-1"));
+    let (refresh_req_id, refresh_params) =
+        import_request(&rt.state, "cowork/provider/catalog/read")
+            .expect("expected cowork/provider/catalog/read RPC");
+    assert_eq!(refresh_params["refresh"], true);
+    let count_before_dup = rt.state.services.emitted_ws_commands.len();
+    click(&mut rt, "manage-models-refresh-btn");
+    assert_eq!(
+        rt.state.services.emitted_ws_commands.len(),
+        count_before_dup,
+        "Refresh button must ignore clicks while a refresh is already in flight"
+    );
+    let (_, refreshing_y) = rt
+        .find("manage-models-refresh-btn")
+        .expect("missing Refreshing button");
+    assert!(
+        (enable_y - refreshing_y).abs() < 2.0,
+        "Refreshing label should still fit on one toolbar row (enable_y={enable_y}, refreshing_y={refreshing_y})"
+    );
+    import_response(
+        &mut rt.state,
+        "ws-1",
+        refresh_req_id,
+        "cowork/provider/catalog/read",
+        serde_json::json!({
+            "event": {
+                "type": "provider_catalog",
+                "all": [],
+                "default": {},
+                "connected": ["google"]
+            }
+        }),
+    );
+    assert!(!rt.state.is_provider_catalog_refreshing("ws-1"));
+    rt.invalidate();
+    rt.frame(0.0);
+
+    // An error response also clears the in-flight refreshing state.
+    click(&mut rt, "manage-models-refresh-btn");
+    let (err_req_id, _) = import_request(&rt.state, "cowork/provider/catalog/read").unwrap();
+    assert!(rt.state.is_provider_catalog_refreshing("ws-1"));
+    rt.state
+        .apply_store_event(crate::actions::StoreEvent::WsResponse {
+            workspace_id: "ws-1".into(),
+            request_id: err_req_id,
+            method: "cowork/provider/catalog/read".into(),
+            result: Err(crate::ws::WsRpcError {
+                code: -32000,
+                message: "network error".into(),
+                data: None,
+            }),
+        });
+    assert!(!rt.state.is_provider_catalog_refreshing("ws-1"));
+}
+#[test]
+fn manage_models_row_click_toggles_anywhere_without_triggering_delete() {
+    use crate::ws::{WsCommand, WsConnectionState};
+    use rune::{El, Runtime};
+
+    fn render(s: &AppState, cx: &mut rune::Cx<AppState>) -> El {
+        let (kit, _) = crate::theme::build_kit_with_accent(
+            false,
+            false,
+            false,
+            s.desktop_settings.accent_palette,
+        );
+        let out = crate::views::settings::view(s, cx, &kit);
+        rune::el()
+            .w_full()
+            .h_full()
+            .child(rune_kit::root(out.content, out.overlays))
+    }
+
+    fn click_key(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    fn count_method(s: &AppState, method: &str) -> usize {
+        s.services
+            .emitted_ws_commands
+            .iter()
+            .filter(|cmd| matches!(cmd, WsCommand::SendRequest { method: m, .. } if m == method))
+            .count()
+    }
+
+    let mut s = AppState {
+        scene_mode: true,
+        active_workspace_id: Some("ws-1".into()),
+        ..Default::default()
+    };
+    s.workspaces.push(WorkspaceRecord {
+        id: "ws-1".into(),
+        name: "Demo".into(),
+        path: "/tmp/demo".into(),
+        ..Default::default()
+    });
+    s.workspace_socket_by_id
+        .insert("ws-1".into(), WsConnectionState::Connected);
+    s.provider_catalog = vec![ProviderSummary {
+        id: "google".into(),
+        name: "Google".into(),
+        configured: true,
+        models: vec![
+            ProviderModelSummary {
+                id: "gemini-example-model".into(),
+                name: "Gemini Example".into(),
+                enabled: true,
+                supports_reasoning: true,
+                ..Default::default()
+            },
+            ProviderModelSummary {
+                id: "gemini-custom-model".into(),
+                name: "gemini-custom-model".into(),
+                enabled: true,
+                custom: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }];
+    s.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+        SettingsPageId::Models,
+    ))));
+    s.settings_ui.manage_models_provider_id = Some("google".into());
+
+    let mut rt = Runtime::new(s, render, (1100.0, 820.0), rune::Env::new(true, 1.0));
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // 1. Clicking the center of the row (away from the checkbox) dispatches exactly one toggle.
+    click_key(&mut rt, "manage-model-row-gemini-example-model");
+    assert_eq!(
+        count_method(&rt.state, "cowork/provider/model/setEnabled"),
+        1
+    );
+    let (_, params) = import_request(&rt.state, "cowork/provider/model/setEnabled").unwrap();
+    assert_eq!(params["models"][0]["id"], "gemini-example-model");
+    assert_eq!(params["models"][0]["enabled"], false);
+
+    // 2. Clicking directly on the checkbox also dispatches exactly one toggle (no double-fire).
+    click_key(&mut rt, "manage-model-checkbox-gemini-example-model");
+    assert_eq!(
+        count_method(&rt.state, "cowork/provider/model/setEnabled"),
+        2
+    );
+
+    // 3. Clicking the custom model's trash button deletes without toggling enabled.
+    click_key(&mut rt, "manage-model-delete-gemini-custom-model");
+    assert_eq!(
+        count_method(&rt.state, "cowork/provider/model/setEnabled"),
+        2
+    );
+    assert_eq!(
+        count_method(&rt.state, "cowork/provider/customModel/delete"),
+        1
+    );
+
+    // 4. Right-clicking the row opens compaction without toggling enabled.
+    let (rx, ry) = rt.find("manage-model-row-gemini-example-model").unwrap();
+    rt.pointer_move(rx, ry);
+    rt.secondary_down(rx, ry);
+    rt.secondary_up(rx, ry);
+    rt.frame(0.0);
+    assert_eq!(
+        count_method(&rt.state, "cowork/provider/model/setEnabled"),
+        2
+    );
+    assert!(rt.find("manage-model-compaction-auto").is_some());
+}
+#[test]
+fn antigravity_runtime_checks_on_expand_and_hides_download_when_system_cli_is_present() {
+    use crate::ws::WsConnectionState;
+    use rune::{El, Runtime};
+
+    fn render(s: &AppState, cx: &mut rune::Cx<AppState>) -> El {
+        let (kit, _) = crate::theme::build_kit_with_accent(
+            false,
+            false,
+            false,
+            s.desktop_settings.accent_palette,
+        );
+        let out = crate::views::settings::view(s, cx, &kit);
+        rune::el()
+            .w_full()
+            .h_full()
+            .child(rune_kit::root(out.content, out.overlays))
+    }
+
+    let mut s = AppState {
+        scene_mode: true,
+        active_workspace_id: Some("ws-1".into()),
+        ..Default::default()
+    };
+    s.workspaces.push(WorkspaceRecord {
+        id: "ws-1".into(),
+        name: "Demo".into(),
+        path: "/tmp/demo".into(),
+        ..Default::default()
+    });
+    s.workspace_socket_by_id
+        .insert("ws-1".into(), WsConnectionState::Connected);
+    s.provider_catalog = vec![ProviderSummary {
+        id: "antigravity-acp".into(),
+        name: "Antigravity ACP".into(),
+        configured: true,
+        ..Default::default()
+    }];
+    s.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+        SettingsPageId::Models,
+    ))));
+
+    let mut rt = Runtime::new(s, render, (1100.0, 820.0), rune::Env::new(true, 1.0));
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // Expanding Antigravity ACP automatically probes local runtime status (`checkLatest: false`)
+    // and hides the download button while the check is in flight.
+    let (x, y) = rt
+        .find("provider-toggle-antigravity-acp")
+        .expect("missing antigravity provider toggle");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    let (req_id, params) = import_request(&rt.state, "cowork/provider/runtime/status")
+        .expect("expected runtime status probe on expand");
+    assert_eq!(params["provider"], "antigravity-acp");
+    assert_eq!(params["checkLatest"], false);
+    assert!(
+        rt.find("provider-runtime-download-antigravity-acp")
+            .is_none()
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Checking…")),
+        "badge should report Checking… while runtime probe is in flight"
+    );
+
+    // When a compatible system CLI is reported, show System and keep the download button hidden.
+    import_response(
+        &mut rt.state,
+        "ws-1",
+        req_id,
+        "cowork/provider/runtime/status",
+        serde_json::json!({
+            "provider": "antigravity-acp",
+            "status": {
+                "available": true,
+                "source": "system",
+                "version": "1.5.32",
+                "message": "Using installed Antigravity CLI 1.5.32 at /usr/local/bin/agy."
+            }
+        }),
+    );
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(rt.find("provider-runtime-check-antigravity-acp").is_some());
+    assert!(
+        rt.find("provider-runtime-download-antigravity-acp")
+            .is_none()
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("System"))
+    );
+
+    // When an explicit override binary is reported, also keep the download button hidden.
+    rt.state.provider_runtime_status_by_id.insert(
+        "antigravity-acp".into(),
+        serde_json::json!({
+            "available": true,
+            "source": "override",
+            "message": "Using configured Antigravity ACP override."
+        }),
+    );
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(
+        rt.find("provider-runtime-download-antigravity-acp")
+            .is_none()
+    );
+
+    // When no compatible system CLI is found, the download button is shown.
+    rt.state.provider_runtime_status_by_id.insert(
+        "antigravity-acp".into(),
+        serde_json::json!({
+            "available": false,
+            "source": "missing",
+            "message": "Cowork-managed Antigravity ACP has not been downloaded yet."
+        }),
+    );
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(
+        rt.find("provider-runtime-download-antigravity-acp")
+            .is_some()
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Not downloaded"))
+    );
+}
+#[test]
+fn client_login_hides_api_key_form_in_settings() {
+    use crate::state::WorkspaceRuntime;
+    use crate::ws::WsConnectionState;
+    use rune::{El, Runtime};
+
+    fn render(s: &AppState, cx: &mut rune::Cx<AppState>) -> El {
+        let (kit, _) = crate::theme::build_kit_with_accent(
+            false,
+            false,
+            false,
+            s.desktop_settings.accent_palette,
+        );
+        let out = crate::views::settings::view(s, cx, &kit);
+        rune::el()
+            .w_full()
+            .h_full()
+            .child(rune_kit::root(out.content, out.overlays))
+    }
+
+    for id in ["antigravity-acp", "claude-sdk"] {
+        let mut s = AppState {
+            scene_mode: true,
+            active_workspace_id: Some("ws-1".into()),
+            ..Default::default()
+        };
+        s.workspaces.push(WorkspaceRecord {
+            id: "ws-1".into(),
+            name: "Demo".into(),
+            path: "/tmp/demo".into(),
+            ..Default::default()
+        });
+        s.workspace_socket_by_id
+            .insert("ws-1".into(), WsConnectionState::Connected);
+        s.provider_catalog = vec![ProviderSummary {
+            id: id.into(),
+            name: id.into(),
+            configured: true,
+            ..Default::default()
+        }];
+        s.workspace_runtime_by_id.insert(
+            "ws-1".into(),
+            WorkspaceRuntime {
+                provider_statuses: vec![ProviderStatusSummary {
+                    provider: id.into(),
+                    connected: true,
+                    healthy: true,
+                    auth_method: Some("oauth_client".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        s.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+            SettingsPageId::Models,
+        ))));
+        s.settings_ui.expanded_provider_id = Some(id.into());
+
+        let mut rt = Runtime::new(s, render, (1100.0, 820.0), rune::Env::new(true, 1.0));
+        rt.settle_all();
+        rt.frame(0.0);
+        let key = format!("provider-api-key-{id}");
+        assert!(
+            rt.find(&key).is_none(),
+            "{id} should hide API key input when signed in via oauth_client"
+        );
+        // Client-managed account info merges into the single Runtime row with one Check again button.
+        let check_buttons = rt
+            .elements()
+            .iter()
+            .filter(|e| e.role == "button")
+            .filter(|e| {
+                matches!(
+                    e.label.as_deref(),
+                    Some("Check again" | "Check runtime" | "Check")
+                )
+            })
+            .count();
+        assert_eq!(
+            check_buttons, 1,
+            "{id} should render a single combined Check again button"
+        );
+        rt.state.services.emitted_ws_commands.clear();
+        let (cx, cy) = rt
+            .find(&format!("provider-runtime-check-{id}"))
+            .unwrap_or_else(|| panic!("missing runtime check button for {id}"));
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(import_request(&rt.state, "cowork/provider/catalog/read").is_some());
+        assert!(import_request(&rt.state, "cowork/provider/runtime/status").is_some());
+
+        // Signing out (no oauth_client) restores the API key option.
+        rt.state
+            .workspace_runtime_by_id
+            .get_mut("ws-1")
+            .unwrap()
+            .provider_statuses[0] = ProviderStatusSummary {
+            provider: id.into(),
+            connected: false,
+            healthy: false,
+            auth_method: Some("missing".into()),
+            ..Default::default()
+        };
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(
+            rt.find(&key).is_some(),
+            "{id} should show API key input when not signed in via oauth_client"
+        );
     }
 }

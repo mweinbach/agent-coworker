@@ -5,7 +5,64 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::ast::CanonicalMessage;
+use crate::ast::{CanonicalMessage, ToolDefinition};
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Baseline and currently active prompt/tool snapshot for a Gemini Interactions continuation chain
+/// that supports `system_input` mid-conversation updates.
+///
+/// Gemini requires every chained request (`previous_interaction_id`) to keep sending the chain's
+/// original top-level `system_instruction` and `tools` (including removed function tools and
+/// excluding tools later added via `added_tools`) so the prompt cache prefix stays intact and
+/// server-side history validation succeeds. `active_*` fields are omitted when identical to the
+/// baseline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleSystemInputState {
+    /// SHA-256 fingerprint covering the endpoint, model, canonical prefix, requested native
+    /// (non-function) tools, and `stream_options` — everything except `system_prompt`, function
+    /// `tools`, and `authorized_tool_names` (whose wire effect is captured in the requested native
+    /// tools). Never stores raw native MCP headers or credentials.
+    pub context_fingerprint: String,
+    /// Original top-level `system_instruction` sent at the root of this interaction chain.
+    pub base_system_instruction: String,
+    /// Currently active `system_prompt` at this `interaction_id`, when different from
+    /// `base_system_instruction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_system_prompt: Option<String>,
+    /// Original top-level custom `function` tools sent at the root of this interaction chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_function_tools: Vec<ToolDefinition>,
+    /// Currently active custom `function` tools at this `interaction_id`, when different from
+    /// `base_function_tools`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_function_tools: Option<Vec<ToolDefinition>>,
+    /// True when the chain stripped native tools after an upstream native-tool rejection so
+    /// subsequent chained requests keep omitting them instead of changing top-level `tools`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub native_tools_stripped: bool,
+}
+
+impl GoogleSystemInputState {
+    pub fn effective_system_prompt(&self) -> &str {
+        self.active_system_prompt
+            .as_deref()
+            .unwrap_or(self.base_system_instruction.as_str())
+    }
+
+    pub fn effective_function_tools(&self) -> &[ToolDefinition] {
+        self.active_function_tools
+            .as_deref()
+            .unwrap_or(self.base_function_tools.as_slice())
+    }
+
+    pub fn has_diverged_from_base(&self) -> bool {
+        self.active_system_prompt.is_some() || self.active_function_tools.is_some()
+    }
+}
 
 /// Stored server-side continuation state (`previous_response_id`, `previous_interaction_id`, or
 /// Codex CLI `thread_id`) guarded by a SHA-256 request fingerprint.
@@ -31,6 +88,15 @@ pub enum ProviderContinuationState {
         updated_at: String,
         #[serde(rename = "requestFingerprint")]
         request_fingerprint: String,
+        /// Baseline and active prompt/tool snapshot for Gemini Interactions `system_input`
+        /// mid-conversation updates. Absent on models without `system_input` support or in rows
+        /// persisted before this state was tracked.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "systemInputState"
+        )]
+        system_input_state: Option<GoogleSystemInputState>,
     },
     #[serde(rename = "codex-cli")]
     CodexCli {
@@ -420,5 +486,49 @@ mod tests {
             legacy_canonical_json_stringify(&expected_payload).as_bytes(),
         ));
         assert_eq!(compute_continuation_fingerprint(&input), expected_hex);
+    }
+
+    #[test]
+    fn google_continuation_state_deserializes_without_system_input_state_and_omits_defaults() {
+        let legacy: ProviderContinuationState = serde_json::from_value(json!({
+            "provider": "google",
+            "model": "gemini-4-neon",
+            "interactionId": "inter_legacy",
+            "updatedAt": "2026-12-01T00:00:00Z",
+            "requestFingerprint": "abc123"
+        }))
+        .expect("legacy Google continuation must deserialize");
+        let ProviderContinuationState::Google {
+            system_input_state, ..
+        } = &legacy
+        else {
+            panic!("expected Google continuation");
+        };
+        assert!(system_input_state.is_none());
+        let serialized_legacy = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized_legacy.get("systemInputState").is_none());
+
+        let tracked = ProviderContinuationState::Google {
+            model: "gemini-4-neon".to_string(),
+            interaction_id: "inter_2".to_string(),
+            updated_at: "2026-12-16T00:00:00Z".to_string(),
+            request_fingerprint: "def456".to_string(),
+            system_input_state: Some(GoogleSystemInputState {
+                context_fingerprint: "ctx789".to_string(),
+                base_system_instruction: "base".to_string(),
+                active_system_prompt: None,
+                base_function_tools: Vec::new(),
+                active_function_tools: None,
+                native_tools_stripped: false,
+            }),
+        };
+        let encoded = serde_json::to_value(&tracked).unwrap();
+        let inner = encoded["systemInputState"].as_object().unwrap();
+        assert!(inner.get("activeSystemPrompt").is_none());
+        assert!(inner.get("baseFunctionTools").is_none());
+        assert!(inner.get("activeFunctionTools").is_none());
+        assert!(inner.get("nativeToolsStripped").is_none());
+        let decoded: ProviderContinuationState = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, tracked);
     }
 }

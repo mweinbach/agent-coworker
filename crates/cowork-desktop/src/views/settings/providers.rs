@@ -268,31 +268,40 @@ fn provider_subtitle(
     }
 }
 
+fn shorten_home_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let home = std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok());
+    if let Some(home) = home.filter(|h| !h.is_empty()) {
+        let home = home.trim_end_matches(['/', '\\']);
+        if trimmed == home {
+            return "~".to_owned();
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix(home)
+            .filter(|r| r.starts_with('/') || r.starts_with('\\'))
+        {
+            return format!("~{rest}");
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn has_managed_runtime(provider_id: &str) -> bool {
+    matches!(provider_id, "codex-cli" | "claude-sdk" | "antigravity-acp")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn managed_runtime_section(
     s: &AppState,
     provider_id: &str,
     active_ws_id: Option<&str>,
+    client_managed: bool,
+    show_top_border: bool,
     k: &Kit,
     t: &ThemeTokens,
 ) -> El {
-    let runtime_title = match provider_id {
-        "codex-cli" => "Codex runtime",
-        "claude-sdk" => "Claude SDK runtime",
-        "antigravity-acp" => "Antigravity ACP runtime",
-        _ => "Managed runtime",
-    };
-    let default_msg = match provider_id {
-        "codex-cli" => {
-            "Cowork connects to your installed system Codex CLI (codex app-server). Check runtime status to inspect it."
-        }
-        "claude-sdk" => {
-            "Cowork downloads and SHA-256 verifies the pinned Claude Code SDK runtime on demand."
-        }
-        "antigravity-acp" => {
-            "Cowork runs a compatible installed agy (>= 1.5.0) when present, otherwise it downloads and SHA-512 verifies the latest Antigravity ACP runtime."
-        }
-        _ => "Check runtime status to inspect the managed binary installation.",
-    };
     let raw = s
         .provider_runtime_status_by_id
         .get(provider_id)
@@ -302,6 +311,7 @@ fn managed_runtime_section(
                 .flatten()
         })
         .map(|v| v.get("status").or_else(|| v.get("event")).unwrap_or(v));
+    let checking = active_ws_id.is_some_and(|ws| s.is_provider_runtime_checking(ws, provider_id));
     let source = raw
         .and_then(|v| v.get("source"))
         .and_then(Value::as_str)
@@ -310,70 +320,172 @@ fn managed_runtime_section(
         "system" => "System",
         "managed" => "Downloaded",
         "override" => "Override",
+        _ if raw.is_none() && checking => "Checking…",
+        _ if raw.is_none() && provider_id == "antigravity-acp" => "Not checked",
         _ if provider_id == "codex-cli" => "Not installed",
         _ => "Not downloaded",
     };
-    let version = raw.and_then(|v| v.get("version")).and_then(Value::as_str);
+    let version = raw
+        .and_then(|v| v.get("version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
     let pinned = raw
         .and_then(|v| v.get("pinnedVersion"))
-        .and_then(Value::as_str);
-    let msg = raw
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != "latest");
+    let update_available = pinned.filter(|req| version.is_none_or(|cur| cur != *req));
+    let command = raw
+        .and_then(|v| v.get("command"))
+        .and_then(Value::as_str)
+        .map(shorten_home_path)
+        .filter(|p| !p.is_empty());
+    let default_msg = match provider_id {
+        "codex-cli" => {
+            "Connects to your installed Codex CLI (codex app-server). Check runtime to inspect it."
+        }
+        "claude-sdk" => {
+            "Downloads and SHA-256 verifies the pinned Claude Code SDK runtime on demand."
+        }
+        "antigravity-acp" if checking && raw.is_none() => {
+            "Checking for an installed Antigravity CLI (agy >= 1.5.0)…"
+        }
+        "antigravity-acp" => {
+            "Uses a compatible installed agy (>= 1.5.0) when present. Check to inspect it."
+        }
+        _ => "Check to inspect the managed runtime installation.",
+    };
+    let raw_msg = raw
         .and_then(|v| v.get("message"))
         .and_then(Value::as_str)
-        .unwrap_or(default_msg);
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
 
-    let mut card = col()
-        .w_full()
+    let account_note = client_managed
+        .then(|| client_name(provider_id))
+        .flatten()
+        .map(|client| format!("Account managed in {client}"));
+
+    let detail = match source {
+        "system" | "override" => {
+            let mut parts = Vec::new();
+            if let Some(cmd) = command {
+                parts.push(cmd);
+            }
+            if let Some(req) = update_available {
+                parts.push(format!("Latest {req}"));
+            }
+            if let Some(note) = account_note {
+                parts.push(note);
+            }
+            if parts.is_empty() {
+                raw_msg.unwrap_or(default_msg).to_owned()
+            } else {
+                parts.join(" · ")
+            }
+        }
+        "managed" => {
+            let mut parts = Vec::new();
+            if let Some(req) = update_available {
+                parts.push(format!("Update {req} available"));
+            }
+            if let Some(note) = account_note {
+                parts.push(note);
+            }
+            if parts.is_empty() {
+                if version.is_some() {
+                    "Up to date".to_owned()
+                } else {
+                    raw_msg.unwrap_or(default_msg).to_owned()
+                }
+            } else {
+                parts.join(" · ")
+            }
+        }
+        _ => {
+            let base = raw_msg.unwrap_or(default_msg);
+            match account_note {
+                Some(note) if raw.is_none() && checking => format!("Checking runtime… · {note}"),
+                Some(note) if raw.is_none() => note,
+                _ => base.to_owned(),
+            }
+        }
+    };
+
+    let mut heading = row()
+        .items_center()
+        .flex_wrap()
         .gap(8.0)
-        .pt(12.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(text(runtime_title).font(t.ui_small).color(t.text_muted))
-                .child(status_badge(k, t, source_label, Tone::Neutral)),
-        );
-
+        .child(text("Runtime").font(t.ui_small).color(t.text_muted))
+        .child(status_badge(k, t, source_label, Tone::Neutral));
     if let Some(ver) = version {
-        card = card.child(
-            text(format!("Installed version: {ver}"))
-                .font(t.body)
-                .color(t.text_base),
-        );
+        heading = heading.child(text(ver).font(t.code).color(t.text_muted));
     }
-    if let Some(req) = pinned {
-        card = card.child(
-            text(format!("Latest version: {req}"))
-                .font(t.body)
-                .color(t.text_muted),
-        );
-    }
-    card = card.child(text(msg).font(t.body).color(t.text_muted).wrap());
+
+    let info_col = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .child(heading)
+        .child(text(detail).font(t.caption).color(t.text_muted).wrap());
+
+    let mut line = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(12.0)
+        .child(info_col);
 
     if let Some(ws_id) = active_ws_id {
+        let connected = s.is_workspace_ws_connected(ws_id);
         let ws_check = ws_id.to_string();
         let pid_check = provider_id.to_string();
-        let mut actions = row().gap(8.0).flex_wrap().child(
-            secondary_button("Check runtime")
-                .disabled(!s.is_workspace_ws_connected(ws_id))
+        let check_label = if checking {
+            "Checking…"
+        } else if client_managed {
+            "Check again"
+        } else {
+            "Check"
+        };
+        let mut actions = row().items_center().gap(8.0).shrink().child(
+            secondary_button(check_label)
+                .disabled(!connected || checking)
                 .icon(&icons::REFRESH_CCW)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
+                    if client_managed {
+                        s.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
+                            workspace_id: ws_check.clone(),
+                        }));
+                    }
                     s.dispatch(Action::Settings(SettingsAction::CheckProviderRuntime {
                         workspace_id: ws_check.clone(),
                         provider: pid_check.clone(),
+                        check_latest: true,
                     }));
                 })
-                .build(k),
+                .build(k)
+                .key(format!("provider-runtime-check-{provider_id}")),
         );
-        if provider_id != "codex-cli" {
+        // Hide the managed download action when a system or override CLI provides ACP, or while
+        // Antigravity's local runtime status has not been inspected yet.
+        let show_download = match provider_id {
+            "codex-cli" => false,
+            "antigravity-acp" => raw.is_some() && !matches!(source, "system" | "override"),
+            _ => !matches!(source, "system" | "override"),
+        };
+        if show_download {
             let ws_update = ws_id.to_string();
             let pid_update = provider_id.to_string();
+            let dl_label = if source == "managed" {
+                "Update"
+            } else {
+                "Download"
+            };
             actions = actions.child(
-                secondary_button("Download / update runtime")
-                    .disabled(!s.is_workspace_ws_connected(ws_id))
+                secondary_button(dl_label)
+                    .disabled(!connected)
                     .icon(&icons::DOWNLOAD)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut AppState| {
@@ -383,13 +495,19 @@ fn managed_runtime_section(
                             force: true,
                         }));
                     })
-                    .build(k),
+                    .build(k)
+                    .key(format!("provider-runtime-download-{provider_id}")),
             );
         }
-        card = card.child(actions);
+        line = line.child(actions);
     }
 
-    card
+    if show_top_border {
+        line.pt(12.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
+    } else {
+        line
+    }
 }
 
 fn lmstudio_section(
@@ -727,17 +845,26 @@ fn expanded_provider_body(
     let active_ws_id = active_ws.map(|w| w.id.as_str());
     let can_mutate = active_ws_id.is_some_and(|id| s.is_workspace_ws_connected(id));
     let auth_methods = resolved_auth_methods(s, &summary.id);
+    let client_managed = uses_client_login(status);
     let plain_api_methods: Vec<&cowork_config::ProviderAuthMethod> = auth_methods
         .iter()
-        .filter(|m| m.method_type == "api" && m.fields.as_deref().is_none_or(<[_]>::is_empty))
+        .filter(|m| {
+            !client_managed
+                && m.method_type == "api"
+                && m.fields.as_deref().is_none_or(<[_]>::is_empty)
+        })
         .collect();
     let structured_methods: Vec<&cowork_config::ProviderAuthMethod> = auth_methods
         .iter()
-        .filter(|m| m.method_type == "api" && m.fields.as_deref().is_some_and(|f| !f.is_empty()))
+        .filter(|m| {
+            !client_managed
+                && m.method_type == "api"
+                && m.fields.as_deref().is_some_and(|f| !f.is_empty())
+        })
         .collect();
     let oauth_methods: Vec<&cowork_config::ProviderAuthMethod> = auth_methods
         .iter()
-        .filter(|m| m.method_type == "oauth" && !uses_client_login(status))
+        .filter(|m| !client_managed && m.method_type == "oauth")
         .collect();
 
     let mut body = col()
@@ -748,13 +875,20 @@ fn expanded_provider_body(
         .gap(14.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted);
 
-    if let Some(ws_id) = active_ws_id
+    let merge_client_row = client_managed && has_managed_runtime(&summary.id);
+    let mut has_body_section = !plain_api_methods.is_empty()
+        || !structured_methods.is_empty()
+        || !oauth_methods.is_empty();
+    if !merge_client_row
+        && let Some(ws_id) = active_ws_id
         && let Some(sign_in) = client_sign_in_row(summary, status, ws_id, k, t)
     {
         body = body.child(sign_in);
+        has_body_section = true;
     }
     if let Some(hint) = status.and_then(|st| extract_rate_limit_hint(st.rate_limits.as_ref())) {
         body = body.child(Banner::new(Tone::Neutral, hint).build(k, t));
+        has_body_section = true;
     }
 
     if summary.id == "lmstudio" {
@@ -836,7 +970,8 @@ fn expanded_provider_body(
                 &s.settings_ui.api_key_edit,
             )
             .width(320.0)
-            .build(k, t);
+            .build(k, t)
+            .key(format!("provider-api-key-{}", summary.id));
 
             let reveal_btn = IconButton::new(if s.settings_ui.api_key_revealed {
                 &icons::EYE_OFF
@@ -1125,11 +1260,16 @@ fn expanded_provider_body(
         }
     }
 
-    if matches!(
-        summary.id.as_str(),
-        "codex-cli" | "claude-sdk" | "antigravity-acp"
-    ) {
-        body = body.child(managed_runtime_section(s, &summary.id, active_ws_id, k, t));
+    if has_managed_runtime(&summary.id) {
+        body = body.child(managed_runtime_section(
+            s,
+            &summary.id,
+            active_ws_id,
+            merge_client_row,
+            has_body_section,
+            k,
+            t,
+        ));
     }
 
     if !summary.models.is_empty() || manage_models_dialog::can_add_custom_model(&summary.id) {
@@ -1173,6 +1313,7 @@ fn expanded_provider_body(
                                     .on_press(move |s: &mut AppState| {
                                         s.settings_ui.manage_models_provider_id =
                                             Some(pid_manage.clone());
+                                        s.settings_ui.manage_models_context_menu = None;
                                         if s.settings_ui.manage_models_for.as_deref()
                                             != Some(pid_manage.as_str())
                                         {
@@ -1232,6 +1373,39 @@ fn expanded_provider_body(
     body
 }
 
+fn expand_provider(s: &mut AppState, provider_id: &str, initial_base: Option<&str>) {
+    s.settings_ui.expanded_provider_id = Some(provider_id.to_owned());
+    if s.settings_ui.provider_draft_for.as_deref() != Some(provider_id) {
+        let base = initial_base.map(str::to_owned).unwrap_or_else(|| {
+            s.provider_catalog
+                .iter()
+                .find(|entry| entry.id == provider_id)
+                .map(existing_base_url)
+                .unwrap_or_default()
+        });
+        s.settings_ui.provider_draft_for = Some(provider_id.to_owned());
+        s.settings_ui.api_key_edit = rune::TextEdit::new("");
+        s.settings_ui.api_key_revealed = false;
+        s.settings_ui.base_url_edit = rune::TextEdit::new(base.as_str());
+        s.settings_ui.oauth_code_edit = rune::TextEdit::new("");
+    }
+    if has_managed_runtime(provider_id)
+        && !s.provider_runtime_status_by_id.contains_key(provider_id)
+        && (provider_id != "codex-cli" || s.codex_app_server_status.is_none())
+        && let Some(ws_id) = s
+            .resolve_management_workspace_id()
+            .filter(|id| s.is_workspace_ws_connected(id))
+            .map(str::to_owned)
+        && !s.is_provider_runtime_checking(&ws_id, provider_id)
+    {
+        s.dispatch(Action::Settings(SettingsAction::CheckProviderRuntime {
+            workspace_id: ws_id,
+            provider: provider_id.to_owned(),
+            check_latest: false,
+        }));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn provider_card(
     s: &AppState,
@@ -1267,20 +1441,7 @@ fn provider_card(
                 if s.settings_ui.expanded_provider_id.as_deref() == Some(pid_toggle.as_str()) {
                     s.settings_ui.expanded_provider_id = None;
                 } else {
-                    s.settings_ui.expanded_provider_id = Some(pid_toggle.clone());
-                    if s.settings_ui.provider_draft_for.as_deref() != Some(pid_toggle.as_str()) {
-                        let initial_base = s
-                            .provider_catalog
-                            .iter()
-                            .find(|entry| entry.id == pid_toggle)
-                            .map(existing_base_url)
-                            .unwrap_or_default();
-                        s.settings_ui.provider_draft_for = Some(pid_toggle.clone());
-                        s.settings_ui.api_key_edit = rune::TextEdit::new("");
-                        s.settings_ui.api_key_revealed = false;
-                        s.settings_ui.base_url_edit = rune::TextEdit::new(initial_base.as_str());
-                        s.settings_ui.oauth_code_edit = rune::TextEdit::new("");
-                    }
+                    expand_provider(s, &pid_toggle, None);
                 }
             })
             .child(
@@ -1474,6 +1635,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     s.dispatch(Action::Settings(SettingsAction::CheckProviderRuntime {
                         workspace_id: ws_refresh.clone(),
                         provider: "antigravity-acp".to_string(),
+                        check_latest: true,
                     }));
                 })
                 .build(k),
@@ -1603,14 +1765,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut AppState| {
                         s.settings_ui.provider_new_dialog_open = false;
-                        s.settings_ui.expanded_provider_id = Some(pid.clone());
-                        if s.settings_ui.provider_draft_for.as_deref() != Some(pid.as_str()) {
-                            s.settings_ui.provider_draft_for = Some(pid.clone());
-                            s.settings_ui.api_key_edit = rune::TextEdit::new("");
-                            s.settings_ui.api_key_revealed = false;
-                            s.settings_ui.base_url_edit = rune::TextEdit::new(init_base.as_str());
-                            s.settings_ui.oauth_code_edit = rune::TextEdit::new("");
-                        }
+                        expand_provider(s, &pid, Some(init_base.as_str()));
                     })
                     .build(k);
                 rows.push(

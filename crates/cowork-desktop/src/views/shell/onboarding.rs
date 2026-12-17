@@ -1080,7 +1080,9 @@ fn build_expanded_provider_controls(
     if let Some(sign_in) = client_sign_in_row(prov, status, ws_id, k, t) {
         detail = detail.child(sign_in);
     }
-    if let Some(method) = api_method {
+    if let Some(method) = api_method
+        && !uses_client_login(status)
+    {
         let method_id = method.id.clone();
         let saved_mask = status.and_then(|st| st.saved_api_key_mask.as_deref());
         let mask_non_empty = saved_mask.filter(|m| !m.trim().is_empty());

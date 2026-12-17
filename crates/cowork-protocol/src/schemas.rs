@@ -757,6 +757,22 @@ pub struct ProviderModelResetEnabledParams {
     pub provider: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderModelCompactionMode {
+    Disabled,
+    Auto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderModelSetCompactionParams {
+    pub cwd: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub compaction: ProviderModelCompactionMode,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectorsOpenAiNativeListParams {
@@ -1349,6 +1365,8 @@ pub fn export_protocol_schema_manifest() -> Value {
     insert_schema!(ProviderCustomModelDeleteParams);
     insert_schema!(ProviderModelSetEnabledParams);
     insert_schema!(ProviderModelResetEnabledParams);
+    insert_schema!(ProviderModelCompactionMode);
+    insert_schema!(ProviderModelSetCompactionParams);
     insert_schema!(ConnectorsOpenAiNativeListParams);
     insert_schema!(ConnectorsOpenAiNativeRefreshParams);
     insert_schema!(ConnectorsOpenAiNativeSetEnabledParams);

@@ -49,6 +49,47 @@ struct FeedRefs<'s> {
     agents: &'s [ThreadAgentSummary],
 }
 
+fn collect_turn_tools(feed: &[FeedItem], msg_idx: usize) -> Vec<super::state::ToolSourceEntry> {
+    let mut start = msg_idx;
+    while start > 0 {
+        start -= 1;
+        if matches!(
+            feed[start],
+            FeedItem::Message {
+                role: FeedMessageRole::User,
+                ..
+            }
+        ) {
+            start += 1;
+            break;
+        }
+    }
+    feed[start..msg_idx]
+        .iter()
+        .filter_map(|item| match item {
+            FeedItem::Tool {
+                id,
+                tool_name,
+                title,
+                status,
+                input,
+                output,
+                error,
+                ..
+            } => Some(super::state::ToolSourceEntry {
+                id: id.clone(),
+                tool_name: tool_name.clone(),
+                title: title.clone(),
+                status: *status,
+                input: input.clone(),
+                output: output.clone(),
+                error: error.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 impl<'s> FeedRefs<'s> {
     fn resolve(s: &'s AppState, thread_id: &str, is_agent_viewer: bool) -> Self {
         let Some(rt) = s.thread_runtime_by_id.get(thread_id) else {
@@ -175,6 +216,18 @@ impl FeedRows {
                     self.rows.get(i + 1),
                     Some(RowSpec::Group { .. } | RowSpec::WorkDivider { .. })
                 );
+                let turn_tools = if matches!(
+                    item,
+                    FeedItem::Message {
+                        role: FeedMessageRole::Assistant,
+                        ..
+                    }
+                ) && !interim_note
+                {
+                    collect_turn_tools(refs.feed, resolved_idx)
+                } else {
+                    Vec::new()
+                };
                 let ctx = FeedRowContext {
                     workspace_id: self.workspace_id.as_deref(),
                     workspace_path: self.workspace_path.as_deref(),
@@ -183,6 +236,7 @@ impl FeedRows {
                     is_agent_viewer: self.is_agent_viewer,
                     copied_key: scoped_copied,
                     interim_note,
+                    turn_tools: &turn_tools,
                 };
                 if item_is_streaming(item) {
                     return build_feed_row(s, k, t, item, &ctx);
@@ -204,10 +258,24 @@ impl FeedRows {
                         role: FeedMessageRole::Assistant,
                         ..
                     } => {
-                        s.chat_ui.open_citation_sources.contains(id).hash(&mut h);
+                        s.chat_ui
+                            .active_sources_drawer
+                            .as_ref()
+                            .is_some_and(|p| p.message_id == *id)
+                            .hash(&mut h);
+                        turn_tools.len().hash(&mut h);
+                        for t_entry in &turn_tools {
+                            t_entry.id.hash(&mut h);
+                            t_entry.status.hash(&mut h);
+                            t_entry.output.is_some().hash(&mut h);
+                        }
+                        super::favicons::favicon_generation().hash(&mut h);
                     }
                     FeedItem::Error { .. } => {
                         s.chat_ui.expanded_errors.contains(id).hash(&mut h);
+                    }
+                    FeedItem::Tool { .. } if super::model::html_render_ref(item).is_some() => {
+                        s.chat_ui.html_renders.revision.hash(&mut h);
                     }
                     _ => {}
                 }
@@ -275,6 +343,8 @@ fn compute_shared_row_version(s: &AppState, t: &ThemeTokens, props: &ChatFeedPro
     )
         .hash(&mut h);
     (props.thread_key, props.workspace_id, props.workspace_path).hash(&mut h);
+    super::html_render::workspace_endpoint_sig(s, props.workspace_id).hash(&mut h);
+    s.chat_ui.image_viewer.expanded_html_key().hash(&mut h);
     props.is_agent_viewer.hash(&mut h);
     props
         .external_cache
@@ -340,11 +410,12 @@ pub(super) fn compute_feed_surface_version(
     .hash(&mut h);
     refs.agents.hash(&mut h);
     activity_ui_signature(&s.chat_ui).hash(&mut h);
-    (
-        s.chat_ui.open_citation_sources.len(),
-        set_signature(s.chat_ui.open_citation_sources.iter()),
-    )
+    s.chat_ui
+        .active_sources_drawer
+        .as_ref()
+        .map(|p| p.message_id.as_str())
         .hash(&mut h);
+    super::favicons::favicon_generation().hash(&mut h);
     (
         s.chat_ui.expanded_errors.len(),
         set_signature(s.chat_ui.expanded_errors.iter()),
@@ -358,6 +429,7 @@ pub(super) fn compute_feed_surface_version(
     super::math::raster_generation().hash(&mut h);
     super::attachments::image_decode_generation().hash(&mut h);
     s.chat_ui.charts.revision.hash(&mut h);
+    s.chat_ui.html_renders.revision.hash(&mut h);
     Some(h.finish())
 }
 
@@ -417,6 +489,8 @@ fn estimate_virtual_row_height(
                     (46.0 + wrapped.max(newlines) * 22.4).clamp(64.0, 440.0)
                 }
                 FeedItem::Error { .. } => 104.0,
+                item @ FeedItem::Tool { .. } => super::model::html_render_ref(item)
+                    .map_or(56.0, |r| (r.height as f32).clamp(80.0, 2000.0)),
                 _ => 56.0,
             },
             ChatRenderItem::ActivityGroup(group) => {
@@ -632,7 +706,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
                 t,
                 working.show(
                     props.thread_id,
-                    t.dark,
+                    t.accent,
                     s.effective_reduce_motion(),
                     s.app_elapsed_secs,
                 ),
@@ -665,6 +739,19 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
 
     // Rows are built by index at layout time, so a commit builds and hashes only the mounted
     // window (the viewport and its overscan) rather than every row in the loaded page.
+    let expanded_live_group_header = props.thread_busy.then_some(()).and_then(|()| {
+        if let Some(RowSpec::Group { group, .. }) = rows
+            .iter()
+            .rev()
+            .find(|r| matches!(r, RowSpec::Group { .. }))
+            && group.is_live
+            && s.chat_ui.expanded_activity_groups.get(&group.id).copied() == Some(true)
+        {
+            Some(format!("group-hdr:{}", group.id))
+        } else {
+            None
+        }
+    });
     let row_count = rows.len();
     let feed_rows = Rc::new(FeedRows {
         rows,
@@ -712,7 +799,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
         // instead of building Rune's default minimum of 32 rows at the pinned end.
         .virtual_overscan(1.0, 0.5);
 
-    let viewport = col()
+    let mut viewport = col()
         .key(props.viewport_key)
         .w_full()
         .grow(1.0)
@@ -733,6 +820,9 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
             s.chat_ui.update_near_top(&tk_top, near)
         })
         .child(rows_stack);
+    if let Some(hdr_key) = expanded_live_group_header {
+        viewport = viewport.stick_bottom_stop_at(hdr_key, 12.0);
+    }
 
     let scrolled = scroll_bar(k, props.scroll_area_key, props.viewport_key, viewport)
         .w_full()

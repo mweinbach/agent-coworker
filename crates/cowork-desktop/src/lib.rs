@@ -298,6 +298,7 @@ fn seed_demo_workspace(state: &mut AppState, name: &str, path: &str) {
                         "high".to_string(),
                     ],
                     default_reasoning_effort: None,
+                    compaction: Default::default(),
                 },
                 state::ProviderModelSummary {
                     id: "claude-haiku-4-5".to_string(),
@@ -307,6 +308,7 @@ fn seed_demo_workspace(state: &mut AppState, name: &str, path: &str) {
                     supports_reasoning: false,
                     reasoning_efforts: Vec::new(),
                     default_reasoning_effort: None,
+                    compaction: Default::default(),
                 },
             ],
             ..Default::default()
@@ -323,6 +325,7 @@ fn seed_demo_workspace(state: &mut AppState, name: &str, path: &str) {
                 supports_reasoning: false,
                 reasoning_efforts: Vec::new(),
                 default_reasoning_effort: None,
+                compaction: Default::default(),
             }],
             ..Default::default()
         },
@@ -635,6 +638,7 @@ fn scene_chat_demo(state: &mut AppState) {
                             "max".to_string(),
                         ],
                         default_reasoning_effort: None,
+                        compaction: Default::default(),
                     },
                     state::ProviderModelSummary {
                         id: "claude-sonnet-4-5".to_string(),
@@ -649,6 +653,7 @@ fn scene_chat_demo(state: &mut AppState) {
                             "max".to_string(),
                         ],
                         default_reasoning_effort: None,
+                        compaction: Default::default(),
                     },
                     state::ProviderModelSummary {
                         id: "claude-haiku-4-5".to_string(),
@@ -658,6 +663,7 @@ fn scene_chat_demo(state: &mut AppState) {
                         supports_reasoning: false,
                         reasoning_efforts: Vec::new(),
                         default_reasoning_effort: None,
+                        compaction: Default::default(),
                     },
                 ],
                 ..Default::default()
@@ -680,6 +686,7 @@ fn scene_chat_demo(state: &mut AppState) {
                             "xhigh".to_string(),
                         ],
                         default_reasoning_effort: None,
+                        compaction: Default::default(),
                     },
                     state::ProviderModelSummary {
                         id: "gpt-4.1".to_string(),
@@ -689,6 +696,7 @@ fn scene_chat_demo(state: &mut AppState) {
                         supports_reasoning: false,
                         reasoning_efforts: Vec::new(),
                         default_reasoning_effort: None,
+                        compaction: Default::default(),
                     },
                 ],
                 ..Default::default()
@@ -705,6 +713,7 @@ fn scene_chat_demo(state: &mut AppState) {
                     supports_reasoning: false,
                     reasoning_efforts: Vec::new(),
                     default_reasoning_effort: None,
+                    compaction: Default::default(),
                 }],
                 ..Default::default()
             },
@@ -724,6 +733,7 @@ fn scene_chat_demo(state: &mut AppState) {
                         "high".to_string(),
                     ],
                     default_reasoning_effort: None,
+                    compaction: Default::default(),
                 }],
                 ..Default::default()
             },
@@ -1343,6 +1353,85 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             .image_viewer
             .poll(state.nav.current().active_thread_id.as_deref(), now, tx);
     changed |= state.chat_ui.charts.poll(now, tx);
+    let (html_changed, html_actions) = state.chat_ui.html_renders.poll(
+        state.services.waker.as_ref(),
+        state.services.async_render_dirty.as_ref(),
+        now,
+        tx,
+    );
+    changed |= html_changed;
+    for action in html_actions {
+        match action {
+            crate::views::chat::html_render::HtmlRenderAction::OpenLink(url) => {
+                state.send_native(crate::actions::NativeCommand::OpenExternalUrl(url));
+            }
+            crate::views::chat::html_render::HtmlRenderAction::OpenImage { src, alt } => {
+                if let Some(bytes) = crate::views::chat::html_render::decode_data_image_uri(&src)
+                    && let Some(thread) = state.route().active_thread_id.clone()
+                {
+                    let cache = crate::views::chat::attachments::shared_waker_image_cache(
+                        state.services.waker.as_ref(),
+                    );
+                    let cache_ref: &rune::ImageCache = match cache.as_deref() {
+                        Some(c) => c,
+                        None => crate::views::chat::attachments::shared_image_cache(),
+                    };
+                    let image = cache_ref.load_scaled_with_limits(
+                        bytes,
+                        1600.0,
+                        2.0,
+                        rune::ImageLimits::new(),
+                    );
+                    let label = if alt.trim().is_empty() {
+                        "Rendered image".to_owned()
+                    } else {
+                        alt
+                    };
+                    state.chat_ui.image_viewer.open_image(thread, image, label);
+                    changed = true;
+                } else if src.starts_with("http://") || src.starts_with("https://") {
+                    state.send_native(crate::actions::NativeCommand::OpenExternalUrl(src));
+                }
+            }
+            crate::views::chat::html_render::HtmlRenderAction::Expand {
+                key,
+                attachment_id,
+                title,
+                workspace_id,
+            } => {
+                if let Some(thread) = state.route().active_thread_id.clone() {
+                    state
+                        .chat_ui
+                        .html_renders
+                        .seed_fullscreen_height(&key, &attachment_id);
+                    state.chat_ui.image_viewer.open_html(
+                        thread,
+                        key,
+                        attachment_id,
+                        title,
+                        workspace_id,
+                    );
+                    state.chat_ui.html_renders.revision =
+                        state.chat_ui.html_renders.revision.wrapping_add(1);
+                    changed = true;
+                }
+            }
+            crate::views::chat::html_render::HtmlRenderAction::Zoom(delta) => {
+                crate::views::chat::html_render::adjust_zoom(state, delta);
+                state.chat_ui.html_renders.revision =
+                    state.chat_ui.html_renders.revision.wrapping_add(1);
+                changed = true;
+            }
+            crate::views::chat::html_render::HtmlRenderAction::CloseFullscreen => {
+                if state.chat_ui.image_viewer.is_open() {
+                    state.chat_ui.image_viewer.close();
+                    state.chat_ui.html_renders.revision =
+                        state.chat_ui.html_renders.revision.wrapping_add(1);
+                    changed = true;
+                }
+            }
+        }
+    }
     state.chat_ui.working_orbs.poll(now, tx);
     if state.window_mode == WindowMode::Thread && state.bind_thread_window_if_needed() {
         changed = true;
@@ -2996,7 +3085,7 @@ mod motion_and_theme_runtime_tests {
             "inspector should start settled closed: {closed_slot:?}"
         );
         assert!(
-            rt.presented("context-sidebar-header").is_none(),
+            rt.presented("side-tabs-bar").is_none(),
             "settled-closed inspector should keep context content unmounted"
         );
         let (closed_bubble, _) = rt
@@ -3025,9 +3114,7 @@ mod motion_and_theme_runtime_tests {
         }
         let sample = |rt: &Runtime<AppState>| -> Sample {
             let (slot, _) = rt.presented("inspector-pane").expect("inspector-pane");
-            let hdr = rt
-                .presented("context-sidebar-header")
-                .map(|(r, op)| (r[0], op));
+            let hdr = rt.presented("side-tabs-bar").map(|(r, op)| (r[0], op));
             let div = rt.presented("inspector-divider").map(|(r, op)| (r[0], op));
             let (bubble, _) = rt
                 .presented("mention-anchor:msg-user-visible")
@@ -3158,7 +3245,7 @@ mod motion_and_theme_runtime_tests {
             close_end.slot_w
         );
         assert!(
-            rt.presented("context-sidebar-header").is_none(),
+            rt.presented("side-tabs-bar").is_none(),
             "settled-closed inspector must unmount context content after deadline"
         );
         check_phase(

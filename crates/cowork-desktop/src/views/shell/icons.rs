@@ -20,6 +20,20 @@ pub static FOLDER: Icon = Icon {
     body: r#"<path d="M2 4.5C2 3.67 2.67 3 3.5 3H6.4L7.7 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#,
 };
 
+/// Minimal macOS Finder mark (rounded square split down the center with a smiling face).
+pub static FINDER: Icon = Icon {
+    name: "cowork-finder",
+    view: 16.0,
+    body: r#"<rect x="2" y="2.25" width="12" height="11.5" rx="2.4" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8.6 2.35C7.9 4.9 7.6 7.05 7.55 8.55H9.1C9.0 10.25 8.65 11.95 8.15 13.65" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M5.15 5.45V6.65M10.85 5.45V6.65" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/><path d="M4.85 10.15C6.25 11.45 9.75 11.45 11.15 10.15" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// Minimal Windows File Explorer mark (folder silhouette with lower clasp clip).
+pub static WINDOWS_EXPLORER: Icon = Icon {
+    name: "cowork-windows-explorer",
+    view: 16.0,
+    body: r#"<path d="M2 4.5C2 3.67 2.67 3 3.5 3H6.25L7.6 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M2.2 6.8H13.8" stroke="currentColor" stroke-width="1.15"/><path d="M5.6 9.1H10.4V12.8H5.6Z" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/>"#,
+};
+
 pub static FOLDER_PLUS: Icon = Icon {
     name: "cowork-folder-plus",
     view: 16.0,
@@ -187,3 +201,176 @@ pub static ZOOM_OUT: Icon = Icon {
     view: 16.0,
     body: r#"<circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M10.3 10.3L13.5 13.5M5 7H9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
 };
+
+/// Generic blank folded-corner file icon.
+pub static FILE_GENERIC: Icon = Icon {
+    name: "cowork-file-generic",
+    view: 16.0,
+    body: r#"<path d="M9.5 2H4.25C3.56 2 3 2.56 3 3.25V12.75C3 13.44 3.56 14 4.25 14H11.75C12.44 14 13 13.44 13 12.75V5.5L9.5 2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M9.5 2V5.5H13" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Raster image file (PNG, JPG, WebP, GIF, etc.): framed landscape with sun dot.
+pub static FILE_IMAGE: Icon = Icon {
+    name: "cowork-file-image",
+    view: 16.0,
+    body: r#"<rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.8" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="5.75" cy="6.1" r="1.05" fill="currentColor"/><path d="M2.6 11.4L5.9 8.2L8.4 10.6L10.3 8.9L13.4 11.8" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Vector / SVG file: bezier curve with anchor control nodes.
+pub static FILE_SVG: Icon = Icon {
+    name: "cowork-file-svg",
+    view: 16.0,
+    body: r#"<path d="M4.2 11.8C4.2 7.2 7.2 4.2 11.8 4.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/><path d="M4.2 4.2L9.5 4.2M4.2 4.2L4.2 9.5" stroke="currentColor" stroke-width="1.05" stroke-linecap="round" opacity="0.55"/><rect x="2.5" y="10.5" width="2.8" height="2.8" rx="0.6" stroke="currentColor" stroke-width="1.15" fill="none"/><rect x="10.7" y="2.7" width="2.8" height="2.8" rx="0.6" stroke="currentColor" stroke-width="1.15" fill="none"/><circle cx="4.2" cy="4.2" r="1.1" fill="currentColor"/><path d="M11.6 10.1L13.2 13.2L10.1 11.6L11.6 10.1Z" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// PDF document: folded page with a filled horizontal ribbon stripe.
+pub static FILE_PDF: Icon = Icon {
+    name: "cowork-file-pdf",
+    view: 16.0,
+    body: r#"<path d="M9.5 2H4.25C3.56 2 3 2.56 3 3.25V12.75C3 13.44 3.56 14 4.25 14H11.75C12.44 14 13 13.44 13 12.75V5.5L9.5 2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M9.5 2V5.5H13" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/><rect x="4.6" y="7.8" width="6.8" height="3.2" rx="0.8" fill="currentColor" opacity="0.18"/><path d="M5.6 10.4V8.4H6.5C6.95 8.4 7.2 8.65 7.2 9.05C7.2 9.45 6.95 9.7 6.5 9.7H5.6M8.3 10.4V8.4H9.0C9.55 8.4 9.95 8.8 9.95 9.4C9.95 10.0 9.55 10.4 9.0 10.4H8.3" stroke="currentColor" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Word / rich text document: folded page with a crisp W emblem.
+pub static FILE_DOC: Icon = Icon {
+    name: "cowork-file-doc",
+    view: 16.0,
+    body: r#"<path d="M9.5 2H4.25C3.56 2 3 2.56 3 3.25V12.75C3 13.44 3.56 14 4.25 14H11.75C12.44 14 13 13.44 13 12.75V5.5L9.5 2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M9.5 2V5.5H13" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/><path d="M5.3 7.7L6.35 11.4L7.95 8.4L9.55 11.4L10.6 7.7" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Spreadsheet / tabular file: folded page with a compact table grid.
+pub static FILE_SPREADSHEET: Icon = Icon {
+    name: "cowork-file-spreadsheet",
+    view: 16.0,
+    body: r#"<path d="M9.5 2H4.25C3.56 2 3 2.56 3 3.25V12.75C3 13.44 3.56 14 4.25 14H11.75C12.44 14 13 13.44 13 12.75V5.5L9.5 2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M9.5 2V5.5H13" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/><rect x="5.1" y="7.5" width="5.8" height="4.2" rx="0.5" stroke="currentColor" stroke-width="1.05" fill="none"/><path d="M5.2 9.6H10.8M8 7.6V11.6" stroke="currentColor" stroke-width="1.0"/>"#,
+};
+
+/// Presentation / slide deck file: projection screen on a stand.
+pub static FILE_PRESENTATION: Icon = Icon {
+    name: "cowork-file-presentation",
+    view: 16.0,
+    body: r#"<rect x="2.25" y="3" width="11.5" height="7.5" rx="1.4" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 10.5V13.25M5.5 13.25H10.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><path d="M5.2 7.8V6.4M8 7.8V5.2M10.8 7.8V6.9" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
+};
+
+/// Source code file: folded page with angle brackets.
+pub static FILE_CODE: Icon = Icon {
+    name: "cowork-file-code",
+    view: 16.0,
+    body: r#"<path d="M9.5 2H4.25C3.56 2 3 2.56 3 3.25V12.75C3 13.44 3.56 14 4.25 14H11.75C12.44 14 13 13.44 13 12.75V5.5L9.5 2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M9.5 2V5.5H13" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/><path d="M6.8 8.0L5.1 9.6L6.8 11.2M9.2 8.0L10.9 9.6L9.2 11.2" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Structured data / config file (JSON, YAML, TOML, XML): folded page with curly braces.
+pub static FILE_JSON: Icon = Icon {
+    name: "cowork-file-json",
+    view: 16.0,
+    body: r#"<path d="M9.5 2H4.25C3.56 2 3 2.56 3 3.25V12.75C3 13.44 3.56 14 4.25 14H11.75C12.44 14 13 13.44 13 12.75V5.5L9.5 2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M9.5 2V5.5H13" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/><path d="M6.6 7.7C5.9 7.7 5.8 8.2 5.8 8.6C5.8 9.0 5.5 9.4 5.1 9.5C5.5 9.6 5.8 10.0 5.8 10.4C5.8 10.8 5.9 11.3 6.6 11.3M9.4 7.7C10.1 7.7 10.2 8.2 10.2 8.6C10.2 9.0 10.5 9.4 10.9 9.5C10.5 9.6 10.2 10.0 10.2 10.4C10.2 10.8 10.1 11.3 9.4 11.3" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// Markdown document: folded page with a crisp M glyph.
+pub static FILE_MARKDOWN: Icon = Icon {
+    name: "cowork-file-markdown",
+    view: 16.0,
+    body: r#"<path d="M9.5 2H4.25C3.56 2 3 2.56 3 3.25V12.75C3 13.44 3.56 14 4.25 14H11.75C12.44 14 13 13.44 13 12.75V5.5L9.5 2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M9.5 2V5.5H13" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/><path d="M5.4 11.1V7.9L7.0 9.8L8.6 7.9V11.1M10.4 7.9V10.9M9.6 10.1L10.4 10.9L11.2 10.1" stroke="currentColor" stroke-width="1.05" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Compressed archive (ZIP, TAR, GZ, 7Z, etc.): folded page with zipper strip.
+pub static FILE_ARCHIVE: Icon = Icon {
+    name: "cowork-file-archive",
+    view: 16.0,
+    body: r#"<path d="M9.5 2H4.25C3.56 2 3 2.56 3 3.25V12.75C3 13.44 3.56 14 4.25 14H11.75C12.44 14 13 13.44 13 12.75V5.5L9.5 2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M9.5 2V5.5H13" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/><path d="M6.8 5.2H7.9M6.1 6.9H7.2M6.8 8.6H7.9" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"/><rect x="5.9" y="10.0" width="2.2" height="2.2" rx="0.5" stroke="currentColor" stroke-width="1.05" fill="none"/>"#,
+};
+
+/// Audio file: folded page with a musical note.
+pub static FILE_AUDIO: Icon = Icon {
+    name: "cowork-file-audio",
+    view: 16.0,
+    body: r#"<path d="M9.5 2H4.25C3.56 2 3 2.56 3 3.25V12.75C3 13.44 3.56 14 4.25 14H11.75C12.44 14 13 13.44 13 12.75V5.5L9.5 2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M9.5 2V5.5H13" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/><path d="M7.6 10.6V7.5L10.3 6.9V9.9" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="6.7" cy="10.8" r="0.95" fill="currentColor"/><circle cx="9.4" cy="10.1" r="0.95" fill="currentColor"/>"#,
+};
+
+/// Video file: folded page with a play triangle.
+pub static FILE_VIDEO: Icon = Icon {
+    name: "cowork-file-video",
+    view: 16.0,
+    body: r#"<path d="M9.5 2H4.25C3.56 2 3 2.56 3 3.25V12.75C3 13.44 3.56 14 4.25 14H11.75C12.44 14 13 13.44 13 12.75V5.5L9.5 2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><path d="M9.5 2V5.5H13" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/><path d="M6.6 7.5L10.2 9.6L6.6 11.7V7.5Z" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Database file (SQLite, DB): stacked cylinder.
+pub static FILE_DATABASE: Icon = Icon {
+    name: "cowork-file-database",
+    view: 16.0,
+    body: r#"<ellipse cx="8" cy="4.25" rx="4.75" ry="1.75" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M3.25 4.25V11.75C3.25 12.72 5.38 13.5 8 13.5C10.62 13.5 12.75 12.72 12.75 11.75V4.25" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M3.25 8C3.25 8.97 5.38 9.75 8 9.75C10.62 9.75 12.75 8.97 12.75 8" stroke="currentColor" stroke-width="1.15" fill="none"/>"#,
+};
+
+/// Semantic theme color slot for a file-type icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileIconTone {
+    Muted,
+    Accent,
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+impl FileIconTone {
+    pub fn color(self, t: &crate::theme::ThemeTokens) -> rune::Color {
+        match self {
+            Self::Muted => t.text_muted,
+            Self::Accent => t.accent,
+            Self::Info => t.info,
+            Self::Success => t.success,
+            Self::Warning => t.warning,
+            Self::Danger => t.danger,
+        }
+    }
+}
+
+/// Returns the best matching 16x16 icon and semantic tone for a file path or filename.
+pub fn file_type_icon(path: &str) -> (&'static Icon, FileIconTone) {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" | "heic"
+        | "heif" | "avif" => (&FILE_IMAGE, FileIconTone::Accent),
+        "svg" | "ai" | "eps" | "fig" => (&FILE_SVG, FileIconTone::Accent),
+        "pdf" => (&FILE_PDF, FileIconTone::Danger),
+        "doc" | "docx" | "rtf" | "odt" | "pages" => (&FILE_DOC, FileIconTone::Info),
+        "xls" | "xlsx" | "xlsm" | "csv" | "tsv" | "ods" | "numbers" | "parquet" => {
+            (&FILE_SPREADSHEET, FileIconTone::Success)
+        }
+        "ppt" | "pptx" | "key" | "odp" => (&FILE_PRESENTATION, FileIconTone::Warning),
+        "md" | "markdown" | "mdx" => (&FILE_MARKDOWN, FileIconTone::Info),
+        "txt" | "log" => (&FILE_TEXT, FileIconTone::Muted),
+        "json" | "jsonc" | "jsonl" | "yaml" | "yml" | "toml" | "xml" | "ini" | "env" | "lock" => {
+            (&FILE_JSON, FileIconTone::Warning)
+        }
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "pyi" | "go" | "java"
+        | "kt" | "kts" | "swift" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "cs" | "rb"
+        | "php" | "sh" | "bash" | "zsh" | "fish" | "sql" | "html" | "htm" | "css" | "scss"
+        | "sass" | "less" | "vue" | "svelte" | "zig" | "lua" | "r" | "scala" | "dart" | "ex"
+        | "exs" | "erl" | "hs" | "ml" | "clj" | "proto" | "graphql" | "gql" | "tf" | "nix"
+        | "dockerfile" => (&FILE_CODE, FileIconTone::Info),
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "dmg" | "zst" => {
+            (&FILE_ARCHIVE, FileIconTone::Warning)
+        }
+        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "aiff" | "aif" => {
+            (&FILE_AUDIO, FileIconTone::Info)
+        }
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "wmv" | "flv" => {
+            (&FILE_VIDEO, FileIconTone::Accent)
+        }
+        "db" | "sqlite" | "sqlite3" | "duckdb" => (&FILE_DATABASE, FileIconTone::Info),
+        _ => match name.to_ascii_lowercase().as_str() {
+            "dockerfile" | "makefile" | "justfile" | "cmakelists.txt" => {
+                (&FILE_CODE, FileIconTone::Info)
+            }
+            ".gitignore" | ".env" | ".env.local" | ".editorconfig" => {
+                (&FILE_JSON, FileIconTone::Muted)
+            }
+            _ => (&FILE_GENERIC, FileIconTone::Muted),
+        },
+    }
+}

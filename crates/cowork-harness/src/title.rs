@@ -169,7 +169,7 @@ pub async fn generate_remote_session_title(
 
 // A provider can start answering the prompt even when asked only for a title.
 // Keep a leading heading, but fall back to the user prompt for a UI block.
-fn plain_title(candidate: &str) -> Option<String> {
+pub fn plain_title(candidate: &str) -> Option<String> {
     let heading = candidate.split("```").next()?.trim().lines().next()?;
     if heading
         .trim_start_matches('>')

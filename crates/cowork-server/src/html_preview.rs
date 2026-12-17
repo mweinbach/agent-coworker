@@ -23,6 +23,7 @@ const MAX_CONCURRENT_PREVIEWS: usize = 2;
 const PREVIEW_TIMEOUT_MS: u64 = 8_000;
 const MEASURE_TIMEOUT_MS: u64 = 6_000;
 const PROCESS_GRACE_MS: u64 = 3_000;
+#[cfg(cowork_has_wkwebview)]
 const MAX_STDIN_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 

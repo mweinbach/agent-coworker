@@ -10,7 +10,9 @@ use std::collections::HashMap;
 pub const APPLE_FOUNDATION_TITLE_MODEL: &str = "SystemLanguageModel";
 pub const APPLE_FOUNDATION_TITLES_ENV: &str = "COWORK_APPLE_FOUNDATION_TITLES";
 
+#[cfg(cowork_has_apple_fm)]
 const DEFAULT_WAIT_TIMEOUT_MS: u32 = 10_000;
+#[cfg(cowork_has_apple_fm)]
 const DEFAULT_GEN_TIMEOUT_MS: u32 = 15_000;
 const MAX_QUERY_CHARS: usize = 600;
 

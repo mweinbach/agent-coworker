@@ -9,10 +9,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+#[cfg(cowork_has_wkwebview)]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use cowork_config::html_render_scoped_token;
 use cowork_protocol::html_render::{
@@ -24,7 +23,9 @@ use rune::{Color, El, Key, KeyEvent, NativeView, Tx, Waker, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, image_zoom,
 };
-use serde_json::{Value, json};
+#[cfg(cowork_has_wkwebview)]
+use serde_json::Value;
+use serde_json::json;
 use std::sync::Mutex;
 
 use crate::actions::NativeCommand;
@@ -34,6 +35,7 @@ use crate::views::base;
 
 use super::markdown::is_allowed_external_url;
 
+#[cfg(cowork_has_wkwebview)]
 const MAX_MOUNTED_VIEWS: usize = 20;
 const MAX_CACHED_HEIGHTS: usize = 200;
 const CHAT_COLUMN_WIDTH: f32 = 768.0;
@@ -57,6 +59,7 @@ pub(crate) enum HtmlRenderAction {
     CloseFullscreen,
 }
 
+#[cfg_attr(not(cowork_has_wkwebview), allow(dead_code))]
 #[derive(Debug, Clone)]
 enum BridgeEvent {
     Loaded,
@@ -329,6 +332,7 @@ struct PlatformWebView;
 #[cfg(cowork_has_wkwebview)]
 use macos::PlatformWebView;
 
+#[cfg_attr(not(cowork_has_wkwebview), allow(dead_code))]
 struct FrameEntry {
     slot: NativeView,
     native: Option<PlatformWebView>,
@@ -350,6 +354,7 @@ struct Store {
     measured_heights: VecDeque<(String, f32)>,
     fullscreen_height: Option<f32>,
     fullscreen_follower: HeightFollower,
+    #[cfg(cowork_has_wkwebview)]
     clock: u64,
 }
 
@@ -375,6 +380,7 @@ impl Store {
             .push_front((attachment_id.to_owned(), height));
     }
 
+    #[cfg(cowork_has_wkwebview)]
     fn evict_if_needed(&mut self, keep_key: &str) {
         while self.entries.len() > MAX_MOUNTED_VIEWS {
             let victim = self
@@ -541,10 +547,15 @@ pub(super) struct Expanded {
     title: String,
     workspace_id: Option<String>,
     zoom: i32,
+    #[cfg_attr(not(cowork_has_wkwebview), allow(dead_code))]
     slot: NativeView,
+    #[cfg_attr(not(cowork_has_wkwebview), allow(dead_code))]
     native: RefCell<Option<PlatformWebView>>,
+    #[cfg_attr(not(cowork_has_wkwebview), allow(dead_code))]
     loaded_route: RefCell<String>,
+    #[cfg_attr(not(cowork_has_wkwebview), allow(dead_code))]
     theme_sig: Cell<u64>,
+    #[cfg_attr(not(cowork_has_wkwebview), allow(dead_code))]
     applied_zoom: Cell<i32>,
 }
 
@@ -638,7 +649,7 @@ impl Expanded {
                 }
                 #[cfg(not(cowork_has_wkwebview))]
                 {
-                    let _ = (iframe_url, route_key, bg_css, theme_sig);
+                    let _ = (body_h, iframe_url, route_key, bg_css, theme_sig);
                     col()
                         .w_full()
                         .padding(layout::SPACE_LG)
@@ -1040,11 +1051,11 @@ pub(super) fn inline_view(
     #[cfg(not(cowork_has_wkwebview))]
     {
         let _ = (iframe_url, route_key, bg_css, theme_sig, k);
-        return wrapper.child(
+        wrapper.child(
             fallback_card(k, t, &reference.title, Some(&open_url))
                 .w_full()
                 .max_w(col_width),
-        );
+        )
     }
 
     #[cfg(cowork_has_wkwebview)]

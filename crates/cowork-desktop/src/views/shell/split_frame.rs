@@ -16,11 +16,16 @@ use crate::views::shell::state::PaneAnimDeadline;
 
 const GRIP_WIDTH: f32 = 6.0;
 const GRIP_STEP: f32 = 8.0;
-const TOGGLE_SIDE: f32 = 28.0;
+pub(crate) const TOGGLE_SIDE: f32 = 28.0;
 /// Back and forward beside the sidebar toggle (base `ToolbarButton`s, the toolbar size).
 pub(crate) const NAV_BUTTON_SIDE: f32 = crate::theme::layout::TOOLBAR_BUTTON_SIZE;
 const CLUSTER_GAP: f32 = 2.0;
-const TOOLBAR_EDGE_PAD: f32 = 12.0;
+pub(crate) const TOOLBAR_EDGE_PAD: f32 = 12.0;
+pub(crate) const TRAILING_ACTION_GAP: f32 = 4.0;
+/// Trailing padding a titlebar-hosted inspector tab bar reserves for the pinned top-right
+/// inspector toggle plus a `TRAILING_ACTION_GAP` gap beside it.
+pub(crate) const INSPECTOR_TITLEBAR_TRAILING_PAD: f32 =
+    TOOLBAR_EDGE_PAD + TOGGLE_SIDE + TRAILING_ACTION_GAP;
 const POST_LIGHTS_GAP: f32 = 14.0;
 const TOGGLE_CONTENT_GAP: f32 = 8.0;
 const RUBBER_BAND_DIMENSION: f32 = 48.0;
@@ -52,14 +57,14 @@ impl ShellToolbar {
         self
     }
 
-    fn build(self, leading_pad: f32, motion: Spring) -> El {
+    fn build(self, leading_pad: f32, trailing_pad: f32, motion: Spring) -> El {
         row()
             .key("toolbar")
             .role("toolbar")
             .w_full()
             .h(TOOLBAR_HEIGHT)
             .pl(leading_pad)
-            .pr(TOOLBAR_EDGE_PAD)
+            .pr(trailing_pad)
             .gap(4.0)
             .center_y()
             .window_drag()
@@ -77,7 +82,7 @@ impl ShellToolbar {
             .child(
                 row()
                     .key("trailing")
-                    .gap(4.0)
+                    .gap(TRAILING_ACTION_GAP)
                     .center_y()
                     .children(self.trailing),
             )
@@ -92,6 +97,7 @@ impl ShellToolbar {
         min_leading_x: f32,
         anchor_key: &str,
         right_reserve_w: f32,
+        trailing_pad: f32,
         width_spring: Spring,
     ) -> El {
         // `El::anchored_in` insets its boundary by 8 pt on every side (`MARGIN`), so offsetting
@@ -130,13 +136,14 @@ impl ShellToolbar {
             );
 
         // Keep the trailing toggle pinned at the top-right window corner, while letting clicks
-        // pass directly through to the inspector's top tab bar whenever the right rail is open.
+        // pass directly through to the inspector's top tab bar whenever the right rail is hoisted
+        // into the titlebar row.
         let mut bar = row()
             .key("toolbar")
             .role("toolbar")
             .pin(Some(0.0), Some(0.0), Some(0.0), None)
             .h(TOOLBAR_HEIGHT)
-            .pr(TOOLBAR_EDGE_PAD)
+            .pr(trailing_pad)
             .center_y()
             .child(
                 el().key("toolbar-cluster-reserve")
@@ -159,7 +166,7 @@ impl ShellToolbar {
         bar.child(
             row()
                 .key("trailing")
-                .gap(4.0)
+                .gap(TRAILING_ACTION_GAP)
                 .center_y()
                 .children(self.trailing),
         )
@@ -196,6 +203,8 @@ pub struct FullBleedSplit {
     sidebar: Option<SplitPaneSpec>,
     inspector: Option<SplitPaneSpec>,
     titlebar_inset: f32,
+    trailing_inset: f32,
+    inspector_in_titlebar: bool,
     show_toggle: bool,
     unread: bool,
     toggle_shortcut: Option<String>,
@@ -214,6 +223,8 @@ impl FullBleedSplit {
             sidebar: None,
             inspector: None,
             titlebar_inset: 0.0,
+            trailing_inset: 0.0,
+            inspector_in_titlebar: false,
             show_toggle: true,
             unread: false,
             toggle_shortcut: None,
@@ -370,6 +381,19 @@ impl FullBleedSplit {
         self
     }
 
+    /// Sets the trailing width reserved for window controls (Windows / Linux CSD caption buttons).
+    pub fn trailing_inset(mut self, points: f32) -> Self {
+        self.trailing_inset = points.max(0.0);
+        self
+    }
+
+    /// Hoists the trailing inspector pane into the top titlebar row when there are no trailing
+    /// window controls (`trailing_inset == 0`), allowing a side-tab bar to share the titlebar.
+    pub fn inspector_in_titlebar(mut self, in_titlebar: bool) -> Self {
+        self.inspector_in_titlebar = in_titlebar;
+        self
+    }
+
     /// Hides the floating sidebar toggle button (used by Settings and narrow drawer layouts).
     pub fn hide_sidebar_toggle(mut self) -> Self {
         self.show_toggle = false;
@@ -472,6 +496,16 @@ impl FullBleedSplit {
         };
 
         let vibrancy = self.sidebar_vibrancy;
+        let trailing_pad = if self.trailing_inset > 0.0 {
+            0.0
+        } else {
+            TOOLBAR_EDGE_PAD
+        };
+        let inspector_in_titlebar = self.inspector_in_titlebar && self.trailing_inset <= 0.0;
+        let inspector_shown = self
+            .inspector
+            .as_ref()
+            .is_some_and(|insp| !insp.settled_closed || insp.state.is_open() || insp.dragging);
         let inspector_shown_w = self
             .inspector
             .as_ref()
@@ -484,10 +518,11 @@ impl FullBleedSplit {
                 }
             })
             .unwrap_or(0.0);
-        // Reserve space inside the anchored toolbar for the open right inspector's tab bar so
-        // pointer clicks pass straight through to the tabs while keeping the trailing toggle pinned.
-        let toolbar_right_reserve = if inspector_shown_w > 0.0 {
-            (inspector_shown_w - TOOLBAR_EDGE_PAD - TOGGLE_SIDE - CLUSTER_GAP).max(0.0)
+        // When the inspector shares the titlebar row (no trailing OS caption buttons), reserve
+        // an inert slot spanning `inspector_shown_w` up to the pinned toggle so clicks pass
+        // straight through to the side-tab strip while the chat title stops at the divider.
+        let toolbar_right_reserve = if inspector_in_titlebar && inspector_shown_w > 0.0 {
+            (inspector_shown_w - TOOLBAR_EDGE_PAD - TOGGLE_SIDE).max(0.0)
         } else {
             0.0
         };
@@ -504,7 +539,7 @@ impl FullBleedSplit {
                 k,
             )
         });
-        let inspector_el = self.inspector.map(|insp| {
+        let mut inspector_el = self.inspector.map(|insp| {
             build_pane_slot(
                 "inspector-pane",
                 insp,
@@ -519,21 +554,31 @@ impl FullBleedSplit {
         });
 
         let (main_toolbar_el, shell_toolbar_el) = if toggle_visible {
+            let mut toolbar_spacer = el()
+                .key("toolbar-spacer")
+                .w_full()
+                .h(TOOLBAR_HEIGHT)
+                .window_drag()
+                .a11y_hidden();
+            if !inspector_in_titlebar && inspector_shown {
+                toolbar_spacer =
+                    toolbar_spacer.border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
+            }
             (
-                el().key("toolbar-spacer")
-                    .w_full()
-                    .h(TOOLBAR_HEIGHT)
-                    .window_drag()
-                    .a11y_hidden(),
+                toolbar_spacer,
                 Some(self.toolbar.build_anchored(
                     min_title_x,
                     "sidebar-toolbar-anchor",
                     toolbar_right_reserve,
+                    trailing_pad,
                     width_spring,
                 )),
             )
         } else {
-            (self.toolbar.build(toolbar_pl, width_spring), None)
+            (
+                self.toolbar.build(toolbar_pl, trailing_pad, width_spring),
+                None,
+            )
         };
         // Omit `.hold_landing_width()`: `main-pane`'s full-width child stays at `local.x == 0`,
         // so landing holds compute a `0` offset while snapping the entire chat feed and composer
@@ -548,6 +593,23 @@ impl FullBleedSplit {
             .motion(width_spring)
             .child(self.main.grow(1.0).min_h(0.0));
 
+        // Keep `main-row` unconditionally so `main-pane`'s tree depth never shifts when switching
+        // between a docked inspector (Windows/Canvas/trailing CSD) and a titlebar-hosted one.
+        let mut below = row()
+            .key("main-row")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .motion(if !inspector_in_titlebar && inspector_shown {
+                width_spring
+            } else {
+                Spring::NONE
+            })
+            .child(main_pane);
+        if !inspector_in_titlebar && let Some(insp) = inspector_el.take() {
+            below = below.child(insp);
+        }
+
         let main_column = col()
             .key("main-column")
             .grow(1.0)
@@ -556,10 +618,11 @@ impl FullBleedSplit {
             .fill(k.c.bg_base)
             .motion(width_spring)
             .child(main_toolbar_el)
-            .child(main_pane);
+            .child(below);
 
         // `split` always spans the full viewport; omit `width_spring` so OS window resizes never lag.
-        // Hoisting `inspector_el` into `split` lets its tab bar sit right inside the top titlebar row.
+        // Hoisting `inspector_el` into `split` (when `inspector_in_titlebar`) lets its tab bar
+        // sit right inside the top titlebar row without colliding with trailing OS buttons.
         let mut split = row().key("split").w_full().h_full();
         if let Some(sb) = sidebar_el {
             split = split.child(sb);
@@ -1332,8 +1395,215 @@ mod tests {
             .presented("topbar-caption-reserve")
             .expect("Windows caption reserve must mount");
         assert!(
-            reserve_rect[0] >= 1120.0 && reserve_rect[0] + reserve_rect[2] <= 1280.0,
-            "Windows caption reserve must stay on trailing edge: {reserve_rect:?}"
+            (reserve_rect[0] - (1280.0 - 138.0)).abs() < 0.5
+                && (reserve_rect[0] + reserve_rect[2] - 1280.0).abs() < 0.5,
+            "Windows caption reserve must sit flush on the trailing edge: {reserve_rect:?}"
         );
+        let (insp_toggle, _) = win_rt
+            .presented("topbar-inspector-toggle")
+            .expect("Windows inspector toggle must mount");
+        assert!(
+            (reserve_rect[0] - (insp_toggle[0] + insp_toggle[2]) - 8.0).abs() < 0.5,
+            "Windows inspector toggle should sit 8pt clear of caption buttons: toggle={insp_toggle:?} reserve={reserve_rect:?}"
+        );
+    }
+
+    fn click_key(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+        a[0] < b[0] + b[2] - 0.5
+            && a[0] + a[2] > b[0] + 0.5
+            && a[1] < b[1] + b[3] - 0.5
+            && a[1] + a[3] > b[1] + 0.5
+    }
+
+    #[test]
+    fn right_side_tabs_and_canvas_clear_platform_window_controls() {
+        use crate::actions::{Action, NavAction, ShellAction};
+        use crate::state::{DesktopPlatformOverride, FilePreviewState, ThreadRecord};
+        use crate::views::shell::side_tabs;
+
+        let band = super::TOOLBAR_HEIGHT;
+        let width = 1280.0_f32;
+
+        let make_side_tabs_rt =
+            |platform: DesktopPlatformOverride, leading: f32, trailing: f32, pane_w: f32| {
+                let mut s = AppState {
+                    scene_mode: true,
+                    menu_platform_override: Some(platform),
+                    ..Default::default()
+                };
+                s.onboarding.completed = true;
+                s.shell_ui.viewport_width = width;
+                s.desktop_settings.show_menu_bar = false;
+                s.desktop_settings.reduce_motion = true;
+                s.context_sidebar.set_width(pane_w);
+                s.threads.push(ThreadRecord {
+                    id: "t-1".into(),
+                    title: "A very long conversation title that must truncate before the inspector"
+                        .into(),
+                    ..Default::default()
+                });
+                s.dispatch(Action::Navigate(NavAction::OpenThread("t-1".into())));
+                side_tabs::open_files_tab(&mut s);
+                side_tabs::open_context_tab(&mut s);
+
+                let mut rt = Runtime::new(s, shell_test_root, (width, 800.0), Env::new(true, 1.0));
+                let mut insets = rune::ChromeInsets::default();
+                insets.leading = leading;
+                insets.trailing = trailing;
+                insets.height = band;
+                rt.set_titlebar_inset(leading);
+                rt.set_chrome_insets(insets);
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(0.0);
+                rt
+            };
+
+        // Windows (default + min width) & Linux GNOME CSD (trailing close button):
+        // the tab bar and `+` dock below the 40pt titlebar band with full pane width.
+        for (platform, trailing, pane_w) in [
+            (DesktopPlatformOverride::Windows, 138.0, 340.0),
+            (
+                DesktopPlatformOverride::Windows,
+                138.0,
+                theme::layout::CONTEXT_SIDEBAR_MIN_WIDTH,
+            ),
+            (DesktopPlatformOverride::Linux, 41.0, 340.0),
+        ] {
+            let mut rt = make_side_tabs_rt(platform, 0.0, trailing, pane_w);
+            let (insp_pane, _) = rt.presented("inspector-pane").expect("inspector-pane");
+            let (tab_bar, _) = rt.presented("side-tabs-bar").expect("side-tabs-bar");
+            let (add_btn, _) = rt.presented("side-tabs-add").expect("side-tabs-add");
+            let (toggle, _) = rt
+                .presented("topbar-inspector-toggle")
+                .expect("topbar-inspector-toggle");
+            let caption_rect = [width - trailing, 0.0, trailing, band];
+
+            assert!(
+                tab_bar[1] >= band - 0.5,
+                "{platform:?} (trailing={trailing}, w={pane_w}): side-tabs-bar must sit below titlebar band {band}, got {tab_bar:?}"
+            );
+            assert!(
+                (tab_bar[2] - insp_pane[2]).abs() < 0.5,
+                "{platform:?}: docked side-tabs-bar should span full pane width: bar={tab_bar:?} pane={insp_pane:?}"
+            );
+            assert!(
+                !rects_overlap(add_btn, caption_rect) && !rects_overlap(add_btn, toggle),
+                "{platform:?}: `+` button {add_btn:?} must not intersect caption {caption_rect:?} or toggle {toggle:?}"
+            );
+            assert!(
+                toggle[0] + toggle[2] <= caption_rect[0] - 7.5,
+                "{platform:?}: inspector toggle {toggle:?} must clear caption {caption_rect:?}"
+            );
+            for tab_key in ["side-tab:files", "side-tab:context"] {
+                let (tab_rect, _) = rt.presented(tab_key).expect(tab_key);
+                assert!(
+                    tab_rect[1] >= band - 0.5 && !rects_overlap(tab_rect, caption_rect),
+                    "{platform:?}: {tab_key} {tab_rect:?} must stay below caption band"
+                );
+            }
+            click_key(&mut rt, "side-tabs-add");
+            assert!(
+                rt.state.shell_ui.side_tab_add_open,
+                "{platform:?}: clicking `+` must open the side-tab menu"
+            );
+        }
+
+        // macOS (leading traffic lights, trailing = 0) & Windows fullscreen (trailing = 0):
+        // the tab bar shares the titlebar row, and `+` leaves a clean gap before the pinned toggle.
+        for (platform, leading) in [
+            (DesktopPlatformOverride::MacOs, 76.0),
+            (DesktopPlatformOverride::Windows, 0.0),
+        ] {
+            let mut rt = make_side_tabs_rt(platform, leading, 0.0, 340.0);
+            let (insp_pane, _) = rt.presented("inspector-pane").expect("inspector-pane");
+            let (tab_bar, _) = rt.presented("side-tabs-bar").expect("side-tabs-bar");
+            let (add_btn, _) = rt.presented("side-tabs-add").expect("side-tabs-add");
+            let (toggle, _) = rt
+                .presented("topbar-inspector-toggle")
+                .expect("topbar-inspector-toggle");
+            let (title, _) = rt.presented("topbar-title").expect("topbar-title");
+            let (sb_toggle, _) = rt.presented("sidebar-toggle").expect("sidebar-toggle");
+
+            assert!(
+                sb_toggle[0] >= leading + super::TOOLBAR_EDGE_PAD - 0.5,
+                "{platform:?}: sidebar toggle {sb_toggle:?} must clear leading inset {leading}"
+            );
+            assert!(
+                tab_bar[1].abs() < 0.5,
+                "{platform:?}: side-tabs-bar should share titlebar when trailing=0, got {tab_bar:?}"
+            );
+            assert!(
+                add_btn[0] + add_btn[2] <= toggle[0] - (super::TRAILING_ACTION_GAP - 0.5),
+                "{platform:?}: `+` {add_btn:?} must leave a clean gap before pinned toggle {toggle:?}"
+            );
+            assert!(
+                title[0] + title[2] <= insp_pane[0] + 0.5,
+                "{platform:?}: title {title:?} must stop before inspector {insp_pane:?}"
+            );
+            click_key(&mut rt, "side-tabs-add");
+            assert!(
+                rt.state.shell_ui.side_tab_add_open,
+                "{platform:?}: clicks must pass through the anchored toolbar to `+`"
+            );
+            click_key(&mut rt, "side-tabs-add");
+            click_key(&mut rt, "topbar-inspector-toggle");
+            assert!(
+                !rt.state.context_sidebar.is_open(),
+                "{platform:?}: pinned inspector toggle must remain clickable over the tab bar"
+            );
+        }
+
+        // Inline Canvas brings its own maximize/close header buttons, so it always docks below
+        // the titlebar band on both macOS and Windows.
+        for (leading, trailing) in [(76.0, 0.0), (0.0, 138.0)] {
+            let mut s = AppState {
+                scene_mode: true,
+                ..Default::default()
+            };
+            s.onboarding.completed = true;
+            s.shell_ui.viewport_width = width;
+            s.desktop_settings.reduce_motion = true;
+            s.feature_flags.insert("canvas".into(), true);
+            s.dispatch(Action::Shell(ShellAction::OpenFilePreview(Box::new(
+                FilePreviewState {
+                    workspace_id: "ws-1".into(),
+                    path: "/tmp/ws-1/notes.md".into(),
+                    title: "notes.md".into(),
+                    content: Some("# Notes\n\nBody".into()),
+                    is_markdown: true,
+                    ..Default::default()
+                },
+            ))));
+            let mut rt = Runtime::new(s, shell_test_root, (width, 800.0), Env::new(true, 1.0));
+            let mut insets = rune::ChromeInsets::default();
+            insets.leading = leading;
+            insets.trailing = trailing;
+            insets.height = band;
+            rt.set_titlebar_inset(leading);
+            rt.set_chrome_insets(insets);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+
+            let (canvas_close, _) = rt.presented("canvas-close-btn").expect("canvas-close-btn");
+            let (toggle, _) = rt
+                .presented("topbar-inspector-toggle")
+                .expect("topbar-inspector-toggle");
+            assert!(
+                canvas_close[1] >= band - 0.5 && !rects_overlap(canvas_close, toggle),
+                "canvas close {canvas_close:?} must sit below titlebar {band} and clear toggle {toggle:?} (leading={leading}, trailing={trailing})"
+            );
+        }
     }
 }

@@ -107,7 +107,7 @@ impl ImageViewer {
         t: &ThemeTokens,
     ) -> Option<El> {
         if let Some(html) = &self.html {
-            return Some(html.overlay(s, k, t, cx.window_size()));
+            return Some(html.overlay(s, k, t, cx.window_size(), cx.chrome_insets()));
         }
         if let Some(chart) = &self.chart {
             return Some(chart.overlay(&s.chat_ui.charts, k, t, cx.window_size()));

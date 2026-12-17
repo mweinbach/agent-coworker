@@ -432,6 +432,7 @@ fn build_settings_frame(
     split
         .hide_sidebar_toggle()
         .titlebar_inset(leading_lights)
+        .trailing_inset(chrome.trailing)
         .sidebar_vibrancy(sidebar_vibrancy_alpha(s, t))
         .motion_tokens(s.motion_tokens())
         .spring(Spring::NONE)
@@ -593,6 +594,13 @@ fn build_workspace_split_frame(
     };
     layer.extend(canvas_overlays);
 
+    let chrome = cx.chrome_insets();
+    let leading_lights = chrome.leading.max(cx.titlebar_inset());
+    // Hoist the side-tabs rail into the top titlebar row only when nothing else claims the
+    // trailing titlebar (no Windows/Linux CSD/RTL caption buttons, and not Canvas which brings
+    // its own header controls).
+    let inspector_in_titlebar = !canvas_active && !right_is_overlay && chrome.trailing <= 0.0;
+
     // Back and forward live beside the sidebar toggle unless the sidebar is a drawer.
     let toolbar = top_bar::build_toolbar(
         s,
@@ -633,7 +641,13 @@ fn build_workspace_split_frame(
             canvas_content
                 .or_else(|| (!right_is_overlay).then(|| el().key("inspector-collapsed-empty")))
         } else if need_right_content {
-            Some(side_tabs::build_side_tabs_panel(s, k, t, layer))
+            Some(side_tabs::build_side_tabs_panel(
+                s,
+                k,
+                t,
+                inspector_in_titlebar,
+                layer,
+            ))
         } else if !right_is_overlay {
             Some(el().key("inspector-collapsed-empty"))
         } else {
@@ -643,8 +657,6 @@ fn build_workspace_split_frame(
     };
 
     let mut split = FullBleedSplit::new(primary_el).toolbar(toolbar);
-    let chrome = cx.chrome_insets();
-    let leading_lights = chrome.leading.max(cx.titlebar_inset());
     let right_drawer_top = if chrome.trailing > 0.0 || leading_lights > 0.0 {
         chrome
             .height
@@ -800,6 +812,8 @@ fn build_workspace_split_frame(
 
     split
         .titlebar_inset(leading_lights)
+        .trailing_inset(chrome.trailing)
+        .inspector_in_titlebar(inspector_in_titlebar)
         .sidebar_vibrancy(sidebar_vibrancy_alpha(s, t))
         .motion_tokens(motion)
         .spring(split_spring)

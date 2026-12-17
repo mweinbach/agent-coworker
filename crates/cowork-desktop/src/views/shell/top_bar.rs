@@ -63,9 +63,13 @@ impl ToolbarMode {
 
 fn append_caption_reserve(toolbar: ShellToolbar, chrome: rune::ChromeInsets) -> ShellToolbar {
     if chrome.trailing > 0.0 {
+        // `FullBleedSplit` drops outer trailing padding when `chrome.trailing > 0` so this spacer
+        // sits flush with the native caption buttons; `SPACE_XS` plus the toolbar's `4`pt row gap
+        // keeps `SPACE_SM` (`8`pt) of clearance beside them, matching secondary window headers.
         toolbar.trailing(
             el().key("topbar-caption-reserve")
                 .w(chrome.trailing)
+                .ml(layout::SPACE_XS)
                 .h(1.0)
                 .a11y_hidden(),
         )
@@ -529,9 +533,11 @@ pub fn build_toolbar(
 
     let trailing_actions = memo("topbar-trailing-actions", trailing_ver, || {
         // Keep the button inside a wrapper row so memo never overwrites its key.
+        let inspector_active = inspector_open || canvas_max;
         row().center_y().child(
             ToolbarButton::new(&shell::INSPECTOR, "Sidebar")
-                .toggled(inspector_open || canvas_max)
+                .muted(!inspector_active)
+                .toggled(inspector_active)
                 .help(if canvas_active {
                     if inspector_open || canvas_max {
                         "Hide canvas"

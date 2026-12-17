@@ -571,13 +571,22 @@ impl Expanded {
         }
     }
 
-    pub(super) fn overlay(&self, s: &AppState, k: &Kit, t: &ThemeTokens, (w, h): (f32, f32)) -> El {
+    pub(super) fn overlay(
+        &self,
+        s: &AppState,
+        k: &Kit,
+        t: &ThemeTokens,
+        (w, h): (f32, f32),
+        chrome: rune::ChromeInsets,
+    ) -> El {
         let side_inset = 20.0_f32;
-        let top_inset = if cfg!(target_os = "macos") {
-            38.0_f32
+        let chrome_top = if chrome.leading > 0.0 || chrome.trailing > 0.0 {
+            chrome.height.max(layout::SHELL_TOOLBAR_HEIGHT)
         } else {
-            20.0_f32
-        };
+            0.0
+        }
+        .max(chrome.top);
+        let top_inset = 20.0_f32.max(chrome_top);
         let bottom_inset = 20.0_f32;
         let header_h = 44.0_f32;
         let dialog_w = (w - side_inset * 2.0).clamp(320.0, 1320.0);

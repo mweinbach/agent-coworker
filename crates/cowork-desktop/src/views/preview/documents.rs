@@ -1533,7 +1533,7 @@ mod tests {
             let (k, t) = crate::theme::build_kit(cx.system_dark(), false, false);
             let mut layer = Vec::new();
             let panel =
-                crate::views::shell::side_tabs::build_side_tabs_panel(s, &k, &t, &mut layer);
+                crate::views::shell::side_tabs::build_side_tabs_panel(s, &k, &t, false, &mut layer);
             let pane_w = if s.shell_ui.preview_maximized {
                 900.0
             } else {

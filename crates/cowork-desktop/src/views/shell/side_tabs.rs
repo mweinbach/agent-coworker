@@ -296,7 +296,17 @@ pub fn effective_side_tabs(s: &AppState) -> (Vec<SideTab>, Option<SideTab>) {
 }
 
 /// Builds the unified right-side tabbed panel (OpenCode-style tab strip + active tab body).
-pub fn build_side_tabs_panel(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) -> El {
+///
+/// Pass `in_titlebar = true` only when the panel is hoisted into the window's top titlebar band
+/// with no trailing OS window controls (e.g. macOS or Linux server-side decorations); otherwise
+/// the tab strip renders below the titlebar with the full pane width.
+pub fn build_side_tabs_panel(
+    s: &AppState,
+    k: &Kit,
+    t: &ThemeTokens,
+    in_titlebar: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let (tabs, active_opt) = effective_side_tabs(s);
     let active = active_opt.unwrap_or(SideTab::Files);
 
@@ -448,8 +458,14 @@ pub fn build_side_tabs_panel(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut
         .child(tab_strip);
 
     let is_overlay = super::state::right_rail_uses_overlay(s);
-    // Reserve space on the trailing edge for the permanently pinned window sidebar toggle.
-    let trailing_pad = if is_overlay { 8.0 } else { 40.0 };
+    let in_titlebar = in_titlebar && !is_overlay;
+    // Reserve space on the trailing edge for the pinned top-right sidebar toggle when this tab
+    // bar sits inside the window's titlebar band; otherwise give tabs the full pane width.
+    let trailing_pad = if in_titlebar {
+        super::split_frame::INSPECTOR_TITLEBAR_TRAILING_PAD
+    } else {
+        layout::SPACE_SM
+    };
     let mut tab_bar = row()
         .key("side-tabs-bar")
         .w_full()
@@ -458,10 +474,12 @@ pub fn build_side_tabs_panel(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut
         .pr(trailing_pad)
         .gap(4.0)
         .center_y()
-        .window_drag()
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border_muted)
         .child(tab_scroll)
         .child(add_btn);
+    if in_titlebar {
+        tab_bar = tab_bar.window_drag();
+    }
 
     if is_overlay {
         let collapse_btn = ToolbarButton::new(&shell::INSPECTOR, "Close sidebar")

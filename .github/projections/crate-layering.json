@@ -1,0 +1,15 @@
+{
+  "id": "crate-layering",
+  "title": "Rust crate layering",
+  "description": "The workspace's internal crates (crates/*) and the acyclic layering of their dependencies, from the applications at the top down to cowork-protocol.",
+  "extractor": {
+    "sources": [".github/projections/crate-layering/extract.mjs"],
+    "access": "files",
+    "command": ["node", ".github/projections/crate-layering/extract.mjs"]
+  },
+  "execution": {
+    "determinism": "pure"
+  },
+  "relevance": ["Cargo.toml", "crates/*/Cargo.toml", "crates/*/src/main.rs", "crates/*/src/lib.rs"],
+  "renderer": "dag"
+}

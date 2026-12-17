@@ -1,0 +1,72 @@
+format: projections.rule-tests
+version: 0
+cases:
+  - name: the layering as it stands passes every rule
+    extraction:
+      protocolVersion: 0
+      schema: graph/v0
+      entities:
+        - {id: crate:cowork-protocol, kind: library, label: cowork-protocol, data: {name: cowork-protocol, path: crates/cowork-protocol}}
+        - {id: crate:cowork-config, kind: library, label: cowork-config, data: {name: cowork-config, path: crates/cowork-config}}
+        - {id: crate:cowork-harness, kind: library, label: cowork-harness, data: {name: cowork-harness, path: crates/cowork-harness}}
+        - {id: crate:cowork-server, kind: application, label: cowork-server, data: {name: cowork-server, path: crates/cowork-server}}
+        - {id: crate:cowork-desktop, kind: application, label: cowork-desktop, data: {name: cowork-desktop, path: crates/cowork-desktop}}
+      relationships:
+        - {id: depends-on:cowork-config->cowork-protocol, kind: depends-on, from: crate:cowork-config, to: crate:cowork-protocol}
+        - {id: depends-on:cowork-harness->cowork-config, kind: depends-on, from: crate:cowork-harness, to: crate:cowork-config}
+        - {id: depends-on:cowork-server->cowork-harness, kind: depends-on, from: crate:cowork-server, to: crate:cowork-harness}
+        - {id: depends-on:cowork-desktop->cowork-config, kind: depends-on, from: crate:cowork-desktop, to: crate:cowork-config}
+        - {id: depends-on:cowork-desktop->cowork-protocol, kind: depends-on, from: crate:cowork-desktop, to: crate:cowork-protocol}
+        - {id: dev-depends-on:cowork-desktop->cowork-server, kind: dev-depends-on, from: crate:cowork-desktop, to: crate:cowork-server}
+    expect:
+      crates-form-no-cycles: {outcome: pass}
+      protocol-is-the-foundation: {outcome: pass}
+      desktop-talks-over-json-rpc: {outcome: pass}
+  - name: config and storage depending on each other form a cycle
+    rules: [crates-form-no-cycles]
+    extraction:
+      protocolVersion: 0
+      schema: graph/v0
+      entities:
+        - {id: crate:cowork-config, kind: library, label: cowork-config, data: {name: cowork-config, path: crates/cowork-config}}
+        - {id: crate:cowork-storage, kind: library, label: cowork-storage, data: {name: cowork-storage, path: crates/cowork-storage}}
+      relationships:
+        - {id: depends-on:cowork-storage->cowork-config, kind: depends-on, from: crate:cowork-storage, to: crate:cowork-config}
+        - {id: depends-on:cowork-config->cowork-storage, kind: depends-on, from: crate:cowork-config, to: crate:cowork-storage}
+    expect:
+      crates-form-no-cycles:
+        outcome: violation
+        violations:
+          - members: [crate:cowork-config, crate:cowork-storage]
+  - name: the protocol depending on config breaks the foundation
+    rules: [protocol-is-the-foundation]
+    extraction:
+      protocolVersion: 0
+      schema: graph/v0
+      entities:
+        - {id: crate:cowork-protocol, kind: library, label: cowork-protocol, data: {name: cowork-protocol, path: crates/cowork-protocol}}
+        - {id: crate:cowork-config, kind: library, label: cowork-config, data: {name: cowork-config, path: crates/cowork-config}}
+      relationships:
+        - {id: depends-on:cowork-protocol->cowork-config, kind: depends-on, from: crate:cowork-protocol, to: crate:cowork-config}
+    expect:
+      protocol-is-the-foundation:
+        outcome: violation
+        violations:
+          - {from: crate:cowork-protocol, to: crate:cowork-config}
+  - name: the desktop linking tools through visualization talks around JSON-RPC
+    rules: [desktop-talks-over-json-rpc]
+    extraction:
+      protocolVersion: 0
+      schema: graph/v0
+      entities:
+        - {id: crate:cowork-desktop, kind: application, label: cowork-desktop, data: {name: cowork-desktop, path: crates/cowork-desktop}}
+        - {id: crate:cowork-visualization, kind: library, label: cowork-visualization, data: {name: cowork-visualization, path: crates/cowork-visualization}}
+        - {id: crate:cowork-tools, kind: library, label: cowork-tools, data: {name: cowork-tools, path: crates/cowork-tools}}
+      relationships:
+        - {id: depends-on:cowork-desktop->cowork-visualization, kind: depends-on, from: crate:cowork-desktop, to: crate:cowork-visualization}
+        - {id: depends-on:cowork-visualization->cowork-tools, kind: depends-on, from: crate:cowork-visualization, to: crate:cowork-tools}
+    expect:
+      desktop-talks-over-json-rpc:
+        outcome: violation
+        violations:
+          - {from: crate:cowork-desktop, to: crate:cowork-tools}

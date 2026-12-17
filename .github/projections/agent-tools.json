@@ -1,0 +1,16 @@
+{
+  "id": "agent-tools",
+  "title": "Agent tool gating",
+  "description": "The built-in tools create_builtin_tools hands an agent session, and the role, session, sandbox and config conditions that gate each one.",
+  "extractor": {
+    "sources": [".github/projections/agent-tools/extract.mjs"],
+    "access": "files",
+    "command": ["node", ".github/projections/agent-tools/extract.mjs"]
+  },
+  "execution": {
+    "determinism": "pure",
+    "scope": ["crates/cowork-tools/src"]
+  },
+  "relevance": ["crates/cowork-tools/src/**/*.rs"],
+  "renderer": "dag"
+}

@@ -1,0 +1,13 @@
+{
+  "format": "projections.renderer",
+  "version": 0,
+  "name": "jsonrpc-protocol",
+  "title": "JSON-RPC protocol",
+  "handles": [],
+  "comparisonModes": [
+    "diff",
+    "side-by-side",
+    "animated",
+    "swipe"
+  ]
+}

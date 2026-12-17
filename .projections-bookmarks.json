@@ -1,0 +1,69 @@
+{
+  "format": "projections.bookmarks",
+  "version": 0,
+  "bookmarks": [
+    {
+      "id": "github-actions-jobs-ci-9412afb5",
+      "title": "fix(desktop): keep a cleared Quick Chat shortcut cleared",
+      "projectionId": "github-actions-jobs-ci",
+      "before": "282df2d51a1a7300e024c6fa4424ca1029eff25b",
+      "after": "9412afb54de310e1249d241bca80fe1666cc391e"
+    },
+    {
+      "id": "github-actions-jobs-ci-711cd3de",
+      "title": "Restore Rune desktop workflows, document previews and mobile pairing",
+      "projectionId": "github-actions-jobs-ci",
+      "before": "a99e7c48108b4b25c8a61ab4136f4dd8c425c3e2",
+      "after": "711cd3dee383f4b83da2e17b0c35e7dc05a66186"
+    },
+    {
+      "id": "github-actions-jobs-ci-8701d690",
+      "title": "feat(desktop): retire Electron and web renderer in favor of native Rune",
+      "projectionId": "github-actions-jobs-ci",
+      "before": "f88f3397fcfdff23748f5d60ccd1fe966d948c31",
+      "after": "8701d6900aeabdd8cc32db2ba7056c792ca88269"
+    },
+    {
+      "id": "github-actions-jobs-desktop-rune-release-fe770a9c",
+      "title": "feat(release): add bridge release assembly, non-publishing native upgrade CI, and promotion gates",
+      "projectionId": "github-actions-jobs-desktop-rune-release",
+      "before": "67f09e39c57d59b5a373c5a532c13163c7864dbb",
+      "after": "fe770a9c0b178e7db8c91e25261b8c8388646bc2"
+    },
+    {
+      "id": "github-actions-jobs-desktop-rune-release-9412afb5",
+      "title": "fix(desktop): keep a cleared Quick Chat shortcut cleared",
+      "projectionId": "github-actions-jobs-desktop-rune-release",
+      "before": "282df2d51a1a7300e024c6fa4424ca1029eff25b",
+      "after": "9412afb54de310e1249d241bca80fe1666cc391e"
+    },
+    {
+      "id": "github-actions-jobs-desktop-rune-release-251ce715",
+      "title": "fix(ci): install Linux desktop linking and software Vulkan deps for cowork-desktop tests",
+      "projectionId": "github-actions-jobs-desktop-rune-release",
+      "before": "d7f650af315be1836257b11563142c6a1e2ee8ea",
+      "after": "251ce715993f406e836ea01e1ed2a6789b1aa572"
+    },
+    {
+      "id": "workspace-dependencies-8701d690",
+      "title": "feat(desktop): retire Electron and web renderer in favor of native Rune",
+      "projectionId": "workspace-dependencies",
+      "before": "f88f3397fcfdff23748f5d60ccd1fe966d948c31",
+      "after": "8701d6900aeabdd8cc32db2ba7056c792ca88269"
+    },
+    {
+      "id": "workspace-dependencies-9412afb5",
+      "title": "fix(desktop): keep a cleared Quick Chat shortcut cleared",
+      "projectionId": "workspace-dependencies",
+      "before": "282df2d51a1a7300e024c6fa4424ca1029eff25b",
+      "after": "9412afb54de310e1249d241bca80fe1666cc391e"
+    },
+    {
+      "id": "workspace-dependencies-711cd3de",
+      "title": "Restore Rune desktop workflows, document previews and mobile pairing",
+      "projectionId": "workspace-dependencies",
+      "before": "a99e7c48108b4b25c8a61ab4136f4dd8c425c3e2",
+      "after": "711cd3dee383f4b83da2e17b0c35e7dc05a66186"
+    }
+  ]
+}

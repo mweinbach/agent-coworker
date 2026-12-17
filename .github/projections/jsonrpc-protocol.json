@@ -1,0 +1,23 @@
+{
+  "id": "jsonrpc-protocol",
+  "title": "JSON-RPC protocol",
+  "description": "Every method of the cowork-server JSON-RPC-lite wire protocol by namespace: client requests, server notifications and server-initiated requests, with their params and result shapes.",
+  "extractor": {
+    "sources": [".github/projections/jsonrpc-protocol/extract.mjs"],
+    "access": "files",
+    "command": ["node", ".github/projections/jsonrpc-protocol/extract.mjs"]
+  },
+  "execution": {
+    "determinism": "pure",
+    "scope": ["crates/cowork-protocol/src/ws_jsonrpc_schema.json"]
+  },
+  "relevance": ["crates/cowork-protocol/src/ws_jsonrpc_schema.json"],
+  "renderer": {
+    "sources": [
+      ".github/projections/jsonrpc-protocol/renderer/src",
+      ".github/projections/jsonrpc-protocol/renderer/package.json",
+      ".github/projections/jsonrpc-protocol/renderer/vite.config.ts"
+    ],
+    "bundle": ".github/projections/jsonrpc-protocol/renderer/dist"
+  }
+}

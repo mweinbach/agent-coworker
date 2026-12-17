@@ -1,0 +1,19 @@
+node_modules/
+test-results/
+playwright-report/
+# dist/ is the bundle viewers load: commit it, even where the repository ignores dist/.
+!dist/
+# The package's own files, sources included (the definition declares src/ and package.json, and projections read
+# them from Git): commit them, even where the repository ignores such files.
+!/package.json
+!/tsconfig.json
+!/vite.config.ts
+!/playwright.config.ts
+!/scenarios.json
+!/src/
+!/src/**
+!/browser/
+!/browser/**
+# A copy of @githubnext/projections-sdk's tarball, which package.json installs: commit it.
+!/vendor/
+!/vendor/**

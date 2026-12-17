@@ -1,0 +1,30 @@
+{
+  "name": "jsonrpc-protocol-renderer",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Renderer for the jsonrpc-protocol projection",
+  "projections": {
+    "renderer": "dist"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "watch": "vite build --watch",
+    "workbench": "projections-renderer-workbench --fixtures scenarios.json --renderer .",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && playwright test"
+  },
+  "dependencies": {
+    "@githubnext/projections-sdk": "https://github.com/githubnext/projections/releases/download/v0.4.0/githubnext-projections-sdk-0.4.0.tgz",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.55.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.1.0"
+  }
+}

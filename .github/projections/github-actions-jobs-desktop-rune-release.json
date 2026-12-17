@@ -1,0 +1,13 @@
+{
+  "id": "github-actions-jobs-desktop-rune-release",
+  "title": "GitHub Actions jobs: desktop-rune-release.yml",
+  "extractor": "github-actions-jobs",
+  "renderer": "github-actions",
+  "inputs": {
+    "workflowPath": ".github/workflows/desktop-rune-release.yml"
+  },
+  "presentation": {
+    "versionAttributes": ["ref", "uses", "container", "image", "action"]
+  },
+  "relevance": [".github/workflows/desktop-rune-release.yml"]
+}

@@ -1,0 +1,34 @@
+format: projections.rules
+version: 0
+selectors:
+  entities:
+    workspace-crates: {description: Every crate under crates/., path: 'crates/*'}
+    protocol: {description: The JSON-RPC wire protocol crate every layer shares., name: cowork-protocol}
+    desktop: {description: The native Rune desktop app., name: cowork-desktop}
+    product-logic:
+      description: The harness, the server and the crates that carry product logic behind them.
+      name: [cowork-harness, cowork-server, cowork-tools, cowork-providers, cowork-inference, cowork-storage, cowork-mcp, cowork-env, cowork-sandbox, cowork-js-vm]
+  relationships:
+    linked: {description: Normal and build dependencies; dev-dependencies only link tests., kind: [depends-on, build-depends-on]}
+rules:
+  - id: crates-form-no-cycles
+    description: The workspace's internal crates keep the strict acyclic layering Cargo.toml promises.
+    enforcement: required
+    no-cycles:
+      select: {from: workspace-crates, to: workspace-crates}
+  - id: protocol-is-the-foundation
+    description: cowork-protocol depends on no other workspace crate, so every layer, and every client, can share it.
+    enforcement: required
+    never:
+      select: {from: protocol, to: workspace-crates}
+      reach: direct
+  - id: desktop-talks-over-json-rpc
+    description: The desktop app reaches product logic only over JSON-RPC, never by linking the harness, the server or the crates behind them.
+    enforcement: required
+    never:
+      select: {from: desktop, to: product-logic, via: linked}
+      reach: transitive
+      message: >-
+        prose.code(from.label) + ' links ' + prose.code(to.label) + ' through '
+        + path.map(entity, prose.code(entity.label)).join(' → ')
+        + ': talk to it over JSON-RPC (cowork-protocol) instead (desktop-talks-over-json-rpc).'

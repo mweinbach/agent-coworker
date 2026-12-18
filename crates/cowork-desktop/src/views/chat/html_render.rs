@@ -1,5 +1,5 @@
 //! Inline and fullscreen HTML render frames backed by Rune's [`NativeView`] (`WKWebView` on
-//! macOS, with an Open-in-browser fallback on other platforms).
+//! macOS, `WebView2` on Windows, with an Open-in-browser fallback on other platforms).
 //!
 //! Each render is loaded from `cowork-server`'s `GET /cowork/html-render/<attachmentId>` endpoint
 //! inside a tiny wrapper page's `<iframe sandbox="allow-scripts allow-forms">` (never
@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
-#[cfg(cowork_has_wkwebview)]
+#[cfg(cowork_has_webview)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, atomic::AtomicBool};
 
@@ -23,7 +23,7 @@ use rune::{Color, El, Key, KeyEvent, NativeView, Tx, Waker, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, image_zoom,
 };
-#[cfg(cowork_has_wkwebview)]
+#[cfg(cowork_has_webview)]
 use serde_json::Value;
 use serde_json::json;
 use std::sync::Mutex;
@@ -35,7 +35,7 @@ use crate::views::base;
 
 use super::markdown::is_allowed_external_url;
 
-#[cfg(cowork_has_wkwebview)]
+#[cfg(cowork_has_webview)]
 const MAX_MOUNTED_VIEWS: usize = 20;
 const MAX_CACHED_HEIGHTS: usize = 200;
 const CHAT_COLUMN_WIDTH: f32 = 768.0;
@@ -59,7 +59,7 @@ pub(crate) enum HtmlRenderAction {
     CloseFullscreen,
 }
 
-#[cfg_attr(not(cowork_has_wkwebview), allow(dead_code))]
+#[cfg_attr(not(cowork_has_webview), allow(dead_code))]
 #[derive(Debug, Clone)]
 enum BridgeEvent {
     Loaded,
@@ -100,7 +100,7 @@ impl EventInbox {
         }
     }
 
-    #[cfg(cowork_has_wkwebview)]
+    #[cfg(cowork_has_webview)]
     fn push(&self, entry_key: String, ev: BridgeEvent) {
         if let Ok(mut q) = self.queue.lock() {
             q.push((entry_key, ev));
@@ -122,6 +122,42 @@ impl EventInbox {
             .lock()
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default()
+    }
+}
+
+#[cfg(cowork_has_webview)]
+fn parse_bridge_value(val: &Value) -> Option<BridgeEvent> {
+    let kind = val.get("type").and_then(Value::as_str)?;
+    match kind {
+        "loaded" => Some(BridgeEvent::Loaded),
+        "error" => Some(BridgeEvent::Error),
+        "size" => {
+            let h = val.get("height").and_then(Value::as_f64)?;
+            (h.is_finite() && h > 0.0).then_some(BridgeEvent::Size(h as f32))
+        }
+        "openLink" => {
+            let url = val.get("url").and_then(Value::as_str)?;
+            Some(BridgeEvent::OpenLink(url.to_owned()))
+        }
+        "openImage" => {
+            let src = val.get("src").and_then(Value::as_str)?;
+            let alt = val
+                .get("alt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            Some(BridgeEvent::OpenImage {
+                src: src.to_owned(),
+                alt,
+            })
+        }
+        "expand" => Some(BridgeEvent::Expand),
+        "zoom" => {
+            let delta = val.get("delta").and_then(Value::as_i64).unwrap_or(0) as i32;
+            Some(BridgeEvent::Zoom(delta))
+        }
+        "escape" => Some(BridgeEvent::Escape),
+        _ => None,
     }
 }
 
@@ -186,48 +222,8 @@ mod macos {
         let Ok(val) = serde_json::from_str::<Value>(raw) else {
             return;
         };
-        let Some(kind) = val.get("type").and_then(Value::as_str) else {
+        let Some(ev) = parse_bridge_value(&val) else {
             return;
-        };
-        let ev = match kind {
-            "loaded" => BridgeEvent::Loaded,
-            "error" => BridgeEvent::Error,
-            "size" => {
-                let Some(h) = val.get("height").and_then(Value::as_f64) else {
-                    return;
-                };
-                if !h.is_finite() || h <= 0.0 {
-                    return;
-                }
-                BridgeEvent::Size(h as f32)
-            }
-            "openLink" => {
-                let Some(url) = val.get("url").and_then(Value::as_str) else {
-                    return;
-                };
-                BridgeEvent::OpenLink(url.to_owned())
-            }
-            "openImage" => {
-                let Some(src) = val.get("src").and_then(Value::as_str) else {
-                    return;
-                };
-                let alt = val
-                    .get("alt")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                BridgeEvent::OpenImage {
-                    src: src.to_owned(),
-                    alt,
-                }
-            }
-            "expand" => BridgeEvent::Expand,
-            "zoom" => {
-                let delta = val.get("delta").and_then(Value::as_i64).unwrap_or(0) as i32;
-                BridgeEvent::Zoom(delta)
-            }
-            "escape" => BridgeEvent::Escape,
-            _ => return,
         };
         ctx.inbox.push(ctx.entry_key.clone(), ev);
     }
@@ -326,13 +322,19 @@ mod macos {
     }
 }
 
-#[cfg(not(cowork_has_wkwebview))]
+#[cfg(target_os = "windows")]
+mod windows;
+
+#[cfg(not(cowork_has_webview))]
 struct PlatformWebView;
 
 #[cfg(cowork_has_wkwebview)]
 use macos::PlatformWebView;
 
-#[cfg_attr(not(cowork_has_wkwebview), allow(dead_code))]
+#[cfg(target_os = "windows")]
+use windows::PlatformWebView;
+
+#[cfg_attr(not(cowork_has_webview), allow(dead_code))]
 struct FrameEntry {
     slot: NativeView,
     native: Option<PlatformWebView>,
@@ -345,6 +347,7 @@ struct FrameEntry {
     content_height: Option<f32>,
     loaded: bool,
     failed: bool,
+    unavailable: bool,
     last_used: u64,
 }
 
@@ -353,8 +356,9 @@ struct Store {
     entries: HashMap<String, FrameEntry>,
     measured_heights: VecDeque<(String, f32)>,
     fullscreen_height: Option<f32>,
+    fullscreen_failed: bool,
     fullscreen_follower: HeightFollower,
-    #[cfg(cowork_has_wkwebview)]
+    #[cfg(cowork_has_webview)]
     clock: u64,
 }
 
@@ -380,7 +384,7 @@ impl Store {
             .push_front((attachment_id.to_owned(), height));
     }
 
-    #[cfg(cowork_has_wkwebview)]
+    #[cfg(cowork_has_webview)]
     fn evict_if_needed(&mut self, keep_key: &str) {
         while self.entries.len() > MAX_MOUNTED_VIEWS {
             let victim = self
@@ -433,6 +437,13 @@ impl HtmlRenders {
         for (key, ev) in events {
             match ev {
                 BridgeEvent::Loaded => {
+                    if key == FULLSCREEN_KEY {
+                        if store.fullscreen_failed {
+                            store.fullscreen_failed = false;
+                            changed = true;
+                        }
+                        continue;
+                    }
                     if let Some(entry) = store.entries.get_mut(&key)
                         && (!entry.loaded || entry.failed)
                     {
@@ -442,10 +453,18 @@ impl HtmlRenders {
                     }
                 }
                 BridgeEvent::Error => {
+                    if key == FULLSCREEN_KEY {
+                        if !store.fullscreen_failed {
+                            store.fullscreen_failed = true;
+                            changed = true;
+                        }
+                        continue;
+                    }
                     if let Some(entry) = store.entries.get_mut(&key)
                         && !entry.failed
                     {
                         entry.failed = true;
+                        entry.native = None;
                         changed = true;
                     }
                 }
@@ -532,6 +551,7 @@ impl HtmlRenders {
             .and_then(|e| e.content_height)
             .or_else(|| store.cached_height(attachment_id));
         store.fullscreen_height = initial;
+        store.fullscreen_failed = false;
         store.fullscreen_follower = HeightFollower::default();
         if let Some(h) = initial {
             store.fullscreen_follower.record(h, 0.0);
@@ -547,16 +567,18 @@ pub(super) struct Expanded {
     title: String,
     workspace_id: Option<String>,
     zoom: i32,
-    #[cfg_attr(not(cowork_has_wkwebview), allow(dead_code))]
+    #[cfg_attr(not(cowork_has_webview), allow(dead_code))]
     slot: NativeView,
-    #[cfg_attr(not(cowork_has_wkwebview), allow(dead_code))]
+    #[cfg_attr(not(cowork_has_webview), allow(dead_code))]
     native: RefCell<Option<PlatformWebView>>,
-    #[cfg_attr(not(cowork_has_wkwebview), allow(dead_code))]
+    #[cfg_attr(not(cowork_has_webview), allow(dead_code))]
     loaded_route: RefCell<String>,
-    #[cfg_attr(not(cowork_has_wkwebview), allow(dead_code))]
+    #[cfg_attr(not(cowork_has_webview), allow(dead_code))]
     theme_sig: Cell<u64>,
-    #[cfg_attr(not(cowork_has_wkwebview), allow(dead_code))]
+    #[cfg_attr(not(cowork_has_webview), allow(dead_code))]
     applied_zoom: Cell<i32>,
+    #[cfg_attr(not(cowork_has_webview), allow(dead_code))]
+    unavailable: Cell<bool>,
 }
 
 impl Expanded {
@@ -579,6 +601,7 @@ impl Expanded {
             loaded_route: RefCell::new(String::new()),
             theme_sig: Cell::new(0),
             applied_zoom: Cell::new(100),
+            unavailable: Cell::new(false),
         }
     }
 
@@ -626,9 +649,9 @@ impl Expanded {
                     true,
                 );
                 open_url_for_header = Some(open_url.clone());
-                #[cfg(cowork_has_wkwebview)]
+                #[cfg(cowork_has_webview)]
                 {
-                    self.sync_native(
+                    let failed = self.sync_native(
                         s,
                         &iframe_url,
                         &format!("{base_url}/"),
@@ -637,17 +660,35 @@ impl Expanded {
                         &theme_json,
                         theme_sig,
                     );
-                    el().key(format!("html-fullscreen:{}", self.key))
-                        .w_full()
-                        .h(body_h)
-                        .radius(layout::RADIUS_XL)
-                        .clip_rounded(layout::RADIUS_XL)
-                        .fill(t.panel_bg)
-                        .native_view(&self.slot)
-                        .role("region")
-                        .label(self.title.clone())
+                    if self.unavailable.get() {
+                        col()
+                            .w_full()
+                            .padding(layout::SPACE_LG)
+                            .child(fallback_card(k, t, &self.title, Some(&open_url)))
+                    } else if failed {
+                        col()
+                            .w_full()
+                            .padding(layout::SPACE_LG)
+                            .child(fallback_card_with_note(
+                                k,
+                                t,
+                                &self.title,
+                                &format!("Unable to load \"{}\".", self.title),
+                                Some(&open_url),
+                            ))
+                    } else {
+                        el().key(format!("html-fullscreen:{}", self.key))
+                            .w_full()
+                            .h(body_h)
+                            .radius(layout::RADIUS_XL)
+                            .clip_rounded(layout::RADIUS_XL)
+                            .fill(t.panel_bg)
+                            .native_view(&self.slot)
+                            .role("region")
+                            .label(self.title.clone())
+                    }
                 }
-                #[cfg(not(cowork_has_wkwebview))]
+                #[cfg(not(cowork_has_webview))]
                 {
                     let _ = (body_h, iframe_url, route_key, bg_css, theme_sig);
                     col()
@@ -783,7 +824,7 @@ impl Expanded {
             .instant_changes()
     }
 
-    #[cfg(cowork_has_wkwebview)]
+    #[cfg(cowork_has_webview)]
     #[allow(clippy::too_many_arguments)]
     fn sync_native(
         &self,
@@ -794,14 +835,26 @@ impl Expanded {
         bg_css: &str,
         theme_json: &str,
         theme_sig: u64,
-    ) {
+    ) -> bool {
         s.chat_ui.html_renders.inbox.set_notify(
             s.services.waker.as_ref(),
             s.services.async_render_dirty.as_ref(),
         );
+        let route_changed = *self.loaded_route.borrow() != route_key;
+        let failed = {
+            let mut store = s.chat_ui.html_renders.store.borrow_mut();
+            if route_changed {
+                store.fullscreen_failed = false;
+            }
+            store.fullscreen_failed
+        };
         let mut guard = self.native.borrow_mut();
+        if failed {
+            *guard = None;
+            return true;
+        }
         if let Some(view) = guard.as_ref() {
-            if *self.loaded_route.borrow() != route_key {
+            if route_changed {
                 view.set_url(iframe_url, base_url);
                 *self.loaded_route.borrow_mut() = route_key.to_owned();
                 self.theme_sig.set(theme_sig);
@@ -816,7 +869,10 @@ impl Expanded {
                     self.applied_zoom.set(self.zoom);
                 }
             }
-            return;
+            return false;
+        }
+        if self.unavailable.get() {
+            return false;
         }
         if let Some(created) = PlatformWebView::create(
             &self.slot,
@@ -835,7 +891,10 @@ impl Expanded {
             *self.loaded_route.borrow_mut() = route_key.to_owned();
             self.theme_sig.set(theme_sig);
             self.applied_zoom.set(self.zoom);
+        } else {
+            self.unavailable.set(true);
         }
+        false
     }
 }
 
@@ -1048,7 +1107,7 @@ pub(super) fn inline_view(
         false,
     );
 
-    #[cfg(not(cowork_has_wkwebview))]
+    #[cfg(not(cowork_has_webview))]
     {
         let _ = (iframe_url, route_key, bg_css, theme_sig, k);
         wrapper.child(
@@ -1058,13 +1117,13 @@ pub(super) fn inline_view(
         )
     }
 
-    #[cfg(cowork_has_wkwebview)]
+    #[cfg(cowork_has_webview)]
     {
         s.chat_ui.html_renders.inbox.set_notify(
             s.services.waker.as_ref(),
             s.services.async_render_dirty.as_ref(),
         );
-        let (slot, failed) = {
+        let (slot, failed, unavailable) = {
             let mut store = s.chat_ui.html_renders.store.borrow_mut();
             store.clock = store.clock.wrapping_add(1);
             let tick = store.clock;
@@ -1086,22 +1145,29 @@ pub(super) fn inline_view(
                     content_height: cached_before,
                     loaded: false,
                     failed: false,
+                    unavailable: false,
                     last_used: tick,
                 }
             });
             entry.last_used = tick;
+            if entry.route_key != route_key {
+                entry.failed = false;
+                entry.loaded = false;
+            }
             if let Some(view) = entry.native.as_ref() {
                 if entry.route_key != route_key {
                     view.set_url(&iframe_url, &format!("{base_url}/"));
                     entry.route_key = route_key.clone();
                     entry.theme_sig = theme_sig;
-                    entry.loaded = false;
-                    entry.failed = false;
                 } else if entry.theme_sig != theme_sig {
                     view.set_theme(&theme_json, &bg_css);
                     entry.theme_sig = theme_sig;
                 }
-            } else {
+            } else if !entry.failed && !entry.unavailable {
+                #[cfg(target_os = "windows")]
+                let inline_radius = layout::RADIUS_MD as f64;
+                #[cfg(not(target_os = "windows"))]
+                let inline_radius = 0.0;
                 entry.native = PlatformWebView::create(
                     &entry.slot,
                     &iframe_url,
@@ -1111,17 +1177,28 @@ pub(super) fn inline_view(
                     &theme_json,
                     true,
                     1.0,
-                    0.0,
+                    inline_radius,
                     entry_key.clone(),
                     Arc::clone(&s.chat_ui.html_renders.inbox),
                 );
+                if entry.native.is_none() {
+                    entry.unavailable = true;
+                }
                 entry.route_key = route_key.clone();
                 entry.theme_sig = theme_sig;
             }
-            let out = (entry.slot.clone(), entry.failed);
+            let out = (entry.slot.clone(), entry.failed, entry.unavailable);
             store.evict_if_needed(&entry_key);
             out
         };
+
+        if unavailable {
+            return wrapper.child(
+                fallback_card(k, t, &reference.title, Some(&open_url))
+                    .w_full()
+                    .max_w(col_width),
+            );
+        }
 
         if failed {
             return wrapper.child(
@@ -1137,21 +1214,24 @@ pub(super) fn inline_view(
             );
         }
 
-        let _ = (k, &open_url);
-        wrapper.child(
-            el().key(format!("html-frame:{entry_key}"))
-                .w_full()
-                .max_w(col_width)
-                .h(height)
-                .radius(layout::RADIUS_MD)
-                .clip_rounded(layout::RADIUS_MD)
-                .fill(t.panel_bg)
-                .native_view(&slot)
-                .role("region")
-                .label(reference.title.clone())
-                .transition(rune::Transition::none())
-                .instant_changes(),
-        )
+        // On Windows, apply inline rounded corners inside the wrapper CSS so Rune does not attach
+        // a complex GDI `CreateRoundRectRgn` to the scrolling WebView2 container `HWND`.
+        let frame = el()
+            .key(format!("html-frame:{entry_key}"))
+            .w_full()
+            .max_w(col_width)
+            .h(height)
+            .fill(t.panel_bg)
+            .native_view(&slot)
+            .role("region")
+            .label(reference.title.clone())
+            .transition(rune::Transition::none())
+            .instant_changes();
+        #[cfg(not(target_os = "windows"))]
+        let frame = frame
+            .radius(layout::RADIUS_MD)
+            .clip_rounded(layout::RADIUS_MD);
+        wrapper.child(frame)
     }
 }
 
@@ -1166,15 +1246,12 @@ fn unavailable_card(t: &ThemeTokens, message: &str) -> El {
     )
 }
 
-#[allow(dead_code)]
 fn fallback_card(k: &Kit, t: &ThemeTokens, title: &str, open_url: Option<&str>) -> El {
-    fallback_card_with_note(
-        k,
-        t,
-        title,
-        "Interactive HTML renders open in your browser on this platform.",
-        open_url,
-    )
+    #[cfg(target_os = "windows")]
+    let note = "Install Microsoft Edge WebView2 Runtime to view interactive HTML renders here, or open in your browser.";
+    #[cfg(not(target_os = "windows"))]
+    let note = "Interactive HTML renders open in your browser on this platform.";
+    fallback_card_with_note(k, t, title, note, open_url)
 }
 
 fn fallback_card_with_note(
@@ -1480,5 +1557,41 @@ mod tests {
         );
         assert!(decode_data_image_uri("data:text/html;base64,PGgxPg==").is_none());
         assert!(decode_data_image_uri("https://example.com/a.png").is_none());
+    }
+
+    #[cfg(cowork_has_webview)]
+    #[test]
+    fn parses_bridge_events_and_rejects_invalid_heights() {
+        assert!(matches!(
+            parse_bridge_value(&json!({"type": "loaded"})),
+            Some(BridgeEvent::Loaded)
+        ));
+        assert!(matches!(
+            parse_bridge_value(&json!({"type": "size", "height": 420.5})),
+            Some(BridgeEvent::Size(h)) if (h - 420.5).abs() < 0.01
+        ));
+        assert!(parse_bridge_value(&json!({"type": "size", "height": 0})).is_none());
+        assert!(parse_bridge_value(&json!({"type": "size", "height": -10})).is_none());
+        assert!(matches!(
+            parse_bridge_value(&json!({"type": "openLink", "url": "https://example.com"})),
+            Some(BridgeEvent::OpenLink(u)) if u == "https://example.com"
+        ));
+        assert!(matches!(
+            parse_bridge_value(&json!({"type": "openImage", "src": "data:image/png;base64,AA==", "alt": "Chart"})),
+            Some(BridgeEvent::OpenImage { src, alt }) if src == "data:image/png;base64,AA==" && alt == "Chart"
+        ));
+        assert!(matches!(
+            parse_bridge_value(&json!({"type": "zoom", "delta": -25})),
+            Some(BridgeEvent::Zoom(-25))
+        ));
+        assert!(matches!(
+            parse_bridge_value(&json!({"type": "expand"})),
+            Some(BridgeEvent::Expand)
+        ));
+        assert!(matches!(
+            parse_bridge_value(&json!({"type": "escape"})),
+            Some(BridgeEvent::Escape)
+        ));
+        assert!(parse_bridge_value(&json!({"type": "unknown"})).is_none());
     }
 }

@@ -18,6 +18,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed={var}");
     }
     println!("cargo::rustc-check-cfg=cfg(cowork_has_wkwebview)");
+    println!("cargo::rustc-check-cfg=cfg(cowork_has_webview)");
     println!("cargo:rerun-if-changed=packaging/Packager.toml");
 
     let manifest_dir =
@@ -25,9 +26,15 @@ fn main() {
     let version = resolve_build_app_version(&manifest_dir);
     println!("cargo:rustc-env=COWORK_DESKTOP_VERSION={version}");
 
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        embed_macos_info_plist(&version);
-        build_macos_wkwebview();
+    match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("macos") => {
+            embed_macos_info_plist(&version);
+            build_macos_wkwebview();
+        }
+        Ok("windows") => {
+            println!("cargo:rustc-cfg=cowork_has_webview");
+        }
+        _ => {}
     }
 }
 
@@ -88,6 +95,7 @@ fn build_macos_wkwebview() {
     );
 
     println!("cargo:rustc-cfg=cowork_has_wkwebview");
+    println!("cargo:rustc-cfg=cowork_has_webview");
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=cowork_html_render");
     println!("cargo:rustc-link-lib=framework=WebKit");

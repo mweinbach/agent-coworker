@@ -359,7 +359,7 @@ async fn handle_mobile_request(
     }
 
     if method == Method::GET && pathname == "/ticket" {
-        if parse_bearer_token(&headers) != Some(st.admin_token.as_str()) {
+        if !crate::security::constant_time_token_eq(parse_bearer_token(&headers), &st.admin_token) {
             return json_response(
                 StatusCode::UNAUTHORIZED,
                 &json!({ "error": "Unauthorized." }),

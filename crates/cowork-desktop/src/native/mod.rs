@@ -1829,7 +1829,7 @@ impl NativeWorkerContext {
                 workspace_root,
                 path,
                 expected_version,
-                bytes,
+                doc,
                 force,
             } => {
                 let authorized_root =
@@ -1851,6 +1851,7 @@ impl NativeWorkerContext {
                 let path_for_event = path.clone();
                 tokio::spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
+                        let bytes = doc.encode().map_err(anyhow::Error::msg)?;
                         file_preview_read::write_authorized_pdf_bytes(
                             &roots,
                             &target_path,

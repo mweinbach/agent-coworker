@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use cowork_config::canonicalize_sync;
+use cowork_config::{FileLockOptions, canonicalize_sync, with_file_lock_sync};
 pub use cowork_protocol::file_change::{
     FileChangeVersion, file_change_version_from_metadata as file_change_version_from_meta,
 };
@@ -462,7 +462,8 @@ pub fn read_authorized_preview_bytes(
 }
 
 /// Atomically replaces an authorized workspace PDF using Darkline's durable temp-file writer,
-/// refusing to overwrite external edits when `expected_version` is set and `force` is `false`.
+/// serialized with the shared cross-process `cowork-config` file lock and refusing to overwrite
+/// external edits when `force` is `false`.
 pub fn write_authorized_pdf_bytes(
     workspace_roots: &[PathBuf],
     requested_path: &Path,
@@ -470,37 +471,93 @@ pub fn write_authorized_pdf_bytes(
     bytes: &[u8],
     force: bool,
 ) -> Result<FileChangeVersion> {
+    write_authorized_pdf_bytes_inner(
+        workspace_roots,
+        requested_path,
+        expected_version,
+        bytes,
+        force,
+        FileLockOptions::default(),
+        || {},
+    )
+}
+
+fn write_authorized_pdf_bytes_inner(
+    workspace_roots: &[PathBuf],
+    requested_path: &Path,
+    expected_version: Option<&FileChangeVersion>,
+    bytes: &[u8],
+    force: bool,
+    lock_options: FileLockOptions,
+    before_replace: impl FnOnce(),
+) -> Result<FileChangeVersion> {
     use std::io::Write as _;
 
     let safe_path = assert_path_within_roots(workspace_roots, requested_path, "path")?;
-    if !force && let Some(expected) = expected_version {
-        let (_, meta) = open_authorized_file(&safe_path, &safe_path)?;
-        let current = file_change_version_from_meta(&meta);
-        if &current != expected {
-            bail!(
-                "conflict: This PDF changed on disk since it was opened. Reload to see external edits, or save again to overwrite."
-            );
-        }
-    } else {
-        let _ = open_authorized_file(&safe_path, &safe_path)?;
-    }
+    with_file_lock_sync(
+        &safe_path,
+        || -> Result<FileChangeVersion> {
+            let locked_path = assert_path_within_roots(workspace_roots, requested_path, "path")?;
+            if locked_path != safe_path {
+                bail!(
+                    "conflict: Target PDF path changed while acquiring lock for {}.",
+                    requested_path.display()
+                );
+            }
+            let (_, meta) = open_authorized_file(&safe_path, &safe_path)?;
+            let initial_version = file_change_version_from_meta(&meta);
+            if !force
+                && let Some(expected) = expected_version
+                && &initial_version != expected
+            {
+                bail!(
+                    "conflict: This PDF changed on disk since it was opened. Reload to see external edits, or save again to overwrite."
+                );
+            }
 
-    let (tmp_path, mut tmp_file) = reader_ops::pdf::durable::create_beside(&safe_path, "pdf")
-        .with_context(|| format!("Unable to stage PDF save beside {}", safe_path.display()))?;
-    if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
-        drop(tmp_file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err)
-            .with_context(|| format!("Unable to write staged PDF {}", tmp_path.display()));
-    }
-    drop(tmp_file);
-    assert_authorized_file_path(&safe_path, &safe_path)?;
-    if let Err(err) = reader_ops::pdf::durable::replace(&tmp_path, &safe_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| format!("Unable to replace {}", safe_path.display()));
-    }
-    let meta = fs::symlink_metadata(&safe_path)?;
-    Ok(file_change_version_from_meta(&meta))
+            let (tmp_path, mut tmp_file) =
+                reader_ops::pdf::durable::create_beside(&safe_path, "pdf").with_context(|| {
+                    format!("Unable to stage PDF save beside {}", safe_path.display())
+                })?;
+            let publish_res = (|| -> Result<()> {
+                tmp_file
+                    .write_all(bytes)
+                    .and_then(|()| tmp_file.sync_all())
+                    .with_context(|| {
+                        format!("Unable to write staged PDF {}", tmp_path.display())
+                    })?;
+                drop(tmp_file);
+                before_replace();
+                let rechecked_path =
+                    assert_path_within_roots(workspace_roots, requested_path, "path")?;
+                if rechecked_path != safe_path {
+                    bail!(
+                        "conflict: Target PDF path changed before replace for {}.",
+                        requested_path.display()
+                    );
+                }
+                assert_authorized_file_path(&safe_path, &safe_path)?;
+                if !force {
+                    let (_, current_meta) = open_authorized_file(&safe_path, &safe_path)?;
+                    if file_change_version_from_meta(&current_meta) != initial_version {
+                        bail!(
+                            "conflict: This PDF changed on disk while saving. Reload to see external edits, or save again to overwrite."
+                        );
+                    }
+                }
+                reader_ops::pdf::durable::replace(&tmp_path, &safe_path)
+                    .with_context(|| format!("Unable to replace {}", safe_path.display()))?;
+                Ok(())
+            })();
+            if let Err(err) = publish_res {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            let meta = fs::symlink_metadata(&safe_path)?;
+            Ok(file_change_version_from_meta(&meta))
+        },
+        lock_options,
+    )
 }
 
 #[cfg(test)]
@@ -655,5 +712,82 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("outside allowed workspace roots"));
+    }
+
+    #[test]
+    fn pdf_save_takes_shared_file_lock_and_rejects_pre_replace_conflict() {
+        let ws = tempdir().unwrap();
+        let lock_dir = tempdir().unwrap();
+        let pdf = ws.path().join("doc.pdf");
+        fs::write(&pdf, b"v1").unwrap();
+        let roots = vec![fs::canonicalize(ws.path()).unwrap()];
+        let initial = file_change_version_from_meta(&fs::symlink_metadata(&pdf).unwrap());
+
+        // Concurrent external edit arriving right before `replace` is rejected and cleaned up.
+        let pdf_for_hook = pdf.clone();
+        let err = write_authorized_pdf_bytes_inner(
+            &roots,
+            &pdf,
+            Some(&initial),
+            b"v2-desktop",
+            false,
+            FileLockOptions {
+                lock_root: Some(lock_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            move || {
+                fs::write(&pdf_for_hook, b"v2-agent-longer").unwrap();
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.starts_with("conflict:"), "{err}");
+        assert_eq!(fs::read(&pdf).unwrap(), b"v2-agent-longer");
+        let entries: Vec<_> = fs::read_dir(ws.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "staged temp file must be removed");
+
+        // Holding the shared `cowork_config` lock blocks a concurrent PDF save.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let pdf_canon = fs::canonicalize(&pdf).unwrap();
+        let lock_root_bg = lock_dir.path().to_path_buf();
+        let holder = std::thread::spawn(move || {
+            with_file_lock_sync::<_, cowork_config::ConfigError, _>(
+                &pdf_canon,
+                || {
+                    locked_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                },
+                FileLockOptions {
+                    lock_root: Some(lock_root_bg),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        });
+        locked_rx.recv().unwrap();
+        let timeout_err = write_authorized_pdf_bytes_inner(
+            &roots,
+            &pdf,
+            None,
+            b"v3",
+            true,
+            FileLockOptions {
+                lock_root: Some(lock_dir.path().to_path_buf()),
+                acquire_timeout_ms: Some(40),
+                retry_delay_ms: Some(5),
+            },
+            || {},
+        )
+        .unwrap_err();
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(
+            timeout_err
+                .downcast_ref::<cowork_config::ConfigError>()
+                .is_some_and(|e| matches!(e, cowork_config::ConfigError::FileLockTimeout { .. })),
+            "expected FileLockTimeout, got {timeout_err:?}"
+        );
     }
 }

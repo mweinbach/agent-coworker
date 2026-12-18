@@ -1,7 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
 import path from "node:path";
+
+import { hostPlatform } from "../src/platform/host";
+import { home } from "../src/platform/paths";
+import { scratchRoots } from "../src/platform/scratchRoots";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const PIN_FILE = path.join(ROOT, ".rune-pin.json");
@@ -17,21 +20,35 @@ export function defaultInspectSocket(env: NodeJS.ProcessEnv = process.env): stri
   if (override) {
     return override;
   }
-  if (process.platform === "win32") {
+  const platform = hostPlatform();
+  if (platform === "win32") {
     return "\\\\.\\pipe\\cowork-rune-inspect";
   }
-  const candidate = path.join(tmpdir(), "cowork-rune-inspect.sock");
-  // macOS SUN_PATH_MAX is 103 bytes (excluding NUL); fall back to /tmp if TMPDIR is unusually deep.
-  return Buffer.byteLength(candidate) <= 103 ? candidate : "/tmp/cowork-rune-inspect.sock";
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  const filename =
+    uid !== undefined ? `cowork-rune-inspect-${uid}.sock` : "cowork-rune-inspect.sock";
+  const runtimeDir = env.XDG_RUNTIME_DIR?.trim();
+  const tempDir = env.TMPDIR?.trim();
+  const fallbackDir = scratchRoots(platform)[0] ?? "/tmp";
+  const candidates = [runtimeDir, tempDir, fallbackDir]
+    .filter((dir): dir is string => Boolean(dir))
+    .map((dir) => path.join(dir, filename));
+  // macOS SUN_PATH_MAX is 103 bytes (excluding NUL); fall back to /tmp if candidates are too deep.
+  for (const candidate of candidates) {
+    if (Buffer.byteLength(candidate) <= 103) {
+      return candidate;
+    }
+  }
+  return path.join(fallbackDir, filename);
 }
 
 function cargoBinDir(env: NodeJS.ProcessEnv = process.env): string {
   const cargoHome = env.CARGO_HOME?.trim();
-  return path.join(cargoHome || path.join(homedir(), ".cargo"), "bin");
+  return path.join(cargoHome || path.join(home(env), ".cargo"), "bin");
 }
 
 function resolveExecutable(name: string, env: NodeJS.ProcessEnv = process.env): string {
-  const suffix = process.platform === "win32" ? ".exe" : "";
+  const suffix = hostPlatform() === "win32" ? ".exe" : "";
   const inCargo = path.join(cargoBinDir(env), `${name}${suffix}`);
   if (existsSync(inCargo)) {
     return inCargo;

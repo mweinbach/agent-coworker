@@ -183,6 +183,39 @@ impl PartialEq for PdfPreview {
 
 impl Eq for PdfPreview {}
 
+/// Cheaply cloned [`EditDoc`] snapshot sent to the background worker so PDF encoding never blocks
+/// the UI thread.
+#[derive(Clone)]
+pub struct PdfSaveDoc(Arc<EditDoc>);
+
+impl PdfSaveDoc {
+    fn new(doc: EditDoc) -> Self {
+        Self(Arc::new(doc))
+    }
+
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut buf = Vec::new();
+        self.0
+            .save_to(&mut buf, &SaveOptions::default())
+            .map_err(|err| format!("Could not encode PDF: {err}"))?;
+        Ok(buf)
+    }
+}
+
+impl std::fmt::Debug for PdfSaveDoc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PdfSaveDoc")
+            .field("state_mark", &self.0.state_mark())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for PdfSaveDoc {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 fn sanitize_size(size: Size) -> Size {
     if size.w.is_finite() && size.h.is_finite() && size.w > 0.0 && size.h > 0.0 {
         size
@@ -696,6 +729,7 @@ struct PdfDocView {
     selected_annot: Option<SelectedAnnot>,
     saving: bool,
     pending_save_req: Option<String>,
+    pending_save_mark: Option<u64>,
     stale: bool,
     save_error: Option<String>,
     save_conflict: bool,
@@ -762,6 +796,7 @@ impl PdfDocView {
             selected_annot: None,
             saving: false,
             pending_save_req: None,
+            pending_save_mark: None,
             stale: false,
             save_error: None,
             save_conflict: false,
@@ -1635,11 +1670,12 @@ pub(crate) fn apply_saved(
         return;
     }
     view.pending_save_req = None;
+    let saved_mark = view.pending_save_mark.take();
     view.saving = false;
     match result {
         Ok(version) => {
-            if let Some(edit) = view.edit.as_ref() {
-                view.saved_mark = edit.state_mark();
+            if let Some(mark) = saved_mark {
+                view.saved_mark = mark;
             }
             view.file_version = Some(version.clone());
             view.stale = false;
@@ -2282,7 +2318,7 @@ fn save_pdf(s: &mut AppState, doc_id: u64, force: bool) {
         ensure_view_mut(s, &preview).save_error = Some("Workspace is not available.".into());
         return;
     };
-    let (bytes, expected_version) = {
+    let (doc, save_mark, expected_version) = {
         let view = ensure_view_mut(s, &preview);
         if view.saving || (!view.dirty() && !force) {
             return;
@@ -2290,12 +2326,11 @@ fn save_pdf(s: &mut AppState, doc_id: u64, force: bool) {
         let Some(ed) = view.edit.as_ref() else {
             return;
         };
-        let mut buf = Vec::new();
-        if let Err(err) = ed.save_to(&mut buf, &SaveOptions::default()) {
-            view.save_error = Some(format!("Could not encode PDF: {err}"));
-            return;
-        }
-        (buf, view.file_version.clone())
+        (
+            PdfSaveDoc::new(ed.clone()),
+            ed.state_mark(),
+            view.file_version.clone(),
+        )
     };
     let request_id = s.next_tag("pdf-save");
     {
@@ -2304,6 +2339,7 @@ fn save_pdf(s: &mut AppState, doc_id: u64, force: bool) {
         view.save_error = None;
         view.save_conflict = false;
         view.pending_save_req = Some(request_id.clone());
+        view.pending_save_mark = Some(save_mark);
     }
     s.send_native(NativeCommand::SavePdfPreview {
         request_id,
@@ -2312,7 +2348,7 @@ fn save_pdf(s: &mut AppState, doc_id: u64, force: bool) {
         workspace_root,
         path,
         expected_version,
-        bytes,
+        doc,
         force,
     });
 }
@@ -4121,5 +4157,54 @@ pub(super) mod tests {
         poll(&mut rt.state, &mut tx);
         assert!(!rt.state.preview_ui.pdf.docs.contains_key(&doc_id));
         assert!(rt.state.preview_ui.pdf.tiles.is_empty());
+    }
+
+    #[test]
+    fn editing_while_save_is_in_flight_keeps_document_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in-flight.pdf");
+        fs::write(&path, build_text_and_link_pdf()).unwrap();
+        let roots = vec![fs::canonicalize(dir.path()).unwrap()];
+        let preview =
+            load_file_preview_state(&roots, "ws", &path, DEFAULT_PREVIEW_MAX_BYTES).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let mut rt = runtime(preview);
+        rt.state.workspaces.push(crate::state::WorkspaceRecord {
+            id: "ws".into(),
+            name: "ws".into(),
+            path: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let doc_id = pdf_handle(&rt).doc_id();
+
+        rt.update(|s, tx| rotate_current_page(s, doc_id, tx));
+        assert!(doc_view(&rt).dirty());
+        let first_mark = doc_view(&rt).edit.as_ref().unwrap().state_mark();
+
+        let (native_tx, mut native_rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.state.services.native_tx = Some(native_tx);
+        rt.update(|s, _| save_pdf(s, doc_id, false));
+        assert!(doc_view(&rt).saving);
+
+        let cmd = native_rx.try_recv().expect("expected SavePdfPreview");
+        let NativeCommand::SavePdfPreview {
+            request_id, doc, ..
+        } = cmd
+        else {
+            panic!("unexpected command: {cmd:?}");
+        };
+
+        // Make a second edit before the first save completes.
+        rt.update(|s, tx| rotate_current_page(s, doc_id, tx));
+        let second_mark = doc_view(&rt).edit.as_ref().unwrap().state_mark();
+        assert_ne!(first_mark, second_mark);
+
+        let bytes = doc.encode().unwrap();
+        let new_ver = write_authorized_pdf_bytes(&roots, &path, None, &bytes, false).unwrap();
+        rt.update(|s, _| apply_saved(s, request_id, doc_id, path_str.clone(), Ok(new_ver)));
+
+        assert!(!doc_view(&rt).saving);
+        assert_eq!(doc_view(&rt).saved_mark, first_mark);
+        assert!(doc_view(&rt).dirty());
     }
 }

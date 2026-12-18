@@ -238,18 +238,8 @@ async fn dispatch_http_or_ws(
     }
 
     if pathname.starts_with("/mobile-h3/trusted") {
-        let headers = req.headers().clone();
-        let Ok(body) = to_bytes(req.into_body(), MAX_HTTP_BODY_BYTES).await else {
-            return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
-        };
-        return handle_mobile_h3_admin_route(
-            method,
-            pathname,
-            &headers,
-            &body,
-            state.runtime.mobile_h3(),
-        )
-        .await;
+        return handle_mobile_h3_admin_route(method, pathname, req, state.runtime.mobile_h3())
+            .await;
     }
 
     if pathname.starts_with("/cowork/desktop/") {

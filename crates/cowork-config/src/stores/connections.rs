@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs;
 use std::path::Path;
 
@@ -23,7 +24,7 @@ pub enum ConnectionMode {
     Credentials,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredConnection {
     pub service: ProviderName,
@@ -37,13 +38,44 @@ pub struct StoredConnection {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn redacted_opt(value: &Option<String>) -> Option<&'static str> {
+    value.as_ref().map(|_| "[REDACTED]")
+}
+
+impl fmt::Debug for StoredConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_values: Option<BTreeMap<&str, &str>> = self.values.as_ref().map(|map| {
+            map.keys()
+                .map(|k| (k.as_str(), "[REDACTED]"))
+                .collect::<BTreeMap<_, _>>()
+        });
+        f.debug_struct("StoredConnection")
+            .field("service", &self.service)
+            .field("mode", &self.mode)
+            .field("method_id", &self.method_id)
+            .field("api_key", &redacted_opt(&self.api_key))
+            .field("values", &redacted_values)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolApiKeys {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exa: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel: Option<String>,
+}
+
+impl fmt::Debug for ToolApiKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolApiKeys")
+            .field("exa", &redacted_opt(&self.exa))
+            .field("parallel", &redacted_opt(&self.parallel))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,5 +463,30 @@ mod tests {
             .unwrap();
         assert_eq!(saved.services.len(), 1);
         assert!(paths.connections_file.exists());
+    }
+
+    #[test]
+    fn debug_redacts_saved_secrets() {
+        let mut conn = anthropic_connection();
+        conn.api_key = Some("sk-ant-super-secret".into());
+        conn.values = Some(HashMap::from([(
+            "secretAccessKey".into(),
+            "aws-very-secret".into(),
+        )]));
+        let keys = ToolApiKeys {
+            exa: Some("exa-secret".into()),
+            parallel: Some("parallel-secret".into()),
+        };
+        let rendered = format!("{conn:?} {keys:?}");
+        for secret in [
+            "sk-ant-super-secret",
+            "aws-very-secret",
+            "exa-secret",
+            "parallel-secret",
+        ] {
+            assert!(!rendered.contains(secret), "leaked {secret} in {rendered}");
+        }
+        assert!(rendered.contains("secretAccessKey"));
+        assert!(rendered.contains("[REDACTED]"));
     }
 }

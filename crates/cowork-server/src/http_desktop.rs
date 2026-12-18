@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::{HeaderMap, Method, Response, StatusCode, header};
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use cowork_config::{
     canonicalize_sync, ensure_private_dir_sync, get_one_off_chats_root,
     is_path_inside_one_off_chats_root, write_text_file_atomic,
@@ -22,6 +22,7 @@ use crate::desktop_transcript_inbox::{
     TranscriptInbox, TranscriptInboxError, TranscriptInboxEvent, is_valid_batch_id,
 };
 use crate::registry::ServerRuntimeState;
+use crate::security::{constant_time_token_eq, read_bearer_token};
 use crate::startup::MobileH3AdminState;
 use crate::workspace_servers::WorkspaceServers;
 
@@ -920,11 +921,12 @@ fn handle_transcript_batch(
     Ok(no_content())
 }
 
+const MAX_MOBILE_H3_ADMIN_BODY_BYTES: usize = 64 * 1024;
+
 pub async fn handle_mobile_h3_admin_route(
     method: &Method,
     pathname: &str,
-    headers: &HeaderMap,
-    body: &[u8],
+    req: Request<Body>,
     mobile_h3: Option<Arc<MobileH3AdminState>>,
 ) -> Response<Body> {
     let Some(h3) = mobile_h3 else {
@@ -934,17 +936,8 @@ pub async fn handle_mobile_h3_admin_route(
         );
     };
 
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .and_then(|s| {
-            (s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer ")).then(|| s[7..].trim())
-        })
-        .filter(|s| !s.is_empty());
-
     let expected_token = h3.info.read().admin_token.clone();
-    if bearer != Some(expected_token.as_str()) {
+    if !constant_time_token_eq(read_bearer_token(req.headers()), &expected_token) {
         return json_response(
             StatusCode::UNAUTHORIZED,
             &json!({ "error": "Unauthorized." }),
@@ -985,7 +978,19 @@ pub async fn handle_mobile_h3_admin_route(
                     &json!({ "error": "Invalid device identifier." }),
                 );
             }
-            let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+            if req
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .is_some_and(|n| n > MAX_MOBILE_H3_ADMIN_BODY_BYTES as u64)
+            {
+                return plain_response(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
+            }
+            let Ok(body) = to_bytes(req.into_body(), MAX_MOBILE_H3_ADMIN_BODY_BYTES).await else {
+                return plain_response(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
+            };
+            let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
                 return json_response(
                     StatusCode::BAD_REQUEST,
                     &json!({ "error": "Invalid permissions payload." }),

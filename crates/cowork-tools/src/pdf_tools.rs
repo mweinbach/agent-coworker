@@ -73,6 +73,64 @@ fn ocr_cache() -> Option<OcrCache> {
     OcrCache::default_dir(OCR_CACHE_APP_ID).map(|d| OcrCache::new(d, OcrCache::DEFAULT_MAX_BYTES))
 }
 
+fn format_byte_limit(cap: u64) -> String {
+    if cap >= 1024 * 1024 && cap.is_multiple_of(1024 * 1024) {
+        format!("{} MiB", cap / (1024 * 1024))
+    } else {
+        format!("{cap} bytes")
+    }
+}
+
+struct CancelGuard {
+    token: CancelToken,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.token.cancel();
+        if let Some(handle) = self.watcher.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn linked_cancel_token(ctx: &ToolExecutionContext) -> CancelGuard {
+    let token = CancelToken::new();
+    if ctx.is_cancelled() {
+        token.cancel();
+        return CancelGuard {
+            token,
+            watcher: None,
+        };
+    }
+    let watcher = ctx.cancel_rx.clone().map(|mut rx| {
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            if *rx.borrow() {
+                cancel.cancel();
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    cancel.cancel();
+                    break;
+                }
+            }
+        })
+    });
+    CancelGuard { token, watcher }
+}
+
+fn derived_images_dir(dest: &Path) -> PathBuf {
+    let base = dest.parent().unwrap_or_else(|| Path::new(""));
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    base.join(format!("{stem}_images"))
+}
+
 fn read_checked_bytes(ctx: &ToolExecutionContext, path: &Path, cap: u64) -> ToolResult<Vec<u8>> {
     let file = open_read_checked(ctx, path)?;
     let meta = file
@@ -80,9 +138,9 @@ fn read_checked_bytes(ctx: &ToolExecutionContext, path: &Path, cap: u64) -> Tool
         .map_err(|e| ToolError::Execution(format!("Failed to stat {}: {e}", path.display())))?;
     if meta.len() > cap {
         return Err(ToolError::Execution(format!(
-            "{} exceeds the {} MiB PDF tool limit.",
+            "{} exceeds the {} PDF tool limit.",
             path.display(),
-            cap / (1024 * 1024)
+            format_byte_limit(cap)
         )));
     }
     let mut buf = Vec::with_capacity(meta.len() as usize);
@@ -91,9 +149,9 @@ fn read_checked_bytes(ctx: &ToolExecutionContext, path: &Path, cap: u64) -> Tool
         .map_err(|e| ToolError::Execution(format!("Failed to read {}: {e}", path.display())))?;
     if buf.len() as u64 > cap {
         return Err(ToolError::Execution(format!(
-            "{} exceeds the {} MiB PDF tool limit.",
+            "{} exceeds the {} PDF tool limit.",
             path.display(),
-            cap / (1024 * 1024)
+            format_byte_limit(cap)
         )));
     }
     Ok(buf)
@@ -182,10 +240,16 @@ fn map_new_ids(value: &mut Value, report: &SaveReport) {
     }
 }
 
+enum PdfWritePolicy {
+    Deny,
+    DryRunCheck,
+    Authorized(Vec<PathBuf>),
+}
+
 struct CoworkPdfHost {
     ctx: ToolExecutionContext,
     password: Option<pdf::Secret>,
-    allow_writes: bool,
+    write_policy: PdfWritePolicy,
 }
 
 impl pdf::Host for CoworkPdfHost {
@@ -193,16 +257,50 @@ impl pdf::Host for CoworkPdfHost {
         if p == "-" {
             return Err("Standard input/output is not supported; pass a file path.".into());
         }
-        if write && (!self.allow_writes || self.ctx.read_only_role) {
-            return Err("Write operations are not allowed in this context.".into());
+        if write {
+            if self.ctx.read_only_role {
+                return Err("Write operations are not allowed in this context.".into());
+            }
+            match &self.write_policy {
+                PdfWritePolicy::Deny => {
+                    return Err("Write operations are not allowed in this context.".into());
+                }
+                PdfWritePolicy::DryRunCheck => {
+                    let resolved = resolve_tool_path(p, &self.ctx.working_directory)
+                        .map_err(|e| e.to_string())?;
+                    return assert_write_path_allowed(&resolved, &self.ctx)
+                        .map_err(|e| e.to_string());
+                }
+                PdfWritePolicy::Authorized(allowed) => {
+                    if self.ctx.is_cancelled() {
+                        return Err("Write operation cancelled.".into());
+                    }
+                    self.ctx
+                        .check_before_tool_invocation("write")
+                        .map_err(|e| e.to_string())?;
+                    let resolved = resolve_tool_path(p, &self.ctx.working_directory)
+                        .map_err(|e| e.to_string())?;
+                    let checked = assert_write_path_allowed(&resolved, &self.ctx)
+                        .map_err(|e| e.to_string())?;
+                    if !allowed.iter().any(|path| path == &checked) {
+                        return Err(format!(
+                            "Write path '{}' was not authorized.",
+                            checked.display()
+                        ));
+                    }
+                    if fs::symlink_metadata(&checked).is_ok() {
+                        return Err(format!(
+                            "{} already exists; pick a new destination path.",
+                            checked.display()
+                        ));
+                    }
+                    return Ok(checked);
+                }
+            }
         }
         let resolved =
             resolve_tool_path(p, &self.ctx.working_directory).map_err(|e| e.to_string())?;
-        if write {
-            assert_write_path_allowed(&resolved, &self.ctx).map_err(|e| e.to_string())
-        } else {
-            assert_read_path_allowed(&resolved, &self.ctx).map_err(|e| e.to_string())
-        }
+        assert_read_path_allowed(&resolved, &self.ctx).map_err(|e| e.to_string())
     }
 
     fn password(&self) -> Option<String> {
@@ -286,8 +384,13 @@ impl BuiltinTool for PdfTextTool {
                 "ocr must be 'auto', 'always', or 'never'.".into(),
             ));
         }
+        if ctx.is_cancelled() {
+            return Err(ToolError::Execution("pdf_text cancelled.".into()));
+        }
         let password = read_optional_password(ctx, &raw_args)?;
         let resolved = resolve_tool_path(&file, &ctx.working_directory)?;
+        let cancel_guard = linked_cancel_token(ctx);
+        let cancel_token = cancel_guard.token.clone();
         let ctx_owned = ctx.clone();
         let value = tokio::task::spawn_blocking(move || -> ToolResult<Value> {
             let bytes = read_checked_bytes(&ctx_owned, &resolved, MAX_PDF_BYTES)?;
@@ -312,6 +415,9 @@ impl BuiltinTool for PdfTextTool {
             let mut out_pages = Vec::with_capacity(indices.len());
             let mut ocr_note: Option<String> = None;
             for page in indices {
+                if cancel_token.is_cancelled() || ctx_owned.is_cancelled() {
+                    return Err(ToolError::Execution("pdf_text cancelled.".into()));
+                }
                 let mut used_ocr = false;
                 let should_ocr = match ocr_mode.as_str() {
                     "always" => true,
@@ -333,10 +439,13 @@ impl BuiltinTool for PdfTextTool {
                                 &engine,
                                 params,
                                 cache.as_ref(),
-                                &CancelToken::new(),
+                                &cancel_token,
                             ) && res.word_count() > 0
                             {
                                 used_ocr = true;
+                            }
+                            if cancel_token.is_cancelled() || ctx_owned.is_cancelled() {
+                                return Err(ToolError::Execution("pdf_text cancelled.".into()));
                             }
                         }
                         Err(err) => {
@@ -431,14 +540,22 @@ impl BuiltinTool for PdfRenderTool {
             .get("annotations")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        if ctx.is_cancelled() {
+            return Err(ToolError::Execution("pdf_render cancelled.".into()));
+        }
         let password = read_optional_password(ctx, &raw_args)?;
         let resolved = resolve_tool_path(&file, &ctx.working_directory)?;
         let can_see_images = model_supports_image_input(ctx);
+        let cancel_guard = linked_cancel_token(ctx);
+        let cancel_token = cancel_guard.token.clone();
         let ctx_owned = ctx.clone();
 
         let (count, width, height, png_bytes) =
             tokio::task::spawn_blocking(move || -> ToolResult<(usize, u32, u32, Vec<u8>)> {
                 let bytes = read_checked_bytes(&ctx_owned, &resolved, MAX_PDF_BYTES)?;
+                if cancel_token.is_cancelled() || ctx_owned.is_cancelled() {
+                    return Err(ToolError::Execution("pdf_render cancelled.".into()));
+                }
                 let doc = Document::from_bytes(bytes, password.as_deref().map(String::as_str))
                     .map_err(|e| ToolError::Execution(format!("Failed to open PDF: {e}")))?;
                 let count = doc.page_count();
@@ -455,9 +572,16 @@ impl BuiltinTool for PdfRenderTool {
                 let scale = (dpi / 72.0).min(MAX_RENDER_SIDE / long);
                 let mut req = RenderRequest::page(page, scale);
                 req.annotations = annotations;
-                let bmp = doc
-                    .render(&req, &CancelToken::new())
-                    .map_err(|e| ToolError::Execution(format!("Render failed: {e}")))?;
+                let bmp = doc.render(&req, &cancel_token).map_err(|e| {
+                    if cancel_token.is_cancelled() || ctx_owned.is_cancelled() {
+                        ToolError::Execution("pdf_render cancelled.".into())
+                    } else {
+                        ToolError::Execution(format!("Render failed: {e}"))
+                    }
+                })?;
+                if cancel_token.is_cancelled() || ctx_owned.is_cancelled() {
+                    return Err(ToolError::Execution("pdf_render cancelled.".into()));
+                }
                 let png = encode_rgba_png(bmp.width, bmp.height, &bmp.data)
                     .map_err(ToolError::Execution)?;
                 Ok((count, bmp.width, bmp.height, png))
@@ -564,27 +688,141 @@ impl BuiltinTool for PdfMcpTool {
             .get("in_place")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let to = args
+            .get("to")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let output = args
             .get("output")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        if ctx.is_cancelled() {
+            return Err(ToolError::Execution(format!("{} cancelled.", self.name)));
+        }
         let password = read_optional_password(ctx, &args)?;
         let src_path = resolve_tool_path(&file, &ctx.working_directory)?;
         let inner_name = self.inner_name.clone();
         let exports_to_file = matches!(op.as_str(), "convert" | "extract_attachment");
         let is_read = pdf::reads(&op) && !exports_to_file;
 
+        let mut write_policy = PdfWritePolicy::Deny;
         if exports_to_file {
             if ctx.read_only_role {
                 return Err(ToolError::PathDenied(
                     "Export/extract writes are not allowed in a read-only role.".into(),
                 ));
             }
-            if let Some(out_raw) = output.as_deref() {
-                let out_path = resolve_tool_path(out_raw, &ctx.working_directory)?;
-                authorize_file_change(&out_path, ctx, "write").await?;
+            if args
+                .get("to")
+                .and_then(Value::as_str)
+                .is_some_and(|raw| raw.trim().is_empty())
+                || args
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .is_some_and(|raw| raw.trim().is_empty())
+            {
+                return Err(ToolError::InvalidArguments(
+                    "Export destination must not be empty.".into(),
+                ));
+            }
+            let dest = match (to.as_deref(), output.as_deref()) {
+                (Some(t), Some(o)) if t != o => {
+                    return Err(ToolError::InvalidArguments(
+                        "Pass either 'to' or 'output', or the same path for both.".into(),
+                    ));
+                }
+                (Some(t), _) => t.to_owned(),
+                (None, Some(o)) => o.to_owned(),
+                (None, None) => {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "{} '{op}' requires 'to' or 'output'.",
+                        self.name
+                    )));
+                }
+            };
+            if dest == "-" {
+                return Err(ToolError::InvalidArguments(
+                    "Export destination must be a file path, not '-'.".into(),
+                ));
+            }
+            args.insert("to".into(), json!(&dest));
+            args.remove("output");
+
+            let dest_path = resolve_tool_path(&dest, &ctx.working_directory)?;
+            let checked_dest = assert_write_path_allowed(&dest_path, ctx)?;
+
+            let is_markdown = op == "convert"
+                && args
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .unwrap_or("markdown")
+                    == "markdown";
+            let explicit_images_dir = if is_markdown {
+                match args
+                    .get("images_dir")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                {
+                    Some("") => {
+                        return Err(ToolError::InvalidArguments(
+                            "'images_dir' must not be empty.".into(),
+                        ));
+                    }
+                    Some(trimmed) => {
+                        let owned = trimmed.to_owned();
+                        args.insert("images_dir".into(), json!(&owned));
+                        Some(owned)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let wants_images = is_markdown
+                && (args.get("images").and_then(Value::as_bool) == Some(true)
+                    || explicit_images_dir.is_some());
+            let checked_img_dir = if wants_images {
+                let img_dir_path = match explicit_images_dir.as_deref() {
+                    Some(dir) => resolve_tool_path(dir, &ctx.working_directory)?,
+                    None => derived_images_dir(&checked_dest),
+                };
+                Some((assert_write_path_allowed(&img_dir_path, ctx)?, img_dir_path))
+            } else {
+                None
+            };
+
+            if dry_run {
+                write_policy = PdfWritePolicy::DryRunCheck;
+            } else {
+                if fs::symlink_metadata(&checked_dest).is_ok() {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "{} already exists; pick a new destination path.",
+                        dest_path.display()
+                    )));
+                }
+                if let Some((checked_dir, raw_dir)) = checked_img_dir.as_ref()
+                    && fs::symlink_metadata(checked_dir).is_ok()
+                {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "{} already exists; pick a new 'images_dir' path.",
+                        raw_dir.display()
+                    )));
+                }
+                let auth_dest = authorize_file_change(&dest_path, ctx, "write").await?;
+                let mut allowed = vec![auth_dest.clone()];
+                if wants_images {
+                    let img_dir_path = match explicit_images_dir.as_deref() {
+                        Some(dir) => resolve_tool_path(dir, &ctx.working_directory)?,
+                        None => derived_images_dir(&auth_dest),
+                    };
+                    let auth_img_dir = authorize_file_change(&img_dir_path, ctx, "write").await?;
+                    allowed.push(auth_img_dir);
+                }
+                write_policy = PdfWritePolicy::Authorized(allowed);
             }
         }
 
@@ -604,7 +842,7 @@ impl BuiltinTool for PdfMcpTool {
                 let host = CoworkPdfHost {
                     ctx: ctx_owned,
                     password,
-                    allow_writes: exports_to_file,
+                    write_policy,
                 };
                 let mut done =
                     pdf::call(Kind::File, &inner_name, &args, &mut edit_doc, &base, &host)
@@ -650,17 +888,20 @@ impl BuiltinTool for PdfMcpTool {
             }
             resolve_tool_path(out_raw, &ctx.working_directory)?
         };
-        if !in_place && fs::symlink_metadata(&target_path).is_ok() {
-            return Err(ToolError::InvalidArguments(format!(
-                "{} already exists; pick a new 'output' path or pass 'in_place: true'.",
-                target_path.display()
-            )));
+        if !in_place {
+            let checked = assert_write_path_allowed(&target_path, ctx)?;
+            if fs::symlink_metadata(&checked).is_ok() {
+                return Err(ToolError::InvalidArguments(format!(
+                    "{} already exists; pick a new 'output' path or pass 'in_place: true'.",
+                    target_path.display()
+                )));
+            }
         }
 
         let ctx_owned = ctx.clone();
         let target_for_msg = target_path.clone();
         let read_mode = if in_place {
-            ExistingRead::Full
+            ExistingRead::Prefix(MAX_PDF_BYTES as usize)
         } else {
             ExistingRead::Prefix(0)
         };
@@ -671,17 +912,16 @@ impl BuiltinTool for PdfMcpTool {
             read_mode,
             move |snapshot| -> ToolResult<(StagedContent, Value)> {
                 let src_bytes = if in_place {
-                    let bytes = snapshot.bytes.ok_or_else(|| {
-                        ToolError::Execution(format!("File not found: {}", src_path.display()))
-                    })?;
-                    if bytes.len() as u64 > MAX_PDF_BYTES {
+                    if snapshot.bytes_truncated {
                         return Err(ToolError::Execution(format!(
-                            "{} exceeds the {} MiB PDF tool limit.",
+                            "{} exceeds the {} PDF tool limit.",
                             src_path.display(),
-                            MAX_PDF_BYTES / (1024 * 1024)
+                            format_byte_limit(MAX_PDF_BYTES)
                         )));
                     }
-                    bytes
+                    snapshot.bytes.ok_or_else(|| {
+                        ToolError::Execution(format!("File not found: {}", src_path.display()))
+                    })?
                 } else {
                     if snapshot.exists {
                         return Err(ToolError::InvalidArguments(format!(
@@ -703,7 +943,7 @@ impl BuiltinTool for PdfMcpTool {
                 let host = CoworkPdfHost {
                     ctx: ctx_owned,
                     password,
-                    allow_writes: false,
+                    write_policy: PdfWritePolicy::Deny,
                 };
                 let mut done =
                     pdf::call(Kind::File, &inner_name, &args, &mut edit_doc, &base, &host)
@@ -840,7 +1080,16 @@ mod tests {
             .await
             .unwrap();
         let find_json = parse_untrusted_json(find_out);
-        assert!(find_json["hits"].as_u64().unwrap_or(0) >= 1 || !find_json.to_string().is_empty());
+        assert_eq!(
+            find_json["count"].as_u64(),
+            Some(1),
+            "expected one find hit: {find_json}"
+        );
+        assert_eq!(
+            find_json["matches"].as_array().map(Vec::len),
+            Some(1),
+            "expected one find match entry: {find_json}"
+        );
 
         // Add a sticky note in place, verify saved object ref mapping, and list it back.
         let add_out = tools["pdf_annotations"]
@@ -955,5 +1204,222 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    struct RecordingApproval {
+        allow: bool,
+        paths: Mutex<Vec<PathBuf>>,
+    }
+
+    #[async_trait]
+    impl crate::context::ApprovalHandler for RecordingApproval {
+        async fn approve_command(
+            &self,
+            _req: crate::context::ApprovalDecisionRequest,
+        ) -> Result<bool, String> {
+            Ok(self.allow)
+        }
+
+        async fn approve_file_change(
+            &self,
+            path: &Path,
+            _reason: Option<&str>,
+        ) -> Result<bool, String> {
+            self.paths.lock().unwrap().push(path.to_path_buf());
+            Ok(self.allow)
+        }
+
+        async fn ask_user(
+            &self,
+            _question: &str,
+            _options: Option<Vec<String>>,
+        ) -> Result<String, String> {
+            Err("unexpected ask_user".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn pdf_export_authorizes_to_and_images_dir_rejects_mismatch_and_skips_dry_run_prompt() {
+        let (tmp, mut ctx, _pdf_path) = setup();
+        let deny = Arc::new(RecordingApproval {
+            allow: false,
+            paths: Mutex::new(Vec::new()),
+        });
+        ctx.approval_handler = Some(deny.clone());
+        let tools = create_builtin_tools(&ctx);
+
+        // Passing `to` without `output` must still hit approval and fail when denied.
+        let err = tools["pdf_export"]
+            .execute(
+                json!({ "file": "report.pdf", "op": "convert", "to": "out.md" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not approved"), "{err}");
+        assert!(!ctx.working_directory.join("out.md").exists());
+        assert_eq!(
+            *deny.paths.lock().unwrap(),
+            vec![ctx.working_directory.join("out.md")]
+        );
+
+        // Mismatched `to` and `output` are rejected before prompting.
+        deny.paths.lock().unwrap().clear();
+        let err = tools["pdf_export"]
+            .execute(
+                json!({
+                    "file": "report.pdf",
+                    "op": "convert",
+                    "to": "a.md",
+                    "output": "b.md"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArguments(_)), "{err}");
+        assert!(deny.paths.lock().unwrap().is_empty());
+
+        // Dry run succeeds without prompting or writing.
+        let dry = tools["pdf_export"]
+            .execute(
+                json!({
+                    "file": "report.pdf",
+                    "op": "convert",
+                    "to": "dry.md",
+                    "images": true,
+                    "dry_run": true
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(parse_untrusted_json(dry)["dry_run"], json!(true));
+        assert!(deny.paths.lock().unwrap().is_empty());
+        assert!(!ctx.working_directory.join("dry.md").exists());
+
+        // Approved markdown export with `images: true` authorizes both file and derived dir.
+        let allow = Arc::new(RecordingApproval {
+            allow: true,
+            paths: Mutex::new(Vec::new()),
+        });
+        ctx.approval_handler = Some(allow.clone());
+        let ok = tools["pdf_export"]
+            .execute(
+                json!({
+                    "file": "report.pdf",
+                    "op": "convert",
+                    "to": "with_imgs.md",
+                    "images": true
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(parse_untrusted_json(ok)["bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(ctx.working_directory.join("with_imgs.md").exists());
+        assert_eq!(
+            *allow.paths.lock().unwrap(),
+            vec![
+                ctx.working_directory.join("with_imgs.md"),
+                ctx.working_directory.join("with_imgs_images"),
+            ]
+        );
+
+        // Existing `images_dir` is rejected so extracted images cannot overwrite existing files.
+        let existing_dir = ctx.working_directory.join("existing_imgs");
+        fs::create_dir(&existing_dir).unwrap();
+        let err = tools["pdf_export"]
+            .execute(
+                json!({
+                    "file": "report.pdf",
+                    "op": "convert",
+                    "to": "blocked.md",
+                    "images_dir": "existing_imgs"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArguments(_)), "{err}");
+        assert!(!ctx.working_directory.join("blocked.md").exists());
+
+        // Out-of-workspace existing `output` returns PathDenied instead of leaking existence.
+        let outside = tmp.path().join("outside-secret.pdf");
+        fs::write(&outside, b"secret").unwrap();
+        let err = tools["pdf_annotations"]
+            .execute(
+                json!({
+                    "file": "report.pdf",
+                    "op": "add",
+                    "marks": [{ "kind": "note", "page": 1, "at": [10, 10], "text": "x" }],
+                    "output": "../outside-secret.pdf"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::PathDenied(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn pdf_tools_respect_cancellation_and_format_small_byte_limits() {
+        let (_tmp, mut ctx, _pdf_path) = setup();
+        let pw_file = ctx.working_directory.join("pw.txt");
+        fs::write(&pw_file, vec![b'a'; (MAX_PASSWORD_FILE_BYTES + 1) as usize]).unwrap();
+        let tools = create_builtin_tools(&ctx);
+
+        let err = tools["pdf_text"]
+            .execute(
+                json!({ "file": "report.pdf", "password_file": "pw.txt" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("4096 bytes"), "{err}");
+
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        ctx.cancel_rx = Some(rx);
+        let text_err = tools["pdf_text"]
+            .execute(
+                json!({ "file": "report.pdf" }).as_object().unwrap().clone(),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(text_err.to_string().contains("cancelled"), "{text_err}");
+        let render_err = tools["pdf_render"]
+            .execute(
+                json!({ "file": "report.pdf", "page": 1 })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(render_err.to_string().contains("cancelled"), "{render_err}");
+        drop(tx);
     }
 }

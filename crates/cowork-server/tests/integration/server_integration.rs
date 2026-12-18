@@ -1127,6 +1127,26 @@ async fn mobile_h3_trusted_devices_requires_admin_token() {
         .unwrap();
     assert_eq!(auth_h3["trustedDevices"], json!([]));
 
+    // Oversized body on PATCH /permissions is rejected with 413 after auth, while unauthenticated
+    // requests are rejected with 401 before buffering the payload.
+    let huge = vec![b'a'; 65 * 1024];
+    let unauth_big = http
+        .patch(format!("{base}/mobile-h3/trusted/dev-1/permissions"))
+        .body(huge.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_big.status(), 401);
+
+    let auth_big = http
+        .patch(format!("{base}/mobile-h3/trusted/dev-1/permissions"))
+        .bearer_auth(&h3.admin_token)
+        .body(huge)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_big.status(), 413);
+
     handle.shutdown().await;
 }
 

@@ -39,6 +39,53 @@ pub fn is_file_browser_origin(origin: Option<&str>) -> bool {
     lower == "null" || lower.starts_with("file://")
 }
 
+/// Constant-time comparison against a non-empty expected secret token.
+pub(crate) fn constant_time_token_eq(provided: Option<&str>, expected: &str) -> bool {
+    !expected.is_empty()
+        && provided.is_some_and(|p| bool::from(p.as_bytes().ct_eq(expected.as_bytes())))
+}
+
+/// Extracts a trimmed non-empty Bearer token from `Authorization`.
+pub(crate) fn read_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    if raw.len() < 7 || !raw[..7].eq_ignore_ascii_case("bearer ") {
+        return None;
+    }
+    let token = raw[7..].trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// True when any `Host` header is present on a loopback listener and is non-ASCII, duplicated,
+/// malformed, carries userinfo, or names a non-loopback host (DNS rebinding guard).
+pub fn has_untrusted_loopback_host(headers: &HeaderMap) -> bool {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(first) = hosts.next() else {
+        return false;
+    };
+    if hosts.next().is_some() {
+        return true;
+    }
+    let Ok(raw) = first.to_str() else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('@') {
+        return true;
+    }
+    let Ok(authority) = trimmed.parse::<axum::http::uri::Authority>() else {
+        return true;
+    };
+    !is_loopback_host(authority.host())
+}
+
+fn is_cross_site_fetch(headers: &HeaderMap) -> bool {
+    headers.get_all("sec-fetch-site").iter().any(|val| {
+        val.to_str()
+            .map(|s| s.trim().eq_ignore_ascii_case("cross-site"))
+            .unwrap_or(true)
+    })
+}
+
 /// True when any `Origin` header is present and is non-ASCII or neither loopback nor `file://`/`"null"`.
 pub fn has_untrusted_browser_origin(headers: &HeaderMap) -> bool {
     for val in headers.get_all(header::ORIGIN) {
@@ -134,6 +181,13 @@ pub fn evaluate_security_gate(
     network_exposed_listener: bool,
     configured_browser_token: Option<&str>,
 ) -> SecurityGateDecision {
+    if !network_exposed_listener && has_untrusted_loopback_host(headers) {
+        return SecurityGateDecision::Reject {
+            status: StatusCode::FORBIDDEN,
+            body: "Forbidden host",
+        };
+    }
+
     if has_untrusted_browser_origin(headers) {
         return SecurityGateDecision::Reject {
             status: StatusCode::FORBIDDEN,
@@ -146,7 +200,10 @@ pub fn evaluate_security_gate(
     }
 
     let has_browser_origin = headers.contains_key(header::ORIGIN);
-    if is_protected_server_path(pathname) && (has_browser_origin || network_exposed_listener) {
+    let cross_site_fetch = is_cross_site_fetch(headers);
+    if is_protected_server_path(pathname)
+        && (has_browser_origin || cross_site_fetch || network_exposed_listener)
+    {
         let Some(expected_token) = configured_browser_token.filter(|t| !t.is_empty()) else {
             return SecurityGateDecision::Reject {
                 status: StatusCode::FORBIDDEN,
@@ -154,9 +211,7 @@ pub fn evaluate_security_gate(
             };
         };
         let provided = read_browser_access_token(headers, query);
-        let mut token_matches = provided
-            .as_deref()
-            .is_some_and(|p| bool::from(p.as_bytes().ct_eq(expected_token.as_bytes())));
+        let mut token_matches = constant_time_token_eq(provided.as_deref(), expected_token);
         if !token_matches
             && *method == Method::GET
             && let Some(attachment_id) =
@@ -167,12 +222,12 @@ pub fn evaluate_security_gate(
         {
             let expected_scoped =
                 cowork_config::html_render_scoped_token(expected_token, attachment_id);
-            token_matches = bool::from(scoped.as_bytes().ct_eq(expected_scoped.as_bytes()));
+            token_matches = constant_time_token_eq(Some(scoped.as_str()), &expected_scoped);
         }
         if !token_matches {
             return SecurityGateDecision::Reject {
                 status: StatusCode::UNAUTHORIZED,
-                body: if has_browser_origin {
+                body: if has_browser_origin || cross_site_fetch {
                     "Unauthorized browser access"
                 } else {
                     "Unauthorized server access"
@@ -251,5 +306,144 @@ mod html_render_security_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn loopback_rejects_untrusted_host_and_unauthenticated_cross_site_fetch() {
+        for bad in [
+            "evil.example:7337",
+            "evil.example",
+            "127.0.0.1.evil.example:7337",
+            "user@127.0.0.1:7337",
+            "",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_str(bad).unwrap());
+            assert!(
+                matches!(
+                    evaluate_security_gate(
+                        &Method::GET,
+                        "/cowork/health",
+                        None,
+                        &headers,
+                        false,
+                        None
+                    ),
+                    SecurityGateDecision::Reject {
+                        status: StatusCode::FORBIDDEN,
+                        body: "Forbidden host",
+                    }
+                ),
+                "expected {bad:?} to be rejected on loopback"
+            );
+        }
+
+        let mut dup = HeaderMap::new();
+        dup.append(header::HOST, HeaderValue::from_static("127.0.0.1:7337"));
+        dup.append(header::HOST, HeaderValue::from_static("localhost:7337"));
+        assert!(matches!(
+            evaluate_security_gate(&Method::GET, "/cowork/health", None, &dup, false, None),
+            SecurityGateDecision::Reject {
+                status: StatusCode::FORBIDDEN,
+                ..
+            }
+        ));
+
+        for good in [
+            "127.0.0.1:7337",
+            "localhost",
+            "LOCALHOST:7337",
+            "[::1]:7337",
+            "[::ffff:127.0.0.1]:7337",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_static(good));
+            assert!(
+                matches!(
+                    evaluate_security_gate(
+                        &Method::GET,
+                        "/cowork/health",
+                        None,
+                        &headers,
+                        false,
+                        None
+                    ),
+                    SecurityGateDecision::Allow
+                ),
+                "expected {good:?} to be allowed on loopback"
+            );
+        }
+
+        // Network-exposed listeners allow non-loopback Host headers when the token is valid.
+        let mut lan = HeaderMap::new();
+        lan.insert(header::HOST, HeaderValue::from_static("192.168.1.10:7337"));
+        lan.insert("x-cowork-browser-token", HeaderValue::from_static("tok"));
+        assert!(matches!(
+            evaluate_security_gate(
+                &Method::GET,
+                "/cowork/health",
+                None,
+                &lan,
+                true,
+                Some("tok")
+            ),
+            SecurityGateDecision::Allow
+        ));
+
+        // Cross-site fetch metadata without Origin requires a valid token on protected routes.
+        let mut cross = HeaderMap::new();
+        cross.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(matches!(
+            evaluate_security_gate(&Method::GET, "/cowork/fs/read", None, &cross, false, None),
+            SecurityGateDecision::Reject {
+                status: StatusCode::FORBIDDEN,
+                ..
+            }
+        ));
+        assert!(matches!(
+            evaluate_security_gate(
+                &Method::GET,
+                "/cowork/fs/read",
+                None,
+                &cross,
+                false,
+                Some("tok"),
+            ),
+            SecurityGateDecision::Reject {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }
+        ));
+
+        // Scoped renderToken still works when a sandboxed frame sends Sec-Fetch-Site: cross-site.
+        let id = "hr-0123456789abcdef0123456789abcdef-html";
+        let scoped = cowork_config::html_render_scoped_token("tok", id);
+        assert!(matches!(
+            evaluate_security_gate(
+                &Method::GET,
+                &format!("/cowork/html-render/{id}"),
+                Some(&format!("renderToken={scoped}")),
+                &cross,
+                false,
+                Some("tok"),
+            ),
+            SecurityGateDecision::Allow
+        ));
+
+        for safe in ["same-origin", "same-site", "none"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("sec-fetch-site", HeaderValue::from_static(safe));
+            assert!(matches!(
+                evaluate_security_gate(
+                    &Method::GET,
+                    "/cowork/fs/read",
+                    None,
+                    &headers,
+                    false,
+                    None
+                ),
+                SecurityGateDecision::Allow
+            ));
+        }
     }
 }

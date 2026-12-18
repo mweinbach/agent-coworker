@@ -22,6 +22,7 @@ use crate::state::{
     ThreadBusyPolicy, UpdaterState, WindowMode, WorkspaceFileEntry, WorkspaceRecord,
 };
 use crate::theme::{AccentPalette, ThemePreference};
+use crate::views::preview::pdf::PdfSaveDoc;
 use crate::ws::{WsConnectionState, WsRpcError};
 
 /// Ordered sidebar sections matching `apps/desktop/src/app/types.ts`.
@@ -961,7 +962,7 @@ pub enum NativeCommand {
         workspace_root: String,
         path: String,
         expected_version: Option<cowork_protocol::file_change::FileChangeVersion>,
-        bytes: Vec<u8>,
+        doc: PdfSaveDoc,
         force: bool,
     },
     FetchImageBytes {

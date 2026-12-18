@@ -9,8 +9,8 @@ Cowork is designed around one principle: **the server is the product boundary**.
 ```
 ┌────────────────────────────┐
 │     Your Application       │
-│  (React, Swift, Flutter,   │
-│   Electron, web, CLI...)   │
+│  (Rune, React, Swift,      │
+│   Flutter, web, CLI...)    │
 └────────────┬───────────────┘
              │ WebSocket (ws://...)
              ▼

@@ -6,7 +6,7 @@
 //!   by `Origin` and `browserAccessToken` checks.
 //! - **Backpressure-aware `SocketSendQueue`**: Bounded `500`-message per-connection outbound queue
 //!   evicting only streaming delta notifications under slow-consumer contention.
-//! - **Electron sidecar lifecycle**: Parses `--dir`, `--host`, `--port`, `--yolo`, `--json`,
+//! - **Desktop sidecar lifecycle**: Parses `--dir`, `--host`, `--port`, `--yolo`, `--json`,
 //!   `--mobile-h3*`, and `__sandbox-exec`; emits NDJSON `server_startup_progress` and
 //!   `server_listening` (`<100ms` cold start) and shuts down cleanly within `<10s` on `stdin` EOF
 //!   when `COWORK_DESKTOP_PARENT_MANAGED=1`.
@@ -77,7 +77,7 @@ pub const MAX_OUTBOUND_QUEUE_CAPACITY: usize = 500;
 /// Installs the process-wide `tracing` subscriber used by the server binaries.
 ///
 /// Events are written to **stderr only**: stdout carries the NDJSON startup handshake
-/// (`server_startup_progress` / `server_listening`) that the Electron sidecar manager parses
+/// (`server_startup_progress` / `server_listening`) that the desktop sidecar manager parses
 /// line-by-line, so log output must never reach it. The filter comes from `RUST_LOG`
 /// (falling back to `warn`), and ANSI colors are only used when stderr is a terminal.
 /// Calling this more than once (or after another subscriber is set) is a no-op.

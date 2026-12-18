@@ -30,7 +30,7 @@ pub fn pick_loopback_origin(origin: Option<&str>) -> Option<String> {
     is_loopback_host(host).then(|| raw.to_owned())
 }
 
-/// Checks whether `origin` is `"null"` or `file://...` (Electron `file://` renderer origins).
+/// Checks whether `origin` is `"null"` or `file://...` (sandboxed or legacy `file://` renderer origins).
 pub fn is_file_browser_origin(origin: Option<&str>) -> bool {
     let Some(raw) = origin else {
         return false;

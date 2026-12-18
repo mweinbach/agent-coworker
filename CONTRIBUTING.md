@@ -4,8 +4,8 @@ This guide covers everything you need to start contributing to the project.
 
 ## Prerequisites
 
-- **[Bun](https://bun.sh/)** v1.x or later (TypeScript client runtime, package manager, and test runner)
-- **[Rust](https://rustup.rs/)** (`rustc` and `cargo`, Rust 2024 edition)
+- **[Bun](https://bun.sh/)** v1.x or later (optional package manager, build/script runner, and TypeScript test runner)
+- **[Rust](https://rustup.rs/)** (`rustc` and `cargo`, Rust 2024 edition). On Linux, also install the desktop/Vulkan packages listed in `.github/actions/setup-linux-desktop/action.yml` and `bubblewrap` from `.github/actions/setup-linux-sandbox/action.yml` to run `cowork-desktop` and sandbox tests.
 - **Node.js** v18+ (some build/mobile dependencies use Node APIs)
 - **Git**
 - At least one AI provider credential:
@@ -30,6 +30,7 @@ bun install
 
 # Bun convenience shortcuts:
 bun run start                   # Native Rune desktop app (builds sidecar + launches Rune)
+bun run dev                     # Hot-reload Rune UI + auto-reload cowork-server (-- --mode restart on Windows)
 bun run cli                     # Rust CLI REPL via cargo
 bun run serve                   # Standalone WebSocket server
 ```
@@ -74,10 +75,12 @@ crates/
   cowork-js-vm/         # oxc + psychoscript codeMode, QuickJS workflow VM
   cowork-mcp/           # MCP server config, OAuth, and client pool
   cowork-tools/         # Built-in tool implementations
+  cowork-visualization/ # SVG rasterization helpers for visualization previews
   cowork-harness/       # Agent turn loop, subagents, tasks, extensions, OOXML, backups
   cowork-server/        # Axum WebSocket/HTTP server and sidecar binary
   cowork-cli/           # CLI REPL binary
   cowork-desktop/       # Native Rust desktop app on Rune
+  cowork-release/       # Ed25519 updater keygen, manifest assembly, and verification
 src/
   types.ts              # Shared TypeScript types
   client/               # WebSocket JSON-RPC client (JsonRpcSocket)

@@ -68,6 +68,7 @@ fn desktop_crate_stays_a_thin_client_without_backend_dependencies() {
     let cargo_toml = fs::read_to_string(crate_root().join("Cargo.toml"))
         .expect("read crates/cowork-desktop/Cargo.toml");
     let forbidden = [
+        "cowork-env",
         "cowork-harness",
         "cowork-server",
         "cowork-tools",

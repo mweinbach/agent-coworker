@@ -1,6 +1,6 @@
 //! Desktop `state.json` change notifications (TS `watchStateChanges`).
 //!
-//! The Electron shell writes `<userData>/state.json` itself, so the server has
+//! The native desktop shell writes `<userData>/state.json` itself, so the server has
 //! to notice external writes and broadcast `workspace/listChanged`. This mirrors
 //! origin/main `src/server/webDesktopService.ts`:
 //!

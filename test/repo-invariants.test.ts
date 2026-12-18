@@ -276,7 +276,16 @@ describe("repository architecture and config invariants", () => {
   test("pruned unstructured agent prose and dead skill trees stay removed", () => {
     for (const removedPath of [
       "agent_docs",
-      ".agents/skills",
+      ".agents/skills/ai-elements",
+      ".agents/skills/ai-sdk",
+      ".agents/skills/animation-vocabulary",
+      ".agents/skills/apple-design",
+      ".agents/skills/bun",
+      ".agents/skills/emil-design-eng",
+      ".agents/skills/improve-animations",
+      ".agents/skills/review-animations",
+      ".agents/skills/shadcn",
+      ".agents/skills/shadcn-ui",
       ".claude/skills",
       "skills-lock.json",
       ".opencode",

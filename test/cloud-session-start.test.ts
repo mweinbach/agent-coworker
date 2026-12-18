@@ -23,7 +23,15 @@ async function writeExecutable(file: string, body: string) {
  * their invocations. With `cargo: false` the PATH is restricted to the stubs plus
  * the few host tools the script needs, so a host Rust install cannot leak in.
  */
-async function createFixture({ cargo = true }: { cargo?: boolean } = {}) {
+async function createFixture({
+  cargo = true,
+  missingPackages = [],
+  osName = "Linux",
+}: {
+  cargo?: boolean;
+  missingPackages?: string[];
+  osName?: string;
+} = {}) {
   const root = await fs.mkdtemp(path.join(scratchRoots()[0], "cowork-cloud-session-"));
   fixtureRoots.push(root);
   const bin = path.join(root, "bin");
@@ -44,6 +52,24 @@ async function createFixture({ cargo = true }: { cargo?: boolean } = {}) {
   if (cargo) {
     await writeExecutable(path.join(bin, "cargo"), "exit 0\n");
   }
+  await writeExecutable(path.join(bin, "uname"), `echo "${osName}"\n`);
+  await writeExecutable(path.join(bin, "id"), "echo 0\n");
+  await writeExecutable(path.join(bin, "env"), 'shift; exec "$@"\n');
+  const missingPattern = missingPackages.join("|");
+  await writeExecutable(
+    path.join(bin, "dpkg-query"),
+    missingPackages.length > 0
+      ? [
+          'pkg=""; for arg in "$@"; do pkg="$arg"; done',
+          `case "$pkg" in ${missingPattern}) exit 1 ;; *) echo "install ok installed" ;; esac`,
+          "",
+        ].join("\n")
+      : 'echo "install ok installed"\n',
+  );
+  await writeExecutable(
+    path.join(bin, "apt-get"),
+    'printf "apt-get|%s\\n" "$*" >> "$COWORK_TEST_INSTALL_LOG"\n',
+  );
   await writeExecutable(
     path.join(bin, "curl"),
     'printf "curl|%s\\n" "$*" >> "$COWORK_TEST_INSTALL_LOG"\necho "# rustup-init"\n',
@@ -159,6 +185,16 @@ describe.skipIf(hostPlatform() === "win32")("cloud session dependency bootstrap"
       ].sort(),
     );
     expect(calls[2]).toBe(`${fixture.mobile}|install --frozen-lockfile`);
+  });
+
+  test("installs missing Linux desktop and sandbox packages via apt-get", async () => {
+    const fixture = await createFixture({ missingPackages: ["bubblewrap", "libvulkan1"] });
+    await fixture.run();
+    const aptCalls = (await fixture.allCalls()).filter((call) => call.startsWith("apt-get|"));
+    expect(aptCalls).toEqual([
+      "apt-get|update",
+      "apt-get|install --yes --no-install-recommends libvulkan1 bubblewrap",
+    ]);
   });
 
   test("retries frozen installs without accepting or stamping failed dependency state", async () => {

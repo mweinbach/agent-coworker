@@ -211,7 +211,7 @@ Built-in tool IDs include:
 - `read`, `write`, `edit`
 - `glob`, `grep`
 - `webSearch`, `webFetch`
-- `visualize` — embed interactive line or bar charts, custom JavaScript graphics and animations, or static SVG diagrams in chat. The tool also returns a PNG for inspection.
+- `html_preview`, `html_render` — inspect (macOS offscreen `WKWebView` screenshot and height measurement) and embed self-contained HTML visuals, charts, and diagrams inline in chat (`WKWebView` on macOS, `WebView2` on Windows, open-in-browser fallback on Linux).
 - `todoWrite`
 - `spawnAgent`
 - `skill`, `memory`
@@ -291,6 +291,7 @@ bun run test                # run all TS/client/black-box tests through the proj
 bun run typecheck           # typecheck root and packages/harness
 bun run docs:check          # verify docs/protocol consistency against Rust's exported manifest
 bun run start               # build sidecar and run native Rune desktop app
+bun run dev                 # hot-reload Rune desktop UI + auto-reload cowork-server (use -- --mode restart on Windows)
 bun run desktop:rune        # alias for bun run start
 bun run cli                 # run the Rust CLI REPL via cargo
 bun run harness:run         # run harness scenarios against cowork-server in report-only mode

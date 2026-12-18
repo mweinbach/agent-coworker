@@ -91,8 +91,8 @@ When connecting with `thread/resume` (`threadId`, optional `afterSeq`):
   `transcript-inbox.sqlite`; JSONL is a recoverable projection produced under the same process-safe
   transaction lock. The user-data directory is mode `0700`, while the inbox database and any
   WAL/SHM sidecars are mode `0600`. Indexed and bounded inbox receipts plus projection delivery ids
-  make ambiguous responses safe across service restarts and independent instances. Electron
-  continues to append through its existing IPC persistence path.
+  make ambiguous responses safe across service restarts and independent instances. The native Rune
+  desktop app appends locally through its native persistence layer instead of the HTTP inbox.
 - Imported external conversations are normal persisted sessions. Their `session_snapshots.feed` stores the reconstructed visible replay, while `session_state.messages_json` stores only sanitized model-facing handoff context and `provider_state_json` stays null.
 - Desktop thread removal sends `thread/unsubscribe` / `cowork/session/close` only; explicit "Delete session history" sends `cowork/session/delete`.
 

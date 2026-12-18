@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Cloud-only SessionStart hook. The full test suite needs both the root workspace
 # and the independently locked mobile SDK (apps/mobile is not a root workspace),
-# plus the pinned Rust toolchain that builds cowork-server/cowork-cli.
+# the pinned Rust toolchain that builds cowork-desktop/cowork-server/cowork-cli,
+# and (on Debian/Ubuntu Linux) the desktop/Vulkan and bubblewrap packages matching
+# .github/actions/setup-linux-desktop and setup-linux-sandbox.
 # The versioned Cowork runtime is activated separately by the harness.
 
 set -uo pipefail
@@ -60,8 +62,8 @@ install_dependencies() (
 )
 
 ensure_rust_toolchain() {
-  # The backend is Rust; `rust-toolchain.toml` pins the channel and rustup
-  # resolves it on first use. Only bootstrap rustup when cargo is missing.
+  # The desktop app, CLI, and server are Rust; `rust-toolchain.toml` pins the
+  # channel and rustup resolves it on first use. Only bootstrap rustup when cargo is missing.
   export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
   if command -v cargo >/dev/null 2>&1; then
     echo "[cloud-setup] cargo found; skipping Rust toolchain install"
@@ -76,6 +78,62 @@ ensure_rust_toolchain() {
   rustup toolchain install || rustup show active-toolchain || true
 }
 
+ensure_linux_system_deps() {
+  case "$(uname -s 2>/dev/null || echo "${OSTYPE:-}")" in
+    Linux*|linux*) ;;
+    *) return 0 ;;
+  esac
+  if ! command -v apt-get >/dev/null 2>&1 || ! command -v dpkg-query >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local packages=(
+    pkg-config
+    libgtk-3-dev
+    libayatana-appindicator3-dev
+    libxkbcommon-dev
+    libxkbcommon-x11-dev
+    libwayland-dev
+    libfontconfig1-dev
+    fonts-dejavu-core
+    libvulkan1
+    mesa-vulkan-drivers
+    bubblewrap
+    python3
+  )
+  local missing=()
+  local pkg status
+  for pkg in "${packages[@]}"; do
+    status="$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)"
+    if [ "$status" != "install ok installed" ]; then
+      missing+=("$pkg")
+    fi
+  done
+  if [ "${#missing[@]}" -eq 0 ]; then
+    echo "[cloud-setup] Linux desktop and sandbox packages already installed; skipping apt-get"
+    return 0
+  fi
+
+  local apt_prefix=()
+  if [ "$(id -u 2>/dev/null || echo 1)" -ne 0 ]; then
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+      apt_prefix=(sudo -n)
+    else
+      echo "[cloud-setup] WARNING: missing Linux packages (${missing[*]}) and passwordless sudo is unavailable; cowork-desktop or sandbox tests may fail." >&2
+      return 1
+    fi
+  fi
+
+  echo "[cloud-setup] installing missing Linux desktop/sandbox packages: ${missing[*]}…"
+  if ${apt_prefix[@]+"${apt_prefix[@]}"} apt-get update &&
+     ${apt_prefix[@]+"${apt_prefix[@]}"} env DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends "${missing[@]}"; then
+    echo "[cloud-setup] Linux desktop/sandbox packages installed"
+    return 0
+  fi
+  echo "[cloud-setup] WARNING: failed to install Linux packages (${missing[*]})." >&2
+  return 1
+}
+
 # Don't hard-fail the session: a non-zero SessionStart hook shouldn't block
 # startup. Retry transient failures without rewriting either committed lockfile.
 pids=()
@@ -84,6 +142,8 @@ pids+=("$!")
 install_dependencies "apps/mobile" &
 pids+=("$!")
 (ensure_rust_toolchain) &
+pids+=("$!")
+(ensure_linux_system_deps) &
 pids+=("$!")
 
 failed=0

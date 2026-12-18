@@ -2,15 +2,11 @@
   "$schema": "https://opencode.ai/config.json",
 
   // MCP servers. V2 puts servers under mcp.servers; the old flat shape is deprecated.
-  // ChromeDevTools attaches to a Chrome started with --remote-debugging-port=9322
-  // (same server as .mcp.json and .cursor/mcp.json).
+  // For live Rune desktop inspection, launch a debug build with `--inspect-socket <path>`
+  // (Unix socket path on macOS/Linux, `\\.\pipe\<name>` on Windows) and attach locally via
+  // `rune inspect --socket <path> mcp` (from `rune-cli`).
   "mcp": {
-    "servers": {
-      "ChromeDevTools": {
-        "type": "local",
-        "command": ["bunx", "chrome-devtools-mcp@latest", "--browser-url=http://127.0.0.1:9322"]
-      }
-    }
+    "servers": {}
   },
 
   // AGENTS.md: obtain authorization before unrequested publishing or destructive actions,
@@ -33,10 +29,9 @@
   ],
 
   // Format on write with the repo's own tools: Biome for JS/TS/JSON (via biome.json) and
-  // rustfmt for Rust. Invoked directly, rustfmt defaults to edition 2015 and rejects the
-  // async fn in most of crates/, so pass the workspace edition from Cargo.toml. Keep in sync.
+  // rustfmt for Rust (picks up `edition = "2024"` from the root rustfmt.toml).
   "formatter": {
-    "rustfmt": { "command": ["rustfmt", "--edition", "2024", "$FILE"] }
+    "rustfmt": { "command": ["rustfmt", "$FILE"] }
   },
 
   // Keep filesystem watching off Rust build output and local Cowork runtime state.

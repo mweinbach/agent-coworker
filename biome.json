@@ -9,9 +9,6 @@
     "includes": [
       "**",
       "!!**/dist",
-      "!!**/out",
-      "!!**/release",
-      "!!**/resources/binaries",
       "!!**/ios",
       "!!**/android",
       "!!**/.expo",
@@ -22,6 +19,7 @@
       "!!.claude",
       "!!skills",
       "!!src/generated",
+      "!!.rune-pin.json",
       "!!crates/cowork-protocol/src/ws_jsonrpc_schema.json",
       "!!crates/cowork-harness/tests/fixtures/conversation_import_parity"
     ]

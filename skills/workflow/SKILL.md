@@ -187,7 +187,7 @@ while (dry < 2) {
 }
 ```
 
-**Budget-scaled depth.** `while (budget.total && budget.remaining() > 50_000) { ... }`.
+**Budget-scaled depth.** `while (budget.total && budget.remaining() > 0.50) { ... }` (values are in USD).
 Guard on `budget.total` — with no ceiling set, `remaining()` is `Infinity`.
 
 **No silent caps.** If you bound coverage (top-N, sampling, no retry), `log()` what

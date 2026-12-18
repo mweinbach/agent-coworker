@@ -15,6 +15,7 @@ pub mod agents;
 pub mod attachments;
 pub mod backups;
 pub mod canvas;
+mod compaction;
 pub mod extensions;
 pub mod idempotency;
 pub mod importers;

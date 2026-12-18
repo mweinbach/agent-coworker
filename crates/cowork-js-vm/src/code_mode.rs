@@ -11,7 +11,7 @@
 //! each catalog call runs as its own Tokio task with a cancellation token, so a timeout, Stop or
 //! budget failure cancels nested tools instead of silently dropping them.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -37,8 +37,15 @@ use crate::realm::{
 use crate::transpile::{CODE_MODE_ENTRY_FUNCTION, compile_code_mode_function};
 use crate::{DEFAULT_ISOLATE_HEAP_LIMIT_BYTES, DEFAULT_ISOLATE_MAX_STACK_BYTES};
 
-pub const RESERVED_CODE_MODE_TOOL_NAMES: &[&str] =
-    &["toolSearch", "toolCall", "codeMode", "prototype"];
+pub const RESERVED_CODE_MODE_TOOL_NAMES: &[&str] = &[
+    "toolSearch",
+    "toolCall",
+    "codeMode",
+    "codeModeWait",
+    "prototype",
+];
+
+pub const MAX_CODE_MODE_WALL_MS: u64 = 600_000;
 
 /// A tool a program can call directly as `tools.<name>(input)` (or `tools["odd-name"](input)`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,6 +83,19 @@ pub trait CodeModeCatalog: Send + Sync {
     /// property also accepts that string directly (`tools.bash("ls")`).
     fn tools(&self) -> Vec<CodeModeToolInfo> {
         Vec::new()
+    }
+
+    /// Large catalogs can enumerate permitted names without constructing every input schema.
+    fn tool_names(&self) -> BTreeSet<String> {
+        self.tools().into_iter().map(|tool| tool.name).collect()
+    }
+
+    /// Only a direct call with a string argument needs to inspect the input schema.
+    fn string_parameter(&self, name: &str) -> Option<String> {
+        self.tools()
+            .into_iter()
+            .find(|tool| tool.name == name)
+            .and_then(|tool| code_mode_string_parameter(&tool.input_schema))
     }
 }
 
@@ -117,6 +137,7 @@ pub struct CodeModeLimits {
     pub timeout_ms: u64,
     pub max_source_bytes: usize,
     pub max_argument_bytes: usize,
+    /// Final JSON returned to the model. Intermediate results share the transport and heap caps.
     pub max_output_bytes: usize,
     /// Reachable-heap cap for the psychoscript run (its `max_heap_bytes`).
     pub max_memory_bytes: usize,
@@ -154,10 +175,10 @@ impl Default for CodeModeLimits {
 
 impl CodeModeLimits {
     pub fn validate(&self) -> Result<(), VmError> {
-        if self.timeout_ms == 0 || self.timeout_ms > 30_000 {
-            return Err(VmError::Execution(
-                "code mode timeoutMs must be between 1 and 30000".to_owned(),
-            ));
+        if self.timeout_ms == 0 || self.timeout_ms > MAX_CODE_MODE_WALL_MS {
+            return Err(VmError::Execution(format!(
+                "code mode timeoutMs must be between 1 and {MAX_CODE_MODE_WALL_MS}"
+            )));
         }
         if self.max_source_bytes == 0 || self.max_source_bytes > 256 * 1024 {
             return Err(VmError::Execution(
@@ -298,8 +319,8 @@ fn json_serialized_byte_len(value: &Value) -> usize {
 /// State shared by one run's host functions.
 struct HostState {
     catalog: Arc<dyn CodeModeCatalog>,
-    /// Tools callable as `tools.<name>(input)`, each with its single string parameter if any.
-    direct_tools: BTreeMap<String, Option<String>>,
+    /// Names only. Schemas stay on the host until a search or shorthand call needs one.
+    direct_tools: BTreeSet<String>,
     limits: CodeModeLimits,
     execution_id: String,
     on_event: Option<CodeModeCallEventSink>,
@@ -476,12 +497,6 @@ impl HostState {
                         end("failed", None, Some(message.clone()));
                     }
                     CallReply::Fatal(message)
-                } else if value_len > self.limits.max_output_bytes {
-                    let message = "code mode tool output exceeds maxOutputBytes".to_owned();
-                    if observe {
-                        end("failed", None, Some(message.clone()));
-                    }
-                    CallReply::Error(message)
                 } else {
                     if observe {
                         end(settled_status, Some(value.clone()), None);
@@ -665,9 +680,9 @@ fn closest_tool<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<
 }
 
 /// What a direct call of an unknown tool throws: the closest name, and how to find the rest.
-fn unknown_tool_failure(name: &str, known: &BTreeMap<String, Option<String>>) -> Failure {
+fn unknown_tool_failure(name: &str, known: &BTreeSet<String>) -> Failure {
     let mut message = format!("Unknown tool '{name}'.");
-    if let Some(closest) = closest_tool(name, known.keys().map(String::as_str)) {
+    if let Some(closest) = closest_tool(name, known.iter().map(String::as_str)) {
         message.push_str(&format!(
             " Did you mean {}?",
             code_mode_tool_expression(closest)
@@ -719,7 +734,7 @@ fn tools_namespace(state: &Arc<HostState>) -> HostValue {
                 keys.extend(
                     keys_state
                         .direct_tools
-                        .keys()
+                        .iter()
                         .filter(|name| *name != "call" && *name != "search")
                         .map(HostString::from),
                 );
@@ -751,13 +766,17 @@ fn tools_namespace(state: &Arc<HostState>) -> HostValue {
                 _ => {}
             }
             let known = &resolve_state.direct_tools;
-            let string_parameter = match known.get(&name) {
-                Some(parameter) => parameter.clone(),
-                None if known.is_empty() => None,
-                None => return unknown_tool_failure(&name, known).into(),
-            };
+            if !known.is_empty() && !known.contains(&name) {
+                return unknown_tool_failure(&name, known).into();
+            }
+            let catalog = resolve_state.catalog.clone();
             let tool_name = name.clone();
             host_tool_function(&resolve_state, Operation::Call, &name, move |args| {
+                let string_parameter = if matches!(args.first(), Some(HostValue::String(_))) {
+                    catalog.string_parameter(&tool_name)
+                } else {
+                    None
+                };
                 direct_payload(&tool_name, string_parameter.as_deref(), args)
             })
             .into()
@@ -801,7 +820,10 @@ fn drain_function(state: &Arc<HostState>) -> HostValue {
 fn map_diagnostic(diagnostic: &Diagnostic, limits: &CodeModeLimits) -> VmError {
     let message = diagnostic.message_lossy();
     match diagnostic.kind {
-        DiagnosticKind::TimeoutExceeded | DiagnosticKind::SliceExceeded => VmError::TimedOut {
+        DiagnosticKind::SliceExceeded => VmError::TimedOut {
+            timeout_ms: DEFAULT_WALL_CLOCK_TIMEOUT_MS,
+        },
+        DiagnosticKind::TimeoutExceeded => VmError::TimedOut {
             timeout_ms: limits.timeout_ms,
         },
         DiagnosticKind::MemoryLimitExceeded => VmError::OutOfMemory {
@@ -839,6 +861,9 @@ fn build_runtime(state: &Arc<HostState>, limits: &CodeModeLimits) -> Runtime {
             ]
         })
         .limits(Limits {
+            // Long-lived cells can wait on host I/O, not compute uninterrupted for ten minutes.
+            slice_ms: (limits.timeout_ms > DEFAULT_WALL_CLOCK_TIMEOUT_MS)
+                .then_some(DEFAULT_WALL_CLOCK_TIMEOUT_MS),
             timeout_ms: Some(limits.timeout_ms),
             max_heap_bytes: Some(limits.max_memory_bytes as u64),
             max_value_depth: Some(MAX_VALUE_DEPTH_LIMIT),
@@ -885,14 +910,7 @@ pub async fn execute_code_mode(
 
     let execution_id = Uuid::new_v4().to_string();
     let (inflight, _) = watch::channel(0usize);
-    let direct_tools = catalog
-        .tools()
-        .into_iter()
-        .map(|tool| {
-            let parameter = code_mode_string_parameter(&tool.input_schema);
-            (tool.name, parameter)
-        })
-        .collect();
+    let direct_tools = catalog.tool_names();
     let state = Arc::new(HostState {
         catalog,
         direct_tools,
@@ -997,7 +1015,7 @@ pub async fn execute_code_mode(
     let value = outcome
         .json()
         .map_err(|diagnostic| map_diagnostic(&diagnostic, &limits))?;
-    let value_len = serde_json::to_string(&value).map_or(usize::MAX, |s| s.len());
+    let value_len = json_serialized_byte_len(&value);
     if value_len > limits.max_output_bytes {
         return Err(VmError::Execution(
             "code mode output exceeds maxOutputBytes".to_owned(),

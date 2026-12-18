@@ -24,7 +24,6 @@ pub fn is_overflow_exempt_tool(tool_name: &str, inner_called_tool: Option<&str>)
         "html_preview",
         "skill",
         "toolSearch",
-        "codeMode",
         "spawnAgent",
         "listAgents",
         "sendAgentInput",
@@ -227,7 +226,12 @@ pub fn maybe_spill_tool_output_with_inner(
     let Some(threshold) = threshold_chars else {
         return Ok(output);
     };
-    if threshold == 0 || is_overflow_exempt_tool(tool_name, inner_tool_name) {
+    // Keep native Code Mode images paired with their captions. Ordinary JSON/text
+    // results, unlike data exchanged inside the VM, follow the model-facing spill policy.
+    if threshold == 0
+        || is_overflow_exempt_tool(tool_name, inner_tool_name)
+        || (matches!(tool_name, "codeMode" | "codeModeWait") && output.contains_media())
+    {
         return Ok(output);
     }
     // Media is never spilled. The text beside it (an MCP tool's text blocks and

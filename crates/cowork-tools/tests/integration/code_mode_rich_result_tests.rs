@@ -97,6 +97,21 @@ async fn returned_nested_image_read_is_native_media_and_never_spilled() {
 }
 
 #[tokio::test]
+async fn large_text_is_bounded_only_when_returned_to_the_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = vision_ctx(tmp.path());
+    ctx.read_only_role = true;
+    let out = run_code_mode(&ctx, r#"return "long text".repeat(2000);"#).await;
+    assert_eq!(out.to_json_value().as_str().unwrap().len(), 18_000);
+    for name in ["codeMode", "codeModeWait"] {
+        let limited =
+            maybe_spill_tool_output_with_inner(name, None, "call", out.clone(), &ctx, Some(100))
+                .unwrap();
+        assert_eq!(limited.to_json_value()["overflow"], true);
+    }
+}
+
+#[tokio::test]
 async fn text_only_model_keeps_read_gating_and_json_output() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = text_only_ctx(tmp.path());

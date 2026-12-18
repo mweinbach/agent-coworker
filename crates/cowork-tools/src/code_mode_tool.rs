@@ -4,8 +4,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use cowork_inference::{MediaKind, MediaSource, ToolResultPart};
 use cowork_js_vm::{
-    CodeModeCatalog, CodeModeExecutionResult, CodeModeLimits, CodeModeOptions, CodeModeToolInfo,
-    RESERVED_CODE_MODE_TOOL_NAMES, execute_code_mode,
+    CodeModeCatalog, CodeModeExecutionResult, CodeModeLimits, CodeModeOptions,
+    RESERVED_CODE_MODE_TOOL_NAMES, code_mode_string_parameter, execute_code_mode,
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::catalog::DeferredToolCatalog;
 use crate::code_mode_prompt::{
-    render_code_mode_description, render_deferred_code_mode_description, tool_signature,
+    CODE_MODE_CORE_EAGER_TOOLS, render_code_mode_description,
+    render_deferred_code_mode_description, tool_signature,
 };
 use crate::context::{
     BuiltinTool, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult,
@@ -43,10 +44,14 @@ pub fn deferred_code_mode_description(
     limits: &CodeModeLimits,
 ) -> String {
     render_deferred_code_mode_description(
-        catalog
-            .inner_tools()
-            .values()
-            .map(|tool| (tool.name(), tool.description(), tool.input_schema())),
+        catalog.inner_tools().values().map(|tool| {
+            let schema = if CODE_MODE_CORE_EAGER_TOOLS.contains(&tool.name()) {
+                tool.input_schema()
+            } else {
+                Value::Null
+            };
+            (tool.name(), tool.description(), schema)
+        }),
         limits,
     )
 }
@@ -232,16 +237,12 @@ impl CodeModeCatalog for HarnessCodeModeCatalogBridge {
         Ok(value)
     }
 
-    fn tools(&self) -> Vec<CodeModeToolInfo> {
-        self.catalog
-            .inner_tools()
-            .values()
-            .map(|tool| CodeModeToolInfo {
-                name: tool.name().to_owned(),
-                description: tool.description().to_owned(),
-                input_schema: tool.input_schema(),
-            })
-            .collect()
+    fn tool_names(&self) -> BTreeSet<String> {
+        self.catalog.inner_tools().keys().cloned().collect()
+    }
+
+    fn string_parameter(&self, name: &str) -> Option<String> {
+        code_mode_string_parameter(&self.catalog.inner_tools().get(name)?.input_schema())
     }
 
     async fn call(
@@ -343,12 +344,24 @@ fn value_kind_label(v: &Value) -> &'static str {
 /// Sandboxed `codeMode` built-in tool powered by `cowork-js-vm` (`oxc` + psychoscript).
 pub struct CodeModeTool {
     catalog: DeferredToolCatalog,
-    limits: CodeModeLimits,
+    pub(super) limits: CodeModeLimits,
     activated: Option<Arc<Mutex<BTreeSet<String>>>>,
     description: String,
 }
 
 impl CodeModeTool {
+    /// Reflection and calls in a program must not hydrate the provider's tool list.
+    pub fn deferred(catalog: DeferredToolCatalog) -> Self {
+        let limits = CodeModeLimits::default();
+        let description = deferred_code_mode_description(&catalog, &limits);
+        Self {
+            catalog,
+            limits,
+            activated: None,
+            description,
+        }
+    }
+
     pub fn new(
         catalog: DeferredToolCatalog,
         activated: Option<Arc<Mutex<BTreeSet<String>>>>,
@@ -390,14 +403,23 @@ impl CodeModeTool {
         code: &str,
         ctx: &ToolExecutionContext,
     ) -> ToolResult<CodeModeExecutionResult> {
-        if ctx.is_cancelled() {
+        self.run(code, ctx, self.limits.clone(), CancellationToken::new())
+            .await
+    }
+
+    pub(super) async fn run(
+        &self,
+        code: &str,
+        ctx: &ToolExecutionContext,
+        limits: CodeModeLimits,
+        cancel_token: CancellationToken,
+    ) -> ToolResult<CodeModeExecutionResult> {
+        if ctx.is_cancelled() || cancel_token.is_cancelled() {
             return Err(ToolError::Execution("code mode cancelled".to_owned()));
         }
-
-        let cancel_token = CancellationToken::new();
-        let watcher = ctx.cancel_rx.clone().map(|mut rx| {
+        let _watcher = ctx.cancel_rx.clone().map(|mut rx| {
             let tok = cancel_token.clone();
-            tokio::spawn(async move {
+            AbortOnDrop(tokio::spawn(async move {
                 if *rx.borrow() {
                     tok.cancel();
                     return;
@@ -408,7 +430,7 @@ impl CodeModeTool {
                         break;
                     }
                 }
-            })
+            }))
         });
 
         let bridge = Arc::new(HarnessCodeModeCatalogBridge {
@@ -422,16 +444,12 @@ impl CodeModeTool {
             code,
             bridge,
             CodeModeOptions {
-                limits: self.limits.clone(),
+                limits,
                 cancel_token: Some(cancel_token),
                 on_call_event: None,
             },
         )
         .await;
-
-        if let Some(handle) = watcher {
-            handle.abort();
-        }
 
         res.map_err(|e| ToolError::Execution(e.to_string()))
     }
@@ -475,7 +493,7 @@ impl BuiltinTool for CodeModeTool {
 /// (e.g. `return await tools.call("read", { filePath: "image.png" })`, which the nested-call
 /// bridge serialized as `{ "parts": [...] }`), its parts are restored as native content so
 /// images reach the provider as media rather than base64 JSON text. Anything else stays JSON.
-fn code_mode_tool_output(value: Value, ctx: &ToolExecutionContext) -> ToolOutput {
+pub(super) fn code_mode_tool_output(value: Value, ctx: &ToolExecutionContext) -> ToolOutput {
     match rich_content_from_code_mode_value(&value) {
         Some(parts) if !has_image_part(&parts) || model_supports_image_input(ctx) => {
             ToolOutput::Content(parts)

@@ -69,7 +69,9 @@ Codex app-server (`crates/cowork-providers/src/codex_app_server/`) owns its own 
 
 - **`deferredToolSearch`** (`crates/cowork-tools/src/catalog.rs`) replaces eager built-in tool schemas with compact `toolSearch({ query?, namespace?, limit?, offset?, includeSchema? })` and `toolCall({ name, arguments })` envelopes across non-Codex providers when using the harness path. Search returns complete JSON Schemas by default (set `includeSchema: false` for compact browsing), defaults to 5 matches (max 50), and supports MCP server `namespace` filtering, pagination, and `*` browsing.
 - **`codeMode`** (`crates/cowork-js-vm/src/code_mode.rs` + `crates/cowork-tools/src/code_mode_tool.rs`) exposes `codeMode({ code })` on the harness path. It strips TypeScript syntax via `oxc` (`SemanticBuilder` + `Transformer`) and runs the body on [psychoscript](https://github.com/anomalyco/psychoscript), a confined pure-Rust JavaScript bytecode VM with no ambient I/O, timers, `eval`, or module loader, on macOS, Linux, and Windows. Programs call each permitted tool directly as `await tools.<name>(input)` (bracket notation, `tools["server.tool"](input)`, for names that are not identifiers); `tools.call(name, input)` and `tools.search(query)` remain available. A tool whose only required input is one string also accepts that string (`tools.bash("ls")`), and an unknown name fails with a "Did you mean tools.x?" suggestion.
-- The `codeMode` tool description (`crates/cowork-tools/src/code_mode_prompt.rs`) lists every callable tool as a TypeScript-style signature rendered from its JSON Schema, e.g. `- tools.read({ filePath: string; offset?: number; limit?: number }) // Read a concrete file...`, followed by calling, concurrency, and await rules modelled on opencode's Code Mode instructions. Catalogs beyond a 16k-character budget list the remaining tools by name only. `tools.search` results add each match's `call` signature.
+- With deferred search, the model gets signatures for permitted core operations (`bash`, `read`, `write`, `edit`, `glob`, `grep`, `skill`), other built-in names, and MCP namespaces and counts. Server instructions and connection errors remain visible. Without deferral the catalog lists signatures up to a 16k-character budget. Nested search and calls never add schemas to later provider requests. Explicit top-level harness `toolSearch` and `toolCall` still activate tools for direct use.
+- Inside a program, `await tools.search({ namespace: "docs", limit: 5, includeSchema: false })` returns compact matches with callable TypeScript-style signatures in `tools[i].call`. Omit `includeSchema` for full schemas. The VM registers names only; lookup builds schemas for the selected page, not the entire catalog.
+- The system prompt groups three or more enabled skills from a plugin under `@plugin/<name>`. Standalone skills can opt into `@group/<slug>` by setting `metadata.cowork-group` in SKILL.md frontmatter. Load an index with `skill({ skillName: "@group/office" })` for permitted member names and descriptions, then load the exact member for its instructions. Direct names and explicit mentions still work.
 
 Example `codeMode` body:
 
@@ -87,6 +89,34 @@ return patterns.map((pattern, i) =>
 
 Keep dependent writes ordered with separate `await` expressions; completed side effects are not rolled back if a later call fails. Tool calls the body starts but never awaits still finish before the run returns.
 
+### Long-running Code Mode cells
+
+When Cowork runs the program and owns the step loop, `codeMode({ code, yieldMs: 10000 })` opts into a cell with a 10-minute total deadline. Omit `yieldMs` for the regular synchronous 30-second run. Provider-native execution and the Codex dynamic bridge do not expose this cell protocol.
+
+1. If the program finishes during the initial wait, the result is its return value as usual. Otherwise Cowork returns `{ "status": "running", "cellId": "..." }`. A zero initial wait yields immediately.
+2. Call `codeModeWait({ cellId })` to collect that same run, never to replay it. It returns early on completion or yields again after 240 seconds by default (override `yieldMs`: 1 to 240000). This keeps an individual wait below a five-minute cache lifetime. The deadline and budgets do not reset.
+3. Only one cell may be outstanding per turn. Other tool calls are rejected until collection or `codeModeWait({ cellId, terminate: true })`. Stop and turn teardown cancel outstanding work. Results are consumed once; cells never persist across turns.
+
+Inside the VM, use a loop to stop at the first failing check instead of asking the model to inspect each success:
+
+```js
+for (const command of ["cargo fmt --all -- --check", "cargo test -p cowork-js-vm"]) {
+  const { exitCode, stdout, stderr } = await tools.bash({ command });
+  if (exitCode !== 0) return { command, exitCode, tail: (stderr || stdout).slice(-2000) };
+}
+return { passed: true };
+```
+
+The design adapts the [Code Mode, context and locality principles described by Denis Yarats](https://x.com/denisyarats/status/2133618377419608190) and the [Perplexity engineering write-up](https://www.perplexity.ai/hub/blog/intelligence-architecture). The implementation uses Cowork's own sandbox, registry and tool policies.
+
+### Background compaction
+
+Set the server process environment variable `COWORK_COMPACTION_THRESHOLD_TOKENS` to opt in. For example, a threshold of `100000` starts preparing a summary at 70,000 reported prompt tokens. The threshold is not the context window: leave room for the next tool batch and model output. The harness uses each completed foreground step's input count, not accumulated token usage or a prediction of the next request size.
+
+Cowork makes one same-model request at a time in the background. It reuses the system prompt, local tool definitions and input messages, appends a summary instruction and does not dispatch any returned calls. The foreground keeps working until a summary is ready or a step reaches the threshold. The next eligible request retains system, developer and user messages, a labeled assistant summary and every message added after the snapshot. The full transcript stays intact; this shorter view lasts only for the current turn. A new turn starts from the original history.
+
+The server skips provider-managed agent loops, Google interactions, native tool plans and tools-disabled turns. To use local dispatch explicitly, select `toolCalling.strategy: "harness"` on a supported provider. Each snapshot needs at least 32 KiB of newly reclaimable assistant or tool text. Summaries are limited to 16 KiB. Rejected or failed summaries leave the prior view in place and disable further attempts for that turn. Reported usage, including rejected summaries, counts against the session budget. Interrupt and turn teardown cancel pending work.
+
 ### Authority and VM Isolation
 
 The tool catalog (both native and harness) is assembled **after** provider ownership, agent-role, task-context, and profile filtering. Neither native server tools nor harness `codeMode`/`toolSearch` can recover tools withheld from a Codex turn, grant root-only thread tools to a child/task session, or activate an untrusted workspace MCP server before `trustWorkspaceMcp` approval.
@@ -95,7 +125,8 @@ The tool catalog (both native and harness) is assembled **after** provider owner
 
 - **Zero external imports**: `import` / `export` / dynamic `import()` statements are rejected at compile time; in `codeMode`, psychoscript has no module loader (`require`/`import` only bind host globals, of which there are none beyond `tools` and `console`), and workflows install a rejecting QuickJS module loader.
 - **Hard per-run heap cap**: psychoscript's `max_heap_bytes` (`codeMode`, `64 MiB` default, `MemoryLimitExceeded`) and `rquickjs::Runtime::set_memory_limit` (workflows) halt runaway allocations without crashing `cowork-server`. Each `codeMode` run gets a fresh VM, so nothing (prototype changes included) carries over between runs.
-- **Wall-clock deadline & call budgets**: a `30s` deadline (halting `while (true) {}` loops), bounded concurrency (`4`), call/search count caps (`64`), and transport/output byte caps, all enforced host-side. The `codeMode` VM runs on its own thread, so the deadline and Stop return on time even if psychoscript is between its clock checks.
+- **Deadline and call budgets**: a 30-second default deadline, with a 30-second uninterrupted compute limit even for long cells, four concurrent reads and 64 calls/searches per program. The VM runs on its own thread so Stop need not wait for a VM clock check.
+- **Output budgets**: intermediate results can exceed the 1 MiB final JSON limit, subject to the 16 MiB aggregate transport budget, heap cap and individual tool limits. Only the returned result enters model history. Final text and JSON also follow the configured overflow policy; native image results retain their captions.
 - **Cascading cancellation**: `turn/interrupt` or `codeMode` timeout cancels nested in-flight tool calls via a derived cancellation channel.
 
 `toolCall` preserves underlying tool results and citation metadata. `read` and `skill` results remain exempt from `.cowork/.cowork-scratchpad` overflow spilling (`crates/cowork-tools/src/overflow.rs`) so full skill instructions and requested file slices stay inline. The same holds for an MCP server's `mcp_skill_load` and `mcp_skill_read_file` tools, called directly or through `mcpCall` / `toolCall`: neither takes an offset, so a cut-off result could not be read further.

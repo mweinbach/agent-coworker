@@ -151,29 +151,25 @@ pub(crate) fn system_template_vars(
     today: NaiveDate,
 ) -> Vec<(&'static str, String)> {
     let ctx = &opts.template_context;
-    let skills: Vec<_> = opts
-        .available_skills
-        .values()
-        .filter(|skill| skill.enabled)
-        .collect();
+    // The full index is already in the Available Skills footer. Include all index
+    // names for templates that rely on them, but only one worked example.
+    let skills = cowork_tools::interactive::skill_prompt_index(&opts.available_skills);
     let skill_names = skills
-        .iter()
-        .map(|skill| format!("\"{}\"", skill.name))
+        .keys()
+        .map(|name| format!("\"{name}\""))
         .collect::<Vec<_>>()
         .join(", ");
     let skill_examples = skills
         .iter()
-        .map(|skill| {
-            let activity = skill
-                .description
+        .filter(|(name, _)| !name.starts_with('@'))
+        .take(1)
+        .map(|(name, description)| {
+            let activity = description
                 .split('.')
                 .next()
                 .filter(|activity| !activity.is_empty())
-                .unwrap_or(&skill.name);
-            format!(
-                "- {activity} → load the \"{}\" skill before starting",
-                skill.name
-            )
+                .unwrap_or(name);
+            format!("- {activity} → load the \"{name}\" skill before starting")
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -224,8 +220,10 @@ pub(crate) fn system_template_vars(
         ),
         (
             "skillExamples",
-            if skill_examples.is_empty() {
+            if skills.is_empty() {
                 NO_SKILLS_EXAMPLE.to_owned()
+            } else if skill_examples.is_empty() {
+                "- Load the relevant skill index first, then load its matching skill.".to_owned()
             } else {
                 skill_examples
             },

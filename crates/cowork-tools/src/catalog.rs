@@ -11,9 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::agent_tools::all_subagent_tools;
 use crate::bash::BashTool;
-use crate::code_mode_tool::{
-    CatalogToolSearchTool, CodeModeTool, deferred_code_mode_description, is_reserved_code_mode_tool,
-};
+use crate::code_mode_tool::{CatalogToolSearchTool, CodeModeTool, is_reserved_code_mode_tool};
 use crate::context::{
     BuiltinTool, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult,
     normalize_and_validate_args,
@@ -425,20 +423,11 @@ impl DeferredToolCatalog {
     pub fn active_tool_definitions_with_code_mode(
         &self,
         activated: &BTreeSet<String>,
-        include_code_mode: bool,
+        code_mode: Option<&Arc<dyn BuiltinTool>>,
     ) -> Vec<ToolDefinition> {
         let mut defs = self.initial_tool_definitions();
-        if include_code_mode {
-            defs.push(ToolDefinition {
-                name: "codeMode".to_owned(),
-                description: deferred_code_mode_description(
-                    self,
-                    &cowork_js_vm::CodeModeLimits::default(),
-                ),
-                parameters: CodeModeTool::code_mode_input_schema(
-                    cowork_js_vm::CodeModeLimits::default().max_source_bytes,
-                ),
-            });
+        if let Some(tool) = code_mode {
+            defs.push(tool.definition());
         }
         for name in activated {
             if let Some(tool) = self.tools.get(name) {
@@ -480,19 +469,27 @@ impl DeferredToolCatalog {
             .map(|t| SearchableToolEntry {
                 name: t.name().to_owned(),
                 description: t.description().to_owned(),
-                input_schema: t.input_schema(),
+                // Ranking only needs names and descriptions. Materialize schemas for the page.
+                input_schema: Value::Null,
             })
             .collect();
 
-        let (value, discovered_names) = score_and_paginate_tools_with_options(
+        let (mut value, discovered_names) = score_and_paginate_tools_with_options(
             &searchable,
             query,
             namespace,
             limit,
             offset,
             &self.mcp_errors,
-            include_schema,
+            false,
         );
+        if include_schema && let Some(items) = value["tools"].as_array_mut() {
+            for (item, name) in items.iter_mut().zip(&discovered_names) {
+                if let Some(tool) = self.tools.get(name) {
+                    item["inputSchema"] = tool.input_schema();
+                }
+            }
+        }
         Ok(ToolSearchResult {
             value,
             discovered_names,

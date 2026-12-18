@@ -1104,6 +1104,48 @@ pub fn render_skill_body_for_model(skill: &DiscoveredSkill) -> ToolResult<String
     }
 }
 
+/// Synthetic index names cannot collide with valid skill slugs. Only the caller's
+/// already-filtered catalog participates, never a path supplied by a program.
+fn skill_group(skill: &DiscoveredSkill) -> Option<String> {
+    if let Some(plugin) = &skill.plugin_name {
+        return Some(format!("@plugin/{plugin}"));
+    }
+    skill
+        .metadata
+        .get("cowork-group")
+        .filter(|name| is_valid_skill_slug(name))
+        .map(|name| format!("@group/{name}"))
+}
+
+/// Keep small catalogs flat. Larger families advertise their capabilities once by
+/// short name; individual descriptions are available from the skill tool on demand.
+pub fn skill_prompt_index(skills: &BTreeMap<String, DiscoveredSkill>) -> BTreeMap<String, String> {
+    let mut index = BTreeMap::new();
+    let mut groups = BTreeMap::<String, Vec<&DiscoveredSkill>>::new();
+    for skill in skills.values().filter(|s| s.enabled) {
+        if let Some(group) = skill_group(skill) {
+            groups.entry(group).or_default().push(skill);
+        } else {
+            index.insert(skill.name.clone(), skill.description.clone());
+        }
+    }
+    for (group, members) in groups {
+        if members.len() < 3 {
+            for skill in members {
+                index.insert(skill.name.clone(), skill.description.clone());
+            }
+        } else {
+            let names = members
+                .iter()
+                .map(|s| s.raw_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            index.insert(group, format!("Skill index: {names}. Load this index with skill, then load the matching exact skillName."));
+        }
+    }
+    index
+}
+
 pub struct SkillTool;
 
 #[async_trait]
@@ -1113,7 +1155,7 @@ impl BuiltinTool for SkillTool {
     }
 
     fn description(&self) -> &str {
-        "Load the full instructions for a named skill from project (.cowork/skills), user/global (~/.cowork/skills), installed plugins, or built-in directories."
+        "Load instructions by exact skillName. An @plugin/ or @group/ index returns member names and descriptions only; then load the exact member."
     }
 
     fn input_schema(&self) -> Value {
@@ -1150,7 +1192,9 @@ impl BuiltinTool for SkillTool {
             .ok_or_else(|| ToolError::InvalidArguments("skillName is required".to_owned()))?
             .trim();
 
-        if let Some(allowed) = &ctx.allowed_skill_names
+        let is_index = skill_name.starts_with("@plugin/") || skill_name.starts_with("@group/");
+        if !is_index
+            && let Some(allowed) = &ctx.allowed_skill_names
             && !allowed.contains(skill_name)
         {
             return Ok(ToolOutput::Text(format!(
@@ -1158,7 +1202,7 @@ impl BuiltinTool for SkillTool {
             )));
         }
 
-        let catalog = if let Some(cfg) = &ctx.agent_config {
+        let mut catalog = if let Some(cfg) = &ctx.agent_config {
             discover_skills_for_config(cfg)
         } else {
             discover_skills(
@@ -1168,16 +1212,26 @@ impl BuiltinTool for SkillTool {
             )
         };
 
-        let Some(skill) = catalog.get(skill_name) else {
-            let available: Vec<&str> = catalog
-                .keys()
-                .filter(|k| {
-                    ctx.allowed_skill_names
-                        .as_ref()
-                        .is_none_or(|a| a.contains(*k))
-                })
-                .map(String::as_str)
+        catalog.retain(|name, s| {
+            s.enabled
+                && ctx
+                    .allowed_skill_names
+                    .as_ref()
+                    .is_none_or(|a| a.contains(name))
+        });
+        if is_index {
+            let members: Vec<_> = catalog
+                .values()
+                .filter(|s| skill_group(s).as_deref() == Some(skill_name))
+                .map(|s| json!({"skillName": s.name, "description": s.description}))
                 .collect();
+            if members.is_empty() {
+                return Err(ToolError::Execution("Skill index not available.".into()));
+            }
+            return Ok(ToolOutput::Json(json!({"skills":members})));
+        }
+        let Some(skill) = catalog.get(skill_name) else {
+            let available: Vec<_> = skill_prompt_index(&catalog).into_keys().collect();
             return Err(ToolError::Execution(format!(
                 "Skill '{skill_name}' not found. Available skills: {}",
                 if available.is_empty() {

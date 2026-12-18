@@ -2403,6 +2403,12 @@ impl ServerRuntimeState {
             model_max_retries,
         })
         .with_tool_retry_targets(retry_targets)
+        .with_background_compaction(
+            std::env::var("COWORK_COMPACTION_THRESHOLD_TOKENS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|tokens| *tokens >= 8192),
+        )
         .with_tools_disabled(tools_disabled)
         .with_tool_calling(effective_tool_calling);
         let cancel_handle = runner.cancellation_handle();

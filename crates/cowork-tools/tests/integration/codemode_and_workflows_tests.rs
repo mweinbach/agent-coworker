@@ -1391,6 +1391,119 @@ async fn workflow_agent_options_schema_canonical_digest_and_cross_provider_repla
 }
 
 #[tokio::test]
+async fn code_mode_deferred_schemas_are_built_only_for_the_requested_page() {
+    struct DeferredProbe(String, Arc<AtomicUsize>);
+    #[async_trait]
+    impl BuiltinTool for DeferredProbe {
+        fn name(&self) -> &str {
+            &self.0
+        }
+        fn description(&self) -> &str {
+            "Probe deferred input generation"
+        }
+        fn input_schema(&self) -> Value {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"]})
+        }
+        async fn execute(
+            &self,
+            args: Map<String, Value>,
+            _: &ToolExecutionContext,
+        ) -> cowork_tools::ToolResult<cowork_tools::ToolOutput> {
+            Ok(cowork_tools::ToolOutput::Json(args["q"].clone()))
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut tools = cowork_tools::ToolMap::new();
+    for i in 0..100 {
+        let name = format!("mcp__docs__lookup{i}");
+        tools.insert(name.clone(), Arc::new(DeferredProbe(name, count.clone())));
+    }
+    let cm = CodeModeTool::deferred(DeferredToolCatalog::new(tools));
+    assert!(cm.description().contains("docs (100 tools)"));
+    assert!(!cm.description().contains("lookup0"));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = ToolExecutionContext::new_for_tests(
+        tmp.path().to_owned(),
+        tmp.path().to_owned(),
+        ProviderName::Openai,
+        "test",
+    );
+    let result = cm
+        .execute_with_details(
+            r#"
+        const page = await tools.search({ namespace: "docs", limit: 1, includeSchema: false });
+        const {name, call, inputSchema} = page.tools[0];
+        return [call, inputSchema === undefined, await tools[name]({q: "selected"})];
+    "#,
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.value,
+        json!(["tools.mcp__docs__lookup0({ q: string })", true, "selected"])
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let short = cm
+        .execute_with_details("return await tools.mcp__docs__lookup1('short');", &ctx)
+        .await
+        .unwrap();
+    assert_eq!(short.value, "short");
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn code_mode_skill_indexes_are_lazy_and_profile_filtered() {
+    use cowork_tools::{SkillTool, discover_skills, interactive::skill_prompt_index};
+    let root = tempfile::tempdir().unwrap();
+    let ws = root.path().join("ws");
+    let mut ctx = ToolExecutionContext::new_for_tests(
+        root.path().to_owned(),
+        ws.clone(),
+        ProviderName::Openai,
+        "test",
+    );
+    for name in ["docs", "tables", "slides", "hidden"] {
+        let dir = ws.join(".cowork/skills").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"),format!("---\nname: {name}\ndescription: Details for {name}\nmetadata:\n  cowork-group: office\n---\nBody for {name}\n")).unwrap();
+    }
+    let catalog = discover_skills(None, &ctx.cowork_home, &ws);
+    let index = skill_prompt_index(&catalog);
+    assert_eq!(index.len(), 1);
+    assert!(!index["@group/office"].contains("Details for"));
+    ctx.allowed_skill_names = Some(["tables".to_string()].into());
+    let args = |name: &str| serde_json::from_value(json!({"skillName":name})).unwrap();
+    let listed = SkillTool
+        .execute(args("@group/office"), &ctx)
+        .await
+        .unwrap()
+        .to_json_value();
+    assert_eq!(
+        listed,
+        json!({"skills":[{"skillName":"tables","description":"Details for tables"}]})
+    );
+    assert!(
+        SkillTool
+            .execute(args("tables"), &ctx)
+            .await
+            .unwrap()
+            .as_text()
+            .unwrap()
+            .contains("Body for tables")
+    );
+    ctx.allowed_skill_names = Some(Default::default());
+    assert!(
+        SkillTool
+            .execute(args("@group/office"), &ctx)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn code_mode_timeout_and_max_transport_bytes_cancel_hung_nested_tools_promptly() {
     use cowork_js_vm::CodeModeLimits;
     use cowork_tools::{ToolOutput, ToolResult};
@@ -1489,11 +1602,12 @@ async fn code_mode_timeout_and_max_transport_bytes_cancel_hung_nested_tools_prom
             saw_cancel: Arc::clone(&saw_timeout_cancel),
         }),
     );
-    let cm_timeout =
-        CodeModeTool::new(DeferredToolCatalog::new(map1), None).with_limits(CodeModeLimits {
+    let cm_timeout = CodeModeTool::new(DeferredToolCatalog::new(map1.clone()), None).with_limits(
+        CodeModeLimits {
             timeout_ms: 100,
             ..CodeModeLimits::default()
-        });
+        },
+    );
 
     let t0 = Instant::now();
     let timeout_err = cm_timeout
@@ -1517,7 +1631,60 @@ async fn code_mode_timeout_and_max_transport_bytes_cancel_hung_nested_tools_prom
         "expected TimedOut error, got: {timeout_err}"
     );
 
-    // 2. `max_transport_bytes` cancels sibling hung nested tool promptly
+    // 2. A long-lived cell can be polled, cancelled and collected only once.
+    {
+        use cowork_tools::{CodeModeCells, ToolBatchCall};
+        let mut cells = CodeModeCells::new(Arc::new(CodeModeTool::deferred(
+            DeferredToolCatalog::new(map1),
+        )));
+        let call = |name: &str, args: Value| ToolBatchCall {
+            call_id: "cell-test".into(),
+            tool_name: name.into(),
+            arguments: args.as_object().unwrap().clone(),
+        };
+        saw_timeout_cancel.store(false, Ordering::SeqCst);
+        let start = call(
+            "codeMode",
+            json!({"yieldMs":0, "code":"return await tools.hung_tool({});"}),
+        );
+        let control = cells.dispatch(&start, &ctx).await.unwrap().to_json_value();
+        let id = &control["cellId"];
+        assert_eq!(control["status"], "running");
+        assert!(cells.dispatch(&start, &ctx).await.is_err());
+        assert!(cells.handles(&call("toolCall", json!({}))));
+        assert!(
+            cells
+                .dispatch(&call("codeModeWait", json!({"cellId":"wrong"})), &ctx)
+                .await
+                .is_err()
+        );
+        let poll = call("codeModeWait", json!({"cellId":id, "yieldMs":100}));
+        assert_eq!(
+            cells.dispatch(&poll, &ctx).await.unwrap().to_json_value(),
+            control
+        );
+        let stop = call("codeModeWait", json!({"cellId":id, "terminate":true}));
+        assert_eq!(
+            cells.dispatch(&stop, &ctx).await.unwrap().to_json_value()["status"],
+            "cancelled"
+        );
+        assert!(saw_timeout_cancel.load(Ordering::SeqCst));
+        assert!(cells.dispatch(&poll, &ctx).await.is_err());
+        let once = call("codeMode", json!({"code":"return 42;", "yieldMs":0}));
+        let next = cells.dispatch(&once, &ctx).await.unwrap().to_json_value();
+        let collect = call("codeModeWait", json!({"cellId":next["cellId"]}));
+        assert_eq!(
+            cells
+                .dispatch(&collect, &ctx)
+                .await
+                .unwrap()
+                .to_json_value(),
+            42
+        );
+        assert!(cells.dispatch(&collect, &ctx).await.is_err());
+    }
+
+    // 3. `max_transport_bytes` cancels sibling hung nested tool promptly.
     let saw_transport_cancel = Arc::new(AtomicBool::new(false));
     let mut map2: BTreeMap<String, Arc<dyn BuiltinTool>> = BTreeMap::new();
     map2.insert(

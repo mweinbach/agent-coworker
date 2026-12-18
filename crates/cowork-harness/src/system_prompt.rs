@@ -925,13 +925,14 @@ pub fn build_layered_system_prompt(opts: &SystemPromptBuildOptions) -> String {
         if opts.network_enabled { "enabled" } else { "disabled" }
     ));
 
-    if !opts.available_skills.is_empty() {
-        let mut skill_lines = Vec::with_capacity(opts.available_skills.len());
-        for s in opts.available_skills.values() {
-            if s.description.is_empty() {
-                skill_lines.push(format!("- `{}`", s.name));
+    let skills = cowork_tools::interactive::skill_prompt_index(&opts.available_skills);
+    if !skills.is_empty() {
+        let mut skill_lines = Vec::with_capacity(skills.len());
+        for (name, description) in skills {
+            if description.is_empty() {
+                skill_lines.push(format!("- `{name}`"));
             } else {
-                skill_lines.push(format!("- `{}`: {}", s.name, s.description));
+                skill_lines.push(format!("- `{name}`: {description}"));
             }
         }
         sections.push(format!("## Available Skills\n{}", skill_lines.join("\n")));
@@ -988,7 +989,7 @@ pub fn build_layered_system_prompt(opts: &SystemPromptBuildOptions) -> String {
         );
     } else if opts.code_mode_enabled {
         sections.push(
-            "## Code Mode\nWhen a task needs several tool calls, independent calls that can run in parallel, or filtering of large results, prefer one `codeMode` run over many separate tool calls.\n- Call tools directly as `await tools.<name>(input)` (or bracket notation `tools[\"name\"](input)` for non-identifier names).\n- Inspect deferred tool or MCP signatures inside `codeMode` with `await tools.search(\"keyword\")` or `await tools.search({ query?, namespace?, limit?, offset?, includeSchema? })` — each result includes its exact `call` signature and `inputSchema`.\n- Batch independent calls with `Promise.all` / `Promise.allSettled`, await dependent steps in sequence, and `return` only the data you need (read-only tools run concurrently up to 4 at once; unannotated or mutating tools serialize automatically).\n- Do not wrap code in markdown fences or pass `codeMode`/`toolSearch`/`toolCall`/`mcpCall` into `tools.<name>`.".to_owned(),
+            "## Code Mode\nPrefer one `codeMode` program for multi-step operations. Use `await tools.<name>(input)`, Promise.all for independent reads, and loops with early returns for checks. Filter or join intermediate data in the VM; return only evidence needed for the next decision. Inspect unfamiliar tools via `await tools.search({ query, namespace?, includeSchema: false })` for compact signatures, or omit includeSchema for full schemas. Nested discovery does not activate top-level tools. Never call meta-tools inside the program.".to_owned(),
         );
     }
 
@@ -1131,7 +1132,7 @@ pub fn render_mcp_prompt_section(
 
     let usage = match mode {
         McpPromptMode::CodeModeDeferred => format!(
-            "MCP tools below are already connected. Before calling an unfamiliar MCP tool, look up its exact input signature with `await tools.search({{ namespace: \"{example_server}\", query: \"...\" }})` inside `codeMode` (or omit `query` to list the server, pass `limit`/`offset`, or set `includeSchema: false` for compact names/descriptions). Inside `codeMode`, call each MCP tool directly as `await tools.<qualified_name>(input)` — do not wrap calls in `mcpCall` or invent names. Outside `codeMode`, `toolSearch` activates matching tools for direct invocation and `toolCall({{ name, arguments }})` runs a single call immediately.\n\n```js\n// 1. Inspect exact signatures for a server namespace (each item includes `call` and `inputSchema`):\nconst matches = await tools.search({{ namespace: \"{example_server}\", query: \"...\", limit: 10 }});\n// 2. Call MCP tools directly and batch independent read calls:\nconst res = await {example_expr}({{ /* matching inputSchema */ }});\nreturn res;\n```\n\nIf an MCP server itself exposes a nested `execute` tool, pass its code as a plain string argument — its inner `tools` object belongs to that server's sandbox, separate from Cowork's `tools`. Read-only tools run concurrently (up to 4 at once); unannotated or mutating tools serialize automatically."
+            "Discover tools inside `codeMode` with `await tools.search({{ namespace: \"{example_server}\", query: \"...\", includeSchema: false }})`. Use the exact qualified `call` signature returned. Omit query to browse, use offset for more, and omit includeSchema for full schemas."
         ),
         McpPromptMode::CodeModeOnly => format!(
             "MCP tools below are already connected. Prefer `codeMode` for calling MCP tools (especially multi-step calls, parallel reads, or filtering large outputs): inspect exact input shapes with `await tools.search({{ namespace: \"{example_server}\", query: \"...\" }})` and call them directly as `await tools.<qualified_name>(input)`. `toolSearch` and `mcpCall({{ tool, arguments }})` also remain available for single calls.\n\n```js\nconst matches = await tools.search({{ namespace: \"{example_server}\", query: \"...\", limit: 10 }});\nconst res = await {example_expr}({{ /* matching inputSchema */ }});\nreturn res;\n```\n\nIf an MCP server itself exposes a nested `execute` tool, pass its code as a plain string argument — its inner `tools` object belongs to that server's sandbox, separate from Cowork's `tools`."
@@ -1152,7 +1153,7 @@ pub fn render_mcp_prompt_section(
         let mut catalog_lines = Vec::new();
         let mut used_chars = 0usize;
         catalog_lines.push(
-            "### MCP Namespaces\nA namespace is an MCP server, not a tool. Use its name as `namespace` when searching; call the exact `mcp__...` tool names listed under it."
+            "### MCP Namespaces\nA namespace is a server, not a tool. Search by namespace for exact tool names."
                 .to_owned(),
         );
 
@@ -1175,7 +1176,7 @@ pub fn render_mcp_prompt_section(
             used_chars += header.chars().count();
             catalog_lines.push(header);
 
-            if server.tools.is_empty() {
+            if server.tools.is_empty() || matches!(mode, McpPromptMode::CodeModeDeferred) {
                 continue;
             }
 
@@ -1343,14 +1344,18 @@ mod mcp_prompt_tests {
 
         let rendered = render_mcp_prompt_section(&catalog, McpPromptMode::CodeModeDeferred)
             .expect("non-empty MCP catalog renders");
-        let idx_alpaca = rendered.find("tools.mcp__executor__alpaca").unwrap();
-        let idx_google = rendered.find("tools.mcp__executor__google").unwrap();
+        assert!(rendered.contains("**executor** (2 tools)"));
+        assert!(!rendered.contains("mcp__executor__"));
+        assert!(!rendered.contains("Live Google"));
+        let full = render_mcp_prompt_section(&catalog, McpPromptMode::CodeModeOnly).unwrap();
+        let idx_alpaca = full.find("tools.mcp__executor__alpaca").unwrap();
+        let idx_google = full.find("tools.mcp__executor__google").unwrap();
         assert!(
             idx_alpaca < idx_google,
             "tools must be sorted alphabetically"
         );
-        assert!(rendered.contains("Live Google (Gmail, Calendar)"));
-        assert!(!rendered.contains("Second line ignored"));
+        assert!(full.contains("Live Google (Gmail, Calendar)"));
+        assert!(!full.contains("Second line ignored"));
         assert!(rendered.contains("tools.search({ namespace: \"executor\""));
         assert!(rendered.contains("### MCP Server Errors"));
         assert!(rendered.contains("`broken`: connection refused"));

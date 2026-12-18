@@ -189,38 +189,27 @@ pub fn tool_listing(name: &str, description: &str, input_schema: &Value) -> Stri
 
 /// Core workspace tools rendered in full inside `codeMode`'s description when `deferredToolSearch`
 /// is also enabled; everything else stays compact/grouped by name or MCP namespace until searched.
-pub const CODE_MODE_CORE_EAGER_TOOLS: &[&str] = &[
-    "bash",
-    "read",
-    "write",
-    "edit",
-    "glob",
-    "grep",
-    "html_render",
-    "html_preview",
-];
+pub const CODE_MODE_CORE_EAGER_TOOLS: &[&str] =
+    &["bash", "read", "write", "edit", "glob", "grep", "skill"];
 
 fn code_mode_preamble(limits: &CodeModeLimits, deferred: bool, has_mcp: bool) -> String {
     let timeout_s = limits.timeout_ms.div_ceil(1000);
     let search_line = if deferred {
-        "- The list below shows ready core tools and compact names/namespaces for deferred tools. Before calling a deferred tool or MCP tool whose exact input shape is not shown, call `await tools.search({ query, namespace?, limit?, offset?, includeSchema? })` (or `await tools.search(\"keyword\")`) to inspect its `call` signature and `inputSchema`."
+        "Use `await tools.search({ query?, namespace?, limit?, offset?, includeSchema: false })` for compact signatures. Omit includeSchema for full inputSchema."
     } else {
-        "- Do not guess or rename tools: `await tools.search(query)` or `await tools.search({ query?, namespace?, limit?, offset? })` finds tools and returns each one's `call` signature and full `inputSchema`."
+        "Use `await tools.search(query)` for signatures and inputSchema."
     };
     let mcp_line = if has_mcp {
-        "\n- MCP tools use their exact qualified names (`await tools.mcp__server__tool({ ... })`, or `tools[\"mcp__server__odd-name\"]({ ... })` when not an identifier). If an MCP server itself exposes a nested `execute` tool, pass its code as a plain string argument — its inner `tools` object is that server's own sandbox, separate from Cowork's `tools`."
+        " Call exact MCP names, e.g. `tools.mcp__server__tool(input)`. A nested MCP execute tool takes code as a string and has its own tools."
     } else {
         ""
     };
     format!(
-        "Run a JavaScript or TypeScript async function body that calls tools and combines their results in one step. Send only the code: no code fence and no JSON or other wrapper around it.
-- Call tools directly as `await tools.<name>(input)` with one input object matching the signature listed below, e.g. `await tools.read({{ filePath: \"src/main.rs\" }})`. Use the exact names shown, including bracket notation for names that are not identifiers (`tools[\"server.tool\"]({{ ... }})`).
-{search_line}{mcp_line}
-- Run independent calls concurrently with `Promise.all([...])`, or `Promise.allSettled([...])` when some may fail (then check each result's `status`). Await calls that depend on earlier results in sequence. Tools marked read-only run concurrently (up to {concurrency} at once); unannotated or mutating tools serialize automatically.
-- Await every call whose result or effect matters. Un-awaited calls still finish before the run ends, but their failures are not reported.
-- A tool resolves with its output (JSON data; text tools resolve with a string) and rejects with an Error explaining the failure: use try/catch to recover, or let it fail the run.
-- `return` JSON-serializable data; that is the tool result. Return only what you need, not whole raw outputs. `console.log` lines come back as logs.
-- Each run is a fresh program; nothing carries over between runs. There is no filesystem, network, `process`, timers (no `setTimeout` or sleep), `import`, or `eval`: everything outside goes through `tools`. Limits per run: {timeout_s}s, {max_calls} tool calls.",
+        "Run one async JS/TS function body (no fences). Use `await tools.<name>(input)` or `tools[\"odd-name\"](input)` with one matching object. Tools resolve to JSON or text and reject on error.
+- {search_line}{mcp_line}
+- Await every call. Batch independent reads with Promise.all or Promise.allSettled (check status); up to {concurrency} run at once. Mutations serialize. Use loops, branches and early returns instead of relaying results through the model.
+- Filter and join here. Only `return` the JSON needed for the next decision; console logs are diagnostic only.
+- Fresh VM; no ambient I/O, timers, import or eval. Default: {timeout_s}s, {max_calls} calls.",
         concurrency = limits.max_concurrency,
         max_calls = limits.max_calls,
     )
@@ -288,9 +277,7 @@ pub fn render_deferred_code_mode_description<'a>(
     let mut used = 0usize;
 
     for (name, description, schema) in entries {
-        let is_core = CODE_MODE_CORE_EAGER_TOOLS
-            .iter()
-            .any(|core| core.eq_ignore_ascii_case(name));
+        let is_core = CODE_MODE_CORE_EAGER_TOOLS.contains(&name);
         if is_core {
             let line = tool_listing(name, description, &schema);
             if used + line.len() <= CATALOG_BUDGET_CHARS {

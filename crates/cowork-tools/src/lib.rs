@@ -6,6 +6,7 @@
 pub mod agent_tools;
 pub mod bash;
 pub mod catalog;
+mod code_mode_cells;
 pub mod code_mode_prompt;
 pub mod code_mode_tool;
 pub mod context;
@@ -37,6 +38,7 @@ pub use catalog::{
     DeferredToolCatalog, MAX_PARALLEL_READ_BATCH, ParallelTestHook, ToolBatchCall, ToolBatchResult,
     ToolMap, ToolSearchResult, create_builtin_tools, execute_tool_batch,
 };
+pub use code_mode_cells::CodeModeCells;
 pub use code_mode_tool::{
     CODE_MODE_DESCRIPTION, CatalogToolSearchTool, CodeModeTool, code_mode_description,
     deferred_code_mode_description, is_reserved_code_mode_tool,
@@ -118,7 +120,7 @@ pub use workflow::{
 pub use worktree::{CreatedWorktree, WorktreeCreateOptions, WorktreeService};
 
 /// Canonical built-in tool identifiers registered by the harness.
-pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 32] = [
+pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 33] = [
     "bash",
     "read",
     "write",
@@ -140,6 +142,7 @@ pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 32] = [
     "toolSearch",
     "mcpCall",
     "codeMode",
+    "codeModeWait",
     "workflow",
     "createTask",
     "taskUpdate",

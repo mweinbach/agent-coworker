@@ -41,6 +41,7 @@ Notes:
 - `toolOutputOverflowChars`
 - `COWORK_CODE_MODE` or `toolCalling.codeMode` (defaults to `true`; enables programmatic tool calling; set to `false` to disable)
 - `COWORK_DEFERRED_TOOL_SEARCH` or `toolCalling.deferredToolSearch` (defaults to `true`; enables deferred tool discovery; set to `false` to disable)
+- `COWORK_COMPACTION_THRESHOLD_TOKENS` (server process environment, optional): enable [background compaction](tool-calling.md#background-compaction) in eligible local tool loops. Use a prompt-token threshold below your model's context limit, leaving headroom for tool results and output. Unset, invalid, or below 8192 disables it. This can make an additional billable request to the same model.
 - `COWORK_TOOL_CALLING_STRATEGY` or `toolCalling.strategy` (`"auto"` | `"native"` | `"harness"`, defaults to `"auto"`; see [`tool-calling.md`](./tool-calling.md))
 - `providerOptions`: configure custom inference endpoints in user config as `providerOptions.<provider>.baseUrl`. A legacy top-level `providerOptions.baseUrl` belongs to the provider selected in user config (otherwise `AGENT_PROVIDER` or the built-in default); changing providers for a project, thread, or capability check does not redirect that provider’s credentials.
 - `command`

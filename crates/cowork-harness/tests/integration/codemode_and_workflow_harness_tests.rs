@@ -200,11 +200,16 @@ async fn turn_runner_composes_code_mode_with_deferred_tool_search_and_rolls_up_w
     // ------------------------------------------------------------------------
     // Part 1: `TurnStepRunner` with `deferred_tool_search = true` + `codeMode = true`
     // ------------------------------------------------------------------------
+    let first_tools = Arc::new(Mutex::new(Vec::new()));
+    let saved = first_tools.clone();
+    let on_yield = first_tools.clone();
     let transport = Arc::new(QueueTransport::new(vec![
-        Box::new(|req| {
+        Box::new(move |req| {
+            *saved.lock() = req.tools.clone();
             let names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
             assert!(
                 names.contains(&"codeMode")
+                    && names.contains(&"codeModeWait")
                     && names.contains(&"toolSearch")
                     && names.contains(&"toolCall"),
                 "initial deferred surface must expose codeMode + toolSearch + toolCall: {names:?}"
@@ -219,6 +224,7 @@ async fn turn_runner_composes_code_mode_with_deferred_tool_search_and_rolls_up_w
                     id: "tc_cm_1".to_owned(),
                     name: "codeMode".to_owned(),
                     arguments: serde_json::from_value(json!({
+                        "yieldMs": 0,
                         "code": r#"
                             const searchRes: any = await tools.search("read");
                             const fileText: any = await tools.call("read", { filePath: "hello.txt" });
@@ -241,26 +247,61 @@ async fn turn_runner_composes_code_mode_with_deferred_tool_search_and_rolls_up_w
                 model_usages: Vec::new(),
             })
         }),
-        Box::new(|req| {
-            let names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
-            assert!(
-                names.contains(&"read"),
-                "`read` discovered/invoked inside codeMode must activate on subsequent steps: {names:?}"
+        Box::new(move |req| {
+            assert_eq!(req.tools, *on_yield.lock());
+            let ContentBlock::ToolResult {
+                structured_meta: Some(control),
+                ..
+            } = &req.messages.last().unwrap().content[0]
+            else {
+                panic!("expected running cell")
+            };
+            assert_eq!(control["status"], "running");
+            Ok(ProviderStepResult {
+                assistant: assistant_msg(vec![ContentBlock::ToolCall {
+                    id: "tc_wait".to_owned(),
+                    name: "codeModeWait".to_owned(),
+                    arguments: serde_json::from_value(json!({"cellId": control["cellId"]}))
+                        .unwrap(),
+                    partial_json: None,
+                    provider_meta: ProviderOpaqueMeta::default(),
+                }]),
+                persisted_assistant: None,
+                usage: TurnUsage::default(),
+                continuation: None,
+                raw_events: Vec::new(),
+                model_usages: Vec::new(),
+            })
+        }),
+        Box::new(move |req| {
+            assert_eq!(
+                req.tools,
+                *first_tools.lock(),
+                "nested discovery and calls must leave the entire provider tool prefix unchanged"
             );
             let tool_msg = req
                 .messages
                 .iter()
+                .rev()
                 .find(|m| m.role == MessageRole::Tool)
                 .expect("tool result message");
             let ContentBlock::ToolResult {
                 is_error,
                 ref content,
+                structured_meta: Some(ref value),
                 ..
             } = tool_msg.content[0]
             else {
                 panic!("expected ToolResult");
             };
             assert!(!is_error, "codeMode tool call must succeed: {content:?}");
+            assert_eq!(value["matched"], true);
+            assert!(
+                value["fileText"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Hello from harness")
+            );
             Ok(ProviderStepResult {
                 assistant: assistant_msg(vec![ContentBlock::Text {
                     text: "codeMode completed cleanly.".to_owned(),

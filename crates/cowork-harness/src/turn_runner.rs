@@ -22,7 +22,7 @@ use cowork_providers::{
 };
 use cowork_sandbox::{SandboxPolicy, policy_allows_network};
 use cowork_tools::{
-    ApprovalDecisionRequest, ApprovalHandler, CatalogToolSearchTool, CodeModeTool,
+    ApprovalDecisionRequest, ApprovalHandler, CatalogToolSearchTool, CodeModeCells, CodeModeTool,
     CostTrackerBridge, DeferredToolCatalog, StructuredQuestionOption, StructuredUserQuestion,
     ToolBatchCall, ToolExecutionContext, ToolMap, ToolOutput, assert_write_path_allowed,
     create_builtin_tools, execute_tool_batch, maybe_spill_tool_output_with_inner,
@@ -34,6 +34,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::compaction::Compaction;
 use crate::interactions::{
     HarnessEventSink, InteractionManager, ModelCallOutcome, ModelCallRecord,
 };
@@ -129,6 +130,7 @@ pub struct TurnStepRunner {
     tool_retry_targets: Vec<ToolRetryTarget>,
     tools_disabled: bool,
     tool_calling_override: Option<ToolCallingConfig>,
+    compaction_threshold: Option<u64>,
     codex_catalog: CodexBridgeCatalog,
 }
 
@@ -192,6 +194,7 @@ impl TurnStepRunner {
             tool_retry_targets: Vec::new(),
             tools_disabled: false,
             tool_calling_override: None,
+            compaction_threshold: None,
             codex_catalog: CodexBridgeCatalog::default(),
         }
     }
@@ -220,6 +223,12 @@ impl TurnStepRunner {
     /// for this turn.
     pub fn with_tool_calling(mut self, tool_calling: ToolCallingConfig) -> Self {
         self.tool_calling_override = Some(tool_calling);
+        self
+    }
+
+    /// Opt into an additional, same-model summary call during long tool loops.
+    pub fn with_background_compaction(mut self, threshold_tokens: Option<u64>) -> Self {
+        self.compaction_threshold = threshold_tokens;
         self
     }
 
@@ -369,6 +378,7 @@ impl TurnStepRunner {
             });
 
         let shared_activated = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+        let mut cells = None;
         let (
             mut tools_map,
             deferred_catalog,
@@ -621,15 +631,16 @@ impl TurnStepRunner {
             let deferred_catalog =
                 DeferredToolCatalog::new(catalog_tools).with_mcp_errors(mcp_errors);
             if use_harness_code_mode {
-                let activated_for_cm =
-                    use_harness_tool_search.then(|| Arc::clone(&shared_activated));
-                tools_map.insert(
-                    "codeMode".to_owned(),
-                    Arc::new(CodeModeTool::new(
-                        deferred_catalog.clone(),
-                        activated_for_cm,
-                    )),
-                );
+                let tool = Arc::new(if effective_tool_calling.deferred_tool_search {
+                    CodeModeTool::deferred(deferred_catalog.clone())
+                } else {
+                    CodeModeTool::new(deferred_catalog.clone(), None)
+                });
+                // Codex's dynamic bridge dispatches outside this step loop.
+                if self.cfg.provider != ProviderName::CodexCli {
+                    cells = Some(CodeModeCells::new(tool.clone()));
+                }
+                tools_map.insert("codeMode".to_owned(), tool);
                 if !effective_tool_calling.deferred_tool_search {
                     tools_map.insert(
                         "toolSearch".to_owned(),
@@ -708,17 +719,18 @@ impl TurnStepRunner {
             )
         };
 
-        let mcp_prompt_mode = if use_harness_code_mode && use_harness_tool_search {
-            McpPromptMode::CodeModeDeferred
-        } else if use_harness_code_mode {
-            McpPromptMode::CodeModeOnly
-        } else if use_harness_tool_search {
-            McpPromptMode::HarnessDeferred
-        } else if use_native_tool_search {
-            McpPromptMode::NativeDeferred
-        } else {
-            McpPromptMode::StandardProxy
-        };
+        let mcp_prompt_mode =
+            if use_harness_code_mode && effective_tool_calling.deferred_tool_search {
+                McpPromptMode::CodeModeDeferred
+            } else if use_harness_code_mode {
+                McpPromptMode::CodeModeOnly
+            } else if use_harness_tool_search {
+                McpPromptMode::HarnessDeferred
+            } else if use_native_tool_search {
+                McpPromptMode::NativeDeferred
+            } else {
+                McpPromptMode::StandardProxy
+            };
         let effective_system_prompt =
             render_mcp_prompt_section(&mcp_prompt_catalog, mcp_prompt_mode)
                 .map(|section| insert_mcp_prompt_section(&self.cfg.system_prompt, &section))
@@ -802,7 +814,7 @@ impl TurnStepRunner {
             if self.tools_disabled {
                 Some((Vec::new(), Vec::new()))
             } else if !use_harness_tool_search {
-                let defs: Vec<ToolDefinition> = if use_native_tool_search {
+                let mut defs: Vec<ToolDefinition> = if use_native_tool_search {
                     let deferred_set: HashSet<&str> = native_plan
                         .deferred_tool_names
                         .iter()
@@ -819,15 +831,38 @@ impl TurnStepRunner {
                 } else {
                     tools_map.values().map(|t| t.definition()).collect()
                 };
+                if let Some(cells) = &cells {
+                    cells.extend_definitions(&mut defs);
+                }
                 let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
                 Some((defs, names))
             } else {
                 None
             };
         let mut cached_deferred_tools: Option<(usize, Vec<ToolDefinition>, Vec<String>)> = None;
+        // Only local function dispatch is safe for a speculative request. Provider-side
+        // tools, live agent sessions and Gemini interactions can run actions autonomously.
+        let local_only = !self.tools_disabled
+            && native_plan.is_empty()
+            && !matches!(
+                self.cfg.provider,
+                ProviderName::CodexCli
+                    | ProviderName::ClaudeSdk
+                    | ProviderName::AntigravityAcp
+                    | ProviderName::Google
+            );
+        let mut compaction = Compaction::new(self.compaction_threshold.filter(|_| local_only));
 
         'step_loop: for step_index in 0..max_steps {
             steps_exhausted = false;
+            if !history_requires_unmixed_continuation(&history)
+                && let Some(usage) = compaction.collect(false).await
+            {
+                accumulate_usage(&mut total_usage, &usage);
+                if compaction.is_compacted() {
+                    current_continuation = None;
+                }
+            }
             if self.cancel_token.is_cancelled() || *self.cancel_rx.borrow() {
                 status = "interrupted".to_owned();
                 break 'step_loop;
@@ -899,10 +934,13 @@ impl TurnStepRunner {
                     {
                         (defs.clone(), names.clone())
                     } else {
-                        let defs = deferred_catalog.active_tool_definitions_with_code_mode(
+                        let mut defs = deferred_catalog.active_tool_definitions_with_code_mode(
                             &activated,
-                            tools_map.contains_key("codeMode"),
+                            tools_map.get("codeMode"),
                         );
+                        if let Some(cells) = &cells {
+                            cells.extend_definitions(&mut defs);
+                        }
                         let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
                         cached_deferred_tools = Some((act_len, defs.clone(), names.clone()));
                         (defs, names)
@@ -955,23 +993,25 @@ impl TurnStepRunner {
             };
             let req_tools_for_fp = step_tool_defs.clone();
             let req_auth_for_fp = auth_names.clone();
-            let mut req_slot = Some(ProviderStepRequest {
+            let view = compaction.view(&history);
+            let make_request = |tools, auth_names, continuation| ProviderStepRequest {
                 model_id: self.cfg.model_id.clone(),
                 base_url: self.cfg.base_url.clone(),
                 api_key: self.cfg.api_key.clone(),
                 extra_headers: self.cfg.extra_headers.clone(),
                 system_prompt: effective_system_prompt.clone(),
-                messages: history.clone(),
-                tools: step_tool_defs,
+                messages: view.to_vec(),
+                tools,
                 authorized_tool_names: Some(auth_names),
                 provider_options: step_provider_options.clone(),
-                continuation: valid_cont,
+                continuation,
                 policy: RequestPolicy {
                     max_attempts: 1,
                     ..policy
                 },
                 turn_id: self.cfg.turn_id.clone(),
-            });
+            };
+            let mut req_slot = Some(make_request(step_tool_defs, auth_names, valid_cont));
 
             let budget = if exempt_from_step_budget {
                 StepBudget::unbounded(Some(self.cancel_token.clone()))
@@ -1054,7 +1094,7 @@ impl TurnStepRunner {
                     model_id: &self.cfg.model_id,
                     duration_ms: step_started.elapsed().as_millis() as u64,
                     system_prompt: &effective_system_prompt,
-                    messages: &history,
+                    messages: &view,
                     outcome,
                 });
             };
@@ -1214,8 +1254,6 @@ impl TurnStepRunner {
                 }
             }
 
-            history.extend(delivered_steers.into_iter().map(build_steer_user_message));
-
             let requires_continuation_step = step_ok
                 .assistant
                 .provider_meta
@@ -1223,6 +1261,47 @@ impl TurnStepRunner {
                 .get("requiresContinuationStep")
                 .and_then(Value::as_bool)
                 == Some(true);
+
+            // Snapshot the exact input of the completed step, before appending the
+            // assistant's calls. Their matching results will always stay in the tail.
+            if compaction.observe(step_ok.usage.prompt_tokens, &history)
+                && !tool_calls.is_empty()
+                && step_index + 1 < max_steps
+                && !requires_continuation_step
+                && !history_requires_unmixed_continuation(&history)
+                && !cells.as_ref().is_some_and(CodeModeCells::has_pending)
+                && !self.cancel_token.is_cancelled()
+                && !shared_cost.lock().0.is_budget_exceeded()
+            {
+                let request = make_request(req_tools_for_fp.clone(), req_auth_for_fp.clone(), None);
+                let provider = self.cfg.provider;
+                let model = self.cfg.model_id.clone();
+                let bridge = TurnSharedCostBridge {
+                    state: shared_cost.clone(),
+                    sink: sink.clone(),
+                    session_id: self.cfg.thread_id.clone(),
+                    turn_id: self.cfg.turn_id.clone(),
+                };
+                compaction.start(
+                    transport.clone(),
+                    request,
+                    history.len(),
+                    &self.cancel_token,
+                    move |result| {
+                        let _ = bridge.charge(|tracker| {
+                            tracker.record_turn_by_model(
+                                &bridge.turn_id,
+                                provider,
+                                &model,
+                                result.usage.clone(),
+                                &result.model_usages,
+                            );
+                            Ok(())
+                        });
+                    },
+                );
+            }
+            history.extend(delivered_steers.into_iter().map(build_steer_user_message));
 
             let persisted_assistant = step_ok
                 .persisted_assistant
@@ -1252,7 +1331,7 @@ impl TurnStepRunner {
                             system_prompt: &effective_system_prompt,
                             tools: &tools,
                             authorized_tool_names: Some(req_auth_for_fp.as_slice()),
-                            canonical_prefix: &history,
+                            canonical_prefix: &compaction.view(&history),
                             stream_options: &step_provider_options,
                         });
                 }
@@ -1312,6 +1391,31 @@ impl TurnStepRunner {
                     }
 
                     let call = &tool_calls[idx];
+                    if let Some(cells) = &mut cells
+                        && cells.handles(call)
+                    {
+                        let result = cells.dispatch(call, teardown.tool_ctx).await;
+                        result_slots[idx] = Some(finalize_tool_call_result(
+                            &self.cfg.turn_id,
+                            ToolCallIdent {
+                                call_id: &call.call_id,
+                                tool_name: &call.tool_name,
+                                inner_tool_name: None,
+                            },
+                            result,
+                            teardown.tool_ctx,
+                            // A running cell's small control message must always include its id.
+                            if cells.has_pending() {
+                                None
+                            } else {
+                                self.cfg.overflow_threshold_chars
+                            },
+                            &mut projector,
+                            &emit_stream_event,
+                        ));
+                        idx += 1;
+                        continue;
+                    }
                     if use_harness_tool_search
                         && matches!(call.tool_name.as_str(), "toolSearch" | "toolCall")
                     {
@@ -1365,6 +1469,7 @@ impl TurnStepRunner {
 
                     let batch_start = idx;
                     while idx < tool_calls.len()
+                        && !cells.as_ref().is_some_and(|c| c.handles(&tool_calls[idx]))
                         && !(use_harness_tool_search
                             && matches!(
                                 tool_calls[idx].tool_name.as_str(),
@@ -1506,6 +1611,16 @@ impl TurnStepRunner {
             steps_exhausted = true;
         }
 
+        if let Some(usage) = compaction.collect(true).await {
+            accumulate_usage(&mut total_usage, &usage);
+        }
+        // A continuation over a transient view is invalid against the full saved transcript.
+        if compaction.is_compacted() {
+            current_continuation = None;
+        }
+        if let Some(cells) = &mut cells {
+            cells.cancel_pending().await;
+        }
         if status == "interrupted" {
             interactions.cancel_all_pending("Turn interrupted.");
             steer.interrupt_codex_if_bound();
@@ -3917,6 +4032,146 @@ mod tests {
                 raw_events: Vec::new(),
                 model_usages: Vec::new(),
             })
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_overlaps_foreground_keeps_tail_and_charges_even_rejected_summaries() {
+        struct Probe {
+            foreground: ThreeStepUsageTransport,
+            requests: Mutex<Vec<ProviderStepRequest>>,
+            summary: Mutex<Option<ProviderStepRequest>>,
+            second_step: tokio::sync::Notify,
+            reject: bool,
+        }
+        #[async_trait]
+        impl ProviderTransport for Probe {
+            async fn stream_step(
+                &self,
+                req: ProviderStepRequest,
+                budget: &StepBudget,
+                emit: &mut cowork_providers::StreamEventCallback<'_>,
+            ) -> Result<
+                cowork_providers::ProviderStepResult,
+                cowork_inference::ProviderTransportError,
+            > {
+                let summary = req.messages.last().is_some_and(|msg| {
+                    assistant_content_text(&msg.content)
+                        .is_some_and(|t| t.starts_with("Summarize the work so far"))
+                });
+                if summary {
+                    assert!(self.summary.lock().replace(req).is_none());
+                    // Would deadlock if the foreground waited as soon as we crossed 70%.
+                    self.second_step.notified().await;
+                    let mut assistant = new_user_text_message("compact handoff");
+                    assistant.role = MessageRole::Assistant;
+                    if self.reject {
+                        assistant.stop_reason = Some(cowork_inference::StopReason::Length);
+                    }
+                    return Ok(cowork_providers::ProviderStepResult {
+                        assistant,
+                        persisted_assistant: None,
+                        continuation: None,
+                        usage: TurnUsage {
+                            prompt_tokens: 7000,
+                            completion_tokens: 20,
+                            total_tokens: 7020,
+                            ..Default::default()
+                        },
+                        raw_events: Vec::new(),
+                        model_usages: Vec::new(),
+                    });
+                }
+                self.requests.lock().push(req.clone());
+                let mut result = self.foreground.stream_step(req, budget, emit).await?;
+                let input = match self.requests.lock().len() {
+                    1 => 7000,
+                    2 => {
+                        self.second_step.notify_one();
+                        10_000
+                    }
+                    _ => 1000,
+                };
+                result.usage.prompt_tokens = input;
+                result.usage.total_tokens = input + result.usage.completion_tokens;
+                Ok(result)
+            }
+        }
+        for reject in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let runner = TurnStepRunner::new(test_config(ProviderName::Openai, "gpt-test", 4))
+                .with_background_compaction(Some(10_000));
+            let mut ctx = ToolExecutionContext::new_for_tests(
+                tmp.path().into(),
+                tmp.path().into(),
+                ProviderName::Openai,
+                "gpt-test",
+            );
+            let sink: Arc<dyn HarnessEventSink> = Arc::new(NullSink);
+            let im = Arc::new(InteractionManager::new("t", sink.clone()));
+            let steer = Arc::new(SteerCoordinator::new("t", "turn", sink.clone(), None));
+            let probe = Arc::new(Probe {
+                foreground: ThreeStepUsageTransport {
+                    steps: Mutex::new(0),
+                },
+                requests: Mutex::new(Vec::new()),
+                summary: Mutex::new(None),
+                second_step: tokio::sync::Notify::new(),
+                reject,
+            });
+            let mut cost = SessionCostTracker::new("t", None);
+            let mut long = new_user_text_message("evidence ".repeat(4000));
+            long.role = MessageRole::Assistant;
+            let history = vec![
+                new_user_text_message("original scope"),
+                long,
+                new_user_text_message("continue"),
+            ];
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(3),
+                runner.run_turn(
+                    probe.clone(),
+                    history.clone(),
+                    &mut ctx,
+                    &im,
+                    &steer,
+                    &mut cost,
+                    None,
+                    sink,
+                ),
+            )
+            .await
+            .expect("foreground must reach the second step while the summary is pending");
+            assert_eq!(outcome.status, "completed");
+            assert_eq!(outcome.usage.total_tokens, 25_050);
+            assert_eq!(cost.get_snapshot().total_tokens, 25_050);
+            assert_eq!(&outcome.messages[..3], history.as_slice());
+            let requests = probe.requests.lock();
+            let summary = probe.summary.lock();
+            let snapshot = summary.as_ref().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(snapshot.system_prompt, requests[0].system_prompt);
+            assert_eq!(snapshot.tools, requests[0].tools);
+            assert_eq!(&snapshot.messages[..3], history.as_slice());
+            assert_eq!(&requests[1].messages[..3], history.as_slice());
+            let last = &requests[2].messages;
+            assert_eq!(
+                &last[3..],
+                &outcome.messages[3..7],
+                "both post-snapshot tool pairs survive"
+            );
+            if reject {
+                assert_eq!(&last[..3], history.as_slice());
+            } else {
+                assert_eq!(last[0], history[0]);
+                assert_eq!(last[1], history[2]);
+                assert_eq!(last[2].role, MessageRole::Assistant);
+                assert!(
+                    assistant_content_text(&last[2].content)
+                        .unwrap()
+                        .contains("compact handoff")
+                );
+            }
         }
     }
 

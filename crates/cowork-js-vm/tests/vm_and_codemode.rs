@@ -603,6 +603,37 @@ async fn code_mode_bridges_tools_enforces_concurrency_and_budgets_and_captures_l
     .expect_err("exceeding max_argument_bytes must fail");
     assert!(arg_budget_err.to_string().contains("maxArgumentBytes"));
 
+    // An intermediate payload may exceed the final response limit without losing its tail.
+    let reduce = r#"
+        const result = await tools.call("echo", { big: "a".repeat(4096) + "tail" });
+        return result.arguments.big.slice(-4);
+    "#;
+    for transport in [2048, 16384] {
+        let reduced = execute_code_mode(
+            reduce,
+            Arc::new(EchoCatalog),
+            CodeModeOptions {
+                limits: CodeModeLimits {
+                    max_output_bytes: 512,
+                    max_transport_bytes: transport,
+                    ..CodeModeLimits::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        if transport == 2048 {
+            assert!(
+                reduced
+                    .unwrap_err()
+                    .to_string()
+                    .contains("maxTransportBytes")
+            );
+        } else {
+            assert_eq!(reduced.unwrap().value, "tail");
+        }
+    }
+
     // Budget enforcement: maxOutputBytes
     let out_budget_err = execute_code_mode(
         r#"return { big: "z".repeat(4096) };"#,

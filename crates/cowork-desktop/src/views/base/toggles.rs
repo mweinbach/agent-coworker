@@ -1,10 +1,10 @@
 //! Toggles: the settings switch, the grooved segmented control, and a checkbox with a label.
 
-use rune::{Color, El, row, text};
+use rune::{Color, El, Spring, row, text};
 use rune_kit::{Checkbox, ControlSize, Kit, SegmentedControl, Switch};
 
 use crate::state::AppState;
-use crate::theme::ThemeTokens;
+use crate::theme::{ThemeTokens, layout};
 
 /// The settings switch at Claude's size (a ~36 × 20 capsule with a round knob; accent when on,
 /// a soft neutral track when off). Returns the kit's `Switch`, labelled for assistive
@@ -17,20 +17,30 @@ pub fn settings_switch(checked: bool, label: impl Into<String>) -> Switch {
 }
 
 /// Builds a `SegmentedControl` with the soft groove ([`segmented_groove`]), shrink-wrapped so
-/// column stretch cannot distort it. Configure the control first (`.fit()`, `.label(..)`,
-/// `.on_pick(..)`).
+/// column stretch cannot distort it. Runs the sliding indicator on a critically damped spring and
+/// clips the groove so the active pill can never overshoot past the track into adjacent controls.
 pub fn segmented_control(control: SegmentedControl, k: &Kit) -> El {
-    row().shrink().child(segmented_groove(k, control.build(k)))
+    let built = if k.motion.control == Spring::NONE || k.motion.control.bounce == 0.0 {
+        control.build(k)
+    } else {
+        let mut calm = k.clone();
+        calm.motion.control = Spring::new(k.motion.control.duration, 0.0);
+        control.build(&calm)
+    };
+    row().shrink().child(segmented_groove(k, built))
 }
 
 /// Re-fills a built `rune_kit::SegmentedControl` with a soft groove so the selected pill (the
-/// kit's `bg_base` fill) reads as a raised white (or charcoal) tab, as Claude's toggles do.
+/// kit's `bg_base` fill) reads as a raised white (or charcoal) tab, as Claude's toggles do, and
+/// clips the groove corners so the indicator stays strictly inside.
 pub fn segmented_groove(k: &Kit, built: El) -> El {
-    built.fill(if k.dark {
-        Color::BLACK.alpha(0.24)
-    } else {
-        k.alpha(k.c.text_base, 0.05)
-    })
+    built
+        .clip_rounded(layout::RADIUS_SEGMENTED)
+        .fill(if k.dark {
+            Color::BLACK.alpha(0.24)
+        } else {
+            k.alpha(k.c.text_base, 0.05)
+        })
 }
 
 /// A checkbox followed by its label in muted ink (the composer's "Worktree"); the whole line

@@ -138,8 +138,9 @@ pub const EXPRESSIVE: MotionTokens = MotionTokens {
     style: MotionStyle::Expressive,
     reduced: false,
     spatial: SpatialTokens {
-        // M3 FastSpatial tuned for pointer targets: k ~ 800, zeta = 0.65 (duration 0.22s, bounce 0.35).
-        fast: Spring::new(0.22, 0.35),
+        // M3 FastSpatial tuned for desktop controls: k ~ 800, zeta = 0.78 (duration 0.22s, bounce
+        // 0.22, ~2% peak overshoot) — lively without flinging thumbs, chevrons, or dots past bounds.
+        fast: Spring::new(0.22, 0.22),
         // M3 DefaultSpatial: k ~ 380, zeta = 0.80 (duration 0.32s, bounce 0.20).
         default: Spring::new(0.32, 0.20),
         // M3 SlowSpatial: k ~ 200, zeta = 0.80 (duration 0.44s, bounce 0.20).
@@ -439,8 +440,25 @@ impl MotionTokens {
         }
     }
 
-    /// Adaptive edge drawer transition: flush full-height edge slide + soft edge reveal at full
-    /// opacity on a critically damped spring (opacity-only under Reduce Motion).
+    /// Collapsible body transition for children directly inside a `.fold_glide()` growth row:
+    /// mounts immediately at full opacity so the row's feathered fold clip reveals it, and stays
+    /// opaque while leaving layout flow on close so the shrinking clip wipes over real content
+    /// instead of collapsing an empty gap. Instant under Reduce Motion.
+    pub fn fold_body_transition(self) -> Transition {
+        if self.reduced {
+            Transition::none()
+        } else {
+            Transition::identity()
+                .springs(SpringPair::new(Spring::NONE, self.fold_spring()))
+                .fade_last(0.01)
+        }
+    }
+
+    /// Adaptive edge drawer transition: flush full-height edge slide at full opacity on a
+    /// critically damped spring, holding opacity until the final sliver of exit travel so
+    /// leaving drawers never turn translucent over underlying content (opacity-only under Reduce
+    /// Motion). Omit `Reveal` here because combining `Reveal` with `offset_fraction` masks out
+    /// the leading half of the sliding drawer while it travels.
     pub fn drawer_transition(self, edge: Edge) -> Transition {
         if self.reduced {
             Transition::opacity().springs(self.overlay_card_pair())
@@ -449,10 +467,6 @@ impl MotionTokens {
                 opacity: 1.0,
                 scale: 1.0,
                 offset_fraction: edge.direction(),
-                reveal: Some(Reveal {
-                    edge,
-                    feather: 12.0,
-                }),
                 ..Effect::IDENTITY
             };
             let enter = Spring::new((self.spatial.pane.duration * 0.85).max(0.18), 0.0);
@@ -463,6 +477,7 @@ impl MotionTokens {
                 pop_layout: true,
                 springs: SpringPair::new(enter, exit),
             }
+            .fade_last(0.01)
         }
     }
 
@@ -470,14 +485,15 @@ impl MotionTokens {
     /// its settled-closed (unmounted) state.
     ///
     /// For the leading sidebar, tracks the expanding drawer edge flush (`-(1 - p) * W`,
-    /// physically mirroring close) at full opacity while unfolding (`0.90 -> 1.0`) from the
-    /// divider seam. For the trailing inspector/Canvas, the slot itself glides left from the
-    /// window edge while `pane-content` is pinned at `x = 0` under `.clip_soft(0.0)`. Using a
-    /// non-identity solid entrance (`opacity: 0.999 -> 1.0`, zero offset/scale/clip) marks
-    /// `pane-content` as `Presence::Entering` so newly mounted children ride it at full opacity
-    /// (`rides_parent`) instead of playing Rune's default `0 -> 1` opacity fade, keeping the
-    /// divider, header, and cards locked 1:1 with the moving edge on both open and close.
-    /// Collapses to a crisp opacity fade under Reduce Motion.
+    /// physically mirroring close) at full opacity and full scale (`1.0`) so the header, divider,
+    /// and bottom edge never shrink vertically away from the window chrome. For the trailing
+    /// inspector/Canvas, the slot itself glides left from the window edge while `pane-content` is
+    /// pinned at `x = 0` under `.clip_soft(0.0)`. Using a non-identity solid entrance
+    /// (`opacity: 0.999 -> 1.0`, zero offset/scale/clip) marks `pane-content` as
+    /// `Presence::Entering` so newly mounted children ride it at full opacity (`rides_parent`)
+    /// instead of playing Rune's default `0 -> 1` opacity fade, keeping the divider, header, and
+    /// cards locked 1:1 with the moving edge on both open and close. Collapses to a crisp opacity
+    /// fade under Reduce Motion.
     pub fn pane_content_enter_transition(self, leading: bool, pane_spring: Spring) -> Transition {
         if self.reduced || pane_spring == Spring::NONE {
             let enter =
@@ -486,11 +502,10 @@ impl MotionTokens {
         }
         let enter_effect = if leading {
             // Track the expanding leading drawer edge flush (`-(1 - p) * W`, physically mirroring
-            // close) at full opacity while unfolding/morphing (`0.90 -> 1.0`) from the divider seam.
+            // close) at full opacity and full height (`scale: 1.0`).
             Effect {
                 opacity: 1.0,
-                scale: 0.90,
-                anchor: Vec2::new(1.0, 0.5),
+                scale: 1.0,
                 offset_fraction: Edge::Leading.direction(),
                 ..Effect::IDENTITY
             }
@@ -512,9 +527,9 @@ impl MotionTokens {
     }
 
     /// Collapsible section / folder / panel grow transition: solid full-opacity soft vertical
-    /// wipe (`Edge::Top`), gentle `-6pt` unfold, zero horizontal pinch (`scale: 1.0`), and
-    /// analytical in-flow collapse (`.hold_layout()`) on critically damped springs. Opacity-only
-    /// under Reduce Motion.
+    /// wipe (`Edge::Top`) anchored flush at the seam (`offset: ZERO`) with zero horizontal pinch
+    /// (`scale: 1.0`) and analytical in-flow collapse (`.hold_layout()`) on critically damped
+    /// springs so content never overlaps its header. Opacity-only under Reduce Motion.
     pub fn section_grow_transition(self) -> Transition {
         if self.reduced {
             Transition::opacity().springs(SpringPair::new(self.effects.fast, self.effects.fast))
@@ -522,7 +537,6 @@ impl MotionTokens {
             let eff = Effect {
                 opacity: 1.0,
                 scale: 1.0,
-                offset: Vec2::new(0.0, -6.0),
                 reveal: Some(Reveal {
                     edge: Edge::Top,
                     feather: 14.0,
@@ -539,23 +553,16 @@ impl MotionTokens {
     }
 
     /// Collapsible horizontal/vertical bar or tab-strip reveal from `edge`: solid full-opacity
-    /// directional glide + soft edge wipe with zero horizontal/vertical pinch (`scale: 1.0`) and
-    /// analytical in-flow collapse (`.hold_layout()`) on critically damped springs. Opacity-only
-    /// under Reduce Motion.
+    /// soft edge wipe anchored flush (`offset: ZERO`) with zero pinch (`scale: 1.0`) and
+    /// analytical in-flow collapse (`.hold_layout()`) on critically damped springs so adjacent
+    /// chrome is never overlapped. Opacity-only under Reduce Motion.
     pub fn bar_reveal_transition(self, edge: Edge) -> Transition {
         if self.reduced {
             Transition::opacity().springs(SpringPair::new(self.effects.fast, self.effects.fast))
         } else {
-            let offset = match edge {
-                Edge::Leading => Vec2::new(-4.0, 0.0),
-                Edge::Trailing => Vec2::new(4.0, 0.0),
-                Edge::Top => Vec2::new(0.0, -4.0),
-                Edge::Bottom => Vec2::new(0.0, 4.0),
-            };
             let eff = Effect {
                 opacity: 1.0,
                 scale: 1.0,
-                offset,
                 reveal: Some(Reveal {
                     edge,
                     feather: 10.0,
@@ -607,9 +614,10 @@ impl MotionTokens {
         Transition::opacity().springs(self.scrim_pair())
     }
 
-    /// Inline banner, notice, and callout entrance/exit: solid top-down reveal + gentle `-6pt`
-    /// unfold with zero horizontal pinch (`scale: 1.0`) and in-flow collapse on critically damped
-    /// springs (opacity-only under Reduce Motion).
+    /// Inline banner, notice, and callout entrance/exit: solid top-down reveal anchored flush at
+    /// the seam (`offset: ZERO`) with zero horizontal pinch (`scale: 1.0`) and in-flow collapse
+    /// on critically damped springs so banners never bleed into toolbars or headers above
+    /// (opacity-only under Reduce Motion).
     pub fn banner_transition(self) -> Transition {
         if self.reduced {
             Transition::opacity().springs(SpringPair::new(self.effects.fast, self.effects.fast))
@@ -617,7 +625,6 @@ impl MotionTokens {
             let eff = Effect {
                 opacity: 1.0,
                 scale: 1.0,
-                offset: Vec2::new(0.0, -6.0),
                 reveal: Some(Reveal {
                     edge: Edge::Top,
                     feather: 12.0,
@@ -634,9 +641,10 @@ impl MotionTokens {
     }
 
     /// Expanding disclosure / collapsible body transition: solid full-opacity top-down curtain
-    /// wipe with zero horizontal pinch (`scale: 1.0`), gentle `-4pt` unfold, and analytical
-    /// in-flow collapse (`.hold_layout()`), driven by critically damped springs so inline prose
-    /// and bordered cards never squeeze inward or wobble (opacity-only under Reduce Motion).
+    /// wipe anchored flush at the seam (`offset: ZERO`) with zero horizontal pinch (`scale: 1.0`)
+    /// and analytical in-flow collapse (`.hold_layout()`), driven by critically damped springs so
+    /// inline prose and bordered cards never squeeze inward, wobble, or overlap their header
+    /// (opacity-only under Reduce Motion).
     pub fn disclosure_body_transition(self) -> Transition {
         if self.reduced {
             Transition::opacity().springs(SpringPair::new(self.effects.fast, self.effects.fast))
@@ -644,7 +652,6 @@ impl MotionTokens {
             let eff = Effect {
                 opacity: 1.0,
                 scale: 1.0,
-                offset: Vec2::new(0.0, -4.0),
                 reveal: Some(Reveal {
                     edge: Edge::Top,
                     feather: 12.0,
@@ -692,6 +699,13 @@ impl MotionTokens {
     /// tuck-and-fade on close (opacity-only under Reduce Motion).
     pub fn popover_menu_transition(self) -> Transition {
         self.popover_transition_for_origin(Vec2::new(0.18, 0.0), Vec2::new(0.0, -4.0))
+    }
+
+    /// Trailing submenu card transition (blooms out from its parent menu row's right edge at
+    /// `scale: 0.94 -> 1.0` with fast critically damped tuck-and-fade on close; opacity-only
+    /// under Reduce Motion).
+    pub fn popover_submenu_transition(self) -> Transition {
+        self.popover_transition_for_origin(Vec2::new(0.0, 0.16), Vec2::new(-4.0, 0.0))
     }
 
     /// Direction-aware origin-anchored popover bloom transition: scales gently (`0.94 -> 1.0`)
@@ -793,8 +807,9 @@ impl MotionTokens {
     }
 
     /// Inline card entrance/exit transition (approvals, ask prompts, feedback panels): solid
-    /// top-down reveal + gentle upward lift with zero horizontal pinch (`scale: 1.0`) on
-    /// critically damped springs (opacity-only under Reduce Motion).
+    /// top-down reveal anchored flush (`offset: ZERO`) with zero horizontal pinch (`scale: 1.0`)
+    /// on critically damped springs so cards never drift into adjacent rows or the composer
+    /// (opacity-only under Reduce Motion).
     pub fn inline_card_transition(self) -> Transition {
         if self.reduced {
             Transition::opacity().springs(SpringPair::new(self.effects.fast, self.effects.fast))
@@ -802,7 +817,6 @@ impl MotionTokens {
             let eff = Effect {
                 opacity: 1.0,
                 scale: 1.0,
-                offset: Vec2::new(0.0, 6.0),
                 reveal: Some(Reveal {
                     edge: Edge::Top,
                     feather: 14.0,
@@ -841,9 +855,14 @@ impl MotionTokens {
         }
     }
 
-    /// Spring for segmented/stepped slider thumbs and active tracks.
+    /// Critically damped spring for stepped slider thumbs and active tracks so snapping to an
+    /// endpoint never overshoots past the track rail or surrounding popover bounds.
     pub const fn slider_spring(self) -> Spring {
-        self.spatial.fast
+        if self.reduced {
+            Spring::NONE
+        } else {
+            Spring::new(self.spatial.fast.duration, 0.0)
+        }
     }
 
     /// Distance-adapted split-pane spring for a sidebar or inspector of `width` points.
@@ -1370,7 +1389,40 @@ mod tests {
                 );
                 assert_ne!(tr.springs.enter, Spring::NONE);
                 assert_ne!(tr.springs.exit, Spring::NONE);
+                assert_eq!(
+                    tr.insertion.offset,
+                    Vec2::ZERO,
+                    "{name} enter must stay flush at seam without cross-seam offset"
+                );
+                assert_eq!(
+                    tr.removal.offset,
+                    Vec2::ZERO,
+                    "{name} exit must stay flush at seam without cross-seam offset"
+                );
             }
+
+            let drawer = tokens.drawer_transition(Edge::Leading);
+            assert!(
+                drawer.insertion.reveal.is_none() && drawer.removal.reveal.is_none(),
+                "drawer_transition must not combine Reveal with offset_fraction"
+            );
+            assert!(
+                drawer.removal.opacity_window.1 <= 0.05,
+                "drawer exit must stay opaque until the end of travel: {:?}",
+                drawer.removal.opacity_window
+            );
+
+            let leading_pane = tokens.pane_content_enter_transition(true, tokens.spatial.pane);
+            assert_eq!(
+                leading_pane.insertion.scale, 1.0,
+                "leading sidebar reopen must stay at full scale"
+            );
+
+            assert_eq!(
+                tokens.slider_spring().bounce,
+                0.0,
+                "slider spring must be critically damped to stay inside its track"
+            );
 
             let card = tokens.overlay_card_transition();
             assert_eq!(card.insertion.opacity, 0.0);

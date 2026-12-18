@@ -427,8 +427,15 @@ pub fn build_toolbar(
                     .radius(layout::RADIUS_SM)
                     .fill(Tone::Accent.fill(k, t))
                     .center_y()
-                    .transition(motion.floating_pill_transition())
-                    .motion_intent(motion.overshoot_intent())
+                    .transition(
+                        rune::Transition::opacity()
+                            .springs(rune::SpringPair::new(
+                                motion.effects.fast,
+                                motion.effects.fast,
+                            ))
+                            .hold_layout(),
+                    )
+                    .motion_intent(rune::MotionIntent::NONE)
                     .child(busy_glyph)
                     .child(
                         text("Busy")

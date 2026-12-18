@@ -855,9 +855,12 @@ fn build_copy_chip_button(
 /// Renders active inline citation or mention detail popovers into the shell overlay layer.
 pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overlays: &mut Vec<El>) {
     if let Some(pop) = &s.chat_ui.active_mention_popover {
-        overlays.push(scrim("mention-popover-scrim", |s: &mut AppState| {
-            s.chat_ui.active_mention_popover = None;
-        }));
+        overlays.push(
+            scrim("mention-popover-scrim", |s: &mut AppState| {
+                s.chat_ui.active_mention_popover = None;
+            })
+            .transition(rune::Transition::none()),
+        );
         let title = format!("@{}", pop.item.name);
         let desc = if pop.item.description.trim().is_empty() {
             format!("{} reference", pop.item.badge)
@@ -904,9 +907,12 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
     if let Some(pop) = &s.chat_ui.active_citation_popover
         && !pop.sources.is_empty()
     {
-        overlays.push(scrim("citation-popover-scrim", |s: &mut AppState| {
-            s.chat_ui.active_citation_popover = None;
-        }));
+        overlays.push(
+            scrim("citation-popover-scrim", |s: &mut AppState| {
+                s.chat_ui.active_citation_popover = None;
+            })
+            .transition(rune::Transition::none()),
+        );
         let total = pop.sources.len();
         let active_idx = pop.active_index.min(total - 1);
         let source = &pop.sources[active_idx];

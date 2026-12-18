@@ -56,13 +56,8 @@ pub fn build_overlays(
     let scene = scene_shell_overlay(s);
     let scene = scene.as_deref();
     if s.window_mode == WindowMode::Main {
-        if let Some(pal) = palette::build_command_palette(s, k, t, scene == Some("palette")) {
-            subview_overlays.push(pal);
-        }
-
-        if let Some(search) = build_sidebar_search_overlay(s, k, t, scene == Some("search")) {
-            subview_overlays.push(search);
-        }
+        palette::push_command_palette(s, k, t, scene == Some("palette"), &mut subview_overlays);
+        push_sidebar_search_overlay(s, k, t, scene == Some("search"), &mut subview_overlays);
     }
     match scene {
         Some("confirm") => push_external_url_dialog(
@@ -570,14 +565,15 @@ pub(crate) fn collect_search_overlay_items(s: &AppState) -> Vec<SearchOverlayIte
     items
 }
 
-fn build_sidebar_search_overlay(
+fn push_sidebar_search_overlay(
     s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
     force_open: bool,
-) -> Option<El> {
+    overlays: &mut Vec<El>,
+) {
     if !s.shell_ui.search_overlay_open && !force_open {
-        return None;
+        return;
     }
 
     let items = collect_search_overlay_items(s);
@@ -789,22 +785,22 @@ fn build_sidebar_search_overlay(
                 ),
         );
 
-    Some(palette::search_sheet(
+    palette::push_search_sheet(
         k,
         t,
         s.motion_tokens(),
-        col()
-            .key("sidebar-search-overlay-backdrop")
-            .modal(true, |s: &mut AppState| {
-                super::state::close_search(s);
-            }),
+        "sidebar-search-overlay-backdrop",
+        |s: &mut AppState| {
+            super::state::close_search(s);
+        },
         col()
             .key("sidebar-search-overlay-card")
             .role("dialog")
             .label("Search")
             .max_w(600.0)
             .child(inner),
-    ))
+        overlays,
+    );
 }
 
 /// Headless snapshots only: the delete-chat confirmation for a sample title, so the dialog

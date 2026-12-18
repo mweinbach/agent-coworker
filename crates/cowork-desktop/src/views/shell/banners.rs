@@ -113,6 +113,7 @@ pub fn build_primary_content(
                 .px(layout::SPACE_LG)
                 .py(layout::ROW_GAP)
                 .gap(layout::SPACE_SM)
+                .clip_rounded(0.0)
                 .transition(motion.banner_transition())
                 .motion_intent(rune::MotionIntent::NONE)
                 .children(top_banners),

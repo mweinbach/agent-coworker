@@ -12,7 +12,7 @@ use crate::motion::MotionStyle;
 use crate::state::{AppState, desktop_feature_env_override};
 use crate::theme::{self, AccentPalette, ThemePreference, ThemeTokens};
 use crate::views::base::{
-    Banner, SettingRow, Tone, ghost_button, secondary_button, segmented_groove, settings_switch,
+    Banner, SettingRow, Tone, ghost_button, secondary_button, segmented_control, settings_switch,
 };
 use crate::views::settings::experiments::is_flag_enabled;
 use crate::views::settings::primitives::{
@@ -362,44 +362,46 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         .hash(&mut app_h);
 
     let appearance_el = memo("settings-desktop-appearance", app_h.finish(), || {
-        let theme_picker = SegmentedControl::new(&["System", "Light", "Dark"], Some(theme_idx))
-            .label("Theme")
-            .fit()
-            .on_pick(|s: &mut AppState, idx, tx| {
-                let next = match idx {
-                    1 => ThemePreference::Light,
-                    2 => ThemePreference::Dark,
-                    _ => ThemePreference::System,
-                };
-                s.dispatch_tx(Action::Shell(ShellAction::SetTheme(next)), tx);
-            })
-            .build(k);
-        let theme_picker = segmented_groove(k, theme_picker);
+        let theme_picker = segmented_control(
+            SegmentedControl::new(&["System", "Light", "Dark"], Some(theme_idx))
+                .label("Theme")
+                .fit()
+                .on_pick(|s: &mut AppState, idx, tx| {
+                    let next = match idx {
+                        1 => ThemePreference::Light,
+                        2 => ThemePreference::Dark,
+                        _ => ThemePreference::System,
+                    };
+                    s.dispatch_tx(Action::Shell(ShellAction::SetTheme(next)), tx);
+                }),
+            k,
+        );
 
         let accent_labels: Vec<&'static str> =
             AccentPalette::ALL.iter().map(|p| p.label()).collect();
         let accent_swatches =
             row()
                 .items_center()
-                .gap(5.0)
+                .gap(4.0)
                 .a11y_hidden()
                 .children(AccentPalette::ALL.iter().map(|&palette| {
                     let swatch =
                         theme::accent_tokens(palette, t.dark, s.effective_high_contrast()).accent;
                     let active = palette == ds.accent_palette;
                     let dot_size = if active { 12.0 } else { 10.0 };
-                    el().size(dot_size, dot_size)
-                        .radius(theme::layout::RADIUS_PILL)
-                        .fill(swatch)
-                        .border(1.0, if active { t.text_base } else { t.border_muted })
+                    el().size(12.0, 12.0).center().child(
+                        el().size(dot_size, dot_size)
+                            .radius(theme::layout::RADIUS_PILL)
+                            .fill(swatch)
+                            .border(1.0, if active { t.text_base } else { t.border_muted }),
+                    )
                 }));
         let accent_picker =
             row()
                 .items_center()
                 .gap(10.0)
                 .child(accent_swatches)
-                .child(segmented_groove(
-                    k,
+                .child(segmented_control(
                     SegmentedControl::new(&accent_labels, Some(accent_idx))
                         .label("Accent color")
                         .fit()
@@ -410,21 +412,22 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                                     tx,
                                 );
                             }
-                        })
-                        .build(k),
+                        }),
+                    k,
                 ));
 
         let motion_labels: Vec<&'static str> = MotionStyle::ALL.iter().map(|m| m.label()).collect();
-        let motion_picker = SegmentedControl::new(&motion_labels, Some(motion_idx))
-            .label("Motion style")
-            .fit()
-            .on_pick(|s: &mut AppState, idx, tx| {
-                if let Some(&style) = MotionStyle::ALL.get(idx) {
-                    s.dispatch_tx(Action::Settings(SettingsAction::SetMotionStyle(style)), tx);
-                }
-            })
-            .build(k);
-        let motion_picker = segmented_groove(k, motion_picker);
+        let motion_picker = segmented_control(
+            SegmentedControl::new(&motion_labels, Some(motion_idx))
+                .label("Motion style")
+                .fit()
+                .on_pick(|s: &mut AppState, idx, tx| {
+                    if let Some(&style) = MotionStyle::ALL.get(idx) {
+                        s.dispatch_tx(Action::Settings(SettingsAction::SetMotionStyle(style)), tx);
+                    }
+                }),
+            k,
+        );
 
         let mut appearance_section = Section::new()
             .title("Appearance & motion")

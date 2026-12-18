@@ -113,48 +113,63 @@ pub(super) fn submit_highlight(s: &mut AppState, tx: &mut rune::Tx) {
 
 /// Constrain both search surfaces to the available window. The header and footer stay
 /// pinned while the results take the remaining height, even below the usual sheet size.
-pub(super) fn search_sheet(
+///
+/// Pushes the dimming scrim and the card layer as sibling overlays (matching `rune_kit::Dialog`)
+/// so the scrim's fade never multiplies onto the card and double-fades it translucent.
+pub(super) fn push_search_sheet(
     k: &Kit,
     t: &ThemeTokens,
     motion: crate::motion::MotionTokens,
-    backdrop: El,
+    scrim_key: &'static str,
+    on_close: fn(&mut AppState),
     panel: El,
-) -> El {
-    backdrop
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(t.scrim)
-        .pt(52.0)
-        .pb(layout::SPACE_LG)
-        .px(layout::SPACE_LG)
-        .items_center()
-        .transition(motion.scrim_transition())
-        .child(
-            dialog_sheet(
-                k,
-                t,
-                panel
-                    .w_full()
-                    .max_h(520.0)
-                    .min_h(0.0)
-                    .shrink()
-                    .continuous_corners()
-                    .instant_changes(),
-            )
-            .fill(t.popover_bg)
+    overlays: &mut Vec<El>,
+) {
+    overlays.push(
+        el().key(scrim_key)
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(t.scrim)
+            .transition(motion.scrim_transition())
+            .a11y_hidden(),
+    );
+    overlays.push(
+        col()
+            .key(format!("{scrim_key}-layer"))
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pt(52.0)
+            .pb(layout::SPACE_LG)
+            .px(layout::SPACE_LG)
+            .items_center()
             .transition(motion.overlay_card_transition())
-            .motion_intent(motion.overshoot_intent()),
-        )
+            .motion_intent(motion.overshoot_intent())
+            .child(
+                dialog_sheet(
+                    k,
+                    t,
+                    panel
+                        .w_full()
+                        .max_h(520.0)
+                        .min_h(0.0)
+                        .shrink()
+                        .continuous_corners()
+                        .instant_changes(),
+                )
+                .fill(t.popover_bg)
+                .modal(true, on_close),
+            ),
+    );
 }
 
-/// Build the floating Command Palette modal overlay when `s.command_palette_open` is true.
-pub fn build_command_palette(
+/// Push the floating Command Palette modal overlay when `s.command_palette_open` is true.
+pub fn push_command_palette(
     s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
     force_open: bool,
-) -> Option<El> {
+    overlays: &mut Vec<El>,
+) {
     if !s.command_palette_open && !force_open {
-        return None;
+        return;
     }
 
     let query = s.command_palette_query.trim().to_lowercase();
@@ -287,22 +302,22 @@ pub fn build_command_palette(
         .child(hairline(t))
         .child(footer);
 
-    Some(search_sheet(
+    push_search_sheet(
         k,
         t,
         s.motion_tokens(),
-        col()
-            .key("command-palette-backdrop")
-            .modal(true, |s: &mut AppState| {
-                close_command_palette(s);
-            }),
+        "command-palette-backdrop",
+        |s: &mut AppState| {
+            close_command_palette(s);
+        },
         col()
             .key("command-palette-card")
             .role("dialog")
             .label("Command palette")
             .max_w(580.0)
             .child(inner),
-    ))
+        overlays,
+    );
 }
 
 /// One palette result: a [`MenuRow`] (two lines when it has a subtitle). The keyboard

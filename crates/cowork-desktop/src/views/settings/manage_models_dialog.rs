@@ -8,8 +8,8 @@ use crate::actions::{Action, SettingsAction};
 use crate::state::{AppState, ProviderModelSummary, ProviderSummary};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
-    FilledField, MenuRow, Tone, context_menu_at, ghost_button, menu_section_label, search_field,
-    secondary_button, status_badge,
+    FilledField, MenuRow, Tone, ghost_button, menu_section_label, push_context_menu_at,
+    search_field, secondary_button, status_badge,
 };
 use crate::views::settings::icons;
 use crate::views::settings::primitives::contains_ascii_ci;
@@ -461,15 +461,16 @@ pub fn push_overlay(
             make_row("Disabled", ModelCompactionMode::Disabled),
             make_row("Auto", ModelCompactionMode::Auto),
         ];
-        overlays.push(context_menu_at(
+        push_context_menu_at(
             format!("manage-model-ctx-{}", model.id),
             menu.point.x,
             menu.point.y,
             rows,
             close,
+            s.motion_tokens(),
             k,
             t,
-        ));
-        s.motion_tokens().polish_pushed_popover(overlays, false);
+            overlays,
+        );
     }
 }

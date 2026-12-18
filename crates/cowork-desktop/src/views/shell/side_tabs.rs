@@ -377,6 +377,7 @@ pub fn build_side_tabs_panel(
                         .role("button")
                         .label(format!("Close {}", tab.label()))
                         .help(format!("Close {}", tab.label()))
+                        .transition(rune::Transition::none())
                         .on_press(move |s: &mut AppState| {
                             close_side_tab(s, &tab_for_close);
                         }),
@@ -437,9 +438,12 @@ pub fn build_side_tabs_panel(
         }
         // Use a transparent scrim + non-modal menu rather than `.modal(true, ..)` so Rune does not
         // hide `NativeViewPlacement::Above` inline HTML/visualization WebViews in the chat feed.
-        layer.push(scrim("side-tabs-add-scrim", |s: &mut AppState| {
-            s.shell_ui.side_tab_add_open = false;
-        }));
+        layer.push(
+            scrim("side-tabs-add-scrim", |s: &mut AppState| {
+                s.shell_ui.side_tab_add_open = false;
+            })
+            .transition(rune::Transition::none()),
+        );
         let menu = menu_card(k, t, menu_rows)
             .key("side-tabs-add-menu")
             .focus_group()
@@ -527,7 +531,7 @@ pub fn build_side_tabs_panel(
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(body),
+                .child(body.transition(rune::Transition::none())),
         )
 }
 

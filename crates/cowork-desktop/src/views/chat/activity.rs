@@ -216,21 +216,21 @@ pub(super) fn build_activity_group_card(
             // group header folds `card` smoothly AND toggling individual notes, steps, or raw
             // payloads folds their own cell height smoothly in flow without `RowLayout::Snaps`
             // collapsing descendants instantaneously.
+            let body_tr = motion.fold_body_transition();
             let body = trace_card(t, cells)
                 .key(format!("group-body:{}", group.id))
-                .growth(motion.fold_growth_spec())
-                .transition(rune::Transition::none());
+                .growth(motion.fold_growth_spec());
             card = card.child(if group.is_live {
                 row()
                     .key(format!("group-body-row:{}", group.id))
                     .w_full()
                     .min_w(0.0)
                     .clip_rounded(0.0)
-                    .transition(rune::Transition::none())
+                    .transition(body_tr)
                     .child(el().w(WORKING_SLOT))
                     .child(col().grow(1.0).min_w(0.0).child(body))
             } else {
-                body
+                body.transition(body_tr)
             });
         }
 
@@ -474,7 +474,10 @@ fn build_reasoning_cell(
     TraceNote::new(col().key(format!("reason:{id}")).w_full().child(body))
         .open(open)
         .label("Thinking")
-        .body_transition(rune::Transition::none(), rune::MotionIntent::NONE)
+        .body_transition(
+            s.motion_tokens().fold_body_transition(),
+            rune::MotionIntent::NONE,
+        )
         .on_toggle(move |s: &mut AppState| s.chat_ui.toggle_reasoning(&toggle_id, open))
         .build(k, t)
 }
@@ -588,7 +591,10 @@ fn build_step_cell(
             });
             if expanded {
                 step.body(build_step_body(s, k, t, kind, item, ctx))
-                    .body_transition(rune::Transition::none(), rune::MotionIntent::NONE)
+                    .body_transition(
+                        s.motion_tokens().fold_body_transition(),
+                        rune::MotionIntent::NONE,
+                    )
             } else {
                 step
             }

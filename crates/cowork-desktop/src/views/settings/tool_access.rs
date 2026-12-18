@@ -713,7 +713,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
         ToolAccessTab::Connectors => connectors::view_tab(s, ws_id, k, t),
         ToolAccessTab::Search => search_tab_view(s, target_ws, k, t, &mut overlays),
     };
-    children.push(tab_body);
+    children.push(tab_body.transition(rune::Transition::none()));
 
     let mut header_actions: Vec<El> = ws_id
         .map(|id| {

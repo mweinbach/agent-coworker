@@ -267,8 +267,6 @@ pub(crate) fn push_onboarding_overlays(
         .continuous_corners()
         .fill(t.popover_bg)
         .token_motion(k.motion.overlay)
-        .transition(motion.overlay_card_transition())
-        .motion_intent(motion.overshoot_intent())
         .child(top_bar)
         .child(
             // Keep the step dots and footer buttons visible on short windows; only the body
@@ -280,24 +278,31 @@ pub(crate) fn push_onboarding_overlays(
                     stick_bottom: false,
                 })
                 .scroll_edge_fade(12.0)
-                .child(step_body),
+                .child(step_body.transition(rune::Transition::none())),
         )
         .child(footer);
 
     let elevated_card = k.elevate(card, &k.elevation.overlay);
 
-    // Avoid full-viewport `backdrop_blur` so typing in onboarding form inputs never triggers
-    // a full-window GPU blur pass per keystroke; use the standard modal scrim matching overlays.
+    // Mount the dimming scrim and centered card layer as sibling overlays (matching
+    // `rune_kit::Dialog`) so the scrim fade never multiplies onto the card, and avoid
+    // full-viewport `backdrop_blur` so typing never triggers a full-window GPU blur pass.
     layer.push(
-        col()
-            .key("desktop-onboarding-backdrop")
+        el().key("desktop-onboarding-backdrop")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .fill(t.scrim)
+            .transition(motion.scrim_transition())
+            .a11y_hidden(),
+    );
+    layer.push(
+        col()
+            .key("desktop-onboarding-layer")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .center()
             .padding(24.0)
-            .transition(motion.scrim_transition())
-            .modal(false, |_: &mut AppState| {})
-            .child(elevated_card),
+            .transition(motion.dialog_layer_transition())
+            .motion_intent(motion.overshoot_intent())
+            .child(elevated_card.modal(false, |_: &mut AppState| {})),
     );
 
     layer.extend(select_overlays);

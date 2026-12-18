@@ -1787,6 +1787,7 @@ fn build_body(
         CanvasTab::Document => build_document_tab(s, k, t, doc, live_text, doc_tab_inputs),
         CanvasTab::Source => build_source_tab(s, k, t, doc, synced, live_text),
     }
+    .transition(rune::Transition::none())
 }
 
 fn estimate_canvas_block_height(text: &str, ranges: &[(usize, usize)]) -> f32 {

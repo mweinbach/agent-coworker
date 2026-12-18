@@ -315,7 +315,7 @@ pub fn build_interaction_card(
         ),
     };
     card.transition(motion.inline_card_transition())
-        .motion_intent(motion.overshoot_intent())
+        .motion_intent(rune::MotionIntent::NONE)
 }
 
 fn lookup_interaction_error<'a>(

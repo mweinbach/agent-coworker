@@ -1723,7 +1723,9 @@ fn build_legacy_memory_section(
                         .key(format!("legacy-mem-body:{entry_scope}:{}", entry.id))
                         .w_full()
                         .gap(8.0)
+                        .clip_rounded(0.0)
                         .transition(s.motion_tokens().disclosure_body_transition())
+                        .motion_intent(rune::MotionIntent::NONE)
                         .child(
                             col()
                                 .w_full()

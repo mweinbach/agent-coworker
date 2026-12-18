@@ -1064,9 +1064,9 @@ mod tests {
         assert!(rt.presented("note-body").is_none());
         let closed_w = rt.presented("note-header").expect("header").0[2];
 
-        // Open note: `note-body` enters smoothly at full width below `note-header`.
+        // Open note: `note-body` enters smoothly at full width below `note-header` without
+        // sliding up into `note-header`.
         rt.update(|s, _| s.chat_ui.toggle_reasoning("n1", false));
-        let mut saw_open_anim = false;
         let mut open_body_h = 0.0_f32;
         for _ in 0..35 {
             rt.frame(1.0 / 60.0);
@@ -1080,12 +1080,13 @@ mod tests {
             }
             if let Some((hdr, _)) = rt.presented("note-header")
                 && let Some((body, _)) = rt.presented("note-body")
-                && body[1] < hdr[1] + hdr[3] - 0.1
             {
-                saw_open_anim = true;
+                assert!(
+                    body[1] >= hdr[1] + hdr[3] - 0.1,
+                    "note-body must stay flush below note-header on open: hdr={hdr:?} body={body:?}"
+                );
             }
         }
-        assert!(saw_open_anim || open_body_h > 80.0);
         assert!(rt.presented("note-preview").is_none());
         assert!(open_body_h > 80.0);
 

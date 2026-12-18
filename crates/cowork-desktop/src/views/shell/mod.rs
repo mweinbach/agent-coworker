@@ -19,7 +19,7 @@ pub mod windows;
 
 pub use state::{ShellUiState, handle_key};
 
-use rune::{Cx, El, Spring, col, el};
+use rune::{Cx, El, Spring, el};
 use rune_kit::Kit;
 
 use crate::router::ViewId;
@@ -198,6 +198,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit, t: &ThemeTokens) -> El
             if resized {
                 s.shell_ui.render_mirror.sidebar_anim_until.set(None);
                 s.shell_ui.render_mirror.inspector_anim_until.set(None);
+                s.shell_ui.render_mirror.agent_viewer_anim_until.set(None);
             }
 
             let (canvas_key_changed, has_next_canvas, next_canvas_owned) = {
@@ -273,44 +274,38 @@ fn push_left_drawer_overlay(
     } else {
         0.0
     };
+    layer.push(drawer_scrim("adaptive-left-drawer-backdrop", s, t));
     layer.push(
-        col()
-            .key("adaptive-left-drawer-backdrop")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .items_start()
-            .transition(rune::Transition::none())
+        el().key("adaptive-left-drawer-panel")
+            .pin(Some(0.0), Some(0.0), None, Some(0.0))
+            .w_full()
+            .max_w(280.0)
+            .min_h(0.0)
+            .pt(left_drawer_top)
+            .fill(t.popover_bg)
+            .transition(motion.drawer_transition(rune::Edge::Leading))
+            .motion_intent(rune::MotionIntent::NONE)
             .modal(true, on_close)
-            .child(drawer_scrim(s, t))
+            .child(sidebar_el)
             .child(
-                el().key("adaptive-left-drawer-panel")
-                    .w_full()
-                    .max_w(280.0)
-                    .h_full()
-                    .min_h(0.0)
-                    .pt(left_drawer_top)
-                    .fill(t.popover_bg)
-                    .transition(motion.drawer_transition(rune::Edge::Leading))
-                    .motion_intent(rune::MotionIntent::NONE)
-                    .child(sidebar_el)
-                    .child(
-                        el().key("adaptive-left-drawer-divider")
-                            .pin(None, Some(0.0), Some(0.0), Some(0.0))
-                            .w(1.0)
-                            .fill(t.border_muted)
-                            .a11y_hidden(),
-                    ),
+                el().key("adaptive-left-drawer-divider")
+                    .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                    .w(1.0)
+                    .fill(t.border_muted)
+                    .a11y_hidden(),
             ),
     );
 }
 
-/// Fading a parent also makes the drawer's labels translucent over the previous screen.
-/// Animate the dimming layer independently of the opaque sliding surface.
-fn drawer_scrim(s: &AppState, t: &ThemeTokens) -> El {
-    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+/// Fading a parent also makes the drawer's labels translucent over the previous screen, and
+/// wrapping a sliding drawer in `Transition::none()` cancels its exit animation. Mount the
+/// dimming scrim as a sibling overlay so both layers animate open and closed independently.
+fn drawer_scrim(key: &'static str, s: &AppState, t: &ThemeTokens) -> El {
+    el().key(key)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(t.scrim)
         .transition(s.motion_tokens().scrim_transition())
         .a11y_hidden()
-        .inert()
 }
 
 /// Resolves adaptive split-shell layout using identical right-rail and pane rules across frame builders and key handlers.
@@ -370,6 +365,7 @@ fn build_settings_frame(
     mirror.last_route_view.set(Some(ViewId::Settings));
     mirror.sidebar_anim_until.set(None);
     mirror.inspector_anim_until.set(None);
+    mirror.agent_viewer_anim_until.set(None);
     mirror.suppress_pane_anim_once.set(false);
 
     let chrome = cx.chrome_insets();
@@ -706,12 +702,17 @@ fn build_workspace_split_frame(
                     300.0
                 };
                 let dismiss_canvas_key = state::active_canvas_target_key(s);
+                layer.push(drawer_scrim("adaptive-right-drawer-backdrop", s, t));
                 layer.push(
-                    col()
-                        .key("adaptive-right-drawer-backdrop")
-                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .items_end()
-                        .transition(rune::Transition::none())
+                    el().key("adaptive-right-drawer-panel")
+                        .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                        .w_full()
+                        .max_w(drawer_width)
+                        .min_h(0.0)
+                        .pt(right_drawer_top)
+                        .fill(t.popover_bg)
+                        .transition(motion.drawer_transition(rune::Edge::Trailing))
+                        .motion_intent(rune::MotionIntent::NONE)
                         .modal(true, move |s: &mut AppState| {
                             s.shell_ui.right_overlay_open = false;
                             if dismiss_canvas_key.is_some() {
@@ -719,25 +720,13 @@ fn build_workspace_split_frame(
                                     dismiss_canvas_key.clone();
                             }
                         })
-                        .child(drawer_scrim(s, t))
+                        .child(right_panel_el)
                         .child(
-                            el().key("adaptive-right-drawer-panel")
-                                .w_full()
-                                .max_w(drawer_width)
-                                .h_full()
-                                .min_h(0.0)
-                                .pt(right_drawer_top)
-                                .fill(t.popover_bg)
-                                .transition(motion.drawer_transition(rune::Edge::Trailing))
-                                .motion_intent(rune::MotionIntent::NONE)
-                                .child(right_panel_el)
-                                .child(
-                                    el().key("adaptive-right-drawer-divider")
-                                        .pin(Some(0.0), Some(0.0), None, Some(0.0))
-                                        .w(1.0)
-                                        .fill(t.border_muted)
-                                        .a11y_hidden(),
-                                ),
+                            el().key("adaptive-right-drawer-divider")
+                                .pin(Some(0.0), Some(0.0), None, Some(0.0))
+                                .w(1.0)
+                                .fill(t.border_muted)
+                                .a11y_hidden(),
                         ),
                 );
             }

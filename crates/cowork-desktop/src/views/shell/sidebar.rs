@@ -15,8 +15,8 @@ use crate::router::{SettingsPageId, ViewId};
 use crate::state::{AppState, ThreadRecord, ThreadSection, WorkspaceRecord};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
-    MenuRow, NavHeader, NavRow, Trailing, anchored_menu, anchored_submenu, context_menu_at,
-    menu_separator, nav_empty_hint, nav_footer, nav_kit,
+    MenuRow, NavHeader, NavRow, Trailing, anchored_menu, anchored_submenu, menu_separator,
+    nav_empty_hint, nav_footer, nav_kit, push_context_menu_at,
 };
 use crate::views::shell::helpers::{
     contains_case_insensitive, filtered_threads, pending_input_count, split_workspaces,
@@ -497,14 +497,16 @@ fn build_collapsible_section(
         .fold_feather(14.0)
         .child(header.build(k, t));
     if !collapsed && !rows.is_empty() {
-        sec = sec.child(
-            col()
-                .key(format!("{section_key}-body"))
-                .w_full()
-                .gap(1.0)
-                .transition(rune::Transition::none())
-                .children(rows),
-        );
+        let mut body = col()
+            .key(format!("{section_key}-body"))
+            .w_full()
+            .gap(1.0)
+            .transition(motion.fold_body_transition())
+            .children(rows);
+        if toggle_key == SidebarSectionKey::Chats {
+            body = body.growth(motion.fold_growth_spec());
+        }
+        sec = sec.child(body);
     }
     sec
 }
@@ -961,6 +963,7 @@ fn build_workspaces_section(
                 .filter(|section| section.project_id == ws.id)
                 .collect();
             sections.sort_by_key(|section| section.position);
+            let has_sections = !sections.is_empty();
             for section in sections {
                 let section_threads: Vec<&ThreadRecord> = ws_threads
                     .iter()
@@ -1037,23 +1040,25 @@ fn build_workspaces_section(
                 );
             }
             if !ws_children.is_empty() {
+                let mut inner = col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(1.0)
+                    // `border_sides` paints inside the box and takes no layout space.
+                    .pl(PROJECT_CHILDREN_X - (PROJECT_GUIDE_X - 0.5))
+                    .border_sides([0.0, 0.0, 0.0, 1.0], t.border_muted)
+                    .children(ws_children);
+                if has_sections {
+                    inner = inner.growth(motion.fold_growth_spec());
+                }
                 ws_group = ws_group.child(
                     row()
                         .key(format!("ws-children-{}", ws.id))
                         .w_full()
                         .pl(PROJECT_GUIDE_X - 0.5)
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .gap(1.0)
-                                // `border_sides` paints inside the box and takes no layout space.
-                                .pl(PROJECT_CHILDREN_X - (PROJECT_GUIDE_X - 0.5))
-                                .border_sides([0.0, 0.0, 0.0, 1.0], t.border_muted)
-                                .transition(rune::Transition::none())
-                                .children(ws_children),
-                        ),
+                        .transition(motion.fold_body_transition())
+                        .child(inner),
                 );
             }
         }
@@ -1124,7 +1129,7 @@ fn build_thread_section(
                 .key(format!("thread-section-body-{}", section.id))
                 .w_full()
                 .gap(1.0)
-                .transition(rune::Transition::none())
+                .transition(s.motion_tokens().fold_body_transition())
                 .children(rows),
         );
     }
@@ -1317,21 +1322,24 @@ fn push_thread_menu(
         .context_menu_anchor_key
         .clone()
         .unwrap_or_else(|| format!("thread-actions-{}", tr.id));
-    let menu = match point {
-        Some((x, y)) => context_menu_at(key, x, y, rows, close, k, t),
-        None => anchored_menu(
-            key,
-            anchor_key,
-            Side::Bottom,
-            Align::End,
-            layout::SPACE_XS,
-            rows,
-            close,
-            k,
-            t,
-        ),
-    };
-    layer.push(menu);
+    let motion = s.motion_tokens();
+    match point {
+        Some((x, y)) => push_context_menu_at(key, x, y, rows, close, motion, k, t, layer),
+        None => {
+            layer.push(anchored_menu(
+                key,
+                anchor_key,
+                Side::Bottom,
+                Align::End,
+                layout::SPACE_XS,
+                rows,
+                close,
+                k,
+                t,
+            ));
+            motion.polish_pushed_popover(layer, false);
+        }
+    }
 
     match panel {
         super::state::ThreadMenuPanel::Main => {}
@@ -1365,13 +1373,17 @@ fn push_thread_menu(
             if project_rows.is_empty() {
                 project_rows.push(MenuRow::new("No projects yet").disabled(true).build(k, t));
             }
-            layer.push(anchored_submenu(
-                format!("thread-project-submenu-{}", tr.id),
-                format!("thread-project-menu-{}", tr.id),
-                project_rows,
-                k,
-                t,
-            ));
+            layer.push(
+                anchored_submenu(
+                    format!("thread-project-submenu-{}", tr.id),
+                    format!("thread-project-menu-{}", tr.id),
+                    project_rows,
+                    k,
+                    t,
+                )
+                .transition(motion.popover_submenu_transition())
+                .motion_intent(motion.overshoot_intent()),
+            );
         }
         super::state::ThreadMenuPanel::Sections => {
             let project_id = tr.effective_project_id();
@@ -1429,16 +1441,19 @@ fn push_thread_menu(
                     })
                     .build(k, t),
             );
-            layer.push(anchored_submenu(
-                format!("thread-section-submenu-{}", tr.id),
-                format!("thread-section-menu-{}", tr.id),
-                section_rows,
-                k,
-                t,
-            ));
+            layer.push(
+                anchored_submenu(
+                    format!("thread-section-submenu-{}", tr.id),
+                    format!("thread-section-menu-{}", tr.id),
+                    section_rows,
+                    k,
+                    t,
+                )
+                .transition(motion.popover_submenu_transition())
+                .motion_intent(motion.overshoot_intent()),
+            );
         }
     }
-    s.motion_tokens().polish_pushed_popover(layer, false);
 }
 
 /// Reserve the action slot so the title stays put. Only live status shows at rest.

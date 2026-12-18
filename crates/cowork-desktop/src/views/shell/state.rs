@@ -110,8 +110,10 @@ pub struct ShellRenderMirror {
     pub last_route_view: Cell<Option<ViewId>>,
     pub sidebar_last_rendered_open: Cell<bool>,
     pub inspector_last_rendered_open: Cell<bool>,
+    pub agent_viewer_last_rendered_open: Cell<bool>,
     pub sidebar_anim_until: Cell<Option<PaneAnimDeadline>>,
     pub inspector_anim_until: Cell<Option<PaneAnimDeadline>>,
+    pub agent_viewer_anim_until: Cell<Option<PaneAnimDeadline>>,
     /// Suppresses starting a split-pane spring on the next commit (set when a viewport resize
     /// crosses a breakpoint and `on_layout_tx` already requests `tx.instant()`).
     pub suppress_pane_anim_once: Cell<bool>,
@@ -124,8 +126,10 @@ impl Default for ShellRenderMirror {
             last_route_view: Cell::new(None),
             sidebar_last_rendered_open: Cell::new(true),
             inspector_last_rendered_open: Cell::new(false),
+            agent_viewer_last_rendered_open: Cell::new(false),
             sidebar_anim_until: Cell::new(None),
             inspector_anim_until: Cell::new(None),
+            agent_viewer_anim_until: Cell::new(None),
             suppress_pane_anim_once: Cell::new(false),
         }
     }

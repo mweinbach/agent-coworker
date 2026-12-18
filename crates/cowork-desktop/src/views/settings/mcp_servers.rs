@@ -747,7 +747,12 @@ fn render_server_row(
         );
     }
 
-    container = container.child(details);
+    container = container.child(
+        details
+            .clip_rounded(0.0)
+            .transition(s.motion_tokens().disclosure_body_transition())
+            .motion_intent(rune::MotionIntent::NONE),
+    );
     container
 }
 

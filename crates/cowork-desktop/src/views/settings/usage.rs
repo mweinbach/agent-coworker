@@ -626,7 +626,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             UsageViewTab::Sessions => build_sessions_section(s, k, t),
             UsageViewTab::Workspaces => build_workspaces_section(s, k, t),
             UsageViewTab::Overview => build_overview_section(s, &agg, k, t),
-        };
+        }
+        .transition(rune::Transition::none());
 
         settings_page(vec![
             overview_grid,

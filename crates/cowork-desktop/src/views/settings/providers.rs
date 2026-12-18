@@ -1499,7 +1499,12 @@ fn provider_card(
         .key(format!("provider-card-{}", summary.id))
         .w_full()
         .child(build_header_row())
-        .child(expanded_provider_body(s, summary, status, active_ws, k, t))
+        .child(
+            expanded_provider_body(s, summary, status, active_ws, k, t)
+                .clip_rounded(0.0)
+                .transition(s.motion_tokens().disclosure_body_transition())
+                .motion_intent(rune::MotionIntent::NONE),
+        )
 }
 
 /// Shared by onboarding and Models. The socket, not a previous RPC error, owns availability.

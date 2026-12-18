@@ -13,7 +13,7 @@
 //! | Module | What it holds |
 //! |---|---|
 //! | [`surfaces`] | popover / menu card, dialog sheet, outlined content card, soft well, hairlines, composer shadow |
-//! | [`menu`] | [`MenuRow`], section label, separator, header line, search line (plain or around a configured input), disclosure row, [`anchored_menu`] / [`context_menu_at`] hosts |
+//! | [`menu`] | [`MenuRow`], section label, separator, header line, search line (plain or around a configured input), disclosure row, [`anchored_menu`] / [`push_context_menu_at`] hosts |
 //! | [`nav`] | [`NavRow`], [`NavHeader`], footer bar, empty hint, avatar, [`nav_kit`] for `SidebarRow` |
 //! | [`buttons`] | named button constructors, [`disclosure_button`], [`LinkButton`], [`ToolbarButton`] |
 //! | [`fields`] | [`FilledField`] (text / search), [`FilledInput`] (configured kit input), [`filled_text_area`], [`SelectTrigger`], [`filled_select`] |
@@ -62,8 +62,8 @@ pub use fields::{
     FilledField, FilledInput, SelectTrigger, filled_select, filled_text_area, search_field,
 };
 pub use menu::{
-    MenuRow, anchored_menu, anchored_submenu, context_menu_at, menu_disclosure_row, menu_header,
-    menu_search, menu_search_input, menu_section_label, menu_separator,
+    MenuRow, anchored_menu, anchored_submenu, menu_disclosure_row, menu_header, menu_search,
+    menu_search_input, menu_section_label, menu_separator, push_context_menu_at,
 };
 pub use nav::{NavHeader, NavRow, avatar, nav_empty_hint, nav_footer, nav_kit, nav_selected_fill};
 pub use notices::{Banner, Callout};

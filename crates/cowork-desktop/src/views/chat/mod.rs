@@ -217,33 +217,82 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> SubviewOutput {
             main_col = main_col.child(composer::build_composer(s, cx, k, &t, &mut overlays, false));
         }
 
+        let drawer_opt = build_agent_run_drawer(s, k, &t, chat_view_width);
+        let motion = s.motion_tokens();
+        let drawer_tr = motion.drawer_transition(rune::Edge::Trailing);
+        let drawer_is_overlay = chat_view_width.is_some_and(|w| w < 820.0);
+        let inline_drawer_open = drawer_opt.is_some() && !drawer_is_overlay;
+        let mirror = &s.shell_ui.render_mirror;
+        let prev_inline_open = mirror
+            .agent_viewer_last_rendered_open
+            .replace(inline_drawer_open);
+        let suppress_drawer_anim = motion.reduced
+            || mirror.last_route_view.get() != Some(crate::router::ViewId::Chat)
+            || s.shell_ui.layout_width() != s.shell_ui.viewport_width;
+        let inline_spring = if inline_drawer_open {
+            drawer_tr.springs.enter
+        } else {
+            drawer_tr.springs.exit
+        };
+        let drawer_toggled = !suppress_drawer_anim && inline_drawer_open != prev_inline_open;
+        if suppress_drawer_anim || inline_spring == rune::Spring::NONE {
+            mirror.agent_viewer_anim_until.set(None);
+        } else if drawer_toggled {
+            let settle =
+                crate::motion::settling_secs(inline_spring, crate::motion::DEFAULT_SETTLE_EPS)
+                    + crate::motion::UNMOUNT_MARGIN_SECS;
+            mirror.agent_viewer_anim_until.set(Some(
+                crate::views::shell::state::PaneAnimDeadline::after(s.app_elapsed_secs, settle),
+            ));
+        } else if mirror
+            .agent_viewer_anim_until
+            .get()
+            .is_some_and(|d| !d.is_active(s.app_elapsed_secs))
+        {
+            mirror.agent_viewer_anim_until.set(None);
+        }
+        let inline_drawer_anim_active = !suppress_drawer_anim
+            && (drawer_toggled
+                || mirror
+                    .agent_viewer_anim_until
+                    .get()
+                    .is_some_and(|d| d.is_active(s.app_elapsed_secs)));
+        if inline_drawer_anim_active {
+            main_col = main_col.motion(inline_spring);
+        }
+
         let mut split = row()
             .key("chat-view")
             .w_full()
             .grow(1.0)
             .min_w(0.0)
             .min_h(0.0)
+            .clip_soft(0.0)
             .child(main_col);
-        if let Some(drawer) = build_agent_run_drawer(s, k, &t, chat_view_width) {
-            let motion = s.motion_tokens();
+        if let Some(drawer) = drawer_opt {
             let drawer = drawer
-                .transition(motion.drawer_transition(rune::Edge::Trailing))
-                .motion_intent(motion.overshoot_intent());
-            if chat_view_width.is_some_and(|w| w < 820.0) {
-                split = split.child(
-                    col()
-                        .key("agent-run-viewer-backdrop")
-                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .fill(t.scrim)
-                        .items_end()
-                        .transition(motion.scrim_transition())
-                        .modal(true, |s: &mut AppState| {
+                .transition(drawer_tr)
+                .motion_intent(rune::MotionIntent::NONE);
+            if drawer_is_overlay {
+                // Mount the dimming scrim as a sibling of the drawer so scrim opacity never
+                // multiplies onto the sliding panel and turns it translucent over chat text.
+                split = split
+                    .child(
+                        rune::el()
+                            .key("agent-run-viewer-backdrop")
+                            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                            .fill(t.scrim)
+                            .transition(motion.scrim_transition())
+                            .a11y_hidden(),
+                    )
+                    .child(drawer.pin(None, Some(0.0), Some(0.0), Some(0.0)).modal(
+                        true,
+                        |s: &mut AppState| {
                             s.dispatch(crate::actions::Action::Chat(
                                 crate::actions::ChatAction::CloseAgentViewer,
                             ));
-                        })
-                        .child(drawer),
-                );
+                        },
+                    ));
             } else {
                 split = split.child(drawer);
             }

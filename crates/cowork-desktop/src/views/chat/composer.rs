@@ -1568,7 +1568,7 @@ fn build_effort_drag_bar(
                 .fill(t.accent)
                 .motion(motion.effects.fast)
                 .frame_motion(track_frame_motion)
-                .motion_intent(motion.overshoot_intent())
+                .motion_intent(rune::MotionIntent::NONE)
                 .pin(Some(0.0), Some(9.0), None, None)
                 .a11y_hidden(),
         );
@@ -1613,7 +1613,7 @@ fn build_effort_drag_bar(
             .motion(motion.effects.fast)
             .frame_motion(track_frame_motion)
             .scale_motion(motion.spatial.interactive)
-            .motion_intent(motion.overshoot_intent())
+            .motion_intent(rune::MotionIntent::NONE)
             .pin(Some(visual_cx - 7.0), Some(4.0), None, None)
             .a11y_hidden(),
     );
@@ -1969,16 +1969,22 @@ fn build_model_selector(
         // centered landing composer and short windows cannot fit the split list there.
         if ctx.is_landing || window_h < chrome_h + MODEL_LIST_HEIGHT + 212.0 {
             overlays.push(
+                el().key("composer-model-picker-scrim")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .fill(t.scrim)
+                    .transition(motion.scrim_transition())
+                    .a11y_hidden(),
+            );
+            overlays.push(
                 col()
-                    .key("composer-model-picker-scrim")
+                    .key("composer-model-picker-layer")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                     .pt(chrome_h)
                     .items_center()
                     .justify_center()
-                    .fill(t.scrim)
-                    .transition(motion.scrim_transition())
-                    .modal(true, close_model_picker)
-                    .child(surface.transition(motion.overlay_card_transition())),
+                    .transition(motion.dialog_layer_transition())
+                    .motion_intent(motion.overshoot_intent())
+                    .child(surface.modal(true, close_model_picker)),
             );
         } else {
             overlays.push(
@@ -2543,7 +2549,11 @@ fn trigger_popover_placement(is_landing: bool) -> Placement {
 /// button and, once there is a follow-up to send, the steer send.
 fn build_send_slot(s: &AppState, k: &Kit, t: &ThemeTokens, ctx: &FooterCtx<'_>) -> El {
     let motion = s.motion_tokens();
-    let mut slot = row().key("composer-send-slot").items_center().gap(6.0);
+    let mut slot = row()
+        .key("composer-send-slot")
+        .min_h(layout::TOOLBAR_BUTTON_SIZE)
+        .items_center()
+        .gap(6.0);
 
     if ctx.streaming
         && let Some(thread) = ctx.thread
@@ -2555,7 +2565,7 @@ fn build_send_slot(s: &AppState, k: &Kit, t: &ThemeTokens, ctx: &FooterCtx<'_>) 
         let stop_btn = motion.apply_tactile_press(
             IconButton::new(&icons::STOP_SQUARE)
                 .variant(IconButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
+                .control_size(ControlSize::Large)
                 .label("Stop")
                 .help("Stop generating")
                 .on_press(move |s: &mut AppState| {
@@ -2572,8 +2582,7 @@ fn build_send_slot(s: &AppState, k: &Kit, t: &ThemeTokens, ctx: &FooterCtx<'_>) 
                 .build(k)
                 .key("composer-stop-btn")
                 .radius(layout::RADIUS_PILL)
-                .transition(motion.floating_pill_transition())
-                .motion_intent(motion.overshoot_intent()),
+                .transition(rune::Transition::none()),
         );
         slot = slot.child(stop_btn);
     }
@@ -2609,19 +2618,23 @@ fn build_send_slot(s: &AppState, k: &Kit, t: &ThemeTokens, ctx: &FooterCtx<'_>) 
             .key("composer-send-btn")
             .radius(layout::RADIUS_PILL)
             .motion(motion.effects.fast)
-            .frame_motion(rune::Anim::INSTANT);
+            .frame_motion(rune::Anim::INSTANT)
+            .transition(rune::Transition::none());
         if ctx.can_submit {
             built = motion.apply_tactile_press(built);
         }
-        slot = slot.child(if ctx.can_submit && ctx.streaming && !ctx.compact {
-            row()
-                .items_center()
-                .gap(4.0)
-                .child(text("Steer").font(k.ty.small_medium).color(t.text_muted))
-                .child(built)
-        } else {
-            built
-        });
+        // Keep the optional Steer label as a keyed sibling so typing while streaming never
+        // reparents `composer-send-btn` or overlaps it with `composer-stop-btn`.
+        if ctx.can_submit && ctx.streaming && !ctx.compact {
+            slot = slot.child(
+                text("Steer")
+                    .key("composer-steer-label")
+                    .font(k.ty.small_medium)
+                    .color(t.text_muted)
+                    .transition(rune::Transition::none()),
+            );
+        }
+        slot = slot.child(built);
     }
 
     slot
@@ -2801,6 +2814,7 @@ fn build_submission_feedback(
                 .radius(layout::RADIUS_BASE)
                 .fill(Tone::Warning.fill(k, t))
                 .transition(motion.banner_transition())
+                .motion_intent(rune::MotionIntent::NONE)
                 .child(icon(&icons::ALERT, layout::ICON_SM).color(Tone::Warning.ink(t)))
                 .child(
                     text("Thread spend cap reached.")
@@ -2834,6 +2848,7 @@ fn build_submission_feedback(
             .radius(layout::RADIUS_BASE)
             .fill(t.fill_soft)
             .transition(motion.banner_transition())
+            .motion_intent(rune::MotionIntent::NONE)
             .child(text(label).font(t.ui_small).color(t.accent))
             .child(
                 text(message.to_owned())
@@ -2872,6 +2887,7 @@ fn build_submission_feedback(
             .radius(layout::RADIUS_BASE)
             .fill(Tone::Danger.fill(k, t))
             .transition(motion.banner_transition())
+            .motion_intent(rune::MotionIntent::NONE)
             .child(icon(&icons::ALERT, layout::ICON_SM).color(Tone::Danger.ink(t)))
             .child(
                 text(err_msg)

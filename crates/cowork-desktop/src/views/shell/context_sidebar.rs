@@ -8,7 +8,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use rune::{Align, Side};
-use rune::{El, Key, ScrollSpec, Transition, col, el, memo, row, spacer, text, text_input};
+use rune::{El, Key, ScrollSpec, col, el, memo, row, spacer, text, text_input};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, glyphs};
 
 use crate::actions::{Action, ChatAction, NativeAction, ShellAction};
@@ -17,7 +17,7 @@ use crate::state::{AppState, ThreadRuntime, WorkflowRunView};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
     EmptyState, ListRow, MenuRow, PaneHeader, ToolbarButton, Trailing, anchored_menu,
-    context_menu_at, danger_button, hairline, menu_separator, soft_badge,
+    danger_button, hairline, menu_separator, push_context_menu_at, soft_badge,
 };
 use crate::views::chat::components::{status_badge_for, status_presentation};
 use crate::views::shell::helpers::{
@@ -1106,22 +1106,25 @@ fn push_explorer_context_menu(
             .build(k, t),
     ];
 
+    let motion = s.motion_tokens();
     let key = format!("ws-file-ctx-{}", menu.path);
-    layer.push(match menu.point {
-        Some(pt) => context_menu_at(key, pt.x, pt.y, rows, close, k, t),
-        None => anchored_menu(
-            key,
-            format!("ws-file-actions-{}", menu.path),
-            Side::Bottom,
-            Align::End,
-            layout::SPACE_XS,
-            rows,
-            close,
-            k,
-            t,
-        ),
-    });
-    s.motion_tokens().polish_pushed_popover(layer, false);
+    match menu.point {
+        Some(pt) => push_context_menu_at(key, pt.x, pt.y, rows, close, motion, k, t, layer),
+        None => {
+            layer.push(anchored_menu(
+                key,
+                format!("ws-file-actions-{}", menu.path),
+                Side::Bottom,
+                Align::End,
+                layout::SPACE_XS,
+                rows,
+                close,
+                k,
+                t,
+            ));
+            motion.polish_pushed_popover(layer, false);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1210,7 +1213,7 @@ fn push_explorer_tree(
                 .radius(layout::RADIUS_MD)
                 .center_y()
                 .hover_group()
-                .motion(k.motion.disclosure)
+                .motion(s.motion_tokens().effects.fast)
                 .hover(t.hover)
                 .drag_out(move |_: &AppState| {
                     Some(
@@ -1389,7 +1392,7 @@ fn push_explorer_tree(
                         .w_full()
                         .gap(1.0)
                         .growth(motion.fold_growth_spec())
-                        .transition(Transition::none())
+                        .transition(motion.fold_body_transition())
                         .children(child_rows),
                 );
             }

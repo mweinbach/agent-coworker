@@ -3737,6 +3737,577 @@ mod motion_and_theme_runtime_tests {
         }
         assert!(rt.presented("command-palette-card").is_none());
     }
+
+    #[test]
+    fn animations_stay_within_bounds_and_avoid_intersections() {
+        let click = |rt: &mut Runtime<AppState>, x: f32, y: f32| {
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+        };
+
+        // 1. Sidebar reopen stays at full height & width (no vertical center-shrink) and
+        //    `main-row` never snaps width in a single frame.
+        {
+            let rt = boot_chat_demo_runtime();
+            let mut run = Run::new(rt, 60.0);
+            let mut clock = 0.0_f64;
+            let tick = |run: &mut Run<AppState>, clock: &mut f64| {
+                *clock += 1.0 / 60.0;
+                let now = *clock;
+                run.rt.update_if(|s, tx| poll_app(s, now, tx));
+                run.step();
+            };
+            for _ in 0..5 {
+                tick(&mut run, &mut clock);
+            }
+            run.act("close sidebar", |rt| {
+                rt.update(|s, _| s.sidebar.set_open(false))
+            });
+            for _ in 0..90 {
+                tick(&mut run, &mut clock);
+            }
+            assert!(run.rt.presented("pane-content").is_none());
+            run.act("reopen sidebar", |rt| {
+                rt.update(|s, _| s.sidebar.set_open(true))
+            });
+            for i in 0..45 {
+                tick(&mut run, &mut clock);
+                if let Some((slot, _)) = run.rt.presented("sidebar-pane")
+                    && let Some((content, _)) = run.rt.presented("pane-content")
+                {
+                    assert!(
+                        content[1].abs() < 0.5 && (content[3] - slot[3]).abs() < 0.5,
+                        "sidebar reopen f{i}: pane-content must keep full height: slot={slot:?} content={content:?}"
+                    );
+                    assert!(
+                        ((content[0] + content[2]) - slot[2]).abs() < 0.5,
+                        "sidebar reopen f{i}: pane-content trailing edge must track slot: slot={slot:?} content={content:?}"
+                    );
+                }
+            }
+            let findings = run.finish();
+            let main_row_jumps: Vec<_> = findings
+                .iter()
+                .filter(|f| f.kind == "jump" && f.element.ends_with("main-row"))
+                .collect();
+            assert!(
+                main_row_jumps.is_empty(),
+                "main-row must not snap width during sidebar toggle: {main_row_jumps:?}"
+            );
+        }
+
+        // 2. Narrow left & right drawers animate smoothly on close at full opacity until the final
+        //    sliver, and clicking outside dismisses the modal drawer cleanly.
+        {
+            let mut s = AppState {
+                scene_mode: true,
+                ..Default::default()
+            };
+            s.onboarding.completed = true;
+            s.desktop_settings.reduce_motion = false;
+            s.shell_ui.viewport_width = 700.0;
+            scene_chat_demo(&mut s);
+            let mut rt = Runtime::new(s, root_view, (700.0, 820.0), Env::new(true, 1.0));
+            for _ in 0..5 {
+                rt.frame(1.0 / 60.0);
+            }
+            rt.update(|s, _| s.shell_ui.left_overlay_open = true);
+            for _ in 0..35 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(rt.presented("adaptive-left-drawer-panel").is_some());
+            click(&mut rt, 600.0, 400.0);
+            let mut saw_mid_left_close = false;
+            for _ in 0..40 {
+                rt.frame(1.0 / 60.0);
+                if let Some((r, op)) = rt.presented("adaptive-left-drawer-panel")
+                    && r[0] < -10.0
+                    && r[0] > -260.0
+                {
+                    saw_mid_left_close = true;
+                    assert!(
+                        op >= 0.99,
+                        "closing left drawer must stay opaque while sliding: rect={r:?} op={op}"
+                    );
+                }
+            }
+            assert!(!rt.state.shell_ui.left_overlay_open);
+            assert!(saw_mid_left_close, "left drawer must animate closing");
+            assert!(rt.presented("adaptive-left-drawer-panel").is_none());
+
+            rt.update(|s, _| s.shell_ui.right_overlay_open = true);
+            for _ in 0..35 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(rt.presented("adaptive-right-drawer-panel").is_some());
+            click(&mut rt, 100.0, 400.0);
+            let mut saw_mid_right_close = false;
+            for _ in 0..40 {
+                rt.frame(1.0 / 60.0);
+                if let Some((r, op)) = rt.presented("adaptive-right-drawer-panel")
+                    && r[0] > 410.0
+                    && r[0] < 680.0
+                {
+                    saw_mid_right_close = true;
+                    assert!(
+                        op >= 0.99,
+                        "closing right drawer must stay opaque while sliding: rect={r:?} op={op}"
+                    );
+                }
+            }
+            assert!(!rt.state.shell_ui.right_overlay_open);
+            assert!(saw_mid_right_close, "right drawer must animate closing");
+            assert!(rt.presented("adaptive-right-drawer-panel").is_none());
+        }
+
+        // 3. Point-anchored context menu + submenu never scale around (0, 0) or flip/teleport
+        //    mid-flight, and clicking outside dismisses cleanly.
+        {
+            let rt = boot_chat_demo_runtime();
+            let mut run = Run::new(rt, 60.0);
+            for _ in 0..5 {
+                run.step();
+            }
+            run.act("open point context menu", |rt| {
+                rt.update(|s, _| {
+                    s.shell_ui.context_menu_thread_id = Some("th-demo".into());
+                    s.shell_ui.context_menu_point = Some(rune::PointerPress { x: 800.0, y: 500.0 });
+                    s.shell_ui.context_menu_anchor_key = None;
+                });
+            });
+            for i in 0..25 {
+                run.step();
+                if let Some((r, _)) = run.rt.presented("thread-ctx-th-demo") {
+                    assert!(
+                        (r[0] - 800.0).abs() < 12.0 && r[1] < 200.0,
+                        "context menu f{i} must stay anchored without teleporting: {r:?}"
+                    );
+                }
+            }
+            run.act("open projects submenu", |rt| {
+                rt.update(|s, _| {
+                    s.shell_ui.thread_menu_panel = views::shell::state::ThreadMenuPanel::Projects;
+                });
+            });
+            for _ in 0..20 {
+                run.step();
+            }
+            assert!(run.rt.presented("thread-project-submenu-th-demo").is_some());
+            run.act("dismiss context menu via outside click", |rt| {
+                click(rt, 100.0, 100.0);
+            });
+            for i in 0..25 {
+                run.step();
+                if let Some((r, _)) = run.rt.presented("thread-ctx-th-demo") {
+                    assert!(
+                        (r[0] - 800.0).abs() < 12.0 && r[1] < 200.0,
+                        "closing context menu f{i} must stay anchored without teleporting: {r:?}"
+                    );
+                }
+            }
+            assert!(run.rt.state.shell_ui.context_menu_thread_id.is_none());
+            assert!(run.rt.presented("thread-ctx-th-demo").is_none());
+            assert!(run.rt.presented("thread-project-submenu-th-demo").is_none());
+            let findings = run.finish();
+            let jerks: Vec<_> = findings
+                .iter()
+                .filter(|f| f.kind == "jerk" && f.element.contains("thread-ctx"))
+                .collect();
+            assert!(
+                jerks.is_empty(),
+                "context menu must not jerk/teleport: {jerks:?}"
+            );
+        }
+
+        // 4. Reasoning effort slider thumb & fill stay strictly inside track bounds in both
+        //    directions (Low -> High -> Low), and segmented control indicator stays inside groove.
+        {
+            let mut rt = boot_chat_demo_runtime();
+            rt.update(|s, _| {
+                if let Some(tr) = s.threads.iter_mut().find(|t| t.id == "th-demo") {
+                    tr.reasoning_effort = Some("low".into());
+                }
+                let k = s.composer_key();
+                s.composer_drafts.entry(k).or_default().reasoning_effort =
+                    Some(state::ReasoningEffortValue::Low);
+                s.chat_ui.reasoning_open = true;
+            });
+            for _ in 0..35 {
+                rt.frame(1.0 / 60.0);
+            }
+            let (track, _) = rt
+                .presented("composer-reasoning-track")
+                .expect("slider track");
+            for (raw, val) in [
+                ("high", state::ReasoningEffortValue::High),
+                ("low", state::ReasoningEffortValue::Low),
+            ] {
+                rt.update(|s, _| {
+                    if let Some(tr) = s.threads.iter_mut().find(|t| t.id == "th-demo") {
+                        tr.reasoning_effort = Some(raw.into());
+                    }
+                    let k = s.composer_key();
+                    s.composer_drafts.entry(k).or_default().reasoning_effort = Some(val);
+                });
+                for _ in 0..40 {
+                    rt.frame(1.0 / 60.0);
+                    let (thumb, _) = rt.presented("composer-reasoning-thumb").unwrap();
+                    let (fill, _) = rt.presented("composer-reasoning-fill").unwrap();
+                    assert!(
+                        thumb[0] >= track[0] - 0.5
+                            && thumb[0] + thumb[2] <= track[0] + track[2] + 0.5,
+                        "slider thumb overshot track ({raw}): thumb={thumb:?} track={track:?}"
+                    );
+                    assert!(
+                        fill[0] >= track[0] - 0.5 && fill[0] + fill[2] <= track[0] + track[2] + 0.5,
+                        "slider fill overshot track ({raw}): fill={fill:?} track={track:?}"
+                    );
+                }
+            }
+            rt.update(|s, tx| {
+                s.chat_ui.reasoning_open = false;
+                s.desktop_settings.accent_palette = AccentPalette::BurntOrange;
+                s.dispatch_tx(
+                    Action::Navigate(NavAction::OpenSettings(Some(
+                        router::SettingsPageId::Desktop,
+                    ))),
+                    tx,
+                );
+            });
+            for _ in 0..25 {
+                rt.frame(1.0 / 60.0);
+            }
+            let accent_groove = rt
+                .instances
+                .iter()
+                .map(|i| i.rect)
+                .filter(|r| (r[3] - 30.0).abs() < 0.5 && r[2] > 300.0 && r[2] < 500.0)
+                .min_by(|a, b| a[1].total_cmp(&b[1]))
+                .expect("accent segmented groove");
+            rt.update(|s, _| s.desktop_settings.accent_palette = AccentPalette::KhakiSand);
+            for _ in 0..40 {
+                rt.frame(1.0 / 60.0);
+                for inst in &rt.instances {
+                    if (inst.rect[1] - (accent_groove[1] + 3.0)).abs() < 1.0
+                        && (inst.rect[3] - 24.0).abs() < 0.5
+                    {
+                        assert!(
+                            inst.rect[0] >= accent_groove[0] + 2.5
+                                && inst.rect[0] + inst.rect[2]
+                                    <= accent_groove[0] + accent_groove[2] - 2.5,
+                            "segmented indicator overshot groove: ind={:?} groove={accent_groove:?}",
+                            inst.rect
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. Banners stay flush with their top seam, composer send/stop never overlap, and
+        //    side-tab switches + narrow agent-run-viewer have zero ink-overlap.
+        {
+            let rt = boot_chat_demo_runtime();
+            let mut run = Run::new(rt, 60.0);
+            for _ in 0..5 {
+                run.step();
+            }
+            let stack_y = run.rt.presented("primary-content-stack").unwrap().0[1];
+            run.act("show top banner", |rt| {
+                rt.update(|s, _| {
+                    s.updater.status = "downloading".into();
+                    s.updater.available_version = Some("2.0.0".into());
+                });
+            });
+            for _ in 0..20 {
+                run.step();
+                if let Some((r, _)) = run.rt.presented("primary-top-banners") {
+                    assert!(
+                        r[1] >= stack_y - 0.1,
+                        "top banner must not overlap toolbar above: banner={r:?} stack_y={stack_y}"
+                    );
+                }
+            }
+            run.act("start streaming", |rt| {
+                rt.update(|s, _| {
+                    s.thread_runtime_by_id.get_mut("th-demo").unwrap().streaming = true;
+                });
+            });
+            for _ in 0..15 {
+                run.step();
+                assert!(
+                    run.rt.presented("composer-send-btn").is_none(),
+                    "send button must not overlap stop button when streaming starts"
+                );
+            }
+            run.act("open side tabs and switch", |rt| {
+                rt.update(|s, _| {
+                    views::shell::side_tabs::open_files_tab(s);
+                    views::shell::side_tabs::open_context_tab(s);
+                });
+            });
+            for _ in 0..80 {
+                run.step();
+            }
+            run.act("switch side tab to files", |rt| {
+                rt.update(|s, _| views::shell::side_tabs::open_files_tab(s));
+            });
+            for _ in 0..25 {
+                run.step();
+            }
+            let findings = run.finish();
+            let overlaps: Vec<_> = findings
+                .iter()
+                .filter(|f| f.kind == "ink-overlap")
+                .collect();
+            assert!(
+                overlaps.is_empty(),
+                "banner / send-stop / side-tab switch must have zero ink-overlap: {overlaps:?}"
+            );
+        }
+
+        // 6. Narrow agent-run-viewer stays opaque while sliding and dismisses on outside click;
+        //    command palette & search overlay also dismiss cleanly on outside click.
+        {
+            let mut s = AppState {
+                scene_mode: true,
+                ..Default::default()
+            };
+            s.onboarding.completed = true;
+            s.desktop_settings.reduce_motion = false;
+            s.shell_ui.viewport_width = 760.0;
+            scene_chat_demo(&mut s);
+            let rt = Runtime::new(s, root_view, (760.0, 820.0), Env::new(true, 1.0));
+            let mut run = Run::new(rt, 60.0);
+            for _ in 0..5 {
+                run.step();
+            }
+            run.act("open narrow agent viewer", |rt| {
+                rt.update(|s, _| {
+                    s.agent_viewer = Some(state::AgentViewerState {
+                        thread_id: "th-demo".into(),
+                        agent_id: "ag-1".into(),
+                        title: "Subagent".into(),
+                    });
+                });
+            });
+            for _ in 0..35 {
+                run.step();
+                if let Some((r, op)) = run.rt.presented("agent-run-viewer") {
+                    assert!(
+                        op >= 0.99,
+                        "narrow agent viewer must stay opaque while opening: rect={r:?} op={op}"
+                    );
+                }
+            }
+            run.act("dismiss narrow agent viewer via outside click", |rt| {
+                click(rt, 50.0, 400.0);
+            });
+            for _ in 0..35 {
+                run.step();
+            }
+            assert!(run.rt.state.agent_viewer.is_none());
+            assert!(run.rt.presented("agent-run-viewer").is_none());
+            let findings = run.finish();
+            let overlaps: Vec<_> = findings
+                .iter()
+                .filter(|f| f.kind == "ink-overlap")
+                .collect();
+            assert!(
+                overlaps.is_empty(),
+                "narrow agent viewer must not smear translucent ink over chat: {overlaps:?}"
+            );
+
+            let mut rt_pal = boot_chat_demo_runtime();
+            for _ in 0..5 {
+                rt_pal.frame(1.0 / 60.0);
+            }
+            rt_pal
+                .update(|s, _| s.dispatch(Action::Shell(ShellAction::SetCommandPaletteOpen(true))));
+            for _ in 0..35 {
+                rt_pal.frame(1.0 / 60.0);
+            }
+            click(&mut rt_pal, 20.0, 20.0);
+            for _ in 0..35 {
+                rt_pal.frame(1.0 / 60.0);
+            }
+            assert!(!rt_pal.state.command_palette_open);
+            assert!(rt_pal.presented("command-palette-card").is_none());
+        }
+
+        // 7. Activity group close with a trailing assistant message keeps the body visible under
+        //    its shrinking fold clip without overlapping the reply below.
+        {
+            let mut s = AppState {
+                scene_mode: true,
+                ..Default::default()
+            };
+            s.onboarding.completed = true;
+            s.shell_ui.viewport_width = 1100.0;
+            s.desktop_settings.reduce_motion = false;
+            s.workspaces.push(state::WorkspaceRecord {
+                id: "ws-anim".into(),
+                name: "Anim".into(),
+                path: "/tmp/anim".into(),
+                ..Default::default()
+            });
+            s.active_workspace_id = Some("ws-anim".into());
+            s.workspace_socket_by_id
+                .insert("ws-anim".into(), ws::WsConnectionState::Connected);
+            s.threads.push(state::ThreadRecord {
+                id: "th-anim".into(),
+                title: "Anim".into(),
+                workspace_id: "ws-anim".into(),
+                ..Default::default()
+            });
+            s.nav = router::NavigationHistory::new(router::NavigationSnapshot {
+                active_thread_id: Some("th-anim".into()),
+                ..Default::default()
+            });
+            let mut rt_state = state::ThreadRuntime {
+                hydrated: true,
+                ..Default::default()
+            };
+            rt_state.feed.push(demo_reasoning(
+                "r-anim",
+                &"Checking fold clipping carefully.\n\n".repeat(10),
+                1_700_000_001_000,
+            ));
+            rt_state.feed.push(demo_text(
+                "a-anim",
+                state::FeedMessageRole::Assistant,
+                "Done checking the fold.",
+                1_700_000_002_000,
+            ));
+            rt_state.sync_item_revs();
+            s.thread_runtime_by_id.insert("th-anim".into(), rt_state);
+            s.chat_ui
+                .expanded_activity_groups
+                .insert("work-r-anim".into(), true);
+            s.chat_ui
+                .expanded_activity_groups
+                .insert("activity-r-anim".into(), true);
+            s.chat_ui.toggle_reasoning("r-anim", false);
+            let rt = Runtime::new(s, root_view, (1100.0, 820.0), Env::new(true, 1.0));
+            let mut run = Run::new(rt, 60.0);
+            for _ in 0..5 {
+                run.step();
+            }
+            assert!(
+                run.rt.presented("group-body:activity-r-anim").is_some(),
+                "activity group body should be mounted before close"
+            );
+            run.act("close activity group", |rt| {
+                rt.update(|s, _| {
+                    s.chat_ui
+                        .expanded_activity_groups
+                        .insert("activity-r-anim".into(), false);
+                });
+            });
+            let mut saw_body_during_close = false;
+            for _ in 0..35 {
+                run.step();
+                if let Some((_, op)) = run.rt.presented("group-body:activity-r-anim")
+                    && op >= 0.99
+                {
+                    saw_body_during_close = true;
+                }
+            }
+            assert!(
+                saw_body_during_close,
+                "closing activity group body must stay rendered under its fold clip instead of going blank"
+            );
+            assert!(run.rt.presented("group-body:activity-r-anim").is_none());
+            run.quiet();
+            run.play(0.2);
+            let findings = run.finish();
+            let bad: Vec<_> = findings
+                .iter()
+                .filter(|f| matches!(f.kind, "ink-overlap" | "never-settles" | "wakes-after-end"))
+                .collect();
+            assert!(
+                bad.is_empty(),
+                "closing activity group must not overlap trailing reply or linger: {bad:?}"
+            );
+        }
+
+        // 8. Inspector macOS toolbar-inspector-reserve glides in lockstep with inspector-pane.
+        {
+            let mut rt = boot_chat_demo_runtime();
+            let mut insets = rune::ChromeInsets::default();
+            insets.leading = 76.0;
+            insets.trailing = 0.0;
+            insets.height = 40.0;
+            rt.set_titlebar_inset(76.0);
+            rt.set_chrome_insets(insets);
+            for _ in 0..5 {
+                rt.frame(1.0 / 60.0);
+            }
+            rt.update(|s, _| s.context_sidebar.set_open(true));
+            let mut saw_mid_reserve = false;
+            for _ in 0..40 {
+                rt.frame(1.0 / 60.0);
+                let (insp, _) = rt.presented("inspector-pane").unwrap();
+                let (res, _) = rt.presented("toolbar-inspector-reserve").unwrap();
+                let (bounds, _) = rt.presented("toolbar-title-bounds").unwrap();
+                if res[2] > 20.0 && res[2] < 280.0 {
+                    saw_mid_reserve = true;
+                }
+                let p = (insp[2] / 340.0).clamp(0.0, 1.0);
+                let expected_bounds_r = 1280.0 - 40.0 - p * 300.0;
+                assert!(
+                    bounds[0] + bounds[2] <= insp[0] + 0.5
+                        && ((bounds[0] + bounds[2]) - expected_bounds_r).abs() < 1.5,
+                    "toolbar-title-bounds must stay clear of and locked to inspector-pane: bounds={bounds:?} insp={insp:?} expected_r={expected_bounds_r}"
+                );
+            }
+            assert!(
+                saw_mid_reserve,
+                "toolbar-inspector-reserve must animate width instead of snapping"
+            );
+        }
+
+        // 9. Settings disclosures (providers & legacy memory) and usage/tool-access tab switches
+        //    produce zero ink-overlap.
+        {
+            let mut rt = boot_chat_demo_runtime();
+            rt.update(|s, tx| {
+                s.dispatch_tx(
+                    Action::Navigate(NavAction::OpenSettings(Some(router::SettingsPageId::Usage))),
+                    tx,
+                );
+            });
+            for _ in 0..15 {
+                rt.frame(1.0 / 60.0);
+            }
+            let mut run = Run::new(rt, 60.0);
+            run.act("switch usage tab", |rt| {
+                rt.update(|s, _| {
+                    s.settings_ui.usage_tab = views::settings::state::UsageViewTab::Models;
+                });
+            });
+            for _ in 0..25 {
+                run.step();
+            }
+            run.act("switch usage tab back", |rt| {
+                rt.update(|s, _| {
+                    s.settings_ui.usage_tab = views::settings::state::UsageViewTab::Overview;
+                });
+            });
+            for _ in 0..25 {
+                run.step();
+            }
+            let findings = run.finish();
+            let overlaps: Vec<_> = findings
+                .iter()
+                .filter(|f| f.kind == "ink-overlap")
+                .collect();
+            assert!(
+                overlaps.is_empty(),
+                "settings usage tab switches must have zero ink-overlap: {overlaps:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

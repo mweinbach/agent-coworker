@@ -123,6 +123,7 @@ impl ShellToolbar {
             .grow(1.0)
             .min_w(0.0)
             .h_full()
+            .motion(width_spring)
             .child(
                 el().key("toolbar-title-inner")
                     .pin(
@@ -131,14 +132,16 @@ impl ShellToolbar {
                         Some(ANCHOR_MARGIN),
                         Some(0.0),
                     )
+                    .motion(width_spring)
                     .clip_soft(0.0)
                     .child(leading),
             );
 
         // Keep the trailing toggle pinned at the top-right window corner, while letting clicks
         // pass directly through to the inspector's top tab bar whenever the right rail is hoisted
-        // into the titlebar row.
-        let mut bar = row()
+        // into the titlebar row. Keep `toolbar-inspector-reserve` mounted at `0` width when closed
+        // so its width glides in lockstep with `inspector-pane` instead of snapping on open/close.
+        let bar = row()
             .key("toolbar")
             .role("toolbar")
             .pin(Some(0.0), Some(0.0), Some(0.0), None)
@@ -152,17 +155,16 @@ impl ShellToolbar {
                     .a11y_hidden()
                     .inert(),
             )
-            .child(title_bounds);
-        if right_reserve_w > 0.0 {
-            bar = bar.child(
+            .child(title_bounds)
+            .child(
                 el().key("toolbar-inspector-reserve")
                     .w(right_reserve_w)
                     .h_full()
                     .motion(width_spring)
+                    .transition(Transition::none())
                     .a11y_hidden()
                     .inert(),
             );
-        }
         bar.child(
             row()
                 .key("trailing")
@@ -560,9 +562,19 @@ impl FullBleedSplit {
                 .h(TOOLBAR_HEIGHT)
                 .window_drag()
                 .a11y_hidden();
-            if !inspector_in_titlebar && inspector_shown {
-                toolbar_spacer =
-                    toolbar_spacer.border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
+            if !inspector_in_titlebar {
+                let border_color = if inspector_shown {
+                    k.c.border_muted
+                } else {
+                    Color::TRANSPARENT
+                };
+                toolbar_spacer = toolbar_spacer
+                    .border_sides([0.0, 0.0, 1.0, 0.0], border_color)
+                    .motion(if motion.reduced {
+                        Spring::NONE
+                    } else {
+                        motion.effects.fast
+                    });
             }
             (
                 toolbar_spacer,
@@ -590,21 +602,21 @@ impl FullBleedSplit {
             .min_w(0.0)
             .min_h(0.0)
             .h_full()
+            .clip_soft(0.0)
             .motion(width_spring)
             .child(self.main.grow(1.0).min_h(0.0));
 
         // Keep `main-row` unconditionally so `main-pane`'s tree depth never shifts when switching
         // between a docked inspector (Windows/Canvas/trailing CSD) and a titlebar-hosted one.
+        // Always pass `width_spring` (which is already `Spring::NONE` at rest, during drags, and
+        // on window resizes) so sidebar and titlebar-hosted inspector toggles never snap width in
+        // a single frame.
         let mut below = row()
             .key("main-row")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .motion(if !inspector_in_titlebar && inspector_shown {
-                width_spring
-            } else {
-                Spring::NONE
-            })
+            .motion(width_spring)
             .child(main_pane);
         if !inspector_in_titlebar && let Some(insp) = inspector_el.take() {
             below = below.child(insp);

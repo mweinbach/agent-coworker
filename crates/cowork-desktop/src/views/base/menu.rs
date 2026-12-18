@@ -1,9 +1,9 @@
 //! Menu content: rows, section labels, separators, the muted header line, the search line and
 //! the disclosure row. Put them in a [`menu_card`](super::menu_card) (or
 //! [`popover_surface`](super::popover_surface)) and open it with [`anchored_menu`] /
-//! [`context_menu_at`] (modal, window-fitted, Escape / outside-press dismissal, arrow-key focus).
+//! [`push_context_menu_at`] (modal, window-fitted, Escape / outside-press dismissal, arrow-key focus).
 
-use rune::{Align, El, Icon, Side, TextEdit, Tx, col, el, icon, row, text};
+use rune::{Align, El, Icon, Side, TextEdit, Transition, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, TextInput};
 
 use super::trailing::{self, Trailing};
@@ -360,29 +360,38 @@ pub fn anchored_submenu(
         .anchored_fit(anchor_key, Side::Right, Align::Start, 0.0)
 }
 
-/// A context menu: [`anchored_menu`] opened at window point (`x`, `y`), where the secondary
-/// press landed. Returns one overlay holding a zero-size anchor at the point and the menu.
-pub fn context_menu_at(
+/// Pushes a point-anchored [`anchored_menu`] at window point (`x`, `y`), where the secondary
+/// press landed, as two sibling overlays: a stationary 1×1 anchor retained through the close
+/// transition and the menu card itself carrying Cowork's popover transition (so scaling never
+/// pivots around `(0, 0)` and shifts the anchor or flips placement mid-flight).
+#[allow(clippy::too_many_arguments)]
+pub fn push_context_menu_at(
     key: impl Into<String>,
     x: f32,
     y: f32,
     rows: Vec<El>,
     on_close: impl Fn(&mut AppState) + 'static,
+    motion: crate::motion::MotionTokens,
     k: &Kit,
     t: &ThemeTokens,
-) -> El {
+    layer: &mut Vec<El>,
+) {
     let key = key.into();
     let anchor_key = format!("{key}-point");
-    col()
-        .key(format!("{key}-host"))
-        .absolute(0.0, 0.0)
-        .child(
-            el().key(anchor_key.clone())
-                .absolute(x, y)
-                .size(1.0, 1.0)
-                .a11y_hidden(),
-        )
-        .child(anchored_menu(
+    layer.push(
+        el().key(anchor_key.clone())
+            .absolute(x, y)
+            .size(1.0, 1.0)
+            .transition(
+                Transition::identity()
+                    .springs(motion.popover_pair())
+                    .fade_last(0.01),
+            )
+            .a11y_hidden()
+            .inert(),
+    );
+    layer.push(
+        anchored_menu(
             key,
             anchor_key,
             Side::Bottom,
@@ -392,7 +401,10 @@ pub fn context_menu_at(
             on_close,
             k,
             t,
-        ))
+        )
+        .transition(motion.popover_menu_transition())
+        .motion_intent(motion.overshoot_intent()),
+    );
 }
 
 /// A disclosure row at the foot of a menu ("Choose environment ⌄"): label and chevron side by

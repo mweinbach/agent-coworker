@@ -24,6 +24,7 @@ use crate::mcp_tools::{
     SearchableToolEntry, mcp_access_enabled, score_and_paginate_tools_with_options,
 };
 use crate::memory::{ManageMemoryTool, MemoryTool, ReadPastConversationTool, RecallMemoryTool};
+use crate::pdf_tools::all_pdf_tools;
 use crate::search_tools::{GlobTool, GrepTool};
 use crate::task_tools::{CreateTaskTool, ReviewTaskTool, TaskUpdateTool};
 use crate::thread_tools::ThreadManagementTool;
@@ -76,6 +77,9 @@ pub fn create_builtin_tools(ctx: &ToolExecutionContext) -> ToolMap {
     // mutating the workspace, so read-only sandboxes and plan-style turns may use them.
     register(Arc::new(HtmlPreviewTool));
     register(Arc::new(HtmlRenderTool));
+    for pdf_tool in all_pdf_tools() {
+        register(pdf_tool);
+    }
     register(Arc::new(GlobTool));
     register(Arc::new(GrepTool));
     register(Arc::new(WebFetchTool));

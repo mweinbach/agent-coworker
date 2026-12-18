@@ -10,7 +10,12 @@
   ],
   "scripts": {
     "start": "bun scripts/start_desktop.ts",
+    "start:inspect": "bun scripts/start_desktop.ts --inspect",
     "dev": "bun scripts/dev_desktop.ts",
+    "rune": "bun scripts/rune_cli.ts",
+    "rune:install": "bun scripts/rune_cli.ts install",
+    "rune:check": "bun scripts/rune_cli.ts check --pins-only",
+    "rune:mcp": "bun scripts/rune_cli.ts mcp",
     "cli": "cargo run --quiet -p cowork-cli --bin cowork --",
     "serve": "cargo run --quiet -p cowork-server --bin cowork-server --",
     "dev:rpc": "cargo run --quiet -p cowork-server --bin cowork-server -- --host 127.0.0.1 --port 7337",

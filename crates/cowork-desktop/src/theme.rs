@@ -307,6 +307,8 @@ pub struct ThemeTokens {
     /// The same wash a shade stronger, for the pointer resting on a selected row.
     pub nav_selected_hover: Color,
     pub search_badges: [Color; 7],
+    /// Classic translucent-friendly markup swatch colors for PDF annotations (yellow, green, blue, rose).
+    pub pdf_markup_colors: [Color; 4],
     pub caption: TextStyle,
     pub label: TextStyle,
     /// 13 pt quiet labels: menu and sidebar section labels ("Pinned", "Local").
@@ -750,6 +752,12 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
         srgb(0xff, 0x2d, 0x55), // pink
         srgb(0x58, 0x56, 0xd6), // indigo
     ];
+    let pdf_markup_colors = [
+        srgb(0xff, 0xd9, 0x33), // yellow
+        srgb(0x4c, 0xc9, 0x64), // green
+        srgb(0x4d, 0xa3, 0xff), // blue
+        srgb(0xff, 0x6b, 0x81), // rose
+    ];
 
     // A calmer, slightly larger scale: 14 point UI text, medium (not bold) headings, and a serif
     // display face for the landing greeting.
@@ -836,6 +844,7 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
             nav_selected,
             nav_selected_hover,
             search_badges,
+            pdf_markup_colors,
             caption,
             label,
             ui_small,
@@ -901,6 +910,7 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
             nav_selected,
             nav_selected_hover,
             search_badges,
+            pdf_markup_colors,
             caption,
             label,
             ui_small,

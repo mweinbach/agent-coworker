@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { constants } from "node:os";
 import path from "node:path";
 
+import { defaultInspectSocket } from "./rune_cli";
 import { buildWorkspaceDevBinaries } from "./workspaceRustBinary";
 
 /**
@@ -11,6 +12,15 @@ import { buildWorkspaceDevBinaries } from "./workspaceRustBinary";
  * start) would blame the compile on "setup in `main` before `run`".
  */
 const root = path.resolve(import.meta.dir, "..");
+const rawArgs = process.argv.slice(2);
+const wantsInspect =
+  rawArgs.includes("--inspect") ||
+  process.env.COWORK_RUNE_INSPECT === "1" ||
+  process.env.COWORK_RUNE_INSPECT === "true";
+const forwardedArgs = rawArgs.filter((arg) => arg !== "--inspect");
+if (wantsInspect && !forwardedArgs.includes("--inspect-socket")) {
+  forwardedArgs.push("--inspect-socket", defaultInspectSocket());
+}
 
 let desktop: string;
 try {
@@ -20,7 +30,7 @@ try {
   process.exit(1);
 }
 
-const result = spawnSync(desktop, process.argv.slice(2), { cwd: root, stdio: "inherit" });
+const result = spawnSync(desktop, forwardedArgs, { cwd: root, stdio: "inherit" });
 if (result.error) {
   console.error(`Failed to start ${desktop}: ${result.error.message}`);
   process.exit(1);

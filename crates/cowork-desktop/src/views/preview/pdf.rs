@@ -1,10 +1,14 @@
-//! Native PDF preview powered by Darkline's `reader-core` engine.
+//! Native PDF preview and editor powered by Darkline (`reader-core`, `reader-ops`,
+//! `reader-render-gpu`, and `reader-ocr`).
 //!
-//! Only the native file reader opens the selected file; `PdfPreview::new` parses its authorized,
-//! capped byte snapshot via [`Document::from_bytes`] so subsequent renders, text extraction, and
-//! searches never reopen the filesystem path. Pages render on Darkline's background
-//! [`PageRenderer`] as low-resolution whole-page previews under sharp 512 px tiles at the
-//! display's quantized scale, with solid-color tile detection and zero-copy buffer handoff.
+//! Only the native file reader opens the selected file; [`PdfPreview::with_version`] parses its
+//! authorized, capped byte snapshot via [`Document::from_bytes`] so subsequent renders, text
+//! extraction, OCR, edits, and searches never reopen the filesystem path. Pages render on
+//! Darkline's background [`PageRenderer`] as low-resolution whole-page previews under sharp 512 px
+//! tiles, and promote to GPU vector rendering via [`super::pdf_gpu::PdfCompositor`] once pipelines
+//! and page display lists are ready (unless `READER_GPU=0`). Edits and annotations run on
+//! [`EditDoc`] via in-memory overlays ([`Document::with_overlay`]) with undo/redo, and save
+//! atomically through `NativeCommand::SavePdfPreview` using Darkline's durable temp-file writer.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -12,23 +16,31 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use cowork_protocol::file_change::FileChangeVersion;
 use reader_core::{
     CancelToken, Document, ErrorKind, FindEvent, FindRequest, Granularity, LinkTarget, NamedAction,
     PageLink, PageMatches, PageRenderer, Point, Query, Rect, RenderRequest, SearchHit,
     SearchOptions, SearchOrder, Selection, Size, TILE, TextMatch, TextPos, Tile, TileJob, TileKey,
     TileKind,
 };
-use rune::{
-    Color, Cursor, Drag, El, Key, Phase, Pixels, PointerEvent, ScrollPos, TextEdit, Tx, Waker,
-    WheelEvent, col, el, row, text,
+use reader_ops::edit::{
+    EditDoc, Op, Pick, SaveOptions,
+    annots::{self, Markup, Shape},
 };
-use rune_kit::{Kit, TextInput, glyphs};
+use rune::{
+    Color, Cursor, Drag, El, Icon, Key, Phase, Pixels, PointerEvent, ScrollPos, TextEdit, Tx,
+    Waker, WheelEvent, col, el, icon, row, text,
+};
+use rune_kit::{ControlSize, Kit, TextInput, glyphs};
 
-use crate::actions::{Action, ShellAction};
+use super::pdf_gpu::{self, PdfGpuScenes};
+use super::pdf_ocr::{OcrState, PdfOcr};
+use crate::actions::{Action, NativeCommand, ShellAction};
 use crate::state::{AppState, PreviewImage};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
-    FilledInput, ToolbarButton, composer_shadows, hairline, icons as base_icons,
+    FilledInput, ToolbarButton, composer_shadows, ghost_button, hairline, icons as base_icons,
+    primary_button, secondary_button,
 };
 use crate::views::chat::icons as chat_icons;
 use crate::views::shell::icons as shell_icons;
@@ -41,24 +53,58 @@ const ZOOM_STEPS: &[f32] = &[
     0.25, 0.33, 0.5, 0.67, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0,
 ];
 const DEFAULT_VIEWPORT: [f32; 2] = [640.0, 720.0];
-const FIND_INPUT_KEY: &str = "pdf-find-input";
 const TOOLBAR_HEIGHT: f32 = 36.0;
+const MOUNT_OVERSCAN: f32 = 240.0;
+const RENDER_BUDGET: usize = 128 << 20;
+const ZOOM_HOLD: Duration = Duration::from_millis(150);
+const SCROLL_SYNC_STEP: f32 = 96.0;
+const MAX_FIND_DRAIN_PER_POLL: usize = 64;
+const SELECT_HIT_SLACK: f32 = 8.0;
+const NOTE_MARKER_SIZE: f32 = 18.0;
+
+/// Linear 0..1 sRGB triples written into PDF annotations, matching `ThemeTokens::pdf_markup_colors`.
+const MARKUP_RGB: [[f64; 3]; 4] = [
+    [1.0, 0.85, 0.2],   // yellow
+    [0.30, 0.79, 0.39], // green
+    [0.30, 0.64, 1.0],  // blue
+    [1.0, 0.42, 0.51],  // rose
+];
+const MARKUP_NAMES: [&str; 4] = ["Yellow", "Green", "Blue", "Rose"];
+
+static ICON_HIGHLIGHT: Icon = Icon {
+    name: "pdf-highlight",
+    view: 24.0,
+    body: r#"<path d="m9 11-6 6v3h9l3-3m-6-6 9-9 4 4-9 9m-4-4 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static ICON_UNDERLINE: Icon = Icon {
+    name: "pdf-underline",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 3v7a6 6 0 0 0 12 0V3M4 21h16"/></g>"#,
+};
+static ICON_STRIKE: Icon = Icon {
+    name: "pdf-strike",
+    view: 24.0,
+    body: r#"<path d="M16 4H9a3 3 0 0 0-2.83 4M14 12a4 4 0 0 1 0 8H6M4 12h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static ICON_ROTATE_CW: Icon = Icon {
+    name: "pdf-rotate-cw",
+    view: 24.0,
+    body: r#"<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8M21 3v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static ICON_UNDO: Icon = Icon {
+    name: "pdf-undo",
+    view: 24.0,
+    body: r#"<path d="m9 5-5 5 5 5M4 10h10a6 6 0 0 1 6 6v2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static ICON_REDO: Icon = Icon {
+    name: "pdf-redo",
+    view: 24.0,
+    body: r#"<path d="m15 5 5 5-5 5m5-5H10a6 6 0 0 0-6 6v2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
 
 fn scroll_key(doc_id: u64) -> String {
     format!("pdf-scroll-{doc_id}")
 }
-/// Overscan (in points) above and below the viewport when mounting virtualized pages.
-const MOUNT_OVERSCAN: f32 = 240.0;
-/// Byte budget for Darkline's shared tile cache (128 MiB).
-const RENDER_BUDGET: usize = 128 << 20;
-/// Hold previous-zoom tiles briefly while the new zoom's tiles land to avoid patch-by-patch flash.
-const ZOOM_HOLD: Duration = Duration::from_millis(150);
-/// Minimum scroll travel (in points) before triggering a tile-plan sync when page range is unchanged.
-const SCROLL_SYNC_STEP: f32 = 96.0;
-/// Minimum interval between rapid find-in-PDF hit updates processed on the UI thread.
-const MAX_FIND_DRAIN_PER_POLL: usize = 64;
-/// Margin (in points) around a page when starting a new text selection by pointer press.
-const SELECT_HIT_SLACK: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PdfZoomMode {
@@ -66,6 +112,37 @@ pub(crate) enum PdfZoomMode {
     FitWidth,
     FitPage,
     Custom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PdfTool {
+    #[default]
+    Select,
+    Note,
+}
+
+#[derive(Clone, Copy)]
+enum TextMarkKind {
+    Highlight,
+    Underline,
+    StrikeOut,
+}
+
+#[derive(Clone, Debug)]
+struct SelectedAnnot {
+    page: usize,
+    annot_index: usize,
+    subtype: String,
+    author: Option<String>,
+}
+
+#[derive(Clone)]
+struct SavedPose {
+    current_page: usize,
+    zoom_mode: PdfZoomMode,
+    zoom: f32,
+    scroll: [f32; 2],
+    editing: bool,
 }
 
 struct InitialPreview {
@@ -77,13 +154,14 @@ struct InitialPreview {
 /// Immutable handle to an opened PDF snapshot stored inside [`PreviewImage::Pdf`].
 ///
 /// Cheap to clone across `active_file_preview` and `open_file_previews`. Per-document viewport,
-/// zoom, scroll, selection, and search state live in [`PdfViewerState`] on `PreviewUiState`,
-/// keyed by [`Document::id`].
+/// zoom, scroll, selection, search, GPU, OCR, and edit state live in [`PdfViewerState`], keyed by
+/// [`Document::id`].
 #[derive(Clone)]
 pub struct PdfPreview {
     doc: Document,
     sizes: Arc<Vec<Size>>,
     sizes_exact: bool,
+    version: Option<FileChangeVersion>,
     initial_preview: Arc<InitialPreview>,
 }
 
@@ -113,7 +191,6 @@ fn sanitize_size(size: Size) -> Size {
     }
 }
 
-/// Preview scale for a page: ~640 px on its long side, matching Darkline's desktop viewer.
 fn preview_scale(size: Size) -> f32 {
     (640.0 / size.w.max(size.h).max(1.0)).clamp(0.2, 1.5)
 }
@@ -142,24 +219,40 @@ fn solid_bytes(data: &[u8]) -> Option<[u8; 4]> {
         .then_some(first)
 }
 
+fn annot_marker_color(rgb: Option<[f32; 3]>, fallback: Color) -> Color {
+    rgb.map_or(fallback, |[r, g, b]| Color {
+        r: rune::color::srgb_decode(r.clamp(0.0, 1.0)),
+        g: rune::color::srgb_decode(g.clamp(0.0, 1.0)),
+        b: rune::color::srgb_decode(b.clamp(0.0, 1.0)),
+        a: 0.95,
+    })
+}
+
 impl PdfPreview {
-    /// Opens a PDF from an authorized, complete byte snapshot and renders page 0's preview so the
-    /// first frame displays immediately without hitting the UI thread.
+    #[allow(dead_code)]
     pub(crate) fn new(bytes: Vec<u8>) -> Result<Self, String> {
+        Self::open_bytes(bytes, None)
+    }
+
+    /// Opens a PDF from an authorized, complete byte snapshot and renders page 0's preview so the
+    /// first frame displays immediately without blocking the UI thread.
+    pub(crate) fn with_version(bytes: Vec<u8>, version: FileChangeVersion) -> Result<Self, String> {
+        Self::open_bytes(bytes, Some(version))
+    }
+
+    fn open_bytes(bytes: Vec<u8>, version: Option<FileChangeVersion>) -> Result<Self, String> {
         let doc = Document::from_bytes(bytes, None).map_err(|err| match err.kind {
             ErrorKind::Encrypted => "The file is password protected.".to_string(),
             ErrorKind::Truncated => "The file is incomplete or truncated.".to_string(),
             _ => "The file is invalid or unreadable.".to_string(),
         })?;
-        let count = doc.page_count();
-        if count == 0 {
+        if doc.page_count() == 0 {
             return Err("The document has no pages.".into());
         }
         let (raw_sizes, sizes_exact) = doc.page_sizes_quick(&[0]);
         let sizes: Vec<Size> = raw_sizes.into_iter().map(sanitize_size).collect();
         let first_size = sizes[0];
-        let p_scale = preview_scale(first_size);
-        let key = TileKey::preview(doc.id(), 0, p_scale).with_layers(doc.layer_generation());
+        let key = preview_key(doc.id(), 0, first_size, doc.layer_generation());
         let mut req = RenderRequest::page(0, key.scale());
         req.no_zoom = false;
         let bitmap = doc
@@ -171,6 +264,7 @@ impl PdfPreview {
             doc,
             sizes: Arc::new(sizes),
             sizes_exact,
+            version,
             initial_preview: Arc::new(InitialPreview { key, pixels, solid }),
         })
     }
@@ -187,7 +281,6 @@ impl PdfPreview {
 /// Single-column continuous vertical layout adapted from Darkline's `apps/desktop/src/layout.rs`.
 #[derive(Clone, Default)]
 struct PdfLayout {
-    /// View points per PDF point, quantized to `TileKey`'s 1/256 device-pixel grid.
     zoom: f32,
     sizes: Arc<Vec<Size>>,
     tops: Vec<f32>,
@@ -209,7 +302,7 @@ impl PdfLayout {
         let dpr = dpr.clamp(0.5, 4.0);
         let vw = viewport[0].max(1.0);
         let vh = viewport[1].max(1.0);
-        // Reserve 2 pt for the sheet's left/right hairline border so Fit Width never overflows.
+        // Reserve 2 pt for the sheet's left/right outline so Fit Width never overflows.
         let avail_w = (vw - PAGE_PADDING * 2.0 - 2.0).max(160.0);
         let avail_h = (vh - PAGE_PADDING * 2.0 - 2.0).max(160.0);
         let ref_size = sizes
@@ -437,7 +530,6 @@ impl PdfSearch {
             });
     }
 
-    /// Drains pending results; returns `(changed, newly_selected_hit)`.
     fn drain(&mut self) -> (bool, Option<(usize, usize)>) {
         let Some(rx) = self.rx.as_ref() else {
             return (false, None);
@@ -572,6 +664,11 @@ impl PdfSearch {
 }
 
 struct PdfDocView {
+    base_doc: Document,
+    display_doc: Document,
+    edit: Option<EditDoc>,
+    saved_mark: u64,
+    file_version: Option<FileChangeVersion>,
     sizes: Arc<Vec<Size>>,
     sizes_rx: Option<mpsc::Receiver<Vec<Size>>>,
     current_page: usize,
@@ -583,6 +680,7 @@ struct PdfDocView {
     dpr: f32,
     layout: PdfLayout,
     scroll: Arc<ScrollShared>,
+    pending_scroll: Option<[f32; 2]>,
     selection: Option<Selection>,
     selecting: bool,
     links_cache: HashMap<usize, Vec<PageLink>>,
@@ -592,6 +690,15 @@ struct PdfDocView {
     zoom_since: Option<(u32, Instant)>,
     zoom_hold_active: bool,
     sharp_scale: Option<u32>,
+    editing: bool,
+    tool: PdfTool,
+    color_idx: usize,
+    selected_annot: Option<SelectedAnnot>,
+    saving: bool,
+    pending_save_req: Option<String>,
+    stale: bool,
+    save_error: Option<String>,
+    save_conflict: bool,
 }
 
 impl PdfDocView {
@@ -624,6 +731,11 @@ impl PdfDocView {
             1.0,
         );
         Self {
+            base_doc: preview.doc.clone(),
+            display_doc: preview.doc.clone(),
+            edit: None,
+            saved_mark: 0,
+            file_version: preview.version.clone(),
             sizes,
             sizes_rx,
             current_page: 0,
@@ -634,6 +746,7 @@ impl PdfDocView {
             dpr: 1.0,
             layout,
             scroll: Arc::new(ScrollShared::default()),
+            pending_scroll: None,
             selection: None,
             selecting: false,
             links_cache: HashMap::new(),
@@ -643,7 +756,48 @@ impl PdfDocView {
             zoom_since: None,
             zoom_hold_active: false,
             sharp_scale: None,
+            editing: false,
+            tool: PdfTool::Select,
+            color_idx: 0,
+            selected_annot: None,
+            saving: false,
+            pending_save_req: None,
+            stale: false,
+            save_error: None,
+            save_conflict: false,
         }
+    }
+
+    fn render_id(&self) -> u64 {
+        self.display_doc.id()
+    }
+
+    fn dirty(&self) -> bool {
+        self.edit
+            .as_ref()
+            .is_some_and(|e| e.state_mark() != self.saved_mark)
+    }
+
+    fn can_undo(&self) -> bool {
+        self.edit.as_ref().is_some_and(EditDoc::can_undo)
+    }
+
+    fn can_redo(&self) -> bool {
+        self.edit.as_ref().is_some_and(EditDoc::can_redo)
+    }
+
+    fn ensure_edit(&mut self, path: Option<&std::path::Path>) -> Result<&mut EditDoc, String> {
+        if self.edit.is_none() {
+            let pdf = self
+                .base_doc
+                .engine_file()
+                .ok_or_else(|| "This PDF cannot be edited in place.".to_string())?;
+            let ed = reader_ops::edit::open_engine(pdf, None, path)
+                .map_err(|e| format!("Could not open PDF for editing: {e}"))?;
+            self.saved_mark = ed.state_mark();
+            self.edit = Some(ed);
+        }
+        Ok(self.edit.as_mut().expect("edit initialized"))
     }
 
     fn relayout(&mut self) {
@@ -684,7 +838,8 @@ impl PdfDocView {
         }
     }
 
-    fn link_at(&mut self, doc: &Document, page: usize, pt: Point) -> Option<LinkTarget> {
+    fn link_at(&mut self, page: usize, pt: Point) -> Option<LinkTarget> {
+        let doc = &self.display_doc;
         let links = self
             .links_cache
             .entry(page)
@@ -716,14 +871,30 @@ impl PdfDocView {
             }
         }
     }
+
+    fn apply_pose(&mut self, pose: SavedPose) {
+        self.current_page = pose.current_page.min(self.sizes.len().saturating_sub(1));
+        self.ref_page = self.current_page;
+        self.zoom_mode = pose.zoom_mode;
+        self.zoom = pose.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.editing = pose.editing;
+        self.scroll.set(pose.scroll[0], pose.scroll[1]);
+        self.scroll
+            .last_page
+            .store(self.current_page, Ordering::Relaxed);
+        self.pending_scroll = Some(pose.scroll);
+        self.relayout();
+    }
 }
 
 /// Ephemeral PDF viewer host stored once on `PreviewUiState`.
 ///
-/// The background [`PageRenderer`] is constructed lazily on first PDF sync, so windows that never
-/// open a PDF allocate zero worker threads or cache memory.
+/// The background [`PageRenderer`], [`PdfGpuScenes`], and [`PdfOcr`] workers are all constructed
+/// lazily on first PDF use, so windows that never open a PDF allocate zero worker threads.
 pub(crate) struct PdfViewerState {
     renderer: Option<Arc<PageRenderer>>,
+    pub(crate) gpu: Option<PdfGpuScenes>,
+    ocr: Option<PdfOcr>,
     notify_has_waker: bool,
     landed: Arc<AtomicBool>,
     docs: HashMap<u64, PdfDocView>,
@@ -731,13 +902,18 @@ pub(crate) struct PdfViewerState {
     active_doc: Option<u64>,
     pub(crate) find_open: bool,
     pub(crate) find_edit: TextEdit,
+    annot_edit: TextEdit,
     last_dpr: f32,
+    last_saved_version: Option<(String, FileChangeVersion)>,
+    saved_poses: HashMap<String, SavedPose>,
 }
 
 impl Default for PdfViewerState {
     fn default() -> Self {
         Self {
             renderer: None,
+            gpu: None,
+            ocr: None,
             notify_has_waker: false,
             landed: Arc::new(AtomicBool::new(false)),
             docs: HashMap::new(),
@@ -745,7 +921,10 @@ impl Default for PdfViewerState {
             active_doc: None,
             find_open: false,
             find_edit: TextEdit::default(),
+            annot_edit: TextEdit::default(),
             last_dpr: 1.0,
+            last_saved_version: None,
+            saved_poses: HashMap::new(),
         }
     }
 }
@@ -755,7 +934,6 @@ impl Drop for PdfViewerState {
         for view in self.docs.values_mut() {
             view.search.cancel.cancel();
         }
-        // Cancel in-flight tiles before `PageRenderer::drop` joins worker threads.
         if let Some(r) = self.renderer.as_ref() {
             r.want(Vec::new());
         }
@@ -763,6 +941,29 @@ impl Drop for PdfViewerState {
 }
 
 impl PdfViewerState {
+    pub(crate) fn has_open_docs(&self) -> bool {
+        !self.docs.is_empty()
+    }
+
+    pub(crate) fn active_visible_pages(&self) -> Option<(u64, Range<usize>)> {
+        let base_id = self.active_doc?;
+        let view = self.docs.get(&base_id)?;
+        let y = view.scroll.pos()[1];
+        Some((view.render_id(), view.layout.range(y, y + view.viewport[1])))
+    }
+
+    pub(crate) fn forget_cpu_tiles_for_gpu(&mut self, display_id: u64, pages: Range<usize>) {
+        if let Some(r) = self.renderer.as_ref() {
+            r.forget_tiles(display_id, pages.clone());
+        }
+        if let Some(base_id) = self.active_doc
+            && let Some(view) = self.docs.get(&base_id)
+            && view.render_id() == display_id
+        {
+            view.display_doc.forget_lists(pages, false);
+        }
+    }
+
     fn ensure_renderer(&mut self, waker: Option<&Waker>) -> Arc<PageRenderer> {
         let renderer = self
             .renderer
@@ -776,6 +977,16 @@ impl PdfViewerState {
                     w();
                 }
             });
+            if let Some(g) = self.gpu.as_ref()
+                && let Some(w) = waker.cloned()
+            {
+                g.set_waker(w);
+            }
+            if let Some(o) = self.ocr.as_ref()
+                && let Some(w) = waker.cloned()
+            {
+                o.set_waker(w);
+            }
             self.notify_has_waker = true;
         } else if waker.is_none() && !self.notify_has_waker {
             let landed = Arc::clone(&self.landed);
@@ -784,6 +995,29 @@ impl PdfViewerState {
             });
         }
         Arc::clone(renderer)
+    }
+
+    fn ensure_gpu(&mut self, waker: Option<&Waker>) {
+        if self.gpu.is_none()
+            && let Some(scenes) = PdfGpuScenes::new()
+        {
+            if let Some(w) = waker.cloned() {
+                scenes.set_waker(w);
+            }
+            self.gpu = Some(scenes);
+        } else if let Some(g) = self.gpu.as_ref()
+            && let Some(w) = waker.cloned()
+        {
+            g.set_waker(w);
+        }
+    }
+
+    fn ensure_ocr(&mut self, waker: Option<&Waker>) -> &mut PdfOcr {
+        let ocr = self.ocr.get_or_insert_with(PdfOcr::default);
+        if let Some(w) = waker.cloned() {
+            ocr.set_waker(w);
+        }
+        ocr
     }
 
     pub(crate) fn close_find(&mut self) {
@@ -799,17 +1033,22 @@ impl PdfViewerState {
         if self.find_open {
             self.close_find();
         }
+        self.annot_edit.focused = false;
     }
 
     fn give_back_tile(&self, renderer: &PageRenderer, key: TileKey, shown: ShownTile) {
         let Some(lent) = shown.lent.filter(|_| !shown.provisional) else {
             return;
         };
-        let Some(view) = self.docs.get(&key.doc) else {
+        let Some(view) = self.docs.values().find(|v| v.render_id() == key.doc) else {
             return;
         };
         if matches!(key.kind, TileKind::Tile { .. })
-            && TileKey::quantize(view.layout.zoom * view.dpr) != key.scale_q
+            && (TileKey::quantize(view.layout.zoom * view.dpr) != key.scale_q
+                || self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| g.draws(key.doc, key.page as usize)))
         {
             return;
         }
@@ -835,10 +1074,26 @@ impl PdfViewerState {
         for id in &stale {
             if let Some(mut view) = self.docs.remove(id) {
                 view.search.clear();
-            }
-            self.tiles.retain(|k, _| k.doc != *id);
-            if let Some(r) = self.renderer.as_ref() {
-                r.forget(*id);
+                let rid = view.render_id();
+                self.tiles.retain(|k, _| k.doc != *id && k.doc != rid);
+                if let Some(r) = self.renderer.as_ref() {
+                    r.forget(*id);
+                    if rid != *id {
+                        r.forget(rid);
+                    }
+                }
+                if let Some(g) = self.gpu.as_ref() {
+                    g.forget(*id);
+                    if rid != *id {
+                        g.forget(rid);
+                    }
+                }
+                if let Some(o) = self.ocr.as_mut() {
+                    o.forget(*id);
+                    if rid != *id {
+                        o.forget(rid);
+                    }
+                }
             }
             if self.active_doc == Some(*id) {
                 self.active_doc = None;
@@ -851,74 +1106,152 @@ impl PdfViewerState {
         }
     }
 
-    fn sync_doc(&mut self, preview: &PdfPreview, waker: Option<&Waker>, tx: &mut Tx) -> bool {
-        let doc_id = preview.doc.id();
-        self.active_doc = Some(doc_id);
+    fn sync_doc(
+        &mut self,
+        preview: &PdfPreview,
+        waker: Option<&Waker>,
+        scene_mode: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        let base_id = preview.doc.id();
+        self.active_doc = Some(base_id);
         let renderer = self.ensure_renderer(waker);
-        let view = self
-            .docs
-            .entry(doc_id)
-            .or_insert_with(|| PdfDocView::new(preview, waker.cloned()));
-        view.initial_sync_done = true;
-
-        let scroll = view.scroll.pos();
-        let [vw, vh] = view.viewport;
-        if vw <= 1.0 || vh <= 1.0 || view.layout.is_empty() {
-            return false;
+        if !scene_mode {
+            self.ensure_gpu(waker);
         }
 
-        let focus_page = view.layout.page_at(scroll[1] + vh * 0.4);
-        let mut changed = false;
-        if view.current_page != focus_page {
-            view.current_page = focus_page;
-            changed = true;
-        }
-        view.scroll.last_page.store(focus_page, Ordering::Relaxed);
-        view.scroll.mark_synced(scroll[0], scroll[1]);
-
-        let dpr = view.dpr;
-        let zoom = view.layout.zoom;
-        let rs = zoom * dpr;
-        let current_q = TileKey::quantize(rs);
-        let layers = preview.doc.layer_generation();
-        let half_tile = TILE as f32 / dpr * 0.5;
-        let view_rect = Rect::from_xywh(scroll[0], scroll[1], vw, vh);
-        let shown_rect = view_rect.inflate(half_tile, half_tile);
-        let vis = view.layout.range(view_rect.y0, view_rect.y1);
-        let near = view.layout.range(view_rect.y0 - vh, view_rect.y1 + vh);
-
-        // Resolve search hit rectangles lazily for visible pages.
-        for page in vis.clone() {
-            if view.search.pages.contains_key(&page) && !view.search.resolved.contains_key(&page) {
-                view.search.ensure_resolved(&preview.doc, page);
+        let (
+            doc,
+            render_id,
+            scroll,
+            viewport,
+            dpr,
+            zoom,
+            current_q,
+            layers,
+            vis,
+            near,
+            view_rect,
+            shown_rect,
+            layout_snapshot,
+            sizes_snapshot,
+            sharp_scale,
+            mut zoom_since,
+            mut changed,
+        ) = {
+            let view = self
+                .docs
+                .entry(base_id)
+                .or_insert_with(|| PdfDocView::new(preview, waker.cloned()));
+            view.initial_sync_done = true;
+            let scroll = view.scroll.pos();
+            let [vw, vh] = view.viewport;
+            if vw <= 1.0 || vh <= 1.0 || view.layout.is_empty() {
+                return false;
+            }
+            let focus_page = view.layout.page_at(scroll[1] + vh * 0.4);
+            let mut changed = false;
+            if view.current_page != focus_page {
+                view.current_page = focus_page;
                 changed = true;
             }
+            view.scroll.last_page.store(focus_page, Ordering::Relaxed);
+            view.scroll.mark_synced(scroll[0], scroll[1]);
+            let dpr = view.dpr;
+            let zoom = view.layout.zoom;
+            let rs = zoom * dpr;
+            let current_q = TileKey::quantize(rs);
+            let layers = view.display_doc.layer_generation();
+            let half_tile = TILE as f32 / dpr * 0.5;
+            let view_rect = Rect::from_xywh(scroll[0], scroll[1], vw, vh);
+            let shown_rect = view_rect.inflate(half_tile, half_tile);
+            let vis = view.layout.range(view_rect.y0, view_rect.y1);
+            let near = view.layout.range(view_rect.y0 - vh, view_rect.y1 + vh);
+            for page in vis.clone() {
+                if view.search.pages.contains_key(&page)
+                    && !view.search.resolved.contains_key(&page)
+                {
+                    view.search.ensure_resolved(&view.display_doc, page);
+                    changed = true;
+                }
+            }
+            (
+                view.display_doc.clone(),
+                view.render_id(),
+                scroll,
+                [vw, vh],
+                dpr,
+                zoom,
+                current_q,
+                layers,
+                vis,
+                near,
+                view_rect,
+                shown_rect,
+                view.layout.clone(),
+                Arc::clone(&view.sizes),
+                view.sharp_scale,
+                view.zoom_since,
+                changed,
+            )
+        };
+        let _ = scroll;
+        let rs = zoom * dpr;
+
+        // Feed GPU scene builders once GPU pipelines are ready/racing or initial CPU tiles settled.
+        if let Some(g) = self.gpu.as_ref()
+            && !scene_mode
+            && (g.on_gpu() || g.is_racing() || sharp_scale.is_some())
+        {
+            g.want(
+                &doc,
+                vis.clone().chain(near.clone().filter(|p| !vis.contains(p))),
+                rs,
+            );
         }
 
+        // Feed background OCR for visible pages and one page ahead/behind in live windows.
+        if !scene_mode {
+            let ocr_pages: Vec<usize> = vis
+                .clone()
+                .chain(
+                    [
+                        vis.start.saturating_sub(1),
+                        vis.end.min(sizes_snapshot.len().saturating_sub(1)),
+                    ]
+                    .into_iter()
+                    .filter(|p| !vis.contains(p)),
+                )
+                .collect();
+            self.ensure_ocr(waker).want(&doc, ocr_pages);
+        }
+
+        let gpu_draws = |page: usize| {
+            !scene_mode && self.gpu.as_ref().is_some_and(|g| g.draws(render_id, page))
+        };
         let mut jobs: Vec<TileJob> = Vec::new();
         let mut show: HashSet<TileKey> = HashSet::new();
         let make_job = |key: TileKey| TileJob {
-            doc: preview.doc.clone(),
+            doc: doc.clone(),
             key,
         };
-        let has_initial_preview = |k: &TileKey| *k == preview.initial_preview.key;
+        let has_initial_preview =
+            |k: &TileKey| render_id == base_id && *k == preview.initial_preview.key;
 
-        // 1. Previews of visible pages first (fast fallback beneath sharp tiles).
         for page in vis.clone() {
-            let k = preview_key(doc_id, page, view.sizes[page], layers);
+            let k = preview_key(render_id, page, sizes_snapshot[page], layers);
             if !has_initial_preview(&k) {
                 jobs.push(make_job(k));
             }
             show.insert(k);
         }
 
-        // 2. Sharp tiles covering the visible region + half-tile margin, ordered from center out.
         let mut tiles = Vec::new();
-        for page in vis.clone() {
+        for page in vis.clone().filter(|p| !gpu_draws(*p)) {
             tiles_in(
-                (doc_id, layers),
+                (render_id, layers),
                 page,
-                view.layout.page_rect(page),
+                layout_snapshot.page_rect(page),
                 shown_rect,
                 zoom,
                 rs,
@@ -930,7 +1263,7 @@ impl PdfViewerState {
             let TileKind::Tile { col, row } = k.kind else {
                 return 0.0;
             };
-            let r = view.layout.page_rect(k.page as usize);
+            let r = layout_snapshot.page_rect(k.page as usize);
             let px = TILE as f32 / dpr;
             let cx = r.x0 + (col as f32 + 0.5) * px;
             let cy = r.y0 + (row as f32 + 0.5) * px;
@@ -942,10 +1275,9 @@ impl PdfViewerState {
             show.insert(k);
         }
 
-        // 3. Previews one screen above and below, plus sharp tiles half a screen ahead.
         for page in near.clone() {
             if !vis.contains(&page) {
-                let k = preview_key(doc_id, page, view.sizes[page], layers);
+                let k = preview_key(render_id, page, sizes_snapshot[page], layers);
                 if !has_initial_preview(&k) {
                     jobs.push(make_job(k));
                 }
@@ -954,16 +1286,19 @@ impl PdfViewerState {
         }
         let ahead_rect = Rect::new(
             view_rect.x0,
-            view_rect.y0 - vh * 0.5,
+            view_rect.y0 - viewport[1] * 0.5,
             view_rect.x1,
-            view_rect.y1 + vh * 0.5,
+            view_rect.y1 + viewport[1] * 0.5,
         );
         let mut ahead = Vec::new();
-        for page in view.layout.range(ahead_rect.y0, ahead_rect.y1) {
+        for page in layout_snapshot
+            .range(ahead_rect.y0, ahead_rect.y1)
+            .filter(|p| !gpu_draws(*p))
+        {
             tiles_in(
-                (doc_id, layers),
+                (render_id, layers),
                 page,
-                view.layout.page_rect(page),
+                layout_snapshot.page_rect(page),
                 ahead_rect,
                 zoom,
                 rs,
@@ -977,20 +1312,19 @@ impl PdfViewerState {
                 .map(make_job),
         );
 
-        // Skip re-rendering tiles already held by the view (taken out of the renderer cache).
         jobs.retain(|j| !self.tiles.get(&j.key).is_some_and(|sh| sh.lent.is_some()));
         renderer.want(jobs);
 
         let now = Instant::now();
-        let since = match view.zoom_since {
+        let since = match zoom_since {
             Some((q, at)) if q == current_q => at,
             _ => {
-                view.zoom_since = Some((current_q, now));
+                zoom_since = Some((current_q, now));
                 now
             }
         };
-        let on_screen = |k: &TileKey, layout: &PdfLayout| -> bool {
-            let r = layout.page_rect(k.page as usize);
+        let on_screen = |k: &TileKey| -> bool {
+            let r = layout_snapshot.page_rect(k.page as usize);
             match k.kind {
                 TileKind::Tile { col, row } => {
                     let px = TILE as f32 / dpr;
@@ -1001,13 +1335,20 @@ impl PdfViewerState {
                 TileKind::Preview => r.intersects(&view_rect),
             }
         };
-        let missing_tiles: HashSet<u32> = tiles
+        let mut missing_tiles: HashSet<u32> = tiles
             .iter()
-            .filter(|k| {
-                on_screen(k, &view.layout) && !self.tiles.contains_key(k) && !renderer.has(k)
-            })
+            .filter(|k| on_screen(k) && !self.tiles.contains_key(k) && !renderer.has(k))
             .map(|k| k.page)
             .collect();
+        if let Some(g) = self.gpu.as_ref()
+            && !scene_mode
+        {
+            missing_tiles.extend(
+                vis.clone()
+                    .filter(|&p| g.draws(render_id, p) && !g.has(render_id, p))
+                    .map(|p| p as u32),
+            );
+        }
         let held: HashSet<u32> = if since.elapsed() >= ZOOM_HOLD {
             HashSet::new()
         } else {
@@ -1015,14 +1356,14 @@ impl PdfViewerState {
             for page in vis.clone() {
                 let p = page as u32;
                 let has_old = self.tiles.keys().any(|k| {
-                    k.doc == doc_id
+                    k.doc == render_id
                         && k.page == p
                         && matches!(k.kind, TileKind::Tile { .. })
                         && k.scale_q != current_q
                 });
                 let all_new_ready = tiles
                     .iter()
-                    .filter(|k| k.page == p && on_screen(k, &view.layout))
+                    .filter(|k| k.page == p && on_screen(k))
                     .all(|k| {
                         self.tiles.get(k).is_some_and(|sh| !sh.provisional)
                             || renderer.get(k).is_some_and(|t| !t.provisional())
@@ -1036,14 +1377,10 @@ impl PdfViewerState {
             }
             h
         };
-        view.zoom_hold_active = !held.is_empty();
 
         for &k in &show {
             let stale = self.tiles.get(&k).is_some_and(|sh| sh.provisional);
-            if !(stale || !self.tiles.contains_key(&k)) {
-                continue;
-            }
-            if !on_screen(&k, &view.layout) {
+            if !(stale || !self.tiles.contains_key(&k)) || !on_screen(&k) {
                 continue;
             }
             let want_now = match k.kind {
@@ -1098,14 +1435,21 @@ impl PdfViewerState {
             changed = true;
         }
 
-        let sharp_now = tiles.iter().any(|k| on_screen(k, &view.layout))
+        let sharp_now = tiles.iter().any(&on_screen)
             && tiles
                 .iter()
-                .filter(|k| on_screen(k, &view.layout))
+                .filter(|k| on_screen(k))
                 .all(|k| self.tiles.get(k).is_some_and(|sh| !sh.provisional));
-        if sharp_now && view.sharp_scale != Some(current_q) {
-            view.sharp_scale = Some(current_q);
-            renderer.forget_other_scales(doc_id, &[current_q]);
+        let mut next_sharp = sharp_scale;
+        if sharp_now && next_sharp != Some(current_q) {
+            next_sharp = Some(current_q);
+            renderer.forget_other_scales(render_id, &[current_q]);
+        }
+
+        if let Some(view) = self.docs.get_mut(&base_id) {
+            view.zoom_since = zoom_since;
+            view.zoom_hold_active = !held.is_empty();
+            view.sharp_scale = next_sharp;
         }
 
         let incomplete: HashSet<u32> = tiles
@@ -1116,7 +1460,7 @@ impl PdfViewerState {
         let gone: Vec<(TileKey, ShownTile)> = self
             .tiles
             .extract_if(|k, _| {
-                if k.doc != doc_id {
+                if k.doc != render_id {
                     return true;
                 }
                 !(show.contains(k)
@@ -1173,45 +1517,46 @@ fn waker_for(s: &AppState) -> Option<Waker> {
         .cloned()
 }
 
-fn active_pdf_preview(s: &AppState) -> Option<PdfPreview> {
-    if let Some(PreviewImage::Pdf(pdf)) = s
-        .active_file_preview
-        .as_ref()
-        .and_then(|p| p.image.as_ref())
+fn active_pdf_with_path(s: &AppState) -> Option<(String, PdfPreview)> {
+    if let Some(preview) = s.active_file_preview.as_ref()
+        && let Some(PreviewImage::Pdf(pdf)) = preview.image.as_ref()
     {
-        return Some(pdf.clone());
+        return Some((preview.path.clone(), pdf.clone()));
     }
     if let Some(crate::views::shell::side_tabs::SideTab::File { path, .. }) =
         &s.shell_ui.active_side_tab
-        && let Some(PreviewImage::Pdf(pdf)) = s
-            .shell_ui
-            .open_file_previews
-            .get(path)
-            .and_then(|p| p.image.as_ref())
+        && let Some(preview) = s.shell_ui.open_file_previews.get(path)
+        && let Some(PreviewImage::Pdf(pdf)) = preview.image.as_ref()
     {
-        return Some(pdf.clone());
+        return Some((preview.path.clone(), pdf.clone()));
     }
     None
 }
 
-fn find_pdf_by_id(s: &AppState, doc_id: u64) -> Option<PdfPreview> {
-    if let Some(PreviewImage::Pdf(pdf)) = s
-        .active_file_preview
-        .as_ref()
-        .and_then(|p| p.image.as_ref())
+fn active_pdf_preview(s: &AppState) -> Option<PdfPreview> {
+    active_pdf_with_path(s).map(|(_, p)| p)
+}
+
+fn find_pdf_meta_by_id(s: &AppState, doc_id: u64) -> Option<(String, String, PdfPreview)> {
+    if let Some(p) = s.active_file_preview.as_ref()
+        && let Some(PreviewImage::Pdf(pdf)) = p.image.as_ref()
         && pdf.doc_id() == doc_id
     {
-        return Some(pdf.clone());
+        return Some((p.workspace_id.clone(), p.path.clone(), pdf.clone()));
     }
     s.shell_ui.open_file_previews.values().find_map(|p| {
-        if let Some(PreviewImage::Pdf(pdf)) = &p.image
+        if let Some(PreviewImage::Pdf(pdf)) = p.image.as_ref()
             && pdf.doc_id() == doc_id
         {
-            Some(pdf.clone())
+            Some((p.workspace_id.clone(), p.path.clone(), pdf.clone()))
         } else {
             None
         }
     })
+}
+
+fn find_pdf_by_id(s: &AppState, doc_id: u64) -> Option<PdfPreview> {
+    find_pdf_meta_by_id(s, doc_id).map(|(_, _, p)| p)
 }
 
 fn live_pdf_ids(s: &AppState) -> HashSet<u64> {
@@ -1231,26 +1576,115 @@ fn live_pdf_ids(s: &AppState) -> HashSet<u64> {
     ids
 }
 
+/// Captures the active PDF's page, zoom, scroll, and edit-bar state before an automatic reload
+/// (for example after an agent edits the file on disk).
+pub(crate) fn remember_pose(s: &mut AppState, path: &str, doc_id: u64) {
+    let Some(view) = s.preview_ui.pdf.docs.get(&doc_id) else {
+        return;
+    };
+    let pose = SavedPose {
+        current_page: view.current_page,
+        zoom_mode: view.zoom_mode,
+        zoom: view.zoom,
+        scroll: view.scroll.pos(),
+        editing: view.editing,
+    };
+    s.preview_ui.pdf.saved_poses.insert(path.to_owned(), pose);
+}
+
+/// Handles `cowork/workspace/fileChanged` for an open PDF preview.
+///
+/// Returns `true` when the change was consumed (our own save echo, or a dirty PDF marked stale so
+/// unsaved edits are preserved), or `false` when the caller should reload the preview from disk.
+pub(crate) fn handle_external_change(
+    s: &mut AppState,
+    path: &str,
+    incoming: Option<&FileChangeVersion>,
+) -> bool {
+    if let Some(ver) = incoming
+        && let Some((saved_path, saved_ver)) = s.preview_ui.pdf.last_saved_version.as_ref()
+        && saved_path == path
+        && saved_ver == ver
+    {
+        return true;
+    }
+    let Some(preview) = active_pdf_preview(s) else {
+        return false;
+    };
+    if let Some(view) = s.preview_ui.pdf.docs.get_mut(&preview.doc_id())
+        && (view.dirty() || view.saving)
+    {
+        view.stale = true;
+        return true;
+    }
+    false
+}
+
+/// Applies the result of `NativeCommand::SavePdfPreview`.
+pub(crate) fn apply_saved(
+    s: &mut AppState,
+    request_id: String,
+    doc_id: u64,
+    path: String,
+    result: Result<FileChangeVersion, String>,
+) {
+    let Some(view) = s.preview_ui.pdf.docs.get_mut(&doc_id) else {
+        return;
+    };
+    if view.pending_save_req.as_deref() != Some(request_id.as_str()) {
+        return;
+    }
+    view.pending_save_req = None;
+    view.saving = false;
+    match result {
+        Ok(version) => {
+            if let Some(edit) = view.edit.as_ref() {
+                view.saved_mark = edit.state_mark();
+            }
+            view.file_version = Some(version.clone());
+            view.stale = false;
+            view.save_error = None;
+            view.save_conflict = false;
+            s.preview_ui.pdf.last_saved_version = Some((path, version));
+        }
+        Err(err) => {
+            view.save_conflict = err.starts_with("conflict:");
+            view.save_error = Some(err.strip_prefix("conflict:").unwrap_or(&err).trim().into());
+        }
+    }
+}
+
 /// Synchronizes ephemeral PDF view entries with open previews: prunes closed documents (freeing
-/// their cached tiles and cancelling searches) and ensures the active PDF has a `PdfDocView`
-/// ready before its first frame without spawning `PageRenderer` until layout or poll runs.
+/// cached tiles, GPU scenes, OCR jobs, and searches) and ensures the active PDF has a `PdfDocView`
+/// ready before its first frame without spawning worker threads until layout or poll runs.
 pub(crate) fn sync_open(s: &mut AppState) {
     if !s.preview_ui.pdf.docs.is_empty() {
         let live = live_pdf_ids(s);
         s.preview_ui.pdf.prune_closed_docs(&live);
     }
-    if let Some(preview) = active_pdf_preview(s) {
-        ensure_view_mut(s, &preview);
+    if let Some((path, preview)) = active_pdf_with_path(s) {
+        let pose = s.preview_ui.pdf.saved_poses.remove(&path);
+        let view = ensure_view_mut(s, &preview);
+        if let Some(pose) = pose {
+            view.apply_pose(pose);
+        }
     }
 }
 
-/// Drains newly landed Darkline tiles, background page sizes, scroll syncs, and search hits.
-/// Returns `true` only when visible PDF state changed (zero commits when idle).
+/// Drains newly landed Darkline tiles, GPU scenes, OCR events, background page sizes, scroll
+/// syncs, and search hits. Returns `true` only when visible PDF state changed.
 pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
     let active = active_pdf_preview(s);
+    let has_gpu_landed = s
+        .preview_ui
+        .pdf
+        .gpu
+        .as_ref()
+        .is_some_and(PdfGpuScenes::take_landed);
     if active.is_none()
         && s.preview_ui.pdf.docs.is_empty()
         && !s.preview_ui.pdf.landed.load(Ordering::Acquire)
+        && !has_gpu_landed
     {
         return false;
     }
@@ -1263,12 +1697,33 @@ pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
     let doc_id = preview.doc_id();
     let dpr = tx.scale().clamp(0.5, 4.0);
     let waker = waker_for(s);
-    let landed = s.preview_ui.pdf.landed.swap(false, Ordering::AcqRel);
+    let scene_mode = s.scene_mode;
+    let landed = s.preview_ui.pdf.landed.swap(false, Ordering::AcqRel) || has_gpu_landed;
     let mut changed = false;
     let mut jump_to_hit = None;
     let mut needs_sync = landed || s.preview_ui.pdf.active_doc != Some(doc_id);
 
+    let ocr_poll = s
+        .preview_ui
+        .pdf
+        .ocr
+        .as_mut()
+        .map(PdfOcr::poll)
+        .unwrap_or_default();
+    if ocr_poll.changed {
+        changed = true;
+    }
+
     if let Some(view) = s.preview_ui.pdf.docs.get_mut(&doc_id) {
+        if ocr_poll.text_added_docs.contains(&view.render_id())
+            && !view.search.query.trim().is_empty()
+        {
+            let q = view.search.query.clone();
+            let start = view.current_page;
+            let doc = view.display_doc.clone();
+            view.search.start(doc, q, start, waker.clone());
+            changed = true;
+        }
         if view.poll_sizes() {
             changed = true;
             needs_sync = true;
@@ -1288,7 +1743,6 @@ pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
             needs_sync = true;
         }
         jump_to_hit = first_hit;
-        // Release zoom-hold once its timer elapses even if no new tile just landed.
         if view.zoom_hold_active
             && view
                 .zoom_since
@@ -1305,7 +1759,10 @@ pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
         scroll_to_search_hit(s, &preview, page, idx, tx);
         changed = true;
     } else if needs_sync {
-        changed |= s.preview_ui.pdf.sync_doc(&preview, waker.as_ref(), tx);
+        changed |= s
+            .preview_ui
+            .pdf
+            .sync_doc(&preview, waker.as_ref(), scene_mode, tx);
     }
     changed
 }
@@ -1325,6 +1782,569 @@ fn ensure_view_mut<'a>(s: &'a mut AppState, preview: &PdfPreview) -> &'a mut Pdf
         })
 }
 
+fn refresh_overlay(
+    s: &mut AppState,
+    doc_id: u64,
+    pairs: &[(usize, usize)],
+    redrawn: &HashSet<usize>,
+    relayout: bool,
+    tx: &mut Tx,
+) -> Result<(), String> {
+    let Some(preview) = find_pdf_by_id(s, doc_id) else {
+        return Ok(());
+    };
+    let waker = waker_for(s);
+    let scene_mode = s.scene_mode;
+    let (old_id, new_id) = {
+        let view = ensure_view_mut(s, &preview);
+        let Some(edit) = view.edit.as_ref() else {
+            return Ok(());
+        };
+        let next_doc = if edit.has_overlay() {
+            let overlay = edit
+                .overlay()
+                .map_err(|e| format!("Could not update PDF preview: {e}"))?;
+            view.base_doc
+                .with_overlay(overlay)
+                .map_err(|e| format!("Could not apply PDF overlay: {e}"))?
+        } else {
+            view.base_doc.clone()
+        };
+        for &(old_p, new_p) in pairs {
+            if let Some(ocr) = view.display_doc.ocr_page(old_p) {
+                let _ = next_doc.set_ocr(new_p, (*ocr).clone());
+            }
+        }
+        let old_id = view.render_id();
+        let new_id = next_doc.id();
+        view.display_doc = next_doc;
+        view.links_cache.clear();
+        if relayout {
+            let (raw, exact) = view.display_doc.page_sizes_quick(&[view.current_page]);
+            view.sizes = Arc::new(raw.into_iter().map(sanitize_size).collect());
+            view.current_page = view.current_page.min(view.sizes.len().saturating_sub(1));
+            view.ref_page = view.current_page;
+            if !exact {
+                let doc = view.display_doc.clone();
+                let wake = waker.clone();
+                let (stx, srx) = mpsc::channel();
+                let _ = std::thread::Builder::new()
+                    .name("cowork-pdf-sizes".into())
+                    .spawn(move || {
+                        let all: Vec<Size> =
+                            doc.page_sizes().into_iter().map(sanitize_size).collect();
+                        if stx.send(all).is_ok()
+                            && let Some(w) = wake.as_ref()
+                        {
+                            w();
+                        }
+                    });
+                view.sizes_rx = Some(srx);
+            }
+            view.relayout();
+        }
+        if !view.search.query.trim().is_empty() {
+            let q = view.search.query.clone();
+            let start = view.current_page;
+            let doc = view.display_doc.clone();
+            view.search.start(doc, q, start, waker.clone());
+        }
+        view.save_error = None;
+        view.save_conflict = false;
+        (old_id, new_id)
+    };
+
+    if old_id != new_id {
+        if let Some(r) = s.preview_ui.pdf.renderer.as_ref() {
+            r.replace_doc(old_id, new_id, pairs);
+        }
+        if let Some(g) = s.preview_ui.pdf.gpu.as_ref() {
+            g.replace_doc(old_id, new_id, pairs, redrawn);
+        }
+        if let Some(o) = s.preview_ui.pdf.ocr.as_mut() {
+            o.carry(old_id, new_id, pairs);
+        }
+    }
+    s.preview_ui
+        .pdf
+        .sync_doc(&preview, waker.as_ref(), scene_mode, tx);
+    Ok(())
+}
+
+fn apply_text_markup(s: &mut AppState, doc_id: u64, kind: TextMarkKind, tx: &mut Tx) {
+    let Some((_, path, preview)) = find_pdf_meta_by_id(s, doc_id) else {
+        return;
+    };
+    let (sel, color) = {
+        let view = ensure_view_mut(s, &preview);
+        let Some(sel) = view.selection.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        (sel, MARKUP_RGB[view.color_idx % MARKUP_RGB.len()])
+    };
+    let (a, b) = sel.range();
+    let mut ops = Vec::new();
+    let mut redrawn = HashSet::new();
+    let (page_count, display_doc) = {
+        let view = ensure_view_mut(s, &preview);
+        (view.sizes.len(), view.display_doc.clone())
+    };
+    for page in a.page..=b.page.min(page_count.saturating_sub(1)) {
+        let Ok(tp) = display_doc.text_page(page) else {
+            continue;
+        };
+        let Some(range) = sel.page_range(page, tp.chars.len()) else {
+            continue;
+        };
+        let rects: Vec<[f64; 4]> = tp
+            .range_rects(range)
+            .into_iter()
+            .filter(|r| !r.is_empty())
+            .map(|r| [r.x0 as f64, r.y0 as f64, r.x1 as f64, r.y1 as f64])
+            .collect();
+        if rects.is_empty() {
+            continue;
+        }
+        let (shape, opacity, width) = match kind {
+            TextMarkKind::Highlight => (Shape::Highlight(rects), 0.4, 2.0),
+            TextMarkKind::Underline => (Shape::Underline(rects), 1.0, 1.5),
+            TextMarkKind::StrikeOut => (Shape::StrikeOut(rects), 1.0, 1.5),
+        };
+        let (id, date) = annots::stamp();
+        ops.push(Op::AddMarkup {
+            page,
+            markup: Markup {
+                shape,
+                color,
+                opacity,
+                width,
+                ..Markup::default()
+            },
+            id,
+            date,
+        });
+        redrawn.insert(page);
+    }
+    if ops.is_empty() {
+        return;
+    }
+    let res = {
+        let view = ensure_view_mut(s, &preview);
+        view.ensure_edit(Some(std::path::Path::new(&path)))
+            .and_then(|ed| {
+                if ops.len() == 1 {
+                    ed.apply(ops.into_iter().next().expect("one op"))
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                } else {
+                    ed.apply_batch(ops).map_err(|e| e.to_string())
+                }
+            })
+    };
+    match res {
+        Ok(()) => {
+            ensure_view_mut(s, &preview).selection = None;
+            let pairs: Vec<(usize, usize)> = (0..page_count)
+                .filter(|p| !redrawn.contains(p))
+                .map(|p| (p, p))
+                .collect();
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, false, tx) {
+                ensure_view_mut(s, &preview).save_error = Some(err);
+            }
+        }
+        Err(err) => {
+            ensure_view_mut(s, &preview).save_error = Some(err);
+        }
+    }
+}
+
+fn add_note_at(s: &mut AppState, doc_id: u64, page: usize, pt: Point, tx: &mut Tx) {
+    let Some((_, path, preview)) = find_pdf_meta_by_id(s, doc_id) else {
+        return;
+    };
+    let (color, page_count) = {
+        let view = ensure_view_mut(s, &preview);
+        (
+            MARKUP_RGB[view.color_idx % MARKUP_RGB.len()],
+            view.sizes.len(),
+        )
+    };
+    let (id, date) = annots::stamp();
+    let op = Op::AddMarkup {
+        page,
+        markup: Markup {
+            shape: Shape::Note([pt.x as f64, pt.y as f64]),
+            color,
+            opacity: 1.0,
+            width: 1.0,
+            contents: Some(String::new()),
+            ..Markup::default()
+        },
+        id,
+        date,
+    };
+    let res = {
+        let view = ensure_view_mut(s, &preview);
+        view.ensure_edit(Some(std::path::Path::new(&path)))
+            .and_then(|ed| ed.apply(op).map_err(|e| e.to_string()))
+    };
+    match res {
+        Ok(_) => {
+            let mut redrawn = HashSet::new();
+            redrawn.insert(page);
+            let pairs: Vec<(usize, usize)> = (0..page_count)
+                .filter(|p| *p != page)
+                .map(|p| (p, p))
+                .collect();
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, false, tx) {
+                ensure_view_mut(s, &preview).save_error = Some(err);
+                return;
+            }
+            let last_annot = ensure_view_mut(s, &preview)
+                .display_doc
+                .annots(page)
+                .iter()
+                .rev()
+                .find(|a| a.note())
+                .cloned();
+            if let Some(a) = last_annot {
+                let view = ensure_view_mut(s, &preview);
+                view.tool = PdfTool::Select;
+                view.selected_annot = Some(SelectedAnnot {
+                    page,
+                    annot_index: a.index,
+                    subtype: a.subtype.clone(),
+                    author: a.author.clone(),
+                });
+                s.preview_ui.pdf.annot_edit = TextEdit::default();
+                s.preview_ui.pdf.annot_edit.focused = true;
+            }
+        }
+        Err(err) => {
+            ensure_view_mut(s, &preview).save_error = Some(err);
+        }
+    }
+}
+
+fn select_annot(s: &mut AppState, doc_id: u64, page: usize, annot_index: usize) {
+    let Some(preview) = find_pdf_by_id(s, doc_id) else {
+        return;
+    };
+    let found = {
+        let view = ensure_view_mut(s, &preview);
+        view.display_doc
+            .annots(page)
+            .iter()
+            .find(|a| a.index == annot_index)
+            .cloned()
+    };
+    if let Some(a) = found {
+        ensure_view_mut(s, &preview).selected_annot = Some(SelectedAnnot {
+            page,
+            annot_index: a.index,
+            subtype: a.subtype.clone(),
+            author: a.author.clone(),
+        });
+        s.preview_ui.pdf.annot_edit = TextEdit::new(a.contents.unwrap_or_default());
+    }
+}
+
+fn commit_annot_contents(s: &mut AppState, doc_id: u64, tx: &mut Tx) {
+    let Some((_, path, preview)) = find_pdf_meta_by_id(s, doc_id) else {
+        return;
+    };
+    let Some(sel) = ensure_view_mut(s, &preview).selected_annot.clone() else {
+        return;
+    };
+    let text_val = s.preview_ui.pdf.annot_edit.text.clone();
+    let page_count = ensure_view_mut(s, &preview).sizes.len();
+    let res = {
+        let view = ensure_view_mut(s, &preview);
+        view.ensure_edit(Some(std::path::Path::new(&path)))
+            .and_then(|ed| {
+                let r = annots::at(ed, sel.page, sel.annot_index)
+                    .ok_or_else(|| "Annotation no longer exists.".to_string())?;
+                let list = annots::list(ed, sel.page).map_err(|e| e.to_string())?;
+                let mut markup = list
+                    .into_iter()
+                    .find(|item| item.annot == r)
+                    .and_then(|item| item.markup)
+                    .ok_or_else(|| "This annotation type cannot be edited inline.".to_string())?;
+                markup.contents = if text_val.is_empty() {
+                    None
+                } else {
+                    Some(text_val)
+                };
+                let (_, date) = annots::stamp();
+                ed.apply(Op::EditMarkup {
+                    page: sel.page,
+                    annot: r,
+                    markup,
+                    date,
+                })
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            })
+    };
+    match res {
+        Ok(()) => {
+            let mut redrawn = HashSet::new();
+            redrawn.insert(sel.page);
+            let pairs: Vec<(usize, usize)> = (0..page_count)
+                .filter(|p| *p != sel.page)
+                .map(|p| (p, p))
+                .collect();
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, false, tx) {
+                ensure_view_mut(s, &preview).save_error = Some(err);
+            } else {
+                s.preview_ui.pdf.annot_edit.focused = false;
+                tx.focus(scroll_key(doc_id), false);
+            }
+        }
+        Err(err) => {
+            ensure_view_mut(s, &preview).save_error = Some(err);
+        }
+    }
+}
+
+fn delete_selected_annot(s: &mut AppState, doc_id: u64, tx: &mut Tx) {
+    let Some((_, path, preview)) = find_pdf_meta_by_id(s, doc_id) else {
+        return;
+    };
+    let Some(sel) = ensure_view_mut(s, &preview).selected_annot.clone() else {
+        return;
+    };
+    let page_count = ensure_view_mut(s, &preview).sizes.len();
+    let res = {
+        let view = ensure_view_mut(s, &preview);
+        view.ensure_edit(Some(std::path::Path::new(&path)))
+            .and_then(|ed| {
+                let r = annots::at(ed, sel.page, sel.annot_index)
+                    .ok_or_else(|| "Annotation no longer exists.".to_string())?;
+                ed.apply(Op::DeleteAnnots {
+                    items: vec![(sel.page, r)],
+                })
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            })
+    };
+    match res {
+        Ok(()) => {
+            ensure_view_mut(s, &preview).selected_annot = None;
+            s.preview_ui.pdf.annot_edit = TextEdit::default();
+            let mut redrawn = HashSet::new();
+            redrawn.insert(sel.page);
+            let pairs: Vec<(usize, usize)> = (0..page_count)
+                .filter(|p| *p != sel.page)
+                .map(|p| (p, p))
+                .collect();
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, false, tx) {
+                ensure_view_mut(s, &preview).save_error = Some(err);
+            }
+        }
+        Err(err) => {
+            ensure_view_mut(s, &preview).save_error = Some(err);
+        }
+    }
+}
+
+fn rotate_current_page(s: &mut AppState, doc_id: u64, tx: &mut Tx) {
+    let Some((_, path, preview)) = find_pdf_meta_by_id(s, doc_id) else {
+        return;
+    };
+    let (page, page_count) = {
+        let view = ensure_view_mut(s, &preview);
+        (view.current_page, view.sizes.len())
+    };
+    let res = {
+        let view = ensure_view_mut(s, &preview);
+        view.ensure_edit(Some(std::path::Path::new(&path)))
+            .and_then(|ed| {
+                ed.apply(Op::Rotate {
+                    pages: vec![page],
+                    degrees: 90,
+                    absolute: false,
+                })
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            })
+    };
+    match res {
+        Ok(()) => {
+            let mut redrawn = HashSet::new();
+            redrawn.insert(page);
+            let pairs: Vec<(usize, usize)> = (0..page_count)
+                .filter(|p| *p != page)
+                .map(|p| (p, p))
+                .collect();
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, true, tx) {
+                ensure_view_mut(s, &preview).save_error = Some(err);
+            }
+        }
+        Err(err) => {
+            ensure_view_mut(s, &preview).save_error = Some(err);
+        }
+    }
+}
+
+fn delete_current_page(s: &mut AppState, doc_id: u64, tx: &mut Tx) {
+    let Some((_, path, preview)) = find_pdf_meta_by_id(s, doc_id) else {
+        return;
+    };
+    let (page, page_count) = {
+        let view = ensure_view_mut(s, &preview);
+        (view.current_page, view.sizes.len())
+    };
+    if page_count <= 1 {
+        return;
+    }
+    let res = {
+        let view = ensure_view_mut(s, &preview);
+        view.ensure_edit(Some(std::path::Path::new(&path)))
+            .and_then(|ed| {
+                let kept: Vec<Pick> = ed
+                    .picks()
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != page)
+                    .map(|(_, p)| p)
+                    .collect();
+                ed.apply(Op::SetPages {
+                    picks: kept,
+                    options: Default::default(),
+                })
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            })
+    };
+    match res {
+        Ok(()) => {
+            let view = ensure_view_mut(s, &preview);
+            view.selected_annot = None;
+            view.selection = None;
+            let pairs: Vec<(usize, usize)> = (0..page_count)
+                .filter(|&i| i != page)
+                .map(|i| (i, if i > page { i - 1 } else { i }))
+                .collect();
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &HashSet::new(), true, tx) {
+                ensure_view_mut(s, &preview).save_error = Some(err);
+            }
+        }
+        Err(err) => {
+            ensure_view_mut(s, &preview).save_error = Some(err);
+        }
+    }
+}
+
+fn undo_or_redo(s: &mut AppState, doc_id: u64, redo: bool, tx: &mut Tx) {
+    let Some(preview) = find_pdf_by_id(s, doc_id) else {
+        return;
+    };
+    let res = {
+        let view = ensure_view_mut(s, &preview);
+        let Some(ed) = view.edit.as_mut() else {
+            return;
+        };
+        if redo {
+            if !ed.can_redo() {
+                return;
+            }
+            ed.redo().map_err(|e| e.to_string())
+        } else {
+            if !ed.can_undo() {
+                return;
+            }
+            ed.undo().map_err(|e| e.to_string())
+        }
+    };
+    match res {
+        Ok(()) => {
+            let view = ensure_view_mut(s, &preview);
+            view.selected_annot = None;
+            view.selection = None;
+            let n = view.sizes.len();
+            let redrawn: HashSet<usize> = (0..n).collect();
+            if let Err(err) = refresh_overlay(s, doc_id, &[], &redrawn, true, tx) {
+                ensure_view_mut(s, &preview).save_error = Some(err);
+            }
+        }
+        Err(err) => {
+            ensure_view_mut(s, &preview).save_error = Some(err);
+        }
+    }
+}
+
+fn save_pdf(s: &mut AppState, doc_id: u64, force: bool) {
+    let Some((workspace_id, path, preview)) = find_pdf_meta_by_id(s, doc_id) else {
+        return;
+    };
+    let Some(workspace_root) = s.workspace_path(&workspace_id) else {
+        ensure_view_mut(s, &preview).save_error = Some("Workspace is not available.".into());
+        return;
+    };
+    let (bytes, expected_version) = {
+        let view = ensure_view_mut(s, &preview);
+        if view.saving || (!view.dirty() && !force) {
+            return;
+        }
+        let Some(ed) = view.edit.as_ref() else {
+            return;
+        };
+        let mut buf = Vec::new();
+        if let Err(err) = ed.save_to(&mut buf, &SaveOptions::default()) {
+            view.save_error = Some(format!("Could not encode PDF: {err}"));
+            return;
+        }
+        (buf, view.file_version.clone())
+    };
+    let request_id = s.next_tag("pdf-save");
+    {
+        let view = ensure_view_mut(s, &preview);
+        view.saving = true;
+        view.save_error = None;
+        view.save_conflict = false;
+        view.pending_save_req = Some(request_id.clone());
+    }
+    s.send_native(NativeCommand::SavePdfPreview {
+        request_id,
+        doc_id,
+        workspace_id,
+        workspace_root,
+        path,
+        expected_version,
+        bytes,
+        force,
+    });
+}
+
+fn reload_pdf_discarding_edits(s: &mut AppState, doc_id: u64) {
+    let Some((workspace_id, path, preview)) = find_pdf_meta_by_id(s, doc_id) else {
+        return;
+    };
+    remember_pose(s, &path, doc_id);
+    if let Some(view) = s.preview_ui.pdf.docs.get_mut(&preview.doc_id()) {
+        view.stale = false;
+        view.edit = None;
+        view.selected_annot = None;
+    }
+    s.refresh_editor_preview(&workspace_id, &path);
+}
+
+fn run_ocr_current_page(s: &mut AppState, doc_id: u64) {
+    let Some(preview) = find_pdf_by_id(s, doc_id) else {
+        return;
+    };
+    let waker = waker_for(s);
+    let (doc, page) = {
+        let view = ensure_view_mut(s, &preview);
+        (view.display_doc.clone(), view.current_page)
+    };
+    s.preview_ui
+        .pdf
+        .ensure_ocr(waker.as_ref())
+        .recognize_page(&doc, page);
+}
+
 fn scroll_to_search_hit(
     s: &mut AppState,
     preview: &PdfPreview,
@@ -1334,7 +2354,8 @@ fn scroll_to_search_hit(
 ) {
     let top_pt = {
         let view = ensure_view_mut(s, preview);
-        let hits = view.search.ensure_resolved(&preview.doc, page);
+        let doc = view.display_doc.clone();
+        let hits = view.search.ensure_resolved(&doc, page);
         hits.get(hit_idx)
             .and_then(|h| h.rects.first())
             .map(|r| r.y0)
@@ -1362,6 +2383,7 @@ fn jump_to_page(s: &mut AppState, doc_id: u64, target: usize, top_pt: Option<f32
         return;
     };
     let waker = waker_for(s);
+    let scene_mode = s.scene_mode;
     let target_y = {
         let view = ensure_view_mut(s, &preview);
         let clamped = target.min(view.sizes.len().saturating_sub(1));
@@ -1383,7 +2405,9 @@ fn jump_to_page(s: &mut AppState, doc_id: u64, target: usize, top_pt: Option<f32
         view.scroll.last_page.store(clamped, Ordering::Relaxed);
         y
     };
-    s.preview_ui.pdf.sync_doc(&preview, waker.as_ref(), tx);
+    s.preview_ui
+        .pdf
+        .sync_doc(&preview, waker.as_ref(), scene_mode, tx);
     tx.scroll_to_y(scroll_key(doc_id), target_y);
 }
 
@@ -1398,6 +2422,7 @@ fn apply_zoom_change(
         return;
     };
     let waker = waker_for(s);
+    let scene_mode = s.scene_mode;
     let dpr = tx.scale().clamp(0.5, 4.0);
     s.preview_ui.pdf.last_dpr = dpr;
     let scroll_y_after = {
@@ -1421,7 +2446,9 @@ fn apply_zoom_change(
         view.scroll.last_page.store(anchor_page, Ordering::Relaxed);
         new_y
     };
-    s.preview_ui.pdf.sync_doc(&preview, waker.as_ref(), tx);
+    s.preview_ui
+        .pdf
+        .sync_doc(&preview, waker.as_ref(), scene_mode, tx);
     tx.scroll_to_instant(scroll_key(doc_id), 0.0, scroll_y_after);
 }
 
@@ -1481,10 +2508,14 @@ fn handle_drag(s: &mut AppState, doc_id: u64, d: &mut Drag, tx: &mut Tx) {
     let Some(preview) = find_pdf_by_id(s, doc_id) else {
         return;
     };
-    let doc = preview.doc.clone();
-    let (layout, was_selecting) = {
+    let (doc, layout, was_selecting, tool) = {
         let view = ensure_view_mut(s, &preview);
-        (view.layout.clone(), view.selecting)
+        (
+            view.display_doc.clone(),
+            view.layout.clone(),
+            view.selecting,
+            view.tool,
+        )
     };
     if layout.is_empty() {
         return;
@@ -1495,12 +2526,19 @@ fn handle_drag(s: &mut AppState, doc_id: u64, d: &mut Drag, tx: &mut Tx) {
         .page_rect(page)
         .inflate(SELECT_HIT_SLACK, SELECT_HIT_SLACK);
 
+    if tool == PdfTool::Note {
+        if d.phase == Phase::Up && page_rect.contains(world_pt) {
+            add_note_at(s, doc_id, page, pt, tx);
+        }
+        return;
+    }
+
     match d.phase {
         Phase::Down => {
             tx.focus(scroll_key(doc_id), false);
             if !page_rect.contains(world_pt) {
                 let view = ensure_view_mut(s, &preview);
-                let had = view.selection.take().is_some();
+                let had = view.selection.take().is_some() || view.selected_annot.take().is_some();
                 view.selecting = false;
                 if !had {
                     tx.live_only();
@@ -1559,7 +2597,14 @@ fn handle_drag(s: &mut AppState, doc_id: u64, d: &mut Drag, tx: &mut Tx) {
                 (empty, view.selection)
             };
             if clicked_empty && d.clicks <= 1 && page_rect.contains(world_pt) {
-                let target = ensure_view_mut(s, &preview).link_at(&doc, page, pt);
+                if let Some(annot) = doc.annot_at(page, [pt.x, pt.y])
+                    && !annot.is_media()
+                {
+                    select_annot(s, doc_id, page, annot.index);
+                    return;
+                }
+                ensure_view_mut(s, &preview).selected_annot = None;
+                let target = ensure_view_mut(s, &preview).link_at(page, pt);
                 if let Some(target) = target {
                     follow_link(s, doc_id, target, tx);
                     return;
@@ -1568,6 +2613,7 @@ fn handle_drag(s: &mut AppState, doc_id: u64, d: &mut Drag, tx: &mut Tx) {
             if let Some(sel) = selection
                 && !sel.is_empty()
             {
+                ensure_view_mut(s, &preview).selected_annot = None;
                 tx.offer_primary_selection(move |_: &AppState| {
                     doc.selection_text(&sel).unwrap_or_default()
                 });
@@ -1586,8 +2632,10 @@ fn follow_link(s: &mut AppState, doc_id: u64, target: LinkTarget, tx: &mut Tx) {
             let Some(preview) = find_pdf_by_id(s, doc_id) else {
                 return;
             };
-            let count = preview.page_count();
-            let cur = ensure_view_mut(s, &preview).current_page;
+            let (cur, count) = {
+                let view = ensure_view_mut(s, &preview);
+                (view.current_page, view.sizes.len())
+            };
             match action {
                 NamedAction::NextPage => jump_to_page(s, doc_id, cur + 1, None, tx),
                 NamedAction::PrevPage => {
@@ -1609,7 +2657,6 @@ fn handle_hover(s: &mut AppState, doc_id: u64, p: PointerEvent, tx: &mut Tx) {
         tx.live_only();
         return;
     };
-    let doc = preview.doc.clone();
     let view = ensure_view_mut(s, &preview);
     if view.layout.is_empty() {
         tx.live_only();
@@ -1618,7 +2665,7 @@ fn handle_hover(s: &mut AppState, doc_id: u64, p: PointerEvent, tx: &mut Tx) {
     let world_pt = Point::new(p.x, p.y);
     let (page, pt) = view.layout.to_page(world_pt);
     let over_link = if view.layout.page_rect(page).contains(world_pt) {
-        view.link_at(&doc, page, pt).is_some_and(|t| {
+        view.link_at(page, pt).is_some_and(|t| {
             matches!(
                 t,
                 LinkTarget::Page { .. }
@@ -1647,10 +2694,10 @@ fn open_find(s: &mut AppState, doc_id: u64) {
         let query = s.preview_ui.pdf.find_edit.text.clone();
         if !query.trim().is_empty() {
             let waker = waker_for(s);
-            let doc = preview.doc.clone();
             let view = ensure_view_mut(s, &preview);
             if view.search.query != query {
                 let start = view.current_page;
+                let doc = view.display_doc.clone();
                 view.search.start(doc, query, start, waker);
             }
         }
@@ -1663,9 +2710,9 @@ fn update_find_query(s: &mut AppState, doc_id: u64) {
         return;
     };
     let waker = waker_for(s);
-    let doc = preview.doc.clone();
     let view = ensure_view_mut(s, &preview);
     let start = view.current_page;
+    let doc = view.display_doc.clone();
     view.search.start(doc, query, start, waker);
 }
 
@@ -1692,10 +2739,10 @@ fn paint_shown(el: El, shown: &ShownTile) -> El {
 
 pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens) -> El {
     let doc_id = pdf.doc_id();
-    let count = pdf.page_count();
-    let layers = pdf.doc.layer_generation();
     let view = s.preview_ui.pdf.docs.get(&doc_id);
     let (
+        display_doc,
+        count,
         current,
         eff_zoom,
         zoom_label,
@@ -1706,8 +2753,23 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
         over_link,
         find_status,
         has_hits,
+        editing,
+        tool,
+        color_idx,
+        dirty,
+        can_undo,
+        can_redo,
+        saving,
+        stale,
+        save_error,
+        save_conflict,
+        has_selection,
+        selected_annot,
     ) = if let Some(v) = view {
+        let count = v.sizes.len();
         (
+            v.display_doc.clone(),
+            count,
             v.current_page.min(count.saturating_sub(1)),
             v.effective_zoom(),
             v.zoom_label(),
@@ -1718,8 +2780,21 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
             v.hover_link.unwrap_or(false),
             v.search.status_label(),
             v.search.resolved_count() > 0,
+            v.editing,
+            v.tool,
+            v.color_idx,
+            v.dirty(),
+            v.can_undo(),
+            v.can_redo(),
+            v.saving,
+            v.stale,
+            v.save_error.clone(),
+            v.save_conflict,
+            v.selection.is_some_and(|sel| !sel.is_empty()),
+            v.selected_annot.clone(),
         )
     } else {
+        let count = pdf.page_count();
         let layout = PdfLayout::compute(
             Arc::clone(&pdf.sizes),
             PdfZoomMode::FitWidth,
@@ -1729,6 +2804,8 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
             1.0,
         );
         (
+            pdf.doc.clone(),
+            count,
             0,
             1.0,
             "Fit".to_string(),
@@ -1739,9 +2816,31 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
             false,
             String::new(),
             false,
+            false,
+            PdfTool::Select,
+            0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            None,
         )
     };
+    let render_id = display_doc.id();
+    let layers = display_doc.layer_generation();
     let find_open = s.preview_ui.pdf.find_open;
+    let ocr_state = s
+        .preview_ui
+        .pdf
+        .ocr
+        .as_ref()
+        .and_then(|o| o.state(render_id, current));
+    let ocr_running = matches!(ocr_state, Some(OcrState::Running));
+
     let zoom_reset_btn = k.interactive_with(
         row()
             .key("pdf-zoom")
@@ -1760,7 +2859,7 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
         t.pressed,
     );
 
-    let toolbar = row()
+    let mut toolbar = row()
         .key("pdf-toolbar")
         .w_full()
         .h(TOOLBAR_HEIGHT)
@@ -1792,8 +2891,36 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
                 .on_click_tx(move |s, tx| jump_to_page(s, doc_id, current + 1, None, tx))
                 .build(k, t)
                 .key("pdf-next"),
-        )
+        );
+
+    if ocr_running {
+        toolbar = toolbar.child(
+            text("OCR…")
+                .key("pdf-ocr-status")
+                .font(t.caption)
+                .color(t.text_muted)
+                .px(6.0),
+        );
+    }
+
+    toolbar = toolbar
         .child(el().grow(1.0))
+        .child(
+            ToolbarButton::new(&chat_icons::PENCIL, "Annotate and edit PDF")
+                .muted(true)
+                .toggled(editing || dirty)
+                .on_click(move |s: &mut AppState| {
+                    if let Some(preview) = find_pdf_by_id(s, doc_id) {
+                        let v = ensure_view_mut(s, &preview);
+                        v.editing = !v.editing;
+                        if !v.editing {
+                            v.tool = PdfTool::Select;
+                        }
+                    }
+                })
+                .build(k, t)
+                .key("pdf-edit-toggle"),
+        )
         .child(
             ToolbarButton::new(&base_icons::SEARCH, "Find in document")
                 .muted(true)
@@ -1839,16 +2966,19 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
     let hit_color = t.warning.alpha(0.35);
     let current_hit_color = t.accent.alpha(0.45);
     let selection_color = t.accent.alpha(0.26);
+    let cursor = if tool == PdfTool::Note {
+        Cursor::Crosshair
+    } else if over_link {
+        Cursor::Pointer
+    } else {
+        Cursor::Text
+    };
 
     let mut world = el()
         .key(format!("pdf-pages-{doc_id}"))
         .w(layout.width)
         .h(layout.height)
-        .cursor(if over_link {
-            Cursor::Pointer
-        } else {
-            Cursor::Text
-        })
+        .cursor(cursor)
         .transition(rune::Transition::none())
         .instant_changes()
         .on_drag(move |s: &mut AppState, d: &mut Drag, tx: &mut Tx| {
@@ -1876,7 +3006,7 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
             sheet = sheet.shadow(sh.y, sh.blur, sh.color);
         }
 
-        let pk = preview_key(doc_id, page_idx, layout.sizes[page_idx], layers);
+        let pk = preview_key(render_id, page_idx, layout.sizes[page_idx], layers);
         if let Some(shown) = s.preview_ui.pdf.tiles.get(&pk) {
             sheet = sheet.child(paint_shown(
                 el().key("preview")
@@ -1884,7 +3014,7 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
                     .size(r.width(), r.height()),
                 shown,
             ));
-        } else if page_idx == 0 && pk == pdf.initial_preview.key {
+        } else if page_idx == 0 && render_id == doc_id && pk == pdf.initial_preview.key {
             let base = el()
                 .key("preview-initial")
                 .absolute(0.0, 0.0)
@@ -1915,7 +3045,7 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
             .tiles
             .iter()
             .filter(|(tk, _)| {
-                tk.doc == doc_id
+                tk.doc == render_id
                     && tk.page as usize == page_idx
                     && matches!(tk.kind, TileKind::Tile { .. })
             })
@@ -1939,6 +3069,21 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
                 .absolute(shown.x as f32 * ratio, shown.y as f32 * ratio)
                 .size(shown.w as f32 * ratio, shown.h as f32 * ratio);
             sheet = sheet.child(paint_shown(tile_el, shown));
+        }
+
+        if !s.scene_mode
+            && s.preview_ui
+                .pdf
+                .gpu
+                .as_ref()
+                .is_some_and(|g| g.has(render_id, page_idx))
+        {
+            sheet = sheet.child(
+                pdf_gpu::effect_slot(render_id, page_idx)
+                    .key("gpu")
+                    .absolute(0.0, 0.0)
+                    .size(r.width(), r.height()),
+            );
         }
 
         if let Some(v) = view {
@@ -1966,7 +3111,7 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
                 }
             }
             if let Some(sel) = v.selection
-                && let Ok(tp) = pdf.doc.text_page(page_idx)
+                && let Ok(tp) = display_doc.text_page(page_idx)
                 && let Some(range) = sel.page_range(page_idx, tp.chars.len())
             {
                 for (ri, sr) in tp.range_rects(range).into_iter().enumerate() {
@@ -1979,6 +3124,37 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
                     );
                 }
             }
+        }
+
+        // Sticky-note markers (`/Text`) drawn at a fixed screen size because `no_zoom` is false
+        // on tile and GPU renders.
+        let annots = display_doc.annots(page_idx);
+        for annot in annots.iter().filter(|a| a.note() && a.reply_to.is_none()) {
+            let ax = (annot.rect[0] * z).clamp(0.0, (r.width() - NOTE_MARKER_SIZE).max(0.0));
+            let ay = (annot.rect[1] * z).clamp(0.0, (r.height() - NOTE_MARKER_SIZE).max(0.0));
+            let is_selected = selected_annot
+                .as_ref()
+                .is_some_and(|sa| sa.page == page_idx && sa.annot_index == annot.index);
+            let fill = annot_marker_color(annot.color, t.pdf_markup_colors[0]);
+            let mut pin = el()
+                .key(format!("pdf-note-{page_idx}-{}", annot.index))
+                .absolute(ax, ay)
+                .size(NOTE_MARKER_SIZE, NOTE_MARKER_SIZE)
+                .radius(4.0)
+                .fill(fill)
+                .center()
+                .cursor(Cursor::Pointer)
+                .role("button")
+                .label(annot.contents.as_deref().unwrap_or("PDF note"))
+                .child(icon(&chat_icons::MESSAGE_SQUARE, 11.0).color(Color::BLACK.alpha(0.75)));
+            if is_selected {
+                pin = pin.outline(2.0, 1.0, t.accent);
+            } else {
+                pin = pin.outline(1.0, 0.0, Color::BLACK.alpha(0.2));
+            }
+            let a_idx = annot.index;
+            pin = pin.on_press(move |s: &mut AppState| select_annot(s, doc_id, page_idx, a_idx));
+            sheet = sheet.child(pin);
         }
 
         world = world.child(sheet);
@@ -2009,8 +3185,9 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
                 return;
             };
             let dpr = tx.scale().clamp(0.5, 4.0);
+            let scene_mode = s.scene_mode;
             s.preview_ui.pdf.last_dpr = dpr;
-            let (resized, first) = {
+            let (resized, first, pending_scroll) = {
                 let view = ensure_view_mut(s, &preview);
                 let first = !view.initial_sync_done;
                 let resized = (view.viewport[0] - w).abs() > 0.5
@@ -2021,11 +3198,17 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
                     view.dpr = dpr;
                     view.relayout();
                 }
-                (resized, first)
+                (resized, first, view.pending_scroll.take())
             };
+            if let Some([sx, sy]) = pending_scroll {
+                tx.scroll_to_instant(scroll_key(doc_id), sx, sy);
+            }
             if resized || first {
                 let waker = waker_for(s);
-                let synced = s.preview_ui.pdf.sync_doc(&preview, waker.as_ref(), tx);
+                let synced = s
+                    .preview_ui
+                    .pdf
+                    .sync_doc(&preview, waker.as_ref(), scene_mode, tx);
                 if !resized && !synced {
                     tx.live_only();
                 }
@@ -2080,6 +3263,18 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
         .min_w(0.0)
         .on_key(move |s: &mut AppState, e, tx| {
             let both_cmd_ctrl = e.mods.cmd && e.mods.ctrl;
+            if e.is_command('s') && !both_cmd_ctrl && !e.mods.alt && !e.mods.shift {
+                if s.preview_ui
+                    .pdf
+                    .docs
+                    .get(&doc_id)
+                    .is_some_and(|v| v.dirty() && !v.saving)
+                {
+                    save_pdf(s, doc_id, false);
+                    return true;
+                }
+                return false;
+            }
             if e.is_command('f') && !both_cmd_ctrl && !e.mods.alt && !e.mods.shift {
                 open_find(s, doc_id);
                 return true;
@@ -2111,22 +3306,68 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
                     tx.focus(scroll_key(doc_id), false);
                     return true;
                 }
-                if let Some(view) = s.preview_ui.pdf.docs.get_mut(&doc_id)
-                    && view.selection.take().is_some()
-                {
-                    return true;
+                if let Some(view) = s.preview_ui.pdf.docs.get_mut(&doc_id) {
+                    if view.selected_annot.take().is_some() {
+                        s.preview_ui.pdf.annot_edit.focused = false;
+                        tx.focus(scroll_key(doc_id), false);
+                        return true;
+                    }
+                    if view.tool != PdfTool::Select {
+                        view.tool = PdfTool::Select;
+                        return true;
+                    }
+                    if view.selection.take().is_some() {
+                        return true;
+                    }
                 }
                 return false;
             }
             if tx.text_focused() {
                 return false;
             }
+            if e.is_command('z') && !both_cmd_ctrl && !e.mods.alt {
+                if s.preview_ui.pdf.docs.get(&doc_id).is_some_and(|v| {
+                    if e.mods.shift {
+                        v.can_redo()
+                    } else {
+                        v.can_undo()
+                    }
+                }) {
+                    undo_or_redo(s, doc_id, e.mods.shift, tx);
+                    return true;
+                }
+                return false;
+            }
+            if !cfg!(target_os = "macos")
+                && e.is_command('y')
+                && !both_cmd_ctrl
+                && !e.mods.alt
+                && !e.mods.shift
+                && s.preview_ui
+                    .pdf
+                    .docs
+                    .get(&doc_id)
+                    .is_some_and(PdfDocView::can_redo)
+            {
+                undo_or_redo(s, doc_id, true, tx);
+                return true;
+            }
+            if matches!(e.key, Key::Backspace | Key::Delete)
+                && s.preview_ui
+                    .pdf
+                    .docs
+                    .get(&doc_id)
+                    .is_some_and(|v| v.selected_annot.is_some())
+            {
+                delete_selected_annot(s, doc_id, tx);
+                return true;
+            }
             if e.is_command('c') && !e.mods.shift && !e.mods.alt {
-                if let Some(preview) = find_pdf_by_id(s, doc_id)
-                    && let Some(sel) = s.preview_ui.pdf.docs.get(&doc_id).and_then(|v| v.selection)
+                if let Some(view) = s.preview_ui.pdf.docs.get(&doc_id)
+                    && let Some(sel) = view.selection
                     && !sel.is_empty()
                 {
-                    if let Ok(copied) = preview.doc.selection_text(&sel) {
+                    if let Ok(copied) = view.display_doc.selection_text(&sel) {
                         tx.copy(copied);
                     }
                     return true;
@@ -2134,18 +3375,21 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
                 return false;
             }
             if e.is_command('a') && !e.mods.shift && !e.mods.alt {
-                if let Some(preview) = find_pdf_by_id(s, doc_id)
-                    && count > 0
-                    && let Ok(last_tp) = preview.doc.text_page(count - 1)
-                {
-                    let end = TextPos::new(count - 1, last_tp.chars.len());
-                    ensure_view_mut(s, &preview).selection = Some(Selection {
-                        anchor_start: TextPos::new(0, 0),
-                        anchor_end: TextPos::new(0, 0),
-                        focus: end,
-                        granularity: Granularity::Char,
-                    });
-                    return true;
+                if let Some(preview) = find_pdf_by_id(s, doc_id) {
+                    let view = ensure_view_mut(s, &preview);
+                    let n = view.sizes.len();
+                    if n > 0
+                        && let Ok(last_tp) = view.display_doc.text_page(n - 1)
+                    {
+                        let end = TextPos::new(n - 1, last_tp.chars.len());
+                        view.selection = Some(Selection {
+                            anchor_start: TextPos::new(0, 0),
+                            anchor_end: TextPos::new(0, 0),
+                            focus: end,
+                            granularity: Granularity::Char,
+                        });
+                        return true;
+                    }
                 }
                 return false;
             }
@@ -2171,6 +3415,249 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
         })
         .child(toolbar)
         .child(hairline(t));
+
+    if editing || dirty || stale || save_error.is_some() {
+        let mut swatches = row().gap(4.0).px(4.0).center_y();
+        for (idx, swatch_color) in t.pdf_markup_colors.iter().copied().enumerate() {
+            let selected = idx == color_idx % MARKUP_RGB.len();
+            let mut dot = el()
+                .key(format!("pdf-color-{idx}"))
+                .size(14.0, 14.0)
+                .radius(7.0)
+                .fill(swatch_color)
+                .cursor(Cursor::Pointer)
+                .role("button")
+                .label(format!("Markup color {}", MARKUP_NAMES[idx]))
+                .on_press(move |s: &mut AppState| {
+                    if let Some(preview) = find_pdf_by_id(s, doc_id) {
+                        ensure_view_mut(s, &preview).color_idx = idx;
+                    }
+                });
+            if selected {
+                dot = dot.outline(2.0, 1.0, t.text_base);
+            }
+            swatches = swatches.child(dot);
+        }
+
+        let edit_bar = row()
+            .key("pdf-edit-bar")
+            .w_full()
+            .px(8.0)
+            .py(4.0)
+            .gap(2.0)
+            .center_y()
+            .fill(t.panel_bg)
+            .child(
+                ToolbarButton::new(&ICON_HIGHLIGHT, "Highlight selected text")
+                    .muted(true)
+                    .disabled(!has_selection)
+                    .on_click_tx(move |s, tx| {
+                        apply_text_markup(s, doc_id, TextMarkKind::Highlight, tx);
+                    })
+                    .build(k, t)
+                    .key("pdf-highlight"),
+            )
+            .child(
+                ToolbarButton::new(&ICON_UNDERLINE, "Underline selected text")
+                    .muted(true)
+                    .disabled(!has_selection)
+                    .on_click_tx(move |s, tx| {
+                        apply_text_markup(s, doc_id, TextMarkKind::Underline, tx);
+                    })
+                    .build(k, t)
+                    .key("pdf-underline"),
+            )
+            .child(
+                ToolbarButton::new(&ICON_STRIKE, "Strike through selected text")
+                    .muted(true)
+                    .disabled(!has_selection)
+                    .on_click_tx(move |s, tx| {
+                        apply_text_markup(s, doc_id, TextMarkKind::StrikeOut, tx);
+                    })
+                    .build(k, t)
+                    .key("pdf-strikeout"),
+            )
+            .child(
+                ToolbarButton::new(&chat_icons::MESSAGE_SQUARE, "Add note (click page)")
+                    .muted(true)
+                    .toggled(tool == PdfTool::Note)
+                    .on_click(move |s: &mut AppState| {
+                        if let Some(preview) = find_pdf_by_id(s, doc_id) {
+                            let v = ensure_view_mut(s, &preview);
+                            v.tool = if v.tool == PdfTool::Note {
+                                PdfTool::Select
+                            } else {
+                                PdfTool::Note
+                            };
+                        }
+                    })
+                    .build(k, t)
+                    .key("pdf-note-tool"),
+            )
+            .child(swatches)
+            .child(
+                ToolbarButton::new(&ICON_ROTATE_CW, "Rotate page 90° clockwise")
+                    .muted(true)
+                    .on_click_tx(move |s, tx| rotate_current_page(s, doc_id, tx))
+                    .build(k, t)
+                    .key("pdf-rotate"),
+            )
+            .child(
+                ToolbarButton::new(&shell_icons::TRASH, "Delete current page")
+                    .muted(true)
+                    .disabled(count <= 1)
+                    .on_click_tx(move |s, tx| delete_current_page(s, doc_id, tx))
+                    .build(k, t)
+                    .key("pdf-delete-page"),
+            )
+            .child(
+                ghost_button(if ocr_running { "OCR…" } else { "OCR" })
+                    .control_size(ControlSize::Small)
+                    .disabled(ocr_running)
+                    .on_press(move |s: &mut AppState| run_ocr_current_page(s, doc_id))
+                    .build(k)
+                    .key("pdf-ocr-page"),
+            )
+            .child(el().grow(1.0))
+            .child(
+                ToolbarButton::new(&ICON_UNDO, "Undo")
+                    .muted(true)
+                    .shortcut("cmd+z")
+                    .disabled(!can_undo)
+                    .on_click_tx(move |s, tx| undo_or_redo(s, doc_id, false, tx))
+                    .build(k, t)
+                    .key("pdf-undo"),
+            )
+            .child(
+                ToolbarButton::new(&ICON_REDO, "Redo")
+                    .muted(true)
+                    .shortcut("cmd+shift+z")
+                    .disabled(!can_redo)
+                    .on_click_tx(move |s, tx| undo_or_redo(s, doc_id, true, tx))
+                    .build(k, t)
+                    .key("pdf-redo"),
+            )
+            .child(
+                primary_button(if saving { "Saving…" } else { "Save" })
+                    .control_size(ControlSize::Small)
+                    .disabled(!dirty || saving)
+                    .on_press(move |s: &mut AppState| save_pdf(s, doc_id, false))
+                    .build(k)
+                    .key("pdf-save"),
+            );
+        root = root.child(edit_bar).child(hairline(t));
+    }
+
+    if stale || save_error.is_some() {
+        let mut notice = row()
+            .key("pdf-edit-notice")
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .fill(t.fill_soft);
+        let msg = save_error.clone().unwrap_or_else(|| {
+            "This PDF changed on disk. Reload to see external edits, or save to overwrite.".into()
+        });
+        let msg_color = if save_error.is_some() {
+            t.danger
+        } else {
+            t.text_base
+        };
+        notice = notice.child(
+            text(msg)
+                .font(t.caption)
+                .color(msg_color)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+        if stale || save_conflict {
+            notice = notice.child(
+                secondary_button("Reload")
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState| reload_pdf_discarding_edits(s, doc_id))
+                    .build(k)
+                    .key("pdf-reload"),
+            );
+        }
+        if save_conflict {
+            notice = notice.child(
+                primary_button("Overwrite")
+                    .control_size(ControlSize::Small)
+                    .disabled(saving)
+                    .on_press(move |s: &mut AppState| save_pdf(s, doc_id, true))
+                    .build(k)
+                    .key("pdf-overwrite"),
+            );
+        }
+        root = root.child(notice).child(hairline(t));
+    }
+
+    if let Some(sel) = selected_annot {
+        let heading = match sel.author.as_deref().filter(|a| !a.trim().is_empty()) {
+            Some(author) => format!("{} · {author}", sel.subtype),
+            None => sel.subtype.clone(),
+        };
+        let note_input = TextInput::new(&s.preview_ui.pdf.annot_edit)
+            .label("Annotation comment")
+            .placeholder("Add a comment…")
+            .on_edit(|s: &mut AppState| &mut s.preview_ui.pdf.annot_edit)
+            .on_submit(move |s: &mut AppState, tx| commit_annot_contents(s, doc_id, tx))
+            .on_key(move |s: &mut AppState, ev, tx| {
+                if ev.key == Key::Escape {
+                    if let Some(view) = s.preview_ui.pdf.docs.get_mut(&doc_id) {
+                        view.selected_annot = None;
+                    }
+                    s.preview_ui.pdf.annot_edit.focused = false;
+                    tx.focus(scroll_key(doc_id), false);
+                    return true;
+                }
+                false
+            });
+        let field = FilledInput::new(note_input, &s.preview_ui.pdf.annot_edit).build(k, t);
+        let annot_bar = row()
+            .key("pdf-annot-bar")
+            .w_full()
+            .px(8.0)
+            .py(4.0)
+            .gap(6.0)
+            .center_y()
+            .fill(t.panel_bg)
+            .child(text(heading).font(t.caption).color(t.text_muted))
+            .child(el().grow(1.0).min_w(0.0).child(field))
+            .child(
+                secondary_button("Apply")
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        commit_annot_contents(s, doc_id, tx);
+                    })
+                    .build(k)
+                    .key("pdf-annot-apply"),
+            )
+            .child(
+                ToolbarButton::new(&shell_icons::TRASH, "Delete annotation")
+                    .muted(true)
+                    .on_click_tx(move |s, tx| delete_selected_annot(s, doc_id, tx))
+                    .build(k, t)
+                    .key("pdf-annot-delete"),
+            )
+            .child(
+                ToolbarButton::new(&glyphs::CLOSE, "Close annotation")
+                    .muted(true)
+                    .on_click_tx(move |s, tx| {
+                        if let Some(view) = s.preview_ui.pdf.docs.get_mut(&doc_id) {
+                            view.selected_annot = None;
+                        }
+                        s.preview_ui.pdf.annot_edit.focused = false;
+                        tx.focus(scroll_key(doc_id), false);
+                    })
+                    .build(k, t)
+                    .key("pdf-annot-close"),
+            );
+        root = root.child(annot_bar).child(hairline(t));
+    }
 
     if find_open {
         let mut find_input = TextInput::new(&s.preview_ui.pdf.find_edit)
@@ -2204,7 +3691,7 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
         }
         let field = FilledInput::new(find_input, &s.preview_ui.pdf.find_edit)
             .build(k, t)
-            .key(FIND_INPUT_KEY);
+            .key("pdf-find-input");
         let find_bar = row()
             .key("pdf-find-bar")
             .w_full()
@@ -2261,7 +3748,9 @@ pub(super) mod tests {
     use rune::{Cx, Env, Runtime, Tx};
 
     use super::*;
-    use crate::native::file_preview_read::{DEFAULT_PREVIEW_MAX_BYTES, load_file_preview_state};
+    use crate::native::file_preview_read::{
+        DEFAULT_PREVIEW_MAX_BYTES, load_file_preview_state, write_authorized_pdf_bytes,
+    };
     use crate::state::FilePreviewState;
 
     pub(in crate::views::preview) fn build_two_page_pdf() -> Vec<u8> {
@@ -2335,7 +3824,6 @@ pub(super) mod tests {
             DEFAULT_PREVIEW_MAX_BYTES,
         )
         .unwrap()
-        // Tempdir drops here: Darkline must read exclusively from the authorized snapshot bytes.
     }
 
     fn render(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -2412,17 +3900,10 @@ pub(super) mod tests {
         assert_eq!(doc_view(&rt).zoom_mode, PdfZoomMode::Custom);
         assert!(doc_view(&rt).zoom > 1.0);
         let zoomed_w = rect(&rt, "pdf-page-0")[2];
-        assert!(
-            zoomed_w > fitted[2],
-            "fitted={fitted:?} zoomed_w={zoomed_w}"
-        );
+        assert!(zoomed_w > fitted[2]);
 
         click(&mut rt, "pdf-zoom-out");
-        let after_out = rect(&rt, "pdf-page-0")[2];
-        assert!(
-            after_out < zoomed_w,
-            "zoomed_w={zoomed_w} after_out={after_out}"
-        );
+        assert!(rect(&rt, "pdf-page-0")[2] < zoomed_w);
 
         click(&mut rt, "pdf-zoom");
         assert_eq!(doc_view(&rt).zoom_mode, PdfZoomMode::FitWidth);
@@ -2438,20 +3919,15 @@ pub(super) mod tests {
         assert!(renderer.wait_idle(Duration::from_secs(5)));
         let mut tx = Tx::default();
         poll(&mut rt.state, &mut tx);
-        let doc_id = pdf_handle(&rt).doc_id();
+        let render_id = doc_view(&rt).render_id();
         let page1_has_green = rt.state.preview_ui.pdf.tiles.iter().any(|(k, sh)| {
-            k.doc == doc_id
+            k.doc == render_id
                 && k.page == 1
-                && sh.px.is_none()
-                && sh.solid.g > 0.9
-                && sh.solid.r < 0.1
-        }) || rt.state.preview_ui.pdf.tiles.iter().any(|(k, sh)| {
-            k.doc == doc_id
-                && k.page == 1
-                && sh
-                    .px
-                    .as_ref()
-                    .is_some_and(|p| p.rgba().starts_with(&[0, 255, 0, 255]))
+                && ((sh.px.is_none() && sh.solid.g > 0.9 && sh.solid.r < 0.1)
+                    || sh
+                        .px
+                        .as_ref()
+                        .is_some_and(|p| p.rgba().starts_with(&[0, 255, 0, 255])))
         });
         assert!(
             page1_has_green,
@@ -2497,38 +3973,23 @@ pub(super) mod tests {
         rt.frame(0.);
         rt.frame(0.05);
         let narrow = rect(&rt, "pdf-page-0");
-        let expected_narrow = 420.0 - PAGE_PADDING * 2.0 - 2.0;
-        assert!(
-            (narrow[2] - expected_narrow).abs() < 1.5,
-            "narrow={narrow:?} expected={expected_narrow}"
-        );
-        assert!(
-            (narrow[2] / narrow[3] - 1.25).abs() < 0.02,
-            "aspect mismatch: {narrow:?}"
-        );
+        assert!((narrow[2] - (420.0 - PAGE_PADDING * 2.0 - 2.0)).abs() < 1.5);
+        assert!((narrow[2] / narrow[3] - 1.25).abs() < 0.02);
 
         rt.update(|s, _| s.shell_ui.preview_maximized = true);
         rt.frame(0.);
         rt.frame(0.05);
         let wide = rect(&rt, "pdf-page-0");
-        let expected_wide = 900.0 - PAGE_PADDING * 2.0 - 2.0;
-        assert!(
-            (wide[2] - expected_wide).abs() < 1.5,
-            "wide={wide:?} expected={expected_wide}"
-        );
+        assert!((wide[2] - (900.0 - PAGE_PADDING * 2.0 - 2.0)).abs() < 1.5);
 
         click(&mut rt, "pdf-zoom-in");
-        let zoomed = rect(&rt, "pdf-page-0");
-        assert!(
-            zoomed[2] > wide[2] + 50.0,
-            "wide={wide:?} zoomed={zoomed:?}"
-        );
+        assert!(rect(&rt, "pdf-page-0")[2] > wide[2] + 50.0);
         assert_eq!(doc_view(&rt).zoom_mode, PdfZoomMode::Custom);
         assert!((doc_view(&rt).viewport[0] - 900.0).abs() < 1.5);
     }
 
     #[test]
-    fn pdf_supports_find_links_and_idle_poll() {
+    fn pdf_supports_find_links_selection_and_idle_poll() {
         let mut rt = runtime(read_pdf(&build_text_and_link_pdf()));
         let doc_id = pdf_handle(&rt).doc_id();
 
@@ -2536,10 +3997,8 @@ pub(super) mod tests {
         assert!(renderer.wait_idle(Duration::from_secs(5)));
         let mut tx = Tx::default();
         poll(&mut rt.state, &mut tx);
-        // Once settled, poll must return false so an idle window performs zero commits.
         assert!(!poll(&mut rt.state, &mut tx));
 
-        // Open find bar and search for "darkline" (case-insensitive via reader-core's TextIndex).
         click(&mut rt, "pdf-find-toggle");
         assert!(rt.state.preview_ui.pdf.find_open);
         rt.update(|s, _| {
@@ -2555,19 +4014,13 @@ pub(super) mod tests {
         }
         assert_eq!(doc_view(&rt).search.current, Some((0, 0)));
 
-        // Link hit-testing resolves the embedded HTTPS URI (in top-left y-down page space).
         let preview = find_pdf_by_id(&rt.state, doc_id).unwrap();
-        let target = ensure_view_mut(&mut rt.state, &preview).link_at(
-            &preview.doc,
-            0,
-            Point::new(30.0, 45.0),
-        );
+        let target = ensure_view_mut(&mut rt.state, &preview).link_at(0, Point::new(30.0, 45.0));
         assert_eq!(
             target,
             Some(LinkTarget::Uri("https://example.org/docs".into()))
         );
 
-        // Text extraction and selection via reader-core match the rendered stream.
         let tp = preview.doc.text_page(0).unwrap();
         let sel = Selection::start(&tp, 0, Granularity::Line);
         assert_eq!(preview.doc.selection_text(&sel).unwrap(), "Hello Darkline");
@@ -2575,11 +4028,91 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn closing_pdf_prunes_viewer_state_and_does_not_spawn_renderer_when_unused() {
+    fn pdf_annotations_rotate_undo_and_durable_save_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("annotated.pdf");
+        fs::write(&path, build_text_and_link_pdf()).unwrap();
+        let roots = vec![dir.path().to_owned()];
+        let preview =
+            load_file_preview_state(&roots, "ws", &path, DEFAULT_PREVIEW_MAX_BYTES).unwrap();
+        let mut rt = runtime(preview);
+        let doc_id = pdf_handle(&rt).doc_id();
+
+        // Select the line and add a highlight.
+        rt.update(|s, tx| {
+            let preview = find_pdf_by_id(s, doc_id).unwrap();
+            let tp = preview.doc.text_page(0).unwrap();
+            ensure_view_mut(s, &preview).selection =
+                Some(Selection::start(&tp, 0, Granularity::Line));
+            apply_text_markup(s, doc_id, TextMarkKind::Highlight, tx);
+        });
+        assert!(doc_view(&rt).dirty());
+        assert!(
+            doc_view(&rt)
+                .display_doc
+                .annots(0)
+                .iter()
+                .any(|a| a.subtype == "Highlight")
+        );
+
+        // Add a note and save its comment text.
+        rt.update(|s, tx| {
+            add_note_at(s, doc_id, 0, Point::new(40.0, 30.0), tx);
+            s.preview_ui.pdf.annot_edit.text = "Review this line".into();
+            commit_annot_contents(s, doc_id, tx);
+        });
+        assert!(
+            doc_view(&rt)
+                .display_doc
+                .annots(0)
+                .iter()
+                .any(|a| a.note() && a.contents.as_deref() == Some("Review this line"))
+        );
+
+        // Rotate swaps 200x100 -> 100x200; undo restores 200x100.
+        rt.update(|s, tx| rotate_current_page(s, doc_id, tx));
+        assert_eq!(doc_view(&rt).sizes[0], Size::new(100.0, 200.0));
+        rt.update(|s, tx| undo_or_redo(s, doc_id, false, tx));
+        assert_eq!(doc_view(&rt).sizes[0], Size::new(200.0, 100.0));
+
+        // Serialize via EditDoc and persist with conflict check.
+        let (bytes, expected) = {
+            let v = doc_view(&rt);
+            let mut buf = Vec::new();
+            v.edit
+                .as_ref()
+                .unwrap()
+                .save_to(&mut buf, &SaveOptions::default())
+                .unwrap();
+            (buf, v.file_version.clone())
+        };
+        let new_ver =
+            write_authorized_pdf_bytes(&roots, &path, expected.as_ref(), &bytes, false).unwrap();
+        assert_ne!(Some(&new_ver), expected.as_ref());
+        // Stale expected version is rejected unless forced.
+        assert!(
+            write_authorized_pdf_bytes(&roots, &path, expected.as_ref(), &bytes, false).is_err()
+        );
+
+        // Reopen from disk via reader-core: both highlight and note are preserved for the agent.
+        let reopened = Document::from_bytes(fs::read(&path).unwrap(), None).unwrap();
+        let annots = reopened.annots(0);
+        assert!(annots.iter().any(|a| a.subtype == "Highlight"));
+        assert!(
+            annots
+                .iter()
+                .any(|a| a.note() && a.contents.as_deref() == Some("Review this line"))
+        );
+    }
+
+    #[test]
+    fn closing_pdf_prunes_viewer_state_and_does_not_spawn_workers_when_unused() {
         let mut empty = AppState::default();
         let mut tx = Tx::default();
         assert!(!poll(&mut empty, &mut tx));
         assert!(empty.preview_ui.pdf.renderer.is_none());
+        assert!(empty.preview_ui.pdf.gpu.is_none());
+        assert!(empty.preview_ui.pdf.ocr.is_none());
 
         let mut rt = runtime(read_pdf(&build_two_page_pdf()));
         let doc_id = pdf_handle(&rt).doc_id();

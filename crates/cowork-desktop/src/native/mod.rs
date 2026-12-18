@@ -414,6 +414,7 @@ pub fn configure_app(app: App<AppState>) -> App<AppState> {
         .on_quit(|state, _tx| {
             flush_window_bounds_for("main");
             on_shutdown(state);
+            crate::views::preview::pdf_gpu::settle();
         })
 }
 
@@ -1817,6 +1818,57 @@ impl NativeWorkerContext {
                         request_id,
                         workspace_id,
                         path,
+                        result,
+                    });
+                });
+            }
+            NativeCommand::SavePdfPreview {
+                request_id,
+                doc_id,
+                workspace_id,
+                workspace_root,
+                path,
+                expected_version,
+                bytes,
+                force,
+            } => {
+                let authorized_root =
+                    match self.authorize_explorer_workspace_root(&workspace_id, &workspace_root) {
+                        Ok(valid) => valid,
+                        Err(err) => {
+                            (self.emit)(StoreEvent::PdfPreviewSaved {
+                                request_id,
+                                doc_id,
+                                path,
+                                result: Err(err),
+                            });
+                            return;
+                        }
+                    };
+                let target_path = resolve_workspace_scoped_path(&authorized_root, &path);
+                let roots = vec![authorized_root];
+                let emit = self.emit.clone();
+                let path_for_event = path.clone();
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        file_preview_read::write_authorized_pdf_bytes(
+                            &roots,
+                            &target_path,
+                            expected_version.as_ref(),
+                            &bytes,
+                            force,
+                        )
+                    })
+                    .await;
+                    let result = match res {
+                        Ok(Ok(version)) => Ok(version),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(err) => Err(format!("PDF save task failed: {err}")),
+                    };
+                    emit(StoreEvent::PdfPreviewSaved {
+                        request_id,
+                        doc_id,
+                        path: path_for_event,
                         result,
                     });
                 });

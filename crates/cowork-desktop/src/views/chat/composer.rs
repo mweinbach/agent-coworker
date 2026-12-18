@@ -3712,7 +3712,8 @@ mod tests {
         );
         rt.frame(0.0);
 
-        let a11y = rt.accessibility_json();
+        let a11y: serde_json::Value =
+            serde_json::from_str(&rt.accessibility_json().to_string()).expect("valid a11y json");
         let slider = find_a11y(&a11y, TRACK_KEY).expect("slider a11y node");
         assert_eq!(slider["role"], "slider");
         assert_eq!(slider["name"], "Reasoning effort");

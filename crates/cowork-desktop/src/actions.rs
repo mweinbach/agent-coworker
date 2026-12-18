@@ -954,6 +954,16 @@ pub enum NativeCommand {
         workspace_root: String,
         path: String,
     },
+    SavePdfPreview {
+        request_id: String,
+        doc_id: u64,
+        workspace_id: String,
+        workspace_root: String,
+        path: String,
+        expected_version: Option<cowork_protocol::file_change::FileChangeVersion>,
+        bytes: Vec<u8>,
+        force: bool,
+    },
     FetchImageBytes {
         request_id: String,
         url: String,
@@ -1078,6 +1088,12 @@ pub enum StoreEvent {
         workspace_id: String,
         path: String,
         result: Result<FilePreviewState, String>,
+    },
+    PdfPreviewSaved {
+        request_id: String,
+        doc_id: u64,
+        path: String,
+        result: Result<cowork_protocol::file_change::FileChangeVersion, String>,
     },
     ImageBytesLoaded {
         request_id: String,

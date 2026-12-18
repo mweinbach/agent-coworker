@@ -326,7 +326,7 @@ pub fn load_file_preview_state(
             preview.error =
                 Some("Document is too large to preview. Open it in the default app.".into());
         } else if kind == FilePreviewKind::Pdf {
-            match PdfPreview::new(read.bytes) {
+            match PdfPreview::with_version(read.bytes, read.version) {
                 Ok(page) => preview.image = Some(PreviewImage::Pdf(page)),
                 Err(err) => preview.error = Some(format!("Cannot preview this PDF. {err}")),
             }
@@ -459,6 +459,48 @@ pub fn read_authorized_preview_bytes(
         file_size: capped.version.size,
         version: capped.version,
     })
+}
+
+/// Atomically replaces an authorized workspace PDF using Darkline's durable temp-file writer,
+/// refusing to overwrite external edits when `expected_version` is set and `force` is `false`.
+pub fn write_authorized_pdf_bytes(
+    workspace_roots: &[PathBuf],
+    requested_path: &Path,
+    expected_version: Option<&FileChangeVersion>,
+    bytes: &[u8],
+    force: bool,
+) -> Result<FileChangeVersion> {
+    use std::io::Write as _;
+
+    let safe_path = assert_path_within_roots(workspace_roots, requested_path, "path")?;
+    if !force && let Some(expected) = expected_version {
+        let (_, meta) = open_authorized_file(&safe_path, &safe_path)?;
+        let current = file_change_version_from_meta(&meta);
+        if &current != expected {
+            bail!(
+                "conflict: This PDF changed on disk since it was opened. Reload to see external edits, or save again to overwrite."
+            );
+        }
+    } else {
+        let _ = open_authorized_file(&safe_path, &safe_path)?;
+    }
+
+    let (tmp_path, mut tmp_file) = reader_ops::pdf::durable::create_beside(&safe_path, "pdf")
+        .with_context(|| format!("Unable to stage PDF save beside {}", safe_path.display()))?;
+    if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("Unable to write staged PDF {}", tmp_path.display()));
+    }
+    drop(tmp_file);
+    assert_authorized_file_path(&safe_path, &safe_path)?;
+    if let Err(err) = reader_ops::pdf::durable::replace(&tmp_path, &safe_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("Unable to replace {}", safe_path.display()));
+    }
+    let meta = fs::symlink_metadata(&safe_path)?;
+    Ok(file_change_version_from_meta(&meta))
 }
 
 #[cfg(test)]

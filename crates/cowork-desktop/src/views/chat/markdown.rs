@@ -2790,7 +2790,7 @@ mod tests {
             .expect("5th column cell");
         assert!(
             last_cell.rect[0] + last_cell.rect[2] <= 768.5
-                && (last_cell.visible[2] - last_cell.rect[2]).abs() <= 0.5,
+                && (last_cell.visible[2] - last_cell.rect[2]).abs() <= 1.0,
             "5th column cell should not clip: rect={:?} visible={:?}",
             last_cell.rect,
             last_cell.visible

@@ -49,9 +49,13 @@ opt-level = 2
 codegen-units = 64
 [profile.dev.package.rune-core]
 opt-level = 2
-[profile.dev.package.rune-taffy]
+[profile.dev.package.rune-layout]
 opt-level = 2
 [profile.dev.package.rune-text]
+opt-level = 2
+[profile.dev.package.rune-text-fonts]
+opt-level = 2
+[profile.dev.package.rune-text-raster]
 opt-level = 2
 [profile.dev.package.rune-image]
 opt-level = 2
@@ -65,21 +69,21 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.rune-present]
 opt-level = 2
-[profile.dev.package.rune-render]
+[profile.dev.package.rune-render-core]
 opt-level = 2
-[profile.dev.package.rune-tiny-skia-path]
+[profile.dev.package.rune-render-fx]
 opt-level = 2
-[profile.dev.package.taffy]
+[profile.dev.package.rune-shape]
 opt-level = 2
-[profile.dev.package.parley]
+[profile.dev.package.rune-svg]
 opt-level = 2
-[profile.dev.package.parley_engine]
+[profile.dev.package.rune-vector]
+opt-level = 2
+[profile.dev.package.rune-cpu-boot]
 opt-level = 2
 [profile.dev.package.harfrust]
 opt-level = 2
 [profile.dev.package.fontique]
-opt-level = 2
-[profile.dev.package.zeno]
 opt-level = 2
 [profile.dev.package.skrifa]
 opt-level = 2
@@ -104,6 +108,9 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.katex-rs]
 opt-level = 2
+# OCR inference (PP-OCR via reader-ocr) is too slow unoptimized.
+[profile.dev.package.rten]
+opt-level = 3
 
 # Used by `bun run dev` (`dx serve --hot-patch`) for fast incremental live patching.
 # Inherits `dev` so Rune and heavy rendering dependencies stay optimized while dropping
@@ -236,28 +243,28 @@ scraper = { version = "0.29", default-features = false, features = ["errors"] }
 similar = "3"
 walkdir = "2"
 
-# Leave Rune's unused audio decoders (`audio-decode` and `ogg-audio`) and Linux `hunspell` off.
-# Raster codecs are opt-in since Rune 413bddc4; keep the set native builds always linked before.
-# Debug builds include Rune tooling automatically. Release builds opt in via the desktop feature.
-rune = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa", default-features = false, features = ["accessibility", "bmp", "dbus", "embedded-fonts", "gif", "icc", "ico", "jpeg", "metal-backend", "native-file-dialog", "png", "svg", "wayland-csd-title", "webp", "x11"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa", features = ["markdown", "mermaid"] }
-rune-notify = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa" }
+# Leave Rune's unused media/audio decoders, speech, and Linux `hunspell` off.
+# Matches Darkline's pinned Rune rev so `reader-render-gpu` shares `rune-gpu`'s device.
+# `metal-wgsl-compiler` (which implies `wgsl-compiler`) enables runtime WGSL compilation for
+# custom shaders (activity beams and vello GPU PDF rendering).
+rune = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false, features = ["accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "gif", "icc", "ico", "icons", "jpeg", "layer-effects", "macos-standard-menus", "metal-backend", "metal-wgsl-compiler", "native-file-dialog", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "virtual-list", "wayland-csd-title", "webp", "x11"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", features = ["markdown", "mermaid"] }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea" }
 # Self-updater: feeds, Ed25519 trust, verified transport, staging, and per-OS install transactions.
-rune-update = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa", default-features = false }
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false }
 
-# Darkline's portable PDF engine (https://github.com/anomalyco/darkline): patched hayro with
-# bounded decodes, lazy page tree, xref repair, tiled background rendering, text selection,
-# search, and links. Keep `rev` aligned with the darkline entries in `[patch.crates-io]`.
-reader-core = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37", default-features = false, features = ["threads", "system-fonts"] }
+# Darkline's PDF crates (https://github.com/anomalyco/darkline): patched hayro with bounded decodes,
+# lazy page tree, xref repair, tiled + GPU rendering, OCR, editing/annotations, and MCP tools.
+# Keep `rev` aligned with the darkline entries in `[patch.crates-io]` and keep Rune aligned with
+# Darkline's pinned Rune rev so `reader-render-gpu` shares `rune-gpu`'s device.
+reader-core = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37", default-features = false, features = ["threads", "system-fonts", "ocr"] }
+reader-ops = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37", default-features = false, features = ["threads", "system-fonts", "svg"] }
+reader-render-gpu = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
+reader-mcp = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37", default-features = false, features = ["pdf"] }
 
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa" }
-# Darkline's vendored patches required by `reader-core` (Cargo does not inherit `[patch.crates-io]`
-# from dependencies). Keep on the same URL and rev as `reader-core`.
+# Darkline's vendored patches required by `reader-core` and `reader-render-gpu` (Cargo does not
+# inherit `[patch.crates-io]` from dependencies). Keep on the same URL and rev as `reader-core`.
 hayro-syntax = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
 hayro-interpret = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
 hayro-font = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
@@ -265,3 +272,5 @@ hayro-cmap = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf
 hayro-jpeg2000 = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
 hayro-jbig2 = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
 zune-jpeg = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
+vello = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
+vello_shaders = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }

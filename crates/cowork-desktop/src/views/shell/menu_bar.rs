@@ -456,10 +456,7 @@ fn handle_bar_focus_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             dismiss_menu_bar(s, tx, true);
             true
         }
-        Key::Tab => {
-            dismiss_menu_bar(s, tx, false);
-            false
-        }
+        Key::Tab => false,
         Key::Text(_) if !ev.mods.ctrl && !ev.mods.cmd => {
             if let Some(ch) = mnemonic_char_from_event(ev, tx)
                 && let Some(idx) = find_static_top_menu_by_mnemonic(ch)
@@ -839,7 +836,16 @@ pub fn build_menu_bar_strip(
         .gap(1.0)
         .center_y()
         .transition(motion.bar_reveal_transition(rune::Edge::Top))
-        .motion_intent(rune::MotionIntent::NONE);
+        .motion_intent(rune::MotionIntent::NONE)
+        .on_focus_within_change(|s: &mut AppState, within: bool, tx: &mut Tx| {
+            if !within
+                && s.shell_ui.menu_bar.open_menu_idx.is_none()
+                && (s.shell_ui.menu_bar.focused_top_idx.is_some()
+                    || s.shell_ui.menu_bar.temp_revealed)
+            {
+                dismiss_menu_bar(s, tx, false);
+            }
+        });
 
     for (idx, menu) in STATIC_TOP_MENUS.iter().enumerate() {
         let is_open = open_idx == Some(idx);

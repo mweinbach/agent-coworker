@@ -4,6 +4,8 @@ pub mod decoder;
 pub mod documents;
 pub(crate) mod office;
 pub mod pdf;
+pub(crate) mod pdf_gpu;
+pub(crate) mod pdf_ocr;
 pub mod presentation;
 pub mod spreadsheet;
 pub mod state;

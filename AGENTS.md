@@ -9,6 +9,6 @@ Product logic lives in the Rust harness/server (`crates/`), exposed via JSON-RPC
 ## Commands
 
 - Desktop: `bun run start` (or `bun run dev` for hot reload; pass `-- --mode restart` on Windows), or build once with `cargo build -p cowork-server -p cowork-desktop --bins && ./target/debug/cowork-desktop`
-- Desktop verification: headless scenes (`cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --list-scenes`, `--scene <name> --snap <png> --tree <json>`), UI perf (`cargo bench -p cowork-desktop --bench ui_perf`), and live details in [crates/cowork-desktop/README.md](crates/cowork-desktop/README.md) (see `.agents/skills/rune-desktop/SKILL.md`)
+- Desktop verification: headless scenes (`cargo run --quiet -p cowork-desktop --bin cowork-desktop -- --list-scenes`, `--scene <name> --snap <png> --tree <json>`), UI perf (`cargo bench -p cowork-desktop --bench ui_perf`), live Rune CLI/MCP (`bun run rune:install`, `bun run rune:check`, `bun run start:inspect` paired with the `rune-inspect` MCP server in `opencode.jsonc`), and details in [crates/cowork-desktop/README.md](crates/cowork-desktop/README.md) (see `.agents/skills/rune-desktop/SKILL.md`)
 - Rust checks: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check`
 - TS/docs checks: `bun run test` (project runner; do not use bare `bun test` on macOS), `bun run typecheck`, `bun run check`, `bun run docs:check`, `bun run knip`

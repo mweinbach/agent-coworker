@@ -5317,6 +5317,21 @@ impl AppState {
             // checks it on the server, even if this notification arrived late.
             if let Some(editor) = self.preview_ui.office.as_deref_mut() {
                 editor.preview_changed();
+            } else if matches!(preview.image, Some(PreviewImage::Pdf(_))) {
+                let path = preview.path.clone();
+                let incoming_version = params.get("version").and_then(|v| {
+                    serde_json::from_value::<cowork_protocol::file_change::FileChangeVersion>(
+                        v.clone(),
+                    )
+                    .ok()
+                });
+                if !crate::views::preview::pdf::handle_external_change(
+                    self,
+                    &path,
+                    incoming_version.as_ref(),
+                ) {
+                    self.refresh_editor_preview(workspace_id, &path);
+                }
             } else {
                 self.refresh_editor_preview(workspace_id, &preview.path.clone());
             }
@@ -5746,7 +5761,7 @@ impl AppState {
         ))
     }
 
-    fn next_tag(&mut self, prefix: &str) -> String {
+    pub(crate) fn next_tag(&mut self, prefix: &str) -> String {
         let id = self.services.next_request_tag;
         self.services.next_request_tag += 1;
         format!("{prefix}-{id}")
@@ -6588,6 +6603,14 @@ impl AppState {
                             preview.spreadsheet.is_some() || preview.presentation.is_some();
                         let tab_path = preview.path.clone();
                         let tab_title = preview.title.clone();
+                        if matches!(preview.image, Some(PreviewImage::Pdf(_)))
+                            && let Some(prev) = self.active_file_preview.as_ref()
+                            && prev.path == tab_path
+                            && let Some(PreviewImage::Pdf(old_pdf)) = prev.image.as_ref()
+                        {
+                            let old_id = old_pdf.doc_id();
+                            crate::views::preview::pdf::remember_pose(self, &tab_path, old_id);
+                        }
                         if !is_wide && !crate::views::shell::state::has_active_canvas_target(self) {
                             self.shell_ui
                                 .open_file_previews
@@ -6616,6 +6639,15 @@ impl AppState {
                     }
                 }
                 self.sync_preview_ui();
+            }
+            StoreEvent::PdfPreviewSaved {
+                request_id,
+                doc_id,
+                path,
+                result,
+            } => {
+                crate::views::preview::pdf::apply_saved(self, request_id, doc_id, path, result);
+                return true;
             }
             StoreEvent::ImageBytesLoaded {
                 request_id,
@@ -19080,7 +19112,7 @@ impl AppState {
             .or_else(|| self.active_workspace_id.clone())
     }
 
-    fn workspace_path(&self, workspace_id: &str) -> Option<String> {
+    pub(crate) fn workspace_path(&self, workspace_id: &str) -> Option<String> {
         self.workspaces
             .iter()
             .find(|w| w.id == workspace_id)

@@ -2,11 +2,16 @@
   "$schema": "https://opencode.ai/config.json",
 
   // MCP servers. V2 puts servers under mcp.servers; the old flat shape is deprecated.
-  // For live Rune desktop inspection, launch a debug build with `--inspect-socket <path>`
-  // (Unix socket path on macOS/Linux, `\\.\pipe\<name>` on Windows) and attach locally via
-  // `rune inspect --socket <path> mcp` (from `rune-cli`).
+  // Launch the desktop app with `bun run start:inspect` (or `--inspect-socket <path>` with
+  // `COWORK_RUNE_INSPECT_SOCKET`) and install the matching CLI once via `bun run rune:install`.
   "mcp": {
-    "servers": {}
+    "servers": {
+      "rune-inspect": {
+        "type": "local",
+        "command": ["bun", "scripts/rune_cli.ts", "mcp"],
+        "protocol": "legacy"
+      }
+    }
   },
 
   // AGENTS.md: obtain authorization before unrequested publishing or destructive actions,

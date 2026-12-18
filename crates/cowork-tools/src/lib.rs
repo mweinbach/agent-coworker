@@ -18,6 +18,7 @@ pub mod mcp_tools;
 pub mod memory;
 pub mod mutation;
 pub mod overflow;
+pub mod pdf_tools;
 pub mod search_tools;
 pub mod task_tools;
 pub mod text_codec;
@@ -120,13 +121,23 @@ pub use workflow::{
 pub use worktree::{CreatedWorktree, WorktreeCreateOptions, WorktreeService};
 
 /// Canonical built-in tool identifiers registered by the harness.
-pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 33] = [
+pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 43] = [
     "bash",
     "read",
     "write",
     "edit",
     "html_render",
     "html_preview",
+    "pdf_text",
+    "pdf_render",
+    "pdf_find",
+    "pdf_pages",
+    "pdf_annotations",
+    "pdf_forms",
+    "pdf_content",
+    "pdf_redact",
+    "pdf_document",
+    "pdf_export",
     "glob",
     "grep",
     "webFetch",

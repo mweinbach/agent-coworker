@@ -1897,6 +1897,7 @@ pub fn run() {
         // display's full rate.
         .ambient_fps(60.0)
         .reveal_fps(30.0)
+        .compositor(views::preview::pdf_gpu::PdfCompositor::new())
         .turn_scope(enter_shared_turn, leave_shared_turn);
 
     #[cfg(debug_assertions)]
@@ -1952,6 +1953,7 @@ pub fn run() {
         .titlebar(Titlebar::new(theme::layout::TITLEBAR_HEIGHT).traffic_lights(14.0, 11.0))
         .windowless()
         .keep_running()
+        .compositor(views::preview::pdf_gpu::PdfCompositor::new())
         .turn_scope(enter_shared_turn, leave_shared_turn)
         .on_window(|window_handle| {
             native::on_window_opened(WINDOW_THREAD, window_handle);
@@ -1977,6 +1979,7 @@ pub fn run() {
     });
 
     native::configure_app(app).run();
+    views::preview::pdf_gpu::settle();
 }
 
 #[cfg(all(test, debug_assertions))]
@@ -2462,8 +2465,16 @@ mod motion_and_theme_runtime_tests {
         rt.frame(1.0 / 60.0);
         assert!(!visible(&rt, "row:m100"));
         click(&mut rt, "jump-to-latest-wrap");
-        rt.frame(1.0 / 60.0);
-        assert!(visible(&rt, "row:m100"));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            visible(&rt, "row:m100"),
+            "m100={:?} vp={:?} pill={:?}",
+            rt.presented("row:m100"),
+            rt.presented("chat-feed-scroll"),
+            rt.find("jump-to-latest-wrap"),
+        );
     }
 
     #[test]

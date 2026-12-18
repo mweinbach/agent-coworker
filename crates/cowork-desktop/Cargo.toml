@@ -18,6 +18,7 @@ hot = ["rune/hot"]
 [dependencies]
 anyhow.workspace = true
 base64 = "0.23"
+blake3.workspace = true
 calamine.workspace = true
 chrono.workspace = true
 cowork-config.workspace = true
@@ -32,6 +33,8 @@ pulldown-cmark = { version = "0.13", default-features = false }
 qrcode = { version = "0.15", default-features = false }
 rand.workspace = true
 reader-core.workspace = true
+reader-ops.workspace = true
+reader-render-gpu.workspace = true
 reqwest.workspace = true
 roxmltree = "0.20"
 rune.workspace = true
@@ -46,6 +49,7 @@ thiserror.workspace = true
 tiny-skia = "0.11"
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+tracing.workspace = true
 tracing-subscriber.workspace = true
 trash = "5"
 url.workspace = true

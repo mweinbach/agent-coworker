@@ -3,6 +3,7 @@
 pub mod decoder;
 pub mod documents;
 pub(crate) mod office;
+pub mod pdf;
 pub mod presentation;
 pub mod spreadsheet;
 pub mod state;

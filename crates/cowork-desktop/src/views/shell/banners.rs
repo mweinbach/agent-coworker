@@ -712,7 +712,7 @@ pub(crate) fn build_inline_file_preview(
     } else if let Some(presentation) = preview.presentation.as_deref() {
         crate::views::preview::render_presentation_preview(s, preview, presentation, k, t)
     } else if let Some(crate::state::PreviewImage::Pdf(pdf)) = &preview.image {
-        crate::views::preview::documents::pdf_view(s, pdf, k, t)
+        crate::views::preview::pdf::pdf_view(s, pdf, k, t)
     } else if let Some(crate::state::PreviewImage::Raster(image)) = &preview.image {
         el().w_full().h_full().padding(16.0).child(
             el().key("file-preview-image")

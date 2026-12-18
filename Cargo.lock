@@ -1744,7 +1744,6 @@ dependencies = [
  "cowork-visualization",
  "dirs",
  "futures-util",
- "hayro",
  "hex",
  "katex-native",
  "libc",
@@ -1752,6 +1751,7 @@ dependencies = [
  "pulldown-cmark",
  "qrcode",
  "rand 0.10.4",
+ "reader-core",
  "reqwest",
  "roxmltree 0.20.0",
  "rune",
@@ -1847,7 +1847,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2 0.11.2",
- "similar",
+ "similar 3.2.1",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -2920,20 +2920,15 @@ dependencies = [
 
 [[package]]
 name = "fearless_simd"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4beca3cb2444e3304ac30843cc091f44ed58932353cd492ce740067bfce6b12"
+
+[[package]]
+name = "fearless_simd"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
-
-[[package]]
-name = "fearless_simd_macros"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e91d94c6885390b81782d7ee60fd6583b33907333a8b340de25ccf468353315"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
 
 [[package]]
 name = "fiat-crypto"
@@ -3334,9 +3329,9 @@ dependencies = [
 
 [[package]]
 name = "glifo"
-version = "0.5.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ae2e3b09ea1cc45c994a405e4d4154901d4caa867d3e1be3a02be641f62fefa"
+checksum = "9f1218dedd5348c1b166ec3b8b3cbca49d2f527bd43b3fa072ea5123c523ed3f"
 dependencies = [
  "bytemuck",
  "foldhash 0.2.0",
@@ -3344,7 +3339,7 @@ dependencies = [
  "log",
  "peniko",
  "png 0.18.1",
- "skrifa 0.49.0",
+ "skrifa 0.44.0",
  "smallvec",
  "vello_common",
 ]
@@ -3543,32 +3538,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "hayro"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bedb47ffdb2c83fcd15defb207cec51560fdc3bb00a69b971d367bb0756a4c5"
-dependencies = [
- "ab_glyph_rasterizer",
- "bytemuck",
- "fearless_simd",
- "hayro-interpret",
- "kurbo 0.13.1",
- "pic-scale",
- "rustc-hash 2.1.3",
- "vello_cpu",
-]
-
-[[package]]
 name = "hayro-ccitt"
-version = "0.6.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7386a71562102ab9cdf8c0d48b30112f0fcd44660539c6b671a1d48a91c58833"
+checksum = "adbed896e99325bc312778bb9c9c289d795d51c12775c44dd5e4352f679c7e46"
 
 [[package]]
 name = "hayro-cmap"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06be914cba56425c59b792fcfbb8af6ffa1e9c75c8bdb0fbca56037459c182e3"
+version = "0.1.1"
+source = "git+https://github.com/anomalyco/darkline?rev=3d8da412cbf2cc851046034e94b579da0b788c37#3d8da412cbf2cc851046034e94b579da0b788c37"
 dependencies = [
  "brotli",
  "hayro-postscript",
@@ -3576,9 +3554,8 @@ dependencies = [
 
 [[package]]
 name = "hayro-font"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7280853684e279fa21a972f6d7da39df7a4833a055c27fa5af95412b721a6c08"
+version = "0.5.0"
+source = "git+https://github.com/anomalyco/darkline?rev=3d8da412cbf2cc851046034e94b579da0b788c37#3d8da412cbf2cc851046034e94b579da0b788c37"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -3587,19 +3564,17 @@ dependencies = [
  "phf 0.13.1",
  "rustc-hash 2.1.3",
  "siphasher",
- "skrifa 0.50.0",
+ "skrifa 0.49.0",
 ]
 
 [[package]]
 name = "hayro-interpret"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfbe7770c59913e595be4ac3b3b05b1330d3dd9a36506f79aa38f6d42bf87d5b"
+version = "0.9.0"
+source = "git+https://github.com/anomalyco/darkline?rev=3d8da412cbf2cc851046034e94b579da0b788c37#3d8da412cbf2cc851046034e94b579da0b788c37"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
  "hayro-font",
- "hayro-postscript",
  "hayro-syntax",
  "kurbo 0.13.1",
  "moxcms",
@@ -3610,21 +3585,19 @@ dependencies = [
 
 [[package]]
 name = "hayro-jbig2"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6401fb0161ebf988b07b23e5b65589f130b3aa4cc812d474af5792729f468af6"
+version = "0.4.0"
+source = "git+https://github.com/anomalyco/darkline?rev=3d8da412cbf2cc851046034e94b579da0b788c37#3d8da412cbf2cc851046034e94b579da0b788c37"
 dependencies = [
- "fearless_simd",
+ "fearless_simd 1.3.0",
  "hayro-ccitt",
 ]
 
 [[package]]
 name = "hayro-jpeg2000"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a290bb5f51468fc428edf8099674e85ce10fdf5257d9b3cc144a3b7eb94f1776"
+version = "0.5.0"
+source = "git+https://github.com/anomalyco/darkline?rev=3d8da412cbf2cc851046034e94b579da0b788c37#3d8da412cbf2cc851046034e94b579da0b788c37"
 dependencies = [
- "fearless_simd",
+ "fearless_simd 1.3.0",
 ]
 
 [[package]]
@@ -3635,18 +3608,16 @@ checksum = "bc2d80da85f31c3fdc0366431f44cfd645a9da1e242ed1f4a61f213d9765660f"
 
 [[package]]
 name = "hayro-syntax"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c55fe29b7de834c2dd0f248c06ac6f2d67e6943ddfecfc409bdba7d58fdc4f9e"
+version = "0.9.0"
+source = "git+https://github.com/anomalyco/darkline?rev=3d8da412cbf2cc851046034e94b579da0b788c37#3d8da412cbf2cc851046034e94b579da0b788c37"
 dependencies = [
+ "flate2",
  "hayro-ccitt",
  "hayro-jbig2",
  "hayro-jpeg2000",
  "memchr",
- "miniz_oxide 0.8.9",
  "rustc-hash 2.1.3",
  "smallvec",
- "zlib-rs",
  "zune-jpeg",
 ]
 
@@ -5682,6 +5653,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ordered-channel"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95be4d57809897b5a7539fc15a7dfe0e84141bc3dfaa2e9b1b27caa90acf61ab"
+dependencies = [
+ "crossbeam-channel",
+]
+
+[[package]]
 name = "ordered-float"
 version = "5.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6889,17 +6869,41 @@ dependencies = [
 ]
 
 [[package]]
-name = "read-fonts"
-version = "0.47.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
+name = "reader-3d"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/darkline?rev=3d8da412cbf2cc851046034e94b579da0b788c37#3d8da412cbf2cc851046034e94b579da0b788c37"
 dependencies = [
  "bytemuck",
- "foldhash 0.2.0",
- "font-types",
- "once_cell",
- "smallvec",
- "yoke",
+ "flate2",
+ "png 0.18.1",
+ "rustc-hash 2.1.3",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "reader-core"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/darkline?rev=3d8da412cbf2cc851046034e94b579da0b788c37#3d8da412cbf2cc851046034e94b579da0b788c37"
+dependencies = [
+ "ab_glyph_rasterizer",
+ "bytemuck",
+ "fearless_simd 1.3.0",
+ "fontique",
+ "getrandom 0.4.3",
+ "hayro-interpret",
+ "kurbo 0.13.1",
+ "libc",
+ "memchr",
+ "memmap2",
+ "pic-scale",
+ "reader-3d",
+ "regex",
+ "rustc-hash 2.1.3",
+ "self_cell",
+ "similar 2.7.0",
+ "unicode-normalization",
+ "vello_cpu",
+ "web-time",
 ]
 
 [[package]]
@@ -8359,6 +8363,12 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "similar"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
+
+[[package]]
+name = "similar"
 version = "3.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
@@ -8400,19 +8410,6 @@ dependencies = [
  "bytemuck",
  "once_cell",
  "read-fonts 0.46.0",
- "smallvec",
- "yoke",
-]
-
-[[package]]
-name = "skrifa"
-version = "0.50.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e85ba678a6023a063d0a78c8770f1c166674ef46af13523d05eff67430f79dfe"
-dependencies = [
- "bytemuck",
- "once_cell",
- "read-fonts 0.47.0",
  "smallvec",
  "yoke",
 ]
@@ -9557,13 +9554,12 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vello_common"
-version = "0.4.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d9447018538224861c1bd825471dcc67ffa973c97de666bf6296b72dbb2f166"
+checksum = "73c2fbe53548bcd25c8ff42f75a93770a8611a16b37bee56d7ef7b44e36027f1"
 dependencies = [
  "bytemuck",
- "fearless_simd",
- "fearless_simd_macros",
+ "fearless_simd 0.7.0",
  "guillotiere",
  "log",
  "peniko",
@@ -9574,16 +9570,18 @@ dependencies = [
 
 [[package]]
 name = "vello_cpu"
-version = "0.4.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d6b3db720c5d3aa8783cb1c042d8a77142df70bd0f742dc9005f6d6efe33ebf"
+checksum = "ed1fec424fbba6acf6cbc78bb526447eb77590d95f40419d598870fe37535212"
 dependencies = [
  "bytemuck",
- "fearless_simd",
- "fearless_simd_macros",
+ "crossbeam-channel",
  "glifo",
  "hashbrown 0.17.2",
+ "ordered-channel",
  "png 0.18.1",
+ "rayon",
+ "thread_local",
  "vello_common",
 ]
 
@@ -11000,8 +10998,7 @@ checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
 [[package]]
 name = "zune-jpeg"
 version = "0.5.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
+source = "git+https://github.com/anomalyco/darkline?rev=3d8da412cbf2cc851046034e94b579da0b788c37#3d8da412cbf2cc851046034e94b579da0b788c37"
 dependencies = [
  "zune-core",
 ]

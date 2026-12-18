@@ -1431,7 +1431,7 @@ pub struct WorkspaceFileEntry {
 #[derive(Clone, Debug)]
 pub enum PreviewImage {
     Raster(rune::Image),
-    Pdf(crate::views::preview::documents::PdfPreview),
+    Pdf(crate::views::preview::pdf::PdfPreview),
     Word(crate::views::preview::documents::WordImages),
 }
 
@@ -4233,6 +4233,7 @@ impl AppState {
             .and_then(|p| p.presentation.as_deref());
         self.preview_ui
             .sync_for_all_previews(preview_path, spreadsheet, presentation);
+        crate::views::preview::pdf::sync_open(self);
         self.sync_sheet_selection();
     }
 
@@ -6615,39 +6616,6 @@ impl AppState {
                     }
                 }
                 self.sync_preview_ui();
-            }
-            StoreEvent::PdfPageRendered {
-                doc_id,
-                page,
-                scale_bucket,
-                result,
-            } => {
-                let Some(crate::state::PreviewImage::Pdf(pdf)) = self
-                    .active_file_preview
-                    .as_mut()
-                    .and_then(|p| p.image.as_mut())
-                else {
-                    return false;
-                };
-                let changed = pdf.apply_rendered_page(doc_id, page, scale_bucket, result);
-                if changed {
-                    crate::views::preview::documents::sync_active_pdf_to_tab(self);
-                }
-                return changed;
-            }
-            StoreEvent::PdfPageScrolled { doc_id, page } => {
-                let Some(crate::state::PreviewImage::Pdf(pdf)) = self
-                    .active_file_preview
-                    .as_mut()
-                    .and_then(|p| p.image.as_mut())
-                else {
-                    return false;
-                };
-                let changed = pdf.apply_scrolled_page(doc_id, page);
-                if changed {
-                    crate::views::preview::documents::sync_active_pdf_to_tab(self);
-                }
-                return changed;
             }
             StoreEvent::ImageBytesLoaded {
                 request_id,

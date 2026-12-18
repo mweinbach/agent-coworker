@@ -12,7 +12,7 @@ pub use cowork_protocol::file_change::{
 
 use super::validation::assert_path_within_roots;
 use crate::state::{FilePreviewState, PreviewImage};
-use crate::views::preview::{documents::PdfPreview, word};
+use crate::views::preview::{pdf::PdfPreview, word};
 
 pub const DEFAULT_PREVIEW_MAX_BYTES: usize = 15 * 1024 * 1024;
 

@@ -245,9 +245,23 @@ rune-notify = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff6
 # Self-updater: feeds, Ed25519 trust, verified transport, staging, and per-OS install transactions.
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa", default-features = false }
 
+# Darkline's portable PDF engine (https://github.com/anomalyco/darkline): patched hayro with
+# bounded decodes, lazy page tree, xref repair, tiled background rendering, text selection,
+# search, and links. Keep `rev` aligned with the darkline entries in `[patch.crates-io]`.
+reader-core = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37", default-features = false, features = ["threads", "system-fonts"] }
+
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "413bddc4e26ff675b41af3f9c602f826976c23fa" }
+# Darkline's vendored patches required by `reader-core` (Cargo does not inherit `[patch.crates-io]`
+# from dependencies). Keep on the same URL and rev as `reader-core`.
+hayro-syntax = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
+hayro-interpret = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
+hayro-font = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
+hayro-cmap = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
+hayro-jpeg2000 = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
+hayro-jbig2 = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
+zune-jpeg = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }

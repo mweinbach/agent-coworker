@@ -1353,6 +1353,7 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             .image_viewer
             .poll(state.nav.current().active_thread_id.as_deref(), now, tx);
     changed |= state.chat_ui.charts.poll(now, tx);
+    changed |= views::preview::pdf::poll(state, tx);
     let (html_changed, html_actions) = state.chat_ui.html_renders.poll(
         state
             .services

@@ -1079,16 +1079,6 @@ pub enum StoreEvent {
         path: String,
         result: Result<FilePreviewState, String>,
     },
-    PdfPageRendered {
-        doc_id: u64,
-        page: usize,
-        scale_bucket: u32,
-        result: Result<(u32, u32, Vec<u8>), String>,
-    },
-    PdfPageScrolled {
-        doc_id: u64,
-        page: usize,
-    },
     ImageBytesLoaded {
         request_id: String,
         mime_type: Option<String>,

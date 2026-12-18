@@ -244,6 +244,7 @@ impl PresentationPreviewData {
 /// Ephemeral UI state owned by `views/preview` and attached once on `AppState`.
 pub struct PreviewUiState {
     pub(crate) office: Option<Box<super::office::OfficeEditor>>,
+    pub(crate) pdf: super::pdf::PdfViewerState,
     // Rune can finish a focus change just after a preview has been replaced.
     pub(super) retired_field: rune::TextEdit,
     pub(super) sheet_editor: Option<super::spreadsheet::editor::SheetEditor>,
@@ -262,6 +263,7 @@ impl Default for PreviewUiState {
     fn default() -> Self {
         Self {
             office: None,
+            pdf: super::pdf::PdfViewerState::default(),
             retired_field: rune::TextEdit::default(),
             sheet_editor: None,
             active_path: String::new(),
@@ -301,6 +303,7 @@ impl PreviewUiState {
         if path != Some(self.active_path.as_str()) {
             self.sheet_editor = None;
             self.office = None;
+            self.pdf.sync_active_path_changed();
         }
         let Some(path) = path else {
             self.active_path.clear();

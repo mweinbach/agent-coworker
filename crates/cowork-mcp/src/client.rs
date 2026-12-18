@@ -479,6 +479,8 @@ pub(crate) struct McpConnection {
     server_capabilities: Mutex<Value>,
     /// The server's `Implementation` (`serverInfo`), `null` when it reported none.
     server_info: Mutex<Value>,
+    /// Optional server-supplied usage instructions from `initialize` / `server/discover`.
+    instructions: Mutex<Option<String>>,
     tools: Mutex<HashMap<String, ToolMeta>>,
     /// Reserved tools this connection added for the server's resources and prompts.
     reserved_tools: Mutex<std::collections::HashSet<String>>,
@@ -510,20 +512,30 @@ impl Drop for McpConnection {
     }
 }
 
+/// Server-reported handshake metadata carried by both modern `server/discover` and legacy
+/// `initialize` responses.
+struct HandshakeInfo {
+    version: String,
+    capabilities: Value,
+    server_info: Value,
+    instructions: Option<String>,
+}
+
+fn parse_server_instructions(payload: &Value) -> Option<String> {
+    payload
+        .get("instructions")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 /// How a server's era probe came out.
 enum Probe {
-    Modern {
-        version: String,
-        capabilities: Value,
-        server_info: Value,
-    },
+    Modern(HandshakeInfo),
     Legacy,
     /// Legacy, and the `initialize` handshake already completed during the probe.
-    LegacyInitialized {
-        version: String,
-        capabilities: Value,
-        server_info: Value,
-    },
+    LegacyInitialized(HandshakeInfo),
 }
 
 /// What the client can do for every legacy session, declared once at `initialize`: roots (the
@@ -564,26 +576,16 @@ impl McpConnection {
             }
         };
 
-        let (era, version, capabilities, server_info) = match probe {
-            Probe::Modern {
-                version,
-                capabilities,
-                server_info,
-            } => {
+        let (era, handshake) = match probe {
+            Probe::Modern(info) => {
                 transport.set_modern();
-                transport.set_negotiated_protocol_version(version.clone());
-                (ProtocolEra::Modern, version, capabilities, server_info)
+                transport.set_negotiated_protocol_version(info.version.clone());
+                (ProtocolEra::Modern, info)
             }
-            Probe::LegacyInitialized {
-                version,
-                capabilities,
-                server_info,
-            } => (ProtocolEra::Legacy, version, capabilities, server_info),
+            Probe::LegacyInitialized(info) => (ProtocolEra::Legacy, info),
             Probe::Legacy => {
                 match legacy_initialize(&transport, &legacy_features(), server_name).await {
-                    Ok((version, capabilities, server_info)) => {
-                        (ProtocolEra::Legacy, version, capabilities, server_info)
-                    }
+                    Ok(info) => (ProtocolEra::Legacy, info),
                     Err(e) => {
                         transport.close().await;
                         return Err(e);
@@ -598,10 +600,11 @@ impl McpConnection {
             transport: Arc::clone(&transport),
             handler,
             era,
-            version,
+            version: handshake.version,
             is_http,
-            server_capabilities: Mutex::new(capabilities),
-            server_info: Mutex::new(server_info),
+            server_capabilities: Mutex::new(handshake.capabilities),
+            server_info: Mutex::new(handshake.server_info),
+            instructions: Mutex::new(handshake.instructions),
             tools: Mutex::new(HashMap::new()),
             reserved_tools: Mutex::new(std::collections::HashSet::new()),
             legacy_features: legacy_features(),
@@ -682,12 +685,13 @@ impl McpConnection {
         if self.session_epoch.load(Ordering::SeqCst) != seen_epoch {
             return Ok(()); // another call already re-initialized
         }
-        let (_, capabilities, server_info) =
+        let handshake =
             legacy_initialize(&self.transport, &self.legacy_features, &self.server_name)
                 .await
                 .map_err(TransportError::Other)?;
-        *self.server_capabilities.lock() = capabilities;
-        *self.server_info.lock() = server_info;
+        *self.server_capabilities.lock() = handshake.capabilities;
+        *self.server_info.lock() = handshake.server_info;
+        *self.instructions.lock() = handshake.instructions;
         self.session_epoch.fetch_add(1, Ordering::SeqCst);
         Arc::clone(&self.transport).open_server_stream().await;
         Ok(())
@@ -1764,6 +1768,10 @@ impl McpToolInvoker for McpConnection {
         self.server_info.lock().clone()
     }
 
+    fn server_instructions(&self) -> Option<String> {
+        self.instructions.lock().clone()
+    }
+
     async fn close(&self) {
         if let Some(task) = self.subscription_task.lock().take() {
             task.abort();
@@ -2281,11 +2289,7 @@ impl McpConnection {
 
 /// What one `server/discover` answer says about the server.
 enum DiscoverVerdict {
-    Modern {
-        version: String,
-        capabilities: Value,
-        server_info: Value,
-    },
+    Modern(HandshakeInfo),
     Legacy,
     /// The server speaks another modern version: probe again with it.
     RetryWith(String),
@@ -2331,7 +2335,7 @@ fn judge_discover(
                 return DiscoverVerdict::Legacy; // not a DiscoverResult
             }
             match protocol::pick_version(MODERN_PROTOCOL_VERSIONS, &supported) {
-                Some(v) => DiscoverVerdict::Modern {
+                Some(v) => DiscoverVerdict::Modern(HandshakeInfo {
                     version: v.to_owned(),
                     capabilities: discovered
                         .get("capabilities")
@@ -2342,7 +2346,8 @@ fn judge_discover(
                         .and_then(|m| m.get(protocol::META_SERVER_INFO))
                         .cloned()
                         .unwrap_or(Value::Null),
-                },
+                    instructions: parse_server_instructions(&discovered),
+                }),
                 // A dual-era server whose only shared versions are legacy ones.
                 None if protocol::pick_version(LEGACY_PROTOCOL_VERSIONS, &supported).is_some() => {
                     DiscoverVerdict::Legacy
@@ -2425,8 +2430,8 @@ async fn probe_era(
                     tokio::pin!(init);
                     tokio::select! {
                         initialized = &mut init => match initialized {
-                            Ok((version, capabilities, server_info)) => {
-                                break Probe::LegacyInitialized { version, capabilities, server_info };
+                            Ok(info) => {
+                                break Probe::LegacyInitialized(info);
                             }
                             // Refused: a modern-only server, or a broken one; the probe decides.
                             Err(_) => probe.await,
@@ -2435,13 +2440,13 @@ async fn probe_era(
                             match judge_discover(result, &version, is_http) {
                                 // `initialize` is already in flight: let it finish.
                                 DiscoverVerdict::Legacy => match init.await {
-                                    Ok((version, capabilities, server_info)) => {
-                                        break Probe::LegacyInitialized { version, capabilities, server_info };
+                                    Ok(info) => {
+                                        break Probe::LegacyInitialized(info);
                                     }
                                     Err(e) => return Err(e),
                                 },
-                                DiscoverVerdict::Modern { version, capabilities, server_info } => {
-                                    break Probe::Modern { version, capabilities, server_info };
+                                DiscoverVerdict::Modern(info) => {
+                                    break Probe::Modern(info);
                                 }
                                 DiscoverVerdict::RetryWith(v) => {
                                     version = v;
@@ -2457,16 +2462,8 @@ async fn probe_era(
             probe.await
         };
         match judge_discover(result, &version, is_http) {
-            DiscoverVerdict::Modern {
-                version,
-                capabilities,
-                server_info,
-            } => {
-                break Probe::Modern {
-                    version,
-                    capabilities,
-                    server_info,
-                };
+            DiscoverVerdict::Modern(info) => {
+                break Probe::Modern(info);
             }
             DiscoverVerdict::Legacy => break Probe::Legacy,
             DiscoverVerdict::RetryWith(v) => {
@@ -2485,12 +2482,12 @@ async fn probe_era(
 }
 
 /// The legacy handshake: `initialize` (declaring `features`), version check, `initialized`.
-/// Returns the negotiated version, the server's capabilities and its `serverInfo`.
+/// Returns the negotiated version, capabilities, `serverInfo`, and optional `instructions`.
 async fn legacy_initialize(
     transport: &Arc<dyn RpcTransport>,
     features: &ClientFeatures,
     server_name: &str,
-) -> Result<(String, Value, Value), String> {
+) -> Result<HandshakeInfo, String> {
     let init_res = transport
         .request(
             "initialize",
@@ -2512,14 +2509,15 @@ async fn legacy_initialize(
     }
     transport.set_negotiated_protocol_version(negotiated.to_owned());
     transport.notify("notifications/initialized", None).await?;
-    Ok((
-        negotiated.to_owned(),
-        init_res
+    Ok(HandshakeInfo {
+        version: negotiated.to_owned(),
+        capabilities: init_res
             .get("capabilities")
             .cloned()
             .unwrap_or_else(|| json!({})),
-        init_res.get("serverInfo").cloned().unwrap_or(Value::Null),
-    ))
+        server_info: init_res.get("serverInfo").cloned().unwrap_or(Value::Null),
+        instructions: parse_server_instructions(&init_res),
+    })
 }
 
 #[cfg(test)]
@@ -2911,5 +2909,39 @@ mod overdue_task_tests {
     #[tokio::test]
     async fn an_unconfirmed_cancel_keeps_an_overdue_legacy_task_to_resume() {
         an_unconfirmed_cancel_keeps_the_overdue_task_to_resume(true).await;
+    }
+}
+
+#[cfg(test)]
+mod server_instructions_tests {
+    use super::*;
+
+    #[test]
+    fn parses_instructions_from_initialize_and_modern_discover() {
+        assert_eq!(parse_server_instructions(&json!({})), None);
+        assert_eq!(
+            parse_server_instructions(&json!({ "instructions": "   " })),
+            None
+        );
+        assert_eq!(
+            parse_server_instructions(&json!({ "instructions": "  Use search first.  " })),
+            Some("Use search first.".to_owned())
+        );
+
+        let verdict = judge_discover(
+            Ok(json!({
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {},
+                "instructions": "Modern guide"
+            })),
+            "2026-07-28",
+            true,
+        );
+        match verdict {
+            DiscoverVerdict::Modern(info) => {
+                assert_eq!(info.instructions.as_deref(), Some("Modern guide"));
+            }
+            _ => panic!("expected modern verdict"),
+        }
     }
 }

@@ -106,12 +106,12 @@ pub fn push_overlay(
                 .control_size(ControlSize::Small)
                 .disabled(enable_ids.is_empty())
                 .on_press(move |s: &mut AppState| {
-                    for model in &enable_ids {
-                        s.dispatch(Action::Settings(SettingsAction::SetModelEnabled {
+                    if !enable_ids.is_empty() {
+                        let models = enable_ids.iter().map(|id| (id.clone(), true)).collect();
+                        s.dispatch(Action::Settings(SettingsAction::SetModelsEnabled {
                             workspace_id: ws_en.clone(),
                             provider: prov_en.clone(),
-                            model: model.clone(),
-                            enabled: true,
+                            models,
                         }));
                     }
                 })
@@ -126,12 +126,12 @@ pub fn push_overlay(
                 .control_size(ControlSize::Small)
                 .disabled(disable_ids.is_empty())
                 .on_press(move |s: &mut AppState| {
-                    for model in &disable_ids {
-                        s.dispatch(Action::Settings(SettingsAction::SetModelEnabled {
+                    if !disable_ids.is_empty() {
+                        let models = disable_ids.iter().map(|id| (id.clone(), false)).collect();
+                        s.dispatch(Action::Settings(SettingsAction::SetModelsEnabled {
                             workspace_id: ws_dis.clone(),
                             provider: prov_dis.clone(),
-                            model: model.clone(),
-                            enabled: false,
+                            models,
                         }));
                     }
                 })

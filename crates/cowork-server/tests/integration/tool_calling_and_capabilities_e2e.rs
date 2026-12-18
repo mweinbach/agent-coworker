@@ -702,8 +702,8 @@ async fn server_e2e_capabilities_check_security_config_persistence_native_ptc_tu
     assert_eq!(
         clear_resp["result"]["event"]["config"]["toolCalling"],
         json!({
-            "codeMode": false,
-            "deferredToolSearch": false,
+            "codeMode": true,
+            "deferredToolSearch": true,
             "strategy": "auto"
         })
     );

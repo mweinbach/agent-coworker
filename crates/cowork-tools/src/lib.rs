@@ -39,7 +39,7 @@ pub use catalog::{
 };
 pub use code_mode_tool::{
     CODE_MODE_DESCRIPTION, CatalogToolSearchTool, CodeModeTool, code_mode_description,
-    is_reserved_code_mode_tool,
+    deferred_code_mode_description, is_reserved_code_mode_tool,
 };
 pub use context::{
     ASK_SKIP_TOKEN, AgentControlBridge, ApprovalDecisionRequest, ApprovalHandler,
@@ -67,7 +67,8 @@ pub use interactive::{
 pub use mcp_tools::{
     DEFAULT_TOOL_SEARCH_LIMIT, LoadedMcpBuiltinToolAdapter, MAX_TOOL_SEARCH_LIMIT, McpCallTool,
     McpToolSearchTool, SearchableToolEntry, mcp_access_enabled, mcp_server_allowed,
-    native_mcp_server_allowed, score_and_paginate_tools, tokenize_search_text,
+    native_mcp_server_allowed, score_and_paginate_tools, score_and_paginate_tools_with_options,
+    tokenize_search_text,
 };
 pub use memory::{
     AdvancedMemoryEntry, AdvancedMemoryStore, ManageMemoryTool, MemoryTool,

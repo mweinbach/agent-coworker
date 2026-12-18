@@ -18,8 +18,8 @@ use crate::transports::{
     ServerConnectionBundle, assign_collision_safe_tool_names, connect_single_server_with_retries,
 };
 use crate::types::{
-    HydratedMcpServer, LoadedMcpTool, McpAuthScope, McpConfigSource, McpToolErrorEntry,
-    McpToolInvoker,
+    HydratedMcpServer, LoadedMcpTool, McpAuthScope, McpConfigSource, McpServerMetadata,
+    McpToolAnnotations, McpToolErrorEntry, McpToolInvoker,
 };
 
 const FAILURE_RETRY_BACKOFF_MS: u64 = 30_000;
@@ -478,8 +478,34 @@ impl WorkspaceMcpToolCache {
             &[McpToolErrorEntry],
         ) -> Pin<Box<dyn Future<Output = R> + Send>>,
     {
+        self.with_tools_and_servers(
+            config,
+            base_env,
+            session_id,
+            move |tools, _servers, errors| f(tools, errors),
+        )
+        .await
+    }
+
+    /// Like [`Self::with_tools`], also providing sorted per-server metadata (`serverInfo` and
+    /// optional server-supplied `instructions`) from the leased generation, including connected
+    /// servers that expose zero tools.
+    pub async fn with_tools_and_servers<F, R>(
+        &self,
+        config: &AgentConfig,
+        base_env: &HashMap<String, String>,
+        session_id: &str,
+        f: F,
+    ) -> Result<R, String>
+    where
+        F: FnOnce(
+            &[LoadedMcpTool],
+            &[McpServerMetadata],
+            &[McpToolErrorEntry],
+        ) -> Pin<Box<dyn Future<Output = R> + Send>>,
+    {
         if !config.enable_mcp {
-            return Ok(f(&[], &[]).await);
+            return Ok(f(&[], &[], &[]).await);
         }
 
         let ws_key = Self::workspace_key(config);
@@ -521,7 +547,16 @@ impl WorkspaceMcpToolCache {
         // Run caller outside every cache lock! A cancelled caller drops `lease`, which gives
         // the call back to the generation.
         let generation = lease.generation();
-        let fut = f(&generation.tools, &generation.errors);
+        let servers: Vec<McpServerMetadata> = generation
+            .connections
+            .iter()
+            .map(|(name, conn)| McpServerMetadata {
+                server_name: name.clone(),
+                server_info: conn.invoker.server_info(),
+                instructions: conn.invoker.server_instructions(),
+            })
+            .collect();
+        let fut = f(&generation.tools, &servers, &generation.errors);
         let out = fut.await;
 
         lease.finish().await;
@@ -727,6 +762,23 @@ impl WorkspaceMcpToolCache {
     /// once and then retired, and the next call reconnects.
     /// The icons each live server connection of `working_dir`'s workspace reported
     /// (`serverInfo.icons`, filtered to safe sources), by server name.
+    /// Non-blocking lookup of cached `annotations` for `qualified_name` in `working_dir`'s current
+    /// generation, without triggering any server connection or refresh.
+    pub fn peek_tool_annotations(
+        &self,
+        working_dir: &Path,
+        qualified_name: &str,
+    ) -> Option<McpToolAnnotations> {
+        let key = canonicalize_sync(working_dir);
+        let ws_state = self.workspaces.get(&key).map(|e| Arc::clone(e.value()))?;
+        let current = ws_state.lock().current.clone()?;
+        current
+            .tools
+            .iter()
+            .find(|t| t.qualified_name == qualified_name)
+            .and_then(|t| t.annotations.clone())
+    }
+
     pub fn reported_server_icons(
         &self,
         working_dir: &Path,

@@ -1628,11 +1628,11 @@ mod tests {
         let home = tmp.path().canonicalize().unwrap();
         let env = HashMap::from([("HOME".into(), home.display().to_string())]);
         let paths = get_ai_coworker_paths(Some(&home), &env);
-        let mut cobalt_entry = discovered(
-            "agy-cobalt",
+        let mut example_a_entry = discovered(
+            "agy-example-a",
             efforts(Some("high"), &["low", "medium", "high", "xhigh"]),
         );
-        cobalt_entry.display_name = "Gemini Cobalt".into();
+        example_a_entry.display_name = "Gemini Example A".into();
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(crate::stores::write_model_discovery_cache(
             &paths,
@@ -1641,7 +1641,7 @@ mod tests {
                 provider: ProviderName::AntigravityAcp,
                 source: crate::stores::ModelDiscoverySource::AppServer,
                 models: vec![
-                    cobalt_entry,
+                    example_a_entry,
                     discovered("gemini-pro-orchestrator-neon", None),
                 ],
                 updated_at: None,
@@ -1658,16 +1658,16 @@ mod tests {
             .and_then(Path::parent)
             .unwrap();
         let registry = ModelRegistry::load_from_builtin_dir(repo_root);
-        let cobalt = registry.resolve_model_for_config(
+        let example_a = registry.resolve_model_for_config(
             ProviderName::AntigravityAcp,
-            Some("agy-cobalt"),
+            Some("agy-example-a"),
             &home,
             &env,
         );
-        assert_eq!(cobalt.id, "agy-cobalt");
-        assert_eq!(cobalt.display_name, "Gemini Cobalt");
+        assert_eq!(example_a.id, "agy-example-a");
+        assert_eq!(example_a.display_name, "Gemini Example A");
         assert_eq!(
-            cobalt.supported_reasoning_efforts.as_deref(),
+            example_a.supported_reasoning_efforts.as_deref(),
             Some(
                 &[
                     "low".to_string(),
@@ -1678,7 +1678,7 @@ mod tests {
             )
         );
         assert_eq!(
-            cobalt.provider_options_defaults.get("reasoningEffort"),
+            example_a.provider_options_defaults.get("reasoningEffort"),
             Some(&serde_json::json!("high"))
         );
 

@@ -911,8 +911,8 @@ impl ActiveReplSession {
                             })
                             .cloned()
                             .unwrap_or_else(|| json!({}));
-                        let code_mode = tc["codeMode"].as_bool().unwrap_or(false);
-                        let deferred = tc["deferredToolSearch"].as_bool().unwrap_or(false);
+                        let code_mode = tc["codeMode"].as_bool().unwrap_or(true);
+                        let deferred = tc["deferredToolSearch"].as_bool().unwrap_or(true);
                         let strategy = tc["strategy"].as_str().unwrap_or("auto");
                         writeln!(
                             out,
@@ -1007,8 +1007,8 @@ impl ActiveReplSession {
                     writeln!(
                         out,
                         "Tool calling: deferredToolSearch={}, codeMode={}, strategy={}",
-                        tc["deferredToolSearch"].as_bool().unwrap_or(false),
-                        tc["codeMode"].as_bool().unwrap_or(false),
+                        tc["deferredToolSearch"].as_bool().unwrap_or(true),
+                        tc["codeMode"].as_bool().unwrap_or(true),
                         sanitize(tc["strategy"].as_str().unwrap_or("auto"))
                     )?;
                 }

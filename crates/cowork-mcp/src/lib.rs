@@ -46,9 +46,10 @@ pub use types::{
     McpAuthMutationResult, McpAuthScope, McpAuthStatus, McpCallContext, McpClientHost,
     McpConfigFileSummary, McpConfigSource, McpIcon, McpOAuthChallengePayload,
     McpOAuthChallengeResult, McpOAuthRuntimeContext, McpRoot, McpServerAuthConfig,
-    McpServerAuthState, McpServerCatalogEntry, McpServerConfig, McpServerTransport,
-    McpServersSnapshot, McpSkillApproval, McpToolAnnotations, McpToolErrorEntry, McpToolInvoker,
-    McpTransportKind, McpValidatedToolSummary, McpValidationResult,
+    McpServerAuthState, McpServerCatalogEntry, McpServerConfig, McpServerMetadata,
+    McpServerTransport, McpServersSnapshot, McpSkillApproval, McpToolAnnotations,
+    McpToolErrorEntry, McpToolInvoker, McpTransportKind, McpValidatedToolSummary,
+    McpValidationResult,
 };
 
 /// Configuration discovery runs before workspace MCP trust is evaluated. Reject special files

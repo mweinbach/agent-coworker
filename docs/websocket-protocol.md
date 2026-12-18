@@ -4053,8 +4053,8 @@ Current runtime config. Sent on connection and after `set_config`.
     "allowedChildModelRefs": ["opencode-zen:glm-5", "opencode-go:glm-5"],
     "maxSteps": 100,
     "toolCalling": {
-      "codeMode": false,
-      "deferredToolSearch": false,
+      "codeMode": true,
+      "deferredToolSearch": true,
       "strategy": "auto"
     },
     "providerOptions": {

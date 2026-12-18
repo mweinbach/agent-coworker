@@ -52,6 +52,17 @@ pub struct CodeModeToolInfo {
 #[async_trait]
 pub trait CodeModeCatalog: Send + Sync {
     async fn search(&self, query: &str, cancel: CancellationToken) -> Result<Value, String>;
+
+    /// Structured search accepting `{ query?, namespace?, limit?, offset?, includeSchema? }`.
+    /// Defaults to forwarding `query` to [`Self::search`].
+    async fn search_with_options(
+        &self,
+        params: &Value,
+        cancel: CancellationToken,
+    ) -> Result<Value, String> {
+        let query = params.get("query").and_then(Value::as_str).unwrap_or("");
+        self.search(query, cancel).await
+    }
     async fn call(
         &self,
         name: &str,
@@ -412,8 +423,9 @@ impl HostState {
         let started = observe.then(Instant::now);
         let result = match operation {
             Operation::Search => {
-                let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
-                self.catalog.search(query, call_cancel.clone()).await
+                self.catalog
+                    .search_with_options(&payload, call_cancel.clone())
+                    .await
             }
             Operation::Call => {
                 let arguments = match payload {
@@ -527,15 +539,48 @@ fn call_payload(args: &[HostValue]) -> Result<Value, String> {
     Ok(json!({ "name": name, "arguments": arguments }))
 }
 
-/// `tools.search(query)` or `tools.search({ query })`.
+/// `tools.search(query)` or `tools.search({ query?, namespace?, limit?, offset?, includeSchema? })`.
 fn search_payload(args: &[HostValue]) -> Result<Value, String> {
-    let query = match args.first() {
-        Some(value @ HostValue::String(_)) => value.as_str(),
-        Some(value @ HostValue::Object(_)) => value.get("query").and_then(HostValue::as_str),
-        _ => None,
+    match args.first() {
+        Some(value @ HostValue::String(_)) => {
+            let query = value
+                .as_str()
+                .ok_or("tools.search requires a string query")?;
+            Ok(json!({ "query": query }))
+        }
+        Some(value @ HostValue::Object(_)) => {
+            let json_val = value
+                .to_json()
+                .ok_or_else(|| "tools.search options must be JSON-serializable".to_owned())?;
+            let Value::Object(mut obj) = json_val else {
+                return Err("tools.search requires a string query or options object".to_owned());
+            };
+            obj.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "query" | "namespace" | "limit" | "offset" | "includeSchema"
+                )
+            });
+            let has_query = obj.get("query").is_some_and(Value::is_string);
+            let has_namespace = obj
+                .get("namespace")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_query && !has_namespace {
+                return Err(
+                    "tools.search requires a string query or an options object with query/namespace"
+                        .to_owned(),
+                );
+            }
+            obj.entry("query".to_owned())
+                .or_insert_with(|| Value::String("*".to_owned()));
+            Ok(Value::Object(obj))
+        }
+        _ => Err(
+            "tools.search requires a string query or an options object with query/namespace"
+                .to_owned(),
+        ),
     }
-    .ok_or("tools.search requires a string query")?;
-    Ok(json!({ "query": query }))
 }
 
 /// `tools.<name>(input)`: one input object, or for a single-string tool that string.

@@ -3044,21 +3044,21 @@ mod tests {
         let init = json!({});
         let session = json!({
             "models": {
-                "currentModelId": "agy-cobalt",
+                "currentModelId": "agy-example-a",
                 "availableModels": [
-                    { "modelId": "agy-cobalt", "name": "Gemini Cobalt" },
-                    { "modelId": "agy-helium", "name": "" }
+                    { "modelId": "agy-example-a", "name": "Gemini Example A" },
+                    { "modelId": "agy-example-b", "name": "" }
                 ]
             }
         });
         let models = acp_discovered_models(&init, &session);
         assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "agy-cobalt");
-        assert_eq!(models[0].display_name, "Gemini Cobalt");
+        assert_eq!(models[0].id, "agy-example-a");
+        assert_eq!(models[0].display_name, "Gemini Example A");
         assert_eq!(models[0].is_default, Some(true));
         assert_eq!(models[0].supports_image_input, None);
-        assert_eq!(models[1].id, "agy-helium");
-        assert_eq!(models[1].display_name, "agy-helium");
+        assert_eq!(models[1].id, "agy-example-b");
+        assert_eq!(models[1].display_name, "agy-example-b");
         assert_eq!(models[1].is_default, None);
     }
 }

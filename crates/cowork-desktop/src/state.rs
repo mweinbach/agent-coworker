@@ -348,6 +348,9 @@ pub(crate) struct PendingTaskQuestionsRpc {
     pub question_ids: Vec<String>,
 }
 
+/// `(workspace_id, provider_id, [(model_id, prev_enabled, requested_enabled)])`.
+pub(crate) type PendingModelPrefUpdate = (String, String, Vec<(String, bool, bool)>);
+
 /// Workspace record shown in the sidebar and connected to a local `cowork-server`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2595,6 +2598,9 @@ pub struct AppState {
     pub(crate) pending_task_questions_rpcs: HashMap<u64, PendingTaskQuestionsRpc>,
     pub(crate) pending_workspace_list_rpcs: HashMap<u64, (String, u64)>,
     pub(crate) pending_provider_catalog_refresh_rpcs: HashMap<u64, String>,
+    pub(crate) pending_provider_api_key_rpcs: HashMap<u64, (String, String)>,
+    pub(crate) queued_provider_catalog_refresh: HashSet<String>,
+    pub(crate) pending_model_pref_updates: HashMap<u64, PendingModelPrefUpdate>,
     pub(crate) pending_provider_runtime_status_rpcs: HashMap<u64, (String, String)>,
     pub(crate) workspace_list_refresh_queued: HashSet<String>,
     pub(crate) workspace_mutation_seq: u64,
@@ -2786,6 +2792,9 @@ impl Default for AppState {
             pending_task_questions_rpcs: HashMap::new(),
             pending_workspace_list_rpcs: HashMap::new(),
             pending_provider_catalog_refresh_rpcs: HashMap::new(),
+            pending_provider_api_key_rpcs: HashMap::new(),
+            queued_provider_catalog_refresh: HashSet::new(),
+            pending_model_pref_updates: HashMap::new(),
             pending_provider_runtime_status_rpcs: HashMap::new(),
             workspace_list_refresh_queued: HashSet::new(),
             workspace_mutation_seq: 0,
@@ -6804,6 +6813,11 @@ impl AppState {
                         .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                     self.pending_provider_catalog_refresh_rpcs
                         .retain(|_, ws_id| ws_id != &workspace_id);
+                    self.pending_provider_api_key_rpcs
+                        .retain(|_, (ws_id, _)| ws_id != &workspace_id);
+                    self.queued_provider_catalog_refresh.remove(&workspace_id);
+                    self.pending_model_pref_updates
+                        .retain(|_, (ws_id, _, _)| ws_id != &workspace_id);
                     self.pending_provider_runtime_status_rpcs
                         .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                     self.workspace_list_refresh_queued.remove(&workspace_id);
@@ -10684,6 +10698,13 @@ impl AppState {
             .any(|ws_id| ws_id == workspace_id)
     }
 
+    /// Returns `true` while a `cowork/provider/auth/setApiKey` request is in flight for `provider`.
+    pub fn is_provider_api_key_saving(&self, workspace_id: &str, provider: &str) -> bool {
+        self.pending_provider_api_key_rpcs
+            .values()
+            .any(|(ws_id, pid)| ws_id == workspace_id && pid == provider)
+    }
+
     /// Returns `true` while a `cowork/provider/runtime/status` probe is in flight for `provider`.
     pub fn is_provider_runtime_checking(&self, workspace_id: &str, provider: &str) -> bool {
         self.pending_provider_runtime_status_rpcs
@@ -10726,6 +10747,133 @@ impl AppState {
         );
     }
 
+    fn request_provider_catalog_refresh(&mut self, workspace_id: &str, force_after_mutation: bool) {
+        if self.is_workspace_ws_connected(workspace_id) {
+            if self.is_provider_catalog_refreshing(workspace_id) {
+                if force_after_mutation {
+                    self.queued_provider_catalog_refresh
+                        .insert(workspace_id.to_owned());
+                }
+                return;
+            }
+            self.request_provider_catalog(workspace_id, true);
+        } else if self
+            .workspaces
+            .iter()
+            .any(|ws| ws.id == workspace_id && !ws.archived)
+        {
+            self.workspace_runtime_by_id
+                .entry(workspace_id.to_owned())
+                .or_default()
+                .refresh_providers_on_connect = true;
+            self.ensure_workspace_server_started(workspace_id);
+        }
+    }
+
+    fn finish_provider_catalog_refresh_rpc(&mut self, workspace_id: &str, request_id: u64) {
+        let removed = self
+            .pending_provider_catalog_refresh_rpcs
+            .remove(&request_id);
+        if removed.is_some()
+            && !self.is_provider_catalog_refreshing(workspace_id)
+            && self.queued_provider_catalog_refresh.remove(workspace_id)
+            && self.is_workspace_ws_connected(workspace_id)
+        {
+            self.request_provider_catalog(workspace_id, true);
+        }
+    }
+
+    fn apply_models_enabled_mutation(
+        &mut self,
+        workspace_id: String,
+        provider: String,
+        models: Vec<(String, bool)>,
+    ) {
+        if models.is_empty() {
+            return;
+        }
+        let mut rollback_entries: Vec<(String, bool, bool)> = Vec::with_capacity(models.len());
+        let mut changed = false;
+        if let Some(prov) = self.provider_catalog.iter_mut().find(|p| p.id == provider) {
+            for (model_id, enabled) in &models {
+                if let Some(m) = prov.models.iter_mut().find(|m| &m.id == model_id) {
+                    let prev_enabled = m.enabled;
+                    rollback_entries.push((model_id.clone(), prev_enabled, *enabled));
+                    if m.enabled != *enabled {
+                        m.enabled = *enabled;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.bump_provider_catalog_rev();
+        }
+        let cwd = self.workspace_path(&workspace_id);
+        let params = ProviderModelSetEnabledParams {
+            cwd,
+            provider: provider.clone(),
+            models: models
+                .into_iter()
+                .map(|(id, enabled)| ProviderModelPreferencePatch { id, enabled })
+                .collect(),
+        };
+        if let Some(req_id) = self.send_ws_typed(
+            &workspace_id,
+            "cowork/provider/model/setEnabled",
+            &params,
+            false,
+        ) {
+            self.pending_model_pref_updates
+                .insert(req_id, (workspace_id, provider, rollback_entries));
+        } else {
+            self.rollback_model_pref_entries(&provider, &rollback_entries);
+        }
+    }
+
+    fn rollback_model_pref_entries(&mut self, provider: &str, entries: &[(String, bool, bool)]) {
+        let mut changed = false;
+        if let Some(prov) = self.provider_catalog.iter_mut().find(|p| p.id == provider) {
+            for (model_id, prev_enabled, _) in entries {
+                let shadowed = self
+                    .pending_model_pref_updates
+                    .values()
+                    .any(|(_, p, list)| {
+                        p == provider && list.iter().any(|(id, _, _)| id == model_id)
+                    });
+                if !shadowed
+                    && let Some(m) = prov.models.iter_mut().find(|m| &m.id == model_id)
+                    && m.enabled != *prev_enabled
+                {
+                    m.enabled = *prev_enabled;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.bump_provider_catalog_rev();
+        }
+    }
+
+    fn reoverlay_pending_model_prefs(&mut self) {
+        if self.pending_model_pref_updates.is_empty() {
+            return;
+        }
+        let mut req_ids: Vec<u64> = self.pending_model_pref_updates.keys().copied().collect();
+        req_ids.sort_unstable();
+        for req_id in req_ids {
+            if let Some((_, provider, entries)) = self.pending_model_pref_updates.get(&req_id)
+                && let Some(prov) = self.provider_catalog.iter_mut().find(|p| p.id == *provider)
+            {
+                for (model_id, _, requested_enabled) in entries {
+                    if let Some(m) = prov.models.iter_mut().find(|m| &m.id == model_id) {
+                        m.enabled = *requested_enabled;
+                    }
+                }
+            }
+        }
+    }
+
     fn reduce_settings(&mut self, action: SettingsAction) {
         match action {
             SettingsAction::UpdateDesktopSettings(settings) => {
@@ -10762,19 +10910,7 @@ impl AppState {
                 }
             }
             SettingsAction::RefreshProviderCatalog { workspace_id } => {
-                if self.is_workspace_ws_connected(&workspace_id) {
-                    self.request_provider_catalog(&workspace_id, true);
-                } else if self
-                    .workspaces
-                    .iter()
-                    .any(|ws| ws.id == workspace_id && !ws.archived)
-                {
-                    self.workspace_runtime_by_id
-                        .entry(workspace_id.clone())
-                        .or_default()
-                        .refresh_providers_on_connect = true;
-                    self.ensure_workspace_server_started(&workspace_id);
-                }
+                self.request_provider_catalog_refresh(&workspace_id, false);
             }
             SettingsAction::SetProviderApiKey {
                 workspace_id,
@@ -10785,18 +10921,22 @@ impl AppState {
                 let method_id = self
                     .resolve_provider_api_key_method(&provider)
                     .unwrap_or_else(|| "api_key".to_string());
+                let provider_key = provider.clone();
                 let params = ProviderAuthSetApiKeyParams {
                     cwd,
                     provider,
                     method_id,
                     api_key,
                 };
-                let _ = self.send_ws_typed(
+                if let Some(req_id) = self.send_ws_typed(
                     &workspace_id,
                     "cowork/provider/auth/setApiKey",
                     &params,
                     false,
-                );
+                ) {
+                    self.pending_provider_api_key_rpcs
+                        .insert(req_id, (workspace_id, provider_key));
+                }
             }
             SettingsAction::SetProviderApiKeyForMethod {
                 workspace_id,
@@ -10805,18 +10945,22 @@ impl AppState {
                 api_key,
             } => {
                 let cwd = self.workspace_path(&workspace_id);
+                let provider_key = provider.clone();
                 let params = ProviderAuthSetApiKeyParams {
                     cwd,
                     provider,
                     method_id,
                     api_key,
                 };
-                let _ = self.send_ws_typed(
+                if let Some(req_id) = self.send_ws_typed(
                     &workspace_id,
                     "cowork/provider/auth/setApiKey",
                     &params,
                     false,
-                );
+                ) {
+                    self.pending_provider_api_key_rpcs
+                        .insert(req_id, (workspace_id, provider_key));
+                }
             }
             SettingsAction::SetProviderConfigForMethod {
                 workspace_id,
@@ -10947,18 +11091,14 @@ impl AppState {
                 model,
                 enabled,
             } => {
-                let cwd = self.workspace_path(&workspace_id);
-                let params = ProviderModelSetEnabledParams {
-                    cwd,
-                    provider,
-                    models: vec![ProviderModelPreferencePatch { id: model, enabled }],
-                };
-                let _ = self.send_ws_typed(
-                    &workspace_id,
-                    "cowork/provider/model/setEnabled",
-                    &params,
-                    false,
-                );
+                self.apply_models_enabled_mutation(workspace_id, provider, vec![(model, enabled)]);
+            }
+            SettingsAction::SetModelsEnabled {
+                workspace_id,
+                provider,
+                models,
+            } => {
+                self.apply_models_enabled_mutation(workspace_id, provider, models);
             }
             SettingsAction::SetModelCompaction {
                 workspace_id,
@@ -12508,6 +12648,11 @@ impl AppState {
                     .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                 self.pending_provider_catalog_refresh_rpcs
                     .retain(|_, ws_id| ws_id != &workspace_id);
+                self.pending_provider_api_key_rpcs
+                    .retain(|_, (ws_id, _)| ws_id != &workspace_id);
+                self.queued_provider_catalog_refresh.remove(&workspace_id);
+                self.pending_model_pref_updates
+                    .retain(|_, (ws_id, _, _)| ws_id != &workspace_id);
                 self.pending_provider_runtime_status_rpcs
                     .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                 self.workspace_list_refresh_queued.remove(&workspace_id);
@@ -12883,6 +13028,11 @@ impl AppState {
             .retain(|_, (ws_id, _)| ws_id != workspace_id);
         self.pending_provider_catalog_refresh_rpcs
             .retain(|_, ws_id| ws_id != workspace_id);
+        self.pending_provider_api_key_rpcs
+            .retain(|_, (ws_id, _)| ws_id != workspace_id);
+        self.queued_provider_catalog_refresh.remove(workspace_id);
+        self.pending_model_pref_updates
+            .retain(|_, (ws_id, _, _)| ws_id != workspace_id);
         self.pending_provider_runtime_status_rpcs
             .retain(|_, (ws_id, _)| ws_id != workspace_id);
         self.workspace_list_refresh_queued.remove(workspace_id);
@@ -15005,11 +15155,13 @@ impl AppState {
             | "cowork/provider/model/setEnabled"
             | "cowork/provider/model/resetEnabled"
             | "cowork/provider/model/setCompaction" => {
-                if method == "cowork/provider/catalog/read" {
-                    self.pending_provider_catalog_refresh_rpcs
-                        .remove(&request_id);
+                if method == "cowork/provider/model/setEnabled" {
+                    self.pending_model_pref_updates.remove(&request_id);
                 }
                 self.apply_provider_catalog_event(&payload);
+                if method == "cowork/provider/catalog/read" {
+                    self.finish_provider_catalog_refresh_rpc(workspace_id, request_id);
+                }
             }
             "cowork/provider/authMethods/read" => {
                 self.apply_provider_auth_methods_event(&payload);
@@ -15023,6 +15175,9 @@ impl AppState {
             "cowork/provider/auth/callback"
             | "cowork/provider/auth/setApiKey"
             | "cowork/provider/auth/setConfig" => {
+                if method == "cowork/provider/auth/setApiKey" {
+                    self.pending_provider_api_key_rpcs.remove(&request_id);
+                }
                 let evt = payload.get("event").unwrap_or(&payload);
                 self.last_auth_result = Some(evt.clone());
                 if evt.get("ok").and_then(Value::as_bool) != Some(false) {
@@ -15037,9 +15192,7 @@ impl AppState {
                             self.last_auth_challenge = None;
                         }
                     }
-                    self.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
-                        workspace_id: workspace_id.to_string(),
-                    }));
+                    self.request_provider_catalog_refresh(workspace_id, true);
                 }
             }
             "cowork/provider/auth/logout" => {
@@ -15054,9 +15207,7 @@ impl AppState {
                         self.bump_workspaces_rev();
                         self.persist_state();
                     }
-                    self.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
-                        workspace_id: workspace_id.to_string(),
-                    }));
+                    self.request_provider_catalog_refresh(workspace_id, true);
                 }
             }
             "cowork/provider/codexAppServer/status" | "cowork/provider/codexAppServer/update" => {
@@ -15100,9 +15251,7 @@ impl AppState {
                             && prev_version.is_some()
                             && prev_version != new_version);
                     if should_refresh_catalog {
-                        self.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
-                            workspace_id: workspace_id.to_string(),
-                        }));
+                        self.request_provider_catalog_refresh(workspace_id, true);
                     }
                 }
             }
@@ -15877,8 +16026,16 @@ impl AppState {
             self.workspace_list_refresh_queued.remove(workspace_id);
         }
         if method == "cowork/provider/catalog/read" {
-            self.pending_provider_catalog_refresh_rpcs
-                .remove(&request_id);
+            self.finish_provider_catalog_refresh_rpc(workspace_id, request_id);
+        }
+        if method == "cowork/provider/auth/setApiKey" {
+            self.pending_provider_api_key_rpcs.remove(&request_id);
+        }
+        if method == "cowork/provider/model/setEnabled"
+            && let Some((_, provider, entries)) =
+                self.pending_model_pref_updates.remove(&request_id)
+        {
+            self.rollback_model_pref_entries(&provider, &entries);
         }
         if method == "cowork/provider/runtime/status" {
             self.pending_provider_runtime_status_rpcs
@@ -18310,6 +18467,7 @@ impl AppState {
                 .iter()
                 .filter_map(|v| parse_provider_summary(v, &connected))
                 .collect();
+            self.reoverlay_pending_model_prefs();
             self.reconcile_reasoning_efforts_with_catalog();
         }
         self.bump_provider_catalog_rev();
@@ -32272,8 +32430,8 @@ mod tests {
     #[test]
     fn parse_provider_model_summary_parses_and_filters_default_reasoning_effort() {
         let model = parse_provider_model_summary(&json!({
-            "id": "gemini-4-helium-eap",
-            "displayName": "Gemini 4 Helium EAP",
+            "id": "gemini-4-example-b-eap",
+            "displayName": "Gemini 4 Example B EAP",
             "reasoning": {
                 "defaultEffort": " high ",
                 "availableEfforts": ["low", "medium", "high", "xhigh"]
@@ -32312,7 +32470,7 @@ mod tests {
                     id: "th-dynamic".to_string(),
                     workspace_id: "ws-1".to_string(),
                     provider: Some("google".to_string()),
-                    model: Some("gemini-4-helium-eap".to_string()),
+                    model: Some("gemini-4-example-b-eap".to_string()),
                     reasoning_effort: Some("dynamic".to_string()),
                     ..ThreadRecord::default()
                 },
@@ -32328,7 +32486,7 @@ mod tests {
                     id: "th-valid".to_string(),
                     workspace_id: "ws-1".to_string(),
                     provider: Some("google".to_string()),
-                    model: Some("gemini-4-helium-eap".to_string()),
+                    model: Some("gemini-4-example-b-eap".to_string()),
                     reasoning_effort: Some("xhigh".to_string()),
                     ..ThreadRecord::default()
                 },
@@ -32363,7 +32521,7 @@ mod tests {
             "th-dynamic".to_string(),
             ComposerDraft {
                 provider: Some("google".to_string()),
-                model: Some("gemini-4-helium-eap".to_string()),
+                model: Some("gemini-4-example-b-eap".to_string()),
                 reasoning_effort: Some(ReasoningEffortValue::Dynamic),
                 ..ComposerDraft::default()
             },
@@ -32379,7 +32537,7 @@ mod tests {
             "th-valid".to_string(),
             ComposerDraft {
                 provider: Some("google".to_string()),
-                model: Some("gemini-4-helium-eap".to_string()),
+                model: Some("gemini-4-example-b-eap".to_string()),
                 reasoning_effort: Some(ReasoningEffortValue::Xhigh),
                 ..ComposerDraft::default()
             },
@@ -32404,8 +32562,8 @@ mod tests {
                 "name": "Google",
                 "models": [
                     {
-                        "id": "gemini-4-helium-eap",
-                        "displayName": "Gemini 4 Helium EAP",
+                        "id": "gemini-4-example-b-eap",
+                        "displayName": "Gemini 4 Example B EAP",
                         "reasoning": {
                             "defaultEffort": "high",
                             "availableEfforts": ["low", "medium", "high", "xhigh"]

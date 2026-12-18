@@ -584,6 +584,11 @@ pub trait McpToolInvoker: Send + Sync {
     fn server_info(&self) -> Value {
         Value::Null
     }
+    /// Optional server-supplied usage instructions reported during `initialize` or
+    /// `server/discover`, `None` when absent or blank.
+    fn server_instructions(&self) -> Option<String> {
+        None
+    }
     async fn close(&self);
     /// Whether the underlying connection is still usable. A transport whose stdio reader or
     /// SSE event stream has ended reports `false`, so the workspace tool cache reconnects it
@@ -612,6 +617,14 @@ pub struct McpToolAnnotations {
     pub idempotent_hint: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_world_hint: Option<bool>,
+}
+
+/// Metadata reported by a connected MCP server during handshake/discovery.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct McpServerMetadata {
+    pub server_name: String,
+    pub server_info: Value,
+    pub instructions: Option<String>,
 }
 
 #[derive(Clone)]

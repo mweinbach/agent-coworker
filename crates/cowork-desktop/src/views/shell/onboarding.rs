@@ -29,8 +29,9 @@ use crate::views::settings::providers::{
     client_sign_in_row, fallback_providers, is_provider_connected, provider_notice,
     resolved_auth_methods,
 };
-use crate::views::settings::providers_utils::sort_and_filter_providers;
-use crate::views::settings::providers_utils::uses_client_login;
+use crate::views::settings::providers_utils::{
+    provider_priority_rank, sort_and_filter_providers, uses_client_login,
+};
 
 use super::icons;
 
@@ -108,7 +109,14 @@ fn catalog_or_fallback(s: &AppState) -> Vec<ProviderSummary> {
     } else {
         s.provider_catalog.clone()
     };
-    source.into_iter().filter(|p| p.id != "bedrock").collect()
+    source
+        .into_iter()
+        .filter(|p| {
+            p.id != "bedrock"
+                && cowork_config::ProviderName::parse(&p.id)
+                    .is_none_or(|prov| prov.is_user_facing())
+        })
+        .collect()
 }
 
 fn provider_statuses<'a>(
@@ -770,6 +778,15 @@ fn extract_challenge<'a>(s: &'a AppState, provider_id: &str) -> Option<&'a Value
     (prov == provider_id).then_some(target)
 }
 
+fn auth_result_ok_for(s: &AppState, provider_id: &str) -> bool {
+    let Some(val) = s.last_auth_result.as_ref() else {
+        return false;
+    };
+    let target = val.get("event").unwrap_or(val);
+    target.get("ok").and_then(Value::as_bool) == Some(true)
+        && target.get("provider").and_then(Value::as_str) == Some(provider_id)
+}
+
 fn safe_auth_link(raw: &str) -> Option<String> {
     let parsed = url::Url::parse(raw.trim()).ok()?;
     if matches!(parsed.scheme(), "https" | "http") && parsed.host_str().is_some() {
@@ -785,23 +802,39 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
     let active_ws_id = active_ws.map(|w| w.id.as_str());
     let providers = catalog_or_fallback(s);
     let statuses = provider_statuses(s, active_ws);
-    let sorted = sort_and_filter_providers(&providers, statuses, "");
+    // Keep row ordering stable while a card is expanded so saving or background refreshes
+    // do not jump the active card out from under the user.
+    let sorted: Vec<&ProviderSummary> = if s.shell_ui.onboarding_expanded_provider.is_some() {
+        let mut stable: Vec<&ProviderSummary> = providers.iter().collect();
+        stable.sort_by(|a, b| {
+            provider_priority_rank(&a.id)
+                .cmp(&provider_priority_rank(&b.id))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        stable
+    } else {
+        sort_and_filter_providers(&providers, statuses, "")
+    };
     let connected_count = connected_provider_count(s, &providers, active_ws);
+    let refreshing = active_ws_id.is_some_and(|id| s.is_provider_catalog_refreshing(id));
+    let any_saving = active_ws_id.is_some_and(|id| {
+        sorted
+            .iter()
+            .any(|p| s.is_provider_api_key_saving(id, &p.id))
+    });
 
-    let count_badge = el().key("onboarding-provider-badge").child(status_badge(
-        k,
-        t,
-        if connected_count > 0 {
-            format!("{connected_count} connected")
-        } else {
-            "None connected".to_owned()
-        },
-        if connected_count > 0 {
-            Tone::Success
-        } else {
-            Tone::Neutral
-        },
-    ));
+    let (count_label, count_tone) = if connected_count > 0 {
+        (format!("{connected_count} connected"), Tone::Success)
+    } else if any_saving {
+        ("Saving…".to_owned(), Tone::Neutral)
+    } else if refreshing {
+        ("Checking…".to_owned(), Tone::Neutral)
+    } else {
+        ("None connected".to_owned(), Tone::Neutral)
+    };
+    let count_badge =
+        el().key("onboarding-provider-badge")
+            .child(status_badge(k, t, count_label, count_tone));
 
     let mut list_col = col().w_full().gap(layout::SPACE_SM).pr(2.0).pb(2.0);
     if let Some(notice) = active_ws_id.and_then(|id| provider_notice(s, id, k, t)) {
@@ -810,6 +843,8 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
     for prov in sorted {
         let status = statuses.iter().find(|st| st.provider == prov.id);
         let connected = is_provider_connected(prov, status, active_ws);
+        let saving = active_ws_id.is_some_and(|id| s.is_provider_api_key_saving(id, &prov.id));
+        let connecting = refreshing && !connected && auth_result_ok_for(s, &prov.id);
         let expanded = s.shell_ui.onboarding_expanded_provider.as_deref() == Some(prov.id.as_str());
         let display_name = if prov.name.trim().is_empty() {
             prov.id.as_str()
@@ -833,6 +868,10 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
             ("Signed in", Tone::Success)
         } else if connected {
             ("Connected", Tone::Success)
+        } else if saving {
+            ("Saving…", Tone::Neutral)
+        } else if connecting {
+            ("Connecting…", Tone::Neutral)
         } else {
             ("Not connected", Tone::Neutral)
         };
@@ -1084,6 +1123,14 @@ fn build_expanded_provider_controls(
         && !uses_client_login(status)
     {
         let method_id = method.id.clone();
+        let saving = s.is_provider_api_key_saving(ws_id, &prov.id);
+        let key_empty = s.shell_ui.onboarding_api_key_edit.text.trim().is_empty();
+        let ws_save = ws_id.to_owned();
+        let prov_save = prov.id.clone();
+        let ws_submit = ws_save.clone();
+        let prov_submit = prov_save.clone();
+        let method_submit = method_id.clone();
+
         let saved_mask = status.and_then(|st| st.saved_api_key_mask.as_deref());
         let mask_non_empty = saved_mask.filter(|m| !m.trim().is_empty());
         let mut label_row = row()
@@ -1111,7 +1158,26 @@ fn build_expanded_provider_controls(
                         })
                         .secure()
                         .revealed(s.shell_ui.onboarding_api_key_revealed)
-                        .on_edit(|s: &mut AppState| &mut s.shell_ui.onboarding_api_key_edit),
+                        .on_edit(|s: &mut AppState| &mut s.shell_ui.onboarding_api_key_edit)
+                        .on_submit(move |s: &mut AppState, _| {
+                            if s.is_provider_api_key_saving(&ws_submit, &prov_submit)
+                                || !s.is_workspace_ws_connected(&ws_submit)
+                            {
+                                return;
+                            }
+                            let val = s.shell_ui.onboarding_api_key_edit.text.trim().to_owned();
+                            if !val.is_empty() {
+                                s.dispatch(Action::Settings(
+                                    SettingsAction::SetProviderApiKeyForMethod {
+                                        workspace_id: ws_submit.clone(),
+                                        provider: prov_submit.clone(),
+                                        method_id: method_submit.clone(),
+                                        api_key: val,
+                                    },
+                                ));
+                                s.shell_ui.onboarding_api_key_edit = TextEdit::new("");
+                            }
+                        }),
                     &s.shell_ui.onboarding_api_key_edit,
                 )
                 .build(k, t),
@@ -1134,10 +1200,6 @@ fn build_expanded_provider_controls(
         })
         .build(k);
 
-        let key_empty = s.shell_ui.onboarding_api_key_edit.text.trim().is_empty();
-        let ws_save = ws_id.to_owned();
-        let prov_save = prov.id.clone();
-
         detail = detail.child(
             col().w_full().gap(6.0).child(label_row).child(
                 row()
@@ -1148,9 +1210,14 @@ fn build_expanded_provider_controls(
                     .child(input)
                     .child(reveal_btn)
                     .child(
-                        secondary_button("Save")
-                            .disabled(!connected || key_empty)
+                        secondary_button(if saving { "Saving…" } else { "Save" })
+                            .disabled(!connected || key_empty || saving)
                             .on_press(move |s: &mut AppState| {
+                                if s.is_provider_api_key_saving(&ws_save, &prov_save)
+                                    || !s.is_workspace_ws_connected(&ws_save)
+                                {
+                                    return;
+                                }
                                 let val = s.shell_ui.onboarding_api_key_edit.text.trim().to_owned();
                                 if !val.is_empty() {
                                     s.dispatch(Action::Settings(

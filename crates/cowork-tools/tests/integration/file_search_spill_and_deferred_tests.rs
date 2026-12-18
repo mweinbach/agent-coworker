@@ -640,3 +640,92 @@ async fn scratchpad_overflow_spills_to_cowork_scratchpad_with_exemptions_and_def
 
     let _ = fs::remove_dir_all(ws.parent().unwrap());
 }
+
+#[tokio::test]
+async fn one_off_chat_scratchpad_spill_succeeds_while_blocking_direct_writes_and_siblings() {
+    let base = test_temp_base().join(format!("cowork-oneoff-spill-{}", Uuid::new_v4()));
+    let home = base.join("home");
+    let cowork_home = home.join(".cowork");
+    let chat_ws = cowork_home.join("chats").join("oneoff-abc");
+    let sibling_ws = cowork_home.join("chats").join("oneoff-other");
+    fs::create_dir_all(&chat_ws).unwrap();
+    fs::create_dir_all(&sibling_ws).unwrap();
+    let home = fs::canonicalize(&home).unwrap();
+    let cowork_home = fs::canonicalize(&cowork_home).unwrap();
+    let chat_ws = fs::canonicalize(&chat_ws).unwrap();
+    let sibling_ws = fs::canonicalize(&sibling_ws).unwrap();
+
+    let ctx = make_ctx(&home, &chat_ws);
+    let big = "line-of-mcp-output\n".repeat(2_000);
+    let spilled = maybe_spill_tool_output(
+        "mcpCall",
+        "call-oneoff-1",
+        ToolOutput::Text(big.clone()),
+        &ctx,
+        Some(DEFAULT_TOOL_OUTPUT_OVERFLOW_CHARS),
+    )
+    .expect("one-off chat spill should succeed");
+    let ToolOutput::Json(notice) = spilled else {
+        panic!("expected overflow notice JSON, got {spilled:?}");
+    };
+    assert_eq!(notice["overflow"], json!(true));
+    assert!(
+        notice.get("spilledToDisk").is_none(),
+        "expected spill to succeed on disk, got {notice}"
+    );
+    let file_path = PathBuf::from(notice["filePath"].as_str().expect("filePath present"));
+    assert!(
+        file_path.starts_with(chat_ws.join(".cowork").join(".cowork-scratchpad")),
+        "spill must land inside the one-off chat scratchpad: {}",
+        file_path.display()
+    );
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), big);
+
+    // Model `read` tool can read the spilled scratchpad file back.
+    let tools = create_builtin_tools(&ctx);
+    let read_args: Map<String, Value> = serde_json::from_value(json!({
+        "filePath": file_path.to_string_lossy(),
+        "offset": 1,
+        "limit": 2
+    }))
+    .unwrap();
+    let read_out = tools["read"]
+        .execute(read_args, &ctx)
+        .await
+        .expect("read tool must access spilled one-off scratchpad file");
+    assert!(read_out.as_text().unwrap().contains("line-of-mcp-output"));
+
+    // Direct model-driven writes into the scratchpad or sibling chat stay blocked.
+    assert!(
+        cowork_tools::assert_write_path_allowed(&file_path, &ctx).is_err(),
+        "direct write to one-off scratchpad must remain denied"
+    );
+    assert!(
+        cowork_tools::assert_write_path_allowed(
+            &sibling_ws
+                .join(".cowork")
+                .join(".cowork-scratchpad")
+                .join("x.txt"),
+            &ctx,
+        )
+        .is_err()
+    );
+
+    // A workspace directly inside `cowork_home` (not `<cowork_home>/chats/<id>`) cannot spill.
+    let nested_ws = cowork_home.join("chats");
+    let nested_ctx = make_ctx(&home, &nested_ws);
+    let denied = maybe_spill_tool_output(
+        "mcpCall",
+        "call-denied",
+        ToolOutput::Text(big),
+        &nested_ctx,
+        Some(DEFAULT_TOOL_OUTPUT_OVERFLOW_CHARS),
+    )
+    .unwrap();
+    let ToolOutput::Json(denied_notice) = denied else {
+        panic!("expected overflow notice JSON");
+    };
+    assert_eq!(denied_notice["spilledToDisk"], json!(false));
+
+    let _ = fs::remove_dir_all(&base);
+}

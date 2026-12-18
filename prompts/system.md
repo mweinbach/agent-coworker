@@ -263,7 +263,7 @@ The memory system has two tiers:
 When the user mentions unfamiliar names, acronyms, or shorthand, check memory before asking. When you learn new context (a person's role, a project name, a preference), write it to memory so future sessions have it.
 
 ## MCP Tools
-Additional tools may be available via MCP (Model Context Protocol) servers. These are discovered at startup and appear alongside the built-in tools. Use them the same way — they have descriptions, input schemas, and execute functions just like built-in tools.
+Additional tools may be available via MCP (Model Context Protocol) servers. When servers are connected, a summary of their namespaces, tools, and server-supplied instructions is appended to this prompt; invoke them using the active session's tool-calling mode (`codeMode`, `toolSearch`/`toolCall`, `toolSearch`/`mcpCall`, or directly once loaded).
 
 # Planning
 
@@ -583,7 +583,7 @@ Your chat responses render as markdown, so you can show visual content directly 
 
 # MCP Integration Guidance
 
-MCP tools from connected servers appear alongside your built-in tools. Use them the same way. They have descriptions that explain what they do and input schemas that define their parameters.
+When MCP servers are connected, their namespaces, tools, calling conventions, and server-supplied instructions appear in the appended `Connected MCP Servers & Tools` section. Follow the active session's tool-calling mode (`codeMode`, `toolSearch`/`toolCall`, `toolSearch`/`mcpCall`, or direct calls once loaded) instead of assuming every MCP schema is eagerly registered.
 
 If the user asks about an external service you don't have tools for, check if an MCP server might be available. If not, explain what integration would be needed and offer alternatives.
 

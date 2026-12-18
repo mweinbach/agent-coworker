@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::agent_tools::all_subagent_tools;
 use crate::bash::BashTool;
 use crate::code_mode_tool::{
-    CatalogToolSearchTool, CodeModeTool, code_mode_description, is_reserved_code_mode_tool,
+    CatalogToolSearchTool, CodeModeTool, deferred_code_mode_description, is_reserved_code_mode_tool,
 };
 use crate::context::{
     BuiltinTool, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult,
@@ -22,8 +22,8 @@ use crate::fs_tools::{EditTool, ReadTool, WriteTool};
 use crate::html_render::{HtmlPreviewTool, HtmlRenderTool};
 use crate::interactive::{AskUserQuestionTool, SkillTool, TodoWriteTool};
 use crate::mcp_tools::{
-    McpCallTool, McpToolSearchTool, SearchableToolEntry, mcp_access_enabled,
-    score_and_paginate_tools,
+    DEFAULT_TOOL_SEARCH_LIMIT, MAX_TOOL_SEARCH_LIMIT, McpCallTool, McpToolSearchTool,
+    SearchableToolEntry, mcp_access_enabled, score_and_paginate_tools_with_options,
 };
 use crate::memory::{ManageMemoryTool, MemoryTool, ReadPastConversationTool, RecallMemoryTool};
 use crate::search_tools::{GlobTool, GrepTool};
@@ -262,9 +262,10 @@ pub async fn execute_tool_batch(
     let mut idx = 0usize;
 
     while idx < calls.len() {
-        let is_parallel = tools
-            .get(&calls[idx].tool_name)
-            .is_some_and(|t| t.execution_policy() == ToolExecutionPolicy::ParallelRead);
+        let is_parallel = tools.get(&calls[idx].tool_name).is_some_and(|t| {
+            t.execution_policy_for_call(&calls[idx].arguments, ctx)
+                == ToolExecutionPolicy::ParallelRead
+        });
 
         if !is_parallel {
             let call = &calls[idx];
@@ -280,9 +281,10 @@ pub async fn execute_tool_batch(
 
         let start = idx;
         while idx < calls.len()
-            && tools
-                .get(&calls[idx].tool_name)
-                .is_some_and(|t| t.execution_policy() == ToolExecutionPolicy::ParallelRead)
+            && tools.get(&calls[idx].tool_name).is_some_and(|t| {
+                t.execution_policy_for_call(&calls[idx].arguments, ctx)
+                    == ToolExecutionPolicy::ParallelRead
+            })
         {
             idx += 1;
         }
@@ -331,12 +333,23 @@ pub struct ToolSearchResult {
 #[derive(Clone)]
 pub struct DeferredToolCatalog {
     tools: ToolMap,
+    mcp_errors: Vec<cowork_mcp::McpToolErrorEntry>,
 }
 
 impl DeferredToolCatalog {
     pub fn new(mut tools: ToolMap) -> Self {
         tools.retain(|name, _| !is_reserved_code_mode_tool(name));
-        Self { tools }
+        Self {
+            tools,
+            mcp_errors: Vec::new(),
+        }
+    }
+
+    /// Attaches MCP server load errors so `toolSearch` and `codeMode` `tools.search` surface why
+    /// a server's tools are unavailable instead of returning an empty match silently.
+    pub fn with_mcp_errors(mut self, errors: Vec<cowork_mcp::McpToolErrorEntry>) -> Self {
+        self.mcp_errors = errors;
+        self
     }
 
     pub fn inner_tools(&self) -> &ToolMap {
@@ -352,16 +365,25 @@ impl DeferredToolCatalog {
                     "maxLength": 1000,
                     "description": "Keywords, tool name, or '*' to search for (leave empty or '*' to browse available tools)."
                 },
+                "namespace": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Optional MCP server name (e.g. 'executor') to restrict results to that server's tools."
+                },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 20,
-                    "description": "Maximum number of matching tools to return (default: 5, max: 20)."
+                    "maximum": MAX_TOOL_SEARCH_LIMIT,
+                    "description": "Maximum number of matching tools to return (default: 5, max: 50)."
                 },
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
                     "description": "Pagination offset (default: 0)."
+                },
+                "includeSchema": {
+                    "type": "boolean",
+                    "description": "Whether to include each tool's full JSON `inputSchema` (default: true). Set to false for compact browsing."
                 }
             }
         })
@@ -377,6 +399,7 @@ impl DeferredToolCatalog {
                 },
                 "arguments": {
                     "type": "object",
+                    "additionalProperties": true,
                     "description": "Arguments object matching the target tool's inputSchema."
                 }
             },
@@ -388,7 +411,7 @@ impl DeferredToolCatalog {
         vec![
             ToolDefinition {
                 name: "toolSearch".to_owned(),
-                description: "Search the deferred tool catalog by keyword or name to inspect parameter schemas and activate tools.".to_owned(),
+                description: "Search the deferred tool catalog by keyword, namespace (MCP server name), or name to inspect parameter schemas and activate tools.".to_owned(),
                 parameters: Self::tool_search_schema(),
             },
             ToolDefinition {
@@ -408,7 +431,10 @@ impl DeferredToolCatalog {
         if include_code_mode {
             defs.push(ToolDefinition {
                 name: "codeMode".to_owned(),
-                description: code_mode_description(self, &cowork_js_vm::CodeModeLimits::default()),
+                description: deferred_code_mode_description(
+                    self,
+                    &cowork_js_vm::CodeModeLimits::default(),
+                ),
                 parameters: CodeModeTool::code_mode_input_schema(
                     cowork_js_vm::CodeModeLimits::default().max_source_bytes,
                 ),
@@ -432,12 +458,21 @@ impl DeferredToolCatalog {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .trim();
+        let namespace = args
+            .get("namespace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
-            .unwrap_or(5)
-            .clamp(1, 20) as usize;
+            .unwrap_or(DEFAULT_TOOL_SEARCH_LIMIT as u64)
+            .clamp(1, MAX_TOOL_SEARCH_LIMIT as u64) as usize;
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let include_schema = args
+            .get("includeSchema")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
         let searchable: Vec<SearchableToolEntry> = self
             .tools
@@ -449,8 +484,15 @@ impl DeferredToolCatalog {
             })
             .collect();
 
-        let (value, discovered_names) =
-            score_and_paginate_tools(&searchable, query, limit, offset, &[]);
+        let (value, discovered_names) = score_and_paginate_tools_with_options(
+            &searchable,
+            query,
+            namespace,
+            limit,
+            offset,
+            &self.mcp_errors,
+            include_schema,
+        );
         Ok(ToolSearchResult {
             value,
             discovered_names,

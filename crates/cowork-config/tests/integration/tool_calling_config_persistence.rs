@@ -76,7 +76,7 @@ async fn tool_calling_config_precedence_env_overrides_and_patch_persistence() {
     fs::create_dir_all(&project_cowork_dir).unwrap();
     fs::create_dir_all(&global_config_dir).unwrap();
 
-    // 1. Defaults resolve to false / false / Auto.
+    // 1. Defaults resolve to true / true / Auto, and partial serde payloads preserve true defaults.
     let default_cfg = load_config(LoadConfigOptions {
         cwd: Some(iso.workspace.clone()),
         homedir: Some(iso.home.clone()),
@@ -87,8 +87,20 @@ async fn tool_calling_config_precedence_env_overrides_and_patch_persistence() {
     assert_eq!(
         default_cfg.tool_calling,
         ToolCallingConfig {
+            code_mode: true,
+            deferred_tool_search: true,
+            strategy: ToolCallingStrategy::Auto,
+        }
+    );
+    assert_eq!(
+        serde_json::from_value::<ToolCallingConfig>(json!({})).unwrap(),
+        ToolCallingConfig::default()
+    );
+    assert_eq!(
+        serde_json::from_value::<ToolCallingConfig>(json!({ "codeMode": false })).unwrap(),
+        ToolCallingConfig {
             code_mode: false,
-            deferred_tool_search: false,
+            deferred_tool_search: true,
             strategy: ToolCallingStrategy::Auto,
         }
     );

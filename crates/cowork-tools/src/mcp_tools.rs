@@ -11,7 +11,7 @@ use crate::context::{
 };
 
 pub const DEFAULT_TOOL_SEARCH_LIMIT: usize = 5;
-pub const MAX_TOOL_SEARCH_LIMIT: usize = 20;
+pub const MAX_TOOL_SEARCH_LIMIT: usize = 50;
 
 #[derive(Debug, Clone)]
 pub struct SearchableToolEntry {
@@ -49,7 +49,8 @@ pub fn tokenize_search_text(input: &str) -> Vec<String> {
     tokens
 }
 
-/// Scores and paginates a catalog of tools using TS `toolCatalog.ts` camelCase-aware token scoring:
+/// Scores, optionally filters by MCP namespace/server prefix, and paginates a catalog of tools
+/// using TS `toolCatalog.ts` camelCase-aware token scoring:
 /// - Exact full-name match ranks first
 /// - `+20` exact name token, `+10` substring name token, `+4` exact description token, `+1` substring description token
 /// - Ties break alphabetically by `name`.
@@ -60,6 +61,37 @@ pub fn score_and_paginate_tools(
     offset: usize,
     errors: &[McpToolErrorEntry],
 ) -> (Value, Vec<String>) {
+    score_and_paginate_tools_with_options(items, raw_query, None, limit, offset, errors, true)
+}
+
+fn tool_matches_namespace(tool_name: &str, raw_namespace: &str) -> bool {
+    let trimmed = raw_namespace.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return true;
+    }
+    let name_lc = tool_name.to_ascii_lowercase();
+    let ns_lc = trimmed.to_ascii_lowercase();
+    let ns_norm = normalize_mcp_name(trimmed).to_ascii_lowercase();
+    name_lc == ns_lc
+        || name_lc.starts_with(&format!("mcp__{ns_norm}__"))
+        || name_lc.starts_with(&format!("mcp__{ns_lc}__"))
+        || name_lc.starts_with(&format!("{ns_lc}__"))
+        || name_lc.starts_with(&format!("{ns_lc}:"))
+        || name_lc.starts_with(&format!("{ns_lc}."))
+}
+
+/// Extended variant of [`score_and_paginate_tools`] supporting optional `namespace` filtering
+/// (matching an MCP server name such as `"executor"` -> `mcp__executor__*`) and `include_schema`
+/// (`false` returns compact `{ name, description }` entries without full `inputSchema` JSON).
+pub fn score_and_paginate_tools_with_options(
+    items: &[SearchableToolEntry],
+    raw_query: &str,
+    namespace: Option<&str>,
+    limit: usize,
+    offset: usize,
+    errors: &[McpToolErrorEntry],
+    include_schema: bool,
+) -> (Value, Vec<String>) {
     let trimmed = raw_query.trim();
     let is_wildcard = trimmed.is_empty() || trimmed == "*";
     let query_lc = trimmed.to_lowercase();
@@ -68,9 +100,17 @@ pub fn score_and_paginate_tools(
     } else {
         tokenize_search_text(trimmed)
     };
+    let ns_filter = namespace
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*");
 
     let mut matches: Vec<(bool, usize, &SearchableToolEntry)> = Vec::new();
     for item in items {
+        if let Some(ns) = ns_filter
+            && !tool_matches_namespace(&item.name, ns)
+        {
+            continue;
+        }
         if is_wildcard {
             matches.push((false, 1, item));
             continue;
@@ -116,11 +156,18 @@ pub fn score_and_paginate_tools(
     let tool_entries: Vec<Value> = page
         .into_iter()
         .map(|i| {
-            json!({
-                "name": i.name,
-                "description": i.description,
-                "inputSchema": i.input_schema,
-            })
+            if include_schema {
+                json!({
+                    "name": i.name,
+                    "description": i.description,
+                    "inputSchema": i.input_schema,
+                })
+            } else {
+                json!({
+                    "name": i.name,
+                    "description": i.description,
+                })
+            }
         })
         .collect();
 
@@ -217,7 +264,7 @@ impl BuiltinTool for McpToolSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search configured MCP server tools by keyword or '*' wildcard to inspect their names and JSON parameter schemas before calling mcpCall."
+        "Search configured MCP server tools by keyword, namespace (server name), or '*' wildcard to inspect their names and JSON parameter schemas before calling mcpCall."
     }
 
     fn input_schema(&self) -> Value {
@@ -226,23 +273,30 @@ impl BuiltinTool for McpToolSearchTool {
             "properties": {
                 "query": {
                     "type": "string",
-                    "minLength": 1,
                     "maxLength": 1000,
-                    "description": "Keywords, tool name, or '*' to list available MCP tools."
+                    "description": "Keywords, tool name, or '*' to list available MCP tools. Optional when `namespace` is set."
+                },
+                "namespace": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Optional MCP server name (e.g. 'executor') to restrict results to that server's tools."
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 20,
-                    "description": "Maximum number of matching MCP tools to return (default: 5, max: 20)."
+                    "maximum": MAX_TOOL_SEARCH_LIMIT,
+                    "description": "Maximum number of matching MCP tools to return (default: 5, max: 50)."
                 },
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
                     "description": "Pagination offset (default: 0)."
+                },
+                "includeSchema": {
+                    "type": "boolean",
+                    "description": "Whether to include each tool's full JSON `inputSchema` (default: true). Set to false for compact browsing."
                 }
-            },
-            "required": ["query"]
+            }
         })
     }
 
@@ -256,25 +310,44 @@ impl BuiltinTool for McpToolSearchTool {
         ctx: &ToolExecutionContext,
     ) -> ToolResult<ToolOutput> {
         let args = normalize_and_validate_args(&self.input_schema(), &raw_args)?;
-        let query = args
-            .get("query")
+        let namespace = args
+            .get("namespace")
             .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::InvalidArguments("query is required".to_owned()))?
-            .trim();
-        if query.is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "query must not be empty (pass '*' to list all MCP tools)".to_owned(),
-            ));
-        }
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let raw_query = args.get("query").and_then(Value::as_str).map(str::trim);
+        let query = match (raw_query, namespace.as_deref()) {
+            (Some(q), _) if !q.is_empty() => q,
+            (None | Some(""), Some(_)) => "*",
+            _ => {
+                return Err(ToolError::InvalidArguments(
+                    "query is required (pass '*' to list all MCP tools, or supply `namespace`)"
+                        .to_owned(),
+                ));
+            }
+        };
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_TOOL_SEARCH_LIMIT as u64)
             .clamp(1, MAX_TOOL_SEARCH_LIMIT as u64) as usize;
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let include_schema = args
+            .get("includeSchema")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
         let (Some(cache), Some(cfg)) = (&ctx.mcp_tool_cache, &ctx.agent_config) else {
-            let (val, _) = score_and_paginate_tools(&[], query, limit, offset, &[]);
+            let (val, _) = score_and_paginate_tools_with_options(
+                &[],
+                query,
+                namespace.as_deref(),
+                limit,
+                offset,
+                &[],
+                include_schema,
+            );
             return Ok(ToolOutput::Json(val));
         };
 
@@ -285,6 +358,7 @@ impl BuiltinTool for McpToolSearchTool {
         let allowed_mcp_servers = ctx.allowed_mcp_servers.clone();
         let access_enabled = mcp_access_enabled(ctx);
         let query_owned = query.to_owned();
+        let namespace_owned = namespace.clone();
         // `with_tools` may connect MCP servers first; a Stop must not wait for that. Dropping
         // the call is safe: its generation lease and connection refs release on drop.
         let search = cache.with_tools(cfg, &ctx.env, &ctx.session_id, move |tools, errors| {
@@ -309,8 +383,15 @@ impl BuiltinTool for McpToolSearchTool {
             };
             let errs = errors.to_vec();
             Box::pin(async move {
-                let (v, _) =
-                    score_and_paginate_tools(&searchable, &query_owned, limit, offset, &errs);
+                let (v, _) = score_and_paginate_tools_with_options(
+                    &searchable,
+                    &query_owned,
+                    namespace_owned.as_deref(),
+                    limit,
+                    offset,
+                    &errs,
+                    include_schema,
+                );
                 v
             })
         });
@@ -346,11 +427,43 @@ impl BuiltinTool for McpCallTool {
                 },
                 "arguments": {
                     "type": "object",
-                    "description": "JSON arguments matching the MCP tool's inputSchema."
+                    "additionalProperties": true,
+                    "description": "JSON arguments object matching the MCP tool's inputSchema."
                 }
             },
             "required": ["tool"]
         })
+    }
+
+    fn execution_policy_for_call(
+        &self,
+        raw_args: &Map<String, Value>,
+        ctx: &ToolExecutionContext,
+    ) -> ToolExecutionPolicy {
+        let Some(target) = raw_args
+            .get("tool")
+            .or_else(|| raw_args.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return ToolExecutionPolicy::Sequential;
+        };
+        let Some(cache) = ctx.mcp_tool_cache.as_ref() else {
+            return ToolExecutionPolicy::Sequential;
+        };
+        let ws_dir = ctx
+            .agent_config
+            .as_ref()
+            .map_or(ctx.working_directory.as_path(), |c| {
+                c.working_directory.as_path()
+            });
+        match cache.peek_tool_annotations(ws_dir, target) {
+            Some(a) if a.read_only_hint == Some(true) && a.destructive_hint != Some(true) => {
+                ToolExecutionPolicy::ParallelRead
+            }
+            _ => ToolExecutionPolicy::Sequential,
+        }
     }
 
     async fn execute(
@@ -870,5 +983,43 @@ mod profile_mcp_allowlist_tests {
             crate::mcp_host::mcp_call_result_output_with_schema(error_result, Some(&schema), &c)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn score_and_paginate_supports_namespace_compact_and_extended_limit() {
+        let mut items = vec![
+            SearchableToolEntry {
+                name: "mcp__github__list_issues".to_owned(),
+                description: "List GitHub issues".to_owned(),
+                input_schema: json!({ "type": "object", "properties": { "repo": { "type": "string" } } }),
+            },
+            SearchableToolEntry {
+                name: "mcp__executor__google".to_owned(),
+                description: "Google app".to_owned(),
+                input_schema: json!({ "type": "object", "properties": { "operation": { "type": "string" } } }),
+            },
+        ];
+        for i in 0..30 {
+            items.push(SearchableToolEntry {
+                name: format!("mcp__executor__app_{i:02}"),
+                description: "App".to_owned(),
+                input_schema: json!({ "type": "object" }),
+            });
+        }
+
+        let (val, names) = score_and_paginate_tools_with_options(
+            &items,
+            "*",
+            Some("executor"),
+            MAX_TOOL_SEARCH_LIMIT,
+            0,
+            &[],
+            false,
+        );
+        assert_eq!(names.len(), 31);
+        assert_eq!(val["total"], 31);
+        assert!(val.get("nextOffset").is_none());
+        assert!(!names.iter().any(|n| n.starts_with("mcp__github__")));
+        assert!(val["tools"][0].get("inputSchema").is_none());
     }
 }

@@ -3600,8 +3600,8 @@ mod tests {
         let model = ResolvedComposerModel {
             provider_id: "google".into(),
             provider_name: "Google".into(),
-            model_id: "gemini-4-helium-eap".into(),
-            model_label: "Gemini 4 Helium EAP".into(),
+            model_id: "gemini-4-example-b-eap".into(),
+            model_label: "Gemini 4 Example B EAP".into(),
             supports_reasoning: true,
             reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
             default_reasoning_effort: Some("high".into()),
@@ -3864,8 +3864,8 @@ mod tests {
     #[test]
     fn compact_model_trigger_label_strips_confidential_prefix() {
         assert_eq!(
-            compact_model_trigger_label("[Confidential] Gemini 4 Helium EAP"),
-            ("Gemini 4 Helium EAP", true)
+            compact_model_trigger_label("[Confidential] Gemini 4 Example B EAP"),
+            ("Gemini 4 Example B EAP", true)
         );
         assert_eq!(
             compact_model_trigger_label("[confidential] · Claude Opus 4.8"),
@@ -3988,7 +3988,7 @@ mod tests {
                 models: vec![
                     ProviderModelSummary {
                         id: "gemini-4".into(),
-                        name: "[Confidential] Gemini 4 Helium EAP".into(),
+                        name: "[Confidential] Gemini 4 Example B EAP".into(),
                         enabled: true,
                         supports_reasoning: true,
                         reasoning_efforts: vec![

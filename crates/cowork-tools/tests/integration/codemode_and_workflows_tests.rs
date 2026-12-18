@@ -347,6 +347,7 @@ async fn code_mode_tool_exposes_catalog_runs_typescript_and_enforces_permissions
 
     let mut cfg = make_agent_config(&home, &ws, &built_in);
     cfg.tool_calling.code_mode = true;
+    cfg.tool_calling.deferred_tool_search = false;
 
     let mut ctx = ToolExecutionContext::new_for_tests(
         home.clone(),

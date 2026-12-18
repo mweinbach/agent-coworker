@@ -28,7 +28,7 @@ Codex app-server (`crates/cowork-providers/src/codex_app_server/`) owns its own 
 
 ## Tool Search and Programmatic Tool Calling (`toolCalling`)
 
-`codeMode` and `deferredToolSearch` default to `false` with `strategy: "auto"`, and can be configured in `~/.cowork/config/config.json`, `.cowork/config.json`, session overrides (`cowork/session/config/set` / `cowork/session/defaults/apply`), or environment variables (`COWORK_CODE_MODE`, `COWORK_DEFERRED_TOOL_SEARCH`, `COWORK_TOOL_CALLING_STRATEGY`):
+`codeMode` and `deferredToolSearch` default to `true` with `strategy: "auto"`, and can be disabled or overridden manually in `~/.cowork/config/config.json`, `.cowork/config.json`, Workspace settings, session overrides (`cowork/session/config/set` / `cowork/session/defaults/apply`), or environment variables (`COWORK_CODE_MODE=0`, `COWORK_DEFERRED_TOOL_SEARCH=0`, `COWORK_TOOL_CALLING_STRATEGY`):
 
 ```json
 {
@@ -67,7 +67,7 @@ Codex app-server (`crates/cowork-providers/src/codex_app_server/`) owns its own 
 
 ### Local Harness Primitives
 
-- **`deferredToolSearch`** (`crates/cowork-tools/src/catalog.rs`) replaces eager built-in tool schemas with compact `toolSearch({ query, limit?, offset? })` and `toolCall({ name, arguments })` envelopes across non-Codex providers when using the harness path. Search returns complete JSON Schemas, defaults to 5 matches, and supports pagination and `*` browsing.
+- **`deferredToolSearch`** (`crates/cowork-tools/src/catalog.rs`) replaces eager built-in tool schemas with compact `toolSearch({ query?, namespace?, limit?, offset?, includeSchema? })` and `toolCall({ name, arguments })` envelopes across non-Codex providers when using the harness path. Search returns complete JSON Schemas by default (set `includeSchema: false` for compact browsing), defaults to 5 matches (max 50), and supports MCP server `namespace` filtering, pagination, and `*` browsing.
 - **`codeMode`** (`crates/cowork-js-vm/src/code_mode.rs` + `crates/cowork-tools/src/code_mode_tool.rs`) exposes `codeMode({ code })` on the harness path. It strips TypeScript syntax via `oxc` (`SemanticBuilder` + `Transformer`) and runs the body on [psychoscript](https://github.com/anomalyco/psychoscript), a confined pure-Rust JavaScript bytecode VM with no ambient I/O, timers, `eval`, or module loader, on macOS, Linux, and Windows. Programs call each permitted tool directly as `await tools.<name>(input)` (bracket notation, `tools["server.tool"](input)`, for names that are not identifiers); `tools.call(name, input)` and `tools.search(query)` remain available. A tool whose only required input is one string also accepts that string (`tools.bash("ls")`), and an unknown name fails with a "Did you mean tools.x?" suggestion.
 - The `codeMode` tool description (`crates/cowork-tools/src/code_mode_prompt.rs`) lists every callable tool as a TypeScript-style signature rendered from its JSON Schema, e.g. `- tools.read({ filePath: string; offset?: number; limit?: number }) // Read a concrete file...`, followed by calling, concurrency, and await rules modelled on opencode's Code Mode instructions. Catalogs beyond a 16k-character budget list the remaining tools by name only. `tools.search` results add each match's `call` signature.
 

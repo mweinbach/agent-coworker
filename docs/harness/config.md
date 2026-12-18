@@ -39,8 +39,8 @@ Notes:
 - `AGENT_BACKUPS_ENABLED` or `backupsEnabled` (defaults to `false`; enables advanced backup APIs)
 - `AGENT_MODEL_MAX_RETRIES` or `modelSettings.maxRetries`
 - `toolOutputOverflowChars`
-- `COWORK_CODE_MODE` or `toolCalling.codeMode` (defaults to `false`; enables programmatic tool calling)
-- `COWORK_DEFERRED_TOOL_SEARCH` or `toolCalling.deferredToolSearch` (defaults to `false`; enables deferred tool discovery)
+- `COWORK_CODE_MODE` or `toolCalling.codeMode` (defaults to `true`; enables programmatic tool calling; set to `false` to disable)
+- `COWORK_DEFERRED_TOOL_SEARCH` or `toolCalling.deferredToolSearch` (defaults to `true`; enables deferred tool discovery; set to `false` to disable)
 - `COWORK_TOOL_CALLING_STRATEGY` or `toolCalling.strategy` (`"auto"` | `"native"` | `"harness"`, defaults to `"auto"`; see [`tool-calling.md`](./tool-calling.md))
 - `providerOptions`: configure custom inference endpoints in user config as `providerOptions.<provider>.baseUrl`. A legacy top-level `providerOptions.baseUrl` belongs to the provider selected in user config (otherwise `AGENT_PROVIDER` or the built-in default); changing providers for a project, thread, or capability check does not redirect that provider’s credentials.
 - `command`

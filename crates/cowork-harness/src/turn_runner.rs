@@ -44,6 +44,10 @@ use crate::steer::{
     STEER_REJECTED_INTERRUPTED, STEER_REJECTED_MAX_STEPS, STEER_REJECTED_TURN_ENDED,
     SteerCoordinator,
 };
+use crate::system_prompt::{
+    McpPromptCatalog, McpPromptMode, McpPromptServer, McpPromptTool, insert_mcp_prompt_section,
+    render_mcp_prompt_section,
+};
 
 #[derive(Debug, Clone)]
 pub struct TurnRunConfig {
@@ -366,11 +370,15 @@ impl TurnStepRunner {
 
         let shared_activated = Arc::new(Mutex::new(BTreeSet::<String>::new()));
         let (
-            tools_map,
+            mut tools_map,
             deferred_catalog,
             use_harness_tool_search,
             use_native_tool_search,
+            use_harness_code_mode,
+            use_native_ptc,
             native_plan,
+            standard_mcp_adapters,
+            mcp_prompt_catalog,
         ) = if self.tools_disabled {
             let empty_tools = ToolMap::new();
             let empty_catalog = DeferredToolCatalog::new(ToolMap::new());
@@ -384,7 +392,11 @@ impl TurnStepRunner {
                 empty_catalog,
                 false,
                 false,
+                false,
+                false,
                 NativeToolCallingPlan::default(),
+                HashMap::new(),
+                McpPromptCatalog::default(),
             )
         } else {
             let endpoint_caps = transport.native_tool_capabilities(
@@ -421,61 +433,193 @@ impl TurnStepRunner {
                 tools_map.remove("toolCall");
             }
 
+            let mcp_enabled = teardown
+                .tool_ctx
+                .agent_config
+                .as_ref()
+                .is_some_and(|c| c.enable_mcp)
+                && teardown.tool_ctx.mcp_tool_cache.is_some()
+                && cowork_tools::mcp_access_enabled(teardown.tool_ctx);
+
+            // Reconcile standard-mode MCP tools against `effective_tool_calling` (not just the
+            // base `agent_config` read by `create_builtin_tools`), so overriding
+            // `deferredToolSearch` from `true` to `false` still exposes `toolSearch` + `mcpCall`.
+            if mcp_enabled && !use_native_tool_search && !use_harness_tool_search && !use_native_ptc
+            {
+                tools_map
+                    .entry("toolSearch".to_owned())
+                    .or_insert_with(|| Arc::new(cowork_tools::McpToolSearchTool));
+                tools_map
+                    .entry("mcpCall".to_owned())
+                    .or_insert_with(|| Arc::new(cowork_tools::McpCallTool));
+            } else if !mcp_enabled && !use_harness_tool_search && !use_harness_code_mode {
+                tools_map.remove("toolSearch");
+                tools_map.remove("mcpCall");
+            }
+
             if (effective_tool_calling.deferred_tool_search || effective_tool_calling.code_mode)
+                && mcp_enabled
+                && (use_native_tool_search || use_harness_tool_search || use_native_ptc)
+            {
+                tools_map.remove("mcpCall");
+            }
+
+            let mut mcp_prompt_catalog = McpPromptCatalog::default();
+            let mut mcp_errors: Vec<cowork_mcp::McpToolErrorEntry> = Vec::new();
+            let mut standard_mcp_adapters: HashMap<String, Arc<dyn cowork_tools::BuiltinTool>> =
+                HashMap::new();
+
+            if mcp_enabled
                 && let (Some(cache), Some(agent_cfg)) = (
                     &teardown.tool_ctx.mcp_tool_cache,
                     &teardown.tool_ctx.agent_config,
                 )
-                && agent_cfg.enable_mcp
             {
-                if use_native_tool_search || use_harness_tool_search || use_native_ptc {
-                    tools_map.remove("mcpCall");
-                }
-                if cowork_tools::mcp_access_enabled(teardown.tool_ctx) {
-                    let agent_cfg_cloned = Arc::clone(agent_cfg);
-                    let env_cloned = teardown.tool_ctx.env.clone();
-                    let read_only_role = teardown.tool_ctx.read_only_role;
-                    let allowed_servers = teardown.tool_ctx.allowed_mcp_servers.clone();
-                    let existing_keys: BTreeSet<String> = catalog_tools.keys().cloned().collect();
-                    if let Ok(mcp_adapters) = cache
-                        .with_tools(
-                            &agent_cfg_cloned,
-                            &env_cloned,
-                            &teardown.tool_ctx.session_id,
-                            move |loaded, _| {
-                                let mut out: Vec<Arc<dyn cowork_tools::BuiltinTool>> = Vec::new();
-                                for t in loaded {
-                                    if !cowork_tools::mcp_server_allowed(
-                                        read_only_role,
-                                        allowed_servers.as_ref(),
-                                        &t.server_name,
-                                    ) {
-                                        continue;
+                let agent_cfg_cloned = Arc::clone(agent_cfg);
+                let env_cloned = teardown.tool_ctx.env.clone();
+                let read_only_role = teardown.tool_ctx.read_only_role;
+                let allowed_servers = teardown.tool_ctx.allowed_mcp_servers.clone();
+                let load_fut = cache.with_tools_and_servers(
+                    &agent_cfg_cloned,
+                    &env_cloned,
+                    &teardown.tool_ctx.session_id,
+                    move |loaded, servers, errors| {
+                        let mut server_map: std::collections::BTreeMap<String, McpPromptServer> =
+                            std::collections::BTreeMap::new();
+                        for meta in servers {
+                            if !cowork_tools::mcp_server_allowed(
+                                read_only_role,
+                                allowed_servers.as_ref(),
+                                &meta.server_name,
+                            ) {
+                                continue;
+                            }
+                            let title = meta
+                                .server_info
+                                .get("title")
+                                .or_else(|| meta.server_info.get("name"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned);
+                            server_map.insert(
+                                meta.server_name.clone(),
+                                McpPromptServer {
+                                    name: meta.server_name.clone(),
+                                    title,
+                                    instructions: meta.instructions.clone(),
+                                    tools: Vec::new(),
+                                },
+                            );
+                        }
+
+                        let mut adapters: Vec<Arc<dyn cowork_tools::BuiltinTool>> = Vec::new();
+                        for t in loaded {
+                            if !cowork_tools::mcp_server_allowed(
+                                read_only_role,
+                                allowed_servers.as_ref(),
+                                &t.server_name,
+                            ) {
+                                continue;
+                            }
+                            let entry =
+                                server_map.entry(t.server_name.clone()).or_insert_with(|| {
+                                    McpPromptServer {
+                                        name: t.server_name.clone(),
+                                        title: None,
+                                        instructions: t.invoker.server_instructions(),
+                                        tools: Vec::new(),
                                     }
-                                    if !existing_keys.contains(&t.qualified_name) {
-                                        out.push(
-                                            cowork_tools::LoadedMcpBuiltinToolAdapter::into_builtin(
-                                                t.clone(),
-                                            ),
-                                        );
-                                    }
+                                });
+                            if entry.instructions.is_none() {
+                                entry.instructions = t.invoker.server_instructions();
+                            }
+                            entry.tools.push(McpPromptTool {
+                                qualified_name: t.qualified_name.clone(),
+                                raw_name: t.raw_tool_name.clone(),
+                                description: t.description.clone(),
+                            });
+                            adapters.push(cowork_tools::LoadedMcpBuiltinToolAdapter::into_builtin(
+                                t.clone(),
+                            ));
+                        }
+
+                        let filtered_errors: Vec<cowork_mcp::McpToolErrorEntry> = errors
+                            .iter()
+                            .filter(|e| {
+                                cowork_tools::mcp_server_allowed(
+                                    read_only_role,
+                                    allowed_servers.as_ref(),
+                                    &e.server,
+                                )
+                            })
+                            .cloned()
+                            .collect();
+                        let prompt_servers: Vec<McpPromptServer> =
+                            server_map.into_values().collect();
+                        Box::pin(async move { (adapters, prompt_servers, filtered_errors) })
+                    },
+                );
+
+                let cancelled = self.cancel_token.is_cancelled() || *self.cancel_rx.borrow();
+                let load_outcome = if cancelled {
+                    None
+                } else {
+                    let mut rx = self.cancel_rx.clone();
+                    tokio::select! {
+                        res = load_fut => Some(res),
+                        _ = self.cancel_token.cancelled() => None,
+                        _ = async {
+                            while rx.changed().await.is_ok() {
+                                if *rx.borrow() {
+                                    break;
                                 }
-                                Box::pin(async move { out })
-                            },
-                        )
-                        .await
-                    {
+                            }
+                        } => None,
+                    }
+                };
+
+                match load_outcome {
+                    Some(Ok((mcp_adapters, prompt_servers, filtered_errors))) => {
+                        let existing_keys: BTreeSet<String> =
+                            catalog_tools.keys().cloned().collect();
+                        mcp_prompt_catalog.servers = prompt_servers;
+                        mcp_prompt_catalog.errors = filtered_errors
+                            .iter()
+                            .map(|e| (e.server.clone(), e.error.clone()))
+                            .collect();
+                        mcp_errors = filtered_errors;
                         for adapter in mcp_adapters {
                             let name = adapter.name().to_owned();
-                            catalog_tools.insert(name.clone(), Arc::clone(&adapter));
-                            if use_native_tool_search || use_harness_tool_search || use_native_ptc {
-                                tools_map.insert(name, adapter);
+                            if !existing_keys.contains(&name) {
+                                if effective_tool_calling.deferred_tool_search
+                                    || effective_tool_calling.code_mode
+                                {
+                                    catalog_tools.insert(name.clone(), Arc::clone(&adapter));
+                                    if use_native_tool_search
+                                        || use_harness_tool_search
+                                        || use_native_ptc
+                                    {
+                                        tools_map.insert(name, adapter);
+                                    }
+                                } else {
+                                    standard_mcp_adapters.insert(name, adapter);
+                                }
                             }
                         }
                     }
+                    Some(Err(err)) => {
+                        mcp_prompt_catalog.load_error = Some(err.clone());
+                        mcp_errors.push(cowork_mcp::McpToolErrorEntry {
+                            server: "mcp".to_owned(),
+                            error: err,
+                        });
+                    }
+                    None => {}
                 }
             }
-            let deferred_catalog = DeferredToolCatalog::new(catalog_tools);
+            let deferred_catalog =
+                DeferredToolCatalog::new(catalog_tools).with_mcp_errors(mcp_errors);
             if use_harness_code_mode {
                 let activated_for_cm =
                     use_harness_tool_search.then(|| Arc::clone(&shared_activated));
@@ -556,9 +700,29 @@ impl TurnStepRunner {
                 deferred_catalog,
                 use_harness_tool_search,
                 use_native_tool_search,
+                use_harness_code_mode,
+                use_native_ptc,
                 native_plan,
+                standard_mcp_adapters,
+                mcp_prompt_catalog,
             )
         };
+
+        let mcp_prompt_mode = if use_harness_code_mode && use_harness_tool_search {
+            McpPromptMode::CodeModeDeferred
+        } else if use_harness_code_mode {
+            McpPromptMode::CodeModeOnly
+        } else if use_harness_tool_search {
+            McpPromptMode::HarnessDeferred
+        } else if use_native_tool_search {
+            McpPromptMode::NativeDeferred
+        } else {
+            McpPromptMode::StandardProxy
+        };
+        let effective_system_prompt =
+            render_mcp_prompt_section(&mcp_prompt_catalog, mcp_prompt_mode)
+                .map(|section| insert_mcp_prompt_section(&self.cfg.system_prompt, &section))
+                .unwrap_or_else(|| self.cfg.system_prompt.clone());
 
         let mut step_provider_options = self.cfg.provider_options.clone();
         if self.tools_disabled {
@@ -634,31 +798,32 @@ impl TurnStepRunner {
         // used up its step budget.
         let mut steps_exhausted = false;
         // Precompute static tool definitions once per turn; only harness `toolSearch` mutates them.
-        let static_step_tools: Option<(Vec<ToolDefinition>, Vec<String>)> = if self.tools_disabled {
-            Some((Vec::new(), Vec::new()))
-        } else if !use_harness_tool_search {
-            let defs: Vec<ToolDefinition> = if use_native_tool_search {
-                let deferred_set: HashSet<&str> = native_plan
-                    .deferred_tool_names
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
-                let mut defs: Vec<ToolDefinition> =
-                    tools_map.values().map(|t| t.definition()).collect();
-                defs.sort_by(|a, b| {
-                    let a_def = deferred_set.contains(a.name.as_str());
-                    let b_def = deferred_set.contains(b.name.as_str());
-                    a_def.cmp(&b_def).then_with(|| a.name.cmp(&b.name))
-                });
-                defs
+        let mut static_step_tools: Option<(Vec<ToolDefinition>, Vec<String>)> =
+            if self.tools_disabled {
+                Some((Vec::new(), Vec::new()))
+            } else if !use_harness_tool_search {
+                let defs: Vec<ToolDefinition> = if use_native_tool_search {
+                    let deferred_set: HashSet<&str> = native_plan
+                        .deferred_tool_names
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    let mut defs: Vec<ToolDefinition> =
+                        tools_map.values().map(|t| t.definition()).collect();
+                    defs.sort_by(|a, b| {
+                        let a_def = deferred_set.contains(a.name.as_str());
+                        let b_def = deferred_set.contains(b.name.as_str());
+                        a_def.cmp(&b_def).then_with(|| a.name.cmp(&b.name))
+                    });
+                    defs
+                } else {
+                    tools_map.values().map(|t| t.definition()).collect()
+                };
+                let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+                Some((defs, names))
             } else {
-                tools_map.values().map(|t| t.definition()).collect()
+                None
             };
-            let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
-            Some((defs, names))
-        } else {
-            None
-        };
         let mut cached_deferred_tools: Option<(usize, Vec<ToolDefinition>, Vec<String>)> = None;
 
         'step_loop: for step_index in 0..max_steps {
@@ -795,7 +960,7 @@ impl TurnStepRunner {
                 base_url: self.cfg.base_url.clone(),
                 api_key: self.cfg.api_key.clone(),
                 extra_headers: self.cfg.extra_headers.clone(),
-                system_prompt: self.cfg.system_prompt.clone(),
+                system_prompt: effective_system_prompt.clone(),
                 messages: history.clone(),
                 tools: step_tool_defs,
                 authorized_tool_names: Some(auth_names),
@@ -888,7 +1053,7 @@ impl TurnStepRunner {
                     provider: self.cfg.provider,
                     model_id: &self.cfg.model_id,
                     duration_ms: step_started.elapsed().as_millis() as u64,
-                    system_prompt: &self.cfg.system_prompt,
+                    system_prompt: &effective_system_prompt,
                     messages: &history,
                     outcome,
                 });
@@ -1084,7 +1249,7 @@ impl TurnStepRunner {
                         compute_continuation_fingerprint(&ContinuationFingerprintInput {
                             provider: self.cfg.provider.as_str(),
                             model_id: &self.cfg.model_id,
-                            system_prompt: &self.cfg.system_prompt,
+                            system_prompt: &effective_system_prompt,
                             tools: &tools,
                             authorized_tool_names: Some(req_auth_for_fp.as_slice()),
                             canonical_prefix: &history,
@@ -1217,8 +1382,34 @@ impl TurnStepRunner {
                     )
                     .await;
 
+                    let promote_standard_mcp = !use_harness_tool_search
+                        && !use_native_tool_search
+                        && !use_harness_code_mode
+                        && !use_native_ptc
+                        && !standard_mcp_adapters.is_empty();
                     for (offset, b_res) in batch_results.into_iter().enumerate() {
                         let call_idx = batch_start + offset;
+                        if promote_standard_mcp
+                            && b_res.tool_name == "toolSearch"
+                            && let Ok(ref out) = b_res.output
+                            && let Some(items) =
+                                out.to_json_value().get("tools").and_then(Value::as_array)
+                        {
+                            for item in items {
+                                let Some(name) = item.get("name").and_then(Value::as_str) else {
+                                    continue;
+                                };
+                                if !tools_map.contains_key(name)
+                                    && let Some(adapter) = standard_mcp_adapters.get(name)
+                                {
+                                    tools_map.insert(name.to_owned(), Arc::clone(adapter));
+                                    if let Some((defs, names)) = static_step_tools.as_mut() {
+                                        defs.push(adapter.definition());
+                                        names.push(name.to_owned());
+                                    }
+                                }
+                            }
+                        }
                         // `mcpCall` runs the MCP tool its arguments name; overflow handling
                         // needs that occurrence's own name, even if call_ids collide.
                         let inner_name = tool_calls.get(call_idx).and_then(|call| {

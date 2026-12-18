@@ -62,15 +62,29 @@ impl ToolCallingStrategy {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_tool_calling_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallingConfig {
-    #[serde(default)]
+    #[serde(default = "default_tool_calling_enabled")]
     pub code_mode: bool,
-    #[serde(default)]
+    #[serde(default = "default_tool_calling_enabled")]
     pub deferred_tool_search: bool,
     #[serde(default)]
     pub strategy: ToolCallingStrategy,
+}
+
+impl Default for ToolCallingConfig {
+    fn default() -> Self {
+        Self {
+            code_mode: true,
+            deferred_tool_search: true,
+            strategy: ToolCallingStrategy::Auto,
+        }
+    }
 }
 
 impl ToolCallingConfig {
@@ -744,14 +758,14 @@ pub fn load_config(options: LoadConfigOptions) -> Result<AgentConfig> {
             .or_else(|| resolve_tier_tool_bool(&project_config, "codeMode"))
             .or_else(|| resolve_tier_tool_bool(&user_config, "codeMode"))
             .or_else(|| resolve_tier_tool_bool(&built_in_defaults, "codeMode"))
-            .unwrap_or(false),
+            .unwrap_or(true),
         deferred_tool_search: as_bool_like_str(
             env.get("COWORK_DEFERRED_TOOL_SEARCH").map(String::as_str),
         )
         .or_else(|| resolve_tier_tool_bool(&project_config, "deferredToolSearch"))
         .or_else(|| resolve_tier_tool_bool(&user_config, "deferredToolSearch"))
         .or_else(|| resolve_tier_tool_bool(&built_in_defaults, "deferredToolSearch"))
-        .unwrap_or(false),
+        .unwrap_or(true),
         strategy: env
             .get("COWORK_TOOL_CALLING_STRATEGY")
             .and_then(|s| ToolCallingStrategy::parse(s))

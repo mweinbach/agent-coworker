@@ -1724,12 +1724,163 @@ struct GooglePayloadOptions {
     leading_delta: Option<GoogleSystemInputDelta>,
 }
 
+const ALL_JSON_SCHEMA_TYPES: [&str; 6] = ["string", "number", "boolean", "object", "array", "null"];
+
+const GOOGLE_SCHEMA_MAP_KEYS: [&str; 5] = [
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "patternProperties",
+    "properties",
+];
+
+fn sanitize_google_schema_node(node: &Value) -> Value {
+    match node {
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_google_schema_node).collect()),
+        Value::Bool(true) => json!({}),
+        Value::Bool(false) => json!({ "not": {} }),
+        Value::Object(obj) => {
+            let mut out = Map::new();
+            let mut one_of_variants: Option<Vec<Value>> = None;
+            let mut type_array: Option<Vec<String>> = None;
+
+            for (k, v) in obj {
+                if GOOGLE_SCHEMA_MAP_KEYS.contains(&k.as_str())
+                    && let Value::Object(entries) = v
+                {
+                    let mut clean = Map::new();
+                    for (entry_name, entry_schema) in entries {
+                        clean.insert(
+                            entry_name.clone(),
+                            sanitize_google_schema_node(entry_schema),
+                        );
+                    }
+                    out.insert(k.clone(), Value::Object(clean));
+                    continue;
+                }
+                match k.as_str() {
+                    "type" if v.is_array() => {
+                        if let Some(arr) = v.as_array() {
+                            let mut names: Vec<String> = arr
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .collect();
+                            names.sort();
+                            names.dedup();
+                            type_array = Some(names);
+                        }
+                    }
+                    "oneOf" => {
+                        if let Value::Array(arr) = v {
+                            one_of_variants =
+                                Some(arr.iter().map(sanitize_google_schema_node).collect());
+                        }
+                    }
+                    "const" => {
+                        out.insert("enum".to_string(), Value::Array(vec![v.clone()]));
+                    }
+                    "enum" | "default" | "examples" | "required" => {
+                        out.insert(k.clone(), v.clone());
+                    }
+                    "additionalProperties" if v.is_boolean() => {
+                        out.insert(k.clone(), v.clone());
+                    }
+                    "not" if v.is_boolean() => {
+                        out.insert(k.clone(), v.clone());
+                    }
+                    _ => {
+                        out.insert(k.clone(), sanitize_google_schema_node(v));
+                    }
+                }
+            }
+
+            if let Some(mut variants) = one_of_variants {
+                match out.remove("anyOf") {
+                    Some(Value::Array(mut existing)) => {
+                        existing.append(&mut variants);
+                        out.insert("anyOf".to_string(), Value::Array(existing));
+                    }
+                    _ => {
+                        out.insert("anyOf".to_string(), Value::Array(variants));
+                    }
+                }
+            }
+
+            if let Some(types) = type_array {
+                let covers_all = ALL_JSON_SCHEMA_TYPES
+                    .iter()
+                    .all(|t| types.iter().any(|candidate| candidate == t));
+                if types.len() == 1 {
+                    out.insert("type".to_string(), Value::String(types[0].clone()));
+                } else if !covers_all && !types.is_empty() {
+                    // Gemini function declarations reject multi-type arrays like `["string","null"]`.
+                    // Split into `anyOf` branches while keeping shared metadata (`description`, `title`, `default`).
+                    let mut branches: Vec<Value> = types
+                        .into_iter()
+                        .map(|ty| {
+                            let mut branch = Map::new();
+                            branch.insert("type".to_string(), Value::String(ty.clone()));
+                            if ty == "array" {
+                                if let Some(items) = out.get("items").cloned() {
+                                    branch.insert("items".to_string(), items);
+                                }
+                            } else if ty == "object" {
+                                if let Some(props) = out.get("properties").cloned() {
+                                    branch.insert("properties".to_string(), props);
+                                }
+                                if let Some(req) = out.get("required").cloned() {
+                                    branch.insert("required".to_string(), req);
+                                }
+                                if let Some(ap) = out.get("additionalProperties").cloned() {
+                                    branch.insert("additionalProperties".to_string(), ap);
+                                }
+                            }
+                            Value::Object(branch)
+                        })
+                        .collect();
+                    out.remove("items");
+                    out.remove("properties");
+                    out.remove("required");
+                    out.remove("additionalProperties");
+                    match out.remove("anyOf") {
+                        Some(Value::Array(mut existing)) => {
+                            existing.append(&mut branches);
+                            out.insert("anyOf".to_string(), Value::Array(existing));
+                        }
+                        _ => {
+                            out.insert("anyOf".to_string(), Value::Array(branches));
+                        }
+                    }
+                }
+                // When all 6 JSON types are listed (e.g. `normalize_mcp_json_schema`'s any-value
+                // union), omitting `type` yields an unconstrained JSON value with description intact.
+            }
+
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn sanitize_google_tool_schema(schema: &Value) -> Value {
+    let normalized = crate::chat_completions::schema_sanitizer::normalize_tool_json_schema(schema);
+    let mut sanitized = sanitize_google_schema_node(&normalized);
+    if let Some(obj) = sanitized.as_object_mut() {
+        obj.entry("type".to_string())
+            .or_insert_with(|| Value::String("object".to_string()));
+    } else {
+        sanitized = json!({ "type": "object", "properties": {} });
+    }
+    sanitized
+}
+
 fn function_tool_to_wire(tool: &ToolDefinition) -> Value {
     json!({
         "type": "function",
         "name": tool.name,
         "description": tool.description,
-        "parameters": tool.parameters,
+        "parameters": sanitize_google_tool_schema(&tool.parameters),
     })
 }
 
@@ -5588,12 +5739,12 @@ mod interactions_wire_tests {
         assert!(!is_invalid_google_continuation_error(&http_error(
             404,
             None,
-            "HTTP 404: Model 'gemini-4-cobalt-m-eap' not found. Did you mean 'gemini-4-carbon'?"
+            "HTTP 404: Model 'gemini-4-example-a-eap' not found. Did you mean 'gemini-4-carbon'?"
         )));
         assert!(!is_invalid_google_continuation_error(&http_error(
             404,
             Some("not_found"),
-            "HTTP 404: Model 'gemini-4-cobalt-m-eap' not found. Please verify the model name."
+            "HTTP 404: Model 'gemini-4-example-a-eap' not found. Please verify the model name."
         )));
         assert!(!is_invalid_google_continuation_error(&http_error(
             400,
@@ -5671,7 +5822,7 @@ mod interactions_wire_tests {
     }
 
     #[tokio::test]
-    async fn probed_helium_preserves_xhigh_and_runtime_rejection_strips_level() {
+    async fn probed_example_b_preserves_xhigh_and_runtime_rejection_strips_level() {
         use axum::extract::Path as AxumPath;
         use axum::http::StatusCode;
         use axum::routing::{get, post};
@@ -5727,7 +5878,7 @@ mod interactions_wire_tests {
             &client,
             Some(&base_url),
             "test-key",
-            "gemini-4-helium-eap",
+            "gemini-4-example-b-eap",
             std::time::Duration::from_secs(3),
             false,
         )
@@ -5737,14 +5888,18 @@ mod interactions_wire_tests {
             crate::google_reasoning::GoogleReasoningProbeOutcome::Updated
         );
         assert_eq!(
-            normalize_google_thinking_level(Some(&base_url), "gemini-4-helium-eap", Some("xhigh"))
-                .as_deref(),
+            normalize_google_thinking_level(
+                Some(&base_url),
+                "gemini-4-example-b-eap",
+                Some("xhigh")
+            )
+            .as_deref(),
             Some("xhigh")
         );
         assert_eq!(
             normalize_google_thinking_level(
                 Some(&base_url),
-                "gemini-4-helium-eap",
+                "gemini-4-example-b-eap",
                 Some("minimal")
             ),
             None
@@ -5753,7 +5908,7 @@ mod interactions_wire_tests {
         // Simulate a live HTTP 400 rejection for `xhigh`.
         maybe_record_rejected_thinking_level(
             &base_url,
-            "gemini-4-helium-eap",
+            "gemini-4-example-b-eap",
             Some("xhigh"),
             &ProviderTransportError::http(
                 400,
@@ -5762,8 +5917,12 @@ mod interactions_wire_tests {
             ),
         );
         assert_eq!(
-            normalize_google_thinking_level(Some(&base_url), "gemini-4-helium-eap", Some("xhigh"))
-                .as_deref(),
+            normalize_google_thinking_level(
+                Some(&base_url),
+                "gemini-4-example-b-eap",
+                Some("xhigh")
+            )
+            .as_deref(),
             Some("high")
         );
         srv.abort();
@@ -5965,7 +6124,7 @@ mod interactions_wire_tests {
             "gemini-4-hydrogen",
             "gemini-4-argon",
             "gemini-4-argon-cyber-preview",
-            "gemini-4-cobalt-m-eap",
+            "gemini-4-example-a-eap",
             "models/gemini-4-neon",
             "gemini-4.5-pro",
             "gemini-5-pro",
@@ -6354,5 +6513,52 @@ mod interactions_wire_tests {
         );
         assert!(!is_google_system_input_unsupported_error(&missing_model));
         assert!(!is_google_system_input_request_error(&missing_model, true));
+    }
+
+    #[test]
+    fn sanitize_google_tool_schema_normalizes_multitype_const_oneof_and_preserves_literals() {
+        let raw = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "anyInput": {
+                    "description": "Arbitrary JSON value",
+                    "type": ["string", "number", "boolean", "object", "array", "null"]
+                },
+                "maybeName": {
+                    "type": ["string", "null"],
+                    "description": "Optional name"
+                },
+                "kind": { "const": "accept" },
+                "flag": { "enum": [true, false], "default": false },
+                "choice": { "oneOf": [{ "type": "string" }, { "type": "integer" }] },
+                "type": { "type": "string" }
+            },
+            "required": ["anyInput"]
+        });
+        let sanitized = sanitize_google_tool_schema(&raw);
+        assert!(sanitized.get("$schema").is_none());
+        assert_eq!(sanitized["type"], "object");
+        assert!(sanitized["properties"]["anyInput"].get("type").is_none());
+        assert_eq!(
+            sanitized["properties"]["anyInput"]["description"],
+            "Arbitrary JSON value"
+        );
+        assert_eq!(
+            sanitized["properties"]["maybeName"]["anyOf"],
+            json!([{ "type": "null" }, { "type": "string" }])
+        );
+        assert_eq!(sanitized["properties"]["kind"]["enum"], json!(["accept"]));
+        assert_eq!(
+            sanitized["properties"]["flag"]["enum"],
+            json!([true, false])
+        );
+        assert_eq!(sanitized["properties"]["flag"]["default"], json!(false));
+        assert!(sanitized["properties"]["choice"].get("oneOf").is_none());
+        assert_eq!(
+            sanitized["properties"]["choice"]["anyOf"],
+            json!([{ "type": "string" }, { "type": "integer" }])
+        );
+        assert_eq!(sanitized["properties"]["type"]["type"], "string");
     }
 }

@@ -1402,7 +1402,7 @@ mod tests {
             "gemini-pro-latest",
             "gemini-flash-latest",
             "gemini-flash-lite-latest",
-            "gemini-4-helium-eap",
+            "gemini-4-example-b-eap",
             "gemini-5-alpha",
             "gemini-unlisted-flash-preview",
             "gemini-unlisted-model",
@@ -1542,12 +1542,12 @@ mod tests {
         }
 
         // Unlisted Gemini 4 EAP falls back to low/medium/high default high and needs probing.
-        let helium =
-            resolve_google_model_reasoning(Some(&paths), None, "gemini-4-helium-eap", None);
-        assert_eq!(helium.source, GoogleReasoningSource::Fallback);
-        assert!(helium.needs_probe());
+        let example_b =
+            resolve_google_model_reasoning(Some(&paths), None, "gemini-4-example-b-eap", None);
+        assert_eq!(example_b.source, GoogleReasoningSource::Fallback);
+        assert!(example_b.needs_probe());
         assert_eq!(
-            helium.reasoning,
+            example_b.reasoning,
             Some(ProviderCatalogReasoning {
                 default_effort: "high".into(),
                 available_efforts: vec!["low".into(), "medium".into(), "high".into()],
@@ -1665,9 +1665,9 @@ mod tests {
     ) -> impl IntoResponse {
         st.get_hits.fetch_add(1, Ordering::SeqCst);
         match model.as_str() {
-            "gemini-4-helium-eap" => (
+            "gemini-4-example-b-eap" => (
                 StatusCode::OK,
-                Json(json!({ "name": "models/gemini-4-helium-eap", "thinking": true })),
+                Json(json!({ "name": "models/gemini-4-example-b-eap", "thinking": true })),
             ),
             "gemini-4-nothink-eap" => (
                 StatusCode::OK,
@@ -1680,7 +1680,7 @@ mod tests {
                     "supportedThinkingLevels": ["low", "medium", "xhigh"]
                 })),
             ),
-            "gemini-4-cobalt-m-eap" => (
+            "gemini-4-example-a-eap" => (
                 StatusCode::NOT_FOUND,
                 Json(json!({ "error": { "code": 404, "message": "Model not found" } })),
             ),
@@ -1709,7 +1709,7 @@ mod tests {
             .as_str()
             .unwrap_or_default();
         match (model, level) {
-            ("gemini-4-helium-eap", "minimal") => (
+            ("gemini-4-example-b-eap", "minimal") => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
                     "error": {
@@ -1719,7 +1719,7 @@ mod tests {
                     }
                 })),
             ),
-            ("gemini-4-helium-eap", _) => (
+            ("gemini-4-example-b-eap", _) => (
                 StatusCode::OK,
                 Json(json!({ "id": "int_1", "status": "incomplete" })),
             ),
@@ -1755,19 +1755,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_probe_caches_helium_handles_hints_404_and_inconclusive() {
+    async fn live_probe_caches_example_b_handles_hints_404_and_inconclusive() {
         let (_tmp, paths) = isolated_paths();
         let (base_url, st, srv) = start_mock_google().await;
         let client = crate::sse::build_http_client().unwrap();
         let timeout = Duration::from_secs(3);
 
-        // 1. gemini-4-helium-eap: probes all 5 levels, caches low/medium/high/xhigh, persists to disk.
+        // 1. gemini-4-example-b-eap: probes all 5 levels, caches low/medium/high/xhigh, persists to disk.
         let outcome = probe_google_model_reasoning_efforts(
             &paths,
             &client,
             Some(&base_url),
             "test-key",
-            "gemini-4-helium-eap",
+            "gemini-4-example-b-eap",
             timeout,
             false,
         )
@@ -1779,7 +1779,7 @@ mod tests {
         let resolved = resolve_google_model_reasoning(
             Some(&paths),
             Some(&base_url),
-            "gemini-4-helium-eap",
+            "gemini-4-example-b-eap",
             None,
         );
         assert_eq!(resolved.source, GoogleReasoningSource::Probe);
@@ -1797,7 +1797,7 @@ mod tests {
             })
         );
         assert_eq!(
-            google_thinking_levels_for_model(Some(&base_url), "gemini-4-helium-eap"),
+            google_thinking_levels_for_model(Some(&base_url), "gemini-4-example-b-eap"),
             vec!["low", "medium", "high", "xhigh"]
         );
 
@@ -1817,7 +1817,7 @@ mod tests {
             &client,
             Some(&base_url),
             "test-key",
-            "gemini-4-helium-eap",
+            "gemini-4-example-b-eap",
             timeout,
             false,
         )
@@ -1827,16 +1827,16 @@ mod tests {
         assert_eq!(st.post_hits.load(Ordering::SeqCst), 5);
 
         // Runtime rejection strips the rejected level from both global and root caches.
-        record_rejected_google_thinking_level(Some(&base_url), "gemini-4-helium-eap", "xhigh");
+        record_rejected_google_thinking_level(Some(&base_url), "gemini-4-example-b-eap", "xhigh");
         assert_eq!(
-            google_thinking_levels_for_model(Some(&base_url), "gemini-4-helium-eap"),
+            google_thinking_levels_for_model(Some(&base_url), "gemini-4-example-b-eap"),
             vec!["low", "medium", "high"]
         );
         assert_eq!(
             resolve_google_model_reasoning(
                 Some(&paths),
                 Some(&base_url),
-                "gemini-4-helium-eap",
+                "gemini-4-example-b-eap",
                 None
             )
             .reasoning
@@ -1887,26 +1887,29 @@ mod tests {
         );
 
         // 4. 404 aborts after 1 GET and caches Unavailable (no re-probe needed).
-        let cobalt_out = probe_google_model_reasoning_efforts(
+        let example_a_out = probe_google_model_reasoning_efforts(
             &paths,
             &client,
             Some(&base_url),
             "test-key",
-            "gemini-4-cobalt-m-eap",
+            "gemini-4-example-a-eap",
             timeout,
             false,
         )
         .await;
-        assert_eq!(cobalt_out, GoogleReasoningProbeOutcome::Updated);
+        assert_eq!(example_a_out, GoogleReasoningProbeOutcome::Updated);
         assert_eq!(st.post_hits.load(Ordering::SeqCst), posts_before);
-        let cobalt_res = resolve_google_model_reasoning(
+        let example_a_res = resolve_google_model_reasoning(
             Some(&paths),
             Some(&base_url),
-            "gemini-4-cobalt-m-eap",
+            "gemini-4-example-a-eap",
             None,
         );
-        assert_eq!(cobalt_res.source, GoogleReasoningSource::ProbeUnavailable);
-        assert!(!cobalt_res.needs_probe());
+        assert_eq!(
+            example_a_res.source,
+            GoogleReasoningSource::ProbeUnavailable
+        );
+        assert!(!example_a_res.needs_probe());
 
         // 5. Unrelated 400 returns Inconclusive and does NOT cache.
         let bad_out = probe_google_model_reasoning_efforts(

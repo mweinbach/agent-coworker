@@ -503,6 +503,11 @@ async fn turn_step_runner_drives_multi_step_tools_mid_turn_steer_deferred_search
         tool_retry_lineage: true,
         initial_user_message: None,
         model_max_retries: None,
+    })
+    .with_tool_calling(cowork_config::ToolCallingConfig {
+        code_mode: false,
+        deferred_tool_search: true,
+        ..Default::default()
     });
 
     let initial_messages = vec![CanonicalMessage {

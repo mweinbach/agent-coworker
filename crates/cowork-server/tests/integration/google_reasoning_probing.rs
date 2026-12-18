@@ -59,7 +59,7 @@ async fn mock_post_interactions(
         .lock()
         .unwrap()
         .push((model.clone(), level.clone()));
-    if model == "gemini-4-helium-eap" && level == "minimal" {
+    if model == "gemini-4-example-b-eap" && level == "minimal" {
         (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -249,9 +249,9 @@ async fn catalog_read_probes_only_enabled_fallback_google_models_and_broadcasts_
                     runtime_overrides: None,
                 },
                 CachedModelDiscoveryModel {
-                    id: "gemini-4-helium-eap".into(),
+                    id: "gemini-4-example-b-eap".into(),
                     model: None,
-                    display_name: "Gemini 4 Helium EAP".into(),
+                    display_name: "Gemini 4 Example B EAP".into(),
                     description: None,
                     knowledge_cutoff: None,
                     supports_image_input: Some(true),
@@ -287,7 +287,7 @@ async fn catalog_read_probes_only_enabled_fallback_google_models_and_broadcasts_
         ProviderName::Google,
         &[
             ModelPreferenceUpdate {
-                id: "gemini-4-helium-eap".into(),
+                id: "gemini-4-example-b-eap".into(),
                 enabled: true,
             },
             ModelPreferenceUpdate {
@@ -360,23 +360,26 @@ async fn catalog_read_probes_only_enabled_fallback_google_models_and_broadcasts_
         }
     }
 
-    // Background probe updates `gemini-4-helium-eap` and broadcasts `provider_catalog`.
-    let probed_helium =
-        wait_for_catalog_broadcast(&mut ws, &mut buffered, "gemini-4-helium-eap").await;
-    assert_eq!(probed_helium["reasoning"]["defaultEffort"], json!("high"));
+    // Background probe updates `gemini-4-example-b-eap` and broadcasts `provider_catalog`.
+    let probed_example_b =
+        wait_for_catalog_broadcast(&mut ws, &mut buffered, "gemini-4-example-b-eap").await;
     assert_eq!(
-        probed_helium["reasoning"]["availableEfforts"],
+        probed_example_b["reasoning"]["defaultEffort"],
+        json!("high")
+    );
+    assert_eq!(
+        probed_example_b["reasoning"]["availableEfforts"],
         json!(["low", "medium", "high", "xhigh"])
     );
     assert_eq!(
-        probed_helium["runtimeOptions"]["reasoningSource"],
+        probed_example_b["runtimeOptions"]["reasoningSource"],
         json!("probe")
     );
 
     // Only the enabled fallback model was probed — never disabled or models.dev entries.
     {
         let gets = mock_state.probed_get_models.lock().unwrap();
-        assert_eq!(gets.as_slice(), &["gemini-4-helium-eap".to_owned()]);
+        assert_eq!(gets.as_slice(), &["gemini-4-example-b-eap".to_owned()]);
     }
     assert!(
         cowork_home.join(GOOGLE_REASONING_CACHE_REL_PATH).is_file(),
@@ -389,7 +392,7 @@ async fn catalog_read_probes_only_enabled_fallback_google_models_and_broadcasts_
         &mut buffered,
         "caps",
         "cowork/provider/capabilities/check",
-        json!({ "cwd": cwd, "provider": "google", "model": "gemini-4-helium-eap" }),
+        json!({ "cwd": cwd, "provider": "google", "model": "gemini-4-example-b-eap" }),
     )
     .await;
     assert!(

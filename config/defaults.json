@@ -7,8 +7,8 @@
   },
   "userName": "",
   "toolCalling": {
-    "codeMode": false,
-    "deferredToolSearch": false,
+    "codeMode": true,
+    "deferredToolSearch": true,
     "strategy": "auto"
   },
   "knowledgeCutoff": "End of May 2025",

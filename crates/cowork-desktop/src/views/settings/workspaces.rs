@@ -38,8 +38,8 @@ pub struct WorkspaceToolCalling {
 impl Default for WorkspaceToolCalling {
     fn default() -> Self {
         Self {
-            deferred_tool_search: false,
-            code_mode: false,
+            deferred_tool_search: true,
+            code_mode: true,
             strategy: "auto".to_string(),
         }
     }
@@ -75,11 +75,8 @@ pub fn resolve_workspace_tool_calling(
         deferred_tool_search: obj
             .get("deferredToolSearch")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
-        code_mode: obj
-            .get("codeMode")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .unwrap_or(true),
+        code_mode: obj.get("codeMode").and_then(Value::as_bool).unwrap_or(true),
         strategy: strategy.to_string(),
     }
 }

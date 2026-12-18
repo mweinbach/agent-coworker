@@ -14,6 +14,7 @@ use cowork_config::{
     read_model_preferences_store, resolve_lmstudio_discovery_endpoint, write_model_discovery_cache,
 };
 pub use cowork_config::{ProviderAuthMethod, ProviderAuthMethodField};
+use futures_util::future::join_all;
 use regex::Regex;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
@@ -343,27 +344,37 @@ fn is_google_eap_or_confidential_model(
 }
 
 /// Sort rank for Google models:
-/// 0. Curated overlays (`config/models/google/*.json`), default first
-/// 1. Non-deprecated models.dev entries, newest release date first
-/// 2. Other non-EAP, non-confidential discovered models
-/// 3. EAP / `[Confidential]` models
+/// 0. Known models with a `release_date` (curated or models.dev-only), newest date first;
+///    ties prefer curated overlays (`!catalog_only`), then `is_default`.
+/// 1. Known models without a `release_date` (curated before catalog-only, `is_default` first).
+/// 2. Other non-EAP, non-confidential discovered models.
+/// 3. EAP / `[Confidential]` models.
 fn google_model_rank<'a>(
     id: &str,
     display_name: &str,
     description: Option<&str>,
     supported_by_id: &'a HashMap<String, SupportedModel>,
-) -> (u8, bool, std::cmp::Reverse<&'a str>) {
+) -> (u8, std::cmp::Reverse<&'a str>, bool, bool) {
     if let Some(sup) = supported_by_id.get(id) {
-        if !sup.origin.catalog_only {
-            return (0, !sup.is_default, std::cmp::Reverse(""));
+        if let Some(release) = sup.origin.release_date.as_deref().filter(|s| !s.is_empty()) {
+            return (
+                0,
+                std::cmp::Reverse(release),
+                sup.origin.catalog_only,
+                !sup.is_default,
+            );
         }
-        let release = sup.origin.release_date.as_deref().unwrap_or("");
-        return (1, false, std::cmp::Reverse(release));
+        return (
+            1,
+            std::cmp::Reverse(""),
+            sup.origin.catalog_only,
+            !sup.is_default,
+        );
     }
     if is_google_eap_or_confidential_model(id, display_name, description) {
-        (3, false, std::cmp::Reverse(""))
+        (3, std::cmp::Reverse(""), false, false)
     } else {
-        (2, false, std::cmp::Reverse(""))
+        (2, std::cmp::Reverse(""), false, false)
     }
 }
 
@@ -1637,13 +1648,19 @@ pub async fn build_provider_catalog_for_workspaces(
     let store = read_connection_store(&paths)
         .await
         .unwrap_or_else(|_| ConnectionStore::empty());
-    let logins = client_logins(opts, &paths, &store, workspace_roots, opts.refresh).await;
-    let custom_store = read_custom_model_store(&paths)
-        .await
-        .unwrap_or_else(|_| cowork_config::CustomModelStore::empty());
-    let prefs_store = read_model_preferences_store(&paths)
-        .await
-        .unwrap_or_else(|_| cowork_config::ModelPreferencesStore::empty());
+    let (logins, custom_store, prefs_store) = tokio::join!(
+        client_logins(opts, &paths, &store, workspace_roots, opts.refresh),
+        async {
+            read_custom_model_store(&paths)
+                .await
+                .unwrap_or_else(|_| cowork_config::CustomModelStore::empty())
+        },
+        async {
+            read_model_preferences_store(&paths)
+                .await
+                .unwrap_or_else(|_| cowork_config::ModelPreferencesStore::empty())
+        },
+    );
 
     let client = build_http_client().expect("rustls HTTP client");
     let timeout = Duration::from_millis(
@@ -1655,18 +1672,22 @@ pub async fn build_provider_catalog_for_workspaces(
         .get(&ProviderName::Google)
         .map(String::as_str);
 
-    let mut all = Vec::with_capacity(ProviderName::ALL.len());
-    let mut connected = Vec::new();
+    let paths = &paths;
+    let store = &store;
+    let logins = &logins;
+    let custom_store = &custom_store;
+    let prefs_store = &prefs_store;
+    let client = &client;
 
-    for provider in ProviderName::ALL {
+    let provider_results = join_all(ProviderName::ALL.into_iter().map(|provider| async move {
         let builtin_models = load_builtin_models_for(built_in_dir, provider);
         let (raw_entry, is_connected) = match provider {
             ProviderName::Lmstudio => {
-                let lm_opts = lmstudio_catalog_endpoint(opts, &store);
+                let lm_opts = lmstudio_catalog_endpoint(opts, store);
                 let scope = lm_opts.cache_scope();
-                let cached = read_model_discovery_cache(&paths, provider, Some(&scope)).await;
+                let cached = read_model_discovery_cache(paths, provider, Some(&scope)).await;
                 match discover_lmstudio_models_read_only(
-                    &client,
+                    client,
                     &lm_opts.base_url,
                     lm_opts.api_key.as_deref(),
                     timeout,
@@ -1675,7 +1696,7 @@ pub async fn build_provider_catalog_for_workspaces(
                 {
                     Ok(disc) => {
                         let _ = write_model_discovery_cache(
-                            &paths,
+                            paths,
                             provider,
                             disc.clone(),
                             Some(&scope),
@@ -1700,7 +1721,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                 &disc,
                                 Some(st.into()),
                                 msg,
-                                Some(&paths),
+                                Some(paths),
                                 google_base_url,
                             ),
                             true,
@@ -1719,7 +1740,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                         "LM Studio model discovery failed: {err_msg} Using cached model catalog from {}.",
                                         c.updated_at
                                     )),
-                                    Some(&paths),
+                                    Some(paths),
                                     google_base_url,
                                 ),
                                 false,
@@ -1744,7 +1765,7 @@ pub async fn build_provider_catalog_for_workspaces(
                 let auth_opt = {
                     let homedir = opts.homedir.clone();
                     let env = opts.env.clone();
-                    let store_c = store.clone();
+                    let store_c = (*store).clone();
                     tokio::task::spawn_blocking(move || {
                         resolve_bedrock_auth_config(&homedir, &env, Some(&store_c))
                     })
@@ -1755,7 +1776,7 @@ pub async fn build_provider_catalog_for_workspaces(
                 let is_conn = auth_opt.is_some();
                 if let Some(auth) = auth_opt {
                     let scope = compute_bedrock_auth_fingerprint(&auth);
-                    let cached = read_model_discovery_cache(&paths, provider, Some(&scope)).await;
+                    let cached = read_model_discovery_cache(paths, provider, Some(&scope)).await;
                     if let Some(c) = cached.as_ref()
                         && !opts.refresh
                         && is_model_discovery_cache_fresh(Some(c), None)
@@ -1768,7 +1789,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                 &disc,
                                 Some("ready".into()),
                                 None,
-                                Some(&paths),
+                                Some(paths),
                                 google_base_url,
                             ),
                             true,
@@ -1779,7 +1800,7 @@ pub async fn build_provider_catalog_for_workspaces(
                             .get(&ProviderName::Bedrock)
                             .map(String::as_str)
                             .filter(|u| !u.to_ascii_lowercase().contains("bedrock-runtime."));
-                        match discover_bedrock_models(&client, &auth, base_ov).await {
+                        match discover_bedrock_models(client, &auth, base_ov).await {
                             Ok(models) => {
                                 let disc = ModelDiscoveryResult {
                                     provider,
@@ -1790,7 +1811,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                     message: None,
                                 };
                                 let written = write_model_discovery_cache(
-                                    &paths,
+                                    paths,
                                     provider,
                                     disc.clone(),
                                     Some(&scope),
@@ -1812,7 +1833,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                         &final_disc,
                                         Some(st.into()),
                                         None,
-                                        Some(&paths),
+                                        Some(paths),
                                         google_base_url,
                                     ),
                                     true,
@@ -1831,7 +1852,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                                 "Amazon Bedrock model discovery failed: {} Using cached model catalog from {}.",
                                                 err.message, c.updated_at
                                             )),
-                                            Some(&paths),
+                                            Some(paths),
                                             google_base_url,
                                         ),
                                         true,
@@ -1840,7 +1861,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                     let mut fallback = static_catalog_entry(
                                         provider,
                                         &builtin_models,
-                                        Some(&paths),
+                                        Some(paths),
                                         google_base_url,
                                     );
                                     fallback.state = Some("unreachable".into());
@@ -1861,7 +1882,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                 &disc,
                                 Some("ready".into()),
                                 None,
-                                Some(&paths),
+                                Some(paths),
                                 google_base_url,
                             ),
                             true,
@@ -1870,7 +1891,7 @@ pub async fn build_provider_catalog_for_workspaces(
                         let mut static_e = static_catalog_entry(
                             provider,
                             &builtin_models,
-                            Some(&paths),
+                            Some(paths),
                             google_base_url,
                         );
                         static_e.state = Some("ready".into());
@@ -1881,7 +1902,7 @@ pub async fn build_provider_catalog_for_workspaces(
                         static_catalog_entry(
                             provider,
                             &builtin_models,
-                            Some(&paths),
+                            Some(paths),
                             google_base_url,
                         ),
                         is_conn,
@@ -1898,14 +1919,14 @@ pub async fn build_provider_catalog_for_workspaces(
                 let has_codex_override = env_non_empty(&opts.env, "COWORK_CODEX_APP_SERVER_BIN")
                     .or_else(|| env_non_empty(&opts.env, "COWORK_CODEX_APP_SERVER_COMMAND"))
                     .is_some();
-                let cached = read_model_discovery_cache(&paths, provider, None).await;
+                let cached = read_model_discovery_cache(paths, provider, None).await;
                 let cached_fresh = is_model_discovery_cache_fresh(cached.as_ref(), None);
                 let should_use_live = cached.is_some()
                     || (is_conn && opts.refresh)
                     || (has_codex_override && opts.refresh);
 
                 let entry = if !should_use_live {
-                    static_catalog_entry(provider, &builtin_models, Some(&paths), google_base_url)
+                    static_catalog_entry(provider, &builtin_models, Some(paths), google_base_url)
                 } else if !is_conn && !has_codex_override {
                     let c = cached.expect("checked cached.is_some()");
                     let disc = cache_to_discovery(&c);
@@ -1921,7 +1942,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                 c.updated_at
                             )
                         }),
-                        Some(&paths),
+                        Some(paths),
                         google_base_url,
                     )
                 } else if let Some(c) = cached.as_ref()
@@ -1942,7 +1963,7 @@ pub async fn build_provider_catalog_for_workspaces(
                             .into(),
                         ),
                         None,
-                        Some(&paths),
+                        Some(paths),
                         google_base_url,
                     )
                 } else {
@@ -2025,12 +2046,12 @@ pub async fn build_provider_catalog_for_workspaces(
                                         "Codex model discovery returned no usable models. Using cached model catalog from {}.",
                                         c.updated_at
                                     )),
-                                    Some(&paths),
+                                    Some(paths),
                                     google_base_url,
                                 )
                             } else {
                                 let written = write_model_discovery_cache(
-                                    &paths,
+                                    paths,
                                     provider,
                                     disc.clone(),
                                     None,
@@ -2051,7 +2072,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                     &final_disc,
                                     Some(st.into()),
                                     None,
-                                    Some(&paths),
+                                    Some(paths),
                                     google_base_url,
                                 )
                             }
@@ -2068,14 +2089,14 @@ pub async fn build_provider_catalog_for_workspaces(
                                         "Codex model discovery failed: {err_msg} Using cached model catalog from {}.",
                                         c.updated_at
                                     )),
-                                    Some(&paths),
+                                    Some(paths),
                                     google_base_url,
                                 )
                             } else {
                                 let mut se = static_catalog_entry(
                                     provider,
                                     &builtin_models,
-                                    Some(&paths),
+                                    Some(paths),
                                     google_base_url,
                                 );
                                 se.state = Some("unreachable".into());
@@ -2089,7 +2110,7 @@ pub async fn build_provider_catalog_for_workspaces(
                 (entry, is_conn)
             }
             ProviderName::AntigravityAcp => {
-                let api_key = resolve_provider_api_key(provider, Some(&store), &opts.env);
+                let api_key = resolve_provider_api_key(provider, Some(store), &opts.env);
                 let adc = api_key.is_none() && antigravity_adc_requested(&opts.env);
                 let login = logins.get(&provider);
                 let has_saved = store.services.get(&provider).is_some_and(|e| {
@@ -2097,13 +2118,13 @@ pub async fn build_provider_catalog_for_workspaces(
                 });
                 let is_conn = api_key.is_some() || adc || login.is_some() || has_saved;
                 let has_override = antigravity_acp_override_configured(&opts.env);
-                let cached = read_model_discovery_cache(&paths, provider, None).await;
+                let cached = read_model_discovery_cache(paths, provider, None).await;
                 let cached_fresh = is_model_discovery_cache_fresh(cached.as_ref(), None);
                 let should_use_live =
                     cached.is_some() || (is_conn && opts.refresh) || (has_override && opts.refresh);
 
                 let entry = if !should_use_live {
-                    static_catalog_entry(provider, &builtin_models, Some(&paths), google_base_url)
+                    static_catalog_entry(provider, &builtin_models, Some(paths), google_base_url)
                 } else if !is_conn && !has_override {
                     let c = cached.expect("checked cached.is_some()");
                     let disc = cache_to_discovery(&c);
@@ -2119,7 +2140,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                 c.updated_at
                             )
                         }),
-                        Some(&paths),
+                        Some(paths),
                         google_base_url,
                     )
                 } else if let Some(c) = cached.as_ref()
@@ -2140,7 +2161,7 @@ pub async fn build_provider_catalog_for_workspaces(
                             .into(),
                         ),
                         None,
-                        Some(&paths),
+                        Some(paths),
                         google_base_url,
                     )
                 } else {
@@ -2217,14 +2238,14 @@ pub async fn build_provider_catalog_for_workspaces(
                                         "Antigravity ACP model discovery returned no usable models. Using cached model catalog from {}.",
                                         c.updated_at
                                     )),
-                                    Some(&paths),
+                                    Some(paths),
                                     google_base_url,
                                 )
                             } else if disc.models.is_empty() {
                                 let mut se = static_catalog_entry(
                                     provider,
                                     &builtin_models,
-                                    Some(&paths),
+                                    Some(paths),
                                     google_base_url,
                                 );
                                 se.state = Some("unreachable".into());
@@ -2235,7 +2256,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                 se
                             } else {
                                 let written = write_model_discovery_cache(
-                                    &paths,
+                                    paths,
                                     provider,
                                     disc.clone(),
                                     None,
@@ -2251,7 +2272,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                     &final_disc,
                                     Some("ready".into()),
                                     None,
-                                    Some(&paths),
+                                    Some(paths),
                                     google_base_url,
                                 )
                             }
@@ -2268,14 +2289,14 @@ pub async fn build_provider_catalog_for_workspaces(
                                         "Antigravity ACP model discovery failed: {err_msg} Using cached model catalog from {}.",
                                         c.updated_at
                                     )),
-                                    Some(&paths),
+                                    Some(paths),
                                     google_base_url,
                                 )
                             } else {
                                 let mut se = static_catalog_entry(
                                     provider,
                                     &builtin_models,
-                                    Some(&paths),
+                                    Some(paths),
                                     google_base_url,
                                 );
                                 se.state = Some("unreachable".into());
@@ -2290,13 +2311,13 @@ pub async fn build_provider_catalog_for_workspaces(
                 (entry, is_conn)
             }
             _ => {
-                let api_key = resolve_provider_api_key(provider, Some(&store), &opts.env);
+                let api_key = resolve_provider_api_key(provider, Some(store), &opts.env);
                 let has_creds = api_key.is_some()
                     || logins.contains_key(&provider)
                     || store.services.get(&provider).is_some_and(|e| {
                         matches!(e.mode, ConnectionMode::ApiKey | ConnectionMode::Oauth)
                     });
-                let cached = read_model_discovery_cache(&paths, provider, None).await;
+                let cached = read_model_discovery_cache(paths, provider, None).await;
                 let cached_fresh = is_model_discovery_cache_fresh(cached.as_ref(), None);
                 let is_public =
                     ProviderQuirks::for_provider(provider).is_some_and(|q| q.is_public_catalog);
@@ -2305,7 +2326,7 @@ pub async fn build_provider_catalog_for_workspaces(
                     || (is_public && opts.refresh);
 
                 let entry = if !should_use_live {
-                    static_catalog_entry(provider, &builtin_models, Some(&paths), google_base_url)
+                    static_catalog_entry(provider, &builtin_models, Some(paths), google_base_url)
                 } else if api_key.is_none() && !is_public {
                     let c = cached.expect("checked cached.is_some()");
                     let disc = cache_to_discovery(&c);
@@ -2322,7 +2343,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                 c.updated_at
                             )
                         }),
-                        Some(&paths),
+                        Some(paths),
                         google_base_url,
                     )
                 } else if let Some(c) = cached.as_ref()
@@ -2343,19 +2364,19 @@ pub async fn build_provider_catalog_for_workspaces(
                             .into(),
                         ),
                         None,
-                        Some(&paths),
+                        Some(paths),
                         google_base_url,
                     )
                 } else {
                     let base_ov = opts.base_url_overrides.get(&provider).map(String::as_str);
                     match discover_api_models_http(
-                        &client,
+                        client,
                         &builtin_models,
                         provider,
                         api_key.as_deref(),
                         base_ov,
                         timeout,
-                        Some(&paths),
+                        Some(paths),
                     )
                     .await
                     {
@@ -2375,12 +2396,12 @@ pub async fn build_provider_catalog_for_workspaces(
                                         provider_display_label(provider),
                                         c.updated_at
                                     )),
-                                    Some(&paths),
+                                    Some(paths),
                                     google_base_url,
                                 )
                             } else {
                                 let written = write_model_discovery_cache(
-                                    &paths,
+                                    paths,
                                     provider,
                                     disc.clone(),
                                     None,
@@ -2407,7 +2428,7 @@ pub async fn build_provider_catalog_for_workspaces(
                                     &final_disc,
                                     Some(st.into()),
                                     msg,
-                                    Some(&paths),
+                                    Some(paths),
                                     google_base_url,
                                 )
                             }
@@ -2425,14 +2446,14 @@ pub async fn build_provider_catalog_for_workspaces(
                                         provider_display_label(provider),
                                         c.updated_at
                                     )),
-                                    Some(&paths),
+                                    Some(paths),
                                     google_base_url,
                                 )
                             } else {
                                 let mut fallback = static_catalog_entry(
                                     provider,
                                     &builtin_models,
-                                    Some(&paths),
+                                    Some(paths),
                                     google_base_url,
                                 );
                                 fallback.state = Some("unreachable".into());
@@ -2449,18 +2470,24 @@ pub async fn build_provider_catalog_for_workspaces(
             }
         };
 
-        if is_connected {
-            connected.push(provider.as_str().to_string());
-        }
-
         let finalized = merge_custom_models_and_preferences(
             &builtin_models,
             raw_entry,
             custom_store.providers.get(&provider),
             prefs_store.providers.get(&provider),
-            Some(&paths),
+            Some(paths),
             google_base_url,
         );
+        (provider, is_connected, finalized)
+    }))
+    .await;
+
+    let mut all = Vec::with_capacity(ProviderName::ALL.len());
+    let mut connected = Vec::new();
+    for (provider, is_connected, finalized) in provider_results {
+        if is_connected {
+            connected.push(provider.as_str().to_string());
+        }
         all.push(finalized);
     }
 
@@ -3022,12 +3049,12 @@ mod google_catalog_tests {
     #[test]
     fn google_display_name_strips_only_leading_confidential_prefix() {
         assert_eq!(
-            normalize_google_display_name("[Confidential] Gemini 4 Helium EAP"),
-            "Gemini 4 Helium EAP"
+            normalize_google_display_name("[Confidential] Gemini 4 Example B EAP"),
+            "Gemini 4 Example B EAP"
         );
         assert_eq!(
-            normalize_google_display_name("  [confidential]   Gemini 4 Cobalt-M EAP  "),
-            "Gemini 4 Cobalt-M EAP"
+            normalize_google_display_name("  [confidential]   Gemini 4 Example A EAP  "),
+            "Gemini 4 Example A EAP"
         );
         assert_eq!(
             normalize_google_display_name("[Confidential]"),
@@ -3050,11 +3077,11 @@ mod google_catalog_tests {
         ));
         assert!(!is_excluded_google_model("gemini-nano-banana-2.1"));
         assert!(!is_excluded_google_model("gemini-4-neon"));
-        assert!(!is_excluded_google_model("gemini-4-helium-eap"));
+        assert!(!is_excluded_google_model("gemini-4-example-b-eap"));
 
         assert!(is_google_eap_or_confidential_model(
-            "gemini-4-cobalt-m-eap",
-            "Gemini 4 Cobalt-M EAP",
+            "gemini-4-example-a-eap",
+            "Gemini 4 Example A EAP",
             None
         ));
         assert!(is_google_eap_or_confidential_model(
@@ -3081,10 +3108,10 @@ mod google_catalog_tests {
             name: "Google".into(),
             models: vec![
                 ProviderCatalogModelEntry {
-                    id: "gemini-4-cobalt-m-eap".into(),
+                    id: "gemini-4-example-a-eap".into(),
                     model: None,
-                    display_name: "Gemini 4 Cobalt-M EAP".into(),
-                    description: Some("[Confidential] Gemini 4 Cobalt-M EAP".into()),
+                    display_name: "Gemini 4 Example A EAP".into(),
+                    description: Some("[Confidential] Gemini 4 Example A EAP".into()),
                     knowledge_cutoff: "Unknown".into(),
                     supports_image_input: true,
                     reasoning: None,
@@ -3129,7 +3156,7 @@ mod google_catalog_tests {
                 updated_at: "2026-12-16T00:00:00Z".into(),
             },
             ModelPreferenceEntry {
-                id: "gemini-4-cobalt-m-eap".into(),
+                id: "gemini-4-example-a-eap".into(),
                 enabled: Some(true),
                 compaction: None,
                 updated_at: "2026-12-16T00:00:00Z".into(),

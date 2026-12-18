@@ -220,6 +220,45 @@ impl ServerRuntimeState {
         })
     }
 
+    /// Reads the provider catalog from local caches, static fallbacks, custom models, and model
+    /// preferences only (no HTTP requests or CLI subprocess spawns).
+    pub async fn read_provider_catalog_snapshot_event(&self, cwd: &Path) -> Value {
+        let opts = self.catalog_build_options(cwd, false);
+        let snapshot = cowork_providers::read_provider_catalog_snapshot(&opts).await;
+        let mut defaults: Map<String, Value> = snapshot
+            .default
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+
+        // Keep workspace-configured model as default ONLY if it remains enabled in the catalog.
+        if let Ok(cfg) = self.load_workspace_config(cwd)
+            && let Some(entry) = snapshot.all.iter().find(|e| e.id == cfg.provider)
+        {
+            let model_enabled = entry
+                .models
+                .iter()
+                .any(|m| m.id == cfg.model && m.enabled != Some(false));
+            if model_enabled {
+                defaults.insert(cfg.provider.as_str().to_owned(), Value::String(cfg.model));
+            }
+        }
+
+        let connected: Vec<String> = snapshot
+            .configured
+            .into_iter()
+            .map(|p| p.as_str().to_owned())
+            .collect();
+        let session_id = self.get_or_create_workspace_state_id(cwd);
+        json!({
+            "type": "provider_catalog",
+            "sessionId": session_id,
+            "all": snapshot.all,
+            "default": defaults,
+            "connected": connected,
+        })
+    }
+
     pub(crate) fn configured_google_base_url(&self, cwd: Option<&Path>) -> Option<String> {
         let target_cwd = cwd.unwrap_or(&self.working_directory);
         let provider_options = self
@@ -359,7 +398,7 @@ impl ServerRuntimeState {
             }
             if any_updated {
                 runtime.invalidate_prompt_provider_catalog_cache();
-                let event = runtime.read_provider_catalog(&cwd_buf, false).await;
+                let event = runtime.read_provider_catalog_snapshot_event(&cwd_buf).await;
                 runtime.broadcast_control_event(&cwd_buf, &event);
             }
         });
@@ -1629,6 +1668,9 @@ impl ServerRuntimeState {
         }
         self.invalidate_prompt_provider_catalog_cache();
 
+        let snapshot_event = self.read_provider_catalog_snapshot_event(&cwd).await;
+        self.broadcast_control_event(&cwd, &snapshot_event);
+
         Ok(json!({
             "event": {
                 "type": "provider_auth_result",
@@ -1861,7 +1903,7 @@ impl ServerRuntimeState {
             .await
             .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.to_string()))?;
 
-        let event = self.read_provider_catalog(&cwd, false).await;
+        let event = self.read_provider_catalog_snapshot_event(&cwd).await;
         if provider == ProviderName::Google {
             self.spawn_google_reasoning_probes(
                 &cwd,
@@ -1892,7 +1934,7 @@ impl ServerRuntimeState {
             .await
             .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.to_string()))?;
 
-        let event = self.read_provider_catalog(&cwd, false).await;
+        let event = self.read_provider_catalog_snapshot_event(&cwd).await;
         Ok(json!({ "event": event }))
     }
 
@@ -1924,7 +1966,7 @@ impl ServerRuntimeState {
             .await
             .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.to_string()))?;
 
-        let event = self.read_provider_catalog(&cwd, false).await;
+        let event = self.read_provider_catalog_snapshot_event(&cwd).await;
         if provider == ProviderName::Google {
             let newly_enabled: HashSet<&str> = params
                 .models
@@ -1976,7 +2018,7 @@ impl ServerRuntimeState {
             .await
             .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.to_string()))?;
 
-        let event = self.read_provider_catalog(&cwd, false).await;
+        let event = self.read_provider_catalog_snapshot_event(&cwd).await;
         Ok(json!({ "event": event }))
     }
 
@@ -2003,7 +2045,7 @@ impl ServerRuntimeState {
             .await
             .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.to_string()))?;
 
-        let event = self.read_provider_catalog(&cwd, false).await;
+        let event = self.read_provider_catalog_snapshot_event(&cwd).await;
         Ok(json!({ "event": event }))
     }
 

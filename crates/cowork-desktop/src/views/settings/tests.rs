@@ -1128,6 +1128,20 @@ fn slice5_workspace_subagent_and_memory_helpers_match_server_contracts() {
     assert!(!tc.code_mode);
     assert_eq!(tc.strategy, "native");
 
+    let default_ws = WorkspaceRecord::default();
+    let default_tc = resolve_workspace_tool_calling(&default_ws, None);
+    assert!(default_tc.deferred_tool_search);
+    assert!(default_tc.code_mode);
+    assert_eq!(default_tc.strategy, "auto");
+
+    let partial_ws = WorkspaceRecord {
+        defaults: serde_json::json!({ "toolCalling": { "codeMode": false } }),
+        ..Default::default()
+    };
+    let partial_tc = resolve_workspace_tool_calling(&partial_ws, None);
+    assert!(partial_tc.deferred_tool_search);
+    assert!(!partial_tc.code_mode);
+
     assert_eq!(
         resolve_user_profile(&ws),
         (

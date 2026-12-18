@@ -699,7 +699,7 @@ mod tests {
             id: "t-1".into(),
             title: "New Google Gemini Model Releases".into(),
             provider: Some("google".into()),
-            model: Some("gemini-4-helium-eap".into()),
+            model: Some("gemini-4-example-b-eap".into()),
             ..Default::default()
         });
         s.dispatch(Action::Navigate(crate::actions::NavAction::OpenThread(

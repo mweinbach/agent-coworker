@@ -756,15 +756,15 @@ async fn google_discovery_filters_normalizes_sorts_and_avoids_eap_default() {
     let api_payload = json!({
         "models": [
             {
-                "name": "models/gemini-4-cobalt-m-eap",
-                "displayName": "[Confidential] Gemini 4 Cobalt-M EAP",
-                "description": "[Confidential] Gemini 4 Cobalt-M EAP",
+                "name": "models/gemini-4-example-a-eap",
+                "displayName": "[Confidential] Gemini 4 Example A EAP",
+                "description": "[Confidential] Gemini 4 Example A EAP",
                 "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]
             },
             {
-                "name": "models/gemini-4-helium-eap",
-                "displayName": "[Confidential] Gemini 4 Helium EAP",
-                "description": "[Confidential] Gemini 4 Helium EAP",
+                "name": "models/gemini-4-example-b-eap",
+                "displayName": "[Confidential] Gemini 4 Example B EAP",
+                "description": "[Confidential] Gemini 4 Example B EAP",
                 "supportedGenerationMethods": ["generateContent"]
             },
             {
@@ -887,11 +887,11 @@ async fn google_discovery_filters_normalizes_sorts_and_avoids_eap_default() {
                 enabled: true,
             },
             ModelPreferenceUpdate {
-                id: "gemini-4-cobalt-m-eap".into(),
+                id: "gemini-4-example-a-eap".into(),
                 enabled: true,
             },
             ModelPreferenceUpdate {
-                id: "gemini-4-helium-eap".into(),
+                id: "gemini-4-example-b-eap".into(),
                 enabled: true,
             },
         ],
@@ -920,34 +920,34 @@ async fn google_discovery_filters_normalizes_sorts_and_avoids_eap_default() {
     assert_eq!(
         ids,
         vec![
-            "gemini-3.1-pro-preview",
             "gemini-4-neon",
             "gemini-4-hydrogen",
             "gemini-4-carbon",
+            "gemini-3.1-pro-preview",
             "gemini-omni-1.2-flash",
             "gemini-nano-banana-2.1",
-            "gemini-4-cobalt-m-eap",
-            "gemini-4-helium-eap",
+            "gemini-4-example-a-eap",
+            "gemini-4-example-b-eap",
             "gemini-example-compaction-eap",
         ],
-        "expected curated -> models.dev (newest first) -> other non-EAP -> EAP"
+        "expected known models by release date desc -> other non-EAP -> EAP"
     );
 
     // Leading `[Confidential] ` is stripped while keeping model IDs and `EAP` intact.
-    let cobalt = google
+    let example_a = google
         .models
         .iter()
-        .find(|m| m.id == "gemini-4-cobalt-m-eap")
+        .find(|m| m.id == "gemini-4-example-a-eap")
         .unwrap();
-    assert_eq!(cobalt.display_name, "Gemini 4 Cobalt-M EAP");
-    let helium = google
+    assert_eq!(example_a.display_name, "Gemini 4 Example A EAP");
+    let example_b = google
         .models
         .iter()
-        .find(|m| m.id == "gemini-4-helium-eap")
+        .find(|m| m.id == "gemini-4-example-b-eap")
         .unwrap();
-    assert_eq!(helium.display_name, "Gemini 4 Helium EAP");
+    assert_eq!(example_b.display_name, "Gemini 4 Example B EAP");
 
-    // Disabled static default repairs to the top enabled non-EAP model, never Cobalt-M EAP.
+    // Disabled static default repairs to the top enabled non-EAP model, never Example A EAP.
     assert_eq!(google.default_model, "gemini-4-neon");
     assert_eq!(
         cat.default.get("google").map(String::as_str),
@@ -966,8 +966,8 @@ async fn google_discovery_filters_normalizes_sorts_and_avoids_eap_default() {
             "gemini-4-neon",
             "gemini-4-hydrogen",
             "gemini-4-carbon",
-            "gemini-4-cobalt-m-eap",
-            "gemini-4-helium-eap",
+            "gemini-4-example-a-eap",
+            "gemini-4-example-b-eap",
         ]
     );
 
@@ -980,9 +980,9 @@ async fn google_discovery_filters_normalizes_sorts_and_avoids_eap_default() {
             source: ModelDiscoverySource::Api,
             models: serde_json::from_value(json!([
                 {
-                    "id": "gemini-4-cobalt-m-eap",
-                    "displayName": "[Confidential] Gemini 4 Cobalt-M EAP",
-                    "description": "[Confidential] Gemini 4 Cobalt-M EAP"
+                    "id": "gemini-4-example-a-eap",
+                    "displayName": "[Confidential] Gemini 4 Example A EAP",
+                    "description": "[Confidential] Gemini 4 Example A EAP"
                 },
                 {
                     "id": "gemini-example-compaction-eap",
@@ -1033,13 +1033,13 @@ async fn google_discovery_filters_normalizes_sorts_and_avoids_eap_default() {
         vec![
             "gemini-4-neon",
             "gemini-4-carbon",
-            "gemini-4-cobalt-m-eap",
+            "gemini-4-example-a-eap",
             "gemini-4-secret-preview",
             "gemini-example-compaction-eap",
         ]
     );
     assert_eq!(snap_google.default_model, "gemini-4-neon");
-    assert_eq!(snap_google.models[2].display_name, "Gemini 4 Cobalt-M EAP");
+    assert_eq!(snap_google.models[2].display_name, "Gemini 4 Example A EAP");
     assert_eq!(
         snap_google.models[3].display_name,
         "Gemini 4 Secret Preview"
@@ -1059,7 +1059,7 @@ async fn google_discovery_filters_normalizes_sorts_and_avoids_eap_default() {
                 enabled: false,
             },
             ModelPreferenceUpdate {
-                id: "gemini-4-cobalt-m-eap".into(),
+                id: "gemini-4-example-a-eap".into(),
                 enabled: true,
             },
         ],
@@ -1076,7 +1076,7 @@ async fn google_discovery_filters_normalizes_sorts_and_avoids_eap_default() {
         .iter()
         .find(|e| e.id == ProviderName::Google)
         .unwrap();
-    assert_eq!(only_eap_google.default_model, "gemini-4-cobalt-m-eap");
+    assert_eq!(only_eap_google.default_model, "gemini-4-example-a-eap");
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -1098,7 +1098,7 @@ from pathlib import Path
 
 home = Path(os.environ["HOME"])
 if sys.argv[1:] == ["models"]:
-    print("agy-cobalt")
+    print("agy-example-a")
     sys.exit(0)
 counter = home / "acp-calls"
 calls = int(counter.read_text().strip()) if counter.exists() else 0
@@ -1130,8 +1130,8 @@ for line in sys.stdin:
             model_id = "gemini-3.8-flash"
             model_name = "Gemini 3.8 Flash"
         else:
-            model_id = "agy-cobalt" if calls == 0 else "agy-helium"
-            model_name = "Gemini Cobalt" if calls == 0 else "Gemini Helium"
+            model_id = "agy-example-a" if calls == 0 else "agy-example-b"
+            model_name = "Gemini Example A" if calls == 0 else "Gemini Example B"
         result = {
             "sessionId": f"sess-{calls}",
             "models": {
@@ -1199,10 +1199,10 @@ for line in sys.stdin:
         .find(|e| e.id == ProviderName::AntigravityAcp)
         .unwrap();
     assert_eq!(agy1.state.as_deref(), Some("ready"));
-    assert_eq!(agy1.default_model, "agy-cobalt");
+    assert_eq!(agy1.default_model, "agy-example-a");
     assert_eq!(agy1.models.len(), 2);
-    assert_eq!(agy1.models[0].id, "agy-cobalt");
-    assert_eq!(agy1.models[0].display_name, "Gemini Cobalt");
+    assert_eq!(agy1.models[0].id, "agy-example-a");
+    assert_eq!(agy1.models[0].display_name, "Gemini Example A");
     assert!(agy1.models[0].supports_image_input);
     assert_eq!(agy1.models[0].enabled, None);
     assert_eq!(agy1.models[1].id, "gemini-pro-orchestrator-neon");
@@ -1250,7 +1250,7 @@ for line in sys.stdin:
         .iter()
         .find(|e| e.id == ProviderName::AntigravityAcp)
         .unwrap();
-    assert_eq!(agy3.default_model, "agy-helium");
+    assert_eq!(agy3.default_model, "agy-example-b");
     assert_eq!(std::fs::read_to_string(&counter_file).unwrap().trim(), "2");
 
     // 4. API key mode uses isolated --gemini-dir and loopback credential proxy (never raw key).

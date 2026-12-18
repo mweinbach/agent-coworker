@@ -47,10 +47,12 @@ pub use memory_generator::{
 };
 pub use steer::{SteerCoordinator, SteerEntry};
 pub use system_prompt::{
-    MAX_TURN_REFERENCES, PromptTemplateContext, ReferencedPluginContext, ResolvedTurnMentions,
-    SystemPromptBuildOptions, TurnReference, TurnReferenceKind, build_layered_system_prompt,
-    collect_project_instructions, installed_plugin_catalog, parse_turn_references,
-    resolve_turn_references, resolve_turn_references_with_plugin_catalog,
+    MAX_TURN_REFERENCES, McpPromptCatalog, McpPromptMode, McpPromptServer, McpPromptTool,
+    PromptTemplateContext, ReferencedPluginContext, ResolvedTurnMentions, SystemPromptBuildOptions,
+    TurnReference, TurnReferenceKind, build_layered_system_prompt, collect_project_instructions,
+    insert_mcp_prompt_section, installed_plugin_catalog, parse_turn_references,
+    render_mcp_prompt_section, resolve_turn_references,
+    resolve_turn_references_with_plugin_catalog,
 };
 pub use title::{
     RemoteTitleOptions, generate_heuristic_session_title, generate_remote_session_title,

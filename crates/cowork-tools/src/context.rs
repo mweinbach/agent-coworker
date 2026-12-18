@@ -472,6 +472,16 @@ pub trait BuiltinTool: Send + Sync {
         ToolExecutionPolicy::Sequential
     }
 
+    /// Call-specific execution policy hook for wrapper tools (such as `mcpCall`) whose
+    /// concurrency depends on the wrapped target. Defaults to [`Self::execution_policy`].
+    fn execution_policy_for_call(
+        &self,
+        _raw_args: &Map<String, Value>,
+        _ctx: &ToolExecutionContext,
+    ) -> ToolExecutionPolicy {
+        self.execution_policy()
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_owned(),
@@ -1284,25 +1294,32 @@ pub(crate) fn assert_visualization_write_path_allowed(
     assert_write_path_allowed_impl(path, ctx, &canonicalize_with_missing_tail, false, true)
 }
 
-fn is_in_current_one_off_chat_visualizations(resolved: &Path, ctx: &ToolExecutionContext) -> bool {
+fn current_one_off_chat_workspace(ctx: &ToolExecutionContext) -> Option<PathBuf> {
     let chats_root = canonicalize_with_missing_tail(&ctx.cowork_home.join("chats"));
     let ws = canonicalize_with_missing_tail(&ctx.working_directory);
-    let Some(parent) = ws.parent() else {
-        return false;
-    };
-    if parent != chats_root || ws == chats_root {
-        return false;
-    }
-    is_within(resolved, &ws.join("visualizations"))
+    let parent = ws.parent()?;
+    (parent == chats_root && ws != chats_root).then_some(ws)
+}
+
+fn is_in_current_one_off_chat_visualizations(resolved: &Path, ctx: &ToolExecutionContext) -> bool {
+    current_one_off_chat_workspace(ctx)
+        .is_some_and(|ws| is_within(resolved, &ws.join("visualizations")))
+}
+
+fn is_in_current_one_off_chat_scratchpad(resolved: &Path, ctx: &ToolExecutionContext) -> bool {
+    current_one_off_chat_workspace(ctx)
+        .is_some_and(|ws| is_within(resolved, &ws.join(".cowork").join(".cowork-scratchpad")))
 }
 
 /// TS `assertCanSpill` (`src/runtime/pi/tools.ts`): authorizes a harness tool-output overflow
 /// spill to `path`. Read-only / no-project-write turns are refused outright; otherwise the
 /// concrete path must pass the same write gate as the `write`/`edit` tools (writable roots and
 /// `targetPaths` scope) and the read gate, so a scoped child never spills outside its targets.
-/// The only difference from [`assert_write_path_allowed`] is that the harness-owned
-/// `<workspace>/.cowork/.cowork-scratchpad` is exempt from the protected-`.cowork` rule, since
-/// that is where spills live.
+/// The only differences from [`assert_write_path_allowed`] are that the harness-owned
+/// `<workspace>/.cowork/.cowork-scratchpad` is exempt from the protected-`.cowork` rule, and for a
+/// Quick chat whose working directory is a direct child of `<cowork_home>/chats/`, that session's
+/// own scratchpad is also exempt from the protected-`cowork_home` rule (while credentials,
+/// config, DBs, and sibling chats stay blocked).
 pub fn assert_spill_path_allowed(path: &Path, ctx: &ToolExecutionContext) -> ToolResult<PathBuf> {
     if ctx.read_only_role
         || matches!(
@@ -1400,8 +1417,11 @@ fn assert_write_path_allowed_impl(
             resolved.display()
         )));
     }
-    let in_harness_scratchpad =
-        allow_harness_scratchpad && is_within(&resolved, &scratchpad_dir(ctx));
+    let in_harness_scratchpad = allow_harness_scratchpad
+        && is_within(
+            &resolved,
+            &canonicalize_with_missing_tail(&scratchpad_dir(ctx)),
+        );
     if !in_harness_scratchpad
         && let Some(protected) = has_git_or_cowork_segment(&resolved, &ctx.working_directory)
     {
@@ -1410,9 +1430,14 @@ fn assert_write_path_allowed_impl(
             resolved.display()
         )));
     }
+    let in_one_off_scratchpad =
+        allow_harness_scratchpad && is_in_current_one_off_chat_scratchpad(&resolved, ctx);
     let in_one_off_visualizations =
         allow_one_off_visualization && is_in_current_one_off_chat_visualizations(&resolved, ctx);
-    if is_within(&resolved, &ctx.cowork_home) && !in_one_off_visualizations {
+    if is_within(&resolved, &ctx.cowork_home)
+        && !in_one_off_visualizations
+        && !in_one_off_scratchpad
+    {
         return Err(ToolError::PathDenied(format!(
             "Write access to protected Cowork state directory is blocked: {}",
             resolved.display()

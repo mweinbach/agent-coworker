@@ -1144,3 +1144,56 @@ async fn code_mode_calls_listed_tools_directly_with_suggestions_and_string_short
         r#"tools["mcp-docs.lookup"]"#
     );
 }
+
+#[tokio::test]
+async fn code_mode_search_forwards_structured_options() {
+    struct CaptureSearchCatalog;
+
+    #[async_trait]
+    impl CodeModeCatalog for CaptureSearchCatalog {
+        async fn search(&self, query: &str, _cancel: CancellationToken) -> Result<Value, String> {
+            Ok(json!({ "fallback": query }))
+        }
+
+        async fn search_with_options(
+            &self,
+            params: &Value,
+            _cancel: CancellationToken,
+        ) -> Result<Value, String> {
+            Ok(params.clone())
+        }
+
+        async fn call(
+            &self,
+            _name: &str,
+            _arguments: Value,
+            _cancel: CancellationToken,
+        ) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+    }
+
+    let res = execute_code_mode(
+        r#"
+        const byStr = await tools.search("gmail");
+        const byNs = await tools.search({ namespace: "executor", limit: 25, offset: 5, includeSchema: false });
+        return { byStr, byNs };
+        "#,
+        Arc::new(CaptureSearchCatalog),
+        CodeModeOptions::default(),
+    )
+    .await
+    .expect("structured search should succeed");
+
+    assert_eq!(res.value["byStr"], json!({ "query": "gmail" }));
+    assert_eq!(
+        res.value["byNs"],
+        json!({
+            "query": "*",
+            "namespace": "executor",
+            "limit": 25,
+            "offset": 5,
+            "includeSchema": false
+        })
+    );
+}

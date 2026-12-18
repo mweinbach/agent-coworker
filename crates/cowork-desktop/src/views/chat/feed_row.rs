@@ -1186,7 +1186,7 @@ mod tests {
             workspace_id: "ws-1".into(),
             session_id: Some("th-1".into()),
             provider: Some("google".into()),
-            model: Some("gemini-4-cobalt-m-eap".into()),
+            model: Some("gemini-4-example-a-eap".into()),
             ..Default::default()
         });
         let rt = s.thread_runtime_by_id.entry("th-1".into()).or_default();
@@ -1324,7 +1324,7 @@ mod tests {
         // Restore trailing error, switch model, click Retry -> emits turn/start with failed prompt.
         rt.update(|s, _| {
             s.thread_runtime_by_id.get_mut("th-1").unwrap().feed.pop();
-            s.threads[0].model = Some("gemini-4-helium-eap".into());
+            s.threads[0].model = Some("gemini-4-example-b-eap".into());
         });
         rt.frame(0.0);
         rt.settle_all();
@@ -1357,7 +1357,7 @@ mod tests {
         assert_eq!(retried["input"], "Make a diagram");
         assert_eq!(
             rt.state.threads[0].model.as_deref(),
-            Some("gemini-4-helium-eap")
+            Some("gemini-4-example-b-eap")
         );
     }
 

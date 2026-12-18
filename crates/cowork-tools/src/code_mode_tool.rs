@@ -12,7 +12,9 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::DeferredToolCatalog;
-use crate::code_mode_prompt::{render_code_mode_description, tool_signature};
+use crate::code_mode_prompt::{
+    render_code_mode_description, render_deferred_code_mode_description, tool_signature,
+};
 use crate::context::{
     BuiltinTool, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult,
     normalize_and_validate_args,
@@ -27,6 +29,20 @@ pub const CODE_MODE_DESCRIPTION: &str = "Run a JavaScript/TypeScript async funct
 /// callable tool's signature.
 pub fn code_mode_description(catalog: &DeferredToolCatalog, limits: &CodeModeLimits) -> String {
     render_code_mode_description(
+        catalog
+            .inner_tools()
+            .values()
+            .map(|tool| (tool.name(), tool.description(), tool.input_schema())),
+        limits,
+    )
+}
+
+/// Compact, prompt-cache-stable `codeMode` description for turns with `deferredToolSearch` active.
+pub fn deferred_code_mode_description(
+    catalog: &DeferredToolCatalog,
+    limits: &CodeModeLimits,
+) -> String {
+    render_deferred_code_mode_description(
         catalog
             .inner_tools()
             .values()
@@ -162,14 +178,22 @@ impl HarnessCodeModeCatalogBridge {
 #[async_trait]
 impl CodeModeCatalog for HarnessCodeModeCatalogBridge {
     async fn search(&self, query: &str, cancel: CancellationToken) -> Result<Value, String> {
+        self.search_with_options(&json!({ "query": query }), cancel)
+            .await
+    }
+
+    async fn search_with_options(
+        &self,
+        params: &Value,
+        cancel: CancellationToken,
+    ) -> Result<Value, String> {
         if cancel.is_cancelled() || self.ctx.is_cancelled() {
             return Err("code mode cancelled".to_owned());
         }
         self.ctx
             .check_before_tool_invocation("toolSearch")
             .map_err(|e| e.to_string())?;
-        let mut args = Map::new();
-        args.insert("query".to_owned(), Value::String(query.to_owned()));
+        let args = params.as_object().cloned().unwrap_or_default();
         let found = self
             .catalog
             .execute_tool_search(&args)
@@ -187,8 +211,17 @@ impl CodeModeCatalog for HarnessCodeModeCatalogBridge {
         if let Some(Value::Array(items)) = value.get_mut("tools") {
             for item in items {
                 let name = item.get("name").and_then(Value::as_str).map(str::to_owned);
-                let schema = item.get("inputSchema").cloned().unwrap_or(Value::Null);
                 if let (Some(name), Value::Object(fields)) = (name, item) {
+                    let schema = fields
+                        .get("inputSchema")
+                        .cloned()
+                        .or_else(|| {
+                            self.catalog
+                                .inner_tools()
+                                .get(&name)
+                                .map(|t| t.input_schema())
+                        })
+                        .unwrap_or(Value::Null);
                     fields.insert(
                         "call".to_owned(),
                         Value::String(tool_signature(&name, &schema)),

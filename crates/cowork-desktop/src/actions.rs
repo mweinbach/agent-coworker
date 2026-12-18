@@ -331,6 +331,11 @@ pub enum SettingsAction {
         model: String,
         enabled: bool,
     },
+    SetModelsEnabled {
+        workspace_id: String,
+        provider: String,
+        models: Vec<(String, bool)>,
+    },
     SetModelCompaction {
         workspace_id: String,
         provider: String,

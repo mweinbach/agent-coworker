@@ -446,7 +446,23 @@ pub fn scroll_to_latest_pill(
                 .cursor(Cursor::Pointer)
                 .a11y_hidden(),
         );
-    pill = k.elevate(pill, &k.elevation.floating);
+    #[cfg(target_os = "windows")]
+    {
+        // Rune cuts Win32 `SetWindowRgn` holes along the pill's layout rect, which hides outer
+        // `box_shadow` layers when the pill floats over an inline WebView2. Render the zero-blur
+        // ring as an inset border so the pill edge stays visible over embeds.
+        for s in k.shadow_layers(&k.elevation.floating) {
+            if s.blur == 0.0 && s.spread > 0.0 {
+                pill = pill.border(s.spread.max(1.0), s.color);
+            } else {
+                pill = pill.box_shadow(s);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        pill = k.elevate(pill, &k.elevation.floating);
+    }
     if k.motion.control != rune::Spring::NONE {
         pill = pill.press_scale(0.975).scale_motion(k.motion.control);
     }

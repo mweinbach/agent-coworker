@@ -9,9 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
-#[cfg(cowork_has_webview)]
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 
 use cowork_config::html_render_scoped_token;
 use cowork_protocol::html_render::{
@@ -75,7 +73,6 @@ enum BridgeEvent {
 struct EventInbox {
     queue: Mutex<Vec<(String, BridgeEvent)>>,
     waker: Mutex<Option<Waker>>,
-    dirty: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl EventInbox {
@@ -83,20 +80,14 @@ impl EventInbox {
         Self {
             queue: Mutex::new(Vec::new()),
             waker: Mutex::new(None),
-            dirty: Mutex::new(None),
         }
     }
 
-    fn set_notify(&self, waker: Option<&Waker>, dirty: Option<&Arc<AtomicBool>>) {
+    fn set_notify(&self, waker: Option<&Waker>) {
         if let Some(w) = waker
             && let Ok(mut g) = self.waker.lock()
         {
             *g = Some(w.clone());
-        }
-        if let Some(d) = dirty
-            && let Ok(mut g) = self.dirty.lock()
-        {
-            *g = Some(Arc::clone(d));
         }
     }
 
@@ -105,14 +96,8 @@ impl EventInbox {
         if let Ok(mut q) = self.queue.lock() {
             q.push((entry_key, ev));
         }
-        if let Ok(d) = self.dirty.lock()
-            && let Some(flag) = d.as_ref()
-        {
-            flag.store(true, Ordering::Release);
-        }
-        if let Ok(w) = self.waker.lock()
-            && let Some(wake) = w.as_ref()
-        {
+        let wake = self.waker.lock().ok().and_then(|w| w.clone());
+        if let Some(wake) = wake {
             wake();
         }
     }
@@ -334,6 +319,13 @@ use macos::PlatformWebView;
 #[cfg(target_os = "windows")]
 use windows::PlatformWebView;
 
+/// Notifies the Windows WebView2 host after each frame so active inline embed moves/resizes wait
+/// for DWM composition before Rune queues a second swap-chain frame ahead of it.
+#[cfg(target_os = "windows")]
+pub(crate) fn on_frame_encoded(drawn: bool) {
+    windows::on_frame_encoded(drawn);
+}
+
 #[cfg_attr(not(cowork_has_webview), allow(dead_code))]
 struct FrameEntry {
     slot: NativeView,
@@ -422,11 +414,10 @@ impl HtmlRenders {
     pub(crate) fn poll(
         &mut self,
         waker: Option<&Waker>,
-        dirty: Option<&Arc<AtomicBool>>,
         now_secs: f64,
         tx: &mut Tx,
     ) -> (bool, Vec<HtmlRenderAction>) {
-        self.inbox.set_notify(waker, dirty);
+        self.inbox.set_notify(waker);
         let events = self.inbox.drain();
         if events.is_empty() {
             return (false, Vec::new());
@@ -836,10 +827,10 @@ impl Expanded {
         theme_json: &str,
         theme_sig: u64,
     ) -> bool {
-        s.chat_ui.html_renders.inbox.set_notify(
-            s.services.waker.as_ref(),
-            s.services.async_render_dirty.as_ref(),
-        );
+        s.chat_ui
+            .html_renders
+            .inbox
+            .set_notify(s.services.poll_waker.as_ref().or(s.services.waker.as_ref()));
         let route_changed = *self.loaded_route.borrow() != route_key;
         let failed = {
             let mut store = s.chat_ui.html_renders.store.borrow_mut();
@@ -1119,10 +1110,10 @@ pub(super) fn inline_view(
 
     #[cfg(cowork_has_webview)]
     {
-        s.chat_ui.html_renders.inbox.set_notify(
-            s.services.waker.as_ref(),
-            s.services.async_render_dirty.as_ref(),
-        );
+        s.chat_ui
+            .html_renders
+            .inbox
+            .set_notify(s.services.poll_waker.as_ref().or(s.services.waker.as_ref()));
         let (slot, failed, unavailable) = {
             let mut store = s.chat_ui.html_renders.store.borrow_mut();
             store.clock = store.clock.wrapping_add(1);
@@ -1593,5 +1584,27 @@ mod tests {
             Some(BridgeEvent::Escape)
         ));
         assert!(parse_bridge_value(&json!({"type": "unknown"})).is_none());
+    }
+
+    #[cfg(cowork_has_webview)]
+    #[test]
+    fn event_inbox_push_wakes_dirty_gated_waker() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let inbox = EventInbox::new();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let dirty_for_waker = Arc::clone(&dirty);
+        let wakes_for_waker = Arc::clone(&wakes);
+        let waker: Waker = Arc::new(move || {
+            if !dirty_for_waker.swap(true, Ordering::AcqRel) {
+                wakes_for_waker.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        inbox.set_notify(Some(&waker));
+        inbox.push("k".to_owned(), BridgeEvent::Size(640.0));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(dirty.load(Ordering::Acquire));
+        assert_eq!(inbox.drain().len(), 1);
     }
 }

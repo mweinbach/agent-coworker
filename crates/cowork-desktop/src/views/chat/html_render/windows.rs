@@ -28,6 +28,7 @@ use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, OnceLock};
 
+use cowork_protocol::html_render::{HTML_RENDER_MAX_FIT_HEIGHT, HTML_RENDER_MIN_HEIGHT};
 use rune::NativeView;
 use rune::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::Value;
@@ -79,6 +80,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
+use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo};
 use windows::Win32::Graphics::Gdi::{
     COMPLEXREGION, CreateRectRgn, DeleteObject, GetWindowRgn, HGDIOBJ, PtInRect, PtInRegion,
     SIMPLEREGION, ScreenToClient,
@@ -123,7 +125,11 @@ const CONTAINER_SUBCLASS_ID: usize = 0x4357_4354; // "CWCT"
 const TOP_SUBCLASS_ID: usize = 0x4357_5457; // "CWTW"
 const WM_APP_START: u32 = WM_APP + 1;
 const TIMER_NOTIFY_POS: usize = 1;
+const TIMER_PENDING_GROW: usize = 2;
+const TIMER_RECONCILE_BOUNDS: usize = 3;
 const NOTIFY_POS_DEBOUNCE_MS: u32 = 150;
+const PENDING_GROW_TIMEOUT_MS: u32 = 120;
+const RECONCILE_BOUNDS_DELAY_MS: u32 = 250;
 const WRAPPER_PATH_PREFIX: &str = "/__cowork-html-wrapper/";
 const WRAPPER_RESPONSE_HEADERS: PCWSTR = w!("Content-Type: text/html; charset=utf-8\r\n\
      Cache-Control: no-store\r\n\
@@ -143,8 +149,16 @@ enum EnvSlot {
     Ready(ICoreWebView2Environment),
 }
 
+struct PendingGrow {
+    generation: u64,
+    reported_h: f32,
+    target_h_px: i32,
+    width_px: i32,
+}
+
 struct ClipSubclassCtx {
     inner: Weak<Inner>,
+    contain_scroll: bool,
     installed: Cell<bool>,
 }
 
@@ -173,6 +187,9 @@ thread_local! {
     static SHARED_ENV: RefCell<EnvSlot> = const { RefCell::new(EnvSlot::Idle) };
     static HOST_VIEWS: RefCell<HashMap<usize, Weak<Inner>>> = RefCell::new(HashMap::new());
     static TOP_HOOKS: RefCell<HashMap<usize, TopHookEntry>> = RefCell::new(HashMap::new());
+    static VISIBLE_INLINE_VIEWS: Cell<usize> = const { Cell::new(0) };
+    static INLINE_GEOMETRY_MOVED: Cell<bool> = const { Cell::new(false) };
+    static LAST_DRAWN_DWM_FRAME: Cell<Option<u64>> = const { Cell::new(None) };
     #[cfg(test)]
     static TEST_USER_DATA_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
@@ -199,6 +216,10 @@ struct State {
     host_hovering: bool,
     host_tracking_leave: bool,
     last_bounds: (i32, i32),
+    last_controller_bounds: (i32, i32),
+    next_grow_generation: u64,
+    pending_grow: Option<PendingGrow>,
+    counted_visible: bool,
     last_visible: Option<bool>,
     resource_filter_origin: String,
     wrapper_url: String,
@@ -330,6 +351,10 @@ impl PlatformWebView {
                 host_hovering: false,
                 host_tracking_leave: false,
                 last_bounds: (init_w, init_h),
+                last_controller_bounds: (init_w, init_h),
+                next_grow_generation: 0,
+                pending_grow: None,
+                counted_visible: false,
                 last_visible: None,
                 resource_filter_origin: String::new(),
                 wrapper_url: String::new(),
@@ -354,6 +379,7 @@ impl PlatformWebView {
 
         let clip_ctx = Rc::new(ClipSubclassCtx {
             inner: Rc::downgrade(&inner),
+            contain_scroll,
             installed: Cell::new(false),
         });
         let raw_ctx = Rc::into_raw(Rc::clone(&clip_ctx));
@@ -386,7 +412,7 @@ impl PlatformWebView {
                 container_hwnd,
                 Some(container_subclass_proc),
                 CONTAINER_SUBCLASS_ID,
-                0,
+                usize::from(contain_scroll),
             )
         }
         .as_bool();
@@ -483,7 +509,9 @@ impl Drop for PlatformWebView {
         ) = {
             let mut st = self.inner.state.borrow_mut();
             st.destroyed = true;
+            st.pending_grow = None;
             st.wrapper_html.clear();
+            set_inline_visible_counted(self.inner.contain_scroll, &mut st, false);
             (
                 st.slot.take(),
                 st.clip_hwnd,
@@ -561,6 +589,8 @@ impl Drop for PlatformWebView {
                     let _ = ReleaseCapture();
                 }
                 let _ = KillTimer(Some(host_hwnd), TIMER_NOTIFY_POS);
+                let _ = KillTimer(Some(host_hwnd), TIMER_PENDING_GROW);
+                let _ = KillTimer(Some(host_hwnd), TIMER_RECONCILE_BOUNDS);
                 let _ = DestroyWindow(host_hwnd);
             }
         }
@@ -767,6 +797,7 @@ fn sync_host_window_state(inner: &Rc<Inner>, explicit_visible: Option<bool>) {
         }
         st.attached_parent = real_parent;
         st.top_hwnd = new_top;
+        set_inline_visible_counted(inner.contain_scroll, &mut st, visible);
         if controller.is_some() {
             st.last_visible = Some(visible);
         }
@@ -804,6 +835,7 @@ fn sync_host_window_state(inner: &Rc<Inner>, explicit_visible: Option<bool>) {
                 let _ = ctrl.SetIsVisible(visible);
             }
             if !visible {
+                flush_pending_grow(inner, None);
                 if was_hovering && let Some(comp) = composition.as_ref() {
                     unsafe {
                         let _ = comp.SendMouseInput(
@@ -866,35 +898,231 @@ fn commit_dcomp(inner: &Inner) {
     }
 }
 
-fn sync_bounds(inner: &Rc<Inner>) {
-    let (host_hwnd, controller, prev_bounds, destroyed) = {
-        let st = inner.state.borrow();
-        (
-            st.host_hwnd,
-            st.controller.clone(),
-            st.last_bounds,
-            st.destroyed,
-        )
+fn set_inline_visible_counted(contain_scroll: bool, st: &mut State, visible: bool) {
+    let want = contain_scroll && !st.destroyed && visible;
+    if st.counted_visible == want {
+        return;
+    }
+    st.counted_visible = want;
+    let _ = VISIBLE_INLINE_VIEWS.try_with(|c| {
+        let n = c.get();
+        c.set(if want {
+            n.saturating_add(1)
+        } else {
+            n.saturating_sub(1)
+        });
+    });
+}
+
+fn current_dwm_frame() -> Option<u64> {
+    let mut info = DWM_TIMING_INFO {
+        cbSize: size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
     };
-    if destroyed || !is_live_hwnd(host_hwnd) {
+    // SAFETY: null `HWND` requests desktop-wide DWM timing info (supported since Windows 8).
+    unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info) }
+        .ok()
+        .map(|()| info.cFrame)
+}
+
+fn dwm_flush_count(moved: bool, prev_frame: Option<u64>, cur_frame: Option<u64>) -> usize {
+    if !moved {
+        return 0;
+    }
+    // If an earlier non-moving frame was already submitted during the same DWM composition
+    // interval, flush twice once to drain the 2-deep DXGI flip queue back to 0 so `SetWindowPos`
+    // does not stay a full refresh ahead of the swap chain.
+    if cur_frame.is_some() && cur_frame == prev_frame {
+        2
+    } else {
+        1
+    }
+}
+
+/// Waits for DWM composition after any drawn frame that moved or resized a visible inline WebView2
+/// wrapper so Rune's `FRAME_LATENCY = 2` DXGI swap chain cannot queue a second frame ahead of the
+/// synchronously applied `SetWindowPos` coordinates.
+pub(super) fn on_frame_encoded(drawn: bool) {
+    let moved = INLINE_GEOMETRY_MOVED.with(|c| c.replace(false));
+    if !drawn {
         return;
     }
-    let (w, h) = client_size(host_hwnd);
-    if (w, h) == prev_bounds {
+    if VISIBLE_INLINE_VIEWS.with(Cell::get) == 0 {
+        LAST_DRAWN_DWM_FRAME.with(|c| c.set(None));
         return;
     }
-    inner.state.borrow_mut().last_bounds = (w, h);
-    if let Some(ctrl) = controller.as_ref() {
+    let cur = current_dwm_frame();
+    let prev = LAST_DRAWN_DWM_FRAME.with(Cell::get);
+    let flushes = dwm_flush_count(moved, prev, cur);
+    if flushes == 0 {
+        LAST_DRAWN_DWM_FRAME.with(|c| c.set(cur));
+        return;
+    }
+    for _ in 0..flushes {
+        // SAFETY: waits for DWM to finish the next composition pass; returns an error if DWM
+        // composition is disabled.
+        if unsafe { DwmFlush() }.is_err() {
+            break;
+        }
+    }
+    LAST_DRAWN_DWM_FRAME.with(|c| c.set(None));
+}
+
+fn pregrow_target_height_px(reported_h: f32, dpr: f64) -> (f64, i32) {
+    let safe_dpr = if dpr.is_finite() && (0.25..=8.0).contains(&dpr) {
+        dpr
+    } else {
+        1.0
+    };
+    let css_h = f64::from(reported_h).ceil().clamp(
+        f64::from(HTML_RENDER_MIN_HEIGHT),
+        f64::from(HTML_RENDER_MAX_FIT_HEIGHT),
+    );
+    let px = (css_h * safe_dpr).round().clamp(1.0, i32::MAX as f64) as i32;
+    (css_h, px)
+}
+
+fn cancel_wrapper_await_height(webview: Option<&ICoreWebView2>) {
+    if let Some(wv) = webview {
+        exec_script_fire_and_forget(wv, "try{window.__coworkCancelAwaitHeight();}catch(_){}");
+    }
+}
+
+fn apply_controller_bounds(
+    inner: &Inner,
+    controller: Option<&ICoreWebView2Controller>,
+    bounds: (i32, i32),
+) {
+    if let Some(ctrl) = controller {
         // SAFETY: `ctrl` is valid on the UI thread; bounds are in `host_hwnd` physical pixels.
         unsafe {
             let _ = ctrl.SetBounds(RECT {
                 left: 0,
                 top: 0,
-                right: w,
-                bottom: h,
+                right: bounds.0.max(0),
+                bottom: bounds.1.max(0),
             });
         }
         commit_dcomp(inner);
+    }
+}
+
+fn flush_pending_grow(inner: &Inner, expected_generation: Option<u64>) {
+    let (host_hwnd, reported_h, should_reconcile) = {
+        let mut st = inner.state.borrow_mut();
+        let matches = st
+            .pending_grow
+            .as_ref()
+            .is_some_and(|pg| expected_generation.is_none_or(|g| pg.generation == g));
+        if !matches {
+            return;
+        }
+        let pg = st.pending_grow.take().expect("checked above");
+        let reconcile = !st.destroyed && st.last_controller_bounds != st.last_bounds;
+        (
+            st.host_hwnd,
+            (!st.destroyed).then_some(pg.reported_h),
+            reconcile,
+        )
+    };
+    if is_live_hwnd(host_hwnd) {
+        unsafe {
+            let _ = KillTimer(Some(host_hwnd), TIMER_PENDING_GROW);
+            if should_reconcile {
+                let _ = SetTimer(
+                    Some(host_hwnd),
+                    TIMER_RECONCILE_BOUNDS,
+                    RECONCILE_BOUNDS_DELAY_MS,
+                    None,
+                );
+            }
+        }
+    }
+    if let Some(h) = reported_h {
+        emit_event(inner, BridgeEvent::Size(h));
+    }
+}
+
+fn reconcile_controller_bounds(inner: &Inner) {
+    let action = {
+        let mut st = inner.state.borrow_mut();
+        if st.destroyed || st.pending_grow.is_some() || st.last_controller_bounds == st.last_bounds
+        {
+            None
+        } else {
+            st.last_controller_bounds = st.last_bounds;
+            Some((st.controller.clone(), st.last_bounds))
+        }
+    };
+    if let Some((controller, bounds)) = action {
+        apply_controller_bounds(inner, controller.as_ref(), bounds);
+    }
+}
+
+fn sync_bounds(inner: &Rc<Inner>) {
+    let host_hwnd = {
+        let st = inner.state.borrow();
+        if st.destroyed {
+            return;
+        }
+        st.host_hwnd
+    };
+    if !is_live_hwnd(host_hwnd) {
+        return;
+    }
+    let (w, h) = client_size(host_hwnd);
+    let (controller, webview_to_cancel, kill_grow_timer, kill_reconcile_timer, desired_if_changed) = {
+        let mut st = inner.state.borrow_mut();
+        if st.destroyed {
+            return;
+        }
+        let host_changed = (w, h) != st.last_bounds;
+        if host_changed {
+            st.last_bounds = (w, h);
+        }
+        let mut cancel_wv = None;
+        let mut kill_grow = false;
+        if let Some(pg) = st.pending_grow.as_ref()
+            && (pg.width_px != w || h >= pg.target_h_px.saturating_sub(2))
+        {
+            st.pending_grow = None;
+            cancel_wv = st.webview.clone();
+            kill_grow = true;
+        }
+        let desired = if let Some(pg) = st.pending_grow.as_ref() {
+            (w, pg.target_h_px.max(h))
+        } else {
+            (w, h)
+        };
+        let kill_reconcile = st.pending_grow.is_none() && desired == (w, h);
+        let ctrl_changed = desired != st.last_controller_bounds;
+        if !host_changed && !ctrl_changed && !kill_grow {
+            return;
+        }
+        if ctrl_changed {
+            st.last_controller_bounds = desired;
+        }
+        (
+            ctrl_changed.then(|| st.controller.clone()).flatten(),
+            cancel_wv,
+            kill_grow,
+            kill_reconcile,
+            ctrl_changed.then_some(desired),
+        )
+    };
+    if kill_grow_timer || kill_reconcile_timer {
+        unsafe {
+            if kill_grow_timer {
+                let _ = KillTimer(Some(host_hwnd), TIMER_PENDING_GROW);
+            }
+            if kill_reconcile_timer {
+                let _ = KillTimer(Some(host_hwnd), TIMER_RECONCILE_BOUNDS);
+            }
+        }
+    }
+    cancel_wrapper_await_height(webview_to_cancel.as_ref());
+    if let (Some(ctrl), Some(desired)) = (controller.as_ref(), desired_if_changed) {
+        apply_controller_bounds(inner, Some(ctrl), desired);
         schedule_notify_position(host_hwnd);
     }
 }
@@ -1321,7 +1549,9 @@ fn on_controller_created(
         st.dcomp = dcomp;
         st.webview = Some(webview.clone());
         st.last_bounds = (w, h);
+        st.last_controller_bounds = (w, h);
         st.last_visible = Some(visible);
+        set_inline_visible_counted(inner.contain_scroll, &mut st, visible);
     }
 
     install_webview_handlers(inner, &controller, &webview);
@@ -1846,10 +2076,33 @@ fn load_wrapper(inner: &Rc<Inner>) {
         st.wrapper_served = false;
         st.main_loaded = false;
         st.expected_nav_id = None;
-        (webview, base_origin, old_filter, wrapper_url)
+        let had_pending_grow = st.pending_grow.take().is_some();
+        let reconcile = (st.last_controller_bounds != st.last_bounds).then(|| {
+            st.last_controller_bounds = st.last_bounds;
+            (st.controller.clone(), st.last_bounds)
+        });
+        (
+            webview,
+            base_origin,
+            old_filter,
+            wrapper_url,
+            st.host_hwnd,
+            had_pending_grow,
+            reconcile,
+        )
     };
 
-    let (webview, base_origin, old_filter, wrapper_url) = prep;
+    let (webview, base_origin, old_filter, wrapper_url, host_hwnd, had_pending_grow, reconcile) =
+        prep;
+    if (had_pending_grow || reconcile.is_some()) && is_live_hwnd(host_hwnd) {
+        unsafe {
+            let _ = KillTimer(Some(host_hwnd), TIMER_PENDING_GROW);
+            let _ = KillTimer(Some(host_hwnd), TIMER_RECONCILE_BOUNDS);
+        }
+    }
+    if let Some((controller, bounds)) = reconcile {
+        apply_controller_bounds(inner, controller.as_ref(), bounds);
+    }
     if let Some(prev_origin) = old_filter {
         if !prev_origin.is_empty() {
             let old_pat = to_wide(&format!("{prev_origin}{WRAPPER_PATH_PREFIX}*"));
@@ -1878,12 +2131,165 @@ fn load_wrapper(inner: &Rc<Inner>) {
     }
 }
 
+fn handle_reported_size(inner: &Rc<Inner>, reported_h: f32, dpr: f64) {
+    let (target_css_h, target_h_px) = pregrow_target_height_px(reported_h, dpr);
+    enum Plan {
+        EmitImmediate {
+            host_hwnd: HWND,
+            had_pending: bool,
+            cancel_wv: Option<ICoreWebView2>,
+            reconcile: Option<(Option<ICoreWebView2Controller>, (i32, i32))>,
+            schedule_reconcile: bool,
+        },
+        PreGrow {
+            host_hwnd: HWND,
+            controller: ICoreWebView2Controller,
+            webview: ICoreWebView2,
+            generation: u64,
+            bounds_changed: bool,
+            bounds: (i32, i32),
+        },
+    }
+    let plan = {
+        let mut st = inner.state.borrow_mut();
+        if st.destroyed {
+            return;
+        }
+        let (host_w, host_h) = st.last_bounds;
+        let can_pregrow = inner.contain_scroll
+            && st.main_loaded
+            && st.last_visible == Some(true)
+            && st.composition.is_some()
+            && host_w > 0
+            && host_h > 0
+            && target_h_px > host_h;
+        if can_pregrow
+            && let (Some(controller), Some(webview)) = (st.controller.clone(), st.webview.clone())
+        {
+            st.next_grow_generation = st.next_grow_generation.wrapping_add(1);
+            let generation = st.next_grow_generation;
+            st.pending_grow = Some(PendingGrow {
+                generation,
+                reported_h,
+                target_h_px,
+                width_px: host_w,
+            });
+            let bounds = (host_w, target_h_px);
+            let bounds_changed = st.last_controller_bounds != bounds;
+            if bounds_changed {
+                st.last_controller_bounds = bounds;
+            }
+            Plan::PreGrow {
+                host_hwnd: st.host_hwnd,
+                controller,
+                webview,
+                generation,
+                bounds_changed,
+                bounds,
+            }
+        } else {
+            let had_pending = st.pending_grow.take().is_some();
+            let cancel_wv = had_pending.then(|| st.webview.clone()).flatten();
+            // If content returned to the current host height after an aborted pre-grow, `WM_SIZE`
+            // will not fire, so restore `controller` bounds immediately; if it shrank below
+            // `host_h`, let Rune's upcoming `WM_SIZE` resize it and arm a fallback reconcile timer.
+            let mismatch = st.last_controller_bounds != (host_w, host_h);
+            let reconcile = (mismatch && target_h_px == host_h).then(|| {
+                st.last_controller_bounds = (host_w, host_h);
+                (st.controller.clone(), (host_w, host_h))
+            });
+            let schedule_reconcile = mismatch && reconcile.is_none();
+            Plan::EmitImmediate {
+                host_hwnd: st.host_hwnd,
+                had_pending,
+                cancel_wv,
+                reconcile,
+                schedule_reconcile,
+            }
+        }
+    };
+    match plan {
+        Plan::EmitImmediate {
+            host_hwnd,
+            had_pending,
+            cancel_wv,
+            reconcile,
+            schedule_reconcile,
+        } => {
+            if (had_pending || reconcile.is_some() || schedule_reconcile) && is_live_hwnd(host_hwnd)
+            {
+                unsafe {
+                    if had_pending {
+                        let _ = KillTimer(Some(host_hwnd), TIMER_PENDING_GROW);
+                    }
+                    if reconcile.is_some() {
+                        let _ = KillTimer(Some(host_hwnd), TIMER_RECONCILE_BOUNDS);
+                    } else if schedule_reconcile {
+                        let _ = SetTimer(
+                            Some(host_hwnd),
+                            TIMER_RECONCILE_BOUNDS,
+                            RECONCILE_BOUNDS_DELAY_MS,
+                            None,
+                        );
+                    }
+                }
+            }
+            cancel_wrapper_await_height(cancel_wv.as_ref());
+            if let Some((controller, bounds)) = reconcile {
+                apply_controller_bounds(inner, controller.as_ref(), bounds);
+            }
+            emit_event(inner, BridgeEvent::Size(reported_h));
+        }
+        Plan::PreGrow {
+            host_hwnd,
+            controller,
+            webview,
+            generation,
+            bounds_changed,
+            bounds,
+        } => {
+            // Pre-size WebView2's composition surface while `host_hwnd`/`clip_hwnd` stay at the
+            // old height so Chromium rasterizes the newly revealed rows before Rune pushes
+            // following inline text down.
+            if bounds_changed {
+                apply_controller_bounds(inner, Some(&controller), bounds);
+            }
+            let js = format!(
+                "try{{window.__coworkAwaitHeight({generation},{target_css_h:.0});}}catch(_){{}}"
+            );
+            exec_script_fire_and_forget(&webview, &js);
+            if is_live_hwnd(host_hwnd) {
+                unsafe {
+                    let _ = KillTimer(Some(host_hwnd), TIMER_RECONCILE_BOUNDS);
+                    let _ = SetTimer(
+                        Some(host_hwnd),
+                        TIMER_PENDING_GROW,
+                        PENDING_GROW_TIMEOUT_MS,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn handle_bridge_message(inner: &Rc<Inner>, raw: &str) {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
         return;
     };
+    if val.get("type").and_then(Value::as_str) == Some("sizeReady") {
+        if let Some(generation) = val.get("generation").and_then(Value::as_u64) {
+            flush_pending_grow(inner, Some(generation));
+        }
+        return;
+    }
     if let Some(ev) = parse_bridge_value(&val) {
-        emit_event(inner, ev);
+        if let BridgeEvent::Size(h) = ev {
+            let dpr = val.get("dpr").and_then(Value::as_f64).unwrap_or(1.0);
+            handle_reported_size(inner, h, dpr);
+        } else {
+            emit_event(inner, ev);
+        }
     }
 }
 
@@ -2352,17 +2758,39 @@ unsafe fn suppress_scroll_redraw_flags(lparam: LPARAM) {
     }
 }
 
+unsafe fn is_geometry_update(lparam: LPARAM) -> bool {
+    let wp = lparam.0 as *const WINDOWPOS;
+    if wp.is_null() {
+        return false;
+    }
+    let flags = unsafe { (*wp).flags };
+    let state_flags = SWP_SHOWWINDOW | SWP_HIDEWINDOW | SWP_FRAMECHANGED;
+    (flags & state_flags).0 == 0 && (flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE)
+}
+
+unsafe fn mark_inline_geometry_moved_if_visible(hwnd: HWND, contain_scroll: bool, lparam: LPARAM) {
+    if contain_scroll
+        && unsafe { is_geometry_update(lparam) }
+        && unsafe { IsWindowVisible(hwnd).as_bool() }
+    {
+        INLINE_GEOMETRY_MOVED.with(|c| c.set(true));
+    }
+}
+
 unsafe extern "system" fn container_subclass_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
     _uid: usize,
-    _data: usize,
+    data: usize,
 ) -> LRESULT {
     let result = catch_unwind(AssertUnwindSafe(|| {
         match msg {
-            WM_WINDOWPOSCHANGING => unsafe { suppress_scroll_redraw_flags(lparam) },
+            WM_WINDOWPOSCHANGING => unsafe {
+                suppress_scroll_redraw_flags(lparam);
+                mark_inline_geometry_moved_if_visible(hwnd, data != 0, lparam);
+            },
             WM_NCDESTROY => unsafe {
                 let _ = RemoveWindowSubclass(
                     hwnd,
@@ -2628,6 +3056,24 @@ unsafe extern "system" fn host_wndproc(
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_TIMER if wparam.0 == TIMER_PENDING_GROW => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_PENDING_GROW);
+            }
+            if let Some(inner) = lookup_host_view(hwnd) {
+                flush_pending_grow(&inner, None);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_RECONCILE_BOUNDS => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_RECONCILE_BOUNDS);
+            }
+            if let Some(inner) = lookup_host_view(hwnd) {
+                reconcile_controller_bounds(&inner);
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_NOTIFY_POS => {
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_NOTIFY_POS);
@@ -2699,7 +3145,10 @@ unsafe extern "system" fn clip_subclass_proc(
             Rc::from_raw(ptr)
         };
         if msg == WM_WINDOWPOSCHANGING {
-            unsafe { suppress_scroll_redraw_flags(lparam) };
+            unsafe {
+                suppress_scroll_redraw_flags(lparam);
+                mark_inline_geometry_moved_if_visible(hwnd, ctx.contain_scroll, lparam);
+            }
             return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
         }
         let ret = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
@@ -3074,7 +3523,7 @@ fn build_wrapper_html(
     let is_fullscreen_js = if show_expand { "false" } else { "true" };
 
     format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>:root{{--cw-bg:rgba(255,255,255,0.78);--cw-bg-hover:rgba(255,255,255,0.94);--cw-border:rgba(0,0,0,0.12);--cw-fg:#52525b;--cw-fg-hover:#18181b;}}{layout_css}#controls{{position:fixed;top:8px;right:8px;display:flex;gap:4px;z-index:10;opacity:0;pointer-events:none;transition:opacity 150ms ease;}}body:hover #controls,body.cw-hover #controls,#controls:focus-within{{opacity:1;pointer-events:auto;}}#expand{{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;margin:0;border-radius:6px;cursor:pointer;background:var(--cw-bg);border:1px solid var(--cw-border);color:var(--cw-fg);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);box-shadow:0 1px 2px rgba(0,0,0,0.06);transition:background 120ms ease,color 120ms ease;}}#expand:hover{{background:var(--cw-bg-hover);color:var(--cw-fg-hover);}}#expand:focus-visible{{outline:2px solid var(--cw-fg);outline-offset:1px;}}</style></head><body>{body_html}<script>(function(){{var f=document.getElementById('f');var stage=document.getElementById('stage');var isFullscreen={is_fullscreen_js};var expectedSrc={safe_src_js};var lastTheme=null;var loaded=false;function post(obj){{try{{window.chrome.webview.postMessage(JSON.stringify(obj));}}catch(_){{}}}}function isActive(){{return document.activeElement===f&&(!navigator.userActivation||navigator.userActivation.isActive!==false);}}function syncChrome(t){{if(!t||!t.variables)return;var r=document.documentElement.style,v=t.variables;if(v['--popover']){{r.setProperty('--cw-bg','color-mix(in srgb,'+v['--popover']+' 82%,transparent)');r.setProperty('--cw-bg-hover',v['--popover']);}}if(v['--border'])r.setProperty('--cw-border',v['--border']);if(v['--muted-foreground'])r.setProperty('--cw-fg',v['--muted-foreground']);if(v['--foreground'])r.setProperty('--cw-fg-hover',v['--foreground']);}}function sendTheme(t){{if(!t||!f.contentWindow)return;try{{f.contentWindow.postMessage({{jsonrpc:'2.0',method:'ui/notifications/host-context-changed',params:{{theme:t.appearance,styles:{{variables:t.variables}}}}}},'*');}}catch(_){{}}}}window.__coworkSetTheme=function(theme,bg){{lastTheme=theme;syncChrome(theme);if(bg){{var sc=document.getElementById('scroller');if(sc){{sc.style.background=bg;}}else{{document.documentElement.style.background=bg;if(document.body)document.body.style.background=bg;}}}}if(loaded)sendTheme(theme);}};window.__coworkSetZoom=function(z){{var s=(typeof z==='number'&&isFinite(z)&&z>=0.5&&z<=2.0)?z:1;if(stage){{stage.style.zoom=String(s);}}}};window.__coworkSetHovered=function(on){{if(document.body)document.body.classList.toggle('cw-hover',!!on);}};try{{var initRaw={initial_theme_js};if(initRaw){{var initT=JSON.parse(initRaw);lastTheme=initT;syncChrome(initT);}}}}catch(_){{}}var exp=document.getElementById('expand');if(exp){{exp.addEventListener('click',function(ev){{if(!ev.isTrusted)return;ev.preventDefault();if(document.body)document.body.classList.remove('cw-hover');exp.blur();post({{type:'expand'}});}});}}if(isFullscreen){{window.addEventListener('keydown',function(ev){{if(!ev.isTrusted)return;if(ev.key==='Escape'){{ev.preventDefault();post({{type:'escape'}});return;}}if((ev.metaKey||ev.ctrlKey)&&!ev.altKey){{if(ev.key==='='||ev.key==='+'){{ev.preventDefault();post({{type:'zoom',delta:25}});}}else if(ev.key==='-'||ev.key==='_'){{ev.preventDefault();post({{type:'zoom',delta:-25}});}}else if(ev.key==='0'){{ev.preventDefault();post({{type:'zoom',delta:0}});}}}}}});}}f.addEventListener('load',function(){{loaded=true;if(lastTheme)sendTheme(lastTheme);post({{type:'loaded'}});}});f.addEventListener('error',function(){{post({{type:'error'}});}});window.addEventListener('message',function(ev){{if(!f.contentWindow||ev.source!==f.contentWindow)return;var d=ev.data;if(!d||d.jsonrpc!=='2.0'||typeof d.method!=='string')return;var p=(d.params&&typeof d.params==='object')?d.params:{{}};if(d.method==='ui/notifications/size-changed'){{if(typeof p.height==='number'&&isFinite(p.height)&&p.height>0){{if(isFullscreen){{var clamped=Math.max(80,Math.min(20000,Math.ceil(p.height)));f.style.height=clamped+'px';}}post({{type:'size',height:p.height}});}}}}else if(d.method==='ui/open-link'){{if(!isActive()||typeof p.url!=='string'||!/^https?:\/\//i.test(p.url))return;post({{type:'openLink',url:p.url}});if(d.id!==undefined){{try{{f.contentWindow.postMessage({{jsonrpc:'2.0',id:d.id,result:{{}}}},'*');}}catch(_){{}}}}}}else if(d.method==='cowork/notifications/open-image'){{if(!isActive()||typeof p.src!=='string')return;if(!/^https?:\/\//i.test(p.src)&&!/^data:image\//i.test(p.src))return;post({{type:'openImage',src:p.src,alt:typeof p.alt==='string'?p.alt:''}});}}else if(d.method==='cowork/notifications/keydown'){{if(p.key==='Escape'){{post({{type:'escape'}});}}}}}});if(f.getAttribute('src')!==expectedSrc){{f.src=expectedSrc;}}}})();</script></body></html>"#
+        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>:root{{--cw-bg:rgba(255,255,255,0.78);--cw-bg-hover:rgba(255,255,255,0.94);--cw-border:rgba(0,0,0,0.12);--cw-fg:#52525b;--cw-fg-hover:#18181b;}}{layout_css}#controls{{position:fixed;top:8px;right:8px;display:flex;gap:4px;z-index:10;opacity:0;pointer-events:none;transition:opacity 150ms ease;}}body:hover #controls,body.cw-hover #controls,#controls:focus-within{{opacity:1;pointer-events:auto;}}#expand{{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;margin:0;border-radius:6px;cursor:pointer;background:var(--cw-bg);border:1px solid var(--cw-border);color:var(--cw-fg);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);box-shadow:0 1px 2px rgba(0,0,0,0.06);transition:background 120ms ease,color 120ms ease;}}#expand:hover{{background:var(--cw-bg-hover);color:var(--cw-fg-hover);}}#expand:focus-visible{{outline:2px solid var(--cw-fg);outline-offset:1px;}}</style></head><body>{body_html}<script>(function(){{var f=document.getElementById('f');var stage=document.getElementById('stage');var isFullscreen={is_fullscreen_js};var expectedSrc={safe_src_js};var lastTheme=null;var loaded=false;function post(obj){{try{{window.chrome.webview.postMessage(JSON.stringify(obj));}}catch(_){{}}}}function isActive(){{return document.activeElement===f&&(!navigator.userActivation||navigator.userActivation.isActive!==false);}}function syncChrome(t){{if(!t||!t.variables)return;var r=document.documentElement.style,v=t.variables;if(v['--popover']){{r.setProperty('--cw-bg','color-mix(in srgb,'+v['--popover']+' 82%,transparent)');r.setProperty('--cw-bg-hover',v['--popover']);}}if(v['--border'])r.setProperty('--cw-border',v['--border']);if(v['--muted-foreground'])r.setProperty('--cw-fg',v['--muted-foreground']);if(v['--foreground'])r.setProperty('--cw-fg-hover',v['--foreground']);}}function sendTheme(t){{if(!t||!f.contentWindow)return;try{{f.contentWindow.postMessage({{jsonrpc:'2.0',method:'ui/notifications/host-context-changed',params:{{theme:t.appearance,styles:{{variables:t.variables}}}}}},'*');}}catch(_){{}}}}window.__coworkSetTheme=function(theme,bg){{lastTheme=theme;syncChrome(theme);if(bg){{var sc=document.getElementById('scroller');if(sc){{sc.style.background=bg;}}else{{document.documentElement.style.background=bg;if(document.body)document.body.style.background=bg;}}}}if(loaded)sendTheme(theme);}};window.__coworkSetZoom=function(z){{var s=(typeof z==='number'&&isFinite(z)&&z>=0.5&&z<=2.0)?z:1;if(stage){{stage.style.zoom=String(s);}}}};window.__coworkSetHovered=function(on){{if(document.body)document.body.classList.toggle('cw-hover',!!on);}};var awaitToken=0;window.__coworkCancelAwaitHeight=function(){{awaitToken++;}};window.__coworkAwaitHeight=function(generation,targetH){{var tok=++awaitToken,done=false,painting=false,t0=performance.now();function finish(){{if(done||tok!==awaitToken)return;done=true;window.removeEventListener('resize',onResize);post({{type:'sizeReady',generation:generation}});}}function onResize(){{if(tok!==awaitToken){{window.removeEventListener('resize',onResize);return;}}if(window.innerHeight>=targetH-1)tick();}}function tick(){{if(done||tok!==awaitToken||painting)return;if(window.innerHeight>=targetH-1||performance.now()-t0>=100){{painting=true;requestAnimationFrame(function(){{if(done||tok!==awaitToken)return;requestAnimationFrame(finish);}});return;}}requestAnimationFrame(tick);}}window.addEventListener('resize',onResize);tick();}};try{{var initRaw={initial_theme_js};if(initRaw){{var initT=JSON.parse(initRaw);lastTheme=initT;syncChrome(initT);}}}}catch(_){{}}var exp=document.getElementById('expand');if(exp){{exp.addEventListener('click',function(ev){{if(!ev.isTrusted)return;ev.preventDefault();if(document.body)document.body.classList.remove('cw-hover');exp.blur();post({{type:'expand'}});}});}}if(isFullscreen){{window.addEventListener('keydown',function(ev){{if(!ev.isTrusted)return;if(ev.key==='Escape'){{ev.preventDefault();post({{type:'escape'}});return;}}if((ev.metaKey||ev.ctrlKey)&&!ev.altKey){{if(ev.key==='='||ev.key==='+'){{ev.preventDefault();post({{type:'zoom',delta:25}});}}else if(ev.key==='-'||ev.key==='_'){{ev.preventDefault();post({{type:'zoom',delta:-25}});}}else if(ev.key==='0'){{ev.preventDefault();post({{type:'zoom',delta:0}});}}}}}});}}f.addEventListener('load',function(){{loaded=true;if(lastTheme)sendTheme(lastTheme);post({{type:'loaded'}});}});f.addEventListener('error',function(){{post({{type:'error'}});}});window.addEventListener('message',function(ev){{if(!f.contentWindow||ev.source!==f.contentWindow)return;var d=ev.data;if(!d||d.jsonrpc!=='2.0'||typeof d.method!=='string')return;var p=(d.params&&typeof d.params==='object')?d.params:{{}};if(d.method==='ui/notifications/size-changed'){{if(typeof p.height==='number'&&isFinite(p.height)&&p.height>0){{if(isFullscreen){{var clamped=Math.max(80,Math.min(20000,Math.ceil(p.height)));f.style.height=clamped+'px';}}post({{type:'size',height:p.height,dpr:window.devicePixelRatio||1}});}}}}else if(d.method==='ui/open-link'){{if(!isActive()||typeof p.url!=='string'||!/^https?:\/\//i.test(p.url))return;post({{type:'openLink',url:p.url}});if(d.id!==undefined){{try{{f.contentWindow.postMessage({{jsonrpc:'2.0',id:d.id,result:{{}}}},'*');}}catch(_){{}}}}}}else if(d.method==='cowork/notifications/open-image'){{if(!isActive()||typeof p.src!=='string')return;if(!/^https?:\/\//i.test(p.src)&&!/^data:image\//i.test(p.src))return;post({{type:'openImage',src:p.src,alt:typeof p.alt==='string'?p.alt:''}});}}else if(d.method==='cowork/notifications/keydown'){{if(p.key==='Escape'){{post({{type:'escape'}});}}}}}});if(f.getAttribute('src')!==expectedSrc){{f.src=expectedSrc;}}}})();</script></body></html>"#
     )
 }
 
@@ -3171,6 +3620,22 @@ mod tests {
     }
 
     #[test]
+    fn pregrow_target_height_and_dwm_flush_count() {
+        assert_eq!(pregrow_target_height_px(40.0, 2.0), (80.0, 160));
+        assert_eq!(pregrow_target_height_px(650.2, 1.5), (651.0, 977));
+        assert_eq!(pregrow_target_height_px(500.0, f64::NAN), (500.0, 500));
+        assert_eq!(pregrow_target_height_px(500.0, 0.0), (500.0, 500));
+        assert_eq!(pregrow_target_height_px(99_999.0, 1.0), (20_000.0, 20_000));
+
+        assert_eq!(dwm_flush_count(false, None, Some(10)), 0);
+        assert_eq!(dwm_flush_count(false, Some(10), Some(10)), 0);
+        assert_eq!(dwm_flush_count(true, None, Some(10)), 1);
+        assert_eq!(dwm_flush_count(true, Some(9), Some(10)), 1);
+        assert_eq!(dwm_flush_count(true, Some(10), Some(10)), 2);
+        assert_eq!(dwm_flush_count(true, None, None), 1);
+    }
+
+    #[test]
     fn builds_inline_and_fullscreen_wrappers() {
         let inline = build_wrapper_html(
             "http://127.0.0.1:7337/cowork/html-render/id?renderToken=t#cowork-theme=1",
@@ -3185,6 +3650,8 @@ mod tests {
         assert!(inline.contains(r#"id="expand""#));
         assert!(inline.contains("Title &lt;1&gt;"));
         assert!(inline.contains("border-radius:8.00px"));
+        assert!(inline.contains("__coworkAwaitHeight"));
+        assert!(inline.contains("devicePixelRatio"));
         assert!(!inline.contains(r#"id="scroller""#));
 
         let full = build_wrapper_html(
@@ -3458,6 +3925,38 @@ mod tests {
             view.inner.state.borrow().composition.is_some(),
             "inline view should use windowless DirectComposition hosting"
         );
+        // Verify growing past the current `host_hwnd` height (500px -> 720px) pre-sizes the
+        // WebView2 controller before flushing `BridgeEvent::Size(720)` once rendered.
+        assert!(view.inner.state.borrow().main_loaded);
+        let initial_host_h = view.inner.state.borrow().last_bounds.1;
+        assert_eq!(initial_host_h, 500);
+        handle_bridge_message(&view.inner, r#"{"type":"size","height":720,"dpr":1}"#);
+        assert!(
+            view.inner.state.borrow().last_controller_bounds.1 >= 720,
+            "controller bounds should be pre-grown before emitting Size"
+        );
+        assert!(
+            inbox.drain().is_empty(),
+            "Size should wait for WebView2 paint completion before being emitted"
+        );
+        let mut grown_height = None;
+        let grow_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < grow_deadline && grown_height.is_none() {
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            for (_, ev) in inbox.drain() {
+                if let BridgeEvent::Size(h) = ev {
+                    grown_height = Some(h);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(grown_height, Some(720.0));
+        assert!(view.inner.state.borrow().pending_grow.is_none());
         // Verify vertical `WM_MOUSEWHEEL` delivered to `host_hwnd` is forwarded straight to
         // `top_hwnd` (so inline scrolling is owned natively by Rune).
         let wheel_seen = std::sync::Arc::new(std::sync::atomic::AtomicI16::new(0));

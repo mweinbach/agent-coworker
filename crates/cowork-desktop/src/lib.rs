@@ -1354,12 +1354,18 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             .poll(state.nav.current().active_thread_id.as_deref(), now, tx);
     changed |= state.chat_ui.charts.poll(now, tx);
     let (html_changed, html_actions) = state.chat_ui.html_renders.poll(
-        state.services.waker.as_ref(),
-        state.services.async_render_dirty.as_ref(),
+        state
+            .services
+            .poll_waker
+            .as_ref()
+            .or(state.services.waker.as_ref()),
         now,
         tx,
     );
-    changed |= html_changed;
+    if html_changed {
+        changed = true;
+        state.shared_dirty = true;
+    }
     for action in html_actions {
         match action {
             crate::views::chat::html_render::HtmlRenderAction::OpenLink(url) => {
@@ -1897,6 +1903,16 @@ pub fn run() {
         app = app.dev_state(save_dev_state, restore_dev_state);
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        app = app.on_frame_encoded(|frame| {
+            views::chat::html_render::on_frame_encoded(matches!(
+                frame.outcome(),
+                rune::FrameOutcome::Drawn
+            ));
+        });
+    }
+
     let main_handle = app.handle();
 
     let quick_chat_app = App::new(app_spec_for_mode(WindowMode::QuickChat))
@@ -1909,6 +1925,13 @@ pub fn run() {
         .on_close(|state, tx| {
             native::on_window_close(WINDOW_QUICK_CHAT, state, tx);
         });
+    #[cfg(target_os = "windows")]
+    let quick_chat_app = quick_chat_app.on_frame_encoded(|frame| {
+        views::chat::html_render::on_frame_encoded(matches!(
+            frame.outcome(),
+            rune::FrameOutcome::Drawn
+        ));
+    });
     let (quick_chat_handle, _) =
         app.window(WindowSpec::from_app(WINDOW_QUICK_CHAT, quick_chat_app));
 
@@ -1935,6 +1958,13 @@ pub fn run() {
         .on_close(|state, tx| {
             native::on_window_close(WINDOW_THREAD, state, tx);
         });
+    #[cfg(target_os = "windows")]
+    let thread_app = thread_app.on_frame_encoded(|frame| {
+        views::chat::html_render::on_frame_encoded(matches!(
+            frame.outcome(),
+            rune::FrameOutcome::Drawn
+        ));
+    });
     let (thread_handle, _) = app.window(WindowSpec::from_app(WINDOW_THREAD, thread_app));
 
     WINDOW_HUB.with(|cell| {

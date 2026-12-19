@@ -340,4 +340,220 @@ const leaked = [
         assert!(joined_text(&r_svg.tree).contains("Still here"));
         assert!(r_svg.svgs.values().next().unwrap().is_err());
     }
+
+    #[test]
+    fn streaming_does_not_lock_in_truncated_use_state_initializers() {
+        let theme = UiTheme::light_default();
+        let full = concat!(
+            "const tiers = { '18-Core': { badge: 'Entry' }, '20-Core Laptop': { badge: 'Sweet Spot' } }\n",
+            "const [tier, setTier] = useState('20-Core Laptop')\n",
+            "const [count, setCount] = useState(120)\n",
+            "const t = tiers[tier]\n",
+            "<Card title={t.badge}><Text>{count}</Text></Card>\n",
+        );
+
+        let mut state = UiStateSnapshot::new();
+        for end in 1..=full.len() {
+            if !full.is_char_boundary(end) {
+                continue;
+            }
+            if let Ok(prog) = compile(&full[..end], false)
+                && let Ok(res) = evaluate(&prog, &state, &theme, 720.0, None)
+            {
+                assert!(
+                    res.state.is_empty(),
+                    "unmodified streaming hook state leaked at byte {end}: {:?}",
+                    res.state
+                );
+                state = res.state;
+            }
+        }
+
+        let settled = compile(full, true).expect("compile settled");
+        let res = evaluate(&settled, &state, &theme, 720.0, None).expect("evaluate settled");
+        assert!(
+            joined_text(&res.tree).contains("120"),
+            "{}",
+            joined_text(&res.tree)
+        );
+        assert_eq!(res.state.get("0#0"), Some(&json!("20-Core Laptop")));
+        assert_eq!(res.state.get("0#1"), Some(&json!(120)));
+
+        // A user-toggled slot stays persisted while a subsequent streaming slot stays unpinned.
+        let partial = concat!(
+            "const [ok, setOk] = useState(false)\n",
+            "<Checkbox label=\"Ready\" checked={ok} onChange={setOk} />\n",
+            "const [n, setN] = useState(1",
+        );
+        let p_partial = compile(partial, false).expect("compile partial");
+        let r_partial = evaluate(&p_partial, &UiStateSnapshot::new(), &theme, 720.0, None).unwrap();
+        let mut checks = Vec::new();
+        find_handlers(&r_partial.tree, "Checkbox", "onChange", &mut checks);
+        let r_toggled = evaluate(
+            &p_partial,
+            &r_partial.state,
+            &theme,
+            720.0,
+            Some(&UiEvent {
+                handler: checks[0].clone(),
+                payload: json!(true),
+            }),
+        )
+        .unwrap();
+        assert_eq!(r_toggled.state.get("0#0"), Some(&json!(true)));
+        assert!(
+            !r_toggled.state.contains_key("0#1"),
+            "{:?}",
+            r_toggled.state
+        );
+
+        let completed = concat!(
+            "const [ok, setOk] = useState(false)\n",
+            "<Checkbox label=\"Ready\" checked={ok} onChange={setOk} />\n",
+            "const [n, setN] = useState(100)\n",
+            "<Text>{ok ? 'yes' : 'no'}:{n}</Text>\n",
+        );
+        let p_done = compile(completed, true).unwrap();
+        let r_done = evaluate(&p_done, &r_toggled.state, &theme, 720.0, None).unwrap();
+        let txt = joined_text(&r_done.tree);
+        assert!(txt.contains("yes") && txt.contains("100"), "{txt}");
+
+        // Settled programs persist lazy initializers across subsequent renders.
+        let lazy = compile(
+            "const [v, setV] = useState(() => Math.random())\n<Text>{v}</Text>",
+            true,
+        )
+        .unwrap();
+        let first = evaluate(&lazy, &UiStateSnapshot::new(), &theme, 720.0, None).unwrap();
+        let second = evaluate(&lazy, &first.state, &theme, 720.0, None).unwrap();
+        assert_eq!(first.state, second.state);
+        assert_eq!(joined_text(&first.tree), joined_text(&second.tree));
+    }
+
+    #[test]
+    fn inline_svg_strips_benign_root_layout_styles_and_rejects_unsafe_ones() {
+        let theme = UiTheme::light_default();
+        for src in [
+            r#"<svg viewBox="0 0 680 318" width={680} height={318} style={{ width: '100%', height: 'auto', display: 'block', maxWidth: 680, overflow: 'visible' }}><rect x="0" y="0" width="680" height="318" fill={theme.surface} /></svg>"#,
+            r#"<svg viewBox="0 0 680 318" style="width: 100%; height: auto; display: block; opacity: 0.9"><rect x="0" y="0" width="680" height="318" fill={theme.surface} /></svg>"#,
+            r#"<svg viewBox="0 0 680 318" width={680} height={318} style={{ width: '100%', fontFamily: 'sans-serif' }}><text x="10" y="20" fill={theme.text}>ok</text></svg>"#,
+        ] {
+            let prog = compile(src, true).unwrap();
+            let res = evaluate(&prog, &UiStateSnapshot::new(), &theme, 720.0, None).unwrap();
+            let bmp = res
+                .svgs
+                .values()
+                .next()
+                .unwrap()
+                .as_ref()
+                .unwrap_or_else(|e| panic!("expected ok for {src}: {e}"));
+            assert_eq!((bmp.width, bmp.height), (1360, 636));
+        }
+
+        for bad in [
+            r#"<svg viewBox="0 0 20 20" style={{ width: 'expression(alert(1))' }} />"#,
+            r#"<svg viewBox="0 0 20 20" style={{ width: 'url(https://example.org/x)' }} />"#,
+            r#"<svg viewBox="0 0 20 20" style={{ width: '100%; fill: url(https://example.org/x)' }} />"#,
+            r#"<svg viewBox="0 0 20 20" style={{ width: '100%', background: 'url(https://example.org/x)' }} />"#,
+            r#"<svg viewBox="0 0 20 20" style="/* url(https://example.org/x) */ width: 100%" />"#,
+            r#"<svg viewBox="0 0 20 20"><rect style={{ width: '100%' }} /></svg>"#,
+        ] {
+            let prog = compile(bad, true).unwrap();
+            let res = evaluate(&prog, &UiStateSnapshot::new(), &theme, 720.0, None).unwrap();
+            assert!(
+                res.svgs.values().next().unwrap().is_err(),
+                "expected SVG error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn flow_compiles_to_escaped_mermaid_with_groups_tones_and_reserved_ids() {
+        let src = r#"
+<Flow
+  direction="LR"
+  caption="Package overview"
+  groups={[
+    { id: "end", label: 'N1X [TSMC 3 nm] & "Co-dev"' },
+    { id: "empty", label: "Unused" },
+  ]}
+  nodes={[
+    { id: "class", group: "end", title: "Grace CPU (20-core)", subtitle: "10× X925; 10× A725", tone: "accent", active: true },
+    { id: "graph", group: "end", title: "Blackwell GPU", shape: "rounded", dimmed: true },
+    { id: "mem", title: "LPDDR5X #9400", shape: "cylinder", tone: "warning" },
+  ]}
+  edges={[
+    { from: "class", to: "graph", label: "NVLink | C2C", bidirectional: true, tone: "accent" },
+    { from: "end", to: "mem", label: "300 GB/s", dashed: true, dimmed: true },
+    { from: "mem", to: "io", arrow: false },
+  ]}
+/>
+"#;
+        let prog = compile(src, true).expect("compile flow");
+        let theme = UiTheme::light_default();
+        let res = evaluate(&prog, &UiStateSnapshot::new(), &theme, 720.0, None).unwrap();
+        let UiNode::Element { tag, props, .. } = res.tree else {
+            panic!("expected Mermaid element, got {:?}", res.tree);
+        };
+        assert_eq!(tag, "Mermaid");
+        assert_eq!(
+            props.get("caption").and_then(|v| v.as_str()),
+            Some("Package overview")
+        );
+        let code = props
+            .get("code")
+            .and_then(|v| v.as_str())
+            .expect("mermaid code");
+        assert!(code.starts_with("flowchart LR\n"), "{code}");
+        assert!(
+            code.contains("subgraph g0 [\"N1X [TSMC 3 nm] &amp; #quot;Co-dev#quot;\"]"),
+            "{code}"
+        );
+        assert!(!code.contains("Unused"), "empty group omitted: {code}");
+        assert!(
+            code.contains("n0[\"Grace CPU (20-core)<br/>10× X925#59; 10× A725\"]:::f_accent_a"),
+            "{code}"
+        );
+        assert!(code.contains("n1(\"Blackwell GPU\"):::f_dim"), "{code}");
+        assert!(
+            code.contains("n2[(\"LPDDR5X #35;9400\")]:::f_warning"),
+            "{code}"
+        );
+        assert!(code.contains("n0 <-->|\"NVLink | C2C\"| n1"), "{code}");
+        assert!(code.contains("g0 -.->|\"300 GB/s\"| n2"), "{code}");
+        assert!(code.contains("n3[\"io\"]"), "{code}");
+        assert!(code.contains("n2 --- n3"), "{code}");
+        assert!(
+            code.contains(&format!(
+                "classDef f_accent_a fill:{},stroke:{},stroke-width:2px",
+                theme.accent, theme.accent
+            )),
+            "{code}"
+        );
+        assert!(
+            code.contains(&format!(
+                "linkStyle 0 stroke:{},stroke-width:2px",
+                theme.accent
+            )),
+            "{code}"
+        );
+        assert!(
+            code.contains(&format!(
+                "linkStyle 1 stroke:{},stroke-width:1px",
+                theme.border
+            )),
+            "{code}"
+        );
+
+        // Empty Flow emits an empty Mermaid code prop without panicking.
+        let empty = compile("<Flow nodes={[]} edges={[]} />", true).unwrap();
+        let empty_res = evaluate(&empty, &UiStateSnapshot::new(), &theme, 720.0, None).unwrap();
+        match empty_res.tree {
+            UiNode::Element { tag, props, .. } => {
+                assert_eq!(tag, "Mermaid");
+                assert_eq!(props.get("code").and_then(|v| v.as_str()), Some(""));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }

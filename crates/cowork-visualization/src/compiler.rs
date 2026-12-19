@@ -453,6 +453,7 @@ pub fn repair_streaming_source(src: &str) -> Vec<String> {
     let mut cut = len;
     let mut close_stack = stack.clone();
     let mut needs_newline = false;
+    let mut skip_primary = false;
 
     if let Some(open_lt) = tag_open_stack
         .first()
@@ -486,25 +487,35 @@ pub fn repair_streaming_source(src: &str) -> Vec<String> {
             cut = open_brace;
             close_stack.truncate(idx);
         }
-    } else if let Some((_, s_start)) = active_string {
-        cut = s_start;
-    } else if let Some(t_start) = active_template {
-        cut = t_start;
+    } else if active_string.is_some() || active_template.is_some() {
+        skip_primary = true;
     } else if let Some(c_start) = active_block_comment {
-        cut = c_start;
+        if mode == Mode::Js && matches!(prev, TokenKind::ExprOp | TokenKind::KeywordExpr) {
+            skip_primary = true;
+        } else {
+            cut = c_start;
+        }
     } else if active_line_comment {
-        needs_newline = true;
+        if mode == Mode::Js && matches!(prev, TokenKind::ExprOp | TokenKind::KeywordExpr) {
+            skip_primary = true;
+        } else {
+            needs_newline = true;
+        }
+    } else if mode == Mode::Js && matches!(prev, TokenKind::ExprOp | TokenKind::KeywordExpr) {
+        skip_primary = true;
     }
 
-    if cut == len && needs_newline {
-        let mut s = src.to_owned();
-        s.push('\n');
-        append_closers(&mut s, &close_stack);
-        push_unique(s);
-    } else {
-        let mut s = src[..cut].to_owned();
-        append_closers(&mut s, &close_stack);
-        push_unique(s);
+    if !skip_primary {
+        if cut == len && needs_newline {
+            let mut s = src.to_owned();
+            s.push('\n');
+            append_closers(&mut s, &close_stack);
+            push_unique(s);
+        } else {
+            let mut s = src[..cut].to_owned();
+            append_closers(&mut s, &close_stack);
+            push_unique(s);
+        }
     }
 
     // If trimming an unfinished expression inside JSX left a dangling outer JsxExpr, try dropping it too.
@@ -1223,5 +1234,38 @@ mod tests {
         assert!(compile(src, false).is_ok());
         assert_eq!(insert_jsx_semicolons("const s = \"\\"), "const s = \"\\");
         assert_eq!(insert_jsx_semicolons("`\\"), "`\\");
+    }
+
+    #[test]
+    fn repair_streaming_source_does_not_synthesize_empty_calls_mid_argument() {
+        for partial in [
+            "const tiers = { a: 1 }\nconst [tier, setTier] = useState('20-Core Laptop",
+            "const tiers = { a: 1 }\nconst [tier, setTier] = useState(`20-Core",
+            "const tiers = { a: 1 }\nconst [tier, setTier] = useState(",
+            "const tiers = { a: 1 }\nconst [tier, setTier] = useState( // pending",
+            "const tiers = { a: 1 }\nconst [tier, setTier] = useState('a', ",
+            "const [tier, setTier] = useState('20-Core Laptop",
+        ] {
+            let candidates = repair_streaming_source(partial);
+            assert!(
+                candidates.iter().all(|c| !c.contains("useState()")),
+                "unexpected empty useState() in {candidates:?} for {partial:?}"
+            );
+            assert!(
+                candidates.iter().all(|c| !c.contains("useState('a', )")),
+                "unexpected trailing-comma useState() in {candidates:?} for {partial:?}"
+            );
+        }
+        // Prior complete statement is still retained when a following call is cut mid-string.
+        let with_prior = "const [a, setA] = useState(false)\n<Checkbox checked={a} />\nconst [b, setB] = useState('open";
+        let candidates = repair_streaming_source(with_prior);
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.contains("<Checkbox checked={a} />") && !c.contains("useState()")),
+            "{candidates:?}"
+        );
+        // Complete `useState()` at rest is still accepted.
+        assert!(compile("const [x, setX] = useState()\n<Text>{x}</Text>", true).is_ok());
     }
 }

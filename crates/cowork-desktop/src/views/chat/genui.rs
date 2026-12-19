@@ -524,6 +524,7 @@ pub(super) fn render_ui_block(
                 svgs: &svgs,
                 inputs: &hooks.genui_inputs,
                 render_md,
+                streaming,
             };
             widgets::render_tree(&ctx, &tree, streaming)
         }
@@ -1142,6 +1143,151 @@ mod tests {
             assert!(
                 !crate::poll_app(&mut rt.state, 10.0 + i as f64 * 0.016, &mut tx),
                 "expected zero idle commits after GenUI settled"
+            );
+        }
+        assert_eq!(rt.state.chat_ui.genui.revision, rev_before);
+    }
+
+    #[test]
+    fn reactive_jsx_recovers_after_mid_string_use_state_and_renders_styled_svg() {
+        let mut s = crate::state::AppState::default();
+        crate::scene_insights(&mut s);
+        s.onboarding.completed = true;
+        s.desktop_settings.reduce_motion = true;
+        s.desktop_settings.theme = crate::theme::ThemePreference::Light;
+        s.system_dark_override = Some(false);
+
+        let set_msg = |state: &mut crate::state::AppState, content: &str, streaming: bool| {
+            state
+                .thread_runtime_by_id
+                .get_mut("release-check")
+                .unwrap()
+                .replace_feed(vec![crate::state::FeedItem::Message {
+                    id: "m1".into(),
+                    role: crate::state::FeedMessageRole::Assistant,
+                    content: content.to_owned(),
+                    client_message_id: None,
+                    attachments: Vec::new(),
+                    references: Vec::new(),
+                    citations: Vec::new(),
+                    streaming,
+                    timestamp_ms: 1,
+                }]);
+        };
+        let partial = concat!(
+            "```ui\n",
+            "const tiers = { '20-Core Laptop': { badge: 'Sweet Spot' } }\n",
+            "const [tier, setTier] = useState('20-Core Laptop",
+        );
+        set_msg(&mut s, partial, true);
+
+        let mut rt = Runtime::new(s, crate::root_view, (1160.0, 900.0), Env::new(false, 1.0));
+        rt.poll = Some(crate::poll_app);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let settled = concat!(
+            "```ui\n",
+            "const tiers = { '20-Core Laptop': { badge: 'Sweet Spot' } }\n",
+            "const [tier, setTier] = useState('20-Core Laptop')\n",
+            "const t = tiers[tier]\n",
+            "<Card title=\"Silicon\" badge={t.badge}>\n",
+            "  <svg viewBox=\"0 0 200 80\" width={200} height={80} alt=\"Arch diagram\" style={{ width: '100%', height: 'auto', display: 'block' }}>\n",
+            "    <rect x=\"0\" y=\"0\" width=\"200\" height=\"80\" fill={theme.surface} />\n",
+            "  </svg>\n",
+            "</Card>\n",
+            "```\n",
+        );
+        set_msg(&mut rt.state, settled, false);
+        rt.invalidate();
+
+        wait_for_text(&mut rt, "Sweet Spot");
+        wait_for_label(&mut rt, "Arch diagram");
+    }
+
+    #[test]
+    fn reactive_jsx_renders_flow_mermaid_and_interactive_layout_diagrams_and_idles() {
+        let mut s = crate::state::AppState::default();
+        crate::scene_insights(&mut s);
+        s.onboarding.completed = true;
+        s.desktop_settings.reduce_motion = true;
+        s.desktop_settings.theme = crate::theme::ThemePreference::Light;
+        s.system_dark_override = Some(false);
+
+        let src = concat!(
+            "```ui\n",
+            "const [focus, setFocus] = useState('cpu')\n",
+            "<Stack gap=\"md\">\n",
+            "  <Well title=\"N1X PACKAGE\" dashed>\n",
+            "    <Row wrap={false} gap=\"sm\" align=\"stretch\">\n",
+            "      <Well title=\"Grace CPU\" surface=\"panel\" grow border active={focus === 'cpu'} dimmed={focus !== 'cpu'} onClick={() => setFocus('cpu')}>\n",
+            "        <Text size=\"sm\">20-core Arm</Text>\n",
+            "      </Well>\n",
+            "      <Connector direction=\"both\" label=\"NVLink-C2C\" tone=\"accent\" />\n",
+            "      <Well title=\"Blackwell GPU\" surface=\"panel\" grow border active={focus === 'gpu'} dimmed={focus !== 'gpu'} onClick={() => setFocus('gpu')}>\n",
+            "        <Text size=\"sm\">6,144 CUDA cores</Text>\n",
+            "      </Well>\n",
+            "    </Row>\n",
+            "    <Connector direction=\"down\" dashed label=\"300 GB/s\" />\n",
+            "    <Text size=\"sm\">{`Selected: ${focus}`}</Text>\n",
+            "  </Well>\n",
+            "  <Flow\n",
+            "    direction=\"LR\"\n",
+            "    caption=\"Flow view\"\n",
+            "    groups={[{ id: 'pkg', label: 'Package (3 nm)' }]}\n",
+            "    nodes={[\n",
+            "      { id: 'cpu', group: 'pkg', title: 'Grace (20c)', tone: 'accent', active: focus === 'cpu' },\n",
+            "      { id: 'mem', title: 'Unified RAM', shape: 'cylinder', dimmed: focus === 'cpu' },\n",
+            "    ]}\n",
+            "    edges={[{ from: 'cpu', to: 'mem', label: 'LPDDR5X', bidirectional: true }]}\n",
+            "  />\n",
+            "  <Mermaid alt=\"Block view\" code={`block-beta\\n  columns 2\\n  a[\"NPU\"] b[\"Media\"]`} />\n",
+            "  <Mermaid code=\"kanban\\n  unsupported\" />\n",
+            "</Stack>\n",
+            "```\n",
+        );
+        s.thread_runtime_by_id
+            .get_mut("release-check")
+            .unwrap()
+            .replace_feed(vec![crate::state::FeedItem::Message {
+                id: "m1".into(),
+                role: crate::state::FeedMessageRole::Assistant,
+                content: src.to_owned(),
+                client_message_id: None,
+                attachments: Vec::new(),
+                references: Vec::new(),
+                citations: Vec::new(),
+                streaming: false,
+                timestamp_ms: 1,
+            }]);
+
+        let mut rt = Runtime::new(s, crate::root_view, (1160.0, 1400.0), Env::new(false, 1.0));
+        rt.poll = Some(crate::poll_app);
+
+        wait_for_text(&mut rt, "Selected: cpu");
+        wait_for_text(&mut rt, "NVLink-C2C");
+        wait_for_text(&mut rt, "300 GB/s");
+        wait_for_text(&mut rt, "Flow view");
+        wait_for_text(&mut rt, "Grace (20c)");
+        wait_for_text(&mut rt, "Unified RAM");
+        wait_for_text(&mut rt, "Couldn’t render this diagram.");
+        wait_for_label(&mut rt, "Block view");
+
+        let gpu_rect = wait_for_label(&mut rt, "Blackwell GPU");
+        click_rect(&mut rt, gpu_rect);
+        wait_for_text(&mut rt, "Selected: gpu");
+
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        let rev_before = rt.state.chat_ui.genui.revision;
+        let mut tx = rune::Tx::default();
+        for i in 0..5 {
+            assert!(
+                !crate::poll_app(&mut rt.state, 10.0 + i as f64 * 0.016, &mut tx),
+                "expected zero idle commits after non-SVG diagrams settled"
             );
         }
         assert_eq!(rt.state.chat_ui.genui.revision, rev_before);

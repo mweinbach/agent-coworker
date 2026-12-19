@@ -9,14 +9,17 @@ use std::rc::Rc;
 use cowork_protocol::chart::Chart;
 use cowork_protocol::genui::{UiNode, UiTheme, canonical_tag};
 use cowork_visualization::svg_markup_hash;
-use rune::{Color, El, ImageCache, TextEdit, TextStyle, col, el, icon, row, text};
+use rune::{
+    Color, Cursor, El, ImageCache, LineCap, Path, Shape, StrokeStyle, TextEdit, TextStyle,
+    canvas_with, col, el, icon, row, text,
+};
 use rune_kit::{Checkbox, ControlSize, Kit, Progress, SegmentedControl, Slider, TextInput};
 use serde_json::{Map, Value, json};
 
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout, linear_to_srgb_channel};
 use crate::views::base::{self, Tone};
-use crate::views::chat::{icons, interactive_chart};
+use crate::views::chat::{icons, interactive_chart, markdown};
 
 use super::host::SvgSlot;
 use super::{handoff, image_cell, title_icon, tone_for, tone_icon, ui_note};
@@ -33,6 +36,7 @@ pub(super) struct RenderCtx<'a> {
     pub svgs: &'a HashMap<String, SvgSlot>,
     pub inputs: &'a HashMap<String, TextEdit>,
     pub render_md: &'a dyn Fn(&str, &str) -> El,
+    pub streaming: bool,
 }
 
 /// Converts the active [`ThemeTokens`] palette into opaque sRGB hex strings exposed to GenUI JS
@@ -150,9 +154,10 @@ fn render_node(ctx: &RenderCtx<'_>, node: &UiNode, depth: usize) -> Option<El> {
                 "Stack" => render_stack(ctx, &el_key, props, children, depth),
                 "Row" => render_row(ctx, &el_key, props, children, depth),
                 "Grid" => render_grid(ctx, &el_key, props, children, depth),
-                "Card" => render_card(ctx, &el_key, props, children, depth),
-                "Well" => render_well(ctx, &el_key, props, children, depth),
+                "Card" => render_card(ctx, &el_key, props, handlers, children, depth),
+                "Well" => render_well(ctx, &el_key, props, handlers, children, depth),
                 "Divider" => render_divider(ctx, props),
+                "Connector" => render_connector(ctx, props),
                 "Spacer" => render_spacer(props),
                 "Heading" => render_heading(ctx, tag, props, children),
                 "Text" => render_text(ctx, tag, props, children),
@@ -164,6 +169,7 @@ fn render_node(ctx: &RenderCtx<'_>, node: &UiNode, depth: usize) -> Option<El> {
                 "Progress" => render_progress(ctx, props),
                 "Diff" => render_diff(ctx, props),
                 "Chart" => render_chart(ctx, &el_key, props),
+                "Mermaid" => render_mermaid(ctx, &el_key, props, children, depth),
                 "Svg" => render_svg(ctx, &el_key, props),
                 "Image" => render_image(ctx, props),
                 "Button" => render_button(ctx, &el_key, props, handlers, children),
@@ -260,6 +266,14 @@ fn apply_flex_child(mut node: El, props: &Map<String, Value>) -> El {
     }
     if let Some(w) = prop_f64(props, "maxWidth") {
         node = node.max_w((w as f32).clamp(40.0, layout::TRANSCRIPT_MAX_WIDTH));
+    }
+    if let Some(opacity) = prop_f64(props, "opacity") {
+        let clamped = (opacity as f32).clamp(0.0, 1.0);
+        if clamped < 0.999 {
+            node = node.opacity(clamped);
+        }
+    } else if prop_bool(props, "dimmed").unwrap_or(false) {
+        node = node.opacity(0.4);
     }
     node
 }
@@ -431,10 +445,67 @@ fn render_grid(
         .children(render_children(ctx, children, depth))
 }
 
+fn apply_clickable(
+    mut node: El,
+    ctx: &RenderCtx<'_>,
+    handlers: &BTreeMap<String, String>,
+    a11y_label: Option<&str>,
+) -> El {
+    if let Some(handler) = handlers
+        .get("onClick")
+        .or_else(|| handlers.get("onPress"))
+        .cloned()
+    {
+        let block_key = ctx.block_key.to_owned();
+        node = node.cursor(Cursor::Pointer).focusable(true).on_press(
+            move |s: &mut AppState, _tx: &mut rune::Tx| {
+                s.chat_ui.genui.dispatch(&block_key, &handler, Value::Null);
+            },
+        );
+        if let Some(label) = a11y_label {
+            node = node.label(label.to_owned());
+        }
+    }
+    node
+}
+
+fn dashed_border_overlay(radius: f32, stroke_w: f32, color: Color) -> El {
+    canvas_with(move |[w, h], _| {
+        let mut shape = Shape::new().view_box(w, h);
+        let inset = stroke_w * 0.5;
+        let rw = (w - stroke_w).max(0.0);
+        let rh = (h - stroke_w).max(0.0);
+        if rw < 1.0 || rh < 1.0 {
+            return shape;
+        }
+        let r = radius.clamp(0.0, rw.min(rh) * 0.5);
+        let (x0, y0, x1, y1) = (inset, inset, inset + rw, inset + rh);
+        let path = Path::new()
+            .move_to([x0 + r, y0])
+            .line_to([x1 - r, y0])
+            .quad_to([x1, y0], [x1, y0 + r])
+            .line_to([x1, y1 - r])
+            .quad_to([x1, y1], [x1 - r, y1])
+            .line_to([x0 + r, y1])
+            .quad_to([x0, y1], [x0, y1 - r])
+            .line_to([x0, y0 + r])
+            .quad_to([x0, y0], [x0 + r, y0])
+            .close();
+        let style = StrokeStyle::new()
+            .with_cap(LineCap::Round)
+            .with_dash_array([5.0, 4.0]);
+        shape = shape.stroke_path_styled(&path, stroke_w, &style, color);
+        shape
+    })
+    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    .a11y_hidden()
+}
+
 fn render_card(
     ctx: &RenderCtx<'_>,
     el_key: &str,
     props: &Map<String, Value>,
+    handlers: &BTreeMap<String, String>,
     children: &[UiNode],
     depth: usize,
 ) -> El {
@@ -443,6 +514,8 @@ fn render_card(
     let badge = prop_nonempty(props, "badge");
     let body_prop = prop_nonempty(props, "body");
     let accent = prop_nonempty(props, "accent").or_else(|| prop_nonempty(props, "tone"));
+    let active = prop_bool(props, "active").unwrap_or(false);
+    let dashed = prop_bool(props, "dashed").unwrap_or(false);
     let gap = prop_space(props, "gap", layout::SPACE_MD);
     let pad = prop_space(props, "padding", layout::SPACE_LG);
     let built_children = render_children(ctx, children, depth);
@@ -496,35 +569,332 @@ fn render_card(
         body_col = body_col.children(built_children);
         content = content.child(body_col);
     }
-    base::content_card(ctx.t, content)
+    let explicit_tone = accent
+        .map(|a| tone_for_opt(Some(a)))
+        .filter(|t| *t != Tone::Neutral);
+    let border_tone = explicit_tone.unwrap_or(Tone::Accent);
+    let border_color = if active {
+        border_tone.ink(ctx.t)
+    } else if dashed {
+        explicit_tone.map_or(ctx.t.border_strong, |t| ctx.k.alpha(t.ink(ctx.t), 0.5))
+    } else {
+        ctx.t.border_muted
+    };
+    let stroke_w = if active { 1.5 } else { 1.0 };
+    let mut card = if dashed {
+        col()
+            .w_full()
+            .min_w(0.0)
+            .radius(layout::RADIUS_LG)
+            .clip_rounded(layout::RADIUS_LG)
+            .fill(ctx.t.panel_bg)
+            .child(dashed_border_overlay(
+                layout::RADIUS_LG,
+                stroke_w,
+                border_color,
+            ))
+            .child(content)
+    } else if active {
+        base::content_card(ctx.t, content).border(stroke_w, border_color)
+    } else {
+        base::content_card(ctx.t, content)
+    };
+    let clickable = handlers.contains_key("onClick") || handlers.contains_key("onPress");
+    if clickable {
+        if !dashed {
+            card = card.hover_border(if active {
+                border_color
+            } else {
+                ctx.t.border_strong
+            });
+        }
+        card = apply_clickable(card, ctx, handlers, title);
+    }
+    card
 }
 
 fn render_well(
     ctx: &RenderCtx<'_>,
     _el_key: &str,
     props: &Map<String, Value>,
+    handlers: &BTreeMap<String, String>,
     children: &[UiNode],
     depth: usize,
 ) -> El {
     let gap = prop_space(props, "gap", layout::SPACE_SM);
     let pad = prop_space(props, "padding", layout::SPACE_MD);
+    let title = prop_nonempty(props, "title").or_else(|| prop_nonempty(props, "label"));
     let tone = prop_nonempty(props, "tone");
+    let active = prop_bool(props, "active").unwrap_or(false);
+    let dashed = prop_bool(props, "dashed").unwrap_or(false);
+    let show_border = prop_bool(props, "border").unwrap_or(dashed || active);
+    let surface_is_panel = matches!(
+        prop_str(props, "surface")
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("panel" | "card")
+    );
+    let resolved = tone.map(|t| tone_for_opt(Some(t))).unwrap_or(if active {
+        Tone::Accent
+    } else {
+        Tone::Neutral
+    });
+    let header_color = if active || resolved != Tone::Neutral {
+        resolved.ink(ctx.t)
+    } else {
+        ctx.t.text_muted
+    };
     let inner = apply_align(
         col()
             .w_full()
             .min_w(0.0)
             .padding(pad)
             .gap(gap)
+            .children(title.map(|s| {
+                text(s.to_owned())
+                    .font(TextStyle {
+                        weight: 600.0,
+                        ..ctx.t.caption
+                    })
+                    .color(header_color)
+                    .wrap_anywhere()
+            }))
             .children(render_children(ctx, children, depth)),
         props,
     );
-    if let Some(tone_name) = tone {
-        let resolved = tone_for_opt(Some(tone_name));
+    let fill = if active {
+        resolved.fill(ctx.k, ctx.t)
+    } else if surface_is_panel {
+        ctx.t.panel_bg
+    } else if tone.is_some() {
+        resolved.fill(ctx.k, ctx.t)
+    } else {
+        ctx.t.fill_soft
+    };
+    let stroke_w = if active { 1.5 } else { 1.0 };
+    let border_color = if active {
+        resolved.ink(ctx.t)
+    } else if resolved != Tone::Neutral {
+        ctx.k.alpha(resolved.ink(ctx.t), 0.4)
+    } else if dashed {
+        ctx.t.border_strong
+    } else {
+        ctx.t.border_muted
+    };
+    let mut node = if dashed {
+        col()
+            .w_full()
+            .min_w(0.0)
+            .radius(layout::RADIUS_MD)
+            .fill(fill)
+            .child(dashed_border_overlay(
+                layout::RADIUS_MD,
+                stroke_w,
+                border_color,
+            ))
+            .child(inner)
+    } else if show_border {
         inner
             .radius(layout::RADIUS_MD)
-            .fill(resolved.fill(ctx.k, ctx.t))
+            .fill(fill)
+            .border(stroke_w, border_color)
+    } else if surface_is_panel || tone.is_some() {
+        inner.radius(layout::RADIUS_MD).fill(fill)
     } else {
         base::soft_well(ctx.t, inner)
+    };
+    let clickable = handlers.contains_key("onClick") || handlers.contains_key("onPress");
+    if clickable {
+        if !dashed {
+            if !show_border {
+                node = node.border(1.0, ctx.t.border_muted);
+            }
+            node = node.hover_border(if active {
+                border_color
+            } else {
+                ctx.t.border_strong
+            });
+        }
+        node = apply_clickable(node, ctx, handlers, title);
+    }
+    node
+}
+
+fn connector_segment(
+    horizontal: bool,
+    length: f32,
+    arrow_start: bool,
+    arrow_end: bool,
+    dashed: bool,
+    color: Color,
+) -> El {
+    let thickness = 14.0;
+    let (cw, ch) = if horizontal {
+        (length, thickness)
+    } else {
+        (thickness, length)
+    };
+    canvas_with(move |[w, h], _| {
+        let mut shape = Shape::new().view_box(w, h);
+        if w <= 0.0 || h <= 0.0 {
+            return shape;
+        }
+        let head_len = 5.5_f32;
+        let head_half = 4.0_f32;
+        let stroke_w = 1.5_f32;
+        let (p0, p1, tip0, tip1) = if horizontal {
+            let cy = h * 0.5;
+            (
+                [if arrow_start { head_len - 1.0 } else { 0.0 }, cy],
+                [
+                    if arrow_end {
+                        (w - head_len + 1.0).max(0.0)
+                    } else {
+                        w
+                    },
+                    cy,
+                ],
+                [0.0, cy],
+                [w, cy],
+            )
+        } else {
+            let cx = w * 0.5;
+            (
+                [cx, if arrow_start { head_len - 1.0 } else { 0.0 }],
+                [
+                    cx,
+                    if arrow_end {
+                        (h - head_len + 1.0).max(0.0)
+                    } else {
+                        h
+                    },
+                ],
+                [cx, 0.0],
+                [cx, h],
+            )
+        };
+        let span_ok = if horizontal {
+            p1[0] > p0[0] + 0.5
+        } else {
+            p1[1] > p0[1] + 0.5
+        };
+        if span_ok {
+            if dashed {
+                let style = StrokeStyle::new()
+                    .with_cap(LineCap::Butt)
+                    .with_dash_array([4.0, 3.0]);
+                shape = shape.stroke_styled([p0, p1], false, stroke_w, style, color);
+            } else {
+                shape = shape.line(p0, p1, stroke_w, LineCap::Butt, color);
+            }
+        }
+        if arrow_start {
+            let tri = if horizontal {
+                [
+                    tip0,
+                    [tip0[0] + head_len, tip0[1] - head_half],
+                    [tip0[0] + head_len, tip0[1] + head_half],
+                ]
+            } else {
+                [
+                    tip0,
+                    [tip0[0] - head_half, tip0[1] + head_len],
+                    [tip0[0] + head_half, tip0[1] + head_len],
+                ]
+            };
+            shape = shape.fill(tri, color);
+        }
+        if arrow_end {
+            let tri = if horizontal {
+                [
+                    tip1,
+                    [tip1[0] - head_len, tip1[1] - head_half],
+                    [tip1[0] - head_len, tip1[1] + head_half],
+                ]
+            } else {
+                [
+                    tip1,
+                    [tip1[0] - head_half, tip1[1] - head_len],
+                    [tip1[0] + head_half, tip1[1] - head_len],
+                ]
+            };
+            shape = shape.fill(tri, color);
+        }
+        shape
+    })
+    .size(cw, ch)
+    .shrink()
+    .a11y_hidden()
+}
+
+fn render_connector(ctx: &RenderCtx<'_>, props: &Map<String, Value>) -> El {
+    let dir = prop_str(props, "direction")
+        .or_else(|| prop_str(props, "dir"))
+        .unwrap_or("down")
+        .to_ascii_lowercase();
+    let (horizontal, dir_start, dir_end) = match dir.as_str() {
+        "right" | "horizontal" | "row" => (true, false, true),
+        "left" => (true, true, false),
+        "both" | "lr" | "rl" | "both-x" => (true, true, true),
+        "up" => (false, true, false),
+        "tb" | "ud" | "both-y" => (false, true, true),
+        _ => (false, false, true),
+    };
+    let bidi = prop_bool(props, "bidirectional").unwrap_or(false);
+    let show_arrow = prop_bool(props, "arrow").unwrap_or(true);
+    let arrow_start = show_arrow && (dir_start || bidi);
+    let arrow_end = show_arrow && (dir_end || bidi);
+    let dashed = prop_bool(props, "dashed").unwrap_or(false);
+    let label = prop_nonempty(props, "label");
+    let tone = prop_nonempty(props, "tone")
+        .map(|t| tone_for_opt(Some(t)))
+        .filter(|t| *t != Tone::Neutral);
+    let color = tone.map_or(ctx.t.border_strong, |t| t.ink(ctx.t));
+    let seg_len = prop_f64(props, "length")
+        .or_else(|| prop_f64(props, "size"))
+        .map(|v| (v as f32).clamp(10.0, 160.0))
+        .unwrap_or(if label.is_some() { 18.0 } else { 28.0 });
+
+    let container = if horizontal {
+        row().items_center().justify_center().shrink()
+    } else {
+        col().w_full().items_center().justify_center()
+    };
+    if let Some(lbl) = label {
+        let pill_border = tone
+            .map(|t| ctx.k.alpha(t.ink(ctx.t), 0.35))
+            .unwrap_or(ctx.t.border_muted);
+        let pill_ink = tone.map_or(ctx.t.text_muted, |t| t.ink(ctx.t));
+        let pill = el()
+            .px(8.0)
+            .py(2.0)
+            .radius(layout::RADIUS_SM)
+            .fill(ctx.t.panel_bg)
+            .border(1.0, pill_border)
+            .shrink()
+            .child(text(lbl.to_owned()).font(ctx.t.caption).color(pill_ink));
+        container
+            .child(connector_segment(
+                horizontal,
+                seg_len,
+                arrow_start,
+                false,
+                dashed,
+                color,
+            ))
+            .child(pill)
+            .child(connector_segment(
+                horizontal, seg_len, false, arrow_end, dashed, color,
+            ))
+    } else {
+        container.child(connector_segment(
+            horizontal,
+            seg_len,
+            arrow_start,
+            arrow_end,
+            dashed,
+            color,
+        ))
     }
 }
 
@@ -1056,6 +1426,85 @@ fn render_chart(ctx: &RenderCtx<'_>, el_key: &str, props: &Map<String, Value>) -
         }
         Err(err) => ui_note(ctx.t, el_key, "Couldn’t display this chart.").help(err.to_string()),
     }
+}
+
+fn mermaid_placeholder(t: &ThemeTokens) -> El {
+    col()
+        .w_full()
+        .min_w(0.0)
+        .h(120.0)
+        .radius(layout::RADIUS_MD)
+        .fill(t.fill_soft)
+        .role("image")
+        .label("Rendering diagram…")
+}
+
+fn render_mermaid(
+    ctx: &RenderCtx<'_>,
+    el_key: &str,
+    props: &Map<String, Value>,
+    children: &[UiNode],
+    depth: usize,
+) -> El {
+    let raw = prop_nonempty(props, "code")
+        .or_else(|| prop_nonempty(props, "source"))
+        .or_else(|| prop_nonempty(props, "chart"))
+        .or_else(|| prop_nonempty(props, "value"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| collect_inline_text(children));
+    let code = raw.trim();
+    if code.is_empty() {
+        return if ctx.streaming {
+            mermaid_placeholder(ctx.t)
+        } else {
+            ui_note(ctx.t, el_key, "Diagram markup is missing.")
+        };
+    }
+    let caption = prop_nonempty(props, "caption");
+    let alt = prop_nonempty(props, "alt").or(caption);
+    let default_max_w = if depth > 0 {
+        layout::TRANSCRIPT_MAX_WIDTH - layout::SPACE_LG * 4.0
+    } else {
+        layout::TRANSCRIPT_MAX_WIDTH
+    };
+    let max_w = prop_f64(props, "maxWidth")
+        .map(|w| (w as f32).clamp(200.0, layout::TRANSCRIPT_MAX_WIDTH))
+        .unwrap_or(default_max_w);
+    let md_style =
+        markdown::markdown_style(ctx.k, ctx.t, false, Some(max_w)).diagram_max_width(max_w);
+    let label_diagram = |el: El| match alt {
+        Some(label) => el.label(label.to_owned()),
+        None => el,
+    };
+    let rendered = if ctx.streaming {
+        match rune_kit::mermaid::diagram(
+            code,
+            &md_style,
+            rune_kit::mermaid::FenceState::new(true, true),
+            None,
+        ) {
+            Some(diagram) => label_diagram(diagram),
+            None => mermaid_placeholder(ctx.t),
+        }
+    } else {
+        match rune_kit::mermaid::try_render(code, &md_style) {
+            Ok(diagram) => label_diagram(diagram),
+            Err(err) => {
+                ui_note(ctx.t, el_key, "Couldn’t render this diagram.").help(err.to_string())
+            }
+        }
+    };
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(rendered)
+        .children(caption.map(|c| {
+            text(c.to_owned())
+                .font(ctx.t.ui_small)
+                .color(ctx.t.text_muted)
+                .wrap()
+        }))
 }
 
 fn render_svg(ctx: &RenderCtx<'_>, el_key: &str, props: &Map<String, Value>) -> El {

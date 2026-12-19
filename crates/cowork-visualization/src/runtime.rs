@@ -90,6 +90,7 @@ pub fn evaluate_with_svg_cache(
         "dark": theme.dark,
         "width": clamped_width,
         "event": event,
+        "complete": program.complete,
     });
     let input_json = serde_json::to_string(&input).map_err(|e| format!("Invalid UI input: {e}"))?;
 
@@ -213,9 +214,9 @@ fn build_harness(compiled_code: &str) -> String {
 const __userFactory = (function(
   __h, __Frag, __isRenderable, Fragment, React,
   useState, useReducer, useMemo, useCallback, useRef, useId, useEffect, useLayoutEffect,
-  Stack, VStack, Box, Row, HStack, Grid, Card, Well, Surface, Panel, Divider, Spacer,
+  Stack, VStack, Box, Row, HStack, Grid, Card, Well, Surface, Panel, Divider, Connector, Arrow, Spacer,
   Heading, Text, Markdown, Badge, Tag, Pill, Stat, Metric, Callout, Alert, Banner,
-  KeyValue, KV, Progress, Diff, Chart, Svg, Image,
+  KeyValue, KV, Progress, Diff, Chart, Mermaid, Diagram, Flow, Svg, Image,
   Button, Checkbox, Switch, Toggle, Slider, Segmented, Stepper, Input, TextInput,
   Disclosure, Details, Accordion, Tabs, Tab, FileRow, Handoff, List,
   globalThis, self, window, Function, Proxy
@@ -228,9 +229,9 @@ __harden();
 const __rootFn = __userFactory(
   __h, __Frag, __isRenderable, __Frag, React,
   useState, useReducer, useMemo, useCallback, useRef, useId, useEffect, useLayoutEffect,
-  "Stack", "Stack", "Stack", "Row", "Row", "Grid", "Card", "Well", "Well", "Well", "Divider", "Spacer",
+  "Stack", "Stack", "Stack", "Row", "Row", "Grid", "Card", "Well", "Well", "Well", "Divider", "Connector", "Connector", "Spacer",
   "Heading", "Text", "Markdown", "Badge", "Badge", "Badge", "Stat", "Stat", "Callout", "Callout", "Callout",
-  "KeyValue", "KeyValue", "Progress", "Diff", "Chart", "Svg", "Image",
+  "KeyValue", "KeyValue", "Progress", "Diff", "Chart", "Mermaid", "Mermaid", Flow, "Svg", "Image",
   "Button", "Checkbox", "Switch", "Switch", "Slider", "Segmented", "Stepper", "Input", "Input",
   Disclosure, Disclosure, Disclosure, Tabs, Tab, "FileRow", "Handoff", List,
   undefined, undefined, undefined, undefined, undefined
@@ -322,6 +323,8 @@ function __isRenderable(v) {
 }
 
 let __hooks = __create(null);
+let __persisted = __create(null);
+let __activeTheme = __create(null);
 let __hookCount = 0;
 let __currentPath = "0";
 let __currentHookIdx = 0;
@@ -368,19 +371,20 @@ function __nextSlot(explicitKey) {
   return __currentPath + "#" + idx;
 }
 
-function __setSlot(slot, value) {
+function __setSlot(slot, value, persist) {
   if (!__own.call(__hooks, slot)) {
     if (__hookCount >= MAX_HOOKS) throw new Error("Too many UI state slots");
     __hookCount++;
   }
   __hooks[slot] = value;
+  if (persist) __persisted[slot] = true;
 }
 
 function useState(initial, explicitKey) {
   const slot = __nextSlot(explicitKey);
   if (!__own.call(__hooks, slot)) {
     const initVal = typeof initial === "function" ? initial() : initial;
-    __setSlot(slot, __sanitizeValue(initVal, 0));
+    __setSlot(slot, __sanitizeValue(initVal, 0), false);
   }
   const setter = (next) => {
     if (__rendering) return;
@@ -388,7 +392,7 @@ function useState(initial, explicitKey) {
     const resolved = typeof next === "function" ? next(prev) : next;
     const clean = __sanitizeValue(resolved, 0);
     if (!Object.is(prev, clean) && JSON.stringify(prev) !== JSON.stringify(clean)) {
-      __setSlot(slot, clean);
+      __setSlot(slot, clean, true);
       __dirty = true;
     }
   };
@@ -414,13 +418,13 @@ function useCallback(fn) {
 function useRef(initial) {
   const slot = __nextSlot();
   if (!__own.call(__hooks, slot)) {
-    __setSlot(slot, __sanitizeValue(initial, 0));
+    __setSlot(slot, __sanitizeValue(initial, 0), false);
   }
   const ref = {};
   __defineProperty(ref, "current", {
     enumerable: true,
     get() { return __hooks[slot]; },
-    set(v) { __setSlot(slot, __sanitizeValue(v, 0)); },
+    set(v) { __setSlot(slot, __sanitizeValue(v, 0), !__rendering); },
   });
   return ref;
 }
@@ -512,6 +516,233 @@ function List(props) {
   return __h("Stack", rest, ...children);
 }
 
+const __HEX_COLOR = /^#[0-9a-fA-F]{3,8}$/;
+const __FLOW_DIRS = __freeze({ TB: "TB", TD: "TD", BT: "BT", LR: "LR", RL: "RL" });
+const __FLOW_TONES = __freeze({
+  accent: "accent",
+  primary: "accent",
+  info: "info",
+  blue: "info",
+  success: "success",
+  green: "success",
+  warning: "warning",
+  warn: "warning",
+  amber: "warning",
+  danger: "danger",
+  error: "danger",
+  red: "danger",
+});
+
+const __FLOW_ENTITIES = __freeze({
+  "&": "&amp;",
+  "#": "#35;",
+  '"': "#quot;",
+  ";": "#59;",
+  "<": "&lt;",
+  ">": "&gt;",
+});
+
+function __flowEscape(raw) {
+  return String(raw)
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+    .replace(/[&#";<>]/g, (ch) => __FLOW_ENTITIES[ch])
+    .replace(/`+/g, "'")
+    .replace(/\r\n|\r|\n/g, "<br/>");
+}
+
+function __themeHex(key) {
+  const v = __activeTheme && __activeTheme[key];
+  return typeof v === "string" && __HEX_COLOR.test(v) ? v : null;
+}
+
+function __flowTone(raw) {
+  if (typeof raw !== "string") return null;
+  const k = raw.trim().toLowerCase();
+  return __own.call(__FLOW_TONES, k) ? __FLOW_TONES[k] : null;
+}
+
+function __flowNodeExpr(safeId, node) {
+  const title = node.title !== undefined && node.title !== null
+    ? String(node.title)
+    : (node.label !== undefined && node.label !== null ? String(node.label) : node.rawId);
+  const sub = node.subtitle !== undefined && node.subtitle !== null
+    ? String(node.subtitle)
+    : (node.detail !== undefined && node.detail !== null ? String(node.detail) : "");
+  const text = sub.trim() ? __flowEscape(title) + "<br/>" + __flowEscape(sub) : __flowEscape(title);
+  const q = '"' + text + '"';
+  const shape = typeof node.shape === "string" ? node.shape.trim().toLowerCase() : "rect";
+  if (shape === "rounded" || shape === "round") return safeId + "(" + q + ")";
+  if (shape === "stadium" || shape === "pill") return safeId + "([" + q + "])";
+  if (shape === "cylinder" || shape === "db" || shape === "database") return safeId + "[(" + q + ")]";
+  if (shape === "diamond" || shape === "decision") return safeId + "{" + q + "}";
+  if (shape === "circle") return safeId + "((" + q + "))";
+  if (shape === "hexagon" || shape === "hex") return safeId + "{{" + q + "}}";
+  return safeId + "[" + q + "]";
+}
+
+function Flow(props) {
+  const p = props || {};
+  const rawDir = typeof p.direction === "string" ? p.direction.trim().toUpperCase() : "TB";
+  const dir = __own.call(__FLOW_DIRS, rawDir) ? __FLOW_DIRS[rawDir] : "TB";
+  const rawGroups = __isArray(p.groups) ? p.groups : [];
+  const rawNodes = __isArray(p.nodes) ? p.nodes : [];
+  const rawEdges = __isArray(p.edges) ? p.edges : [];
+
+  const groups = [];
+  const groupIds = __create(null);
+  for (let i = 0; i < rawGroups.length && groups.length < 32; i++) {
+    const g = rawGroups[i];
+    if (!g || typeof g !== "object") continue;
+    const rawId = g.id !== undefined && g.id !== null ? String(g.id).trim() : "";
+    if (!rawId || __own.call(groupIds, rawId)) continue;
+    const safeId = "g" + groups.length;
+    groupIds[rawId] = safeId;
+    const label = g.label !== undefined && g.label !== null
+      ? String(g.label)
+      : (g.title !== undefined && g.title !== null ? String(g.title) : rawId);
+    groups.push({ rawId, safeId, label, members: [] });
+  }
+
+  const nodes = [];
+  const nodeIds = __create(null);
+  const addNode = (item) => {
+    if (nodes.length >= 128) return null;
+    const obj = typeof item === "string" || typeof item === "number"
+      ? { id: String(item), title: String(item) }
+      : item;
+    if (!obj || typeof obj !== "object") return null;
+    const hasId = obj.id !== undefined && obj.id !== null && String(obj.id).trim() !== "";
+    const rawId = hasId ? String(obj.id).trim() : ("_n" + nodes.length);
+    if (__own.call(nodeIds, rawId)) return nodeIds[rawId];
+    const safeId = "n" + nodes.length;
+    nodeIds[rawId] = safeId;
+    const groupRaw = obj.group !== undefined && obj.group !== null ? String(obj.group).trim() : "";
+    const rec = {
+      rawId,
+      safeId,
+      title: obj.title,
+      label: obj.label,
+      subtitle: obj.subtitle,
+      detail: obj.detail,
+      shape: obj.shape,
+      group: __own.call(groupIds, groupRaw) ? groupRaw : null,
+      tone: obj.tone,
+      dimmed: Boolean(obj.dimmed),
+      active: Boolean(obj.active),
+    };
+    nodes.push(rec);
+    return safeId;
+  };
+  for (let i = 0; i < rawNodes.length; i++) addNode(rawNodes[i]);
+
+  const ungrouped = [];
+  const groupByRaw = __create(null);
+  for (let i = 0; i < groups.length; i++) groupByRaw[groups[i].rawId] = groups[i];
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (n.group) groupByRaw[n.group].members.push(n);
+    else ungrouped.push(n);
+  }
+
+  const lines = ["flowchart " + dir];
+  const classDefs = __create(null);
+  const classLines = [];
+  const ensureClass = (name, spec) => {
+    if (!__own.call(classDefs, name)) {
+      classDefs[name] = true;
+      classLines.push("  classDef " + name + " " + spec);
+    }
+    return name;
+  };
+  const classForNode = (n) => {
+    if (n.dimmed) {
+      const fill = __themeHex("well");
+      const stroke = __themeHex("border");
+      const color = __themeHex("faint");
+      const parts = [];
+      if (fill) parts.push("fill:" + fill);
+      if (stroke) parts.push("stroke:" + stroke);
+      if (color) parts.push("color:" + color);
+      return parts.length ? ensureClass("f_dim", parts.join(",")) : null;
+    }
+    let tone = __flowTone(n.tone);
+    if (n.active && !tone) tone = "accent";
+    if (!tone) return null;
+    const stroke = __themeHex(tone);
+    if (!stroke) return null;
+    const parts = ["fill:" + stroke, "stroke:" + stroke];
+    if (n.active) parts.push("stroke-width:2px");
+    return ensureClass("f_" + tone + (n.active ? "_a" : ""), parts.join(","));
+  };
+  const emitNode = (n, indent) => {
+    const cls = classForNode(n);
+    lines.push(indent + __flowNodeExpr(n.safeId, n) + (cls ? ":::" + cls : ""));
+  };
+
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    if (g.members.length === 0) continue;
+    lines.push("  subgraph " + g.safeId + ' ["' + __flowEscape(g.label) + '"]');
+    for (let j = 0; j < g.members.length; j++) emitNode(g.members[j], "    ");
+    lines.push("  end");
+  }
+  for (let i = 0; i < ungrouped.length; i++) emitNode(ungrouped[i], "  ");
+
+  const resolveEndpoint = (raw) => {
+    if (raw === undefined || raw === null) return null;
+    const s = String(raw).trim();
+    if (!s) return null;
+    if (__own.call(nodeIds, s)) return nodeIds[s];
+    if (__own.call(groupIds, s) && groupByRaw[s].members.length > 0) return groupIds[s];
+    const safeId = addNode(s);
+    if (!safeId) return null;
+    emitNode(nodes[nodes.length - 1], "  ");
+    return safeId;
+  };
+
+  let edgeIdx = 0;
+  const linkLines = [];
+  for (let i = 0; i < rawEdges.length && edgeIdx < 256; i++) {
+    const e = rawEdges[i];
+    if (!e || typeof e !== "object") continue;
+    const from = resolveEndpoint(e.from !== undefined ? e.from : e.source);
+    const to = resolveEndpoint(e.to !== undefined ? e.to : e.target);
+    if (!from || !to) continue;
+    const bidi = Boolean(e.bidirectional);
+    const endArrow = e.arrow !== false || bidi;
+    const style = typeof e.style === "string" ? e.style.trim().toLowerCase() : "";
+    const dashed = Boolean(e.dashed) || style === "dashed" || style === "dotted";
+    const thick = !dashed && (Boolean(e.thick) || style === "thick");
+    const prefix = bidi ? "<" : "";
+    const op = dashed
+      ? (endArrow ? "-.->" : "-.-")
+      : thick
+      ? (endArrow ? "==>" : "===")
+      : (endArrow ? "-->" : "---");
+    const rawLabel = e.label !== undefined && e.label !== null ? String(e.label).trim() : "";
+    const lbl = rawLabel ? '|"' + __flowEscape(rawLabel) + '"|' : "";
+    lines.push("  " + from + " " + prefix + op + lbl + " " + to);
+    if (e.dimmed) {
+      const stroke = __themeHex("border");
+      if (stroke) linkLines.push("  linkStyle " + edgeIdx + " stroke:" + stroke + ",stroke-width:1px");
+    } else {
+      const et = __flowTone(e.tone);
+      const stroke = et ? __themeHex(et) : null;
+      if (stroke) linkLines.push("  linkStyle " + edgeIdx + " stroke:" + stroke + ",stroke-width:" + (thick ? "2.5px" : "2px"));
+    }
+    edgeIdx++;
+  }
+
+  for (let i = 0; i < classLines.length; i++) lines.push(classLines[i]);
+  for (let i = 0; i < linkLines.length; i++) lines.push(linkLines[i]);
+
+  const outProps = { code: nodes.length > 0 ? lines.join("\n") : "" };
+  if (typeof p.caption === "string") outProps.caption = p.caption;
+  if (typeof p.alt === "string") outProps.alt = p.alt;
+  if (p.maxWidth !== undefined) outProps.maxWidth = p.maxWidth;
+  return __h("Mermaid", outProps);
+}
+
 const SVG_PRESERVE_CASE = __freeze({
   viewBox: "viewBox",
   preserveAspectRatio: "preserveAspectRatio",
@@ -547,15 +778,75 @@ function __escapeXml(str) {
     .replace(/'/g, "&#39;");
 }
 
-function __styleToCss(style) {
-  if (typeof style === "string") return style;
-  if (!style || typeof style !== "object") return "";
+// Native `render_svg` owns outer responsive sizing and spacing, so inert HTML
+// box-layout declarations on the root `<svg>` are stripped before strict SVG
+// sanitization. Declarations with suspicious CSS tokens stay intact so `svg.rs`
+// rejects them explicitly.
+const SVG_ROOT_IGNORED_STYLE = __freeze({
+  width: true,
+  height: true,
+  "min-width": true,
+  "max-width": true,
+  "min-height": true,
+  "max-height": true,
+  display: true,
+  margin: true,
+  "margin-top": true,
+  "margin-right": true,
+  "margin-bottom": true,
+  "margin-left": true,
+  padding: true,
+  "padding-top": true,
+  "padding-right": true,
+  "padding-bottom": true,
+  "padding-left": true,
+  "box-sizing": true,
+  flex: true,
+  "flex-grow": true,
+  "flex-shrink": true,
+  "flex-basis": true,
+  "align-self": true,
+  "justify-self": true,
+  "vertical-align": true,
+  overflow: true,
+  "overflow-x": true,
+  "overflow-y": true,
+  "border-radius": true,
+});
+const __UNSAFE_CSS_VALUE = /url\s*\(|expression\s*\(|javascript\s*:|vbscript\s*:|https?\s*:|file\s*:|data\s*:|\/\*|[\x00-\x1f\x7f;\\@{}]/i;
+
+function __isIgnoredSvgStyle(prop, val, isRoot) {
+  if (!isRoot || !__own.call(SVG_ROOT_IGNORED_STYLE, prop)) return false;
+  return !__UNSAFE_CSS_VALUE.test(val);
+}
+
+function __styleToCss(style, isRoot) {
   const parts = [];
+  if (typeof style === "string") {
+    const decls = style.split(";");
+    for (let i = 0; i < decls.length; i++) {
+      const raw = decls[i].trim();
+      if (!raw) continue;
+      const colon = raw.indexOf(":");
+      if (colon === -1) {
+        parts.push(raw);
+        continue;
+      }
+      const prop = raw.slice(0, colon).trim().toLowerCase();
+      const val = raw.slice(colon + 1).trim();
+      if (__isIgnoredSvgStyle(prop, val, isRoot)) continue;
+      parts.push(raw);
+    }
+    return parts.join(";");
+  }
+  if (!style || typeof style !== "object") return "";
   for (const k of __keys(style)) {
     const v = style[k];
-    if (v === null || v === undefined || typeof v === "function") continue;
+    if (v === null || v === undefined || typeof v === "function" || typeof v === "symbol") continue;
     const prop = k.replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
-    parts.push(prop + ":" + String(v));
+    const val = String(v).trim();
+    if (__isIgnoredSvgStyle(prop, val, isRoot)) continue;
+    parts.push(prop + ":" + val);
   }
   return parts.join(";");
 }
@@ -587,7 +878,7 @@ function __serializeSvgNode(el, depth, isRoot, scaledDims) {
     if (isRoot && k === "width" && scaledDims) { hasWidth = true; continue; }
     if (isRoot && k === "height" && scaledDims) { hasHeight = true; continue; }
     if (k === "style") {
-      const css = __styleToCss(v);
+      const css = __styleToCss(v, isRoot);
       if (css) attrs += ' style="' + __escapeXml(css) + '"';
       continue;
     }
@@ -788,13 +1079,16 @@ function __renderPass(rootFn, props) {
 
 function __run(rootFn, input) {
   __hooks = __create(null);
+  __persisted = __create(null);
   __hookCount = 0;
+  const persistDefaults = Boolean(input && input.complete);
   if (input && input.state && typeof input.state === "object") {
     const ks = __keys(input.state);
     for (let i = 0; i < ks.length && i < MAX_HOOKS; i++) {
       const k = ks[i];
       if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
       __hooks[k] = __sanitizeValue(input.state[k], 0);
+      __persisted[k] = true;
       __hookCount++;
     }
   }
@@ -803,6 +1097,7 @@ function __run(rootFn, input) {
     theme: __freeze(__assign({}, (input && input.theme) || {})),
     width: Number(input && input.width) || 720,
   });
+  __activeTheme = props.theme;
   __dirty = false;
   let tree = __renderPass(rootFn, props);
   if (input && input.event && typeof input.event.handler === "string") {
@@ -816,7 +1111,11 @@ function __run(rootFn, input) {
     }
   }
   const outState = {};
-  for (const k of __keys(__hooks)) outState[k] = __hooks[k];
+  for (const k of __keys(__hooks)) {
+    if (persistDefaults || __own.call(__persisted, k)) {
+      outState[k] = __hooks[k];
+    }
+  }
   return { tree, state: outState };
 }
 "##;

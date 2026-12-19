@@ -309,11 +309,11 @@ impl Session {
     fn apply_reply(&mut self, reply: JobReply) -> bool {
         match reply.result {
             Ok(eval) => {
-                self.state = eval.state;
                 let visible = has_visible_content(&eval.tree);
                 if !reply.complete && !visible && self.tree.is_none() {
                     return false;
                 }
+                self.state = eval.state;
                 let mut svgs_changed = false;
                 let mut next_svgs = HashMap::with_capacity(eval.svgs.len());
                 for (hash, entry) in eval.svgs {
@@ -535,5 +535,39 @@ impl GenUiHost {
     /// Bumps revision externally (e.g. when a controlled `<Input>` `TextEdit` changes in `AppState`).
     pub(crate) fn bump(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn invisible_streaming_reply_does_not_overwrite_session_state() {
+        let mut session = Session::new(
+            Arc::from("const [x] = useState('hi"),
+            "h1".into(),
+            false,
+            UiTheme::light_default(),
+            720.0,
+            None,
+        );
+        let mut poisoned = UiStateSnapshot::new();
+        poisoned.insert("0#0".into(), Value::Null);
+        let changed = session.apply_reply(JobReply {
+            source_hash: "h1".into(),
+            complete: false,
+            result: Ok(EvaluatedUi {
+                tree: UiNode::Fragment {
+                    children: Vec::new(),
+                },
+                state: poisoned,
+                svgs: BTreeMap::new(),
+            }),
+        });
+        assert!(!changed);
+        assert!(session.state.is_empty(), "{:?}", session.state);
+        assert!(session.tree.is_none());
     }
 }

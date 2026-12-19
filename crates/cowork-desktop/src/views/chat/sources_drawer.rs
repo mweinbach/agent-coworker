@@ -528,7 +528,7 @@ mod tests {
             },
             ToolSourceEntry {
                 id: "t-4".into(),
-                tool_name: "visualize".into(),
+                tool_name: "html_render".into(),
                 title: None,
                 status: ToolRunStatus::Completed,
                 input: json!({ "title": "Chart" }),
@@ -537,7 +537,7 @@ mod tests {
             },
             ToolSourceEntry {
                 id: "t-5".into(),
-                tool_name: "visualize".into(),
+                tool_name: "html_preview".into(),
                 title: None,
                 status: ToolRunStatus::Completed,
                 input: json!({ "title": "Second Chart" }),

@@ -19,7 +19,6 @@ const SPILL_MUTATION_TOOL_NAME: &str = "toolOutputOverflow";
 pub fn is_overflow_exempt_tool(tool_name: &str, inner_called_tool: Option<&str>) -> bool {
     const EXEMPT: &[&str] = &[
         "read",
-        "visualize",
         "html_render",
         "html_preview",
         "skill",

@@ -197,6 +197,7 @@ static SCENES: &[SceneEntry] = &[
     ("chat-demo", scene_chat_demo),
     ("activity", scene_activity),
     ("insights", scene_insights),
+    ("genui", scene_genui),
     ("handoff", scene_handoff),
     ("comparison", scene_comparison),
     ("comparison-csv", scene_comparison_csv),
@@ -408,6 +409,42 @@ fn scene_insights(state: &mut AppState) {
             "result",
             state::FeedMessageRole::Assistant,
             include_str!("../examples/release-check/Report.md"),
+            2,
+        ),
+    ]);
+    state
+        .workspace_socket_by_id
+        .insert("ws-demo".into(), ws::WsConnectionState::Connected);
+    state.dispatch(Action::Navigate(NavAction::OpenThread(id.into())));
+}
+
+/// Interactive GenUI demo exercising reactive JSX primitives, SVG, Diff, Tabs, and Chart.
+fn scene_genui(state: &mut AppState) {
+    seed_example_workspace(state, "GenUI demo", "genui-demo");
+    let id = "genui-demo";
+    state.threads.push(state::ThreadRecord {
+        id: id.into(),
+        workspace_id: "ws-demo".into(),
+        title: "Canary rollout planner".into(),
+        status: state::ThreadStatus::Active,
+        session_id: Some(id.into()),
+        provider: Some("openai".into()),
+        model: Some("gpt-5.4".into()),
+        ..Default::default()
+    });
+    let rt = state.thread_runtime_by_id.entry(id.into()).or_default();
+    rt.hydrated = true;
+    rt.replace_feed(vec![
+        demo_text(
+            "request",
+            state::FeedMessageRole::User,
+            "Give me an interactive rollout planner for v2.4 with checks, diff, and traffic split.",
+            1,
+        ),
+        demo_text(
+            "result",
+            state::FeedMessageRole::Assistant,
+            include_str!("../examples/genui-demo/Reply.md"),
             2,
         ),
     ]);
@@ -1352,7 +1389,17 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             .chat_ui
             .image_viewer
             .poll(state.nav.current().active_thread_id.as_deref(), now, tx);
-    changed |= state.chat_ui.charts.poll(now, tx);
+    let genui_waker = state
+        .services
+        .poll_waker
+        .as_ref()
+        .or(state.services.waker.as_ref());
+    let genui_inputs_changed = state.chat_ui.sync_genui_inputs_snapshot();
+    let genui_changed = state.chat_ui.genui.poll(genui_waker, tx);
+    if genui_inputs_changed || genui_changed {
+        changed = true;
+        state.shared_dirty = true;
+    }
     changed |= views::preview::pdf::poll(state, tx);
     let (html_changed, html_actions) = state.chat_ui.html_renders.poll(
         state

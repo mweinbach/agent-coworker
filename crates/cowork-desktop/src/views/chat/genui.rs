@@ -1,21 +1,26 @@
-//! Generative UI elements: agent-authored `ui` fenced blocks rendered as native elements
+//! Generative UI elements: agent-authored `ui` fenced blocks rendered as native Rune elements
 //! inline in chat Markdown.
 //!
-//! The agent emits a fenced block tagged `ui` whose body is a JSON spec:
+//! A `ui` block can contain either:
+//! 1. **Composable JSX/TSX** (default) evaluated inside the sandboxed QuickJS worker with React
+//!    hooks (`useState`, `useReducer`, `useMemo`, `useRef`), theme tokens (`theme`), inline
+//!    `<Chart>` and `<svg>`, and streaming auto-close with state preserved across deltas.
+//! 2. **Declarative JSON** (starting with `{`) for backward-compatible specs: `image`, `gallery`,
+//!    `card`, `stats`, `callout`, `chart`, and `handoff`, including progressive partial-JSON
+//!    rendering while streaming.
 //!
-//! ````text
-//! ```ui
-//! {"type": "gallery", "images": [{"src": "output/draft-1.png", "caption": "Draft 1"}]}
-//! ```
-//! ````
-//!
-//! Supported types: `image` (hero image with caption), `gallery` (image grid), `card`
-//! (titled card with Markdown body), `stats` (label/value grid), `callout` (accented banner),
-//! and `handoff` (an agent's result, workspace file previews, comparison, and open question).
-//! Unknown or invalid specs degrade to an explanatory frame instead of breaking the Markdown.
+//! Unknown or invalid settled specs degrade to an explanatory frame instead of breaking Markdown.
 
 pub(crate) mod handoff;
+pub(crate) mod host;
+mod widgets;
 
+pub(crate) use host::GenUiHost;
+
+use std::rc::Rc;
+
+use cowork_protocol::chart::Chart;
+use cowork_protocol::genui::repair_partial_json;
 use rune::{El, ImageCache, col, el, icon, row, text};
 use rune_kit::Kit;
 use serde_json::Value;
@@ -25,6 +30,8 @@ use crate::views::base::{self, Tone};
 
 use super::attachments::{decode_image_from_uri, fitted_image, image_placeholder};
 use super::icons;
+use super::interactive_chart::{self, Charts};
+use super::markdown::MarkdownHooks;
 
 /// Maximum mutual recursion depth between Markdown rendering and nested GenUI `card`/`callout`
 /// blocks, preventing pathological or stack-overflowing payloads.
@@ -131,7 +138,7 @@ pub(crate) fn spec_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn tone_for(name: Option<&str>) -> Tone {
+pub(super) fn tone_for(name: Option<&str>) -> Tone {
     match name.unwrap_or_default().to_ascii_lowercase().as_str() {
         "danger" | "error" | "red" => Tone::Danger,
         "success" | "green" => Tone::Success,
@@ -141,7 +148,7 @@ fn tone_for(name: Option<&str>) -> Tone {
     }
 }
 
-fn tone_icon(tone: Tone) -> &'static rune::Icon {
+pub(super) fn tone_icon(tone: Tone) -> &'static rune::Icon {
     match tone {
         Tone::Danger => &icons::SHIELD_ALERT,
         Tone::Success => &icons::CHECK_CIRCLE,
@@ -151,7 +158,7 @@ fn tone_icon(tone: Tone) -> &'static rune::Icon {
     }
 }
 
-fn title_icon(k: &Kit, t: &ThemeTokens, tone: Tone, glyph: &'static rune::Icon) -> El {
+pub(super) fn title_icon(k: &Kit, t: &ThemeTokens, tone: Tone, glyph: &'static rune::Icon) -> El {
     el().size(34.0, 34.0)
         .radius(layout::RADIUS_MD)
         .fill(tone.fill(k, t))
@@ -160,7 +167,7 @@ fn title_icon(k: &Kit, t: &ThemeTokens, tone: Tone, glyph: &'static rune::Icon) 
         .child(icon(glyph, 19.0).color(tone.ink(t)).a11y_hidden())
 }
 
-fn image_cell(
+pub(crate) fn image_cell(
     t: &ThemeTokens,
     entry: &Value,
     root: Option<&str>,
@@ -388,6 +395,144 @@ fn callout(
         .child(labels)
 }
 
+fn parse_chart_spec(spec: &Value) -> Result<Chart, String> {
+    let mut obj = spec
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "Chart spec must be a JSON object.".to_string())?;
+    obj.remove("type");
+    let chart: Chart = serde_json::from_value(Value::Object(obj)).map_err(|e| e.to_string())?;
+    chart.validate()?;
+    Ok(chart)
+}
+
+fn is_ready_partial_json(spec: &Value) -> bool {
+    let Some(kind) = spec_str(spec, "type") else {
+        return false;
+    };
+    match kind.to_ascii_lowercase().as_str() {
+        "card" => {
+            spec_str(spec, "title").is_some()
+                || spec_str(spec, "subtitle").is_some()
+                || spec_str(spec, "body").is_some()
+        }
+        "callout" => spec_str(spec, "title").is_some() || spec_str(spec, "body").is_some(),
+        "handoff" => spec_str(spec, "title").is_some() || spec_str(spec, "summary").is_some(),
+        "stats" => spec
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| spec_str(item, "label").is_some() || metric_value(item).is_some())
+            }),
+        "image" => spec_str(spec, "src").is_some(),
+        "gallery" => spec
+            .get("images")
+            .and_then(Value::as_array)
+            .is_some_and(|images| {
+                images
+                    .iter()
+                    .any(|img| spec_str(img, "src").is_some() || spec_str(img, "caption").is_some())
+            }),
+        "chart" => parse_chart_spec(spec).is_ok(),
+        _ => false,
+    }
+}
+
+/// Render either a reactive JSX/TSX `ui` block or a legacy declarative JSON `ui` block, including
+/// progressive streaming rendering for both formats.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_ui_block(
+    k: &Kit,
+    t: &ThemeTokens,
+    body: &str,
+    complete: bool,
+    key: &str,
+    hooks: &MarkdownHooks,
+    workspace_id: Option<&str>,
+    workspace_path: Option<&str>,
+    cache: Option<&ImageCache>,
+    render_md: &dyn Fn(&str, &str) -> El,
+) -> El {
+    let trimmed = body.trim_start();
+    if trimmed.is_empty() {
+        return if complete {
+            ui_note(t, key, "This preview is empty.")
+        } else {
+            render_ui_pending(t, key)
+        };
+    }
+
+    if trimmed.starts_with('{') {
+        if complete {
+            return match serde_json::from_str::<Value>(body.trim()) {
+                Ok(spec) => render_ui_spec(
+                    k,
+                    t,
+                    &spec,
+                    key,
+                    workspace_id,
+                    workspace_path,
+                    cache,
+                    &hooks.charts,
+                    render_md,
+                ),
+                Err(err) => render_ui_invalid(t, key, &err),
+            };
+        }
+        return match repair_partial_json(body).filter(is_ready_partial_json) {
+            Some(spec) => render_ui_spec(
+                k,
+                t,
+                &spec,
+                key,
+                workspace_id,
+                workspace_path,
+                cache,
+                &hooks.charts,
+                render_md,
+            ),
+            None => render_ui_pending(t, key),
+        };
+    }
+
+    let ui_theme = widgets::ui_theme_from_tokens(k, t);
+    match hooks.genui.sync_block(
+        key,
+        body,
+        complete,
+        &ui_theme,
+        layout::TRANSCRIPT_MAX_WIDTH,
+        hooks.genui_waker.as_ref(),
+        hooks.genui_sync_eval && complete,
+    ) {
+        host::BlockSnapshot::Pending => render_ui_pending(t, key),
+        host::BlockSnapshot::Ready {
+            tree,
+            svgs,
+            streaming,
+        } => {
+            let ctx = widgets::RenderCtx {
+                k,
+                t,
+                block_key: key,
+                workspace_id,
+                workspace_path,
+                cache,
+                charts: &hooks.charts,
+                svgs: &svgs,
+                inputs: &hooks.genui_inputs,
+                render_md,
+            };
+            widgets::render_tree(&ctx, &tree, streaming)
+        }
+        host::BlockSnapshot::Error(err) => {
+            ui_note(t, key, "Couldn’t display this preview.").help(err)
+        }
+    }
+}
+
 /// Render a complete JSON element. The Markdown callback controls the recursion limit.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_ui_spec(
@@ -398,11 +543,17 @@ pub(super) fn render_ui_spec(
     workspace_id: Option<&str>,
     workspace_path: Option<&str>,
     cache: Option<&ImageCache>,
+    charts: &Charts,
     render_md: &dyn Fn(&str, &str) -> El,
 ) -> El {
     let kind = spec_str(spec, "type").unwrap_or("").to_ascii_lowercase();
     match kind.as_str() {
         "handoff" => handoff::render(k, t, spec, key, workspace_id),
+        "chart" => match parse_chart_spec(spec) {
+            Ok(chart) => interactive_chart::view(t, Rc::new(chart), key, charts, None)
+                .key(format!("{key}:ui-chart")),
+            Err(err) => ui_note(t, key, "Couldn’t display this chart.").help(err),
+        },
         "image" => image_cell(t, spec, workspace_path, cache, 480.0).key(format!("{key}:ui-image")),
         "gallery" => {
             let Some(images) = spec
@@ -433,7 +584,7 @@ pub(super) fn render_ui_spec(
     }
 }
 
-fn ui_note(t: &ThemeTokens, key: &str, note: &str) -> El {
+pub(super) fn ui_note(t: &ThemeTokens, key: &str, note: &str) -> El {
     row()
         .key(format!("{key}:ui-note"))
         .w_full()
@@ -489,6 +640,7 @@ mod tests {
             spec,
             |spec, _: &mut Cx<Value>| {
                 let (k, t) = crate::theme::build_kit(false, false, false);
+                let charts = Charts::default();
                 col().w_full().child(render_ui_spec(
                     &k,
                     &t,
@@ -497,6 +649,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    &charts,
                     &|md, _| text(md.to_owned()).font(t.body).wrap_anywhere(),
                 ))
             },
@@ -743,5 +896,254 @@ mod tests {
             .filter(|seg| matches!(seg, UiSegment::Block { complete: true, .. }))
             .count();
         assert_eq!(ui_count, 2);
+    }
+
+    fn render_block(
+        body: &str,
+        complete: bool,
+        hooks: MarkdownHooks,
+    ) -> Runtime<(String, bool, MarkdownHooks)> {
+        let mut rt = Runtime::new(
+            (body.to_owned(), complete, hooks),
+            |(body, complete, hooks), _: &mut Cx<(String, bool, MarkdownHooks)>| {
+                let (k, t) = crate::theme::build_kit(false, false, false);
+                col().w_full().child(render_ui_block(
+                    &k,
+                    &t,
+                    body,
+                    *complete,
+                    "blk",
+                    hooks,
+                    None,
+                    None,
+                    None,
+                    &|md, _| text(md.to_owned()).font(t.body).wrap_anywhere(),
+                ))
+            },
+            (720.0, 900.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt
+    }
+
+    fn texts<S: 'static>(rt: &Runtime<S>) -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect()
+    }
+
+    #[test]
+    fn partial_json_streams_progressively_and_stays_pending_until_populated() {
+        for partial in [
+            "",
+            "   ",
+            "{",
+            "{\"ty",
+            "{\"type\":\"card\"",
+            "{\"type\":\"card\",\"title\":\"\"",
+        ] {
+            let rt = render_block(partial, false, MarkdownHooks::default());
+            assert!(
+                rt.find("blk:ui-building").is_some(),
+                "expected pending for {partial:?}, got {:?}",
+                texts(&rt)
+            );
+        }
+
+        let card_partial = render_block(
+            "{\"type\":\"card\",\"title\":\"Quarterly plan\",\"body\":\"Shipped",
+            false,
+            MarkdownHooks::default(),
+        );
+        let card_texts = texts(&card_partial);
+        assert!(
+            card_texts.iter().any(|t| t == "Quarterly plan"),
+            "{card_texts:?}"
+        );
+        assert!(card_partial.find("blk:ui-building").is_none());
+
+        let stats_partial = render_block(
+            "{\"type\":\"stats\",\"items\":[{\"label\":\"Latency\",\"value\":\"182 ms\"},{\"label\":",
+            false,
+            MarkdownHooks::default(),
+        );
+        let stat_texts = texts(&stats_partial);
+        assert!(stat_texts.iter().any(|t| t == "182 ms"), "{stat_texts:?}");
+    }
+
+    #[test]
+    fn json_chart_spec_renders_and_rejects_invalid_payloads() {
+        let valid = json!({
+            "type": "chart",
+            "title": "Daily builds",
+            "kind": "bar",
+            "labels": ["Mon", "Tue"],
+            "series": [{"name": "CI", "values": [12, 18]}],
+        });
+        let rt = render(valid, 640.0);
+        assert!(rt.find("demo:ui-chart").is_some());
+        assert!(rt.find("demo:ui-note").is_none());
+
+        let invalid = json!({
+            "type": "chart",
+            "title": "Broken",
+            "labels": ["Mon"],
+            "series": [{"name": "CI", "values": [1, 2]}],
+        });
+        let bad = render(invalid, 640.0);
+        assert!(bad.find("demo:ui-note").is_some());
+    }
+
+    fn wait_for_text(rt: &mut Runtime<crate::state::AppState>, needle: &str) {
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+            if texts(rt).iter().any(|t| t.contains(needle)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {needle:?}; saw {:?}", texts(rt));
+    }
+
+    fn wait_for_label(rt: &mut Runtime<crate::state::AppState>, prefix: &str) -> [f32; 4] {
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+            if let Some(el) = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.label.as_deref().is_some_and(|l| l.starts_with(prefix)))
+            {
+                return el.rect;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("timed out waiting for label {prefix:?}");
+    }
+
+    fn click_rect(rt: &mut Runtime<crate::state::AppState>, [x, y, w, h]: [f32; 4]) {
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn reactive_jsx_streams_preserves_state_across_deltas_and_theme_and_idles_cleanly() {
+        let mut s = crate::state::AppState::default();
+        crate::scene_insights(&mut s);
+        s.onboarding.completed = true;
+        s.desktop_settings.reduce_motion = true;
+        s.desktop_settings.theme = crate::theme::ThemePreference::Light;
+        s.system_dark_override = Some(false);
+
+        let partial_src = concat!(
+            "```ui\n",
+            "const [a, setA] = useState(false)\n",
+            "<Stack gap=\"sm\">\n",
+            "  <Checkbox label=\"Run smoke test\" checked={a} onChange={setA} />\n",
+            "  <Text>{a ? \"Smoke: DONE\" : \"Smoke: TODO\"}</Text>\n",
+        );
+        let set_msg = |state: &mut crate::state::AppState, content: &str, streaming: bool| {
+            state
+                .thread_runtime_by_id
+                .get_mut("release-check")
+                .unwrap()
+                .replace_feed(vec![crate::state::FeedItem::Message {
+                    id: "m1".into(),
+                    role: crate::state::FeedMessageRole::Assistant,
+                    content: content.to_owned(),
+                    client_message_id: None,
+                    attachments: Vec::new(),
+                    references: Vec::new(),
+                    citations: Vec::new(),
+                    streaming,
+                    timestamp_ms: 1,
+                }]);
+        };
+        set_msg(&mut s, partial_src, true);
+
+        let mut rt = Runtime::new(s, crate::root_view, (1160.0, 1400.0), Env::new(false, 1.0));
+        rt.poll = Some(crate::poll_app);
+        rt.on_key = Some(crate::handle_key);
+
+        wait_for_text(&mut rt, "Smoke: TODO");
+        let cb_rect = wait_for_label(&mut rt, "Run smoke test");
+        click_rect(&mut rt, cb_rect);
+        wait_for_text(&mut rt, "Smoke: DONE");
+
+        let settled_src = concat!(
+            "```ui\n",
+            "const [a, setA] = useState(false)\n",
+            "<Stack gap=\"sm\">\n",
+            "  <Checkbox label=\"Run smoke test\" checked={a} onChange={setA} />\n",
+            "  <Text>{a ? \"Smoke: DONE\" : \"Smoke: TODO\"}</Text>\n",
+            "</Stack>\n",
+            "const [count, setCount] = useState(2)\n",
+            "const [pct, setPct] = useState(40)\n",
+            "<Stack gap=\"sm\">\n",
+            "  <Stepper label=\"Batches\" value={count} min={1} max={10} onChange={setCount} />\n",
+            "  <Slider label=\"Share\" value={pct} min={0} max={100} onChange={setPct} />\n",
+            "  <Text>{`Batch total: ${count * 10}`}</Text>\n",
+            "  <Tabs defaultValue=\"one\">\n",
+            "    <Tab label=\"One\" value=\"one\"><Text>Tab body one</Text></Tab>\n",
+            "    <Tab label=\"Two\" value=\"two\"><Text>Tab body two</Text></Tab>\n",
+            "  </Tabs>\n",
+            "  <Disclosure title=\"More notes\"><Text>Hidden detail</Text></Disclosure>\n",
+            "  <Chart title=\"Trend\" kind=\"bar\" labels={[\"A\",\"B\"]} series={[{\"name\":\"S\",\"values\":[1,2]}]} />\n",
+            "  <svg viewBox=\"0 0 120 40\" width={120} height={40} alt=\"Mode swatch\"><rect x=\"0\" y=\"0\" width=\"120\" height=\"40\" fill={theme.accent} /></svg>\n",
+            "</Stack>\n",
+            "```\n",
+        );
+        set_msg(&mut rt.state, settled_src, false);
+        rt.invalidate();
+
+        wait_for_text(&mut rt, "Batch total: 20");
+        wait_for_text(&mut rt, "Tab body one");
+        wait_for_label(&mut rt, "Mode swatch");
+        wait_for_label(&mut rt, "Trend, B");
+        assert!(texts(&rt).iter().any(|t| t.contains("Smoke: DONE")));
+
+        let inc_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.text.as_deref() == Some("+"))
+            .expect("stepper plus button")
+            .rect;
+        click_rect(&mut rt, inc_rect);
+        wait_for_text(&mut rt, "Batch total: 30");
+
+        let tab_two = wait_for_label(&mut rt, "Two");
+        click_rect(&mut rt, tab_two);
+        wait_for_text(&mut rt, "Tab body two");
+
+        let disc = wait_for_label(&mut rt, "More notes");
+        click_rect(&mut rt, disc);
+        wait_for_text(&mut rt, "Hidden detail");
+
+        rt.state.desktop_settings.theme = crate::theme::ThemePreference::Dark;
+        rt.state.system_dark_override = Some(true);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        wait_for_text(&mut rt, "Batch total: 30");
+        assert!(texts(&rt).iter().any(|t| t.contains("Smoke: DONE")));
+        assert!(texts(&rt).iter().any(|t| t.contains("Tab body two")));
+        assert!(texts(&rt).iter().any(|t| t.contains("Hidden detail")));
+
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        let rev_before = rt.state.chat_ui.genui.revision;
+        let mut tx = rune::Tx::default();
+        for i in 0..5 {
+            assert!(
+                !crate::poll_app(&mut rt.state, 10.0 + i as f64 * 0.016, &mut tx),
+                "expected zero idle commits after GenUI settled"
+            );
+        }
+        assert_eq!(rt.state.chat_ui.genui.revision, rev_before);
     }
 }

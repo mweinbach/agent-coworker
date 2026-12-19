@@ -326,6 +326,16 @@ fn build_assistant_message_row(
         )),
         on_citation_click,
         charts: s.chat_ui.charts.clone(),
+        genui: s.chat_ui.genui.clone(),
+        genui_inputs: s.chat_ui.genui_inputs_snapshot.clone(),
+        genui_waker: s
+            .services
+            .poll_waker
+            .clone()
+            .or_else(|| s.services.waker.clone()),
+        genui_sync_eval: s.scene_mode
+            && s.services.poll_waker.is_none()
+            && s.services.waker.is_none(),
         math_waker: s.services.waker.clone(),
         math_scale: Some((2.0 * s.ui_scale).clamp(2.0, 4.0)),
     };
@@ -1573,7 +1583,7 @@ mod tests {
                 },
                 ToolSourceEntry {
                     id: "tool-viz-1".into(),
-                    tool_name: "visualize".into(),
+                    tool_name: "html_render".into(),
                     title: None,
                     status: crate::state::ToolRunStatus::Completed,
                     input: serde_json::json!({ "title": "Release timeline" }),

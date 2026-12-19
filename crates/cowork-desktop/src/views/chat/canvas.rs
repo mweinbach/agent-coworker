@@ -1107,6 +1107,7 @@ pub fn canvas_pane(s: &AppState, cx: &mut Cx<AppState>, k: &Kit) -> Option<Subvi
         doc_math_gen.hash(&mut h);
         doc_img_gen.hash(&mut h);
         s.chat_ui.charts.revision.hash(&mut h);
+        s.chat_ui.genui.revision.hash(&mut h);
         memo("canvas-pane", h.finish(), build_root)
     };
 
@@ -1859,6 +1860,7 @@ impl CanvasDocBlocks {
             math_gen,
             img_gen,
             s.chat_ui.charts.revision,
+            s.chat_ui.genui.revision,
         )
             .hash(&mut h);
         memo(blk_key.as_str(), h.finish(), || {
@@ -1878,6 +1880,16 @@ impl CanvasDocBlocks {
                 self.external_cache.clone(),
                 MarkdownHooks {
                     charts: s.chat_ui.charts.clone(),
+                    genui: s.chat_ui.genui.clone(),
+                    genui_inputs: s.chat_ui.genui_inputs_snapshot.clone(),
+                    genui_waker: s
+                        .services
+                        .poll_waker
+                        .clone()
+                        .or_else(|| s.services.waker.clone()),
+                    genui_sync_eval: s.scene_mode
+                        && s.services.poll_waker.is_none()
+                        && s.services.waker.is_none(),
                     is_copied: Some(Rc::new(move |key: &str| {
                         active_copied_check.as_deref() == Some(key)
                     })),
@@ -1998,6 +2010,7 @@ fn build_document_tab(
     inputs.doc_math_gen.hash(&mut h);
     inputs.doc_img_gen.hash(&mut h);
     s.chat_ui.charts.revision.hash(&mut h);
+    s.chat_ui.genui.revision.hash(&mut h);
     inputs.dark.hash(&mut h);
     s.effective_reduced_transparency().hash(&mut h);
     s.effective_high_contrast().hash(&mut h);
@@ -2032,6 +2045,16 @@ fn build_document_tab(
                 external_cache,
                 MarkdownHooks {
                     charts: s.chat_ui.charts.clone(),
+                    genui: s.chat_ui.genui.clone(),
+                    genui_inputs: s.chat_ui.genui_inputs_snapshot.clone(),
+                    genui_waker: s
+                        .services
+                        .poll_waker
+                        .clone()
+                        .or_else(|| s.services.waker.clone()),
+                    genui_sync_eval: s.scene_mode
+                        && s.services.poll_waker.is_none()
+                        && s.services.waker.is_none(),
                     is_copied: Some(Rc::new(move |key: &str| {
                         active_copied_check.as_deref() == Some(key)
                     })),

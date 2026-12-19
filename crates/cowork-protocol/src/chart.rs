@@ -1,37 +1,32 @@
-//! Interactive visualization data. The desktop only reads this inert payload,
-//! never the surrounding markup or scripts of the portable document.
+//! Native interactive chart specification shared between inline GenUI blocks and clients.
 use serde::{Deserialize, Serialize};
 
-pub const DATA_START: &str = r#"<script id="cowork-chart" type="application/json">"#;
-pub const DATA_END: &str = "</script>";
-
-pub fn path(id: &str) -> Option<String> {
-    super::visualization_path(id).map(|_| format!("visualizations/{id}.html"))
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Line,
+    #[default]
     Bar,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Series {
     pub name: String,
     pub values: Vec<f64>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Chart {
     pub title: String,
+    #[serde(default)]
     pub kind: Kind,
     #[serde(default)]
     pub unit: String,
     pub labels: Vec<String>,
     pub series: Vec<Series>,
+    #[serde(default)]
     pub target: Option<f64>,
 }
 
@@ -93,23 +88,6 @@ impl Chart {
             }
         }
         (lo, hi)
-    }
-
-    pub fn data_element(&self) -> String {
-        let json = serde_json::to_string(self)
-            .expect("serializable chart")
-            .replace('&', "\\u0026")
-            .replace('<', "\\u003c")
-            .replace('>', "\\u003e");
-        format!("{DATA_START}{json}{DATA_END}")
-    }
-
-    pub fn from_document(bytes: &[u8]) -> Option<Self> {
-        let (_, rest) = std::str::from_utf8(bytes).ok()?.split_once(DATA_START)?;
-        let (json, _) = rest.split_once(DATA_END)?;
-        let chart: Self = serde_json::from_str(json).ok()?;
-        chart.validate().ok()?;
-        Some(chart)
     }
 }
 

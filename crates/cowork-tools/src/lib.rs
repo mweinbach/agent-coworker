@@ -23,8 +23,6 @@ pub mod search_tools;
 pub mod task_tools;
 pub mod text_codec;
 pub mod thread_tools;
-#[allow(dead_code)]
-mod visualize;
 pub mod web;
 pub mod workflow;
 pub mod worktree;

@@ -19,7 +19,17 @@
 }
 ```
 
-[## visualization 8e9a538ea7b615960306c7d8f5cda2afc8d0f1ac67077611eb8f584fe6be5878]
+```ui
+{
+  "type": "chart",
+  "title": "API response time (P95)",
+  "kind": "line",
+  "unit": "ms",
+  "labels": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+  "series": [{"name": "P95 latency", "values": [222, 214, 226, 201, 198, 174, 182]}],
+  "target": 250
+}
+```
 
 ```ui
 {

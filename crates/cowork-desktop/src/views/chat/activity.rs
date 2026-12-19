@@ -41,7 +41,7 @@ use super::row_version::{
 };
 
 /// Safe pretty-printed JSON budget rendered directly inside the bounded scrollable raw payload
-/// viewer; covers max `visualize` HTML (64 KiB) and `codeMode` scripts (32 KiB) intact.
+/// viewer; covers max `html_render` HTML (64 KiB) and `codeMode` scripts (32 KiB) intact.
 const RAW_JSON_SAFE_LIMIT: usize = 100_000;
 /// Progressive per-string character caps applied only when a raw payload exceeds
 /// `RAW_JSON_SAFE_LIMIT`, keeping top-level keys (`input`, `output`, `error`) valid and visible.
@@ -1457,6 +1457,16 @@ fn activity_markdown_hooks(s: &AppState, copied_key: Option<&str>) -> MarkdownHo
         })),
         on_citation_click: None,
         charts: s.chat_ui.charts.clone(),
+        genui: s.chat_ui.genui.clone(),
+        genui_inputs: s.chat_ui.genui_inputs_snapshot.clone(),
+        genui_waker: s
+            .services
+            .poll_waker
+            .clone()
+            .or_else(|| s.services.waker.clone()),
+        genui_sync_eval: s.scene_mode
+            && s.services.poll_waker.is_none()
+            && s.services.waker.is_none(),
         math_waker: s.services.waker.clone(),
         math_scale: Some((2.0 * s.ui_scale).clamp(2.0, 4.0)),
     }

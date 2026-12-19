@@ -424,6 +424,12 @@ pub struct SseDeviceEventStream {
     rx: mpsc::Receiver<Bytes>,
 }
 
+impl SseDeviceEventStream {
+    pub(super) fn conn_state(&self) -> &ConnectionRpcState {
+        &self.connection.conn_state
+    }
+}
+
 impl Stream for SseDeviceEventStream {
     type Item = Result<Bytes, std::convert::Infallible>;
 

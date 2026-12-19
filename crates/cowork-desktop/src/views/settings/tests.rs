@@ -2554,7 +2554,7 @@ fn backup_page_exposes_saved_checkpoints_and_dispatches_checkpoint_actions() {
     );
 
     click(&mut rt, "backup-restore-btn");
-    assert!(rt.state.settings_ui.backup_restore_confirm_open);
+    assert!(rt.state.settings_ui.backup_restore_confirm_id.is_some());
     click(&mut rt, "backup-restore-confirm-confirm");
     assert!(
         rt.state

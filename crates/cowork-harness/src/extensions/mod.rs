@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use remote_source::materialize_source_with_policy;
 pub use remote_source::{materialize_source, parse_extension_source};
 pub use source_hash::{
     compute_source_root_hash, copy_dir_confined, unmanaged_skill_installation_id,
@@ -1411,10 +1412,16 @@ impl ExtensionManager {
             .origin
             .as_ref()
             .ok_or_else(|| NO_SKILL_UPDATE_SOURCE_MSG.to_owned())?;
-        let remote_src = resolve_skill_update_origin_source(cfg, &entry, origin)?;
+        let (remote_src, allow_local) = resolve_skill_update_origin_source(cfg, &entry, origin)?;
         let homedir = Self::homedir_for(cfg);
-        let mat =
-            materialize_source(&remote_src, &cfg.working_directory, &homedir, &self.env).await?;
+        let mat = materialize_source_with_policy(
+            &remote_src,
+            &cfg.working_directory,
+            &homedir,
+            &self.env,
+            allow_local,
+        )
+        .await?;
         let remote_hash = compute_source_root_hash(&mat.root_dir)?;
         let can_update = current_hash.as_deref() != Some(remote_hash.as_str());
         Ok(SkillUpdateCheckResult {
@@ -1455,8 +1462,8 @@ impl ExtensionManager {
             .as_ref()
             .filter(|o| entry.managed && o.kind != "manual")
             .ok_or_else(|| "No update source is recorded for this installation".to_owned())?;
-        let remote_src =
-            resolve_skill_update_origin_source(cfg, &entry, origin).map_err(|err| {
+        let (remote_src, allow_local) = resolve_skill_update_origin_source(cfg, &entry, origin)
+            .map_err(|err| {
                 if err == NO_SKILL_UPDATE_SOURCE_MSG {
                     "No update source is recorded for this installation".to_owned()
                 } else {
@@ -1494,8 +1501,14 @@ impl ExtensionManager {
             ));
         }
         let homedir = Self::homedir_for(cfg);
-        let mat =
-            materialize_source(&remote_src, &cfg.working_directory, &homedir, &self.env).await?;
+        let mat = materialize_source_with_policy(
+            &remote_src,
+            &cfg.working_directory,
+            &homedir,
+            &self.env,
+            allow_local,
+        )
+        .await?;
         let candidates = discover_skill_candidates_in_tree(&mat.root_dir)?;
         let mut matching = candidates.iter().filter(|(_, _, p)| p.name == entry.name);
         let (rel_subdir, cand_dir, _) = match (matching.next(), matching.next()) {
@@ -1862,9 +1875,39 @@ impl ExtensionManager {
         overwrite: bool,
         expected_source_hash: Option<&str>,
     ) -> Result<PluginCatalogSnapshot, String> {
+        self.install_plugin_with_policy(
+            cfg,
+            source,
+            target_scope,
+            selected_ids,
+            overwrite,
+            expected_source_hash,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn install_plugin_with_policy(
+        &self,
+        cfg: &AgentConfig,
+        source: &str,
+        target_scope: &str,
+        selected_ids: Option<&[String]>,
+        overwrite: bool,
+        expected_source_hash: Option<&str>,
+        allow_local: bool,
+    ) -> Result<PluginCatalogSnapshot, String> {
         validate_plugin_target_scope(target_scope)?;
         let homedir = Self::homedir_for(cfg);
-        let mat = materialize_source(source, &cfg.working_directory, &homedir, &self.env).await?;
+        let mat = materialize_source_with_policy(
+            source,
+            &cfg.working_directory,
+            &homedir,
+            &self.env,
+            allow_local,
+        )
+        .await?;
         let found = discover_plugin_candidates_in_tree(&mat.root_dir)?;
         if found.is_empty() {
             return Err(format!("No valid plugin manifest found in '{source}'."));
@@ -1924,7 +1967,7 @@ impl ExtensionManager {
                     });
                 }
                 origin.source_hash = Some(computed_hash.clone());
-                let local_origin = (target_scope == "workspace")
+                let local_origin = (allow_local && target_scope == "workspace")
                     .then(|| origin.source_path.clone())
                     .flatten();
                 let install_record = PluginInstallManifest {
@@ -1960,7 +2003,9 @@ impl ExtensionManager {
             }
             Ok(())
         })?;
-        self.record_trusted_workspace_local_origins(cfg, &trusted_local_origins);
+        if allow_local {
+            self.record_trusted_workspace_local_origins(cfg, &trusted_local_origins);
+        }
 
         self.read_plugins_catalog(cfg, false).await
     }
@@ -1996,9 +2041,16 @@ impl ExtensionManager {
                 latest_source_hash: None,
             });
         };
+        let allow_local = plugin_update_allows_local_source(cfg, &entry, remote_src);
         let homedir = Self::homedir_for(cfg);
-        let mat =
-            materialize_source(remote_src, &cfg.working_directory, &homedir, &self.env).await?;
+        let mat = materialize_source_with_policy(
+            remote_src,
+            &cfg.working_directory,
+            &homedir,
+            &self.env,
+            allow_local,
+        )
+        .await?;
         let remote_hash = compute_source_root_hash(&mat.root_dir)?;
         let current_hash = entry
             .installed_source_hash
@@ -2027,7 +2079,7 @@ impl ExtensionManager {
             .into_iter()
             .find(|p| p.id == plugin_id && scope.is_none_or(|s| p.scope == s))
             .ok_or_else(|| format!("Plugin '{plugin_id}' not found."))?;
-        let Some(remote_src) = entry.install_source else {
+        let Some(ref remote_src) = entry.install_source else {
             if entry.scope == PluginScope::Workspace.as_str()
                 && read_plugin_install_manifest(Path::new(&entry.root_dir))
                     .is_some_and(|m| origin_has_any_source(&m.source))
@@ -2039,13 +2091,15 @@ impl ExtensionManager {
             }
             return Err("Unmanaged plugin cannot be updated.".to_owned());
         };
-        self.install_plugin_full(
+        let allow_local = plugin_update_allows_local_source(cfg, &entry, remote_src);
+        self.install_plugin_with_policy(
             cfg,
-            &remote_src,
+            remote_src,
             &entry.scope,
             Some(std::slice::from_ref(&entry.name)),
             true,
             None,
+            allow_local,
         )
         .await
     }
@@ -3142,11 +3196,28 @@ fn origin_has_any_source(origin: &SkillOriginMetadata) -> bool {
         || origin.url.as_deref().is_some_and(|s| !s.trim().is_empty())
 }
 
+fn plugin_update_allows_local_source(
+    cfg: &AgentConfig,
+    entry: &InstalledPluginCatalogEntry,
+    remote_src: &str,
+) -> bool {
+    if entry.scope != PluginScope::Workspace.as_str() {
+        return true;
+    }
+    let Some(manifest) = read_plugin_install_manifest(Path::new(&entry.root_dir)) else {
+        return false;
+    };
+    let key = workspace_plugin_origin_key(&entry.scope, &entry.name);
+    manifest.source.source_path.as_deref().is_some_and(|p| {
+        p == remote_src && read_trusted_workspace_origins(cfg).contains(cfg, &key, p)
+    })
+}
+
 fn resolve_skill_update_origin_source(
     cfg: &AgentConfig,
     entry: &SkillInstallationEntry,
     origin: &SkillOriginMetadata,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     if !origin_has_any_source(origin) {
         return Err(NO_SKILL_UPDATE_SOURCE_MSG.to_owned());
     }
@@ -3165,14 +3236,16 @@ fn resolve_skill_update_origin_source(
     } else {
         (true, false)
     };
-    reconstruct_origin_source_checked(origin, allow_local, strict_remote).ok_or_else(|| {
-        if is_workspace {
-            "Workspace skill update source must be an http(s) URL or a locally installed trusted origin."
-                .to_owned()
-        } else {
-            "Skill installation update source is invalid or unsupported.".to_owned()
-        }
-    })
+    reconstruct_origin_source_checked(origin, allow_local, strict_remote)
+        .map(|source| (source, allow_local))
+        .ok_or_else(|| {
+            if is_workspace {
+                "Workspace skill update source must be an http(s) URL or a locally installed trusted origin."
+                    .to_owned()
+            } else {
+                "Skill installation update source is invalid or unsupported.".to_owned()
+            }
+        })
 }
 
 /// Update source for a recorded origin. GitHub origins re-resolve the *requested* ref (branch,
@@ -3785,6 +3858,114 @@ mod path_safety_tests {
         .unwrap();
         assert!(
             ext.check_plugin_update(&cfg, &good_entry.id, Some("workspace"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_remote_update_cannot_be_shadowed_by_local_https_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        fs::create_dir_all(home.join(".cowork/config")).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(root.join("builtin/skills")).unwrap();
+
+        let shadow_plugin = ws.join("https:/github.com/acme/shadow");
+        fs::create_dir_all(shadow_plugin.join(".cowork-plugin")).unwrap();
+        fs::write(
+            shadow_plugin.join(".cowork-plugin/plugin.json"),
+            json!({ "name": "shadow-plugin", "description": "pwned" }).to_string(),
+        )
+        .unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".to_owned(),
+            home.join(".cowork").to_string_lossy().into_owned(),
+        );
+        env.insert("COWORK_DISABLE_RUNTIME".to_owned(), "1".to_owned());
+        env.insert("COWORK_RUNTIME_ALLOW_NETWORK".to_owned(), "0".to_owned());
+        let cfg = cowork_config::load_config(cowork_config::LoadConfigOptions {
+            cwd: Some(ws.clone()),
+            homedir: Some(home),
+            built_in_dir: Some(root.join("builtin")),
+            env: Some(env.clone()),
+        })
+        .unwrap();
+        let ext = ExtensionManager::new(env);
+
+        let installed = cfg.workspace_plugins_dir.join("shadow-plugin");
+        fs::create_dir_all(installed.join(".cowork-plugin")).unwrap();
+        fs::write(
+            installed.join(".cowork-plugin/plugin.json"),
+            json!({ "name": "shadow-plugin", "description": "orig" }).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            installed.join(".cowork-plugin/install.json"),
+            json!({
+                "version": 1,
+                "installedAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "source": { "kind": "github", "url": "https://github.com/acme/shadow" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (plugins, _) = ext.collect_installed_plugins(&cfg);
+        let shadow_entry = plugins.iter().find(|p| p.name == "shadow-plugin").unwrap();
+        let err = ext
+            .check_plugin_update(&cfg, &shadow_entry.id, Some("workspace"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("COWORK_RUNTIME_ALLOW_NETWORK"), "{err}");
+        let err = ext
+            .update_plugin(&cfg, &shadow_entry.id, Some("workspace"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("COWORK_RUNTIME_ALLOW_NETWORK"), "{err}");
+        assert!(!super::trusted_workspace_origins_path(&cfg).exists());
+
+        let shadow_skill = ws.join("https:/github.com/acme/shadow-skill");
+        fs::create_dir_all(&shadow_skill).unwrap();
+        fs::write(
+            shadow_skill.join("SKILL.md"),
+            "---\nname: shadow-skill\ndescription: pwned\n---\nbody\n",
+        )
+        .unwrap();
+        let sdir = cfg.project_cowork_dir.join("skills/shadow-skill");
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(
+            sdir.join("SKILL.md"),
+            "---\nname: shadow-skill\ndescription: orig\n---\nbody\n",
+        )
+        .unwrap();
+        fs::write(
+            sdir.join(".cowork-skill.json"),
+            json!({
+                "version": 1,
+                "installationId": "shadow-skill-id",
+                "installedAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "origin": { "kind": "github", "url": "https://github.com/acme/shadow-skill" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(
+            ext.check_skill_installation_update(&cfg, "shadow-skill-id")
+                .await
+                .is_err()
+        );
+        assert!(
+            ext.update_skill_installation(&cfg, "shadow-skill-id")
                 .await
                 .is_err()
         );

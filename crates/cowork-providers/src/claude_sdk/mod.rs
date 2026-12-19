@@ -19,7 +19,7 @@ use cowork_inference::{
     validate_continuation_state,
 };
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -30,7 +30,9 @@ use crate::harness_mcp_bridge::{
     filter_bridged_harness_tools, render_harness_mcp_bridge_instructions,
 };
 use crate::managed_runtime::{
-    format_stderr_tail, kill_managed_process_tree, push_stderr_tail, spawn_managed_stdio_process,
+    MAX_STDIO_STDERR_LINE_BYTES, MAX_STDIO_STDOUT_LINE_BYTES, format_stderr_tail,
+    kill_managed_process_tree, push_stderr_tail, read_bounded_line_into,
+    read_bounded_line_lossy_truncated, spawn_managed_stdio_process,
 };
 use crate::native_permission_coordinator::{
     NativePermissionCoordinator, bridged_tool_may_mutate_filesystem,
@@ -1340,8 +1342,11 @@ impl ClaudeSdkTransport {
         let stderr_task = child_stderr.map(|stderr| {
             let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut reader = BufReader::new(stderr);
+                while let Ok(Some(line)) =
+                    read_bounded_line_lossy_truncated(&mut reader, MAX_STDIO_STDERR_LINE_BYTES)
+                        .await
+                {
                     push_stderr_tail(&mut tail.lock(), line);
                 }
             })
@@ -1412,7 +1417,8 @@ impl ClaudeSdkTransport {
 
         let stream_res = budget
             .run(async {
-                let mut lines = BufReader::new(child_stdout).lines();
+                let mut reader = BufReader::new(child_stdout);
+                let mut line_buf = Vec::new();
                 loop {
                     let line = tokio::select! {
                         biased;
@@ -1425,7 +1431,11 @@ impl ClaudeSdkTransport {
                             let _ = stdin_for_ctrl.send(interrupt.to_string());
                             return Err(ProviderTransportError::aborted("Model turn aborted."));
                         }
-                        next = lines.next_line() => match next {
+                        next = read_bounded_line_into(
+                            &mut reader,
+                            &mut line_buf,
+                            MAX_STDIO_STDOUT_LINE_BYTES,
+                        ) => match next {
                             Ok(Some(line)) => line,
                             Ok(None) => break,
                             Err(err) => {

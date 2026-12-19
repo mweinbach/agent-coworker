@@ -21,7 +21,11 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::sse::{MAX_ERROR_BODY_BYTES, build_http_client, read_body_capped, read_body_limited};
+use crate::credential_proxy::ct_eq;
+use crate::sse::{
+    MAX_ERROR_BODY_BYTES, build_http_client, build_loopback_http_client, read_body_capped,
+    read_body_limited,
+};
 
 const CALLBACK_WAIT_TIMEOUT_SECS: u64 = 180;
 const TOKEN_HTTP_TIMEOUT_SECS: u64 = 30;
@@ -318,12 +322,42 @@ where
     )))
 }
 
+fn is_strict_loopback_host(parsed: &url::Url) -> bool {
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
+fn parse_oauth_endpoint_url(raw: &str, field: &str) -> Result<url::Url, ProviderTransportError> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|err| ProviderTransportError::protocol(format!("Invalid OAuth {field}: {err}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ProviderTransportError::protocol(format!(
+            "Invalid OAuth {field}: URL must not include userinfo"
+        )));
+    }
+    let allowed = match parsed.scheme() {
+        "https" => parsed.has_host(),
+        "http" => is_strict_loopback_host(&parsed),
+        _ => false,
+    };
+    if !allowed {
+        return Err(ProviderTransportError::protocol(format!(
+            "Invalid OAuth {field}: must use https or loopback http (localhost, 127.0.0.1, ::1)"
+        )));
+    }
+    Ok(parsed)
+}
+
 async fn handle_oauth_callback(
     State(shared): State<CallbackSharedState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let state = params.get("state").map(String::as_str).unwrap_or_default();
-    if state != shared.expected_state {
+    if !ct_eq(state, &shared.expected_state) {
         return (
             StatusCode::BAD_REQUEST,
             "Invalid OAuth state parameter (CSRF check failed).",
@@ -416,11 +450,11 @@ impl PkceOAuthManager {
         config: PkceOAuthConfig,
         ttl: Duration,
     ) -> Result<OAuthPkceChallenge, ProviderTransportError> {
-        // Validate `authorize_url` BEFORE binding loopback listeners or spawning Axum servers so
-        // an invalid configuration never leaks bound ports or detached server tasks.
-        let mut auth_url = url::Url::parse(&config.authorize_url).map_err(|err| {
-            ProviderTransportError::protocol(format!("Invalid OAuth authorize_url: {err}"))
-        })?;
+        // Validate `authorize_url` and `token_url` BEFORE binding loopback listeners or spawning
+        // Axum servers so an invalid configuration never leaks bound ports or detached server
+        // tasks.
+        let mut auth_url = parse_oauth_endpoint_url(&config.authorize_url, "authorize_url")?;
+        parse_oauth_endpoint_url(&config.token_url, "token_url")?;
 
         let (code_verifier, code_challenge) = generate_pkce_s256_pair();
         let state = generate_oauth_state();
@@ -655,9 +689,14 @@ async fn exchange_oauth_token(
     form_body: String,
     fallback_refresh_token: Option<&str>,
 ) -> Result<PersistedOAuthCredentials, ProviderTransportError> {
-    let client = build_http_client()?;
+    let parsed_url = parse_oauth_endpoint_url(token_url, "token_url")?;
+    let client = if is_strict_loopback_host(&parsed_url) {
+        build_loopback_http_client()?
+    } else {
+        build_http_client()?
+    };
     let resp = client
-        .post(token_url)
+        .post(parsed_url.as_str())
         .header("content-type", "application/x-www-form-urlencoded")
         .header("accept", "application/json")
         .timeout(Duration::from_secs(TOKEN_HTTP_TIMEOUT_SECS))
@@ -947,5 +986,59 @@ mod tests {
         assert_eq!(c1.refresh_token.as_deref(), Some("rt_2"));
         assert_eq!(c2.refresh_token.as_deref(), Some("rt_2"));
         assert!(c1.expires_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn oauth_endpoint_urls_require_https_or_strict_loopback_without_userinfo() {
+        for valid in [
+            "https://auth.example.com/authorize",
+            "https://127.0.0.1:8443/token",
+            "http://localhost:8080/token",
+            "http://127.0.0.1:8080/token",
+            "http://[::1]:8080/token",
+        ] {
+            parse_oauth_endpoint_url(valid, "token_url").unwrap_or_else(|err| {
+                panic!("expected {valid} to be accepted: {}", err.message);
+            });
+        }
+
+        for invalid in [
+            "http://example.com/token",
+            "http://127.0.0.2/token",
+            "http://[::ffff:127.0.0.1]/token",
+            "https://user@example.com/authorize",
+            "https://:secret@example.com/authorize",
+            "https://user:secret@127.0.0.1/token",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                parse_oauth_endpoint_url(invalid, "token_url").is_err(),
+                "expected {invalid} to be rejected"
+            );
+        }
+
+        let mgr = PkceOAuthManager::new();
+        let err = mgr
+            .start_challenge(PkceOAuthConfig {
+                client_id: "cid".into(),
+                authorize_url: "https://example.com/authorize".into(),
+                token_url: "http://example.com/token".into(),
+                scopes: vec![],
+                advertised_redirect_host: "127.0.0.1".into(),
+                callback_path: "/cb".into(),
+                mode: OAuthMode::Auto,
+                resource: None,
+            })
+            .await
+            .expect_err("cleartext non-loopback token_url must fail");
+        assert!(err.message.contains("Invalid OAuth token_url"));
+        assert!(mgr.challenges.lock().is_empty());
+
+        let refresh_err = mgr
+            .refresh_tokens("http://example.com/token", "cid", "rt", None)
+            .await
+            .expect_err("cleartext non-loopback refresh token_url must fail");
+        assert!(refresh_err.message.contains("Invalid OAuth token_url"));
     }
 }

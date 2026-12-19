@@ -1902,9 +1902,11 @@ fn register_styles_part(session: &mut XlsxPatchSession) -> Result<bool, String> 
             .filter_map(|c| c.get(1)?.as_str().parse::<usize>().ok())
             .max()
             .unwrap_or(0);
+        let next_id = max_id
+            .checked_add(1)
+            .ok_or_else(|| "Workbook relationship ID overflow".to_owned())?;
         let rel_tag = format!(
-            r#"<Relationship Id="rId{}" Type="{OOXML_STYLES_REL_TYPE}" Target="styles.xml"/>"#,
-            max_id + 1
+            r#"<Relationship Id="rId{next_id}" Type="{OOXML_STYLES_REL_TYPE}" Target="styles.xml"/>"#,
         );
         let next = if rels_xml.contains("</Relationships>") {
             rels_xml.replacen("</Relationships>", &format!("{rel_tag}</Relationships>"), 1)
@@ -3173,5 +3175,32 @@ mod tests {
         let link_id = stat_identity(&fs::symlink_metadata(&link).unwrap());
         assert!(write_file_atomic_checked(&link, b"evil", link_id).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"target");
+    }
+
+    #[test]
+    fn register_styles_part_rejects_relationship_id_overflow() {
+        let mut text_overrides = BTreeMap::new();
+        text_overrides.insert(
+            "xl/_rels/workbook.xml.rels".to_owned(),
+            format!(
+                r#"<Relationships><Relationship Id="rId{}" Type="http://example.com" Target="worksheets/sheet1.xml"/></Relationships>"#,
+                usize::MAX
+            ),
+        );
+        let mut session = XlsxPatchSession {
+            part_order: vec!["xl/_rels/workbook.xml.rels".to_owned()],
+            raw_parts: BTreeMap::new(),
+            text_overrides,
+            removed_parts: BTreeSet::new(),
+            sheet_parts_by_name: Vec::new(),
+            dirty_sheets: BTreeSet::new(),
+            styles_editor: None,
+            styles_dirty: false,
+            workbook_dirty: false,
+            expanded_shared_formula_bytes: 0,
+        };
+        let err = register_styles_part(&mut session)
+            .expect_err("rId == usize::MAX must return overflow error");
+        assert!(err.contains("overflow"), "unexpected: {err}");
     }
 }

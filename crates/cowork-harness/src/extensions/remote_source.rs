@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,6 +9,13 @@ use tempfile::TempDir;
 use url::Url;
 
 use crate::extensions::types::{ExtensionSourceDescriptor, SkillOriginMetadata};
+
+const MAX_GITHUB_REDIRECTS: usize = 5;
+const MAX_GITHUB_RAW_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_GITHUB_API_JSON_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_GITHUB_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_GITHUB_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_GITHUB_BLOB_COUNT: usize = 20_000;
 
 #[derive(Debug, Clone)]
 pub enum ParsedExtensionSource {
@@ -94,6 +102,15 @@ pub fn parse_extension_source(
     cwd: &Path,
     homedir: &Path,
 ) -> Result<ParsedExtensionSource, String> {
+    parse_extension_source_with_policy(raw, cwd, homedir, true)
+}
+
+pub(crate) fn parse_extension_source_with_policy(
+    raw: &str,
+    cwd: &Path,
+    homedir: &Path,
+    allow_local: bool,
+) -> Result<ParsedExtensionSource, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Source must not be empty.".to_owned());
@@ -104,6 +121,9 @@ pub fn parse_extension_source(
         || trimmed.starts_with("../")
         || trimmed.starts_with("~/")
     {
+        if !allow_local {
+            return Err("Local skill/plugin source is not allowed in this context.".to_owned());
+        }
         let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
             homedir.join(rest)
         } else {
@@ -115,12 +135,30 @@ pub fn parse_extension_source(
             path: expanded,
         });
     }
-    let candidate_local = cwd.join(trimmed);
-    if candidate_local.exists() {
-        return Ok(ParsedExtensionSource::LocalPath {
-            raw: trimmed.to_owned(),
-            path: candidate_local,
-        });
+
+    // Parse explicit `scheme://` URLs before probing `cwd` so a workspace directory such as
+    // `https:/github.com/...` can never shadow an `https://` URL. Windows drive paths (`C:\...`)
+    // do not contain `://` and still fall through to the local check below.
+    if trimmed.contains("://") {
+        let parsed_url = Url::parse(trimmed)
+            .map_err(|e| format!("Invalid remote source URL '{trimmed}': {e}"))?;
+        if !matches!(parsed_url.scheme(), "http" | "https") {
+            return Err(format!(
+                "Unsupported remote URL scheme '{}' in '{trimmed}'.",
+                parsed_url.scheme()
+            ));
+        }
+        return parse_remote_source_url(trimmed, &parsed_url);
+    }
+
+    if allow_local {
+        let candidate_local = cwd.join(trimmed);
+        if candidate_local.exists() {
+            return Ok(ParsedExtensionSource::LocalPath {
+                raw: trimmed.to_owned(),
+                path: candidate_local,
+            });
+        }
     }
 
     if let Ok(parsed_url) = Url::parse(trimmed) {
@@ -176,6 +214,12 @@ fn parse_remote_source_url(
     trimmed: &str,
     parsed_url: &Url,
 ) -> Result<ParsedExtensionSource, String> {
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        return Err(format!(
+            "Unsupported remote URL scheme '{}' in '{trimmed}'.",
+            parsed_url.scheme()
+        ));
+    }
     let host = parsed_url
         .host_str()
         .unwrap_or_default()
@@ -370,7 +414,14 @@ async fn fetch_github_default_branch(
         .ok()?
         .error_for_status()
         .ok()?;
-    let meta: GitHubRepoMetaResp = resp.json().await.ok()?;
+    let bytes = read_response_bytes_bounded(
+        resp,
+        MAX_GITHUB_API_JSON_BYTES,
+        "GitHub repository metadata",
+    )
+    .await
+    .ok()?;
+    let meta: GitHubRepoMetaResp = serde_json::from_slice(&bytes).ok()?;
     meta.default_branch
         .map(|b| b.trim().to_owned())
         .filter(|b| !b.is_empty())
@@ -390,24 +441,196 @@ pub fn github_raw_base(env: &HashMap<String, String>) -> String {
         .unwrap_or_else(|| "https://raw.githubusercontent.com".to_owned())
 }
 
-pub fn is_network_allowed_for_github(env: &HashMap<String, String>) -> bool {
-    let api = github_api_base(env);
-    let raw = github_raw_base(env);
-    let is_loopback = |u: &str| {
-        Url::parse(u)
-            .ok()
-            .and_then(|p| {
-                p.host_str()
-                    .map(|h| h == "127.0.0.1" || h == "localhost" || h == "::1")
-            })
-            .unwrap_or(false)
-    };
-    if is_loopback(&api) && is_loopback(&raw) {
+fn is_loopback_host(host: &str) -> bool {
+    let normalized = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if normalized == "localhost" || normalized == "127.0.0.1" || normalized == "::1" {
         return true;
     }
+    normalized
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_url(raw: &str) -> bool {
+    Url::parse(raw)
+        .ok()
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false)
+}
+
+fn is_non_global_ipv4(v4: Ipv4Addr) -> bool {
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || matches!(v4.octets(), [100, 64..=127, ..])
+}
+
+fn is_non_global_host(host: &str) -> bool {
+    let normalized = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if normalized == "localhost" || normalized.ends_with(".localhost") {
+        return true;
+    }
+    match normalized.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => is_non_global_ipv4(v4),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(is_non_global_ipv4)
+        }
+        Err(_) => false,
+    }
+}
+
+fn runtime_env_allows_network(env: &HashMap<String, String>) -> bool {
     env.get("COWORK_RUNTIME_ALLOW_NETWORK")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true)
+}
+
+pub fn is_network_allowed_for_github(env: &HashMap<String, String>) -> bool {
+    let api = github_api_base(env);
+    let raw = github_raw_base(env);
+    if is_loopback_url(&api) && is_loopback_url(&raw) {
+        return true;
+    }
+    runtime_env_allows_network(env)
+}
+
+fn check_github_redirect(
+    previous: &[reqwest::Url],
+    next: &reqwest::Url,
+    allow_external_network: bool,
+) -> Result<(), &'static str> {
+    if previous.len() > MAX_GITHUB_REDIRECTS {
+        return Err("too many redirects");
+    }
+    let Some(initial) = previous.first() else {
+        return Err("missing initial URL for redirect");
+    };
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err("refused redirect to non-http(s) URL");
+    }
+    if previous.iter().any(|prev| prev.scheme() == "https") && next.scheme() != "https" {
+        return Err("refused redirect downgrading HTTPS to non-HTTPS");
+    }
+    let initial_host = initial
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .ok_or("initial URL missing host")?;
+    let next_host = next
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .ok_or("redirect target missing host")?;
+
+    let initial_is_loopback = is_loopback_host(&initial_host);
+    if !initial_is_loopback && is_non_global_host(&next_host) {
+        return Err("refused redirect to private or loopback host");
+    }
+    if !allow_external_network && !is_loopback_host(&next_host) {
+        return Err("refused redirect to non-loopback host while network is disabled");
+    }
+
+    let same_origin = initial.scheme() == next.scheme()
+        && initial_host == next_host
+        && initial.port_or_known_default() == next.port_or_known_default();
+    let allowed_github_cross_origin = initial.scheme() == "https"
+        && next.scheme() == "https"
+        && initial.port_or_known_default() == Some(443)
+        && next.port_or_known_default() == Some(443)
+        && matches!(initial_host.as_str(), "github.com" | "www.github.com")
+        && matches!(
+            next_host.as_str(),
+            "raw.githubusercontent.com" | "codeload.github.com" | "api.github.com"
+        );
+    if !same_origin && !allowed_github_cross_origin {
+        return Err("refused cross-origin redirect");
+    }
+    Ok(())
+}
+
+fn build_github_http_client(
+    timeout: Duration,
+    base_urls: &[&str],
+    env: &HashMap<String, String>,
+) -> Result<reqwest::Client, String> {
+    let allow_external_network = runtime_env_allows_network(env);
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        match check_github_redirect(attempt.previous(), attempt.url(), allow_external_network) {
+            Ok(()) => attempt.follow(),
+            Err(msg) => attempt.error(msg),
+        }
+    });
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent("cowork-harness/0.2")
+        .redirect(policy);
+    if base_urls.iter().any(|u| is_loopback_url(u)) {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|len| len > max_bytes) {
+        return Err(format!("{label} exceeded the {max_bytes}-byte limit."));
+    }
+    let initial_cap = usize::try_from(resp.content_length().unwrap_or(0).min(max_bytes))
+        .unwrap_or(0)
+        .min(1024 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading {label}: {e}"))?
+    {
+        if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(format!("{label} exceeded the {max_bytes}-byte limit."));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn build_github_raw_url(
+    raw_base: &str,
+    owner: &str,
+    repo: &str,
+    git_ref: &str,
+    rel_path: &str,
+) -> Result<String, String> {
+    validate_relative_repo_path("blob path", rel_path)?;
+    let mut url = Url::parse(raw_base)
+        .map_err(|e| format!("Invalid GitHub raw base URL '{raw_base}': {e}"))?;
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|()| format!("GitHub raw base URL '{raw_base}' cannot be a base."))?;
+        segs.pop_if_empty();
+        segs.push(owner);
+        segs.push(repo);
+        segs.push(git_ref);
+        for seg in rel_path.split('/') {
+            segs.push(seg);
+        }
+    }
+    Ok(url.into())
 }
 
 #[derive(Debug, Deserialize)]
@@ -448,16 +671,9 @@ pub async fn fetch_github_raw_text(
     if !is_network_allowed_for_github(env) {
         return Err("Network access is disabled by COWORK_RUNTIME_ALLOW_NETWORK=0.".to_owned());
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent("cowork-harness/0.2")
-        .build()
-        .map_err(|e| e.to_string())?;
     let raw_base = github_raw_base(env);
-    let url = format!(
-        "{raw_base}/{owner}/{repo}/{}/{clean_rel}",
-        git_ref_url_segment(git_ref)
-    );
+    let client = build_github_http_client(Duration::from_secs(15), &[&raw_base], env)?;
+    let url = build_github_raw_url(&raw_base, owner, repo, git_ref, &clean_rel)?;
     let resp = client
         .get(&url)
         .send()
@@ -469,9 +685,9 @@ pub async fn fetch_github_raw_text(
             resp.status()
         ));
     }
-    resp.text()
-        .await
-        .map_err(|e| format!("Failed reading GitHub raw body: {e}"))
+    let bytes =
+        read_response_bytes_bounded(resp, MAX_GITHUB_RAW_TEXT_BYTES, "GitHub raw body").await?;
+    String::from_utf8(bytes).map_err(|e| format!("Failed reading GitHub raw body: {e}"))
 }
 
 pub async fn materialize_source(
@@ -480,7 +696,17 @@ pub async fn materialize_source(
     homedir: &Path,
     env: &HashMap<String, String>,
 ) -> Result<MaterializedSource, String> {
-    match parse_extension_source(raw_source, cwd, homedir)? {
+    materialize_source_with_policy(raw_source, cwd, homedir, env, true).await
+}
+
+pub(crate) async fn materialize_source_with_policy(
+    raw_source: &str,
+    cwd: &Path,
+    homedir: &Path,
+    env: &HashMap<String, String>,
+    allow_local: bool,
+) -> Result<MaterializedSource, String> {
+    match parse_extension_source_with_policy(raw_source, cwd, homedir, allow_local)? {
         ParsedExtensionSource::LocalPath { raw, path } => {
             let canonical = fs::canonicalize(&path)
                 .map_err(|e| format!("Local path '{}' does not exist: {e}", path.display()))?;
@@ -533,13 +759,10 @@ pub async fn materialize_source(
                         .to_owned(),
                 );
             }
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(20))
-                .user_agent("cowork-harness/0.2")
-                .build()
-                .map_err(|e| e.to_string())?;
             let api_base = github_api_base(env);
             let raw_base = github_raw_base(env);
+            let client =
+                build_github_http_client(Duration::from_secs(20), &[&api_base, &raw_base], env)?;
             // The requested ref (an explicit branch/tag/SHA, else the default branch) is what an
             // update re-resolves; the commit SHA it points at now only pins this download so every
             // file comes from one consistent snapshot.
@@ -555,15 +778,20 @@ pub async fn materialize_source(
                 "{api_base}/repos/{owner}/{repo}/commits/{}",
                 git_ref_url_segment(&requested_ref)
             );
-            let commit_resp: GitHubCommitResp = client
+            let commit_http = client
                 .get(&commit_url)
                 .send()
                 .await
                 .map_err(|e| format!("GitHub commit lookup failed: {e}"))?
                 .error_for_status()
-                .map_err(|e| format!("GitHub commit lookup error: {e}"))?
-                .json()
-                .await
+                .map_err(|e| format!("GitHub commit lookup error: {e}"))?;
+            let commit_bytes = read_response_bytes_bounded(
+                commit_http,
+                MAX_GITHUB_API_JSON_BYTES,
+                "GitHub commit response",
+            )
+            .await?;
+            let commit_resp: GitHubCommitResp = serde_json::from_slice(&commit_bytes)
                 .map_err(|e| format!("Invalid GitHub commit response: {e}"))?;
             validate_git_ref(&commit_resp.sha)?;
 
@@ -571,15 +799,20 @@ pub async fn materialize_source(
                 "{api_base}/repos/{owner}/{repo}/git/trees/{}?recursive=1",
                 commit_resp.sha
             );
-            let tree_resp: GitHubTreeResp = client
+            let tree_http = client
                 .get(&tree_url)
                 .send()
                 .await
                 .map_err(|e| format!("GitHub tree lookup failed: {e}"))?
                 .error_for_status()
-                .map_err(|e| format!("GitHub tree lookup error: {e}"))?
-                .json()
-                .await
+                .map_err(|e| format!("GitHub tree lookup error: {e}"))?;
+            let tree_bytes = read_response_bytes_bounded(
+                tree_http,
+                MAX_GITHUB_API_JSON_BYTES,
+                "GitHub tree response",
+            )
+            .await?;
+            let tree_resp: GitHubTreeResp = serde_json::from_slice(&tree_bytes)
                 .map_err(|e| format!("Invalid GitHub tree response: {e}"))?;
 
             let prefix = subdir
@@ -594,6 +827,7 @@ pub async fn materialize_source(
                 .map_err(|e| format!("Failed creating temp staging dir: {e}"))?;
 
             let mut downloaded = 0usize;
+            let mut total_bytes = 0u64;
             for entry in &tree_resp.tree {
                 if entry.entry_type != "blob" {
                     continue;
@@ -611,20 +845,34 @@ pub async fn materialize_source(
                 let Some(rel_path) = portable_relative_blob_path(&rel_inside) else {
                     continue;
                 };
-                let file_url = format!(
-                    "{raw_base}/{owner}/{repo}/{}/{}",
-                    commit_resp.sha, entry.path
-                );
-                let bytes = client
+                let file_url =
+                    build_github_raw_url(&raw_base, &owner, &repo, &commit_resp.sha, &entry.path)?;
+                if downloaded >= MAX_GITHUB_BLOB_COUNT {
+                    return Err(format!(
+                        "GitHub repository {owner}/{repo} exceeded the {MAX_GITHUB_BLOB_COUNT}-file limit."
+                    ));
+                }
+                let remaining_total = MAX_GITHUB_TOTAL_BYTES.saturating_sub(total_bytes);
+                let blob_cap = MAX_GITHUB_BLOB_BYTES.min(remaining_total);
+                let resp = client
                     .get(&file_url)
                     .send()
                     .await
                     .map_err(|e| format!("Failed fetching {file_url}: {e}"))?
                     .error_for_status()
-                    .map_err(|e| format!("HTTP error fetching {file_url}: {e}"))?
-                    .bytes()
+                    .map_err(|e| format!("HTTP error fetching {file_url}: {e}"))?;
+                let bytes = read_response_bytes_bounded(resp, blob_cap, &format!("blob {file_url}"))
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| {
+                        if remaining_total < MAX_GITHUB_BLOB_BYTES && e.contains("exceeded the") {
+                            format!(
+                                "GitHub repository {owner}/{repo} exceeded the {MAX_GITHUB_TOTAL_BYTES}-byte total download limit."
+                            )
+                        } else {
+                            e
+                        }
+                    })?;
+                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
                 let dst = temp_dir.path().join(&rel_path);
                 if !dst.starts_with(temp_dir.path()) {
                     continue;
@@ -874,5 +1122,153 @@ mod portable_blob_path_tests {
                 .join("review")
                 .join("SKILL.md")
         );
+    }
+
+    #[test]
+    fn explicit_urls_are_not_shadowed_by_workspace_directories_and_non_http_rejected() {
+        use super::{
+            ParsedExtensionSource, parse_extension_source, parse_extension_source_with_policy,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(ws.join("https:/github.com/acme/ext")).unwrap();
+            let parsed = parse_extension_source("https://github.com/acme/ext", ws, ws).unwrap();
+            assert!(
+                matches!(parsed, ParsedExtensionSource::GitHub { ref owner, ref repo, .. } if owner == "acme" && repo == "ext"),
+                "workspace dir must not shadow https:// URL: {parsed:?}"
+            );
+        }
+
+        assert!(parse_extension_source("file:///etc/passwd", ws, ws).is_err());
+        assert!(parse_extension_source("ftp://github.com/acme/ext", ws, ws).is_err());
+
+        std::fs::create_dir_all(ws.join("acme/ext")).unwrap();
+        assert!(matches!(
+            parse_extension_source_with_policy("acme/ext", ws, ws, true).unwrap(),
+            ParsedExtensionSource::LocalPath { .. }
+        ));
+        assert!(matches!(
+            parse_extension_source_with_policy("acme/ext", ws, ws, false).unwrap(),
+            ParsedExtensionSource::GitHub { .. }
+        ));
+        assert!(parse_extension_source_with_policy("./acme/ext", ws, ws, false).is_err());
+        assert!(parse_extension_source_with_policy("~/acme/ext", ws, ws, false).is_err());
+    }
+
+    #[test]
+    fn github_redirect_policy_and_blob_url_builder_enforce_boundaries() {
+        use super::{build_github_raw_url, check_github_redirect};
+
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        let gh = u("https://github.com/acme/ext");
+        assert!(
+            check_github_redirect(
+                std::slice::from_ref(&gh),
+                &u("https://raw.githubusercontent.com/a"),
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            check_github_redirect(
+                std::slice::from_ref(&gh),
+                &u("https://codeload.github.com/a"),
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            check_github_redirect(
+                std::slice::from_ref(&gh),
+                &u("https://api.github.com/a"),
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            check_github_redirect(
+                std::slice::from_ref(&gh),
+                &u("http://github.com/acme/ext"),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            check_github_redirect(
+                std::slice::from_ref(&gh),
+                &u("https://evil.example/a"),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            check_github_redirect(std::slice::from_ref(&gh), &u("https://127.0.0.1/a"), true)
+                .is_err()
+        );
+        assert!(
+            check_github_redirect(
+                std::slice::from_ref(&gh),
+                &u("https://169.254.169.254/a"),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            check_github_redirect(std::slice::from_ref(&gh), &u("https://[::1]/a"), true).is_err()
+        );
+        assert!(
+            check_github_redirect(std::slice::from_ref(&gh), &u("file:///etc/passwd"), true)
+                .is_err()
+        );
+
+        // Max 5 hops (6 entries in `previous` exceeds the limit).
+        let five = vec![gh.clone(); 5];
+        let six = vec![gh; 6];
+        assert!(check_github_redirect(&five, &u("https://github.com/next"), true).is_ok());
+        assert!(check_github_redirect(&six, &u("https://github.com/next"), true).is_err());
+
+        // Loopback mock server may redirect within the same origin even when external network is off.
+        let lo = u("http://127.0.0.1:8080/a");
+        assert!(
+            check_github_redirect(
+                std::slice::from_ref(&lo),
+                &u("http://127.0.0.1:8080/b"),
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            check_github_redirect(
+                std::slice::from_ref(&lo),
+                &u("http://127.0.0.1:9090/b"),
+                false
+            )
+            .is_err()
+        );
+        assert!(check_github_redirect(&[lo], &u("https://github.com/a"), false).is_err());
+
+        assert_eq!(
+            build_github_raw_url(
+                "http://127.0.0.1:8080/raw",
+                "acme",
+                "ext",
+                "release/stable",
+                "skills/my skill/SKILL.md",
+            )
+            .unwrap(),
+            "http://127.0.0.1:8080/raw/acme/ext/release%2Fstable/skills/my%20skill/SKILL.md"
+        );
+        for bad in [
+            "", ".", "..", "a/../b", "a/./b", "a//b", "a?x=1", "a#frag", "a%2fb", "a\\b", "a\x01b",
+        ] {
+            assert!(
+                build_github_raw_url("https://raw.githubusercontent.com", "a", "b", "sha", bad)
+                    .is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
     }
 }

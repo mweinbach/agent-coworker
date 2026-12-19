@@ -7,12 +7,34 @@ use rune_kit::{Kit, PreviewFrame, image_zoom};
 
 use crate::{state::AppState, theme::ThemeTokens};
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Selection {
     index: Option<usize>,
     pinned: bool,
     hidden: u8,
     kind: Option<Kind>,
+}
+
+fn series_hidden_bit(j: usize) -> u8 {
+    if j < u8::BITS as usize { 1u8 << j } else { 0 }
+}
+
+fn sanitize_selection(mut sel: Selection, label_count: usize, series_count: usize) -> Selection {
+    let mask = if series_count >= u8::BITS as usize {
+        u8::MAX
+    } else {
+        (1u8 << series_count) - 1
+    };
+    sel.hidden &= mask;
+    if sel.hidden.count_ones() as usize >= series_count {
+        sel.hidden = 0;
+    }
+    sel.index = if label_count == 0 {
+        None
+    } else {
+        sel.index.map(|i| i.min(label_count - 1))
+    };
+    sel
 }
 
 #[derive(Clone, Default)]
@@ -159,11 +181,16 @@ fn button(t: &ThemeTokens, name: &str, active: bool) -> El {
 }
 
 fn draw(t: ThemeTokens, data: Rc<Chart>, sel: Selection, height: f32) -> El {
+    let sel = sanitize_selection(sel, data.labels.len(), data.series.len());
     canvas_with(move |[w, h], _| {
         let mut shape = Shape::new().view_box(w, h);
+        let count = data.labels.len();
+        if count == 0 {
+            return shape;
+        }
         let (lo, hi) = data.bounds();
         let y = |v: f64| 8. + (h - 16.) * ((hi - v) / (hi - lo)) as f32;
-        let step = w / data.labels.len() as f32;
+        let step = w / count as f32;
         let x = |i: usize| (i as f32 + 0.5) * step;
         if let Some(i) = sel.index {
             shape = shape.rounded_rect(
@@ -177,16 +204,17 @@ fn draw(t: ThemeTokens, data: Rc<Chart>, sel: Selection, height: f32) -> El {
             shape = shape.rect([0., py, w, 1.], t.border_muted);
         }
         shape = shape.rect([0., y(0.), w, 1.], t.border_strong);
-        let visible = data.series.len() - sel.hidden.count_ones() as usize;
+        let hidden_count = sel.hidden.count_ones() as usize;
+        let visible = data.series.len().saturating_sub(hidden_count).max(1);
         let bar = (step * 0.68 / visible as f32).min(68.);
         for (slot, (j, series)) in data
             .series
             .iter()
             .enumerate()
-            .filter(|(j, _)| sel.hidden & (1 << j) == 0)
+            .filter(|(j, _)| sel.hidden & series_hidden_bit(*j) == 0)
             .enumerate()
         {
-            let ink = color(t.dark, j);
+            let ink = series_color(t.dark, j);
             match sel.kind.unwrap_or(data.kind) {
                 Kind::Bar => {
                     for (i, &v) in series.values.iter().enumerate() {
@@ -256,8 +284,15 @@ fn plot(
     expanded: bool,
 ) -> El {
     let count = data.labels.len();
-    let current = sel.index.unwrap_or(count - 1);
-    let point = move |x: f32, w: f32| ((x / w * count as f32) as usize).min(count - 1);
+    let sel = sanitize_selection(sel, count, data.series.len());
+    let current = sel.index.unwrap_or_else(|| count.saturating_sub(1));
+    let point = move |x: f32, w: f32| {
+        if count == 0 || w <= 0.0 {
+            0
+        } else {
+            ((x / w * count as f32) as usize).min(count - 1)
+        }
+    };
     let hover = key.to_owned();
     let press = hover.clone();
     let arrows = hover.clone();
@@ -265,11 +300,16 @@ fn plot(
         .series
         .iter()
         .enumerate()
-        .filter(|(j, _)| sel.hidden & (1 << j) == 0)
-        .map(|(_, s)| format!("{} {} {}", s.name, s.values[current], data.unit))
+        .filter(|(j, _)| sel.hidden & series_hidden_bit(*j) == 0)
+        .filter_map(|(_, s)| {
+            s.values
+                .get(current)
+                .map(|v| format!("{} {} {}", s.name, v, data.unit))
+        })
         .collect::<Vec<_>>()
         .join(", ");
-    let label = format!("{}, {}, {describe}", data.title, data.labels[current]);
+    let current_label = data.labels.get(current).map_or("", String::as_str);
+    let label = format!("{}, {}, {describe}", data.title, current_label);
     let plot_key = if expanded {
         "chart-preview-plot".into()
     } else {
@@ -282,15 +322,20 @@ fn plot(
         .focusable(true)
         .cursor(Cursor::Pointer)
         .on_pointer_move_local(move |s: &mut AppState, p, tx| {
-            if !s.chat_ui.charts.update(&hover, |v| {
-                if !v.pinned {
-                    v.index = Some(point(p.x, p.w))
-                }
-            }) {
+            if count == 0
+                || !s.chat_ui.charts.update(&hover, |v| {
+                    if !v.pinned {
+                        v.index = Some(point(p.x, p.w))
+                    }
+                })
+            {
                 tx.live_only();
             }
         })
         .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+            if count == 0 {
+                return;
+            }
             let i = tx.press_point().map(|p| point(p.x, p.w)).unwrap_or(current);
             s.chat_ui.charts.update(&press, |v| {
                 v.pinned = !v.pinned || v.index != Some(i);
@@ -298,17 +343,20 @@ fn plot(
             });
         })
         .on_key(move |s: &mut AppState, e, _| {
+            if e.key == Key::Escape && !expanded {
+                return s.chat_ui.charts.update(&arrows, |v| {
+                    v.index = None;
+                    v.pinned = false;
+                });
+            }
+            if count == 0 {
+                return false;
+            }
             let i = match e.key {
                 Key::Left => current.saturating_sub(1),
                 Key::Right => (current + 1).min(count - 1),
                 Key::Home => 0,
                 Key::End => count - 1,
-                Key::Escape if !expanded => {
-                    return s.chat_ui.charts.update(&arrows, |v| {
-                        v.index = None;
-                        v.pinned = false;
-                    });
-                }
                 _ => return false,
             };
             s.chat_ui.charts.update(&arrows, |v| v.index = Some(i));
@@ -323,10 +371,11 @@ pub(super) fn view(
     ui: &Charts,
     expanded_height: Option<f32>,
 ) -> El {
-    let sel = ui.get(key);
-    let kind = sel.kind.unwrap_or(data.kind);
     let count = data.labels.len();
-    let index = sel.index.unwrap_or(count - 1);
+    let n = data.series.len();
+    let sel = sanitize_selection(ui.get(key), count, n);
+    let kind = sel.kind.unwrap_or(data.kind);
+    let index = sel.index.unwrap_or_else(|| count.saturating_sub(1));
     let expanded = expanded_height.is_some();
     let height = expanded_height.unwrap_or(200.);
     let mut header = row().w_full().items_center().gap(3.).child(
@@ -359,21 +408,20 @@ pub(super) fn view(
     let status = format!(
         "{}{}",
         if sel.pinned { "Pinned · " } else { "" },
-        data.labels[index]
+        data.labels.get(index).map_or("", String::as_str)
     );
     legend = legend.child(text(status).font(t.ui_small).color(t.text_base).pr(5.));
-    let n = data.series.len();
     for (j, series) in data.series.iter().enumerate() {
-        let hidden = sel.hidden & (1 << j) != 0;
+        let bit = series_hidden_bit(j);
+        let hidden = bit != 0 && sel.hidden & bit != 0;
         let ink = if hidden {
             t.text_faint
         } else {
-            color(t.dark, j)
+            series_color(t.dark, j)
         };
-        let caption = if hidden {
-            series.name.clone()
-        } else {
-            format!("{}  {}", series.name, series.values[index])
+        let caption = match (!hidden).then(|| series.values.get(index)).flatten() {
+            Some(v) => format!("{}  {v}", series.name),
+            None => series.name.clone(),
         };
         let item = row()
             .items_center()
@@ -384,15 +432,16 @@ pub(super) fn view(
             } else {
                 t.text_base
             }));
-        legend = legend.child(if n > 1 {
+        legend = legend.child(if n > 1 && bit != 0 {
             let key = key.to_owned();
             let name = format!("{} {}", if hidden { "Show" } else { "Hide" }, series.name);
             button(t, &name, !hidden)
                 .child(item)
                 .on_press(move |s: &mut AppState| {
                     s.chat_ui.charts.update(&key, |v| {
-                        let next = v.hidden ^ (1 << j);
-                        if next.count_ones() < n as u32 {
+                        let current_hidden = sanitize_selection(*v, count, n).hidden;
+                        let next = current_hidden ^ bit;
+                        if (next.count_ones() as usize) < n {
                             v.hidden = next;
                         }
                     });
@@ -419,7 +468,7 @@ pub(super) fn view(
                 .color(t.text_muted),
         );
     }
-    let stride = count.div_ceil(if expanded { 12 } else { 8 });
+    let stride = count.div_ceil(if expanded { 12 } else { 8 }).max(1);
     let mut labels = row().w_full().items_center();
     for start in (0..count).step_by(stride) {
         let len = stride.min(count - start);
@@ -566,5 +615,112 @@ mod tests {
         settle(&mut rt);
         assert!(!rt.state.chat_ui.image_viewer.is_open());
         rect(&rt, "Show East");
+    }
+
+    #[test]
+    fn sanitize_selection_masks_hidden_bits_and_clamps_index() {
+        let stale = Selection {
+            index: Some(9),
+            pinned: true,
+            hidden: 0b1111_0101,
+            kind: Some(Kind::Line),
+        };
+        assert_eq!(
+            sanitize_selection(stale, 3, 2),
+            Selection {
+                index: Some(2),
+                pinned: true,
+                hidden: 0b0000_0001,
+                kind: Some(Kind::Line),
+            }
+        );
+
+        // All visible series hidden resets to 0.
+        assert_eq!(
+            sanitize_selection(
+                Selection {
+                    hidden: 0b1111_1111,
+                    index: Some(0),
+                    ..Default::default()
+                },
+                1,
+                1
+            )
+            .hidden,
+            0
+        );
+        assert_eq!(
+            sanitize_selection(
+                Selection {
+                    hidden: 0b0000_0011,
+                    ..Default::default()
+                },
+                2,
+                2
+            )
+            .hidden,
+            0
+        );
+
+        // Empty labels clear index; zero series clears hidden.
+        let empty = sanitize_selection(stale, 0, 0);
+        assert_eq!(empty.index, None);
+        assert_eq!(empty.hidden, 0);
+
+        // series_count >= u8::BITS never overflows shift.
+        let eight_all = sanitize_selection(
+            Selection {
+                hidden: u8::MAX,
+                index: Some(1),
+                ..Default::default()
+            },
+            4,
+            u8::BITS as usize,
+        );
+        assert_eq!(eight_all.hidden, 0);
+        let wide = sanitize_selection(
+            Selection {
+                hidden: 0b1010_0101,
+                index: Some(10),
+                ..Default::default()
+            },
+            2,
+            12,
+        );
+        assert_eq!(wide.hidden, 0b1010_0101);
+        assert_eq!(wide.index, Some(1));
+    }
+
+    #[test]
+    fn view_tolerates_stale_selection_and_empty_or_short_series() {
+        let t = crate::theme::resolve_tokens(false, false, false);
+        let mut ui = Charts::default();
+        ui.update("k", |s| {
+            s.index = Some(99);
+            s.hidden = u8::MAX;
+            s.pinned = true;
+        });
+        let empty_chart = Rc::new(Chart {
+            title: "Empty".into(),
+            kind: Kind::Bar,
+            unit: "u".into(),
+            labels: Vec::new(),
+            series: Vec::new(),
+            target: None,
+        });
+        let _ = view(&t, empty_chart, "k", &ui, None);
+
+        let short_chart = Rc::new(Chart {
+            title: "Short".into(),
+            kind: Kind::Line,
+            unit: "u".into(),
+            labels: vec!["A".into(), "B".into()],
+            series: vec![cowork_protocol::chart::Series {
+                name: "S".into(),
+                values: vec![1.0],
+            }],
+            target: None,
+        });
+        let _ = view(&t, short_chart, "k", &ui, Some(180.0));
     }
 }

@@ -265,7 +265,11 @@ impl ServerHarnessEventSink {
         skip_journal: bool,
     ) {
         let Some(runtime) = self.runtime.upgrade() else {
-            live_session.lock().busy = false;
+            let mut live = live_session.lock();
+            live.busy = false;
+            if live.subscribers.is_empty() {
+                live.idle_since = Some(std::time::Instant::now());
+            }
             return;
         };
         if let Some(error) = persist_error {
@@ -327,7 +331,13 @@ impl ServerHarnessEventSink {
             // reacting immediately to `turn/completed` never hits a stale busy error, while no
             // concurrent mutator/evictor could see `busy == false` before DB persistence.
             runtime.active_turns.remove(&self.thread_id);
-            live_session.lock().busy = false;
+            {
+                let mut live = live_session.lock();
+                live.busy = false;
+                if live.subscribers.is_empty() {
+                    live.idle_since = Some(std::time::Instant::now());
+                }
+            }
 
             if let Some(params) = params {
                 let fallback = self.fallback_conn_id.lock().clone();
@@ -1470,6 +1480,7 @@ impl ServerRuntimeState {
                 for ev in events {
                     ledger.hydrate_from_journal_payload(&ev.payload);
                 }
+                ledger.finish_hydration();
             }
             Err(err) => {
                 tracing::warn!(%thread_id, error = %err, "idempotency ledger hydration failed; misses will consult the journal");
@@ -4562,5 +4573,102 @@ mod tests {
         );
         drop(im1);
         drop(held_sink);
+    }
+
+    #[tokio::test]
+    async fn finalize_turn_completed_restores_idle_since_when_unsubscribed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cowork_root = home.join(".cowork");
+        let env = HashMap::from([
+            ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+            (
+                "COWORK_HOME_OVERRIDE".to_owned(),
+                cowork_root.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let db = Arc::new(
+            cowork_storage::SessionDb::open(cowork_storage::SessionDbOptions {
+                root_dir: cowork_root.clone(),
+                db_path: Some(cowork_root.join("sessions.db")),
+                sessions_dir: cowork_root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let journal = Arc::new(cowork_storage::ThreadJournal::new(Arc::clone(&db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            ws.clone(),
+            home,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            env,
+            false,
+            db,
+            journal,
+            None,
+            None,
+            None,
+            false,
+            64,
+        ));
+        let (thread, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let tid = thread.id;
+        let live_arc = runtime.subscribe("conn-1", &tid).unwrap();
+        let sink = runtime.new_thread_event_sink(&tid, None, None, &live_arc, ws);
+
+        // Subscribed: `idle_since` stays `None` after clearing `busy`.
+        {
+            let mut live = live_arc.lock();
+            live.busy = true;
+            live.idle_since = None;
+        }
+        sink.finalize_and_emit_turn_completed(&live_arc, None, true)
+            .await;
+        {
+            let live = live_arc.lock();
+            assert!(!live.busy);
+            assert!(live.idle_since.is_none());
+        }
+
+        // Unsubscribed with live runtime: `idle_since` is restored so eviction can reclaim it.
+        runtime.unsubscribe("conn-1", &tid);
+        {
+            let mut live = live_arc.lock();
+            live.busy = true;
+            live.idle_since = None;
+        }
+        sink.finalize_and_emit_turn_completed(&live_arc, None, true)
+            .await;
+        {
+            let live = live_arc.lock();
+            assert!(!live.busy);
+            assert!(live.idle_since.is_some());
+        }
+        assert_eq!(
+            runtime.evict_idle_sessions(std::time::Duration::ZERO),
+            1,
+            "unsubscribed session must be evictable after turn finalization"
+        );
+
+        // Dropped runtime early-return path also clears `busy` and restores `idle_since`.
+        runtime.shutdown().await;
+        drop(runtime);
+        {
+            let mut live = live_arc.lock();
+            live.busy = true;
+            live.idle_since = None;
+        }
+        sink.finalize_and_emit_turn_completed(&live_arc, None, true)
+            .await;
+        let live = live_arc.lock();
+        assert!(!live.busy);
+        assert!(live.idle_since.is_some());
     }
 }

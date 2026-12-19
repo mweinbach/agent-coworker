@@ -118,15 +118,17 @@ pub fn split_think_tagged_text_chunk(
             if rest.as_bytes()[..CLOSE_PREFIX.len()].eq_ignore_ascii_case(CLOSE_PREFIX.as_bytes()) {
                 let after = &rest[CLOSE_PREFIX.len()..];
                 let trimmed_ws = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
-                if trimmed_ws.is_empty() {
-                    state.pending.push_str(rest);
-                    break;
-                }
-                if trimmed_ws.as_bytes()[0] == b'>' {
-                    let ws_len = after.len() - trimmed_ws.len();
-                    state.in_think = false;
-                    cursor += CLOSE_PREFIX.len() + ws_len + 1;
-                    continue;
+                let ws_len = after.len() - trimmed_ws.len();
+                if ws_len <= MAX_OPEN_TAG_TAIL_BYTES {
+                    if trimmed_ws.is_empty() {
+                        state.pending.push_str(rest);
+                        break;
+                    }
+                    if trimmed_ws.as_bytes()[0] == b'>' {
+                        state.in_think = false;
+                        cursor += CLOSE_PREFIX.len() + ws_len + 1;
+                        continue;
+                    }
                 }
             }
 
@@ -213,4 +215,48 @@ pub fn split_think_tagged_text(text: &str) -> ThinkTagChunkOutput {
     out.thinking_text.push_str(&tail.thinking_text);
     out.visible_text.push_str(&tail.visible_text);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_think_tag_bounds_trailing_whitespace() {
+        let mut state = ThinkTagSplitState {
+            in_think: true,
+            pending: String::new(),
+        };
+        let at_limit = format!("</think{}", " ".repeat(MAX_OPEN_TAG_TAIL_BYTES));
+        let out = split_think_tagged_text_chunk(&mut state, &at_limit);
+        assert!(state.in_think);
+        assert_eq!(state.pending, at_limit);
+        assert!(out.thinking_text.is_empty());
+        let closed = split_think_tagged_text_chunk(&mut state, ">done");
+        assert!(!state.in_think);
+        assert!(state.pending.is_empty());
+        assert_eq!(closed.visible_text, "done");
+
+        // One byte over the limit flushes as literal thinking text instead of buffering forever.
+        let mut state = ThinkTagSplitState {
+            in_think: true,
+            pending: String::new(),
+        };
+        let over_limit = format!("</think{}", " ".repeat(MAX_OPEN_TAG_TAIL_BYTES + 1));
+        let out = split_think_tagged_text_chunk(&mut state, &over_limit);
+        assert!(state.in_think);
+        assert!(state.pending.is_empty());
+        assert_eq!(out.thinking_text, over_limit);
+        let gt = split_think_tagged_text_chunk(&mut state, ">");
+        assert!(state.in_think);
+        assert_eq!(gt.thinking_text, ">");
+        let end = split_think_tagged_text_chunk(&mut state, "</think>ok");
+        assert!(!state.in_think);
+        assert_eq!(end.visible_text, "ok");
+
+        // Single-chunk input with > MAX_OPEN_TAG_TAIL_BYTES whitespace stays in thinking too.
+        let single = split_think_tagged_text(&format!("<think>{over_limit}>rest</think>after"));
+        assert_eq!(single.thinking_text, format!("{over_limit}>rest"));
+        assert_eq!(single.visible_text, "after");
+    }
 }

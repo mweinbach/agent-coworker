@@ -139,7 +139,7 @@ pub struct SettingsUiState {
     // Backups page
     pub backup_selected_id: Option<String>,
     pub backup_file_query_edit: TextEdit,
-    pub backup_restore_confirm_open: bool,
+    pub backup_restore_confirm_id: Option<(String, String)>,
     pub backup_delete_confirm_id: Option<String>,
     pub backup_file_tree: TreeModel<String>,
 
@@ -237,7 +237,7 @@ pub struct SettingsUiState {
     pub install_target_edit: TextEdit,
     pub selected_plugin_id: Option<String>,
     pub selected_skill_id: Option<String>,
-    pub developer_overflow_threshold_synced: Option<String>,
+    pub developer_overflow_threshold_synced: Option<(String, String)>,
 
     // Slice 5 draft/confirm state (Behavior, Subagents, Profile & Memory)
     pub workspace_share_confirm_open: bool,
@@ -277,7 +277,7 @@ pub struct SettingsUiState {
     pub advanced_memory_desc_edit: TextEdit,
     pub advanced_memory_delete_confirm_slug: Option<String>,
     pub expanded_advanced_memory_slugs: HashSet<String>,
-    pub skill_restore_confirm_name: Option<String>,
+    pub skill_restore_confirm_name: Option<(String, String)>,
 
     // Slice 6 draft/confirm state (Tool Access, MCP Servers, Connectors)
     pub tool_access_synced_tab: Option<String>,
@@ -375,7 +375,7 @@ impl Default for SettingsUiState {
             import_path_edit: TextEdit::new(""),
             backup_selected_id: None,
             backup_file_query_edit: TextEdit::new(""),
-            backup_restore_confirm_open: false,
+            backup_restore_confirm_id: None,
             backup_delete_confirm_id: None,
             backup_file_tree: TreeModel::new(),
             expanded_provider_id: None,

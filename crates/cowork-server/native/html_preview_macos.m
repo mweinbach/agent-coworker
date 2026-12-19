@@ -1,8 +1,12 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <WebKit/WebKit.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 
 static NSString *const kPreviewBaseURL = @"https://cowork-preview.invalid/";
 static const NSInteger kMaxConsoleMessages = 20;
@@ -13,30 +17,53 @@ static const NSInteger kMaxFitHeight = 20000;
 
 static NSString *buildSsrfContentRules(void) {
   // WebKit WKContentRuleList regexes disallow `|` disjunctions, so expand each pattern into its
-  // own rule across http(s) and ws(s).
+  // own rule across http(s) and ws(s). Prefix each host with `([^/@]*@)?` so embedded userinfo
+  // (e.g. `http://x@127.0.0.1:7337/`) cannot bypass the host match.
   NSArray<NSString *> *hostPrefixes = @[
-    @"localhost$",
-    @"localhost[:/]",
-    @"[^/]*\\.localhost$",
-    @"[^/]*\\.localhost[:/]",
-    @"127\\.",
+    @"localhost\\.?$",
+    @"localhost\\.?[:/]",
+    @"[^/]*\\.localhost\\.?$",
+    @"[^/]*\\.localhost\\.?[:/]",
+    @"[^/]*\\.local\\.?$",
+    @"[^/]*\\.local\\.?[:/]",
+    @"[^/]*\\.internal\\.?$",
+    @"[^/]*\\.internal\\.?[:/]",
     @"0\\.",
     @"10\\.",
-    @"192\\.168\\.",
-    @"169\\.254\\.",
-    @"172\\.1[6-9]\\.",
-    @"172\\.2[0-9]\\.",
-    @"172\\.3[0-1]\\.",
-    @"198\\.1[89]\\.",
     @"100\\.6[4-9]\\.",
     @"100\\.[7-9][0-9]\\.",
     @"100\\.1[0-1][0-9]\\.",
     @"100\\.12[0-7]\\.",
-    @"\\[::1\\]",
+    @"127\\.",
+    @"169\\.254\\.",
+    @"172\\.1[6-9]\\.",
+    @"172\\.2[0-9]\\.",
+    @"172\\.3[0-1]\\.",
+    @"192\\.0\\.0\\.",
+    @"192\\.0\\.2\\.",
+    @"192\\.88\\.99\\.",
+    @"192\\.168\\.",
+    @"198\\.1[89]\\.",
+    @"198\\.51\\.100\\.",
+    @"203\\.0\\.113\\.",
+    @"22[4-9]\\.",
+    @"23[0-9]\\.",
+    @"2[45][0-9]\\.",
     @"\\[::\\]",
-    @"\\[fe[89ab]",
-    @"\\[f[cd]",
+    @"\\[::1\\]",
     @"\\[::ffff:",
+    @"\\[0*::[0-9a-fA-F.:]+\\]",
+    @"\\[0*:",
+    @"\\[0*64:0*ff9b:",
+    @"\\[0*100:",
+    @"\\[0*2001:0*:",
+    @"\\[0*2001:0*2:",
+    @"\\[0*2001:0*db8:",
+    @"\\[0*2002:",
+    @"\\[0*f[cd]",
+    @"\\[0*fe[89ab]",
+    @"\\[0*fe[cdef]",
+    @"\\[0*ff",
   ];
   NSMutableArray<NSDictionary *> *rules = [NSMutableArray array];
   [rules addObject:@{
@@ -46,13 +73,113 @@ static NSString *buildSsrfContentRules(void) {
   for (NSString *scheme in @[ @"https?://", @"wss?://" ]) {
     for (NSString *host in hostPrefixes) {
       [rules addObject:@{
-        @"trigger" : @{@"url-filter" : [NSString stringWithFormat:@"^%@%@", scheme, host]},
+        @"trigger" : @{
+          @"url-filter" : [NSString stringWithFormat:@"^%@([^/@]*@)?%@", scheme, host],
+        },
         @"action" : @{@"type" : @"block"},
       }];
     }
   }
   NSData *data = [NSJSONSerialization dataWithJSONObject:rules options:0 error:nil];
   return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"[]";
+}
+
+static BOOL isPubliclyRoutableIPv4(uint32_t addrHostOrder) {
+  uint8_t a = (uint8_t)((addrHostOrder >> 24) & 0xffu);
+  uint8_t b = (uint8_t)((addrHostOrder >> 16) & 0xffu);
+  uint8_t c = (uint8_t)((addrHostOrder >> 8) & 0xffu);
+
+  if (a == 0) return NO;                            // 0.0.0.0/8 "this network"
+  if (a == 10) return NO;                           // 10.0.0.0/8 private
+  if (a == 100 && b >= 64 && b <= 127) return NO;   // 100.64.0.0/10 shared/CGNAT
+  if (a == 127) return NO;                          // 127.0.0.0/8 loopback
+  if (a == 169 && b == 254) return NO;              // 169.254.0.0/16 link-local
+  if (a == 172 && b >= 16 && b <= 31) return NO;    // 172.16.0.0/12 private
+  if (a == 192 && b == 0 && c == 0) return NO;      // 192.0.0.0/24 IETF protocol assignments
+  if (a == 192 && b == 0 && c == 2) return NO;      // 192.0.2.0/24 documentation (TEST-NET-1)
+  if (a == 192 && b == 88 && c == 99) return NO;    // 192.88.99.0/24 6to4 relay anycast
+  if (a == 192 && b == 168) return NO;              // 192.168.0.0/16 private
+  if (a == 198 && (b == 18 || b == 19)) return NO;  // 198.18.0.0/15 benchmarking
+  if (a == 198 && b == 51 && c == 100) return NO;   // 198.51.100.0/24 documentation (TEST-NET-2)
+  if (a == 203 && b == 0 && c == 113) return NO;    // 203.0.113.0/24 documentation (TEST-NET-3)
+  if (a >= 224) return NO;                          // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved
+  return YES;
+}
+
+static BOOL isPubliclyRoutableIPv6(const struct in6_addr *addr) {
+  const uint8_t *bytes = addr->s6_addr;
+  uint16_t segs[8];
+  for (int i = 0; i < 8; i++) {
+    segs[i] = (uint16_t)(((uint16_t)bytes[i * 2] << 8) | bytes[i * 2 + 1]);
+  }
+  // Reserved 0000::/16 (covers ::/128, ::1/128, ::/96 IPv4-compatible, ::ffff:0:0/96
+  // IPv4-mapped, and ::ffff:0:0:0/96 IPv4-translated).
+  if (segs[0] == 0) return NO;
+  // Discard-only prefix (0100::/64)
+  if (segs[0] == 0x0100u && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) return NO;
+  // NAT64 well-known and local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48)
+  if (segs[0] == 0x0064u && segs[1] == 0xff9bu) return NO;
+  // Teredo tunneling (2001:0000::/32)
+  if (segs[0] == 0x2001u && segs[1] == 0x0000u) return NO;
+  // Benchmarking (2001:0002::/32, covering 2001:0002::/48)
+  if (segs[0] == 0x2001u && segs[1] == 0x0002u) return NO;
+  // Documentation prefix (2001:db8::/32)
+  if (segs[0] == 0x2001u && segs[1] == 0x0db8u) return NO;
+  // 6to4 prefix (2002::/16)
+  if (segs[0] == 0x2002u) return NO;
+  // Unique Local Addresses (fc00::/7)
+  if ((segs[0] & 0xfe00u) == 0xfc00u) return NO;
+  // Link-local unicast (fe80::/10) and deprecated site-local (fec0::/10)
+  if ((segs[0] & 0xffc0u) == 0xfe80u || (segs[0] & 0xffc0u) == 0xfec0u) return NO;
+  // Multicast (ff00::/8)
+  if ((segs[0] & 0xff00u) == 0xff00u) return NO;
+  return YES;
+}
+
+static BOOL isAllowedHttpNavigationURL(NSURL *url) {
+  if (!url) return NO;
+  if (url.user.length > 0 || url.password.length > 0) {
+    return NO;
+  }
+  NSString *host = url.host;
+  if (!host || host.length == 0) return NO;
+  if ([host hasPrefix:@"["] && [host hasSuffix:@"]"] && host.length >= 2) {
+    host = [host substringWithRange:NSMakeRange(1, host.length - 2)];
+  }
+  NSString *normalized = host.lowercaseString;
+  while (normalized.length > 0 && [normalized hasSuffix:@"."]) {
+    normalized = [normalized substringToIndex:normalized.length - 1];
+  }
+  if (normalized.length == 0) return NO;
+
+  if ([normalized isEqualToString:@"localhost"] || [normalized hasSuffix:@".localhost"] ||
+      [normalized isEqualToString:@"local"] || [normalized hasSuffix:@".local"] ||
+      [normalized isEqualToString:@"internal"] || [normalized hasSuffix:@".internal"]) {
+    return NO;
+  }
+
+  NSRange pctRange = [normalized rangeOfString:@"%"];
+  NSString *ipCandidate = (pctRange.location != NSNotFound)
+                              ? [normalized substringToIndex:pctRange.location]
+                              : normalized;
+  const char *cHost = ipCandidate.UTF8String;
+  if (!cHost || strlen(cHost) != [ipCandidate lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) {
+    return NO;
+  }
+
+  struct in_addr v4;
+  if (inet_pton(AF_INET, cHost, &v4) == 1) {
+    return isPubliclyRoutableIPv4(ntohl(v4.s_addr));
+  }
+  struct in6_addr v6;
+  if (inet_pton(AF_INET6, cHost, &v6) == 1) {
+    return isPubliclyRoutableIPv6(&v6);
+  }
+  if ([normalized containsString:@":"] || pctRange.location != NSNotFound ||
+      [normalized containsString:@"["] || [normalized containsString:@"]"]) {
+    return NO;
+  }
+  return YES;
 }
 
 static NSString *const kCaptureHookJS =
@@ -123,7 +250,7 @@ static NSString *const kCaptureHookJS =
   });
 
   WKContentRuleListStore *store = [WKContentRuleListStore defaultStore];
-  [store compileContentRuleListForIdentifier:@"cowork-html-preview-ssrf-v2"
+  [store compileContentRuleListForIdentifier:@"cowork-html-preview-ssrf-v3"
                       encodedContentRuleList:buildSsrfContentRules()
                            completionHandler:^(WKContentRuleList *ruleList, NSError *error) {
                              __strong typeof(weakSelf) strong = weakSelf;
@@ -206,8 +333,12 @@ static NSString *const kCaptureHookJS =
     return;
   }
   NSString *scheme = url.scheme.lowercaseString;
-  if ([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"] ||
-      [scheme isEqualToString:@"about"] || [scheme isEqualToString:@"data"] ||
+  if ([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"]) {
+    decisionHandler(isAllowedHttpNavigationURL(url) ? WKNavigationActionPolicyAllow
+                                                    : WKNavigationActionPolicyCancel);
+    return;
+  }
+  if ([scheme isEqualToString:@"about"] || [scheme isEqualToString:@"data"] ||
       [scheme isEqualToString:@"blob"]) {
     decisionHandler(WKNavigationActionPolicyAllow);
     return;

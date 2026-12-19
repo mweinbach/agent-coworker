@@ -24,10 +24,13 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
+use crate::jsonrpc::ConnectionRpcState;
 use crate::mobile_h3::cert::{
     load_or_create_persisted_quic_certificate, persist_h3_listener_port, resolve_persisted_h3_port,
 };
-use crate::mobile_h3::connection::{DEFAULT_SSE_KEEPALIVE_INTERVAL, H3DeviceConnections};
+use crate::mobile_h3::connection::{
+    DEFAULT_SSE_KEEPALIVE_INTERVAL, H3DeviceConnections, SseDeviceEventStream,
+};
 use crate::mobile_h3::opentunnel::{
     DEFAULT_ATTACH_TIMEOUT, DEFAULT_CERT_POLL_INTERVAL, DEFAULT_CERT_POLL_TIMEOUT,
     OpenTunnelBridgeHandle, OpenTunnelBridgeOptions, OpenTunnelProvisionOptions,
@@ -35,20 +38,24 @@ use crate::mobile_h3::opentunnel::{
     load_or_provision_open_tunnel_identity, normalize_api_url,
 };
 use crate::mobile_h3::pairing_store::{
-    ExpectedDeviceId, find_h3_trusted_device_by_session_token, forget_h3_trusted_device,
-    forget_h3_trusted_devices, list_h3_trusted_devices, load_h3_pairing_store_state,
-    remember_h3_trusted_device, update_h3_trusted_device_permissions, verify_h3_session_token,
+    ExpectedDeviceId, H3TrustedDeviceRecord, find_h3_trusted_device_by_session_token,
+    forget_h3_trusted_device, forget_h3_trusted_devices, list_h3_trusted_devices,
+    load_h3_pairing_store_state, remember_h3_trusted_device, update_h3_trusted_device_permissions,
+    verify_h3_session_token,
 };
 use crate::mobile_h3::permissions::{
-    apply_trusted_device_permissions, get_h3_local_source_denial, get_h3_request_denial,
-    get_required_h3_permissions, parse_http_jsonrpc_payload, workspace_targets_allowed,
+    MobilePermissionKey, apply_trusted_device_permissions, get_h3_local_source_denial,
+    get_h3_request_denial, get_required_h3_permissions, parse_http_jsonrpc_payload,
+    workspace_targets_allowed,
 };
 use crate::mobile_h3::ticket::{
     CoworkPairingTicket, CoworkTicketScheme, H3PairingSession, create_h3_pairing_session,
     decode_cowork_pairing_ticket, encode_cowork_pairing_ticket, verify_h3_pairing_nonce,
 };
 use crate::registry::ServerRuntimeState;
-use crate::startup::{MobileH3ListeningInfo, MobileTrustedDevice, ShutdownCoordinator};
+use crate::startup::{
+    MobileDevicePermissions, MobileH3ListeningInfo, MobileTrustedDevice, ShutdownCoordinator,
+};
 
 const MOBILE_DEVICE_ID_HEADER: &str = "x-cowork-mobile-device-id";
 const MAX_MOBILE_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -207,6 +214,10 @@ impl MobileH3Server {
     }
 
     pub async fn stop(&self) {
+        self.stop_with_timeout(Duration::from_secs(3)).await;
+    }
+
+    async fn stop_with_timeout(&self, timeout: Duration) {
         self.shutdown.trigger();
         self.device_connections.close_all();
         let bridge = self.open_tunnel_bridge.lock().take();
@@ -214,8 +225,12 @@ impl MobileH3Server {
             b.stop().await;
         }
         let task = self.accept_task.lock().take();
-        if let Some(t) = task {
-            let _ = tokio::time::timeout(Duration::from_secs(3), t).await;
+        if let Some(mut accept_task) = task
+            && tokio::time::timeout(timeout, &mut accept_task)
+                .await
+                .is_err()
+        {
+            accept_task.abort();
         }
     }
 }
@@ -247,24 +262,99 @@ fn bridge_local_host(bound: std::net::IpAddr) -> String {
 /// Re-reads the pairing store after a request registered a device connection or event stream. A
 /// revoke that completed while the request was authenticating closes the device's connections
 /// before the request recreated them, so a device that is no longer trusted (under this session
-/// token) has its connection closed again and the request is refused.
+/// token) has its connection closed again and `None` is returned. Returning the fresh record also
+/// lets callers apply up-to-date permissions and detect concurrent downgrades.
 async fn confirm_still_trusted(
     st: &MobileH3RouteState,
     session_token: Option<&str>,
     device_id_header: Option<&str>,
     device_id: &str,
-) -> bool {
-    let still_trusted = find_h3_trusted_device_by_session_token(
+) -> Option<H3TrustedDeviceRecord> {
+    let record = find_h3_trusted_device_by_session_token(
         &st.store_root_path,
         session_token,
         ExpectedDeviceId::Header(device_id_header),
     )
     .await
-    .is_some_and(|record| record.device_id == device_id);
-    if !still_trusted {
+    .filter(|record| record.device_id == device_id);
+    if record.is_none() {
         st.device_connections.close(device_id);
     }
-    still_trusted
+    record
+}
+
+/// Returns the first stream-authorizing permission revoked between the initial snapshot and the
+/// post-registration re-read (matching the grants that trigger connection closure in
+/// [`MobileH3Server::update_trusted_device_permissions`]).
+fn revoked_stream_permission(
+    before: &MobileDevicePermissions,
+    after: &MobileDevicePermissions,
+) -> Option<MobilePermissionKey> {
+    if before.conversations && !after.conversations {
+        Some(MobilePermissionKey::Conversations)
+    } else if before.workspace_settings && !after.workspace_settings {
+        Some(MobilePermissionKey::WorkspaceSettings)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SseStreamRejection {
+    Unauthorized,
+    PermissionRevoked(MobilePermissionKey),
+}
+
+async fn refresh_rpc_device_permissions(
+    st: &MobileH3RouteState,
+    session_token: Option<&str>,
+    device_id_header: Option<&str>,
+    device_id: &str,
+    conn_state: &ConnectionRpcState,
+) -> Option<H3TrustedDeviceRecord> {
+    let fresh_record =
+        confirm_still_trusted(st, session_token, device_id_header, device_id).await?;
+    apply_trusted_device_permissions(&st.runtime, conn_state, &fresh_record);
+    Some(fresh_record)
+}
+
+async fn finalize_sse_stream(
+    st: &MobileH3RouteState,
+    trusted_device: &H3TrustedDeviceRecord,
+    session_token: Option<&str>,
+    device_id_header: Option<&str>,
+    sse_stream: SseDeviceEventStream,
+) -> Result<SseDeviceEventStream, SseStreamRejection> {
+    let Some(fresh_record) = confirm_still_trusted(
+        st,
+        session_token,
+        device_id_header,
+        &trusted_device.device_id,
+    )
+    .await
+    else {
+        drop(sse_stream);
+        return Err(SseStreamRejection::Unauthorized);
+    };
+    apply_trusted_device_permissions(&st.runtime, sse_stream.conn_state(), &fresh_record);
+    if let Some(revoked) =
+        revoked_stream_permission(&trusted_device.permissions, &fresh_record.permissions)
+    {
+        drop(sse_stream);
+        return Err(SseStreamRejection::PermissionRevoked(revoked));
+    }
+    Ok(sse_stream)
+}
+
+fn permission_required_response(perm: MobilePermissionKey) -> Response<Body> {
+    let key_str = perm.as_str();
+    json_response(
+        StatusCode::FORBIDDEN,
+        &json!({
+            "error": format!("Mobile device permission required: {key_str}."),
+            "permission": key_str,
+        }),
+    )
 }
 
 fn format_bind_addr(host: &str, port: u16) -> String {
@@ -549,38 +639,30 @@ async fn handle_mobile_request(
                 }
             };
 
-            let (conn, created) = st
+            let conn = st
                 .device_connections
-                .get_or_create_tracked(&trusted_device.device_id);
-            if created
-                && !confirm_still_trusted(
-                    &st,
-                    session_token,
-                    device_id_header,
-                    &trusted_device.device_id,
-                )
-                .await
-            {
+                .get_or_create(&trusted_device.device_id);
+            let Some(trusted_device) = refresh_rpc_device_permissions(
+                &st,
+                session_token,
+                device_id_header,
+                &trusted_device.device_id,
+                &conn.conn_state,
+            )
+            .await
+            else {
                 return json_response(
                     StatusCode::UNAUTHORIZED,
                     &json!({ "error": "Unauthorized." }),
                 );
-            }
-            apply_trusted_device_permissions(&st.runtime, &conn.conn_state, &trusted_device);
+            };
 
             let required = get_required_h3_permissions(&message);
             if let Some(missing) = required
                 .into_iter()
                 .find(|perm| !perm.is_granted_on(&trusted_device.permissions))
             {
-                let key_str = missing.as_str();
-                return json_response(
-                    StatusCode::FORBIDDEN,
-                    &json!({
-                        "error": format!("Mobile device permission required: {key_str}."),
-                        "permission": key_str,
-                    }),
-                );
+                return permission_required_response(missing);
             }
 
             // Param-level refusals no grant can lift. A request gets an ordinary JSON-RPC error so
@@ -632,27 +714,29 @@ async fn handle_mobile_request(
         }
 
         if is_events {
-            let conn = st
-                .device_connections
-                .get_or_create(&trusted_device.device_id);
-            apply_trusted_device_permissions(&st.runtime, &conn.conn_state, &trusted_device);
             let sse_stream = st
                 .device_connections
                 .open_sse_stream(&trusted_device.device_id);
-            if !confirm_still_trusted(
+            let sse_stream = match finalize_sse_stream(
                 &st,
+                &trusted_device,
                 session_token,
                 device_id_header,
-                &trusted_device.device_id,
+                sse_stream,
             )
             .await
             {
-                drop(sse_stream);
-                return json_response(
-                    StatusCode::UNAUTHORIZED,
-                    &json!({ "error": "Unauthorized." }),
-                );
-            }
+                Ok(stream) => stream,
+                Err(SseStreamRejection::Unauthorized) => {
+                    return json_response(
+                        StatusCode::UNAUTHORIZED,
+                        &json!({ "error": "Unauthorized." }),
+                    );
+                }
+                Err(SseStreamRejection::PermissionRevoked(revoked)) => {
+                    return permission_required_response(revoked);
+                }
+            };
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/event-stream")
@@ -1236,5 +1320,319 @@ mod tests {
         let resp_text = String::from_utf8(resp).unwrap();
         assert!(resp_text.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_text}");
         assert!(resp_text.ends_with("\r\n\r\nok"), "{resp_text}");
+    }
+
+    async fn test_route_state(root: &std::path::Path) -> (MobileH3RouteState, ShutdownCoordinator) {
+        use std::collections::HashMap;
+
+        use cowork_storage::{SessionDb, SessionDbOptions, ThreadJournal};
+
+        let session_db = Arc::new(
+            SessionDb::open(SessionDbOptions {
+                root_dir: root.to_path_buf(),
+                db_path: Some(root.join("sessions.db")),
+                sessions_dir: root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .expect("open session db"),
+        );
+        let journal = Arc::new(ThreadJournal::new(Arc::clone(&session_db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            root.join("workspace"),
+            root.join("home"),
+            root.join("builtin"),
+            HashMap::new(),
+            false,
+            session_db,
+            journal,
+            None,
+            None,
+            None,
+            false,
+            16,
+        ));
+        let pairing_session = create_h3_pairing_session(PAIRING_SESSION_LIFETIME_MS);
+        let ticket = CoworkPairingTicket {
+            v: 1,
+            scheme: CoworkTicketScheme::H3,
+            hosts: vec!["127.0.0.1".to_owned()],
+            port: 443,
+            cert_sha256: "a".repeat(64),
+            spki_sha256: "b".repeat(43),
+            identity_pub: "c".repeat(43),
+            nonce: pairing_session.nonce.clone(),
+            expires_at: pairing_session.expires_at,
+        };
+        let info = Arc::new(RwLock::new(MobileH3ListeningInfo {
+            url: String::new(),
+            port: 0,
+            host_hints: Vec::new(),
+            ticket: String::new(),
+            admin_token: "admin".to_owned(),
+            cert_sha256: "a".repeat(64),
+            spki_sha256: "b".repeat(43),
+            identity_pub: "c".repeat(43),
+            nonce: pairing_session.nonce.clone(),
+            expires_at: pairing_session.expires_at,
+            trusted_device: None,
+            trusted_devices: Vec::new(),
+        }));
+        let device_connections =
+            H3DeviceConnections::new(Arc::clone(&runtime), Duration::from_secs(3600));
+        let state = MobileH3RouteState {
+            runtime,
+            store_root_path: root.join("store"),
+            admin_token: "admin".to_owned(),
+            pairing_session,
+            pairing_consumed: Arc::new(AtomicBool::new(false)),
+            expected_ticket: Arc::new(RwLock::new(ticket)),
+            open_tunnel_active: Arc::new(AtomicBool::new(false)),
+            info,
+            device_connections,
+        };
+        (state, ShutdownCoordinator::new())
+    }
+
+    #[tokio::test]
+    async fn stop_aborts_unresponsive_accept_task_on_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, shutdown) = test_route_state(tmp.path()).await;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let accept_task = tokio::spawn(async move {
+            let _guard = done_tx;
+            std::future::pending::<()>().await;
+        });
+        let server = MobileH3Server {
+            info: st.info,
+            local_port: 0,
+            store_root_path: st.store_root_path,
+            device_connections: st.device_connections,
+            open_tunnel_bridge: Mutex::new(None),
+            shutdown,
+            accept_task: Mutex::new(Some(accept_task)),
+        };
+
+        server.stop_with_timeout(Duration::from_millis(30)).await;
+        assert!(server.shutdown.is_triggered());
+        tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .expect("timed-out accept task must be aborted promptly")
+            .unwrap_err();
+    }
+
+    #[test]
+    fn revoked_stream_permission_flags_only_downgraded_stream_grants() {
+        let none = MobileDevicePermissions::default();
+        let all_stream = MobileDevicePermissions {
+            conversations: true,
+            workspace_settings: true,
+            turns: true,
+            ..Default::default()
+        };
+        assert_eq!(revoked_stream_permission(&none, &none), None);
+        assert_eq!(revoked_stream_permission(&none, &all_stream), None);
+        assert_eq!(
+            revoked_stream_permission(
+                &all_stream,
+                &MobileDevicePermissions {
+                    turns: false,
+                    ..all_stream.clone()
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            revoked_stream_permission(
+                &all_stream,
+                &MobileDevicePermissions {
+                    conversations: false,
+                    ..all_stream.clone()
+                }
+            ),
+            Some(MobilePermissionKey::Conversations)
+        );
+        assert_eq!(
+            revoked_stream_permission(
+                &all_stream,
+                &MobileDevicePermissions {
+                    workspace_settings: false,
+                    ..all_stream
+                }
+            ),
+            Some(MobilePermissionKey::WorkspaceSettings)
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_permission_refresh_prevents_stale_reelevation_on_existing_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, _) = test_route_state(tmp.path()).await;
+        remember_h3_trusted_device(&st.store_root_path, "phone-1", "pub-1", None, "tok-1")
+            .await
+            .unwrap();
+        let grant_patch = json!({
+            "conversations": true,
+            "turns": true,
+            "workspaceSettings": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let granted =
+            update_h3_trusted_device_permissions(&st.store_root_path, "phone-1", &grant_patch)
+                .await
+                .unwrap()
+                .unwrap();
+
+        let (conn, created) = st.device_connections.get_or_create_tracked("phone-1");
+        assert!(created);
+        apply_trusted_device_permissions(&st.runtime, &conn.conn_state, &granted);
+        assert!(conn.conn_state.task_mutation_allowed());
+
+        // Concurrent downgrade of `turns` on an already-existing connection (`created == false`).
+        let revoke_turns = json!({ "turns": false }).as_object().unwrap().clone();
+        update_h3_trusted_device_permissions(&st.store_root_path, "phone-1", &revoke_turns)
+            .await
+            .unwrap()
+            .unwrap();
+        let (reused, created_again) = st.device_connections.get_or_create_tracked("phone-1");
+        assert!(!created_again);
+        assert!(Arc::ptr_eq(&conn, &reused));
+
+        let fresh = refresh_rpc_device_permissions(
+            &st,
+            Some("tok-1"),
+            Some("phone-1"),
+            "phone-1",
+            &reused.conn_state,
+        )
+        .await
+        .expect("device should remain trusted");
+        assert!(!fresh.permissions.turns);
+        assert!(reused.conn_state.task_read_allowed());
+        assert!(!reused.conn_state.task_mutation_allowed());
+
+        // Concurrent device revocation closes the existing connection and returns `None`.
+        forget_h3_trusted_device(&st.store_root_path, "phone-1")
+            .await
+            .unwrap();
+        assert!(
+            refresh_rpc_device_permissions(
+                &st,
+                Some("tok-1"),
+                Some("phone-1"),
+                "phone-1",
+                &reused.conn_state,
+            )
+            .await
+            .is_none()
+        );
+        assert!(!st.device_connections.is_current("phone-1", &reused));
+        st.device_connections.close_all();
+    }
+
+    #[tokio::test]
+    async fn finalize_sse_stream_rejects_concurrent_downgrade_and_revocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, _) = test_route_state(tmp.path()).await;
+        remember_h3_trusted_device(&st.store_root_path, "phone-1", "pub-1", None, "tok-1")
+            .await
+            .unwrap();
+        let grant_patch = json!({
+            "conversations": true,
+            "workspaceSettings": true,
+            "turns": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let granted =
+            update_h3_trusted_device_permissions(&st.store_root_path, "phone-1", &grant_patch)
+                .await
+                .unwrap()
+                .unwrap();
+
+        // Downgrading `turns` alone keeps the stream open but applies the fresh flags.
+        let revoke_turns = json!({ "turns": false }).as_object().unwrap().clone();
+        let after_turns =
+            update_h3_trusted_device_permissions(&st.store_root_path, "phone-1", &revoke_turns)
+                .await
+                .unwrap()
+                .unwrap();
+        let stream = st.device_connections.open_sse_stream("phone-1");
+        let Ok(stream) =
+            finalize_sse_stream(&st, &granted, Some("tok-1"), Some("phone-1"), stream).await
+        else {
+            panic!("revoking turns alone must not reject SSE stream");
+        };
+        assert!(stream.conn_state().task_read_allowed());
+        assert!(!stream.conn_state().task_mutation_allowed());
+        assert!(
+            st.runtime
+                .is_workspace_control_events_allowed(&stream.conn_state().connection_id)
+        );
+        drop(stream);
+
+        // Concurrent `workspaceSettings` revocation drops the stream and reports 403 reason.
+        let revoke_ws = json!({ "workspaceSettings": false })
+            .as_object()
+            .unwrap()
+            .clone();
+        let after_ws =
+            update_h3_trusted_device_permissions(&st.store_root_path, "phone-1", &revoke_ws)
+                .await
+                .unwrap()
+                .unwrap();
+        let stream = st.device_connections.open_sse_stream("phone-1");
+        let conn = st.device_connections.get_or_create("phone-1");
+        let Err(reason) =
+            finalize_sse_stream(&st, &after_turns, Some("tok-1"), Some("phone-1"), stream).await
+        else {
+            panic!("expected workspaceSettings revocation to reject SSE stream");
+        };
+        assert_eq!(
+            reason,
+            SseStreamRejection::PermissionRevoked(MobilePermissionKey::WorkspaceSettings)
+        );
+        assert!(!st.device_connections.is_current("phone-1", &conn));
+
+        // Concurrent `conversations` revocation drops the stream and reports 403 reason.
+        let revoke_conv = json!({ "conversations": false })
+            .as_object()
+            .unwrap()
+            .clone();
+        let after_conv =
+            update_h3_trusted_device_permissions(&st.store_root_path, "phone-1", &revoke_conv)
+                .await
+                .unwrap()
+                .unwrap();
+        let stream = st.device_connections.open_sse_stream("phone-1");
+        let conn = st.device_connections.get_or_create("phone-1");
+        let Err(reason) =
+            finalize_sse_stream(&st, &after_ws, Some("tok-1"), Some("phone-1"), stream).await
+        else {
+            panic!("expected conversations revocation to reject SSE stream");
+        };
+        assert_eq!(
+            reason,
+            SseStreamRejection::PermissionRevoked(MobilePermissionKey::Conversations)
+        );
+        assert!(!st.device_connections.is_current("phone-1", &conn));
+
+        // Concurrent device revocation drops the stream and reports 401.
+        forget_h3_trusted_device(&st.store_root_path, "phone-1")
+            .await
+            .unwrap();
+        let stream = st.device_connections.open_sse_stream("phone-1");
+        let conn = st.device_connections.get_or_create("phone-1");
+        let Err(reason) =
+            finalize_sse_stream(&st, &after_conv, Some("tok-1"), Some("phone-1"), stream).await
+        else {
+            panic!("expected device revocation to reject SSE stream");
+        };
+        assert_eq!(reason, SseStreamRejection::Unauthorized);
+        assert!(!st.device_connections.is_current("phone-1", &conn));
+        st.device_connections.close_all();
     }
 }

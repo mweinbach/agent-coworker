@@ -1012,10 +1012,10 @@ impl ServerRuntimeState {
             .filter(|s| !s.is_empty());
         let target_base_url = requested_base_url.unwrap_or(&configured_lms.base_url);
 
-        if !is_loopback_lmstudio_url(target_base_url) {
+        if !is_valid_loopback_lmstudio_url(target_base_url) {
             return Err(JsonRpcLiteError::new(
                 error_codes::INVALID_PARAMS,
-                format!("Only loopback LM Studio URLs may be auto-started: {target_base_url}"),
+                "Only http/https loopback LM Studio URLs without credentials or fragments may be auto-started",
             ));
         }
 
@@ -2213,5 +2213,80 @@ mod tests {
         ] {
             assert!(!is_valid_loopback_lmstudio_url(invalid), "{invalid}");
         }
+    }
+
+    #[tokio::test]
+    async fn lmstudio_local_start_rejects_invalid_loopback_urls() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use cowork_storage::{SessionDb, SessionDbOptions, ThreadJournal};
+
+        use super::{ProviderLmStudioLocalStartParams, ServerRuntimeState, error_codes};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cowork_root = home.join(".cowork");
+        let env = HashMap::from([
+            ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+            (
+                "COWORK_HOME_OVERRIDE".to_owned(),
+                cowork_root.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let db = Arc::new(
+            SessionDb::open(SessionDbOptions {
+                root_dir: cowork_root.clone(),
+                db_path: Some(cowork_root.join("sessions.db")),
+                sessions_dir: cowork_root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let journal = Arc::new(ThreadJournal::new(Arc::clone(&db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            ws,
+            home,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            env,
+            false,
+            db,
+            journal,
+            None,
+            None,
+            None,
+            false,
+            64,
+        ));
+
+        for invalid in [
+            "https://example.com:1234",
+            "http://user:supersecret@127.0.0.1:1234",
+            "http://127.0.0.1:1234#frag",
+            "ftp://localhost:1234",
+            "ws://127.0.0.1:1234",
+        ] {
+            let err = runtime
+                .handle_lmstudio_local_start(&ProviderLmStudioLocalStartParams {
+                    cwd: None,
+                    base_url: Some(invalid.to_owned()),
+                    timeout_ms: Some(100),
+                })
+                .await
+                .expect_err(invalid);
+            assert_eq!(err.code, error_codes::INVALID_PARAMS, "{invalid}");
+            assert!(
+                !err.message.contains("supersecret"),
+                "error must not echo credentials: {}",
+                err.message
+            );
+        }
+
+        runtime.shutdown().await;
     }
 }

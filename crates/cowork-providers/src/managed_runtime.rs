@@ -18,7 +18,7 @@
 //!    strip inherited provider env vars and use a process group for descendant cleanup.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
@@ -31,6 +31,7 @@ use cowork_config::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio::process::{Child, Command};
 use uuid::Uuid;
 
@@ -1170,6 +1171,162 @@ pub(crate) fn format_stderr_tail(tail: &VecDeque<String>) -> Option<String> {
     (!tail.is_empty()).then(|| tail.iter().cloned().collect::<Vec<_>>().join("\n"))
 }
 
+/// Maximum byte length of a single JSON-RPC / NDJSON line read from a managed runtime's stdout
+/// (excluding the trailing `\n` or `\r\n`).
+pub(crate) const MAX_STDIO_STDOUT_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum byte length retained for a single line read from a managed runtime's stderr; longer
+/// lines are drained through `\n` without allocating further.
+pub(crate) const MAX_STDIO_STDERR_LINE_BYTES: usize = 64 * 1024;
+
+/// Reads a single UTF-8 line from `reader` (stripping a trailing `\n` or `\r\n`), returning
+/// `Ok(None)` at clean EOF and [`io::ErrorKind::InvalidData`] if the line exceeds `max_bytes`.
+///
+/// Prefer [`read_bounded_line_into`] inside `tokio::select!` loops where cancellation safety
+/// across polls is required.
+pub(crate) async fn read_bounded_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<String>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    read_bounded_line_into(reader, &mut buf, max_bytes).await
+}
+
+/// Cancel-safe variant of [`read_bounded_line`] that stores in-progress bytes in `buf` across
+/// `fill_buf().await` suspension points. Callers in `tokio::select!` must pass the same `buf`
+/// across iterations without modifying it; `buf` is emptied whenever a line, EOF, or error is
+/// returned.
+pub(crate) async fn read_bounded_line_into<R>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<Option<String>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            if buf.len() > max_bytes {
+                buf.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "line exceeded maximum byte limit",
+                ));
+            }
+            let owned = std::mem::take(buf);
+            return String::from_utf8(owned)
+                .map(Some)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+        }
+
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let mut seg = &available[..nl];
+            let strip_buf_cr = if seg.is_empty() {
+                buf.last() == Some(&b'\r')
+            } else {
+                if let Some(without_cr) = seg.strip_suffix(b"\r") {
+                    seg = without_cr;
+                }
+                false
+            };
+            let final_len = (buf.len() - usize::from(strip_buf_cr)).saturating_add(seg.len());
+            if final_len > max_bytes {
+                reader.consume(nl + 1);
+                buf.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "line exceeded maximum byte limit",
+                ));
+            }
+            if strip_buf_cr {
+                buf.pop();
+            }
+            buf.extend_from_slice(seg);
+            reader.consume(nl + 1);
+            let owned = std::mem::take(buf);
+            return String::from_utf8(owned)
+                .map(Some)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+        }
+
+        let avail_len = available.len();
+        let new_len = buf.len().saturating_add(avail_len);
+        // Allow one extra byte when it is a trailing `\r` in case the next chunk starts with `\n`,
+        // so a `max_bytes`-byte line terminated by `\r\n` split across chunks succeeds.
+        let pending_cr = new_len == max_bytes.saturating_add(1) && available.last() == Some(&b'\r');
+        if new_len > max_bytes && !pending_cr {
+            reader.consume(avail_len);
+            buf.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "line exceeded maximum byte limit",
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+}
+
+/// Reads a single line from `reader` (stripping a trailing `\n` or `\r\n`), retaining at most
+/// `max_bytes` bytes and draining any remaining bytes through `\n` without allocating further.
+/// Invalid UTF-8 sequences are replaced lossily. Returns `Ok(None)` at clean EOF.
+pub(crate) async fn read_bounded_line_lossy_truncated<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<String>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut saw_any = false;
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(None);
+            }
+            break;
+        }
+        saw_any = true;
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            if !truncated {
+                let seg = available[..nl]
+                    .strip_suffix(b"\r")
+                    .unwrap_or(&available[..nl]);
+                if nl == 0 && buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                let room = max_bytes.saturating_sub(buf.len());
+                buf.extend_from_slice(&seg[..seg.len().min(room)]);
+            }
+            reader.consume(nl + 1);
+            break;
+        }
+        let avail_len = available.len();
+        if !truncated {
+            let room = max_bytes.saturating_sub(buf.len());
+            if avail_len <= room {
+                buf.extend_from_slice(available);
+            } else {
+                buf.extend_from_slice(&available[..room]);
+                truncated = true;
+            }
+        }
+        reader.consume(avail_len);
+    }
+    Ok(Some(match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }))
+}
+
 #[cfg(any(windows, test))]
 fn windows_taskkill_args(pid: u32) -> [String; 4] {
     [
@@ -1869,5 +2026,134 @@ mod install_redirect_tests {
         );
         assert_eq!(blocked_hits.load(Ordering::SeqCst), 0);
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod bounded_line_tests {
+    use super::*;
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn read_bounded_line_enforces_limit_and_strips_crlf() {
+        let mut reader = BufReader::with_capacity(2, &b"abcd\nefgh\r\n\r\n\nijkl"[..]);
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_bounded_line_into(&mut reader, &mut buf, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("abcd")
+        );
+        assert_eq!(
+            read_bounded_line_into(&mut reader, &mut buf, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("efgh")
+        );
+        assert_eq!(
+            read_bounded_line_into(&mut reader, &mut buf, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            read_bounded_line_into(&mut reader, &mut buf, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            read_bounded_line_into(&mut reader, &mut buf, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("ijkl")
+        );
+        assert_eq!(
+            read_bounded_line_into(&mut reader, &mut buf, 4)
+                .await
+                .unwrap(),
+            None
+        );
+
+        for oversized in [
+            &b"abcde\n"[..],
+            &b"abcde\r\n"[..],
+            &b"abcd\r"[..],
+            &b"abcdefghij"[..],
+            &b"abcd\r\r\n"[..],
+        ] {
+            let mut r = BufReader::with_capacity(3, oversized);
+            let err = read_bounded_line(&mut r, 4)
+                .await
+                .expect_err("oversized line must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_into_is_cancel_safe_across_select() {
+        let (mut writer, reader_half) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(reader_half);
+        let mut buf = Vec::new();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+
+        writer.write_all(b"he").await.unwrap();
+        tokio::task::yield_now().await;
+        let _ = cancel_tx.send(());
+
+        let cancelled;
+        tokio::select! {
+            biased;
+            res = read_bounded_line_into(&mut reader, &mut buf, 16) => {
+                panic!("unexpected completion before newline: {res:?}");
+            }
+            _ = cancel_rx => {
+                cancelled = true;
+            }
+        }
+        assert!(cancelled);
+        assert_eq!(buf, b"he");
+
+        writer.write_all(b"llo\r\n").await.unwrap();
+        let line = read_bounded_line_into(&mut reader, &mut buf, 16)
+            .await
+            .unwrap();
+        assert_eq!(line.as_deref(), Some("hello"));
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_lossy_truncated_caps_and_drains() {
+        let mut reader = BufReader::with_capacity(2, &b"abcdefghij\nnext\r\n\xff\xfeok\n"[..]);
+        assert_eq!(
+            read_bounded_line_lossy_truncated(&mut reader, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("abcd")
+        );
+        assert_eq!(
+            read_bounded_line_lossy_truncated(&mut reader, 4)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("next")
+        );
+        let lossy = read_bounded_line_lossy_truncated(&mut reader, 16)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(lossy.ends_with("ok") && lossy.contains('\u{FFFD}'));
+        assert_eq!(
+            read_bounded_line_lossy_truncated(&mut reader, 4)
+                .await
+                .unwrap(),
+            None
+        );
     }
 }

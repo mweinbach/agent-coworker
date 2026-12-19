@@ -1,9 +1,9 @@
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, State};
 use axum::http::{HeaderValue, Method, Request, Response, StatusCode, header};
@@ -209,6 +209,25 @@ fn exceeds_declared_content_length(headers: &axum::http::HeaderMap, max_bytes: u
         .is_some_and(|n| n > max_bytes as u64)
 }
 
+fn resolve_allowed_fs_roots(runtime: &ServerRuntimeState) -> Vec<PathBuf> {
+    match &runtime.desktop_service {
+        Some(svc) => svc.allowed_fs_roots(&runtime.working_directory),
+        None => vec![
+            runtime.working_directory.clone(),
+            get_one_off_chats_root(&runtime.homedir),
+        ],
+    }
+}
+
+enum FsSyncOp {
+    List,
+    Read,
+    Preview,
+    CreateDirectory(Bytes),
+    Rename(Bytes),
+    Trash(Bytes),
+}
+
 async fn dispatch_http_or_ws(
     state: &AppState,
     remote_addr: SocketAddr,
@@ -294,65 +313,89 @@ async fn dispatch_http_or_ws(
     }
 
     if pathname.starts_with("/cowork/fs/") {
-        let allowed_roots = match &state.runtime.desktop_service {
-            Some(svc) => svc.allowed_fs_roots(&state.runtime.working_directory),
-            None => vec![
-                state.runtime.working_directory.clone(),
-                get_one_off_chats_root(&state.runtime.homedir),
-            ],
-        };
-        let cwd = &state.runtime.working_directory;
-        let res = match (method.as_str(), pathname) {
-            ("GET", "/cowork/fs/list") => handle_fs_list(&allowed_roots, cwd, query),
-            ("GET", "/cowork/fs/read") => handle_fs_read(&allowed_roots, cwd, query),
-            ("GET", "/cowork/fs/preview") => handle_fs_preview(&allowed_roots, cwd, query),
-            ("GET", "/cowork/fs/open") => handle_fs_open(&allowed_roots, cwd, query, false).await,
-            ("GET", "/cowork/fs/reveal") => handle_fs_open(&allowed_roots, cwd, query, true).await,
-            ("POST", "/cowork/fs/create-directory") => {
+        if method == Method::GET && matches!(pathname, "/cowork/fs/open" | "/cowork/fs/reveal") {
+            let reveal = pathname == "/cowork/fs/reveal";
+            let runtime = Arc::clone(&state.runtime);
+            let allowed_roots =
+                match tokio::task::spawn_blocking(move || resolve_allowed_fs_roots(&runtime)).await
+                {
+                    Ok(roots) => roots,
+                    Err(err) => {
+                        return plain_text(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Filesystem route task failed: {err}"),
+                        );
+                    }
+                };
+            return match handle_fs_open(
+                &allowed_roots,
+                &state.runtime.working_directory,
+                query,
+                reveal,
+            )
+            .await
+            {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
+            };
+        }
+
+        let op = match (method.as_str(), pathname) {
+            ("GET", "/cowork/fs/list") => FsSyncOp::List,
+            ("GET", "/cowork/fs/read") => FsSyncOp::Read,
+            ("GET", "/cowork/fs/preview") => FsSyncOp::Preview,
+            ("POST", "/cowork/fs/create-directory" | "/cowork/fs/rename" | "/cowork/fs/trash") => {
                 if exceeds_declared_content_length(req.headers(), MAX_FS_MUTATION_BODY_BYTES) {
                     return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
                 }
                 let Ok(body) = to_bytes(req.into_body(), MAX_FS_MUTATION_BODY_BYTES).await else {
                     return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
                 };
-                handle_fs_create_directory(&allowed_roots, cwd, &body)
-            }
-            ("POST", "/cowork/fs/rename") => {
-                if exceeds_declared_content_length(req.headers(), MAX_FS_MUTATION_BODY_BYTES) {
-                    return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
+                match pathname {
+                    "/cowork/fs/create-directory" => FsSyncOp::CreateDirectory(body),
+                    "/cowork/fs/rename" => FsSyncOp::Rename(body),
+                    _ => FsSyncOp::Trash(body),
                 }
-                let Ok(body) = to_bytes(req.into_body(), MAX_FS_MUTATION_BODY_BYTES).await else {
-                    return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
-                };
-                handle_fs_rename_with_listener(&allowed_roots, cwd, &body, &|event| {
-                    broadcast_workspace_file_changed(
-                        &state.runtime,
-                        &state.reported_working_directory,
-                        &event,
-                    );
-                })
-            }
-            ("POST", "/cowork/fs/trash") => {
-                if exceeds_declared_content_length(req.headers(), MAX_FS_MUTATION_BODY_BYTES) {
-                    return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
-                }
-                let Ok(body) = to_bytes(req.into_body(), MAX_FS_MUTATION_BODY_BYTES).await else {
-                    return plain_text(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large");
-                };
-                handle_fs_trash_with_listener(&allowed_roots, cwd, &body, &|event| {
-                    broadcast_workspace_file_changed(
-                        &state.runtime,
-                        &state.reported_working_directory,
-                        &event,
-                    );
-                })
             }
             _ => return plain_text(StatusCode::NOT_FOUND, "Not found"),
         };
-        return match res {
-            Ok(resp) => resp,
-            Err(err) => err.into_response(),
-        };
+
+        let runtime = Arc::clone(&state.runtime);
+        let reported_cwd = Arc::clone(&state.reported_working_directory);
+        let query = query.map(str::to_owned);
+        return tokio::task::spawn_blocking(move || {
+            let allowed_roots = resolve_allowed_fs_roots(&runtime);
+            let cwd = &runtime.working_directory;
+            let res = match op {
+                FsSyncOp::List => handle_fs_list(&allowed_roots, cwd, query.as_deref()),
+                FsSyncOp::Read => handle_fs_read(&allowed_roots, cwd, query.as_deref()),
+                FsSyncOp::Preview => handle_fs_preview(&allowed_roots, cwd, query.as_deref()),
+                FsSyncOp::CreateDirectory(body) => {
+                    handle_fs_create_directory(&allowed_roots, cwd, &body)
+                }
+                FsSyncOp::Rename(body) => {
+                    handle_fs_rename_with_listener(&allowed_roots, cwd, &body, &|event| {
+                        broadcast_workspace_file_changed(&runtime, &reported_cwd, &event);
+                    })
+                }
+                FsSyncOp::Trash(body) => {
+                    handle_fs_trash_with_listener(&allowed_roots, cwd, &body, &|event| {
+                        broadcast_workspace_file_changed(&runtime, &reported_cwd, &event);
+                    })
+                }
+            };
+            match res {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
+            }
+        })
+        .await
+        .unwrap_or_else(|err| {
+            plain_text(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Filesystem route task failed: {err}"),
+            )
+        });
     }
 
     if pathname.starts_with("/cowork") {

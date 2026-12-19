@@ -30,6 +30,8 @@ use crate::types::{
 
 const PENDING_OAUTH_TTL_MS: u64 = 10 * 60 * 1_000;
 const BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_OAUTH_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_OAUTH_JSON_BODY_BYTES: usize = 1024 * 1024;
 
 /// Opens an MCP OAuth authorization URL in the user's browser (TS `UrlOpener`). Returns whether
 /// the browser was launched.
@@ -118,7 +120,7 @@ impl McpOAuthUrlOpener for SystemUrlOpener {
 }
 
 /// Whether `host` names the local machine (`localhost`, `127.0.0.0/8`, `::1`).
-fn is_loopback_host(host: &url::Host<&str>) -> bool {
+pub(crate) fn is_loopback_host(host: &url::Host<&str>) -> bool {
     match host {
         url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
         url::Host::Ipv4(ip) => ip.is_loopback(),
@@ -126,15 +128,53 @@ fn is_loopback_host(host: &url::Host<&str>) -> bool {
     }
 }
 
-fn build_oauth_http_client() -> Result<reqwest::Client, String> {
+fn build_oauth_http_client_with_proxy(no_proxy: bool) -> Result<reqwest::Client, String> {
     // Disable redirects on OAuth discovery/token/registration requests so a 307/308 response
     // cannot downgrade a POST carrying authorization codes, PKCE verifiers, refresh tokens, or
     // client secrets to plaintext `http://` or pivot to an internal SSRF target.
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())
+        .redirect(reqwest::redirect::Policy::none());
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+struct OAuthHttpClients {
+    default: reqwest::Client,
+    loopback: reqwest::Client,
+}
+
+impl OAuthHttpClients {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            default: build_oauth_http_client_with_proxy(false)?,
+            loopback: build_oauth_http_client_with_proxy(true)?,
+        })
+    }
+
+    fn for_url(&self, url: &Url) -> &reqwest::Client {
+        if url.host().as_ref().is_some_and(is_loopback_host) {
+            &self.loopback
+        } else {
+            &self.default
+        }
+    }
+
+    fn for_url_str(&self, raw: &str) -> &reqwest::Client {
+        match Url::parse(raw) {
+            Ok(url) => self.for_url(&url),
+            Err(_) => &self.default,
+        }
+    }
+}
+
+async fn read_oauth_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, String> {
+    let bytes = crate::transports::read_body_limited(response, MAX_OAUTH_JSON_BODY_BYTES).await?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
 fn is_non_loopback_private_or_reserved_ipv4(ip: Ipv4Addr) -> bool {
@@ -145,6 +185,7 @@ fn is_non_loopback_private_or_reserved_ipv4(ip: Ipv4Addr) -> bool {
         || (a == 169 && b == 254)
         || (a == 172 && (16..=31).contains(&b))
         || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 88 && c == 99)
         || (a == 192 && b == 168)
         || (a == 198 && (b == 18 || b == 19))
         || a >= 224
@@ -155,15 +196,21 @@ fn is_non_loopback_private_or_reserved_ipv6(ip: Ipv6Addr) -> bool {
         return !v4.is_loopback() && is_non_loopback_private_or_reserved_ipv4(v4);
     }
     let seg = ip.segments();
+    let is_ipv4_compat = !ip.is_loopback() && matches!(seg, [0, 0, 0, 0, 0, 0, _, _]);
+    let is_ipv4_translated = matches!(seg, [0, 0, 0, 0, 0xffff, 0, _, _]);
+    let is_discard_only = matches!(seg, [0x0100, 0, 0, 0, _, _, _, _]);
     ip.is_unspecified()
+        || is_ipv4_compat
+        || is_ipv4_translated
+        || is_discard_only
         || (seg[0] & 0xfe00) == 0xfc00
         || (seg[0] & 0xffc0) == 0xfe80
-        || (seg[0] == 0x0064
-            && seg[1] == 0xff9b
-            && seg[2] == 0
-            && seg[3] == 0
-            && seg[4] == 0
-            && seg[5] == 0)
+        || (seg[0] & 0xffc0) == 0xfec0
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b)
+        || (seg[0] == 0x2001 && seg[1] == 0)
+        || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        || seg[0] == 0x2002
         || ip.is_multicast()
 }
 
@@ -575,7 +622,7 @@ fn extract_www_authenticate_param(header_val: &str, key: &str) -> Option<String>
 }
 
 async fn discover_oauth_endpoints(
-    client: &reqwest::Client,
+    clients: &OAuthHttpClients,
     remote_url: &str,
     configured_resource: Option<&str>,
 ) -> Result<DiscoveredOAuthEndpoints, String> {
@@ -593,7 +640,8 @@ async fn discover_oauth_endpoints(
 
     // Optional unauthenticated probe to inspect `WWW-Authenticate: Bearer resource_metadata="..."`
     let mut header_resource_metadata_url: Option<String> = None;
-    if let Ok(probe_resp) = client
+    if let Ok(probe_resp) = clients
+        .for_url(&server_url)
         .post(remote_url)
         .header("Accept", "application/json, text/event-stream")
         .header("Content-Type", "application/json")
@@ -625,9 +673,9 @@ async fn discover_oauth_endpoints(
 
     let mut prm: Option<ProtectedResourceMetadata> = None;
     for url in prm_candidates {
-        if let Ok(resp) = client.get(&url).send().await
+        if let Ok(resp) = clients.for_url_str(&url).get(&url).send().await
             && resp.status().is_success()
-            && let Ok(meta) = resp.json::<ProtectedResourceMetadata>().await
+            && let Ok(meta) = read_oauth_json::<ProtectedResourceMetadata>(resp).await
         {
             if let Some(ref res_str) = meta.resource
                 && !check_resource_allowed(&server_url, res_str)
@@ -692,20 +740,40 @@ async fn discover_oauth_endpoints(
     ));
     as_candidates.push(format!("{issuer_origin}/.well-known/openid-configuration"));
 
+    let expected_issuer = issuer_url.as_str().trim_end_matches('/');
     for url in as_candidates {
-        if let Ok(resp) = client.get(&url).send().await
+        if let Ok(resp) = clients.for_url_str(&url).get(&url).send().await
             && resp.status().is_success()
-            && let Ok(meta) = resp.json::<AuthServerMetadata>().await
+            && let Ok(meta) = read_oauth_json::<AuthServerMetadata>(resp).await
             && let (Some(auth_ep), Some(tok_ep)) =
                 (meta.authorization_endpoint, meta.token_endpoint)
         {
+            // RFC 8414 §3.3: `issuer` must be present and match the requested issuer identifier.
+            let Some(reported_issuer) = meta
+                .issuer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(format!(
+                    "OAuth authorization server metadata from {url} is missing required issuer"
+                ));
+            };
+            let normalized_reported = Url::parse(reported_issuer)
+                .ok()
+                .map(|u| u.as_str().trim_end_matches('/').to_owned());
+            if normalized_reported.as_deref() != Some(expected_issuer) {
+                return Err(format!(
+                    "OAuth authorization server metadata issuer mismatch: expected {expected_issuer}, got {reported_issuer}"
+                ));
+            }
             validate_oauth_discovery_url("authorization_endpoint", &auth_ep, &server_url).await?;
             validate_oauth_discovery_url("token_endpoint", &tok_ep, &server_url).await?;
             if let Some(ref reg_ep) = meta.registration_endpoint {
                 validate_oauth_discovery_url("registration_endpoint", reg_ep, &server_url).await?;
             }
             return Ok(DiscoveredOAuthEndpoints {
-                issuer: meta.issuer.unwrap_or_else(|| issuer_str.clone()),
+                issuer: reported_issuer.to_owned(),
                 authorization_endpoint: auth_ep,
                 token_endpoint: tok_ep,
                 registration_endpoint: meta.registration_endpoint,
@@ -911,10 +979,11 @@ pub async fn start_mcp_oauth_authorization_with_opener(
         _ => (None, None, "auto".to_owned()),
     };
 
-    let http_client = build_oauth_http_client()?;
+    let http_clients = OAuthHttpClients::new()?;
 
     let endpoints =
-        discover_oauth_endpoints(&http_client, &remote_url, configured_resource.as_deref()).await?;
+        discover_oauth_endpoints(&http_clients, &remote_url, configured_resource.as_deref())
+            .await?;
     let mut auth_url = validate_oauth_discovery_url(
         "authorization_endpoint",
         &endpoints.authorization_endpoint,
@@ -975,7 +1044,8 @@ pub async fn start_mcp_oauth_authorization_with_opener(
     } else if let Some(reg_ep) = endpoints.registration_endpoint.as_ref() {
         let reg_ep =
             validate_oauth_discovery_url("registration_endpoint", reg_ep, &server_url).await?;
-        let reg_resp = http_client
+        let reg_resp = http_clients
+            .for_url(&reg_ep)
             .post(reg_ep)
             .json(&json!({
                 "client_name": "Cowork",
@@ -993,7 +1063,7 @@ pub async fn start_mcp_oauth_authorization_with_opener(
                 reg_resp.status()
             ));
         }
-        let body: Value = reg_resp.json().await.map_err(|e| e.to_string())?;
+        let body: Value = read_oauth_json(reg_resp).await?;
         let cid = body
             .get("client_id")
             .and_then(Value::as_str)
@@ -1323,7 +1393,9 @@ async fn complete_mcp_oauth_callback_locked(
         validate_oauth_discovery_url("token_endpoint", &pending.token_endpoint, &server_url)
             .await?;
 
-    let http_client = build_oauth_http_client()?;
+    let http_client = build_oauth_http_client_with_proxy(
+        token_endpoint.host().as_ref().is_some_and(is_loopback_host),
+    )?;
 
     let mut form = vec![
         ("grant_type".to_owned(), "authorization_code".to_owned()),
@@ -1349,13 +1421,14 @@ async fn complete_mcp_oauth_callback_locked(
     .map_err(|e| format!("OAuth token exchange failed: {e}"))?;
     if !tok_resp.status().is_success() {
         let status = tok_resp.status();
-        let body_txt = tok_resp.text().await.unwrap_or_default();
+        let body_txt =
+            crate::transports::read_body_capped(tok_resp, MAX_OAUTH_ERROR_BODY_BYTES).await;
         return Err(format!(
             "OAuth token exchange failed ({status}): {body_txt}"
         ));
     }
 
-    let tok_json: Value = tok_resp.json().await.map_err(|e| e.to_string())?;
+    let tok_json: Value = read_oauth_json(tok_resp).await?;
     let access_token = tok_json
         .get("access_token")
         .and_then(Value::as_str)
@@ -1499,9 +1572,9 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
         });
 
     let server_url = Url::parse(&ctx.remote_url).map_err(|e| format!("Invalid MCP URL: {e}"))?;
-    let http_client = build_oauth_http_client()?;
+    let http_clients = OAuthHttpClients::new()?;
     let endpoints = discover_oauth_endpoints(
-        &http_client,
+        &http_clients,
         &ctx.remote_url,
         ctx.configured_resource.as_deref(),
     )
@@ -1519,7 +1592,7 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
         validate_oauth_discovery_url("token_endpoint", &endpoints.token_endpoint, &server_url)
             .await?;
     let resp = send_token_request(
-        &http_client,
+        http_clients.for_url(&token_endpoint),
         token_endpoint.as_str(),
         form,
         &client_info,
@@ -1534,7 +1607,7 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
         ));
     }
 
-    let tok_json: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let tok_json: Value = read_oauth_json(resp).await?;
     let new_access_token = tok_json
         .get("access_token")
         .and_then(Value::as_str)
@@ -2074,8 +2147,8 @@ mod tests {
                 let _ = axum::serve(listener, app).await;
             });
 
-            let http_client = build_oauth_http_client().unwrap();
-            let err = discover_oauth_endpoints(&http_client, &format!("{base}/mcp"), None)
+            let http_clients = OAuthHttpClients::new().unwrap();
+            let err = discover_oauth_endpoints(&http_clients, &format!("{base}/mcp"), None)
                 .await
                 .err()
                 .unwrap_or_else(|| panic!("{field} targeting metadata IP must be rejected"));
@@ -2146,5 +2219,97 @@ mod tests {
         .await
         .expect_err("untrusted workspace MCP server callback must be rejected");
         assert!(err.contains("untrusted"), "{err}");
+    }
+
+    #[test]
+    fn ssrf_ip_filter_blocks_reserved_ipv6_and_6to4_ranges() {
+        for raw in [
+            "192.88.99.1",
+            "::",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::ffff:0:169.254.169.254",
+            "::ffff:192.88.99.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+            "100::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "2002:c0a8:0101::1",
+            "fec0::1",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(is_blocked_ssrf_ip(ip, false), "{raw} must be blocked");
+            assert!(
+                is_blocked_ssrf_ip(ip, true),
+                "{raw} must be blocked even when loopback is allowed"
+            );
+        }
+        assert!(!is_non_loopback_private_or_reserved_ipv6(
+            Ipv6Addr::LOCALHOST
+        ));
+        assert!(!is_blocked_ssrf_ip("::1".parse().unwrap(), true));
+        assert!(is_blocked_ssrf_ip("::1".parse().unwrap(), false));
+        assert!(!is_blocked_ssrf_ip(
+            "::ffff:127.0.0.1".parse().unwrap(),
+            true
+        ));
+        assert!(is_blocked_ssrf_ip(
+            "::ffff:127.0.0.1".parse().unwrap(),
+            false
+        ));
+        for public in [
+            "93.184.216.34",
+            "2001:4860:4860::8888",
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "::ffff:93.184.216.34",
+        ] {
+            let ip: IpAddr = public.parse().unwrap();
+            assert!(!is_blocked_ssrf_ip(ip, false), "{public} should be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_oauth_endpoints_enforces_rfc8414_issuer_match() {
+        for (issuer_val, expected_err) in [
+            (None, Some("missing required issuer")),
+            (Some("http://127.0.0.1:9/evil"), Some("issuer mismatch")),
+            (Some("trailing-slash"), None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let mut meta = json!({
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+            });
+            match issuer_val {
+                Some("trailing-slash") => meta["issuer"] = json!(format!("{base}/")),
+                Some(v) => meta["issuer"] = json!(v),
+                None => {}
+            }
+            let app = Router::new().route(
+                "/.well-known/oauth-authorization-server",
+                get(move || {
+                    let meta = meta.clone();
+                    async move { axum::Json(meta) }
+                }),
+            );
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let http_clients = OAuthHttpClients::new().unwrap();
+            let res = discover_oauth_endpoints(&http_clients, &format!("{base}/mcp"), None).await;
+            match expected_err {
+                Some(needle) => {
+                    let err = res.expect_err("expected issuer rejection");
+                    assert!(err.contains(needle), "expected {needle:?}, got {err}");
+                }
+                None => {
+                    assert!(res.is_ok(), "expected trailing-slash match, got {res:?}");
+                }
+            }
+            server.abort();
+        }
     }
 }

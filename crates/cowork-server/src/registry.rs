@@ -1099,6 +1099,7 @@ impl ServerRuntimeState {
     ) -> tokio_util::sync::CancellationToken {
         let overflow_cancel = tokio_util::sync::CancellationToken::new();
         self.closed_connections.remove(connection_id);
+        self.send_queue.register_connection(connection_id);
         self.ws_sinks.insert(
             connection_id.to_owned(),
             WsSinkEntry {
@@ -1287,9 +1288,15 @@ impl ServerRuntimeState {
         let mut prepared = crate::send_queue::PreparedBroadcastFrame::new(payload);
         let mut overflowed_cids = Vec::new();
         for cid in cids {
+            if self.is_connection_closed(cid) {
+                continue;
+            }
             let Some(tx) = self.ws_sinks.get(cid).map(|r| r.value().tx.clone()) else {
                 continue;
             };
+            if self.is_connection_closed(cid) {
+                continue;
+            }
             let outcome = self
                 .send_queue
                 .send_prepared(cid, &mut prepared, |serialized| {
@@ -1301,6 +1308,8 @@ impl ServerRuntimeState {
                 });
             if outcome == SendEnqueueOutcome::Overflowed {
                 overflowed_cids.push(cid.clone());
+            } else if self.is_connection_closed(cid) {
+                self.send_queue.remove_connection(cid);
             }
         }
         for cid in overflowed_cids {
@@ -1368,6 +1377,9 @@ impl ServerRuntimeState {
     }
 
     pub fn send_value_to_connection(&self, connection_id: &str, payload: &Value) {
+        if self.is_connection_closed(connection_id) {
+            return;
+        }
         let Some(tx) = self
             .ws_sinks
             .get(connection_id)
@@ -1375,6 +1387,9 @@ impl ServerRuntimeState {
         else {
             return;
         };
+        if self.is_connection_closed(connection_id) {
+            return;
+        }
         let outcome = self.send_queue.send(connection_id, payload, |serialized| {
             match tx.try_send(serialized.to_owned()) {
                 Ok(()) => SendSinkOutcome::Accepted,
@@ -1384,6 +1399,8 @@ impl ServerRuntimeState {
         });
         if outcome == SendEnqueueOutcome::Overflowed {
             self.disconnect_overflowed_connection(connection_id);
+        } else if self.is_connection_closed(connection_id) {
+            self.send_queue.remove_connection(connection_id);
         }
     }
 
@@ -3482,46 +3499,93 @@ impl ServerRuntimeState {
     }
 
     pub async fn set_session_title(&self, thread_id: &str, title: &str) -> Result<Value, String> {
-        let Some(live_arc) = self.try_load_thread(thread_id)? else {
+        if self.is_session_deleted(thread_id) {
+            return Err(format!("Unknown thread: {thread_id}"));
+        }
+        let Some(mut live_arc) = self.try_load_thread(thread_id)? else {
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
             return Err("cowork/session/title/set requires threadId and title".to_owned());
         };
-        self.refresh_idle_root(&live_arc)
-            .await
-            .map_err(|e| e.to_string())?;
         let trimmed = title.trim();
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let (event, changed) = {
-            let mut live = live_arc.lock();
-            let prev = (live.title.clone(), live.title_source);
-            live.title = if trimmed.is_empty() {
-                "New session".to_owned()
-            } else {
-                trimmed.to_owned()
+        let mut attempts = 0usize;
+        let (event, changed) = loop {
+            attempts += 1;
+            self.refresh_idle_root(&live_arc)
+                .await
+                .map_err(|e| e.to_string())?;
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
+            if !self
+                .get_live_thread(thread_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &live_arc))
+            {
+                if attempts >= 4 {
+                    return Err(
+                        "Thread was evicted while updating session title; please retry.".to_owned(),
+                    );
+                }
+                live_arc = self
+                    .try_load_thread(thread_id)?
+                    .ok_or_else(|| format!("Unknown thread: {thread_id}"))?;
+                continue;
+            }
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let result = {
+                let mut live = live_arc.lock();
+                let prev = (live.title.clone(), live.title_source);
+                live.title = if trimmed.is_empty() {
+                    "New session".to_owned()
+                } else {
+                    trimmed.to_owned()
+                };
+                live.title_source = if trimmed.is_empty() {
+                    SessionTitleSource::Default
+                } else {
+                    SessionTitleSource::Manual
+                };
+                live.title_model = None;
+                live.updated_at = now;
+                let changed = prev != (live.title.clone(), live.title_source);
+                let event = json!({
+                    "type": "session_info",
+                    "sessionId": live.id,
+                    "title": live.title,
+                    "titleSource": live.title_source,
+                    "titleModel": live.title_model,
+                    "createdAt": live.created_at,
+                    "updatedAt": live.updated_at,
+                    "provider": live.provider,
+                    "model": live.model,
+                });
+                (event, changed)
             };
-            live.title_source = if trimmed.is_empty() {
-                SessionTitleSource::Default
-            } else {
-                SessionTitleSource::Manual
-            };
-            live.title_model = None;
-            live.updated_at = now;
-            let changed = prev != (live.title.clone(), live.title_source);
-            let event = json!({
-                "type": "session_info",
-                "sessionId": live.id,
-                "title": live.title,
-                "titleSource": live.title_source,
-                "titleModel": live.title_model,
-                "createdAt": live.created_at,
-                "updatedAt": live.updated_at,
-                "provider": live.provider,
-                "model": live.model,
-            });
-            (event, changed)
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
+            if self
+                .get_live_thread(thread_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &live_arc))
+            {
+                break result;
+            }
+            if attempts >= 4 {
+                return Err(
+                    "Thread was evicted while updating session title; please retry.".to_owned(),
+                );
+            }
+            live_arc = self
+                .try_load_thread(thread_id)?
+                .ok_or_else(|| format!("Unknown thread: {thread_id}"))?;
         };
         self.persist_live_session(&live_arc, "session_info")
             .await
             .map_err(|e| e.to_string())?;
+        if self.is_session_deleted(thread_id) {
+            return Err(format!("Unknown thread: {thread_id}"));
+        }
         // `SessionMetadataManager.updateSessionInfo` emitted `session_info` (projected as
         // `cowork/session/info`) to every subscriber when the title actually changed.
         if changed {
@@ -3965,8 +4029,14 @@ impl ServerRuntimeState {
         thread_id: &str,
         patch: Map<String, Value>,
     ) -> Result<Value, String> {
+        if self.is_session_deleted(thread_id) {
+            return Err(format!("Unknown thread: {thread_id}"));
+        }
         self.ensure_thread_execution_workspace(thread_id)?;
-        let Some(live_arc) = self.load_thread(thread_id) else {
+        let Some(mut live_arc) = self.load_thread(thread_id) else {
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
             return Err("cowork/session/config/set requires threadId and config".to_owned());
         };
         let cwd = PathBuf::from(live_arc.lock().cwd.clone());
@@ -3981,6 +4051,9 @@ impl ServerRuntimeState {
         // change `cfg` itself).
         let cfg_before = cfg.clone();
         if self.should_persist_session_config(&live_arc, &cfg, &patch, &mut proj_patch) {
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
             // Root sessions persist accepted settings to the workspace (and, for user-scoped
             // keys, the user) config before applying them, as `applyPreparedConfigUpdate` did
             // through `persistProjectConfigPatchImpl`; a failed write rejects the update.
@@ -3993,6 +4066,9 @@ impl ServerRuntimeState {
             )
             .await
             .map_err(|e| format!("Failed to persist config defaults: {e}"))?;
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
             cfg = self
                 .load_workspace_config(&cwd)
                 .map_err(|e| e.to_string())?;
@@ -4001,58 +4077,95 @@ impl ServerRuntimeState {
         let refreshes_prompt = SYSTEM_PROMPT_REFRESH_CONFIG_KEYS
             .iter()
             .any(|k| patch.contains_key(*k));
-        let (event, meta_for_backup, refreshed_child_prompt, config_changed) = {
-            let mut live = live_arc.lock();
-            let before =
-                self.build_session_config_event(&live.id, &cfg, Some(&live.config_overrides));
-            let prior_overrides = live.config_overrides.clone();
-            merge_session_config_overrides(&mut live.config_overrides, patch);
-            live.updated_at =
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let evt = self.build_session_config_event(&live.id, &cfg, Some(&live.config_overrides));
-            // Only root sessions rebuild their prompt every turn; a child keeps its saved prompt,
-            // so a change to a key TS refreshed `state.system` on re-renders the child's profile
-            // section into it (keeping its role/profile prompt and `systemPromptSuffix`) and it
-            // is persisted below, surviving later turns and restarts.
-            let refreshed_child_prompt = (refreshes_prompt
-                && live.session_kind != SessionKind::Root
-                && before["config"] != evt["config"])
-                .then(|| {
-                    let mut effective = cfg.clone();
-                    crate::jsonrpc_turn::apply_session_config_overrides(
-                        &mut effective,
-                        &live.config_overrides,
-                    );
-                    let base = cowork_harness::agents::persisted_child_system_prompt(
-                        &self.built_in_dir,
-                        &live.system_prompt,
-                        live.role.as_deref(),
-                        live.profile.as_ref(),
-                    );
-                    live.system_prompt = cowork_harness::agents::with_child_user_profile_section(
-                        &base,
-                        &effective.user_name,
-                        &effective.user_profile,
-                    );
-                    (live.parent_session_id.clone(), live.system_prompt.clone())
+        // `cowork/session/config/set` is allowed while a turn is running, so we do not claim
+        // `SessionBusyClaimGuard` here. Instead, verify `live_arc` is still the active entry
+        // in `self.sessions` (and not deleted) after `persist_project_config_patch` and after
+        // releasing `live_arc.lock()` (preserving `sessions -> live` lock order).
+        let mut attempts = 0usize;
+        let (event, meta_for_backup, refreshed_child_prompt, config_changed) = loop {
+            attempts += 1;
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
+            match self.get_live_thread(thread_id) {
+                Some(current) if Arc::ptr_eq(&current, &live_arc) => {}
+                Some(current) => live_arc = current,
+                None => {
+                    live_arc = self
+                        .try_load_thread(thread_id)?
+                        .ok_or_else(|| format!("Unknown thread: {thread_id}"))?;
+                }
+            }
+            let result = {
+                let mut live = live_arc.lock();
+                let before =
+                    self.build_session_config_event(&live.id, &cfg, Some(&live.config_overrides));
+                let prior_overrides = live.config_overrides.clone();
+                merge_session_config_overrides(&mut live.config_overrides, patch.clone());
+                live.updated_at =
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let evt =
+                    self.build_session_config_event(&live.id, &cfg, Some(&live.config_overrides));
+                // Only root sessions rebuild their prompt every turn; a child keeps its saved prompt,
+                // so a change to a key TS refreshed `state.system` on re-renders the child's profile
+                // section into it (keeping its role/profile prompt and `systemPromptSuffix`) and it
+                // is persisted below, surviving later turns and restarts.
+                let refreshed_child_prompt = (refreshes_prompt
+                    && live.session_kind != SessionKind::Root
+                    && before["config"] != evt["config"])
+                    .then(|| {
+                        let mut effective = cfg.clone();
+                        crate::jsonrpc_turn::apply_session_config_overrides(
+                            &mut effective,
+                            &live.config_overrides,
+                        );
+                        let base = cowork_harness::agents::persisted_child_system_prompt(
+                            &self.built_in_dir,
+                            &live.system_prompt,
+                            live.role.as_deref(),
+                            live.profile.as_ref(),
+                        );
+                        live.system_prompt =
+                            cowork_harness::agents::with_child_user_profile_section(
+                                &base,
+                                &effective.user_name,
+                                &effective.user_profile,
+                            );
+                        (live.parent_session_id.clone(), live.system_prompt.clone())
+                    });
+                let meta = backups_toggled.map(|enabled| {
+                    (
+                        enabled,
+                        live.id.clone(),
+                        live.title.clone(),
+                        live.provider.as_str().to_owned(),
+                        live.model.clone(),
+                    )
                 });
-            let meta = backups_toggled.map(|enabled| {
-                (
-                    enabled,
-                    live.id.clone(),
-                    live.title.clone(),
-                    live.provider.as_str().to_owned(),
-                    live.model.clone(),
-                )
-            });
-            let config_changed = self.build_session_config_event(
-                &live.id,
-                &cfg_before,
-                Some(&prior_overrides),
-            )["config"]
-                != evt["config"];
-            (evt, meta, refreshed_child_prompt, config_changed)
+                let config_changed =
+                    self.build_session_config_event(&live.id, &cfg_before, Some(&prior_overrides))
+                        ["config"]
+                        != evt["config"];
+                (evt, meta, refreshed_child_prompt, config_changed)
+            };
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
+            if self
+                .get_live_thread(thread_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &live_arc))
+            {
+                break result;
+            }
+            if attempts >= 4 {
+                return Err(
+                    "Thread was evicted while updating session config; please retry.".to_owned(),
+                );
+            }
         };
+        if self.is_session_deleted(thread_id) {
+            return Err(format!("Unknown thread: {thread_id}"));
+        }
         // The parent's hydrated controller runs the child's executor turns and persists the
         // child with its own copy of the prompt; update it before persisting so neither path
         // writes back the stale one.
@@ -4064,9 +4177,15 @@ impl ServerRuntimeState {
         {
             ctrl.set_child_system_prompt(thread_id, &prompt);
         }
+        if self.is_session_deleted(thread_id) {
+            return Err(format!("Unknown thread: {thread_id}"));
+        }
         self.persist_live_session(&live_arc, "session_config")
             .await
             .map_err(|e| e.to_string())?;
+        if self.is_session_deleted(thread_id) {
+            return Err(format!("Unknown thread: {thread_id}"));
+        }
         self.refresh_agent_control_config(thread_id);
         // `SessionMetadataManager.applyPreparedConfigUpdate` emitted `session_config`
         // (`cowork/session/config`) to the thread's subscribers once an accepted change was
@@ -4075,6 +4194,9 @@ impl ServerRuntimeState {
             self.broadcast_session_event(thread_id, "cowork/session/config", &event);
         }
         if let Some((enabled, id, title, provider, model)) = meta_for_backup {
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
             // The initial snapshot may copy a large workspace. Keep filesystem work
             // off the RPC executor while preserving event ordering for this update.
             let manager = Arc::clone(&self.backup_manager);
@@ -4089,6 +4211,9 @@ impl ServerRuntimeState {
             })
             .await
             .map_err(|e| format!("Failed to read session backup state: {e}"))?;
+            if self.is_session_deleted(thread_id) {
+                return Err(format!("Unknown thread: {thread_id}"));
+            }
             self.emit_session_backup_state(thread_id, None, "requested", &state);
         }
         Ok(event)
@@ -7223,6 +7348,206 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn set_session_title_and_config_handle_eviction_and_deletion() {
+        async fn wait_for_lock_waiter(lock: &Arc<tokio::sync::Mutex<()>>) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Arc::strong_count(lock) < 3 {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for task to reach session_persist_locks"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        let (_tmp, ws, runtime) = make_test_runtime().await;
+
+        // 1. `set_session_title` reloads the active `Arc` if evicted during `refresh_idle_root`.
+        let (thread_evict, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-evict")
+            .await
+            .unwrap();
+        let tid_evict = thread_evict.id;
+        runtime.unsubscribe("conn-evict", &tid_evict);
+        let old_arc = runtime.get_live_thread(&tid_evict).unwrap();
+        let persist_lock = Arc::clone(
+            runtime
+                .session_persist_locks
+                .entry(tid_evict.clone())
+                .or_default()
+                .value(),
+        );
+        let hold = persist_lock.lock().await;
+        let rt_title = Arc::clone(&runtime);
+        let tid_clone = tid_evict.clone();
+        let title_task =
+            tokio::spawn(
+                async move { rt_title.set_session_title(&tid_clone, "After Evict").await },
+            );
+        wait_for_lock_waiter(&persist_lock).await;
+        assert_eq!(runtime.evict_idle_sessions(Duration::ZERO), 1);
+        let fresh_arc = runtime.load_thread(&tid_evict).unwrap();
+        assert!(!Arc::ptr_eq(&old_arc, &fresh_arc));
+        drop(hold);
+        let evt = tokio::time::timeout(Duration::from_secs(2), title_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(evt["title"], "After Evict");
+        assert_eq!(fresh_arc.lock().title, "After Evict");
+        assert_ne!(old_arc.lock().title, "After Evict");
+
+        // 2. `set_session_title` aborts without broadcasting if deleted during `refresh_idle_root`.
+        let (tx_del, mut rx_del) = mpsc::channel(8);
+        let _cancel_del = runtime.register_ws_sink("conn-del", tx_del);
+        let (thread_del, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-del")
+            .await
+            .unwrap();
+        let tid_del = thread_del.id;
+        while rx_del.try_recv().is_ok() {}
+        let persist_lock_del = Arc::clone(
+            runtime
+                .session_persist_locks
+                .entry(tid_del.clone())
+                .or_default()
+                .value(),
+        );
+        let hold_del = persist_lock_del.lock().await;
+        let rt_del = Arc::clone(&runtime);
+        let tid_del_clone = tid_del.clone();
+        let del_task = tokio::spawn(async move {
+            rt_del
+                .set_session_title(&tid_del_clone, "Should Fail")
+                .await
+        });
+        wait_for_lock_waiter(&persist_lock_del).await;
+        runtime.deleted_sessions.write().insert(tid_del);
+        drop(hold_del);
+        let err = tokio::time::timeout(Duration::from_secs(2), del_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("Unknown thread"), "{err}");
+        assert!(rx_del.try_recv().is_err());
+
+        // 3. `set_session_config` rejects already-tombstoned threads before touching backups/DB.
+        let (thread_cfg_del, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-cfg-del")
+            .await
+            .unwrap();
+        let tid_cfg_del = thread_cfg_del.id;
+        runtime.deleted_sessions.write().insert(tid_cfg_del.clone());
+        let mut backup_patch = Map::new();
+        backup_patch.insert("backupsEnabled".to_owned(), json!(true));
+        let err = runtime
+            .set_session_config(&tid_cfg_del, backup_patch)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Unknown thread"), "{err}");
+
+        // 4. `set_session_config` remains allowed while busy and aborts without broadcasting if
+        // deleted while persisting.
+        let (tx_cfg, mut rx_cfg) = mpsc::channel(8);
+        let _cancel_cfg = runtime.register_ws_sink("conn-cfg", tx_cfg);
+        let (thread_cfg, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-cfg")
+            .await
+            .unwrap();
+        let tid_cfg = thread_cfg.id;
+        let live_cfg = runtime.get_live_thread(&tid_cfg).unwrap();
+        live_cfg.lock().busy = true;
+        let mut busy_patch = Map::new();
+        busy_patch.insert("maxSteps".to_owned(), json!(12));
+        let ok_evt = runtime
+            .set_session_config(&tid_cfg, busy_patch)
+            .await
+            .expect("set_session_config must remain allowed mid-turn");
+        assert_eq!(ok_evt["config"]["maxSteps"], 12);
+        live_cfg.lock().busy = false;
+        while rx_cfg.try_recv().is_ok() {}
+
+        let persist_lock_cfg = Arc::clone(
+            runtime
+                .session_persist_locks
+                .entry(tid_cfg.clone())
+                .or_default()
+                .value(),
+        );
+        let hold_cfg = persist_lock_cfg.lock().await;
+        let rt_cfg = Arc::clone(&runtime);
+        let tid_cfg_clone = tid_cfg.clone();
+        let cfg_task = tokio::spawn(async move {
+            let mut patch = Map::new();
+            patch.insert("yolo".to_owned(), json!(true));
+            patch.insert("backupsEnabled".to_owned(), json!(true));
+            rt_cfg.set_session_config(&tid_cfg_clone, patch).await
+        });
+        wait_for_lock_waiter(&persist_lock_cfg).await;
+        runtime.deleted_sessions.write().insert(tid_cfg);
+        drop(hold_cfg);
+        let err = tokio::time::timeout(Duration::from_secs(2), cfg_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("Unknown thread"), "{err}");
+        assert!(rx_cfg.try_recv().is_err());
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remove_connection_prevents_send_queue_resurrection_until_reregistered() {
+        let (_tmp, _ws, runtime) = make_test_runtime().await;
+        let (tx1, _rx1) = mpsc::channel(1);
+        let (tx2, _rx2) = mpsc::channel(1);
+        tx1.try_send("fill".to_owned()).unwrap();
+        tx2.try_send("fill".to_owned()).unwrap();
+        let _c1 = runtime.register_ws_sink("c1", tx1);
+        let _c2 = runtime.register_ws_sink("c2", tx2);
+
+        runtime.remove_connection("c1");
+        assert!(runtime.is_connection_closed("c1"));
+        runtime.send_value_to_connection("c1", &json!({ "id": 1, "result": {} }));
+        runtime.broadcast_value_to_connections(
+            &["c1".to_owned(), "c2".to_owned()],
+            &json!({ "id": 2, "result": {} }),
+        );
+        // Simulate a late send that already cloned `tx` before `remove_connection` ran.
+        assert_eq!(
+            runtime
+                .send_queue
+                .send("c1", &json!({ "id": 3, "result": {} }), |_| {
+                    SendSinkOutcome::Backpressured
+                }),
+            SendEnqueueOutcome::Ok
+        );
+        let stats = runtime.send_queue.stats();
+        assert!(!stats.queue_depth_by_connection.contains_key("c1"));
+        assert_eq!(stats.queue_depth_by_connection.get("c2"), Some(&1));
+
+        // Re-registering clears closed and send-queue tombstones so frames queue again.
+        let (tx1_new, _rx1_new) = mpsc::channel(1);
+        tx1_new.try_send("fill".to_owned()).unwrap();
+        let _c1_new = runtime.register_ws_sink("c1", tx1_new);
+        assert!(!runtime.is_connection_closed("c1"));
+        runtime.send_value_to_connection("c1", &json!({ "id": 4, "result": {} }));
+        assert_eq!(
+            runtime
+                .send_queue
+                .stats()
+                .queue_depth_by_connection
+                .get("c1"),
+            Some(&1)
+        );
 
         runtime.shutdown().await;
     }

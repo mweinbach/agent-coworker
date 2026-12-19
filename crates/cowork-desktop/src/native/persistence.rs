@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,6 +34,9 @@ pub const TRANSCRIPTS_DIR_NAME: &str = "transcripts";
 
 const DEFAULT_WORKFLOW_CONCURRENCY_MIN: i64 = 1;
 const DEFAULT_WORKFLOW_CONCURRENCY_MAX: i64 = 16;
+const MAX_TRANSCRIPT_READ_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(unix)]
+const PRIVATE_FILE_MODE: u32 = 0o600;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PersistenceError {
@@ -495,15 +498,8 @@ impl PersistenceService {
     ) -> Result<Vec<TranscriptEvent>, PersistenceError> {
         self.ensure_storage_ready_only()?;
         let file = self.transcript_file_path(thread_id)?;
-        let raw = match fs::read_to_string(&file) {
-            Ok(content) => content,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(source) => {
-                return Err(PersistenceError::Io {
-                    context: "read transcript file",
-                    source,
-                });
-            }
+        let Some(raw) = read_transcript_file_with_limit(&file, MAX_TRANSCRIPT_READ_BYTES)? else {
+            return Ok(Vec::new());
         };
 
         let mut events = Vec::new();
@@ -566,21 +562,43 @@ impl PersistenceService {
             let mut payload = lines.join("\n");
             payload.push('\n');
 
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
+            #[cfg(not(unix))]
+            ensure_not_symlink(&file_path)?;
+
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(PRIVATE_FILE_MODE)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+
+            let mut file = opts
                 .open(&file_path)
                 .map_err(|source| PersistenceError::Io {
                     context: "open transcript file for append",
                     source,
                 })?;
+            let meta = file.metadata().map_err(|source| PersistenceError::Io {
+                context: "read transcript file metadata",
+                source,
+            })?;
+            if !meta.is_file() {
+                return Err(PersistenceError::Validation(
+                    "Transcript path is not a regular file.".to_string(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE));
+            }
             file.write_all(payload.as_bytes())
                 .map_err(|source| PersistenceError::Io {
                     context: "append transcript lines",
                     source,
                 })?;
-            drop(file);
-            cowork_config::harden_private_file_sync(&file_path);
         }
 
         Ok(())
@@ -967,6 +985,79 @@ impl PersistenceService {
 
         Value::Object(obj)
     }
+}
+
+#[cfg(not(unix))]
+fn ensure_not_symlink(path: &Path) -> Result<bool, PersistenceError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(PersistenceError::Validation(
+            "Transcript path must not be a symlink.".to_string(),
+        )),
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(PersistenceError::Io {
+            context: "inspect transcript file",
+            source,
+        }),
+    }
+}
+
+fn read_transcript_file_with_limit(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<String>, PersistenceError> {
+    #[cfg(not(unix))]
+    if !ensure_not_symlink(path)? {
+        return Ok(None);
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(PersistenceError::Io {
+                context: "read transcript file",
+                source,
+            });
+        }
+    };
+
+    let meta = file.metadata().map_err(|source| PersistenceError::Io {
+        context: "read transcript file metadata",
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(PersistenceError::Validation(
+            "Transcript path is not a regular file.".to_string(),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(PersistenceError::Validation(format!(
+            "Transcript file exceeds maximum allowed size ({max_bytes} bytes)."
+        )));
+    }
+
+    let mut raw = String::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_string(&mut raw)
+        .map_err(|source| PersistenceError::Io {
+            context: "read transcript file",
+            source,
+        })?;
+    if raw.len() > max_bytes {
+        return Err(PersistenceError::Validation(format!(
+            "Transcript file exceeds maximum allowed size ({max_bytes} bytes)."
+        )));
+    }
+    Ok(Some(raw))
 }
 
 fn bounded_draft_string(value: Option<&Value>, max_chars: usize) -> String {
@@ -5469,6 +5560,91 @@ mod tests {
         );
         assert!(!dst.join("loop").exists());
         assert!(!dst.join("ext.jsonl").exists());
+    }
+
+    #[test]
+    fn read_transcript_file_enforces_byte_limit() {
+        let tmp = tempdir().unwrap();
+        let missing = tmp.path().join("missing.jsonl");
+        assert_eq!(read_transcript_file_with_limit(&missing, 16).unwrap(), None);
+
+        let path = tmp.path().join("thread.jsonl");
+        let content = "{\"ok\":1234567890}\n";
+        fs::write(&path, content).unwrap();
+        assert_eq!(
+            read_transcript_file_with_limit(&path, content.len())
+                .unwrap()
+                .as_deref(),
+            Some(content)
+        );
+        let err = read_transcript_file_with_limit(&path, content.len() - 1).unwrap_err();
+        assert!(matches!(err, PersistenceError::Validation(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transcript_io_rejects_symlinks_dirs_and_hardens_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempdir().unwrap();
+        let outside = tmp.path().join("outside.jsonl");
+        fs::write(&outside, "secret\n").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let service = PersistenceService::new(tmp.path().join("Cowork"), None, true, None);
+        let dir = service.transcripts_dir();
+        fs::create_dir_all(&dir).unwrap();
+
+        symlink(&outside, dir.join("sym-read.jsonl")).unwrap();
+        symlink(&outside, dir.join("sym-append.jsonl")).unwrap();
+        let dangling_target = tmp.path().join("dangling-target.jsonl");
+        symlink(&dangling_target, dir.join("dangling.jsonl")).unwrap();
+        fs::create_dir_all(dir.join("dir-thread.jsonl")).unwrap();
+
+        let make_event = |thread_id: &str| TranscriptEvent {
+            ts: "2026-01-01T00:00:00.000Z".to_string(),
+            thread_id: thread_id.to_string(),
+            direction: TranscriptDirection::Client,
+            payload: json!({ "text": "hi" }),
+            extra: Map::new(),
+        };
+
+        assert!(service.read_transcript("sym-read").is_err());
+        assert!(service.read_transcript("dangling").is_err());
+        assert!(service.read_transcript("dir-thread").is_err());
+
+        assert!(
+            service
+                .append_transcript_event(make_event("sym-append"))
+                .is_err()
+        );
+        assert!(
+            service
+                .append_transcript_event(make_event("dangling"))
+                .is_err()
+        );
+        assert!(
+            service
+                .append_transcript_event(make_event("dir-thread"))
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret\n");
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(!dangling_target.exists());
+
+        let loose = dir.join("loose.jsonl");
+        fs::write(&loose, "").unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).unwrap();
+        service
+            .append_transcript_event(make_event("loose"))
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     /// Compile-time exhaustive round-trip guard for `DesktopSettings` and `WorkspaceRecord`.

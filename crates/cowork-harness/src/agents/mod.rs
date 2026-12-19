@@ -907,9 +907,24 @@ impl AgentControl {
             Ok(seq) => seq,
             Err(e) => return Err(format!("Failed saving child agent session: {e}")),
         };
-        // Reserve the child thread before registering it in memory or emitting `agentSpawned` so
-        // a direct `turn/start` cannot slip in before the spawned loop begins.
-        let turn_reservation = self.executor.reserve_child_turn(&agent_id)?;
+        // Reserve the child thread AFTER persisting so `ServerRuntimeState::reserve_child_thread`
+        // can hydrate the row via `load_thread` (a missing row would return a no-op reservation),
+        // and BEFORE registering it in memory or emitting `agentSpawned` so a direct `turn/start`
+        // cannot slip in first. If reservation fails, remove the unannounced row so no orphaned
+        // `active`/`running` child stays in SQLite.
+        let turn_reservation = match self.executor.reserve_child_turn(&agent_id) {
+            Ok(res) => res,
+            Err(err) => {
+                if let Err(cleanup_err) = self.cfg.session_db.delete_session(&agent_id).await {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        error = %cleanup_err,
+                        "Failed cleaning up orphaned child agent session after reservation error"
+                    );
+                }
+                return Err(err);
+            }
+        };
 
         let cancel_token = CancellationToken::new();
         let loop_finished = CancellationToken::new();
@@ -2559,5 +2574,27 @@ mod tests {
         assert_eq!(after.messages, before.messages);
         assert_eq!(after.execution_state, before.execution_state);
         assert_eq!(after.cost_tracker, before.cost_tracker);
+
+        // When `reserve_child_turn` fails during `spawn`, the newly persisted row must be removed.
+        let parent_id = control.cfg.parent_session_id.clone();
+        let before_count = db.list_agent_sessions(&parent_id).unwrap().len();
+        let err = control
+            .spawn(
+                AgentSpawnRequest {
+                    message: "should-fail".to_owned(),
+                    ..Default::default()
+                },
+                &[],
+                &[],
+                None,
+            )
+            .await
+            .expect_err("spawn must fail when reserve_child_turn returns Err");
+        assert!(err.contains("already running"), "{err}");
+        assert_eq!(
+            db.list_agent_sessions(&parent_id).unwrap().len(),
+            before_count
+        );
+        assert_eq!(control.state.lock().active_or_reserved_count(), 0);
     }
 }

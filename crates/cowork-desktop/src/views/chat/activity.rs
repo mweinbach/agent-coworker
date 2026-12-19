@@ -961,17 +961,9 @@ fn ensure_tool_diff_state_loaded(s: &mut AppState, thread_id: &str, tool_id: &st
             next_state.set_mode(mode);
         }
         s.chat_ui
-            .tool_diff_states
-            .insert(tool_id.to_string(), next_state);
-        s.chat_ui.tool_diff_meta.insert(tool_id.to_string(), meta);
-        s.chat_ui
-            .tool_diff_fingerprints
-            .insert(tool_id.to_string(), fp);
-        s.chat_ui.bump_tool_diff_rev(tool_id);
-    } else if s.chat_ui.tool_diff_states.remove(tool_id).is_some() {
-        s.chat_ui.tool_diff_meta.remove(tool_id);
-        s.chat_ui.tool_diff_fingerprints.remove(tool_id);
-        s.chat_ui.bump_tool_diff_rev(tool_id);
+            .insert_tool_diff_state(tool_id, next_state, meta, fp);
+    } else {
+        s.chat_ui.remove_tool_diff_state(tool_id);
     }
 }
 
@@ -1112,14 +1104,12 @@ fn build_diff_section_preview(
                             if let Some(mode) = prev_mode {
                                 next_state.set_mode(mode);
                             }
-                            s.chat_ui
-                                .tool_diff_states
-                                .insert(init_id.clone(), next_state);
-                            s.chat_ui.tool_diff_meta.insert(init_id.clone(), meta);
-                            s.chat_ui
-                                .tool_diff_fingerprints
-                                .insert(init_id.clone(), fingerprint);
-                            s.chat_ui.bump_tool_diff_rev(&init_id);
+                            s.chat_ui.insert_tool_diff_state(
+                                &init_id,
+                                next_state,
+                                meta,
+                                fingerprint,
+                            );
                         })
                         .build(k)
                         .key(format!("diff-open:{tool_id}")),

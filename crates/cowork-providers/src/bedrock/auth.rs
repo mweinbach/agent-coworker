@@ -1113,15 +1113,11 @@ async fn fetch_container_credentials(
                 continue;
             }
         };
+        const CONTAINER_MAX_BODY_BYTES: usize = 256 * 1024;
         let status = response.status();
-        let body = match response.text().await {
-            Ok(body) => body,
-            Err(err) => {
-                last_error = error_chain(&err);
-                continue;
-            }
-        };
         if !status.is_success() {
+            let body =
+                crate::sse::read_body_capped(response, crate::sse::MAX_ERROR_BODY_BYTES).await;
             let snippet: String = body.trim().chars().take(200).collect();
             last_error = format!("HTTP {status}: {snippet}");
             if status.is_server_error() || status.as_u16() == 429 {
@@ -1129,7 +1125,17 @@ async fn fetch_container_credentials(
             }
             return Err(last_error);
         }
-        return parse_container_credentials(&body);
+        let body_bytes =
+            match crate::sse::read_body_limited(response, CONTAINER_MAX_BODY_BYTES).await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    last_error = err;
+                    continue;
+                }
+            };
+        let body = std::str::from_utf8(&body_bytes)
+            .map_err(|err| format!("credentials endpoint returned invalid UTF-8: {err}"))?;
+        return parse_container_credentials(body);
     }
     Err(last_error)
 }

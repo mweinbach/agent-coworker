@@ -1,10 +1,13 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cowork_config::{
     get_ai_coworker_paths, host_platform, is_inside, path_has_link_component, resolve_home_dir,
     user_memory_db_path,
 };
+use cowork_mcp::PluginScope;
 use cowork_protocol::JsonRpcLiteClientMessage;
+use cowork_tools::SkillScope;
+use cowork_tools::memory::CHATS_FOLDER;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -96,6 +99,9 @@ const USER_GLOBAL_SESSION_CONFIG_KEYS: &[&str] = &[
     "skillImprovementExcludedSkills",
 ];
 
+const GLOBAL_MEMORY_FOLDER: &str = "_global";
+const SKILL_CHECK_UPDATE_DESTINATIONS: &[&str] = &[".cowork/skills", ".agents/skills"];
+
 /// Use the desktop HTTP validation rules while preserving the mobile endpoint's
 /// established diagnostic strings for malformed messages.
 pub fn parse_http_jsonrpc_payload(raw: &Value) -> Result<JsonRpcLiteClientMessage, &'static str> {
@@ -151,15 +157,21 @@ pub fn get_required_h3_permissions(message: &JsonRpcLiteClientMessage) -> Vec<Mo
     }
 
     // Persisted session state. Reading a thread's harness context exposes conversation state;
-    // deleting a session (which also stops its running turn), renaming it, or replacing its
-    // harness context changes persisted thread state, like `thread/pinned/set`. None of these may
-    // fall through to the `workspaceSettings` default.
+    // deleting a session (which also stops its running turn), renaming it, replacing its harness
+    // context, changing its model or usage budget, or uploading a file changes persisted thread or
+    // workspace state, like `thread/pinned/set`. None of these may fall through to the
+    // `workspaceSettings` default.
     if method == "cowork/session/harnessContext/get" {
         return vec![MobilePermissionKey::Conversations];
     }
     if matches!(
         method,
-        "cowork/session/delete" | "cowork/session/title/set" | "cowork/session/harnessContext/set"
+        "cowork/session/delete"
+            | "cowork/session/title/set"
+            | "cowork/session/harnessContext/set"
+            | "cowork/session/model/set"
+            | "cowork/session/usageBudget/set"
+            | "cowork/session/file/upload"
     ) {
         return vec![
             MobilePermissionKey::Conversations,
@@ -524,15 +536,17 @@ pub fn get_h3_request_denial(
             .is_some_and(|s| s.trim() == "workspace")
     };
 
-    // Plugin installs require `targetScope`; update/enable/disable/delete take an optional
-    // `scope` and, when it is omitted, act on the first installed plugin with that id in any
-    // scope, which may be a user plugin. Only an explicit workspace scope is accepted.
+    // Plugin installs require `targetScope`; update/checkUpdate/enable/disable/delete take an
+    // optional `scope` and, when it is omitted, act on the first installed plugin with that id in
+    // any scope, which may be a user plugin. Only an explicit workspace scope is accepted.
     let cwd = param("cwd").and_then(Value::as_str);
     let plugin_mutation: Option<(&str, &[&str])> = match method {
         "cowork/plugins/install" | "cowork/import/plugin" => {
             Some(("targetScope", &[".cowork/plugins"]))
         }
-        "cowork/plugins/update" => Some(("scope", &[".cowork/plugins"])),
+        "cowork/plugins/update" | "cowork/plugins/checkUpdate" => {
+            Some(("scope", &[".cowork/plugins"]))
+        }
         "cowork/plugins/enable" | "cowork/plugins/disable" => {
             Some(("scope", &[".cowork/plugins.json"]))
         }
@@ -565,6 +579,23 @@ pub fn get_h3_request_denial(
             return Some(H3RequestDenial::UserSkillConfigMutation);
         }
         return local_extension_source_denial(method, params);
+    }
+
+    // `cowork/skills/installation/checkUpdate` accepts only `cwd` and `installationId` (no
+    // `scope`). Reject missing/non-workspace ids and disallowed workspace skill roots here;
+    // `get_h3_local_source_denial` resolves the installation against `runtime` to confirm it is
+    // project/workspace-scoped.
+    if method == "cowork/skills/installation/checkUpdate" {
+        let installation_id = param("installationId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let non_workspace_id = installation_id
+            .is_some_and(|id| id.starts_with("built-in:") || id.starts_with("plugin:user:"));
+        return (installation_id.is_none()
+            || non_workspace_id
+            || !workspace_targets_allowed(cwd, SKILL_CHECK_UPDATE_DESTINATIONS))
+        .then_some(H3RequestDenial::UserSkillConfigMutation);
     }
 
     if let Some(denial) = local_extension_source_denial(method, params) {
@@ -636,6 +667,29 @@ pub fn get_h3_request_denial(
         return (!is_workspace(param("scope"))
             || !workspace_targets_allowed(cwd, &[".cowork/memory.sqlite"]))
         .then_some(H3RequestDenial::UserMemoryMutation);
+    }
+
+    // Advanced memory entries live under `<cowork_home>/memories/<folder>` rather than under
+    // `<cwd>/.cowork/memory.sqlite`. Non-folder mutations take no `scope` and target `cwd`'s own
+    // folder; explicit `folder/*` mutations can name `_global`, `(chats)`, or another workspace's
+    // folder. Verify `cwd` is an authorized workspace and immediately reject omitted or shared
+    // folders here; `get_h3_local_source_denial` checks the exact `workspace_folder_key()` against
+    // `runtime` (and rejects `cwd` values that resolve to a shared folder such as `(chats)`).
+    if matches!(
+        method,
+        "cowork/memory/advanced/upsert" | "cowork/memory/advanced/delete"
+    ) {
+        return (!workspace_targets_allowed(cwd, &[]))
+            .then_some(H3RequestDenial::UserMemoryMutation);
+    }
+    if is_advanced_memory_folder_mutation(method) {
+        let folder = param("folder")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|f| !f.is_empty());
+        let shared = folder.is_some_and(is_shared_advanced_memory_folder);
+        return (folder.is_none() || shared || !workspace_targets_allowed(cwd, &[]))
+            .then_some(H3RequestDenial::UserMemoryMutation);
     }
 
     let (workspace_scope, destinations): (bool, &[&str]) = match method {
@@ -734,9 +788,27 @@ fn is_remote_extension_source_input(raw: &str) -> bool {
         && segments.all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
-/// Catches `sourceInput` values (such as `owner/repo` shorthand) that look remote syntactically
-/// but resolve to an existing path inside `cwd`, since `remote_source::parse_extension_source`
-/// checks `cwd.join(trimmed).exists()` before URL or GitHub shorthand parsing.
+fn is_advanced_memory_folder_mutation(method: &str) -> bool {
+    matches!(
+        method,
+        "cowork/memory/advanced/folder/upsert"
+            | "cowork/memory/advanced/folder/delete"
+            | "cowork/memory/advanced/folder/generate"
+    )
+}
+
+fn is_shared_advanced_memory_folder(folder: &str) -> bool {
+    folder.eq_ignore_ascii_case(GLOBAL_MEMORY_FOLDER) || folder.eq_ignore_ascii_case(CHATS_FOLDER)
+}
+
+/// Checks H3 request refusals that require `runtime` state:
+/// - `cowork/memory/advanced/{upsert,delete}` and `cowork/memory/advanced/folder/{upsert,delete,generate}`
+///   must stay within `cwd`'s own non-shared `workspace_folder_key()`.
+/// - `cowork/skills/installation/checkUpdate` takes only `installationId`, so it must resolve to a
+///   project/workspace-scoped skill inside `cwd`.
+/// - `sourceInput` values (such as `owner/repo` shorthand) that look remote syntactically but
+///   resolve to an existing path inside `cwd`, since `remote_source::parse_extension_source` checks
+///   `cwd.join(trimmed).exists()` before URL or GitHub shorthand parsing.
 pub(super) fn get_h3_local_source_denial(
     runtime: &ServerRuntimeState,
     message: &JsonRpcLiteClientMessage,
@@ -746,6 +818,71 @@ pub(super) fn get_h3_local_source_denial(
         JsonRpcLiteClientMessage::Request(r) => (r.method.as_str(), r.params.as_ref()),
         JsonRpcLiteClientMessage::Notification(n) => (n.method.as_str(), n.params.as_ref()),
     };
+    if matches!(
+        method,
+        "cowork/memory/advanced/upsert" | "cowork/memory/advanced/delete"
+    ) || is_advanced_memory_folder_mutation(method)
+    {
+        let raw_cwd = params.and_then(|p| p.get("cwd")).and_then(Value::as_str);
+        let Ok(cwd) = runtime.resolve_workspace_path(raw_cwd, method) else {
+            return Some(H3RequestDenial::UserMemoryMutation);
+        };
+        if !runtime.is_create_thread_workspace(&cwd) {
+            return Some(H3RequestDenial::UserMemoryMutation);
+        }
+        let expected_folder = runtime
+            .advanced_memory_store_for_workspace(&cwd)
+            .workspace_folder_key();
+        if is_shared_advanced_memory_folder(&expected_folder) {
+            return Some(H3RequestDenial::UserMemoryMutation);
+        }
+        if is_advanced_memory_folder_mutation(method) {
+            let folder = params
+                .and_then(|p| p.get("folder"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|f| !f.is_empty());
+            if folder != Some(expected_folder.as_str()) {
+                return Some(H3RequestDenial::UserMemoryMutation);
+            }
+        }
+        return None;
+    }
+    if method == "cowork/skills/installation/checkUpdate" {
+        let Some(installation_id) = params
+            .and_then(|p| p.get("installationId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return Some(H3RequestDenial::UserSkillConfigMutation);
+        };
+        let raw_cwd = params.and_then(|p| p.get("cwd")).and_then(Value::as_str);
+        if !workspace_targets_allowed(runtime, raw_cwd, SKILL_CHECK_UPDATE_DESTINATIONS) {
+            return Some(H3RequestDenial::UserSkillConfigMutation);
+        }
+        let Ok(cwd) = runtime.resolve_workspace_path(raw_cwd, method) else {
+            return Some(H3RequestDenial::UserSkillConfigMutation);
+        };
+        let Ok(cfg) = runtime.load_workspace_config(&cwd) else {
+            return Some(H3RequestDenial::UserSkillConfigMutation);
+        };
+        let entry = runtime
+            .extension_manager()
+            .collect_skill_installations(&cfg)
+            .into_iter()
+            .find(|i| i.installation_id == installation_id);
+        let is_workspace_skill = entry.is_some_and(|e| {
+            let root = Path::new(&e.root_dir);
+            e.scope == SkillScope::Project.as_str()
+                && e.plugin
+                    .as_ref()
+                    .is_none_or(|p| p.scope == PluginScope::Workspace.as_str())
+                && is_inside(&cwd, root)
+                && !path_has_link_component(root)
+        });
+        return (!is_workspace_skill).then_some(H3RequestDenial::UserSkillConfigMutation);
+    }
     if !matches!(
         method,
         "cowork/plugins/install"
@@ -1048,6 +1185,9 @@ mod tests {
             "cowork/session/delete",
             "cowork/session/title/set",
             "cowork/session/harnessContext/set",
+            "cowork/session/model/set",
+            "cowork/session/usageBudget/set",
+            "cowork/session/file/upload",
         ] {
             assert_eq!(required(method), vec![Conversations, Turns], "{method}");
         }
@@ -1238,6 +1378,7 @@ mod tests {
             ("cowork/plugins/install", "targetScope"),
             ("cowork/import/plugin", "targetScope"),
             ("cowork/plugins/update", "scope"),
+            ("cowork/plugins/checkUpdate", "scope"),
             ("cowork/plugins/enable", "scope"),
             ("cowork/plugins/disable", "scope"),
             ("cowork/plugins/delete", "scope"),
@@ -1629,6 +1770,320 @@ mod tests {
                 )),
                 Some(user_denial),
                 "{method} user"
+            );
+        }
+    }
+
+    #[test]
+    fn advanced_memory_mutations_enforce_workspace_scope_and_deny_shared_folders() {
+        let denied = Some(H3RequestDenial::UserMemoryMutation);
+        for method in [
+            "cowork/memory/advanced/upsert",
+            "cowork/memory/advanced/delete",
+        ] {
+            let msg = request(method, json!({}));
+            assert_eq!(scope_denial(&msg), None, "{method}");
+            assert_eq!(
+                get_h3_request_denial(&msg, |_, _| false),
+                denied,
+                "{method}"
+            );
+        }
+        for method in [
+            "cowork/memory/advanced/folder/upsert",
+            "cowork/memory/advanced/folder/delete",
+            "cowork/memory/advanced/folder/generate",
+        ] {
+            let workspace_folder = request(method, json!({ "folder": "ws-1234567890ab" }));
+            assert_eq!(scope_denial(&workspace_folder), None, "{method}");
+            assert_eq!(
+                get_h3_request_denial(&workspace_folder, |_, _| false),
+                denied,
+                "{method}"
+            );
+            for params in [
+                json!({ "folder": "_global" }),
+                json!({ "folder": " _global " }),
+                json!({ "folder": "_GLOBAL" }),
+                json!({ "folder": "(chats)" }),
+                json!({ "folder": " (chats) " }),
+                json!({ "folder": "(CHATS)" }),
+                json!({ "folder": "" }),
+                json!({ "folder": "   " }),
+                json!({ "folder": null }),
+                json!({ "folder": 1 }),
+                json!({}),
+            ] {
+                assert_eq!(
+                    scope_denial(&request(method, params.clone())),
+                    denied,
+                    "{method} {params}"
+                );
+            }
+        }
+        for method in [
+            "cowork/memory/advanced/list",
+            "cowork/memory/advanced/folder/list",
+        ] {
+            assert_eq!(
+                scope_denial(&request(method, json!({ "folder": "_global" }))),
+                None,
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_update_request_denials_require_workspace_targets_and_valid_skill_ids() {
+        let mut seen_destinations: Vec<String> = Vec::new();
+        let plugin_msg = request(
+            "cowork/plugins/checkUpdate",
+            json!({ "pluginId": "p", "scope": "workspace" }),
+        );
+        assert_eq!(
+            get_h3_request_denial(&plugin_msg, |_, dests| {
+                seen_destinations = dests.iter().map(|d| (*d).to_owned()).collect();
+                false
+            }),
+            Some(H3RequestDenial::UserPluginConfigMutation)
+        );
+        assert_eq!(seen_destinations, vec![".cowork/plugins"]);
+
+        let skill_denied = Some(H3RequestDenial::UserSkillConfigMutation);
+        let valid_skill = request(
+            "cowork/skills/installation/checkUpdate",
+            json!({ "installationId": "uuid-1" }),
+        );
+        assert_eq!(scope_denial(&valid_skill), None);
+        assert_eq!(
+            get_h3_request_denial(&valid_skill, |_, _| false),
+            skill_denied
+        );
+        for params in [
+            json!({}),
+            json!({ "installationId": null }),
+            json!({ "installationId": "" }),
+            json!({ "installationId": "   " }),
+            json!({ "installationId": 1 }),
+            json!({ "installationId": "built-in:memories" }),
+            json!({ "installationId": "plugin:user:p:s" }),
+        ] {
+            assert_eq!(
+                scope_denial(&request(
+                    "cowork/skills/installation/checkUpdate",
+                    params.clone()
+                )),
+                skill_denied,
+                "{params}"
+            );
+        }
+    }
+
+    async fn test_runtime(root: &Path) -> (std::sync::Arc<ServerRuntimeState>, PathBuf, PathBuf) {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use cowork_config::canonicalize_sync;
+        use cowork_storage::{SessionDb, SessionDbOptions, ThreadJournal};
+
+        let workspace = root.join("workspace");
+        let home = root.join("home");
+        let builtin = root.join("builtin");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&builtin).unwrap();
+        let workspace = canonicalize_sync(&workspace);
+        let home = canonicalize_sync(&home);
+        let builtin = canonicalize_sync(&builtin);
+        let home_str = home.to_string_lossy().into_owned();
+        let mut env = HashMap::new();
+        env.insert("HOME".to_owned(), home_str.clone());
+        env.insert("USERPROFILE".to_owned(), home_str.clone());
+        env.insert("COWORK_HOME_OVERRIDE".to_owned(), home_str);
+
+        let session_db = Arc::new(
+            SessionDb::open(SessionDbOptions {
+                root_dir: root.to_path_buf(),
+                db_path: Some(root.join("sessions.db")),
+                sessions_dir: root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .expect("open session db"),
+        );
+        let journal = Arc::new(ThreadJournal::new(Arc::clone(&session_db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            workspace.clone(),
+            home.clone(),
+            builtin,
+            env,
+            false,
+            session_db,
+            journal,
+            None,
+            None,
+            None,
+            false,
+            16,
+        ));
+        (runtime, workspace, home)
+    }
+
+    #[tokio::test]
+    async fn advanced_memory_runtime_denial_requires_own_non_shared_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (runtime, workspace, home) = test_runtime(tmp.path()).await;
+        let cwd = workspace.to_string_lossy().into_owned();
+        let own_folder = runtime
+            .advanced_memory_store_for_workspace(&workspace)
+            .workspace_folder_key();
+        let denied = Some(H3RequestDenial::UserMemoryMutation);
+
+        for method in [
+            "cowork/memory/advanced/upsert",
+            "cowork/memory/advanced/delete",
+        ] {
+            assert_eq!(
+                get_h3_local_source_denial(&runtime, &request(method, json!({ "cwd": cwd }))),
+                None,
+                "{method}"
+            );
+            assert_eq!(
+                get_h3_local_source_denial(&runtime, &request(method, json!({}))),
+                None,
+                "{method} default cwd"
+            );
+        }
+
+        for method in [
+            "cowork/memory/advanced/folder/upsert",
+            "cowork/memory/advanced/folder/delete",
+            "cowork/memory/advanced/folder/generate",
+        ] {
+            assert_eq!(
+                get_h3_local_source_denial(
+                    &runtime,
+                    &request(method, json!({ "cwd": cwd, "folder": own_folder }))
+                ),
+                None,
+                "{method} own folder"
+            );
+            assert_eq!(
+                get_h3_local_source_denial(
+                    &runtime,
+                    &request(
+                        method,
+                        json!({ "cwd": cwd, "folder": format!(" {own_folder} ") })
+                    )
+                ),
+                None,
+                "{method} trimmed own folder"
+            );
+            for params in [
+                json!({ "cwd": cwd, "folder": "other-0123456789ab" }),
+                json!({ "cwd": cwd, "folder": "_global" }),
+                json!({ "cwd": cwd, "folder": "(chats)" }),
+                json!({ "cwd": cwd }),
+            ] {
+                assert_eq!(
+                    get_h3_local_source_denial(&runtime, &request(method, params.clone())),
+                    denied,
+                    "{method} {params}"
+                );
+            }
+        }
+
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside = cowork_config::canonicalize_sync(&outside)
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            get_h3_local_source_denial(
+                &runtime,
+                &request("cowork/memory/advanced/upsert", json!({ "cwd": outside }))
+            ),
+            denied
+        );
+
+        let chat_dir = cowork_config::get_one_off_chats_root(&home).join("chat-1");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        let chat_cwd = cowork_config::canonicalize_sync(&chat_dir)
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            get_h3_local_source_denial(
+                &runtime,
+                &request("cowork/memory/advanced/upsert", json!({ "cwd": chat_cwd }))
+            ),
+            denied
+        );
+        assert_eq!(
+            get_h3_local_source_denial(
+                &runtime,
+                &request(
+                    "cowork/memory/advanced/folder/upsert",
+                    json!({ "cwd": chat_cwd, "folder": "(chats)" })
+                )
+            ),
+            denied
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_check_update_runtime_denial_allows_only_workspace_installations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (runtime, workspace, home) = test_runtime(tmp.path()).await;
+        let cwd = workspace.to_string_lossy().into_owned();
+        let write_skill = |dir: &Path, name: &str, id: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: test\n---\nBody\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(".cowork-skill.json"),
+                json!({
+                    "version": 1,
+                    "installationId": id,
+                    "installedAt": "2026-01-01T00:00:00Z",
+                    "updatedAt": "2026-01-01T00:00:00Z"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_skill(
+            &workspace.join(".cowork/skills/proj-skill"),
+            "proj-skill",
+            "proj-skill-1",
+        );
+        write_skill(
+            &home.join(".cowork/skills/global-skill"),
+            "global-skill",
+            "global-skill-1",
+        );
+
+        let method = "cowork/skills/installation/checkUpdate";
+        assert_eq!(
+            get_h3_local_source_denial(
+                &runtime,
+                &request(
+                    method,
+                    json!({ "cwd": cwd, "installationId": "proj-skill-1" })
+                )
+            ),
+            None
+        );
+        for id in ["global-skill-1", "unknown-skill-id"] {
+            assert_eq!(
+                get_h3_local_source_denial(
+                    &runtime,
+                    &request(method, json!({ "cwd": cwd, "installationId": id }))
+                ),
+                Some(H3RequestDenial::UserSkillConfigMutation),
+                "{id}"
             );
         }
     }

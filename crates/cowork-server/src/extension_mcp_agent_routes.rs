@@ -1523,7 +1523,7 @@ impl ServerRuntimeState {
                     "cowork/plugins/update" => {
                         let plugin_id = req_str(method, &params_obj, "pluginId")?;
                         let scope = opt_plugin_scope(method, &params_obj)?;
-                        invalidate_all_mcp = scope.as_deref() == Some("user");
+                        invalidate_all_mcp = plugin_mutation_invalidates_all_mcp(scope.as_deref());
                         ext.update_plugin(&cfg, &plugin_id, scope.as_deref())
                             .await
                             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
@@ -1531,21 +1531,21 @@ impl ServerRuntimeState {
                     "cowork/plugins/enable" => {
                         let plugin_id = req_str(method, &params_obj, "pluginId")?;
                         let scope = opt_plugin_scope(method, &params_obj)?;
-                        invalidate_all_mcp = scope.as_deref() == Some("user");
+                        invalidate_all_mcp = plugin_mutation_invalidates_all_mcp(scope.as_deref());
                         ext.set_plugin_enabled(&cfg, &plugin_id, scope.as_deref(), true)
                             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
                     }
                     "cowork/plugins/disable" => {
                         let plugin_id = req_str(method, &params_obj, "pluginId")?;
                         let scope = opt_plugin_scope(method, &params_obj)?;
-                        invalidate_all_mcp = scope.as_deref() == Some("user");
+                        invalidate_all_mcp = plugin_mutation_invalidates_all_mcp(scope.as_deref());
                         ext.set_plugin_enabled(&cfg, &plugin_id, scope.as_deref(), false)
                             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
                     }
                     _ => {
                         let plugin_id = req_str(method, &params_obj, "pluginId")?;
                         let scope = opt_plugin_scope(method, &params_obj)?;
-                        invalidate_all_mcp = scope.as_deref() == Some("user");
+                        invalidate_all_mcp = plugin_mutation_invalidates_all_mcp(scope.as_deref());
                         ext.delete_plugin(&cfg, &plugin_id, scope.as_deref())
                             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
                     }
@@ -2782,6 +2782,11 @@ fn req_str_untrimmed(
         })
 }
 
+fn plugin_mutation_invalidates_all_mcp(scope: Option<&str>) -> bool {
+    // Omitted scope may target a user-scoped plugin, so invalidate every workspace cache.
+    scope != Some("workspace")
+}
+
 fn opt_plugin_scope(
     method: &str,
     map: &Map<String, Value>,
@@ -2949,5 +2954,12 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn plugin_mutation_invalidates_all_mcp_unless_workspace_scoped() {
+        assert!(plugin_mutation_invalidates_all_mcp(Some("user")));
+        assert!(plugin_mutation_invalidates_all_mcp(None));
+        assert!(!plugin_mutation_invalidates_all_mcp(Some("workspace")));
     }
 }

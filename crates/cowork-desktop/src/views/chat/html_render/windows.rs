@@ -2996,14 +2996,17 @@ unsafe extern "system" fn host_wndproc(
         DM_POINTERHITTEST => {
             if let Some(inner) = lookup_host_view(hwnd)
                 && inner.contain_scroll
-                && let Some(top) = inner.state.borrow().top_hwnd
-                && is_live_hwnd(top)
             {
-                // Hand Precision Touchpad contacts directly to Rune's `IDirectManipulation`
-                // viewport so vertical scrolling is owned natively by Rune everywhere in the feed.
-                unsafe {
-                    sync_top_pointer_to_cursor(top);
-                    return SendMessageW(top, DM_POINTERHITTEST, Some(wparam), Some(lparam));
+                let top = inner.state.borrow().top_hwnd;
+                if let Some(top) = top
+                    && is_live_hwnd(top)
+                {
+                    // Hand Precision Touchpad contacts directly to Rune's `IDirectManipulation`
+                    // viewport so vertical scrolling is owned natively by Rune everywhere in the feed.
+                    unsafe {
+                        sync_top_pointer_to_cursor(top);
+                        return SendMessageW(top, DM_POINTERHITTEST, Some(wparam), Some(lparam));
+                    }
                 }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -3026,7 +3029,8 @@ unsafe extern "system" fn host_wndproc(
                         return LRESULT(0);
                     }
                 }
-                if let Some(top) = inner.state.borrow().top_hwnd
+                let top = inner.state.borrow().top_hwnd;
+                if let Some(top) = top
                     && is_live_hwnd(top)
                 {
                     unsafe {

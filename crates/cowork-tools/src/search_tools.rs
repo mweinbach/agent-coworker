@@ -656,14 +656,19 @@ struct GrepPrinter {
     overflowed: bool,
 }
 
+fn decimal_digits(n: u64) -> usize {
+    if n == 0 { 1 } else { (n.ilog10() as usize) + 1 }
+}
+
 impl GrepPrinter {
     fn push(&mut self, line: &str) -> bool {
-        self.out.push_str(line);
-        self.out.push('\n');
-        if self.out.len() > GREP_MAX_OUTPUT_BYTES {
+        let needed = line.len().saturating_add(1);
+        if needed > GREP_MAX_OUTPUT_BYTES.saturating_sub(self.out.len()) {
             self.overflowed = true;
             return false;
         }
+        self.out.push_str(line);
+        self.out.push('\n');
         true
     }
 }
@@ -684,14 +689,38 @@ impl FileSink<'_> {
                 return false;
             }
         }
-        let text = String::from_utf8_lossy(bytes);
-        let text = text.strip_suffix('\n').unwrap_or(&text);
+        let raw = bytes.strip_suffix(b"\n").unwrap_or(bytes);
         let line_number = line_number.unwrap_or(1);
-        let line = match self.path {
-            Some(path) => format!("{path}{sep}{line_number}{sep}{text}"),
-            None => format!("{line_number}{sep}{text}"),
-        };
-        self.push(&line)
+        let sep_len = sep.len_utf8();
+        let overhead = match self.path {
+            Some(path) => path.len().saturating_add(sep_len),
+            None => 0,
+        }
+        .saturating_add(decimal_digits(line_number))
+        .saturating_add(sep_len)
+        .saturating_add(1); // trailing '\n'
+        let remaining = GREP_MAX_OUTPUT_BYTES.saturating_sub(self.printer.out.len());
+        // Lossy UTF-8 decoding only expands bytes (invalid sequences become 3-byte U+FFFD), so
+        // `raw.len()` is a strict lower bound on the formatted line body length.
+        if overhead > remaining || raw.len() > remaining - overhead {
+            self.printer.overflowed = true;
+            return false;
+        }
+        let text_budget = remaining - overhead;
+        let text = String::from_utf8_lossy(raw);
+        if text.len() > text_budget {
+            self.printer.overflowed = true;
+            return false;
+        }
+        if let Some(path) = self.path {
+            self.printer.out.push_str(path);
+            self.printer.out.push(sep);
+        }
+        let _ = std::fmt::Write::write_fmt(&mut self.printer.out, format_args!("{line_number}"));
+        self.printer.out.push(sep);
+        self.printer.out.push_str(&text);
+        self.printer.out.push('\n');
+        true
     }
 
     fn push(&mut self, line: &str) -> bool {
@@ -1249,5 +1278,60 @@ mod tests {
         let expired = deadline_stop_check(Instant::now(), None);
         let outcome = run_grep(&path, &params, &allow_all, &expired).unwrap();
         assert_eq!(outcome, GrepOutcome::Stopped(GrepStop::Timeout));
+    }
+
+    #[test]
+    fn file_sink_checks_remaining_budget_before_appending() {
+        assert_eq!(decimal_digits(0), 1);
+        assert_eq!(decimal_digits(9), 1);
+        assert_eq!(decimal_digits(10), 2);
+        assert_eq!(decimal_digits(u64::MAX), 20);
+
+        // Exact fit succeeds: "a.ts:10:hi\n" is 11 bytes.
+        let mut printer = GrepPrinter {
+            out: "x".repeat(GREP_MAX_OUTPUT_BYTES - 11),
+            context_enabled: false,
+            overflowed: false,
+        };
+        let mut sink = FileSink {
+            path: Some("a.ts"),
+            printer: &mut printer,
+            started: false,
+        };
+        assert!(sink.emit(':', Some(10), b"hi\n"));
+        assert!(!printer.overflowed);
+        assert_eq!(printer.out.len(), GREP_MAX_OUTPUT_BYTES);
+        assert!(printer.out.ends_with("a.ts:10:hi\n"));
+
+        // One byte over overflows without growing `printer.out`.
+        let mut printer = GrepPrinter {
+            out: "x".repeat(GREP_MAX_OUTPUT_BYTES - 10),
+            context_enabled: false,
+            overflowed: false,
+        };
+        let mut sink = FileSink {
+            path: Some("a.ts"),
+            printer: &mut printer,
+            started: false,
+        };
+        assert!(!sink.emit(':', Some(10), b"hi\n"));
+        assert!(printer.overflowed);
+        assert_eq!(printer.out.len(), GREP_MAX_OUTPUT_BYTES - 10);
+
+        // Invalid UTF-8 whose lossy expansion crosses the budget overflows without appending.
+        // Overhead for "1:" + "\n" is 3 bytes; raw b"\xff" is 1 byte but expands to 3 bytes (6 > 5).
+        let mut printer = GrepPrinter {
+            out: "x".repeat(GREP_MAX_OUTPUT_BYTES - 5),
+            context_enabled: false,
+            overflowed: false,
+        };
+        let mut sink = FileSink {
+            path: None,
+            printer: &mut printer,
+            started: false,
+        };
+        assert!(!sink.emit(':', Some(1), b"\xff\n"));
+        assert!(printer.overflowed);
+        assert_eq!(printer.out.len(), GREP_MAX_OUTPUT_BYTES - 5);
     }
 }

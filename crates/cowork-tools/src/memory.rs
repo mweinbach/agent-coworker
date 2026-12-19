@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
@@ -21,6 +22,136 @@ use crate::context::{
 use crate::interactive::split_yaml_frontmatter;
 
 const MAX_MEMORY_ENTRIES_PER_DIR: usize = 200;
+const MAX_MEMORY_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn canonical_strictly_within(root: &Path, child: &Path) -> bool {
+    if cfg!(windows) {
+        let root_low = PathBuf::from(cowork_config::windows_path_compare_key(root));
+        let child_low = PathBuf::from(cowork_config::windows_path_compare_key(child));
+        child_low != root_low && child_low.starts_with(&root_low)
+    } else {
+        child != root && child.starts_with(root)
+    }
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn is_regular_file_no_follow(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file())
+}
+
+fn assert_memory_dir_not_symlink(dir: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if is_symlink_or_reparse(&meta) || !meta.is_dir() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "memory directory '{}' must be a real directory, not a symbolic link",
+                dir.display()
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_confined_memory_file(
+    dir_canon: &Path,
+    path: &Path,
+) -> Option<(String, Option<std::time::SystemTime>)> {
+    let file = crate::fs_tools::open_no_follow(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > MAX_MEMORY_FILE_BYTES {
+        return None;
+    }
+    let real = crate::fs_tools::opened_file_real_path(&file, path).ok()?;
+    if !canonical_strictly_within(dir_canon, &real) {
+        return None;
+    }
+    crate::fs_tools::restore_blocking_mode(&file);
+    let modified = meta.modified().ok();
+    let mut bytes = Vec::new();
+    file.take(MAX_MEMORY_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_MEMORY_FILE_BYTES {
+        return None;
+    }
+    let raw = String::from_utf8(bytes).ok()?;
+    Some((raw, modified))
+}
+
+fn write_memory_file_atomic(dir: &Path, target: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let check_dir = || -> std::io::Result<()> {
+        let meta = fs::symlink_metadata(dir)?;
+        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "memory directory '{}' must be a real directory, not a symbolic link",
+                    dir.display()
+                ),
+            ));
+        }
+        Ok(())
+    };
+    let check_target = || -> std::io::Result<()> {
+        match fs::symlink_metadata(target) {
+            Ok(meta) if is_symlink_or_reparse(&meta) || !meta.is_file() => {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "memory file '{}' must be a regular file, not a symbolic link",
+                        target.display()
+                    ),
+                ))
+            }
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    };
+    check_dir()?;
+    check_target()?;
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("memory");
+    let temp_path = dir.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&temp_path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        f.write_all(contents)?;
+        f.sync_all()?;
+        drop(f);
+        check_dir()?;
+        check_target()?;
+        fs::rename(&temp_path, target)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    Ok(())
+}
 
 const MEMORY_SAVE_DENIED: &str = "Memory save denied by user.";
 
@@ -408,15 +539,24 @@ impl AdvancedMemoryStore {
         dir: &Path,
         scope_label: &str,
     ) -> ToolResult<Vec<AdvancedMemoryEntry>> {
+        let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+            return Ok(Vec::new());
+        };
+        if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+            return Ok(Vec::new());
+        }
+        let Ok(dir_canon) = fs::canonicalize(dir) else {
+            return Ok(Vec::new());
+        };
         let Ok(rd) = fs::read_dir(dir) else {
             return Ok(Vec::new());
         };
         let mut entries = Vec::new();
         for item in rd.flatten() {
-            let p = item.path();
-            if !p.is_file() {
+            if !item.file_type().is_ok_and(|ft| ft.is_file()) {
                 continue;
             }
+            let p = item.path();
             let Some(slug) = p
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -424,15 +564,15 @@ impl AdvancedMemoryStore {
             else {
                 continue;
             };
-            if let Ok(raw) = fs::read_to_string(&p) {
+            if let Some((raw, modified)) = read_confined_memory_file(&dir_canon, &p) {
                 let mut entry = parse_advanced_entry(slug, scope_label, &raw);
-                if entry.updated_at.is_empty() {
+                if entry.updated_at.is_empty()
+                    && let Some(modified) = modified
+                {
                     // TS-written files carry no `updated_at`; TS `listMemories` used the file's
                     // mtime (`toISOString()`).
-                    if let Ok(modified) = item.metadata().and_then(|m| m.modified()) {
-                        entry.updated_at = chrono::DateTime::<Utc>::from(modified)
-                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                    }
+                    entry.updated_at = chrono::DateTime::<Utc>::from(modified)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 }
                 entries.push(entry);
             }
@@ -508,7 +648,7 @@ impl AdvancedMemoryStore {
 
         self.with_dir_lock(&dir, || {
             let (slug, target) = resolve_entry_target(&dir, slug_or_name)?;
-            let is_update = target.is_file();
+            let is_update = is_regular_file_no_follow(&target);
             match mode {
                 EntryWriteMode::CreateNew if is_update => {
                     return Err(ToolError::InvalidArguments(format!(
@@ -519,6 +659,9 @@ impl AdvancedMemoryStore {
                 EntryWriteMode::ExistingOnly if !is_update => return Ok(None),
                 _ => {}
             }
+            assert_memory_dir_not_symlink(&dir).map_err(|e| {
+                ToolError::Execution(format!("Failed to create memory dir '{}': {e}", dir.display()))
+            })?;
             fs::create_dir_all(&dir).map_err(|e| {
                 ToolError::Execution(format!("Failed to create memory dir '{}': {e}", dir.display()))
             })?;
@@ -568,7 +711,7 @@ impl AdvancedMemoryStore {
                 yaml_quote(&entry.updated_at),
                 entry.body
             );
-            fs::write(&target, serialized).map_err(|e| {
+            write_memory_file_atomic(&dir, &target, serialized.as_bytes()).map_err(|e| {
                 ToolError::Execution(format!("Failed to write '{}': {e}", target.display()))
             })?;
             self.rebuild_index_locked(&dir, scope)?;
@@ -581,6 +724,12 @@ impl AdvancedMemoryStore {
     pub fn refresh_index(&self, scope: &str, explicit_folder: Option<&str>) -> ToolResult<PathBuf> {
         let dir = self.resolve_scope_dir(scope, explicit_folder)?;
         self.with_dir_lock(&dir, || {
+            assert_memory_dir_not_symlink(&dir).map_err(|e| {
+                ToolError::Execution(format!(
+                    "Failed to create memory dir '{}': {e}",
+                    dir.display()
+                ))
+            })?;
             fs::create_dir_all(&dir).map_err(|e| {
                 ToolError::Execution(format!(
                     "Failed to create memory dir '{}': {e}",
@@ -649,7 +798,9 @@ impl AdvancedMemoryStore {
 
     fn rebuild_index_locked(&self, dir: &Path, scope_label: &str) -> ToolResult<()> {
         let entries = self.list_entries_in_dir(dir, scope_label)?;
-        fs::write(dir.join("MEMORY.md"), render_memory_index(&entries) + "\n")
+        let index_path = dir.join(MEMORY_INDEX_FILE);
+        let rendered = render_memory_index(&entries) + "\n";
+        write_memory_file_atomic(dir, &index_path, rendered.as_bytes())
             .map_err(|e| ToolError::Execution(format!("Failed to update MEMORY.md: {e}")))
     }
 }
@@ -900,7 +1051,7 @@ fn find_listed_entry(dir: &Path, slug: &str) -> Option<(String, String)> {
     }
     fs::read_dir(dir).ok()?.flatten().find_map(|item| {
         let file_name = item.file_name().into_string().ok()?;
-        if listed_memory_slug(&file_name)? != slug || !item.path().is_file() {
+        if listed_memory_slug(&file_name)? != slug || !is_regular_file_no_follow(&item.path()) {
             return None;
         }
         Some((slug.to_owned(), file_name))
@@ -1368,7 +1519,7 @@ fn existing_entry(
 ) -> ToolResult<Option<AdvancedMemoryEntry>> {
     let dir = store.resolve_scope_dir(scope, None)?;
     let (slug, path) = resolve_entry_target(&dir, target)?;
-    if !path.is_file() {
+    if !is_regular_file_no_follow(&path) {
         return Ok(None);
     }
     Ok(store
@@ -2193,5 +2344,104 @@ mod tests {
             sanitize_folder_key("C:"),
             Err(ToolError::InvalidArguments(_))
         ));
+    }
+
+    #[test]
+    fn memory_files_write_atomically_skip_oversized_and_refuse_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        let chats = home.join("chats");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let store = AdvancedMemoryStore::new(home, ws, chats);
+
+        let saved = store
+            .upsert_entry("workspace", None, "alpha", "Alpha", "desc", "note", "body1")
+            .unwrap();
+        assert_eq!(saved.slug, "alpha");
+        let dir = store.resolve_scope_dir("workspace", None).unwrap();
+        let entry_path = dir.join("alpha.md");
+        let index_path = dir.join(MEMORY_INDEX_FILE);
+        assert!(entry_path.is_file());
+        assert!(index_path.is_file());
+
+        // No stray `.tmp` sibling left behind after atomic writes.
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "{leftover_tmps:?}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&entry_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let index_mode = fs::metadata(&index_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(index_mode, 0o600);
+        }
+
+        // Oversized `.md` files are skipped by `list_entries_in_dir`.
+        let huge = dir.join("huge.md");
+        let f = fs::File::create(&huge).unwrap();
+        f.set_len(MAX_MEMORY_FILE_BYTES + 1).unwrap();
+        drop(f);
+        let listed = store.list_entries_in_dir(&dir, "workspace").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].slug, "alpha");
+        fs::remove_file(&huge).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tmp.path().join("outside.md");
+            fs::write(&outside, "---\nname: Secret\n---\n\nsecret\n").unwrap();
+            let link = dir.join("escape.md");
+            symlink(&outside, &link).unwrap();
+
+            assert_eq!(
+                store.list_entries_in_dir(&dir, "workspace").unwrap().len(),
+                1
+            );
+            assert!(find_listed_entry(&dir, "escape").is_none());
+            assert!(
+                existing_entry(&store, "workspace", "escape")
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                store
+                    .upsert_entry("workspace", None, "escape", "E", "d", "note", "overwrite")
+                    .is_err()
+            );
+            assert!(fs::read_to_string(&outside).unwrap().contains("secret"));
+            fs::remove_file(&link).unwrap();
+
+            // Symlinked `MEMORY.md` must not be overwritten on index rebuild.
+            fs::remove_file(&index_path).unwrap();
+            symlink(&outside, &index_path).unwrap();
+            assert!(store.refresh_index("workspace", None).is_err());
+            assert!(fs::read_to_string(&outside).unwrap().contains("secret"));
+
+            // Symlinked scope directory is refused for writes and reads.
+            let outside_dir = tmp.path().join("outside-dir");
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::write(outside_dir.join("leak.md"), "leak").unwrap();
+            let link_dir = store.memories_base_dir().join("_global");
+            symlink(&outside_dir, &link_dir).unwrap();
+            assert!(
+                store
+                    .list_entries_in_dir(&link_dir, "global")
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                store
+                    .upsert_entry("global", None, "note", "N", "d", "note", "body")
+                    .is_err()
+            );
+        }
     }
 }

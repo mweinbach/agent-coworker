@@ -556,6 +556,21 @@ export function assertWindowsAuthenticodePolicy(params: {
   }
 }
 
+const APPLE_API_KEY_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+async function createPrivateTempDir(parentDir: string): Promise<string> {
+  const privateDir = await fs.mkdtemp(path.join(parentDir, "cowork-sign-"));
+  try {
+    if (hostPlatform() !== "win32") {
+      await fs.chmod(privateDir, 0o700);
+    }
+    return privateDir;
+  } catch (err) {
+    await fs.rm(privateDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
 export async function prepareMacSigningEnv(
   env: NodeJS.ProcessEnv,
   options: { tempDir?: string; skipNotarize?: boolean; platform?: NodeJS.Platform } = {},
@@ -564,6 +579,14 @@ export async function prepareMacSigningEnv(
   const tempFilesToCleanup: string[] = [];
   const tempDir = options.tempDir ?? scratchRoots()[0] ?? "/tmp";
   const currentPlatform = options.platform ?? hostPlatform();
+  let privateDir: string | undefined;
+  const ensurePrivateDir = async (): Promise<string> => {
+    if (!privateDir) {
+      privateDir = await createPrivateTempDir(tempDir);
+      tempFilesToCleanup.push(privateDir);
+    }
+    return privateDir;
+  };
 
   const appleCert = env.APPLE_CERTIFICATE?.trim();
   const cscCert = env.CSC_LINK?.trim();
@@ -583,9 +606,12 @@ export async function prepareMacSigningEnv(
       } else {
         const normalizedBase64 = rawCert.replace(/\s+/g, "");
         base64Cert = normalizedBase64;
-        const p12Path = path.join(tempDir, `cowork-cert-${process.pid}-${Date.now()}.p12`);
-        tempFilesToCleanup.push(p12Path);
-        await fs.writeFile(p12Path, Buffer.from(normalizedBase64, "base64"), { mode: 0o600 });
+        const dir = await ensurePrivateDir();
+        const p12Path = path.join(dir, "cowork-cert.p12");
+        await fs.writeFile(p12Path, Buffer.from(normalizedBase64, "base64"), {
+          flag: "wx",
+          mode: 0o600,
+        });
         p12PathForIdentityProbe = p12Path;
       }
       resolved.APPLE_CERTIFICATE = base64Cert;
@@ -618,9 +644,14 @@ export async function prepareMacSigningEnv(
       if (apiKeyId && apiIssuer && (apiKeyPath || apiKeyContent)) {
         let resolvedPath = apiKeyPath;
         if (!resolvedPath && apiKeyContent) {
-          const keyFile = path.join(tempDir, `AuthKey_${apiKeyId}_${process.pid}.p8`);
-          tempFilesToCleanup.push(keyFile);
-          await fs.writeFile(keyFile, apiKeyContent, { mode: 0o600 });
+          if (!APPLE_API_KEY_ID_PATTERN.test(apiKeyId)) {
+            throw new Error(
+              "Invalid Apple API key ID: expected only letters, digits, underscores, or hyphens.",
+            );
+          }
+          const dir = await ensurePrivateDir();
+          const keyFile = path.join(dir, `AuthKey_${apiKeyId}.p8`);
+          await fs.writeFile(keyFile, apiKeyContent, { flag: "wx", mode: 0o600 });
           resolvedPath = keyFile;
         }
         if (resolvedPath) {
@@ -657,7 +688,7 @@ export async function prepareMacSigningEnv(
     };
   } catch (err) {
     for (const tempFile of tempFilesToCleanup) {
-      await fs.rm(tempFile, { force: true });
+      await fs.rm(tempFile, { recursive: true, force: true });
     }
     throw err;
   }
@@ -729,14 +760,12 @@ async function extractSigningIdentityFromP12(
   if (certMatches.length === 0) {
     return undefined;
   }
-  const tmpPem = path.join(
-    tempDir ?? scratchRoots()[0] ?? "/tmp",
-    `cowork-cert-subject-${process.pid}.pem`,
-  );
+  const privateDir = await createPrivateTempDir(tempDir ?? scratchRoots()[0] ?? "/tmp");
   try {
     let fallbackCn: string | undefined;
-    for (const pem of certMatches) {
-      await fs.writeFile(tmpPem, pem, { mode: 0o600 });
+    for (const [index, pem] of certMatches.entries()) {
+      const tmpPem = path.join(privateDir, `cowork-cert-subject-${index}.pem`);
+      await fs.writeFile(tmpPem, pem, { flag: "wx", mode: 0o600 });
       const subjectResult = await execSpawn(
         ["openssl", "x509", "-in", tmpPem, "-noout", "-subject"],
         { captureOutput: true, allowFailure: true },
@@ -754,7 +783,7 @@ async function extractSigningIdentityFromP12(
     }
     return fallbackCn;
   } finally {
-    await fs.rm(tmpPem, { force: true });
+    await fs.rm(privateDir, { recursive: true, force: true });
   }
 }
 
@@ -1104,17 +1133,14 @@ async function prepareWindowsAuthenticode(
   const rawPfx = resolved.pfx;
   const pfxPassword = resolved.pfxPassword ?? "";
 
-  const pfxPath = path.join(tempDir, `cowork-win-sign-${process.pid}.pfx`);
+  const privateDir = await createPrivateTempDir(tempDir);
+  const pfxPath = path.join(privateDir, "cowork-win-sign.pfx");
   let thumbprint: string | undefined;
   try {
-    if (fsSync.existsSync(rawPfx)) {
-      await fs.copyFile(rawPfx, pfxPath);
-      await fs.chmod(pfxPath, 0o600);
-    } else {
-      await fs.writeFile(pfxPath, Buffer.from(rawPfx.replace(/\s+/g, ""), "base64"), {
-        mode: 0o600,
-      });
-    }
+    const pfxBytes = fsSync.existsSync(rawPfx)
+      ? await fs.readFile(rawPfx)
+      : Buffer.from(rawPfx.replace(/\s+/g, ""), "base64");
+    await fs.writeFile(pfxPath, pfxBytes, { flag: "wx", mode: 0o600 });
 
     const importScript = [
       "$ErrorActionPreference = 'Stop'",
@@ -1141,19 +1167,19 @@ async function prepareWindowsAuthenticode(
 
     return {
       thumbprint: importedThumbprint,
-      cleanup: async () => removeWindowsCert(importedThumbprint, pfxPath),
+      cleanup: async () => removeWindowsCert(importedThumbprint, privateDir),
     };
   } catch (err) {
     if (thumbprint) {
-      await removeWindowsCert(thumbprint, pfxPath);
+      await removeWindowsCert(thumbprint, privateDir);
     } else {
-      await fs.rm(pfxPath, { force: true });
+      await fs.rm(privateDir, { recursive: true, force: true });
     }
     throw err;
   }
 }
 
-async function removeWindowsCert(thumbprint: string, pfxPath: string): Promise<void> {
+async function removeWindowsCert(thumbprint: string, privateDir: string): Promise<void> {
   try {
     if (/^[0-9A-Fa-f]+$/.test(thumbprint)) {
       await execSpawn(
@@ -1172,7 +1198,7 @@ async function removeWindowsCert(thumbprint: string, pfxPath: string): Promise<v
       console.warn("[package] Skipping Windows certificate removal: invalid thumbprint format.");
     }
   } finally {
-    await fs.rm(pfxPath, { force: true });
+    await fs.rm(privateDir, { recursive: true, force: true });
   }
 }
 
@@ -1866,7 +1892,7 @@ export async function runRunePackage(
   } finally {
     await windowsCleanup?.();
     for (const tempFile of macSigning.tempFilesToCleanup) {
-      await fs.rm(tempFile, { force: true });
+      await fs.rm(tempFile, { recursive: true, force: true });
     }
   }
 }

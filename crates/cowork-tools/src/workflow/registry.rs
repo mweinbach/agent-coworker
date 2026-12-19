@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -234,19 +234,77 @@ fn assert_safe_workflow_directory(base_dir: &Path, dir: &Path) -> Result<(), Str
     }
 }
 
+fn canonical_strictly_within(root: &Path, child: &Path) -> bool {
+    if cfg!(windows) {
+        let root_low = PathBuf::from(cowork_config::windows_path_compare_key(root));
+        let child_low = PathBuf::from(cowork_config::windows_path_compare_key(child));
+        child_low != root_low && child_low.starts_with(&root_low)
+    } else {
+        child != root && child.starts_with(root)
+    }
+}
+
 fn read_definition_source(base_dir: &Path, path: &Path) -> Result<String, String> {
     assert_unlinked_workflow_path(base_dir, path)?;
-    let meta = fs::symlink_metadata(path)
+    let base_canon = fs::canonicalize(base_dir).map_err(|e| {
+        format!(
+            "failed resolving workflow directory {}: {e}",
+            base_dir.display()
+        )
+    })?;
+    let expected = fs::symlink_metadata(path)
         .map_err(|e| format!("failed stating workflow file {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if expected.file_type().is_symlink() || !expected.is_file() {
         return Err("workflow definition must be a regular file, not a symlink".to_owned());
     }
-    if meta.len() > WORKFLOW_DEFINITION_MAX_BYTES as u64 {
+    let max_bytes = WORKFLOW_DEFINITION_MAX_BYTES as u64;
+    if expected.len() > max_bytes {
         return Err(format!(
             "workflow definition exceeds the {WORKFLOW_DEFINITION_MAX_BYTES}-byte limit"
         ));
     }
-    fs::read_to_string(path).map_err(|e| format!("failed reading {}: {e}", path.display()))
+
+    let file = crate::fs_tools::open_no_follow(path).map_err(|e| {
+        if crate::fs_tools::is_symlink_open_error(&e) {
+            "workflow definition must be a regular file, not a symlink".to_owned()
+        } else {
+            format!("failed reading {}: {e}", path.display())
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed stating workflow file {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err("workflow definition must be a regular file, not a symlink".to_owned());
+    }
+    if !cowork_storage::safe_open::same_file_identity(&expected, &meta) {
+        return Err("workflow definition changed while it was being opened".to_owned());
+    }
+    let real = crate::fs_tools::opened_file_real_path(&file, path)
+        .map_err(|e| format!("failed verifying workflow file {}: {e}", path.display()))?;
+    if !canonical_strictly_within(&base_canon, &real) {
+        return Err(format!(
+            "workflow path {} resolves outside {}",
+            path.display(),
+            base_dir.display()
+        ));
+    }
+    crate::fs_tools::restore_blocking_mode(&file);
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "workflow definition exceeds the {WORKFLOW_DEFINITION_MAX_BYTES}-byte limit"
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    if bytes.len() > WORKFLOW_DEFINITION_MAX_BYTES {
+        return Err(format!(
+            "workflow definition exceeds the {WORKFLOW_DEFINITION_MAX_BYTES}-byte limit"
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("failed reading {}: {e}", path.display()))
 }
 
 fn list_names_in_dir(base_dir: &Path, dir: &Path) -> Vec<String> {
@@ -530,4 +588,39 @@ pub async fn save_workflow_definition(
         scope,
         path: target_path.to_string_lossy().into_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_definition_source_enforces_size_limit_and_rejects_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(".cowork");
+        let wf_dir = base.join("workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+
+        let exact = wf_dir.join("exact.ts");
+        let exact_body = "a".repeat(WORKFLOW_DEFINITION_MAX_BYTES);
+        fs::write(&exact, &exact_body).unwrap();
+        assert_eq!(read_definition_source(&base, &exact).unwrap(), exact_body);
+
+        let oversized = wf_dir.join("oversized.ts");
+        let f = fs::File::create(&oversized).unwrap();
+        f.set_len(WORKFLOW_DEFINITION_MAX_BYTES as u64 + 1).unwrap();
+        drop(f);
+        let err = read_definition_source(&base, &oversized).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.ts");
+            fs::write(&outside, "export const x = 1;").unwrap();
+            let link = wf_dir.join("link.ts");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let err = read_definition_source(&base, &link).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+        }
+    }
 }

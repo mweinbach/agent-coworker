@@ -925,10 +925,10 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
                     s.shell_ui.onboarding_expanded_provider = None;
                 } else {
                     s.shell_ui.onboarding_expanded_provider = Some(pid_toggle.clone());
-                    s.shell_ui.onboarding_api_key_edit = TextEdit::new("");
-                    s.shell_ui.onboarding_api_key_revealed = false;
-                    s.shell_ui.onboarding_oauth_code_edit = TextEdit::new("");
                 }
+                s.shell_ui.onboarding_api_key_edit = TextEdit::new("");
+                s.shell_ui.onboarding_api_key_revealed = false;
+                s.shell_ui.onboarding_oauth_code_edit = TextEdit::new("");
             });
 
         // Open/closed reads from the chevron and the revealed controls; no accent outline.
@@ -1181,6 +1181,7 @@ fn build_expanded_provider_controls(
                                     },
                                 ));
                                 s.shell_ui.onboarding_api_key_edit = TextEdit::new("");
+                                s.shell_ui.onboarding_api_key_revealed = false;
                             }
                         }),
                     &s.shell_ui.onboarding_api_key_edit,
@@ -1234,6 +1235,7 @@ fn build_expanded_provider_controls(
                                         },
                                     ));
                                     s.shell_ui.onboarding_api_key_edit = TextEdit::new("");
+                                    s.shell_ui.onboarding_api_key_revealed = false;
                                 }
                             })
                             .build(k),

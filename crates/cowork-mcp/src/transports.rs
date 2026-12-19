@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8,7 +9,7 @@ use async_trait::async_trait;
 use cowork_config::AgentConfig;
 use dashmap::DashMap;
 use eventsource_stream::Eventsource;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use parking_lot::Mutex;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -32,6 +33,10 @@ use crate::types::{
 /// Largest stdout frame accepted from a stdio server. Enforced while reading, so a server that
 /// streams one unterminated message cannot grow the line buffer without bound.
 const MAX_STDIO_LINE_BYTES: usize = 10 * 1024 * 1024;
+/// Upper bound on HTTP error response bodies buffered into memory.
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Upper bound on HTTP JSON-RPC response bodies buffered into memory.
+const MAX_HTTP_JSON_BODY_BYTES: usize = MAX_STDIO_LINE_BYTES;
 /// Chunk size used to discard stdio stderr without buffering whole lines.
 const STDERR_DRAIN_CHUNK_BYTES: usize = 8 * 1024;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -795,11 +800,7 @@ impl SseTransport {
         sink: Arc<dyn ServerMessageSink>,
     ) -> Result<Arc<Self>, String> {
         let sse_url = Url::parse(sse_url_str).map_err(|e| format!("Invalid SSE URL: {e}"))?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(same_origin_redirect_policy())
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = build_mcp_http_client(&sse_url)?;
         let mut headers = initial_headers.cloned().unwrap_or_default();
 
         // Bound only the wait for response headers; the event stream body stays unbounded.
@@ -809,7 +810,7 @@ impl SseTransport {
         )
         .await
         .map_err(|_| "Timed out waiting for MCP SSE stream response".to_owned())??;
-        let mut event_stream = resp.bytes_stream().eventsource();
+        let mut event_stream = safe_eventsource_stream(resp.bytes_stream());
 
         let (ep_tx, ep_rx) = oneshot::channel::<Result<Url, String>>();
         let mut ep_tx_opt = Some(ep_tx);
@@ -979,12 +980,16 @@ impl SseTransport {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if ct.contains("application/json")
-                && let Ok(txt) = resp.text().await
-                && !txt.trim().is_empty()
-                && let Ok(val) = serde_json::from_str::<Value>(&txt)
-            {
-                return Ok(Some(val));
+            if ct.contains("application/json") {
+                let bytes = read_body_limited(resp, MAX_HTTP_JSON_BODY_BYTES)
+                    .await
+                    .map_err(|e| format!("MCP SSE POST response failed: {e}"))?;
+                if let Ok(txt) = std::str::from_utf8(&bytes)
+                    && !txt.trim().is_empty()
+                    && let Ok(val) = serde_json::from_str::<Value>(txt)
+                {
+                    return Ok(Some(val));
+                }
             }
             return Ok(None);
         }
@@ -1163,11 +1168,7 @@ impl StreamableHttpTransport {
         let url = Url::parse(url_str).map_err(|e| format!("Invalid HTTP MCP URL: {e}"))?;
         // No client-wide timeout: each request carries its own deadline, and long-lived
         // streams (GET server stream, `subscriptions/listen`) must stay open.
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(same_origin_redirect_policy())
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = build_mcp_http_client(&url)?;
         Ok(Arc::new(Self {
             client,
             url,
@@ -1279,7 +1280,7 @@ impl StreamableHttpTransport {
                 return Err(TransportError::SessionExpired);
             }
             if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
+                let body = read_body_capped(resp, MAX_HTTP_ERROR_BODY_BYTES).await;
                 return Err(TransportError::Http {
                     status: status.as_u16(),
                     body,
@@ -1310,7 +1311,7 @@ impl StreamableHttpTransport {
                 .to_ascii_lowercase();
 
             if ct.contains("text/event-stream") {
-                let mut stream = resp.bytes_stream().eventsource();
+                let mut stream = safe_eventsource_stream(resp.bytes_stream());
                 while let Some(item) = stream.next().await {
                     let ev = item.map_err(|e| {
                         TransportError::Other(format!("MCP StreamableHTTP SSE error: {e}"))
@@ -1337,7 +1338,14 @@ impl StreamableHttpTransport {
                         .to_owned(),
                 ));
             }
-            let msg: Value = resp.json().await.map_err(|e| {
+            let bytes = read_body_limited(resp, MAX_HTTP_JSON_BODY_BYTES)
+                .await
+                .map_err(|e| {
+                    TransportError::Other(format!(
+                        "Invalid JSON from MCP StreamableHTTP server: {e}"
+                    ))
+                })?;
+            let msg: Value = serde_json::from_slice(&bytes).map_err(|e| {
                 TransportError::Other(format!("Invalid JSON from MCP StreamableHTTP server: {e}"))
             })?;
             let (result, requests) = route_http_message(&msg, want_id, self.sink.as_ref());
@@ -1403,7 +1411,7 @@ impl StreamableHttpTransport {
             }
             _ => return ServerStreamEnd::Failed,
         }
-        let mut stream = resp.bytes_stream().eventsource();
+        let mut stream = safe_eventsource_stream(resp.bytes_stream());
         while let Some(item) = stream.next().await {
             let Ok(ev) = item else {
                 break;
@@ -1933,6 +1941,162 @@ fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+fn build_mcp_http_client(url: &Url) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(same_origin_redirect_policy());
+    if url
+        .host()
+        .as_ref()
+        .is_some_and(crate::oauth::is_loopback_host)
+    {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+/// Reads at most `limit` bytes of `response`'s body (lossily decoded), dropping the rest.
+pub(crate) async fn read_body_capped(response: reqwest::Response, limit: usize) -> String {
+    let mut buf = Vec::new();
+    let mut body = response.bytes_stream();
+    while let Some(Ok(chunk)) = body.next().await {
+        let room = limit.saturating_sub(buf.len());
+        if chunk.len() >= room {
+            buf.extend_from_slice(&chunk[..room]);
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Reads `response`'s body into bytes, failing if reading fails or the body exceeds `max_bytes`.
+pub(crate) async fn read_body_limited(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(format!("response body exceeded {max_bytes}-byte limit"));
+    }
+    let mut buf = Vec::new();
+    let mut body = response.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|err| err.to_string())?;
+        if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+            return Err(format!("response body exceeded {max_bytes}-byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+type BoxedEventStream<E> = Pin<
+    Box<
+        dyn Stream<
+                Item = Result<eventsource_stream::Event, eventsource_stream::EventStreamError<E>>,
+            > + Send,
+    >,
+>;
+
+/// Decodes a byte stream through a streaming lossy UTF-8 decoder and strips at most one leading
+/// UTF-8 BOM (`\u{feff}`) before handing chunks to `eventsource-stream` (`0.2.3` panics with
+/// `&string[1..]` if the first non-empty string starts with a 3-byte UTF-8 BOM, and stalls after
+/// invalid UTF-8).
+fn safe_eventsource_stream<S, B, E>(bytes: S) -> BoxedEventStream<E>
+where
+    S: Stream<Item = Result<B, E>> + Send + 'static,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display + Send + 'static,
+{
+    let decoded = futures_util::stream::unfold(
+        (Box::pin(bytes), LossyUtf8Decoder::default(), false, false),
+        |(mut bytes, mut decoder, mut seen_non_empty, done)| async move {
+            if done {
+                return None;
+            }
+            match bytes.next().await {
+                Some(Ok(chunk)) => {
+                    let mut text = decoder.decode(chunk.as_ref());
+                    if !seen_non_empty && !text.is_empty() {
+                        seen_non_empty = true;
+                        if let Some(stripped) = text.strip_prefix('\u{feff}') {
+                            // Emit a harmless leading empty line so `eventsource-stream` transitions
+                            // out of its initial state even if another BOM immediately follows.
+                            let mut safe = String::with_capacity(stripped.len() + 1);
+                            safe.push('\n');
+                            safe.push_str(stripped);
+                            text = safe;
+                        }
+                    }
+                    Some((Ok(text), (bytes, decoder, seen_non_empty, false)))
+                }
+                Some(Err(err)) => Some((Err(err), (bytes, decoder, seen_non_empty, false))),
+                None => {
+                    let tail = decoder.finish();
+                    Some((Ok(tail), (bytes, decoder, seen_non_empty, true)))
+                }
+            }
+        },
+    );
+    Box::pin(decoded.eventsource())
+}
+
+#[derive(Default)]
+struct LossyUtf8Decoder {
+    pending: Vec<u8>,
+}
+
+impl LossyUtf8Decoder {
+    fn decode(&mut self, chunk: &[u8]) -> String {
+        if self.pending.is_empty()
+            && let Ok(valid) = std::str::from_utf8(chunk)
+        {
+            return valid.to_owned();
+        }
+        self.pending.extend_from_slice(chunk);
+        let mut out = String::with_capacity(self.pending.len());
+        let mut rest = self.pending.as_slice();
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    rest = &[];
+                    break;
+                }
+                Err(err) => {
+                    let (valid, after) = rest.split_at(err.valid_up_to());
+                    out.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                            rest = &after[invalid_len..];
+                        }
+                        None => {
+                            rest = after;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let consumed = self.pending.len() - rest.len();
+        self.pending.drain(..consumed);
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            String::new()
+        } else {
+            self.pending.clear();
+            char::REPLACEMENT_CHARACTER.to_string()
+        }
+    }
+}
+
 fn set_bearer_header(headers: &mut HashMap<String, String>, token: &str) {
     headers.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
     headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
@@ -2110,6 +2274,116 @@ mod redirect_policy_tests {
             std::slice::from_ref(&local),
             &other_port
         ));
+    }
+}
+
+#[cfg(test)]
+mod sse_and_body_limit_tests {
+    use std::convert::Infallible;
+
+    use super::*;
+
+    async fn collect_data(chunks: Vec<&'static [u8]>) -> Vec<String> {
+        let bytes = futures_util::stream::iter(chunks.into_iter().map(Ok::<_, Infallible>));
+        safe_eventsource_stream(bytes)
+            .map(|ev| ev.expect("lossy UTF-8 decoding never fails").data)
+            .collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn safe_eventsource_stream_handles_bom_double_bom_and_invalid_utf8() {
+        assert_eq!(
+            collect_data(vec![b"\xEF\xBB\xBFdata: hello\n\n"]).await,
+            vec!["hello"]
+        );
+        assert_eq!(
+            collect_data(vec![b"", b"\xEF", b"\xBB\xBF", b"data: split\n\n"]).await,
+            vec!["split"]
+        );
+        assert_eq!(
+            collect_data(vec![
+                b"\xEF\xBB\xBF\xEF\xBB\xBFdata: ignored\n\ndata: after\n\n"
+            ])
+            .await,
+            vec!["after"]
+        );
+        assert_eq!(
+            collect_data(vec![
+                b"\xEF\xBB\xBF",
+                b"\xEF\xBB\xBFdata: ignored\n\ndata: after\n\n",
+            ])
+            .await,
+            vec!["after"]
+        );
+        assert!(collect_data(vec![b"\xEF\xBB\xBF"]).await.is_empty());
+        assert_eq!(
+            collect_data(vec![b"data: a\xFFb\n\n"]).await,
+            vec!["a\u{FFFD}b"]
+        );
+
+        let bytes = futures_util::stream::iter([Ok::<_, Infallible>(
+            &b"\xEF\xBB\xBFid: 7\nevent: endpoint\ndata: /msg\n\n"[..],
+        )]);
+        let events: Vec<_> = safe_eventsource_stream(bytes)
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, "7");
+        assert_eq!(events[0].event, "endpoint");
+        assert_eq!(events[0].data, "/msg");
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_and_capped_enforce_byte_bounds() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::response::Response;
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route("/exact", get(|| async { "12345" }))
+            .route("/over", get(|| async { "123456" }))
+            .route("/long", get(|| async { "abcdefghij" }))
+            .route(
+                "/chunked",
+                get(|| async {
+                    let stream = futures_util::stream::iter([
+                        Ok::<_, Infallible>(bytes::Bytes::from_static(b"123")),
+                        Ok(bytes::Bytes::from_static(b"456")),
+                    ]);
+                    Response::builder()
+                        .status(200)
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_url = Url::parse(&base).unwrap();
+        let client = build_mcp_http_client(&base_url).unwrap();
+
+        let resp = client.get(format!("{base}/exact")).send().await.unwrap();
+        assert_eq!(read_body_limited(resp, 5).await.unwrap(), b"12345");
+
+        let resp = client.get(format!("{base}/over")).send().await.unwrap();
+        let err = read_body_limited(resp, 5).await.unwrap_err();
+        assert!(err.contains("5-byte limit"), "{err}");
+
+        let resp = client.get(format!("{base}/chunked")).send().await.unwrap();
+        let err = read_body_limited(resp, 5).await.unwrap_err();
+        assert!(err.contains("5-byte limit"), "{err}");
+
+        let resp = client.get(format!("{base}/long")).send().await.unwrap();
+        assert_eq!(read_body_capped(resp, 4).await, "abcd");
+
+        server.abort();
     }
 }
 

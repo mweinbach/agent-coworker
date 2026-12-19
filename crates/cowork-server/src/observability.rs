@@ -1570,13 +1570,26 @@ enum TelemetryCommand {
     Flush(oneshot::Sender<()>),
 }
 
+fn build_telemetry_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .timeout(TELEMETRY_HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 /// Starts the non-blocking export worker and returns its queue.
 fn spawn_telemetry_worker() -> mpsc::Sender<TelemetryCommand> {
     let (tx, mut rx) = mpsc::channel::<TelemetryCommand>(TELEMETRY_QUEUE_CAPACITY);
-    let client = reqwest::Client::builder()
-        .timeout(TELEMETRY_HTTP_TIMEOUT)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let client = match build_telemetry_http_client() {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to build telemetry HTTP client; disabling telemetry export worker"
+            );
+            return tx;
+        }
+    };
 
     let worker_fut = async move {
         while let Some(cmd) = rx.recv().await {
@@ -2481,5 +2494,45 @@ mod tests {
         }
         assert!(posthog_for(Some(&"a".repeat(129))).is_none());
         assert!(posthog_for(None).is_none());
+    }
+
+    #[tokio::test]
+    async fn telemetry_http_client_does_not_follow_redirects() {
+        let target_hits = Arc::new(AtomicBool::new(false));
+        let target_hits_route = Arc::clone(&target_hits);
+        let app = axum::Router::new()
+            .route(
+                "/ingest",
+                axum::routing::post(|| async { axum::response::Redirect::temporary("/target") }),
+            )
+            .route(
+                "/target",
+                axum::routing::any(move || {
+                    let target_hits = Arc::clone(&target_hits_route);
+                    async move {
+                        target_hits.store(true, Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_telemetry_http_client().expect("build telemetry client");
+        let resp = client
+            .post(format!("http://{addr}/ingest"))
+            .header("authorization", "Basic secret")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert!(
+            !target_hits.load(Ordering::SeqCst),
+            "telemetry client must not follow redirects"
+        );
     }
 }

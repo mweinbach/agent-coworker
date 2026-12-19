@@ -9,14 +9,18 @@ use async_trait::async_trait;
 use cowork_inference::{MediaKind, MediaSource, ProviderTransportError, ToolResultPart};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::codex_app_server::isolation::{build_codex_spawn_env, resolve_codex_home};
 use crate::codex_app_server::policy::from_codex_mcp_tool_name;
-use crate::managed_runtime::{format_stderr_tail, kill_managed_process_tree, push_stderr_tail};
+use crate::managed_runtime::{
+    MAX_STDIO_STDERR_LINE_BYTES, MAX_STDIO_STDOUT_LINE_BYTES, format_stderr_tail,
+    kill_managed_process_tree, push_stderr_tail, read_bounded_line_into,
+    read_bounded_line_lossy_truncated,
+};
 
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 30_000;
 /// How long `close` waits for the app-server to exit on stdin EOF before signalling its tree.
@@ -121,6 +125,27 @@ struct AcceptedNativeSteer {
     thread_id: String,
     turn_id: String,
     input: Vec<Value>,
+}
+
+struct PendingRequestGuard {
+    pending: Arc<Mutex<PendingRpcMap>>,
+    pending_steers: Arc<Mutex<HashMap<String, AcceptedNativeSteer>>>,
+    id_key: Option<String>,
+}
+
+impl PendingRequestGuard {
+    fn disarm(&mut self) {
+        self.id_key = None;
+    }
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        if let Some(id_key) = self.id_key.take() {
+            self.pending.lock().remove(&id_key);
+            self.pending_steers.lock().remove(&id_key);
+        }
+    }
 }
 
 pub struct CodexAppServerClient {
@@ -235,8 +260,11 @@ impl CodexAppServerClient {
         let stderr_task = child_stderr.map(|stderr| {
             let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                let mut reader = BufReader::new(stderr);
+                while let Ok(Some(line)) =
+                    read_bounded_line_lossy_truncated(&mut reader, MAX_STDIO_STDERR_LINE_BYTES)
+                        .await
+                {
                     push_stderr_tail(&mut tail.lock(), line);
                 }
             })
@@ -295,12 +323,17 @@ impl CodexAppServerClient {
         let accepted_steers_reader = Arc::clone(&client.accepted_steers);
 
         tokio::spawn(async move {
-            let mut lines = BufReader::new(child_stdout).lines();
+            let mut reader = BufReader::new(child_stdout);
+            let mut line_buf = Vec::new();
             loop {
                 let line = tokio::select! {
                     biased;
                     () = shutdown_reader.cancelled() => break,
-                    next = lines.next_line() => match next {
+                    next = read_bounded_line_into(
+                        &mut reader,
+                        &mut line_buf,
+                        MAX_STDIO_STDOUT_LINE_BYTES,
+                    ) => match next {
                         Ok(Some(line)) => line,
                         _ => break,
                     },
@@ -484,23 +517,32 @@ impl CodexAppServerClient {
     ) -> impl Future<Output = Result<Value, ProviderTransportError>> + use<'a> {
         // Enqueue synchronously so admission order also determines stdio order. Only
         // waiting for the reply runs concurrently with other requests.
-        let request = self.send_request(method, params, steer);
-        let pending = Arc::clone(&self.pending);
-        let pending_steers = Arc::clone(&self.pending_steers);
+        let request = self
+            .send_request(method, params, steer)
+            .map(|(id_key, rx)| {
+                let guard = PendingRequestGuard {
+                    pending: Arc::clone(&self.pending),
+                    pending_steers: Arc::clone(&self.pending_steers),
+                    id_key: Some(id_key),
+                };
+                (guard, rx)
+            });
         async move {
-            let (id_key, rx) = request?;
+            let (mut guard, rx) = request?;
             match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err(ProviderTransportError::protocol(format!(
-                    "Codex app-server dropped response channel for {method}"
-                ))),
-                Err(_) => {
-                    pending.lock().remove(&id_key);
-                    pending_steers.lock().remove(&id_key);
-                    Err(ProviderTransportError::timeout(format!(
-                        "Codex app-server request {method} timed out"
+                Ok(Ok(res)) => {
+                    guard.disarm();
+                    res
+                }
+                Ok(Err(_)) => {
+                    guard.disarm();
+                    Err(ProviderTransportError::protocol(format!(
+                        "Codex app-server dropped response channel for {method}"
                     )))
                 }
+                Err(_) => Err(ProviderTransportError::timeout(format!(
+                    "Codex app-server request {method} timed out"
+                ))),
             }
         }
     }
@@ -919,10 +961,19 @@ async fn handle_server_initiated_request(
             );
             Ok(json!({ "action": "decline", "content": null, "_meta": null }))
         }
-        "item/tool/requestUserInput" => match tool_handler {
-            Some(h) => Ok(h.request_user_input(method, params).await),
-            None => Ok(json!({ "answers": {} })),
-        },
+        "item/tool/requestUserInput" => {
+            if !authorized_allows_any(
+                authorized_tool_names,
+                &["AskUserQuestion", "ask_user_question"],
+            ) {
+                Ok(json!({ "answers": {} }))
+            } else {
+                match tool_handler {
+                    Some(h) => Ok(h.request_user_input(method, params).await),
+                    None => Ok(json!({ "answers": {} })),
+                }
+            }
+        }
         other => Err(format!("Unsupported server request method: {other}")),
     }
 }
@@ -1031,5 +1082,139 @@ mod tests {
         .unwrap();
         assert_eq!(ok["success"], json!(true));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn request_user_input_enforces_authorized_tool_names() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct InputHandler(Arc<AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl DynamicToolHandler for InputHandler {
+            async fn call_tool(
+                &self,
+                _name: &str,
+                _arguments: Map<String, Value>,
+            ) -> DynamicToolCallOutput {
+                DynamicToolCallOutput::text(String::new(), false)
+            }
+
+            async fn request_user_input(&self, _method: &str, _params: &Value) -> Value {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                json!({ "answers": { "q1": "yes" } })
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler: Arc<dyn DynamicToolHandler> = Arc::new(InputHandler(Arc::clone(&calls)));
+
+        let denied = handle_server_initiated_request(
+            "item/tool/requestUserInput",
+            &json!({}),
+            Some(Arc::clone(&handler)),
+            Some(&["read".to_string()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied, json!({ "answers": {} }));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        for allowed in [
+            Some(vec!["AskUserQuestion".to_string()]),
+            Some(vec!["ask_user_question".to_string()]),
+            None,
+        ] {
+            let res = handle_server_initiated_request(
+                "item/tool/requestUserInput",
+                &json!({}),
+                Some(Arc::clone(&handler)),
+                allowed.as_deref(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res, json!({ "answers": { "q1": "yes" } }));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let no_handler = handle_server_initiated_request(
+            "item/tool/requestUserInput",
+            &json!({}),
+            None,
+            Some(&["AskUserQuestion".to_string()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(no_handler, json!({ "answers": {} }));
+    }
+
+    #[tokio::test]
+    async fn request_tracking_steer_drop_cleans_pending_maps() {
+        let (stdin_tx, _stdin_rx) = mpsc::unbounded_channel();
+        let client = CodexAppServerClient {
+            stdin_tx,
+            pending: Arc::default(),
+            subscribers: Arc::default(),
+            child: AsyncMutex::new(None),
+            next_id: AtomicU64::new(1),
+            closed: Arc::new(AtomicBool::new(false)),
+            shutdown: CancellationToken::new(),
+            pending_steers: Arc::default(),
+            accepted_steers: Arc::default(),
+            stderr_tail: Arc::default(),
+        };
+        let steer = || AcceptedNativeSteer {
+            seq: 0,
+            thread_id: "thr-1".to_owned(),
+            turn_id: "turn-1".to_owned(),
+            input: Vec::new(),
+        };
+
+        // Dropped before first poll.
+        let unpolled = client.request_tracking_steer(
+            "turn/steer",
+            None,
+            Duration::from_secs(30),
+            Some(steer()),
+        );
+        assert_eq!(client.pending.lock().len(), 1);
+        assert_eq!(client.pending_steers.lock().len(), 1);
+        drop(unpolled);
+        assert!(client.pending.lock().is_empty());
+        assert!(client.pending_steers.lock().is_empty());
+
+        // Dropped while suspended awaiting a reply.
+        let in_flight = client.request_tracking_steer(
+            "turn/steer",
+            None,
+            Duration::from_secs(30),
+            Some(steer()),
+        );
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let _ = cancel_tx.send(());
+        tokio::select! {
+            biased;
+            res = in_flight => panic!("unexpected completion: {res:?}"),
+            _ = cancel_rx => {}
+        }
+        assert!(client.pending.lock().is_empty());
+        assert!(client.pending_steers.lock().is_empty());
+
+        // Normal completion disarms guard and returns response.
+        let fut = client.request_tracking_steer(
+            "turn/steer",
+            None,
+            Duration::from_secs(30),
+            Some(steer()),
+        );
+        let (key, tx) = {
+            let mut guard = client.pending.lock();
+            let key = guard.keys().next().cloned().unwrap();
+            let tx = guard.remove(&key).unwrap();
+            (key, tx)
+        };
+        client.pending_steers.lock().remove(&key);
+        let _ = tx.send(Ok(json!({ "ok": true })));
+        assert_eq!(fut.await.unwrap(), json!({ "ok": true }));
     }
 }

@@ -928,6 +928,37 @@ fn open_or_create_confined_trash_dir(
     Ok(trash_file)
 }
 
+#[cfg(not(unix))]
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn validate_trash_dir_metadata(meta: &std::fs::Metadata) -> Result<(), FsRouteError> {
+    if is_symlink_or_reparse_point(meta) {
+        return Err(FsRouteError::forbidden(
+            ".cowork-trash must not be a symlink",
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(FsRouteError::bad_request(
+            ".cowork-trash must be a directory",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateDirPayload {
@@ -1151,14 +1182,21 @@ pub fn handle_fs_trash_with_listener(
                 "Cannot trash items already inside .cowork-trash",
             ));
         }
-        if let Ok(meta) = std::fs::symlink_metadata(&trash_dir)
-            && meta.file_type().is_symlink()
-        {
-            return Err(FsRouteError::forbidden(
-                ".cowork-trash must not be a symlink",
-            ));
+        match std::fs::symlink_metadata(&trash_dir) {
+            Ok(meta) => validate_trash_dir_metadata(&meta)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(FsRouteError::from_io(err)),
         }
         std::fs::create_dir_all(&trash_dir).map_err(FsRouteError::from_io)?;
+        let trash_meta = std::fs::symlink_metadata(&trash_dir).map_err(FsRouteError::from_io)?;
+        validate_trash_dir_metadata(&trash_meta)?;
+        let real_trash =
+            canonicalize_sync(&std::fs::canonicalize(&trash_dir).map_err(FsRouteError::from_io)?);
+        if !is_inside(&containing_root, &real_trash) {
+            return Err(FsRouteError::forbidden(
+                ".cowork-trash must be inside the workspace root",
+            ));
+        }
 
         let ts = chrono::Utc::now()
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -1265,5 +1303,21 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
         }
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn trash_rejects_non_directory_cowork_trash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = canonicalize_sync(tmp.path());
+        let file = workspace.join("keep.txt");
+        std::fs::write(&file, "keep").unwrap();
+        std::fs::write(workspace.join(".cowork-trash"), "not a dir").unwrap();
+
+        let body = serde_json::to_vec(&json!({ "path": file })).unwrap();
+        let err = handle_fs_trash(std::slice::from_ref(&workspace), &workspace, &body).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.message, ".cowork-trash must be a directory");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
     }
 }

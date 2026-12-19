@@ -520,7 +520,8 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                                 let chars_str = chars.to_string();
                                 s.settings_ui.developer_overflow_threshold_edit =
                                     TextEdit::new(chars_str.as_str());
-                                s.settings_ui.developer_overflow_threshold_synced = Some(chars_str);
+                                s.settings_ui.developer_overflow_threshold_synced =
+                                    Some((id.clone(), chars_str));
                             }
                         }),
                     k,
@@ -571,7 +572,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     .build(k, t),
             );
 
-            let prev_synced = s.settings_ui.developer_overflow_threshold_synced.as_deref();
+            let prev_synced = s
+                .settings_ui
+                .developer_overflow_threshold_synced
+                .as_ref()
+                .filter(|(synced_ws, _)| synced_ws == &ws_id)
+                .map(|(_, val)| val.as_str());
             let untouched = prev_synced.is_none()
                 || Some(
                     s.settings_ui
@@ -597,24 +603,31 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
             let dirty = overflow_enabled && parsed.is_some_and(|val| val != persisted_threshold);
 
             let ws_save = ws_id.clone();
+            let ws_for_edit = ws_id.clone();
             let ws_reset = ws_id;
             let persisted_on_save = persisted_str.clone();
             let save_btn = secondary_button("Save threshold")
                 .disabled(!overflow_enabled || !dirty || error_msg.is_some())
                 .on_press(move |s: &mut AppState| {
-                    let raw = if s.settings_ui.developer_overflow_threshold_synced.is_none() {
-                        persisted_on_save.as_str()
-                    } else {
+                    let synced_for_ws = s
+                        .settings_ui
+                        .developer_overflow_threshold_synced
+                        .as_ref()
+                        .is_some_and(|(synced_ws, _)| synced_ws == &ws_save);
+                    let raw = if synced_for_ws {
                         s.settings_ui
                             .developer_overflow_threshold_edit
                             .text
                             .as_str()
+                    } else {
+                        persisted_on_save.as_str()
                     };
                     if let Some(val) = parse_overflow_threshold_draft(raw) {
                         let saved = val.to_string();
                         s.settings_ui.developer_overflow_threshold_edit =
                             TextEdit::new(saved.as_str());
-                        s.settings_ui.developer_overflow_threshold_synced = Some(saved);
+                        s.settings_ui.developer_overflow_threshold_synced =
+                            Some((ws_save.clone(), saved));
                         s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
                             workspace_id: ws_save.clone(),
                             defaults: json!({ "defaultToolOutputOverflowChars": val }),
@@ -650,7 +663,12 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 .disabled(!overflow_enabled)
                 .invalid(error_msg.is_some())
                 .on_edit(move |s: &mut AppState| {
-                    let prev_synced = s.settings_ui.developer_overflow_threshold_synced.as_deref();
+                    let prev_synced = s
+                        .settings_ui
+                        .developer_overflow_threshold_synced
+                        .as_ref()
+                        .filter(|(synced_ws, _)| synced_ws == &ws_for_edit)
+                        .map(|(_, val)| val.as_str());
                     let untouched = prev_synced.is_none()
                         || Some(
                             s.settings_ui
@@ -662,7 +680,7 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                         s.settings_ui.developer_overflow_threshold_edit =
                             TextEdit::new(synced_for_edit.as_str());
                         s.settings_ui.developer_overflow_threshold_synced =
-                            Some(synced_for_edit.clone());
+                            Some((ws_for_edit.clone(), synced_for_edit.clone()));
                     }
                     &mut s.settings_ui.developer_overflow_threshold_edit
                 })

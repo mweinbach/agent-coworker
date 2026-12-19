@@ -6,12 +6,14 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::zip_guard::{
-    BoundedZipArchive, OoxmlMedia, archive_file_names, decode_general_ref, decode_xml_text,
-    local_tag_name, normalize_whitespace, open_bounded_zip, read_media, read_zip_text,
-    unescape_xml_str,
+    BoundedZipArchive, MAX_OOXML_TEXT_CHARS, OoxmlMedia, archive_file_names, decode_general_ref,
+    decode_xml_text, local_tag_name, normalize_whitespace, open_bounded_zip, read_media,
+    read_zip_text, unescape_xml_str,
 };
 
 pub const MAX_DOCX_STRUCTURAL_ITEMS: usize = 100_000;
+const MAX_TRACKED_CHANGE_DEPTH: usize = 64;
+const MAX_TRACKED_CHANGE_TEXT_BYTES: usize = MAX_OOXML_TEXT_CHARS * 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,19 +77,19 @@ pub fn extract_docx_snapshot(bytes: &[u8]) -> Result<DocxSnapshot, String> {
     let (paragraphs, headings, tables) = parse_document_body(&doc_xml)?;
     let headers = read_section_parts(&mut archive, "word/header")?;
     let footers = read_section_parts(&mut archive, "word/footer")?;
-    let tracked_changes = read_tracked_changes(&mut archive)?;
-
-    let total_items = paragraphs.len()
-        + headings.len()
-        + tables.len()
-        + headers.len()
-        + footers.len()
-        + tracked_changes.len();
-    if total_items > MAX_DOCX_STRUCTURAL_ITEMS {
+    let base_items = paragraphs
+        .len()
+        .saturating_add(headings.len())
+        .saturating_add(tables.len())
+        .saturating_add(headers.len())
+        .saturating_add(footers.len());
+    if base_items > MAX_DOCX_STRUCTURAL_ITEMS {
         return Err(format!(
             "DOCX structure exceeds the {MAX_DOCX_STRUCTURAL_ITEMS}-item limit."
         ));
     }
+    let tracked_changes =
+        read_tracked_changes(&mut archive, MAX_DOCX_STRUCTURAL_ITEMS - base_items)?;
 
     let media = read_media(&mut archive, "word/media/", None)?;
     Ok(DocxSnapshot {
@@ -426,6 +428,7 @@ fn collect_paragraphs_text(xml: &str) -> Result<Vec<String>, String> {
 
 fn read_tracked_changes(
     archive: &mut BoundedZipArchive<'_>,
+    max_items: usize,
 ) -> Result<Vec<DocxTrackedChange>, String> {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -439,19 +442,33 @@ fn read_tracked_changes(
     parts.sort();
 
     let mut changes = Vec::new();
+    let mut remaining_text_bytes = MAX_TRACKED_CHANGE_TEXT_BYTES;
     for part in parts {
         let xml = read_zip_text(archive, &part)?;
-        changes.extend(extract_tracked_changes_for_tag(&xml, "ins", "insertion")?);
-        changes.extend(extract_tracked_changes_for_tag(&xml, "del", "deletion")?);
+        for (tag, kind) in [("ins", "insertion"), ("del", "deletion")] {
+            let (part_changes, used_bytes) = extract_tracked_changes_for_tag_with_limits(
+                &xml,
+                tag,
+                kind,
+                MAX_TRACKED_CHANGE_DEPTH,
+                max_items.saturating_sub(changes.len()),
+                remaining_text_bytes,
+            )?;
+            remaining_text_bytes = remaining_text_bytes.saturating_sub(used_bytes);
+            changes.extend(part_changes);
+        }
     }
     Ok(changes)
 }
 
-fn extract_tracked_changes_for_tag(
+fn extract_tracked_changes_for_tag_with_limits(
     xml: &str,
     target_tag: &str,
     change_type: &str,
-) -> Result<Vec<DocxTrackedChange>, String> {
+    max_depth: usize,
+    max_items: usize,
+    max_text_bytes: usize,
+) -> Result<(Vec<DocxTrackedChange>, usize), String> {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
     let mut out = Vec::new();
@@ -466,12 +483,23 @@ fn extract_tracked_changes_for_tag(
     let mut stack: Vec<ActiveChange> = Vec::new();
     let mut in_text_tag = false;
     let mut cur_token = String::new();
+    let mut total_text_bytes: usize = 0;
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let tag = local_tag_name(e.name().as_ref());
                 if tag == target_tag {
+                    if stack.len() >= max_depth {
+                        return Err(format!(
+                            "DOCX tracked changes exceed the {MAX_TRACKED_CHANGE_DEPTH}-level nesting limit."
+                        ));
+                    }
+                    if out.len().saturating_add(stack.len()) >= max_items {
+                        return Err(format!(
+                            "DOCX structure exceeds the {MAX_DOCX_STRUCTURAL_ITEMS}-item limit."
+                        ));
+                    }
                     let mut id = None;
                     let mut author = None;
                     let mut date = None;
@@ -499,6 +527,11 @@ fn extract_tracked_changes_for_tag(
             }
             Ok(Event::Empty(e)) => {
                 if local_tag_name(e.name().as_ref()) == target_tag {
+                    if out.len().saturating_add(stack.len()) >= max_items {
+                        return Err(format!(
+                            "DOCX structure exceeds the {MAX_DOCX_STRUCTURAL_ITEMS}-item limit."
+                        ));
+                    }
                     let mut id = None;
                     let mut author = None;
                     let mut date = None;
@@ -522,16 +555,43 @@ fn extract_tracked_changes_for_tag(
                 }
             }
             Ok(Event::Text(t)) if in_text_tag => {
-                cur_token.push_str(&decode_xml_text(&t));
+                let piece = decode_xml_text(&t);
+                if total_text_bytes
+                    .saturating_add(cur_token.len())
+                    .saturating_add(piece.len())
+                    > max_text_bytes
+                {
+                    return Err(format!(
+                        "DOCX tracked changes text exceeds the {MAX_TRACKED_CHANGE_TEXT_BYTES}-byte limit."
+                    ));
+                }
+                cur_token.push_str(&piece);
             }
             Ok(Event::GeneralRef(g)) if in_text_tag => {
-                cur_token.push_str(&decode_general_ref(&g));
+                let piece = decode_general_ref(&g);
+                if total_text_bytes
+                    .saturating_add(cur_token.len())
+                    .saturating_add(piece.len())
+                    > max_text_bytes
+                {
+                    return Err(format!(
+                        "DOCX tracked changes text exceeds the {MAX_TRACKED_CHANGE_TEXT_BYTES}-byte limit."
+                    ));
+                }
+                cur_token.push_str(&piece);
             }
             Ok(Event::End(e)) => {
                 let tag = local_tag_name(e.name().as_ref());
                 if in_text_tag && matches!(tag.as_str(), "t" | "instrText" | "delText") {
                     in_text_tag = false;
                     if !cur_token.is_empty() {
+                        let added = cur_token.len().saturating_mul(stack.len());
+                        total_text_bytes = total_text_bytes.saturating_add(added);
+                        if total_text_bytes > max_text_bytes {
+                            return Err(format!(
+                                "DOCX tracked changes text exceeds the {MAX_TRACKED_CHANGE_TEXT_BYTES}-byte limit."
+                            ));
+                        }
                         let token = std::mem::take(&mut cur_token);
                         for active in &mut stack {
                             active.tokens.push(token.clone());
@@ -555,5 +615,51 @@ fn extract_tracked_changes_for_tag(
         }
         buf.clear();
     }
-    Ok(out)
+    Ok((out, total_text_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracked_changes_enforce_depth_text_and_item_limits() {
+        let deep = format!(
+            "<w:body>{}{}{}</w:body>",
+            "<w:ins>".repeat(4),
+            "<w:t>x</w:t>",
+            "</w:ins>".repeat(4)
+        );
+        assert!(
+            extract_tracked_changes_for_tag_with_limits(&deep, "ins", "insertion", 3, 100, 1024)
+                .is_err()
+        );
+        let (ok, used) =
+            extract_tracked_changes_for_tag_with_limits(&deep, "ins", "insertion", 4, 100, 1024)
+                .unwrap();
+        assert_eq!(ok.len(), 4);
+        assert_eq!(used, 4);
+
+        // Quadratic amplification: 3 nested `<w:ins>` around 4 bytes = 12 cumulative bytes.
+        let nested = "<w:ins><w:ins><w:ins><w:t>abcd</w:t></w:ins></w:ins></w:ins>";
+        assert!(
+            extract_tracked_changes_for_tag_with_limits(nested, "ins", "insertion", 10, 100, 11)
+                .is_err()
+        );
+        assert!(
+            extract_tracked_changes_for_tag_with_limits(nested, "ins", "insertion", 10, 100, 12)
+                .is_ok()
+        );
+
+        // Item count cap rejects both nested open tags and empty tags incrementally.
+        assert!(
+            extract_tracked_changes_for_tag_with_limits(nested, "ins", "insertion", 10, 2, 1024)
+                .is_err()
+        );
+        let empties = "<w:ins/><w:ins/><w:ins/>";
+        assert!(
+            extract_tracked_changes_for_tag_with_limits(empties, "ins", "insertion", 10, 2, 1024)
+                .is_err()
+        );
+    }
 }

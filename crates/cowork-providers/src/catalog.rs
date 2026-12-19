@@ -29,7 +29,9 @@ use crate::bedrock::{
     compute_bedrock_auth_fingerprint, discover_bedrock_models, mask_bedrock_field_values,
     resolve_bedrock_auth_config,
 };
-use crate::chat_completions::{LmStudioControlClient, ProviderQuirks, resolve_lmstudio_options};
+use crate::chat_completions::{
+    LmStudioControlClient, ProviderQuirks, is_loopback_lmstudio_url, resolve_lmstudio_options,
+};
 use crate::codex_app_server::{
     CodexAppServerClient, list_codex_models, resolve_codex_app_server_status,
 };
@@ -37,9 +39,15 @@ use crate::google_reasoning::{
     GoogleApiThinkingHint, apply_google_reasoning_metadata, extract_google_api_model_thinking,
     google_api_hint_from_runtime_options, resolve_google_model_reasoning,
 };
-use crate::sse::build_http_client;
+use crate::sse::{build_http_client, build_loopback_http_client, read_body_limited};
 
 const DEFAULT_DISCOVERY_TIMEOUT_MS: u64 = 10_000;
+const MAX_CATALOG_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_catalog_json(resp: reqwest::Response) -> Result<Value, String> {
+    let body = read_body_limited(resp, MAX_CATALOG_RESPONSE_BYTES).await?;
+    serde_json::from_slice(&body).map_err(|e| e.to_string())
+}
 
 /// `ProviderCatalogModelEntry::runtime_options` key recording a model's compaction mode when
 /// enabled (`"auto"`; omitted when `"disabled"`).
@@ -743,7 +751,7 @@ async fn discover_api_models_http(
         if !resp.status().is_success() {
             return Err(format!("google model list failed: {}", resp.status()));
         }
-        let payload: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let payload = read_catalog_json(resp).await?;
         let mut models = Vec::new();
         for rec in extract_records_from_payload(&payload) {
             let Some(raw_name) = rec
@@ -861,7 +869,7 @@ async fn discover_api_models_http(
             if !resp.status().is_success() {
                 return Err(format!("anthropic model list failed: {}", resp.status()));
             }
-            let payload: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let payload = read_catalog_json(resp).await?;
             for rec in extract_records_from_payload(&payload) {
                 let Some(model_id) = rec.get("id").and_then(Value::as_str) else {
                     continue;
@@ -968,7 +976,7 @@ async fn discover_api_models_http(
         ));
     }
 
-    let payload: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let payload = read_catalog_json(resp).await?;
     let mut models = Vec::new();
     for rec in extract_records_from_payload(&payload) {
         let Some(model_id) = rec
@@ -1076,7 +1084,14 @@ async fn discover_lmstudio_models_read_only(
         headers.insert(AUTHORIZATION, hv);
     }
 
-    let v1_resp = client
+    let loopback_client;
+    let v1_client = if is_loopback_lmstudio_url(&normalized) {
+        loopback_client = build_loopback_http_client().map_err(|e| e.message)?;
+        &loopback_client
+    } else {
+        client
+    };
+    let v1_resp = v1_client
         .get(&v1_url)
         .headers(headers)
         .timeout(timeout.min(Duration::from_millis(2_500)))
@@ -1125,7 +1140,7 @@ async fn discover_lmstudio_models_read_only(
         ));
     }
 
-    let payload: Value = v1_resp.json().await.map_err(|e| e.to_string())?;
+    let payload = read_catalog_json(v1_resp).await?;
     let mut raw_ids = Vec::new();
     for rec in extract_records_from_payload(&payload) {
         let Some(id) = rec

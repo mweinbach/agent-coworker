@@ -152,6 +152,43 @@ pub(super) fn lstat_at(dir: &std::fs::File, name: &OsStr) -> io::Result<libc::st
     }
 }
 
+/// Clears thread-local `errno` before `libc::readdir` so a `NULL` return distinguishes end of
+/// directory (`0`) from an error (non-zero). Returns `false` on Unix targets without a mapped
+/// setter so callers do not misread a stale `errno`.
+#[cfg(unix)]
+fn clear_errno() -> bool {
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    {
+        // SAFETY: `__error` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *libc::__error() = 0 };
+        true
+    }
+    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
+    {
+        // SAFETY: `__errno_location` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *libc::__errno_location() = 0 };
+        true
+    }
+    #[cfg(any(target_os = "android", target_os = "openbsd", target_os = "netbsd"))]
+    {
+        // SAFETY: `__errno` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *libc::__errno() = 0 };
+        true
+    }
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "android",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    )))]
+    {
+        false
+    }
+}
+
 /// Whether the pinned directory `dir` contains an entry whose name is byte-for-byte `name`.
 #[cfg(unix)]
 fn directory_has_exact_entry_at(dir: &std::fs::File, name: &OsStr) -> io::Result<bool> {
@@ -192,9 +229,16 @@ fn directory_has_exact_entry_at(dir: &std::fs::File, name: &OsStr) -> io::Result
     let _guard = DirGuard(dirp);
 
     loop {
+        let errno_cleared = clear_errno();
         // SAFETY: `dirp` is a valid directory stream used exclusively by this call.
         let entry = unsafe { libc::readdir(dirp) };
         if entry.is_null() {
+            if errno_cleared
+                && let Some(code) = io::Error::last_os_error().raw_os_error()
+                && code != 0
+            {
+                return Err(io::Error::from_raw_os_error(code));
+            }
             return Ok(false);
         }
         // SAFETY: `entry` is non-null until the next `readdir`/`closedir`, and `d_name` is a
@@ -559,5 +603,18 @@ mod tests {
             "inside"
         );
         assert!(!outside_dir.join("b.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_has_exact_entry_at_clears_stale_errno_and_matches_exact_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("Report.txt"), "r").unwrap();
+        let dir = std::fs::File::open(tmp.path()).unwrap();
+
+        // Populate thread-local errno with ENOENT before scanning; EOF must not misreport it.
+        assert!(std::fs::File::open(tmp.path().join("definitely-missing")).is_err());
+        assert!(!directory_has_exact_entry_at(&dir, OsStr::new("report.txt")).unwrap());
+        assert!(directory_has_exact_entry_at(&dir, OsStr::new("Report.txt")).unwrap());
     }
 }

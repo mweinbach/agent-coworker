@@ -1806,9 +1806,10 @@ impl ProviderTransport for BedrockConverseTransport {
                     };
 
                     let content: Vec<ContentBlock> = finished_blocks.into_values().collect();
-                    if content
-                        .iter()
-                        .any(|b| matches!(b, ContentBlock::ToolCall { .. }))
+                    if stop_reason != StopReason::Length
+                        && content
+                            .iter()
+                            .any(|b| matches!(b, ContentBlock::ToolCall { .. }))
                     {
                         stop_reason = StopReason::ToolUse;
                     }

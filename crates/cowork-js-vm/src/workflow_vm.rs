@@ -648,8 +648,18 @@ pub async fn execute_workflow_module(
                                     "{\"ok\":false,\"value\":null,\"message\":\"workflow timed out\",\"spent_usd\":0.0,\"fatal\":true}".to_owned()
                                 }
                             };
-                            *slice_deadline.lock() =
-                                std::time::Instant::now() + Duration::from_millis(slice_timeout_ms);
+                            let (next_slice, expired) = clamped_slice_deadline(
+                                std::time::Instant::now(),
+                                deadline_tokio.into_std(),
+                                slice_timeout_ms,
+                            );
+                            *slice_deadline.lock() = next_slice;
+                            if expired {
+                                let mut g = cause.lock();
+                                if g.is_none() {
+                                    *g = Some(InterruptCause::TimedOut);
+                                }
+                            }
                             out
                         }
                     }),
@@ -990,4 +1000,42 @@ pub async fn execute_workflow_module(
 
 fn limits_ref(l: &IsolateLimits) -> &IsolateLimits {
     l
+}
+
+fn clamped_slice_deadline(
+    now: std::time::Instant,
+    run_deadline: std::time::Instant,
+    slice_timeout_ms: u64,
+) -> (std::time::Instant, bool) {
+    let remaining = run_deadline.saturating_duration_since(now);
+    let next = now + remaining.min(Duration::from_millis(slice_timeout_ms));
+    (next, remaining.is_zero())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamped_slice_deadline_never_exceeds_run_deadline() {
+        let now = std::time::Instant::now();
+        let far = now + Duration::from_secs(60);
+        let (next, expired) = clamped_slice_deadline(now, far, 5_000);
+        assert_eq!(next, now + Duration::from_secs(5));
+        assert!(!expired);
+
+        let near = now + Duration::from_millis(250);
+        let (next, expired) = clamped_slice_deadline(now, near, 5_000);
+        assert_eq!(next, near);
+        assert!(!expired);
+
+        let (next, expired) = clamped_slice_deadline(now, now, 5_000);
+        assert_eq!(next, now);
+        assert!(expired);
+
+        let later = now + Duration::from_millis(1);
+        let (next, expired) = clamped_slice_deadline(later, now, 5_000);
+        assert_eq!(next, later);
+        assert!(expired);
+    }
 }

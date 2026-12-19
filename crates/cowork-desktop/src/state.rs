@@ -2620,6 +2620,10 @@ pub struct AppState {
     pub(crate) pending_hydrate_threads_by_rpc_id: HashMap<u64, String>,
     pub(crate) pending_resume_threads_by_rpc_id: HashMap<u64, String>,
     pub(crate) pending_delete_threads_by_rpc_id: HashMap<u64, String>,
+    pub(crate) pending_local_transcript_request_by_thread: HashMap<String, String>,
+    pub(crate) last_applied_provider_catalog_rpc_id: u64,
+    pub(crate) last_applied_openai_connectors_rpc_id: u64,
+    pub(crate) last_applied_marketplaces_rpc_id: u64,
     pub(crate) pending_workspace_server_starts: HashSet<String>,
     pub(crate) pending_expired_archived_deletes: Vec<(String, String)>,
     pub(crate) subscribed_threads_by_workspace: HashMap<String, HashSet<String>>,
@@ -2812,6 +2816,10 @@ impl Default for AppState {
             pending_hydrate_threads_by_rpc_id: HashMap::new(),
             pending_resume_threads_by_rpc_id: HashMap::new(),
             pending_delete_threads_by_rpc_id: HashMap::new(),
+            pending_local_transcript_request_by_thread: HashMap::new(),
+            last_applied_provider_catalog_rpc_id: 0,
+            last_applied_openai_connectors_rpc_id: 0,
+            last_applied_marketplaces_rpc_id: 0,
             pending_workspace_server_starts: HashSet::new(),
             pending_expired_archived_deletes: Vec::new(),
             subscribed_threads_by_workspace: HashMap::new(),
@@ -3897,7 +3905,15 @@ impl AppState {
         {
             return true;
         }
-        self.has_unsaved_canvas_edits() || self.office_has_edits() || self.sheet_has_edits()
+        self.has_unsaved_canvas_edits()
+            || self.office_has_edits()
+            || self.sheet_has_edits()
+            || self
+                .preview_ui
+                .pdf
+                .docs
+                .values()
+                .any(|v| v.dirty() || v.saving)
     }
 
     pub(crate) fn has_unsaved_canvas_edits(&self) -> bool {
@@ -4841,7 +4857,12 @@ impl AppState {
         );
     }
 
-    fn request_canvas_save_as(&mut self, path: String) {
+    fn request_canvas_save_as(
+        &mut self,
+        path: String,
+        document_id: Option<String>,
+        generation: Option<u64>,
+    ) {
         let trimmed = path.trim().to_string();
         if trimmed.is_empty() {
             return;
@@ -4849,6 +4870,13 @@ impl AppState {
         let Some(doc) = self.canvas_document.as_mut() else {
             return;
         };
+        if document_id
+            .as_deref()
+            .is_some_and(|expected| expected != doc.document_id)
+            || generation.is_some_and(|expected| expected != doc.generation)
+        {
+            return;
+        }
         if doc.truncated
             || matches!(
                 doc.status,
@@ -5447,6 +5475,8 @@ impl AppState {
             }
         }
         let request_id = self.next_tag("transcript");
+        self.pending_local_transcript_request_by_thread
+            .insert(thread_id.to_string(), request_id.clone());
         self.send_native(NativeCommand::ReadLocalTranscript {
             request_id,
             thread_id: thread_id.to_string(),
@@ -5455,10 +5485,13 @@ impl AppState {
     }
 
     fn replay_local_transcript(&mut self, thread_id: &str, entries: Vec<TranscriptLogEntry>) {
-        let should_skip_for_live = self
-            .thread_runtime_by_id
-            .get(thread_id)
-            .is_some_and(|rt| rt.hydrated && !rt.transcript_only && rt.last_event_seq > 0);
+        let should_skip_for_live = self.thread_runtime_by_id.get(thread_id).is_some_and(|rt| {
+            (rt.hydrated && !rt.transcript_only)
+                || rt.streaming
+                || rt.active_turn_id.is_some()
+                || rt.pending_turn_count > 0
+                || !rt.pending_interactions.is_empty()
+        });
         if should_skip_for_live {
             if let Some(rt) = self.thread_runtime_by_id.get_mut(thread_id) {
                 rt.hydrating = false;
@@ -5842,6 +5875,8 @@ impl AppState {
                 .entry(new_id.to_string())
                 .or_insert(usage);
         }
+        self.pending_local_transcript_request_by_thread
+            .remove(old_id);
         if old_id != new_id {
             self.rekeyed_thread_ids
                 .insert(old_id.to_string(), new_id.to_string());
@@ -6699,6 +6734,9 @@ impl AppState {
                 browser_access_token,
             } => {
                 self.pending_workspace_server_starts.remove(&workspace_id);
+                if !self.workspaces.iter().any(|w| w.id == workspace_id) {
+                    return false;
+                }
                 let rt = self
                     .workspace_runtime_by_id
                     .entry(workspace_id.clone())
@@ -6787,6 +6825,20 @@ impl AppState {
                         .collect();
                     for id in stale_resume_ids {
                         self.pending_resume_threads_by_rpc_id.remove(&id);
+                    }
+                    let stale_hydrate_entries: Vec<(u64, String)> = self
+                        .pending_hydrate_threads_by_rpc_id
+                        .iter()
+                        .filter(|(_, tid)| {
+                            self.workspace_for_thread(tid).as_deref() == Some(workspace_id.as_str())
+                        })
+                        .map(|(&id, tid)| (id, tid.clone()))
+                        .collect();
+                    for (id, tid) in stale_hydrate_entries {
+                        self.pending_hydrate_threads_by_rpc_id.remove(&id);
+                        if let Some(rt) = self.thread_runtime_by_id.get_mut(&tid) {
+                            rt.hydrating = false;
+                        }
                     }
                     let cleared_feedback_tasks: Vec<(String, String)> = self
                         .pending_task_feedback_rpcs
@@ -7190,21 +7242,37 @@ impl AppState {
                 self.set_confirm_dialog_for_window(target, req);
             }
             StoreEvent::LocalTranscriptLoaded {
-                thread_id, result, ..
-            } => match result {
-                Ok(entries) => self.replay_local_transcript(&thread_id, entries),
-                Err(err) => {
-                    let was_hydrated = self
-                        .thread_runtime_by_id
-                        .get(&thread_id)
-                        .is_some_and(|rt| rt.hydrated);
-                    let rt = self.thread_runtime_by_id.entry(thread_id).or_default();
-                    rt.hydrating = false;
-                    if !was_hydrated {
-                        rt.last_error = Some(err);
+                request_id,
+                thread_id,
+                result,
+            } => {
+                if self
+                    .pending_local_transcript_request_by_thread
+                    .get(&thread_id)
+                    .is_none_or(|expected| expected.as_str() != request_id)
+                {
+                    return false;
+                }
+                self.pending_local_transcript_request_by_thread
+                    .remove(&thread_id);
+                if !self.threads.iter().any(|t| t.id == thread_id) {
+                    return false;
+                }
+                match result {
+                    Ok(entries) => self.replay_local_transcript(&thread_id, entries),
+                    Err(err) => {
+                        let was_hydrated = self
+                            .thread_runtime_by_id
+                            .get(&thread_id)
+                            .is_some_and(|rt| rt.hydrated);
+                        let rt = self.thread_runtime_by_id.entry(thread_id).or_default();
+                        rt.hydrating = false;
+                        if !was_hydrated {
+                            rt.last_error = Some(err);
+                        }
                     }
                 }
-            },
+            }
             StoreEvent::ProductAnalyticsStateUpdated(val) => {
                 if self.product_analytics == val {
                     return false;
@@ -9578,7 +9646,7 @@ impl AppState {
                 self.request_canvas_save();
             }
             ChatAction::SaveCanvasDocumentAs { path } => {
-                self.request_canvas_save_as(path);
+                self.request_canvas_save_as(path, None, None);
             }
             ChatAction::CloseCanvasDocument => {
                 self.close_canvas_document();
@@ -12744,6 +12812,55 @@ impl AppState {
                 {
                     self.shell_ui.task_create_idempotency_key = None;
                 }
+                let removed_canvas_gen = self
+                    .canvas_document
+                    .as_ref()
+                    .filter(|d| d.workspace_id == workspace_id)
+                    .map(|d| d.generation);
+                let removed_rpc_ids: HashSet<u64> = self
+                    .pending_rpc_meta
+                    .iter()
+                    .filter(|(_, meta)| meta.workspace_id == workspace_id)
+                    .map(|(&id, _)| id)
+                    .collect();
+                self.pending_rpc_meta
+                    .retain(|_, meta| meta.workspace_id != workspace_id);
+                let removed_thread_set: HashSet<&str> =
+                    removed_thread_ids.iter().map(String::as_str).collect();
+                self.pending_resume_threads_by_rpc_id.retain(|id, tid| {
+                    !removed_rpc_ids.contains(id) && !removed_thread_set.contains(tid.as_str())
+                });
+                self.pending_hydrate_threads_by_rpc_id.retain(|id, tid| {
+                    !removed_rpc_ids.contains(id) && !removed_thread_set.contains(tid.as_str())
+                });
+                self.pending_delete_threads_by_rpc_id.retain(|id, tid| {
+                    !removed_rpc_ids.contains(id) && !removed_thread_set.contains(tid.as_str())
+                });
+                self.pending_draft_threads_by_rpc_id.retain(|id, tid| {
+                    !removed_rpc_ids.contains(id) && !removed_thread_set.contains(tid.as_str())
+                });
+                self.pending_draft_config_by_rpc_id.retain(|id, tid| {
+                    !removed_rpc_ids.contains(id) && !removed_thread_set.contains(tid.as_str())
+                });
+                self.pending_reasoning_effort_config_by_rpc_id
+                    .retain(|id, (tid, _, _)| {
+                        !removed_rpc_ids.contains(id) && !removed_thread_set.contains(tid.as_str())
+                    });
+                self.pending_model_set_by_rpc_id.retain(|id, pending| {
+                    !removed_rpc_ids.contains(id)
+                        && !removed_thread_set.contains(pending.thread_id.as_str())
+                });
+                self.pending_section_create_by_rpc_id.retain(|id, pending| {
+                    !removed_rpc_ids.contains(id)
+                        && !removed_thread_set.contains(pending.thread_id.as_str())
+                });
+                self.pending_project_move_by_rpc_id.retain(|id, pending| {
+                    !removed_rpc_ids.contains(id)
+                        && !removed_thread_set.contains(pending.thread_id.as_str())
+                });
+                self.pending_canvas_rpcs.retain(|id, pending| {
+                    !removed_rpc_ids.contains(id) && removed_canvas_gen != Some(pending.generation)
+                });
                 for id in &removed_thread_ids {
                     self.thread_runtime_by_id.remove(id);
                     self.composer_drafts.remove(id);
@@ -12751,11 +12868,16 @@ impl AppState {
                     self.usage_by_thread.remove(id);
                     self.attachment_previews_by_key.remove(id);
                     self.pending_upload_stages_by_key.remove(id);
+                    self.pending_local_transcript_request_by_thread.remove(id);
+                    self.chat_ui.prune_for_removed_thread(id);
                 }
                 let removed_landing_key = format!("new:project:{workspace_id}");
                 self.composer_drafts.remove(&removed_landing_key);
                 self.attachment_previews_by_key.remove(&removed_landing_key);
                 self.pending_upload_stages_by_key
+                    .remove(&removed_landing_key);
+                self.chat_ui
+                    .cached_composer_edits
                     .remove(&removed_landing_key);
                 self.explorer_entries_by_workspace
                     .retain(|(ws_id, _), _| ws_id != &workspace_id);
@@ -12862,6 +12984,16 @@ impl AppState {
                     self.settings_ui.mcp_editor_saving = false;
                     self.settings_ui.mcp_editor_error = None;
                 }
+                if self
+                    .settings_ui
+                    .developer_overflow_threshold_workspace
+                    .as_deref()
+                    == Some(workspace_id.as_str())
+                {
+                    self.settings_ui.developer_overflow_threshold_workspace = None;
+                    self.settings_ui.developer_overflow_threshold_synced = None;
+                    self.settings_ui.developer_overflow_threshold_edit = TextEdit::new("");
+                }
                 if self.active_workspace_id != prev_active_ws
                     || self.resolve_management_workspace_id() != prev_mgmt_ws.as_deref()
                 {
@@ -12879,6 +13011,8 @@ impl AppState {
                     .is_some_and(|d| d.workspace_id == workspace_id)
                 {
                     self.force_close_canvas_document();
+                    self.pending_rpc_meta
+                        .retain(|_, meta| meta.workspace_id != workspace_id);
                 }
                 self.sync_active_explorer_dir();
                 self.persist_state();
@@ -15201,7 +15335,11 @@ impl AppState {
                 if method == "cowork/provider/model/setEnabled" {
                     self.pending_model_pref_updates.remove(&request_id);
                 }
-                self.apply_provider_catalog_event(&payload);
+                if request_id == 0 || request_id >= self.last_applied_provider_catalog_rpc_id {
+                    self.last_applied_provider_catalog_rpc_id =
+                        self.last_applied_provider_catalog_rpc_id.max(request_id);
+                    self.apply_provider_catalog_event(&payload);
+                }
                 if method == "cowork/provider/catalog/read" {
                     self.finish_provider_catalog_refresh_rpc(workspace_id, request_id);
                 }
@@ -15334,7 +15472,7 @@ impl AppState {
                     && self
                         .pending_mcp_upsert_rpc
                         .as_ref()
-                        .is_none_or(|(id, _)| *id == request_id)
+                        .is_some_and(|(id, ws)| *id == request_id && ws == workspace_id)
                 {
                     self.pending_mcp_upsert_rpc = None;
                     self.settings_ui.mcp_editor_open = false;
@@ -15424,7 +15562,7 @@ impl AppState {
                     && self
                         .pending_agent_profile_upsert_rpc
                         .as_ref()
-                        .is_none_or(|(id, _)| *id == request_id)
+                        .is_some_and(|(id, ws)| *id == request_id && ws == workspace_id)
                 {
                     self.pending_agent_profile_upsert_rpc = None;
                     self.settings_ui.subagent_saving = false;
@@ -15446,9 +15584,13 @@ impl AppState {
             "cowork/connectors/openai-native/list"
             | "cowork/connectors/openai-native/refresh"
             | "cowork/connectors/openai-native/setEnabled" => {
-                let target = payload.get("event").unwrap_or(&payload);
-                if let Some(arr) = target.get("connectors").and_then(Value::as_array) {
-                    self.openai_native_connectors = arr.clone();
+                if request_id == 0 || request_id >= self.last_applied_openai_connectors_rpc_id {
+                    self.last_applied_openai_connectors_rpc_id =
+                        self.last_applied_openai_connectors_rpc_id.max(request_id);
+                    let target = payload.get("event").unwrap_or(&payload);
+                    if let Some(arr) = target.get("connectors").and_then(Value::as_array) {
+                        self.openai_native_connectors = arr.clone();
+                    }
                 }
             }
             "cowork/plugins/read"
@@ -15489,9 +15631,13 @@ impl AppState {
             "cowork/marketplaces/read"
             | "cowork/marketplaces/add"
             | "cowork/marketplaces/remove" => {
-                let target = payload.get("event").unwrap_or(&payload);
-                if let Some(arr) = target.get("marketplaces").and_then(Value::as_array) {
-                    self.marketplaces = arr.clone();
+                if request_id == 0 || request_id >= self.last_applied_marketplaces_rpc_id {
+                    self.last_applied_marketplaces_rpc_id =
+                        self.last_applied_marketplaces_rpc_id.max(request_id);
+                    let target = payload.get("event").unwrap_or(&payload);
+                    if let Some(arr) = target.get("marketplaces").and_then(Value::as_array) {
+                        self.marketplaces = arr.clone();
+                    }
                 }
             }
             "cowork/skills/improvement/status"
@@ -16127,7 +16273,7 @@ impl AppState {
             && self
                 .pending_agent_profile_upsert_rpc
                 .as_ref()
-                .is_some_and(|(id, _)| *id == request_id)
+                .is_some_and(|(id, ws)| *id == request_id && ws == workspace_id)
         {
             self.pending_agent_profile_upsert_rpc = None;
             self.settings_ui.subagent_saving = false;
@@ -16137,7 +16283,7 @@ impl AppState {
             && self
                 .pending_mcp_upsert_rpc
                 .as_ref()
-                .is_some_and(|(id, _)| *id == request_id)
+                .is_some_and(|(id, ws)| *id == request_id && ws == workspace_id)
         {
             self.pending_mcp_upsert_rpc = None;
             self.settings_ui.mcp_editor_saving = false;
@@ -16585,6 +16731,10 @@ impl AppState {
         request_id: u64,
         payload: &Value,
     ) {
+        if !self.workspaces.iter().any(|w| w.id == workspace_id) {
+            self.pending_draft_threads_by_rpc_id.remove(&request_id);
+            return;
+        }
         let thread_val = payload.get("thread").unwrap_or(payload);
         let Some(server_id) = thread_val
             .get("id")
@@ -17112,6 +17262,10 @@ impl AppState {
                 );
             }
         }
+        if !stale_snapshot {
+            self.pending_local_transcript_request_by_thread
+                .remove(&session_id);
+        }
         if schedule_stale_rehydrate
             && self.is_workspace_ws_connected(workspace_id)
             && !self
@@ -17352,6 +17506,7 @@ impl AppState {
         self.settings_ui.advanced_memory_editing_slug = None;
         self.settings_ui.advanced_memory_delete_confirm_slug = None;
         self.settings_ui.expanded_advanced_memory_slugs.clear();
+        self.settings_ui.skill_restore_confirm_name = None;
 
         let target_ws_id = self
             .resolve_management_workspace_id()
@@ -17838,6 +17993,9 @@ impl AppState {
         self.settings_ui.mcp_api_key_edits.clear();
         self.settings_ui.mcp_oauth_entry_key = None;
         self.settings_ui.mcp_oauth_code_edit = TextEdit::new("");
+        self.settings_ui.tool_key_exa_edit = TextEdit::new("");
+        self.settings_ui.tool_key_parallel_edit = TextEdit::new("");
+        self.settings_ui.skill_restore_confirm_name = None;
     }
 
     fn sync_active_workspace_mcp_servers(&mut self) {
@@ -18142,7 +18300,7 @@ impl AppState {
     fn sync_active_workspace_backups(&mut self) {
         self.settings_ui.backup_selected_id = None;
         self.settings_ui.backup_delete_confirm_id = None;
-        self.settings_ui.backup_restore_confirm_open = false;
+        self.settings_ui.backup_restore_confirm_id = None;
         if let Some(ws_id) = self.active_workspace_id.as_deref() {
             if let Some(rt) = self.workspace_runtime_by_id.get(ws_id) {
                 self.backups = if rt.backups_loaded {
@@ -18844,6 +19002,8 @@ impl AppState {
             self.attachment_previews_by_key.remove(id);
             self.pending_upload_stages_by_key.remove(id);
             self.pending_thread_messages.remove(id);
+            self.pending_local_transcript_request_by_thread.remove(id);
+            self.chat_ui.prune_for_removed_thread(id);
             if let Some(subs) = self.subscribed_threads_by_workspace.get_mut(workspace_id) {
                 subs.remove(id);
             }
@@ -30950,6 +31110,9 @@ mod tests {
             },
         ];
 
+        state
+            .pending_local_transcript_request_by_thread
+            .insert("th-legacy".to_string(), "req-legacy".to_string());
         state.apply_store_event(StoreEvent::LocalTranscriptLoaded {
             request_id: "req-legacy".to_string(),
             thread_id: "th-legacy".to_string(),
@@ -31076,6 +31239,9 @@ mod tests {
             },
         ];
 
+        state
+            .pending_local_transcript_request_by_thread
+            .insert("th-steer".to_string(), "req-steer".to_string());
         state.apply_store_event(StoreEvent::LocalTranscriptLoaded {
             request_id: "req-steer".to_string(),
             thread_id: "th-steer".to_string(),
@@ -34558,7 +34724,8 @@ mod tests {
         // and requests B's backup list.
         state.settings_ui.backup_selected_id = Some("sess-a::cp-a1".to_string());
         state.settings_ui.backup_delete_confirm_id = state.settings_ui.backup_selected_id.clone();
-        state.settings_ui.backup_restore_confirm_open = true;
+        state.settings_ui.backup_restore_confirm_id =
+            Some(("ws-a".to_string(), "sess-a::cp-a1".to_string()));
         let before_switch = state.services.emitted_ws_commands.len();
         state.dispatch(Action::Navigate(NavAction::SelectWorkspace(
             "ws-b".to_string(),
@@ -34567,7 +34734,7 @@ mod tests {
         assert!(state.backup_delta.is_none());
         assert!(state.settings_ui.backup_selected_id.is_none());
         assert!(state.settings_ui.backup_delete_confirm_id.is_none());
-        assert!(!state.settings_ui.backup_restore_confirm_open);
+        assert!(state.settings_ui.backup_restore_confirm_id.is_none());
         assert!(state.backups_for_workspace("ws-b").is_empty());
         assert!(
             state.services.emitted_ws_commands[before_switch..]
@@ -41266,5 +41433,455 @@ mod tests {
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[1].2["input"], "Second draft prompt");
         assert_eq!(state.thread_runtime_by_id["th-srv"].pending_turn_count, 1);
+    }
+
+    #[test]
+    fn local_transcript_loaded_rejects_stale_deleted_and_live_threads() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "One", "/tmp/one", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-1".into(),
+            workspace_id: "ws-1".into(),
+            ..Default::default()
+        });
+        let entry = |text: &str| TranscriptLogEntry {
+            ts: "2026-01-01T00:00:00Z".into(),
+            thread_id: "th-1".into(),
+            direction: "client".into(),
+            payload: json!({ "type": "user_message", "text": text }),
+        };
+
+        // Mismatched / unrequested request_id is ignored.
+        state.apply_store_event(StoreEvent::LocalTranscriptLoaded {
+            request_id: "transcript-unknown".into(),
+            thread_id: "th-1".into(),
+            result: Ok(vec![entry("stale")]),
+        });
+        assert!(!state.thread_runtime_by_id.contains_key("th-1"));
+
+        // Second request supersedes the first.
+        state.request_local_transcript("th-1");
+        let first_id = state.pending_local_transcript_request_by_thread["th-1"].clone();
+        state.request_local_transcript("th-1");
+        let second_id = state.pending_local_transcript_request_by_thread["th-1"].clone();
+        assert_ne!(first_id, second_id);
+        state.apply_store_event(StoreEvent::LocalTranscriptLoaded {
+            request_id: first_id,
+            thread_id: "th-1".into(),
+            result: Ok(vec![entry("old")]),
+        });
+
+        // Live hydrated snapshot with last_event_seq == 0 clears pending tracking and blocks overwrite.
+        state.apply_thread_snapshot_response(
+            "ws-1",
+            &json!({ "coworkSnapshot": { "sessionId": "th-1", "title": "Live", "lastEventSeq": 0 } }),
+        );
+        assert!(
+            !state
+                .pending_local_transcript_request_by_thread
+                .contains_key("th-1")
+        );
+        state.apply_store_event(StoreEvent::LocalTranscriptLoaded {
+            request_id: second_id,
+            thread_id: "th-1".into(),
+            result: Ok(vec![entry("old-2")]),
+        });
+        assert!(state.thread_runtime_by_id["th-1"].feed.is_empty());
+        assert!(!state.thread_runtime_by_id["th-1"].transcript_only);
+
+        // Even with a fresh request, replay skips overwriting an active/streaming runtime.
+        state.request_local_transcript("th-1");
+        let third_id = state.pending_local_transcript_request_by_thread["th-1"].clone();
+        let rt = state.thread_runtime_by_id.get_mut("th-1").unwrap();
+        rt.hydrated = false;
+        rt.streaming = true;
+        rt.hydrating = true;
+        state.apply_store_event(StoreEvent::LocalTranscriptLoaded {
+            request_id: third_id,
+            thread_id: "th-1".into(),
+            result: Ok(vec![entry("should-skip")]),
+        });
+        assert!(!state.thread_runtime_by_id["th-1"].hydrating);
+        assert!(state.thread_runtime_by_id["th-1"].streaming);
+        assert!(state.thread_runtime_by_id["th-1"].feed.is_empty());
+
+        // Deleting a thread clears pending transcript tracking and chat_ui per-thread caches.
+        state.request_local_transcript("th-1");
+        state
+            .chat_ui
+            .feed_visible_count_by_thread
+            .insert("th-1".into(), 120);
+        state
+            .chat_ui
+            .cached_composer_edits
+            .insert("th-1".into(), TextEdit::new("draft"));
+        state.reconcile_deleted_thread("ws-1", "th-1");
+        assert!(
+            !state
+                .pending_local_transcript_request_by_thread
+                .contains_key("th-1")
+        );
+        assert!(
+            !state
+                .chat_ui
+                .feed_visible_count_by_thread
+                .contains_key("th-1")
+        );
+        assert!(!state.chat_ui.cached_composer_edits.contains_key("th-1"));
+    }
+
+    #[test]
+    fn remove_workspace_and_ws_disconnect_prune_pending_state_and_guard_late_events() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "One", "/tmp/one", 1));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-2", "Two", "/tmp/two", 2));
+        state.active_workspace_id = Some("ws-1".into());
+        state.threads.push(ThreadRecord {
+            id: "th-1".into(),
+            workspace_id: "ws-1".into(),
+            ..Default::default()
+        });
+        state.threads.push(ThreadRecord {
+            id: "th-2".into(),
+            workspace_id: "ws-2".into(),
+            ..Default::default()
+        });
+
+        // WsStateChanged (non-Connected) prunes pending_hydrate_threads_by_rpc_id for that workspace.
+        state
+            .pending_hydrate_threads_by_rpc_id
+            .insert(10, "th-1".into());
+        state
+            .pending_hydrate_threads_by_rpc_id
+            .insert(11, "th-2".into());
+        state
+            .thread_runtime_by_id
+            .entry("th-1".into())
+            .or_default()
+            .hydrating = true;
+        state.apply_store_event(StoreEvent::WsStateChanged {
+            workspace_id: "ws-1".into(),
+            epoch: 1,
+            state: WsConnectionState::Disconnected,
+        });
+        assert!(!state.pending_hydrate_threads_by_rpc_id.contains_key(&10));
+        assert!(state.pending_hydrate_threads_by_rpc_id.contains_key(&11));
+        assert!(!state.thread_runtime_by_id["th-1"].hydrating);
+
+        // Populate all pending maps + settings drafts + canvas session for ws-1.
+        state.pending_rpc_meta.insert(
+            20,
+            PendingRpcMeta {
+                workspace_id: "ws-1".into(),
+                method: "thread/resume".into(),
+            },
+        );
+        state.pending_rpc_meta.insert(
+            21,
+            PendingRpcMeta {
+                workspace_id: "ws-2".into(),
+                method: "thread/resume".into(),
+            },
+        );
+        state
+            .pending_resume_threads_by_rpc_id
+            .insert(20, "th-1".into());
+        state
+            .pending_resume_threads_by_rpc_id
+            .insert(21, "th-2".into());
+        state
+            .pending_hydrate_threads_by_rpc_id
+            .insert(22, "th-1".into());
+        state
+            .pending_delete_threads_by_rpc_id
+            .insert(23, "th-1".into());
+        state
+            .pending_draft_threads_by_rpc_id
+            .insert(24, "th-1".into());
+        state
+            .pending_draft_config_by_rpc_id
+            .insert(25, "th-1".into());
+        state
+            .pending_reasoning_effort_config_by_rpc_id
+            .insert(26, ("th-1".into(), None, "high".into()));
+        state.pending_model_set_by_rpc_id.insert(
+            27,
+            PendingThreadModelRollback {
+                thread_id: "th-1".into(),
+                previous_thread_provider: None,
+                previous_thread_model: None,
+                previous_thread_reasoning_effort: None,
+                requested_provider: "openai".into(),
+                requested_model: "gpt-5.4".into(),
+                optimistic_thread_reasoning_effort: None,
+                optimistic_composer_reasoning_effort: None,
+                composer: None,
+            },
+        );
+        state.pending_section_create_by_rpc_id.insert(
+            28,
+            PendingThreadSectionCreate {
+                thread_id: "th-1".into(),
+                section_id: "sec-1".into(),
+                previous_section_id: None,
+            },
+        );
+        state.pending_project_move_by_rpc_id.insert(
+            29,
+            PendingThreadProjectMove {
+                thread_id: "th-1".into(),
+                project_id: "ws-2".into(),
+                previous_project_id: None,
+                previous_section_id: None,
+            },
+        );
+        state.pending_canvas_rpcs.insert(
+            30,
+            PendingCanvasRpc {
+                document_id: "doc-1".into(),
+                generation: 7,
+                edit_revision: 1,
+                target_path: None,
+                submitted_content: None,
+                preserved_draft: None,
+            },
+        );
+        state.canvas_document = Some(CanvasDocumentSession {
+            workspace_id: "ws-1".into(),
+            document_id: "doc-1".into(),
+            generation: 7,
+            path: "a.md".into(),
+            disk_content: "hi".into(),
+            draft_content: "hi".into(),
+            edit_revision: 1,
+            last_saved_edit_revision: 1,
+            truncated: false,
+            revision: None,
+            status: CanvasDocumentStatus::Ready,
+            last_saved_at_secs: None,
+            dirty_since_secs: None,
+            last_poll_secs: 0.0,
+        });
+        state.request_local_transcript("th-1");
+        state
+            .chat_ui
+            .feed_visible_count_by_thread
+            .insert("th-1".into(), 120);
+        state.settings_ui.tool_key_exa_edit = TextEdit::new("exa-secret");
+        state.settings_ui.tool_key_parallel_edit = TextEdit::new("parallel-secret");
+        state.settings_ui.developer_overflow_threshold_workspace = Some("ws-1".into());
+        state.settings_ui.developer_overflow_threshold_edit = TextEdit::new("5000");
+
+        state.dispatch(Action::Native(NativeAction::RemoveWorkspace("ws-1".into())));
+
+        assert!(
+            !state
+                .pending_rpc_meta
+                .values()
+                .any(|m| m.workspace_id == "ws-1")
+        );
+        assert!(state.pending_rpc_meta.contains_key(&21));
+        assert!(!state.pending_resume_threads_by_rpc_id.contains_key(&20));
+        assert!(state.pending_resume_threads_by_rpc_id.contains_key(&21));
+        assert!(!state.pending_hydrate_threads_by_rpc_id.contains_key(&22));
+        assert!(state.pending_delete_threads_by_rpc_id.is_empty());
+        assert!(state.pending_draft_threads_by_rpc_id.is_empty());
+        assert!(state.pending_draft_config_by_rpc_id.is_empty());
+        assert!(state.pending_reasoning_effort_config_by_rpc_id.is_empty());
+        assert!(state.pending_model_set_by_rpc_id.is_empty());
+        assert!(state.pending_section_create_by_rpc_id.is_empty());
+        assert!(state.pending_project_move_by_rpc_id.is_empty());
+        assert!(state.pending_canvas_rpcs.is_empty());
+        assert!(state.pending_local_transcript_request_by_thread.is_empty());
+        assert!(
+            !state
+                .chat_ui
+                .feed_visible_count_by_thread
+                .contains_key("th-1")
+        );
+        assert!(state.settings_ui.tool_key_exa_edit.text.is_empty());
+        assert!(state.settings_ui.tool_key_parallel_edit.text.is_empty());
+        assert!(state.settings_ui.skill_restore_confirm_name.is_none());
+        assert!(
+            state
+                .settings_ui
+                .developer_overflow_threshold_workspace
+                .is_none()
+        );
+        assert!(
+            state
+                .settings_ui
+                .developer_overflow_threshold_synced
+                .is_none()
+        );
+        assert!(
+            state
+                .settings_ui
+                .developer_overflow_threshold_edit
+                .text
+                .is_empty()
+        );
+
+        // Late ServerListening and thread/start for the removed workspace are ignored.
+        state.services.emitted_ws_commands.clear();
+        state.apply_store_event(StoreEvent::ServerListening {
+            workspace_id: "ws-1".into(),
+            ws_url: "ws://127.0.0.1:9999/ws".into(),
+            port: 9999,
+            browser_access_token: None,
+        });
+        assert!(!state.workspace_runtime_by_id.contains_key("ws-1"));
+        assert!(state.services.emitted_ws_commands.is_empty());
+
+        state.apply_ws_response(
+            "ws-1",
+            99,
+            "thread/start",
+            Ok(json!({ "thread": { "id": "th-zombie", "title": "Zombie" } })),
+        );
+        assert!(!state.threads.iter().any(|t| t.id == "th-zombie"));
+    }
+
+    #[test]
+    fn upsert_and_global_catalog_responses_ignore_stale_or_unmatched_rpcs() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "One", "/tmp/one", 1));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-2", "Two", "/tmp/two", 2));
+
+        // Upsert dialogs stay open when pending RPC is None or belongs to another workspace/id.
+        state.settings_ui.mcp_editor_open = true;
+        state.apply_ws_response(
+            "ws-1",
+            1,
+            "cowork/mcp/server/upsert",
+            Ok(json!({ "event": { "servers": [] } })),
+        );
+        assert!(state.settings_ui.mcp_editor_open);
+        state.pending_mcp_upsert_rpc = Some((2, "ws-1".into()));
+        state.apply_ws_response(
+            "ws-2",
+            2,
+            "cowork/mcp/server/upsert",
+            Ok(json!({ "event": { "servers": [] } })),
+        );
+        assert!(state.settings_ui.mcp_editor_open);
+        state.apply_ws_response(
+            "ws-1",
+            2,
+            "cowork/mcp/server/upsert",
+            Ok(json!({ "event": { "servers": [] } })),
+        );
+        assert!(!state.settings_ui.mcp_editor_open);
+
+        state.settings_ui.subagent_dialog_open = true;
+        state.apply_ws_response(
+            "ws-1",
+            3,
+            "cowork/agentProfiles/upsert",
+            Ok(json!({ "event": { "profiles": [] } })),
+        );
+        assert!(state.settings_ui.subagent_dialog_open);
+        state.pending_agent_profile_upsert_rpc = Some((4, "ws-1".into()));
+        state.apply_ws_response(
+            "ws-2",
+            4,
+            "cowork/agentProfiles/upsert",
+            Ok(json!({ "event": { "profiles": [] } })),
+        );
+        assert!(state.settings_ui.subagent_dialog_open);
+        state.apply_ws_response(
+            "ws-1",
+            4,
+            "cowork/agentProfiles/upsert",
+            Ok(json!({ "event": { "profiles": [] } })),
+        );
+        assert!(!state.settings_ui.subagent_dialog_open);
+
+        // Global catalogs ignore strictly older positive request_ids (while allowing 0).
+        let catalog = |id: &str| {
+            json!({
+                "event": {
+                    "type": "provider_catalog",
+                    "all": [{ "id": id, "name": id, "defaultModel": "m", "state": "ready", "models": [] }],
+                    "default": {},
+                    "connected": []
+                }
+            })
+        };
+        state.apply_ws_response(
+            "ws-1",
+            10,
+            "cowork/provider/catalog/read",
+            Ok(catalog("new")),
+        );
+        state.apply_ws_response(
+            "ws-2",
+            5,
+            "cowork/provider/catalog/read",
+            Ok(catalog("old")),
+        );
+        assert_eq!(state.provider_catalog[0].id, "new");
+
+        state.apply_ws_response(
+            "ws-1",
+            10,
+            "cowork/connectors/openai-native/list",
+            Ok(json!({ "event": { "connectors": [{ "id": "c-new" }] } })),
+        );
+        state.apply_ws_response(
+            "ws-2",
+            5,
+            "cowork/connectors/openai-native/list",
+            Ok(json!({ "event": { "connectors": [{ "id": "c-old" }] } })),
+        );
+        assert_eq!(state.openai_native_connectors[0]["id"], "c-new");
+
+        state.apply_ws_response(
+            "ws-1",
+            10,
+            "cowork/marketplaces/read",
+            Ok(json!({ "event": { "marketplaces": [{ "id": "m-new" }] } })),
+        );
+        state.apply_ws_response(
+            "ws-2",
+            5,
+            "cowork/marketplaces/read",
+            Ok(json!({ "event": { "marketplaces": [{ "id": "m-old" }] } })),
+        );
+        assert_eq!(state.marketplaces[0]["id"], "m-new");
+
+        // request_canvas_save_as verifies expected document_id and generation when supplied.
+        state.canvas_document = Some(CanvasDocumentSession {
+            workspace_id: "ws-1".into(),
+            document_id: "doc-1".into(),
+            generation: 3,
+            path: "a.md".into(),
+            disk_content: "hi".into(),
+            draft_content: "hi".into(),
+            edit_revision: 1,
+            last_saved_edit_revision: 1,
+            truncated: false,
+            revision: None,
+            status: CanvasDocumentStatus::Ready,
+            last_saved_at_secs: None,
+            dirty_since_secs: None,
+            last_poll_secs: 0.0,
+        });
+        state.services.emitted_ws_commands.clear();
+        state.request_canvas_save_as("copy.md".into(), Some("doc-2".into()), Some(3));
+        state.request_canvas_save_as("copy.md".into(), Some("doc-1".into()), Some(2));
+        assert!(state.services.emitted_ws_commands.is_empty());
+        state.request_canvas_save_as("copy.md".into(), Some("doc-1".into()), Some(3));
+        assert_eq!(state.services.emitted_ws_commands.len(), 1);
     }
 }

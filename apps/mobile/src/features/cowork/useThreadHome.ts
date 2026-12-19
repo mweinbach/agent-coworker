@@ -1,5 +1,7 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 
+import { captureWorkspaceRequest } from "./controlRpc";
+import { getOfflineCacheScope } from "./offlineCacheStorage";
 import {
   buildWorkspaceLookup,
   loadBoundedRemoteThreads,
@@ -45,6 +47,9 @@ export function useThreadHome() {
   const setHomeLoadPending = useThreadStore((state) => state.setHomeLoadPending);
 
   const [searchQuery, setSearchQuery] = useState("");
+  const chatsRequestRef = useRef(0);
+  const projectRequestsRef = useRef(new Map<string, number>());
+  const refreshRequestRef = useRef(0);
 
   const uiState = useMemo(
     () => ({
@@ -93,6 +98,9 @@ export function useThreadHome() {
       return;
     }
 
+    const isCurrent = captureWorkspaceRequest(client);
+    const requestId = ++chatsRequestRef.current;
+    const isLatest = () => isCurrent() && chatsRequestRef.current === requestId;
     setHomeLoadPending({ chats: true });
     try {
       const result = await loadMoreOneOffChatWorkspaces(
@@ -100,14 +108,24 @@ export function useThreadHome() {
         workspaces,
         oneOffChatWorkspaceLoadLimit,
       );
+      if (!isLatest()) {
+        return;
+      }
       setOneOffChatWorkspaceLoadLimit(result.nextLimit);
       syncRemoteThreads(result.threads, buildWorkspaceLookup(workspaces));
       setProjectThreadTotals(result.totalsByWorkspaceId);
       if (!viewModel.showAllChats) {
         toggleShowAllChats();
       }
+    } catch (error) {
+      if (!isLatest()) {
+        return;
+      }
+      throw error;
     } finally {
-      setHomeLoadPending({ chats: false });
+      if (isLatest()) {
+        setHomeLoadPending({ chats: false });
+      }
     }
   }, [
     oneOffChatWorkspaceLoadLimit,
@@ -144,17 +162,32 @@ export function useThreadHome() {
       }
 
       const currentLimit = projectThreadFetchLimits[workspaceId] ?? PROJECT_THREAD_LIMIT;
+      const isCurrent = captureWorkspaceRequest(client);
+      const requestId = (projectRequestsRef.current.get(workspaceId) ?? 0) + 1;
+      projectRequestsRef.current.set(workspaceId, requestId);
+      const isLatest = () =>
+        isCurrent() && projectRequestsRef.current.get(workspaceId) === requestId;
       setHomeLoadPending({ projectWorkspaceId: workspaceId, projectPending: true });
       try {
         const result = await loadMoreProjectThreads(client, group.workspace, currentLimit);
+        if (!isLatest()) {
+          return;
+        }
         setProjectThreadFetchLimit(workspaceId, result.nextLimit);
         setProjectThreadTotals({ [workspaceId]: result.total });
         syncRemoteThreads(result.threads, buildWorkspaceLookup(workspaces));
         if (!group.showAllThreads) {
           toggleProjectThreadListExpanded(workspaceId);
         }
+      } catch (error) {
+        if (!isLatest()) {
+          return;
+        }
+        throw error;
       } finally {
-        setHomeLoadPending({ projectWorkspaceId: workspaceId, projectPending: false });
+        if (isLatest()) {
+          setHomeLoadPending({ projectWorkspaceId: workspaceId, projectPending: false });
+        }
       }
     },
     [
@@ -174,22 +207,46 @@ export function useThreadHome() {
     if (!client) {
       throw new Error("Couldn't reach Cowork. Check that your desktop is online.");
     }
+    const owner = getOfflineCacheScope();
+    const sessionGeneration = client.transportSessionGeneration;
+    const requestId = ++refreshRequestRef.current;
+    const isSameDesktopSession = () =>
+      getOfflineCacheScope() === owner &&
+      getActiveCoworkJsonRpcClient() === client &&
+      client.transportSessionGeneration === sessionGeneration &&
+      refreshRequestRef.current === requestId;
+    let isCurrent = isSameDesktopSession;
+    const isLatest = () => isCurrent() && refreshRequestRef.current === requestId;
     const workspaceStore = useWorkspaceStore.getState();
-    await workspaceStore.fetchWorkspaces();
-    const wsError = useWorkspaceStore.getState().error;
-    if (wsError) {
-      throw new Error(wsError);
+    try {
+      await workspaceStore.fetchWorkspaces();
+      if (!isLatest()) {
+        return;
+      }
+      isCurrent = captureWorkspaceRequest(client);
+      const wsError = useWorkspaceStore.getState().error;
+      if (wsError) {
+        throw new Error(wsError);
+      }
+      const freshWorkspaces = useWorkspaceStore.getState().workspaces;
+      if (freshWorkspaces.length === 0) {
+        return;
+      }
+      const loaded = await loadBoundedRemoteThreads(client, freshWorkspaces, {
+        oneOffChatWorkspaceLimit: oneOffChatWorkspaceLoadLimit,
+        projectThreadLimitsByWorkspaceId: projectThreadFetchLimits,
+      });
+      if (!isLatest()) {
+        return;
+      }
+      syncRemoteThreads(loaded.threads, buildWorkspaceLookup(freshWorkspaces));
+      setProjectThreadTotals(loaded.totalsByWorkspaceId);
+    } catch (error) {
+      if (!isLatest()) {
+        return;
+      }
+      throw error;
     }
-    const freshWorkspaces = useWorkspaceStore.getState().workspaces;
-    if (freshWorkspaces.length === 0) {
-      return;
-    }
-    const loaded = await loadBoundedRemoteThreads(client, freshWorkspaces, {
-      oneOffChatWorkspaceLimit: oneOffChatWorkspaceLoadLimit,
-      projectThreadLimitsByWorkspaceId: projectThreadFetchLimits,
-    });
-    syncRemoteThreads(loaded.threads, buildWorkspaceLookup(freshWorkspaces));
-    setProjectThreadTotals(loaded.totalsByWorkspaceId);
   }, [
     oneOffChatWorkspaceLoadLimit,
     projectThreadFetchLimits,

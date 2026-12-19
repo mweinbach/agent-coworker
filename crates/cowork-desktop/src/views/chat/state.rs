@@ -4,7 +4,7 @@
 //! collapsibles, popovers, scroll indicators, and per-prompt edit buffers stay clean without
 //! coupling core store reducers to widget-level details.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use rune::TextEdit;
@@ -18,6 +18,7 @@ use super::model::{MentionItem, awaiting_tool_approval};
 pub const DEFAULT_VISIBLE_FEED_COUNT: usize = 80;
 pub const FEED_OLDER_PAGE_SIZE: usize = 60;
 const COPY_FEEDBACK_DURATION_SECS: f64 = 1.6;
+const MAX_TOOL_DIFF_STATES: usize = 32;
 
 /// Resolved external source attached to an assistant citation chip or sources popover.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -284,6 +285,8 @@ pub struct ChatUiState {
     pub tool_diff_fingerprints: HashMap<String, u64>,
     /// Per-tool revision counter bumped when `tool_diff_states` is created or switched between Unified/Split.
     pub tool_diff_rev: HashMap<String, u64>,
+    /// Insertion/refresh order of cached `tool_diff_states` keys (oldest at front).
+    tool_diff_order: VecDeque<String>,
     /// Immutable empty fallback used by `DiffView` closures if a state entry is cleared mid-frame.
     pub(super) empty_diff_state: DiffState,
     /// Error feed row IDs whose full text is expanded.
@@ -371,6 +374,7 @@ impl Default for ChatUiState {
             tool_diff_meta: HashMap::new(),
             tool_diff_fingerprints: HashMap::new(),
             tool_diff_rev: HashMap::new(),
+            tool_diff_order: VecDeque::new(),
             empty_diff_state: DiffState::new(Vec::new()),
             expanded_errors: HashSet::new(),
             active_sources_drawer: None,
@@ -519,6 +523,54 @@ impl ChatUiState {
         *entry = entry.wrapping_add(1);
     }
 
+    /// Inserts or replaces an interactive diff state and its paired caches, keeping at most
+    /// `MAX_TOOL_DIFF_STATES` entries and refreshing recency on re-insert.
+    pub(crate) fn insert_tool_diff_state(
+        &mut self,
+        tool_id: &str,
+        state: DiffState,
+        meta: (usize, usize),
+        fp: u64,
+    ) {
+        self.tool_diff_order.retain(|id| id != tool_id);
+        self.tool_diff_order.push_back(tool_id.to_string());
+        self.tool_diff_states.insert(tool_id.to_string(), state);
+        self.tool_diff_meta.insert(tool_id.to_string(), meta);
+        self.tool_diff_fingerprints.insert(tool_id.to_string(), fp);
+        self.bump_tool_diff_rev(tool_id);
+        while self.tool_diff_states.len() > MAX_TOOL_DIFF_STATES {
+            let Some(oldest) = self.tool_diff_order.pop_front() else {
+                break;
+            };
+            if oldest == tool_id {
+                continue;
+            }
+            self.tool_diff_states.remove(&oldest);
+            self.tool_diff_meta.remove(&oldest);
+            self.tool_diff_fingerprints.remove(&oldest);
+            self.tool_diff_rev.remove(&oldest);
+        }
+    }
+
+    /// Removes a cached interactive diff state and keeps `tool_diff_order` in sync.
+    pub(crate) fn remove_tool_diff_state(&mut self, tool_id: &str) {
+        if self.tool_diff_states.remove(tool_id).is_some() {
+            self.tool_diff_order.retain(|id| id != tool_id);
+            self.tool_diff_meta.remove(tool_id);
+            self.tool_diff_fingerprints.remove(tool_id);
+            self.bump_tool_diff_rev(tool_id);
+        }
+    }
+
+    /// Drops per-thread UI caches for a deleted thread or removed workspace.
+    /// Subagent feed keys (`"agent:{agent_id}"`) are left untouched.
+    pub(crate) fn prune_for_removed_thread(&mut self, thread_id: &str) {
+        self.feed_visible_count_by_thread.remove(thread_id);
+        self.feed_scroll_by_thread.remove(thread_id);
+        self.activity_at_bottom.remove(thread_id);
+        self.cached_composer_edits.remove(thread_id);
+    }
+
     /// Returns the number of tail feed items visible for `thread_key`.
     pub fn visible_count_for(&self, thread_key: &str) -> usize {
         self.feed_visible_count_by_thread
@@ -663,5 +715,70 @@ mod tests {
         assert!(!ui.update_near_top("chat", false));
         assert!(ui.update_near_top("chat", true));
         assert!(!ui.feed_scroll("chat").is_scrolled_from_top());
+    }
+
+    #[test]
+    fn insert_tool_diff_state_evicts_oldest_and_refreshes_reinsert_order() {
+        let mut ui = ChatUiState::default();
+        for i in 0..MAX_TOOL_DIFF_STATES {
+            let id = format!("tool-{i}");
+            ui.insert_tool_diff_state(&id, DiffState::new(Vec::new()), (1, i), i as u64);
+        }
+        assert_eq!(ui.tool_diff_states.len(), MAX_TOOL_DIFF_STATES);
+        assert_eq!(ui.tool_diff_meta.len(), MAX_TOOL_DIFF_STATES);
+        assert_eq!(ui.tool_diff_fingerprints.len(), MAX_TOOL_DIFF_STATES);
+        assert_eq!(ui.tool_diff_rev.len(), MAX_TOOL_DIFF_STATES);
+
+        // Refreshing tool-0 moves it to the back so tool-1 is evicted next.
+        ui.insert_tool_diff_state("tool-0", DiffState::new(Vec::new()), (2, 10), 999);
+        assert_eq!(ui.tool_diff_rev.get("tool-0").copied(), Some(2));
+        ui.insert_tool_diff_state("tool-extra", DiffState::new(Vec::new()), (1, 1), 1000);
+
+        assert_eq!(ui.tool_diff_states.len(), MAX_TOOL_DIFF_STATES);
+        assert!(ui.tool_diff_states.contains_key("tool-0"));
+        assert!(ui.tool_diff_states.contains_key("tool-extra"));
+        assert!(!ui.tool_diff_states.contains_key("tool-1"));
+        assert!(!ui.tool_diff_meta.contains_key("tool-1"));
+        assert!(!ui.tool_diff_fingerprints.contains_key("tool-1"));
+        assert!(!ui.tool_diff_rev.contains_key("tool-1"));
+
+        ui.remove_tool_diff_state("tool-0");
+        assert!(!ui.tool_diff_states.contains_key("tool-0"));
+        assert!(!ui.tool_diff_order.iter().any(|id| id == "tool-0"));
+    }
+
+    #[test]
+    fn prune_for_removed_thread_clears_matching_keys_and_preserves_subagents() {
+        let mut ui = ChatUiState::default();
+        ui.feed_visible_count_by_thread.insert("th-1".into(), 120);
+        ui.feed_visible_count_by_thread
+            .insert("agent:child-1".into(), 80);
+        ui.update_scroll_state("th-1", Some(false), None, 10);
+        ui.update_scroll_state("agent:child-1", Some(false), None, 10);
+        ui.activity_at_bottom.insert("th-1".into(), true);
+        ui.activity_at_bottom.insert("group-1".into(), false);
+        ui.cached_composer_edits
+            .insert("th-1".into(), TextEdit::new("draft"));
+        ui.cached_composer_edits
+            .insert("th-2".into(), TextEdit::new("keep"));
+
+        ui.prune_for_removed_thread("th-1");
+
+        assert!(!ui.feed_visible_count_by_thread.contains_key("th-1"));
+        assert_eq!(
+            ui.feed_visible_count_by_thread.get("agent:child-1"),
+            Some(&80)
+        );
+        assert!(!ui.feed_scroll("th-1").is_detached());
+        assert!(ui.feed_scroll("agent:child-1").is_detached());
+        assert!(!ui.activity_at_bottom.contains_key("th-1"));
+        assert_eq!(ui.activity_at_bottom.get("group-1"), Some(&false));
+        assert!(!ui.cached_composer_edits.contains_key("th-1"));
+        assert_eq!(
+            ui.cached_composer_edits
+                .get("th-2")
+                .map(|e| e.text.as_str()),
+            Some("keep")
+        );
     }
 }

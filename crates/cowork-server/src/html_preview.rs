@@ -146,10 +146,25 @@ fn resolve_helper_exe() -> Option<PathBuf> {
     }
 }
 
+async fn kill_oversized_helper(child: &mut tokio::process::Child) -> String {
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+    "HTML preview response exceeded maximum size".to_owned()
+}
+
 async fn run_helper_io(
+    child: tokio::process::Child,
+    payload: Vec<u8>,
+    deadline: Duration,
+) -> Result<Vec<u8>, String> {
+    run_helper_io_with_limit(child, payload, deadline, MAX_STDOUT_BYTES).await
+}
+
+async fn run_helper_io_with_limit(
     mut child: tokio::process::Child,
     payload: Vec<u8>,
     deadline: Duration,
+    max_stdout_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     let stdin = child.stdin.take();
     let stdout = child
@@ -171,13 +186,33 @@ async fn run_helper_io(
         let read_fut = async move {
             let mut out = Vec::new();
             stdout
-                .take((MAX_STDOUT_BYTES as u64) + 1)
+                .take((max_stdout_bytes as u64).saturating_add(1))
                 .read_to_end(&mut out)
                 .await
                 .map_err(|e| format!("failed to read preview output: {e}"))?;
             Ok::<Vec<u8>, String>(out)
         };
-        let (write_res, read_res) = tokio::join!(write_fut, read_fut);
+        tokio::pin!(write_fut);
+        tokio::pin!(read_fut);
+        let (write_res, read_res) = tokio::select! {
+            read_res = &mut read_fut => {
+                if let Ok(ref out) = read_res
+                    && out.len() > max_stdout_bytes
+                {
+                    return Err(kill_oversized_helper(&mut child).await);
+                }
+                (write_fut.await, read_res)
+            }
+            write_res = &mut write_fut => {
+                let read_res = read_fut.await;
+                (write_res, read_res)
+            }
+        };
+        if let Ok(ref out) = read_res
+            && out.len() > max_stdout_bytes
+        {
+            return Err(kill_oversized_helper(&mut child).await);
+        }
         let _ = child.wait().await;
         write_res?;
         read_res
@@ -321,5 +356,30 @@ mod tests {
             .await
             .expect("cat should finish after stdin EOF");
         assert_eq!(out, payload);
+    }
+
+    #[tokio::test]
+    async fn run_helper_io_kills_child_when_stdout_exceeds_limit() {
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "trap '' PIPE; dd if=/dev/zero bs=1024 count=512 2>/dev/null; exec sleep 10",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sh");
+        let started = std::time::Instant::now();
+        let err = run_helper_io_with_limit(child, Vec::new(), Duration::from_secs(5), 64 * 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "HTML preview response exceeded maximum size");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "oversized helper should be killed promptly instead of waiting for deadline: {:?}",
+            started.elapsed()
+        );
     }
 }

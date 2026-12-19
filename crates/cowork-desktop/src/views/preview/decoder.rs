@@ -3,7 +3,7 @@
 //! File bytes must be supplied by `native::file_preview_read` after workspace path-boundary,
 //! canonical identity, and `O_NOFOLLOW` checks.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 use calamine::{
@@ -18,6 +18,14 @@ use super::state::{
 
 const MIN_DATA_COL_WIDTH: usize = 84;
 const MAX_DATA_COL_WIDTH: usize = 240;
+const MAX_ZIP_ENTRIES: usize = 4096;
+const MAX_ZIP_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SHEET_XML_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ZIP_EXPANSION_RATIO: u64 = 100;
+const MIN_ZIP_RATIO_CHECK_BYTES: u64 = 64 * 1024;
+const MAX_SHEET_HEADER_SCAN_BYTES: usize = 64 * 1024;
+const MAX_SHEET_BOUNDING_CELLS: u64 = 1_000_000;
 
 /// Decodes bounded bytes from an authorized spreadsheet file into [`SpreadsheetPreviewData`].
 pub fn decode_spreadsheet_preview(
@@ -97,6 +105,12 @@ fn open_workbook_for_extension<'a>(
     ext: &str,
     bytes: &'a [u8],
 ) -> Result<Sheets<Cursor<&'a [u8]>>, String> {
+    if matches!(ext, "xlsx" | "xlsm" | "xlam" | "xlsb" | "ods")
+        || (!matches!(ext, "xls" | "xla") && is_zip_magic(bytes))
+    {
+        validate_spreadsheet_zip(ext, bytes)?;
+    }
+
     let cur = Cursor::new(bytes);
     let opened = match ext {
         "xls" | "xla" => open_workbook_from_rs::<Xls<_>, _>(cur)
@@ -117,6 +131,242 @@ fn open_workbook_for_extension<'a>(
     opened.map_err(|err| {
         format!("Unable to preview spreadsheet ({err}). Open it in your default app instead.")
     })
+}
+
+fn is_zip_magic(bytes: &[u8]) -> bool {
+    matches!(
+        bytes.get(..4),
+        Some(b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
+    )
+}
+
+fn is_worksheet_xml_part(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("xl/worksheets/") && lower.ends_with(".xml")
+}
+
+fn check_zip_ratio(compressed: u64, uncompressed: u64) -> Result<(), String> {
+    if uncompressed == 0 {
+        return Ok(());
+    }
+    if compressed == 0 {
+        return Err(
+            "Unable to preview spreadsheet (invalid zero-length compressed archive entry). Open it in your default app instead."
+                .to_string(),
+        );
+    }
+    if uncompressed > MIN_ZIP_RATIO_CHECK_BYTES
+        && uncompressed > compressed.saturating_mul(MAX_ZIP_EXPANSION_RATIO)
+    {
+        return Err(
+            "Spreadsheet archive exceeds the maximum compression ratio for inline preview. Open it in your default app instead."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_spreadsheet_zip(ext: &str, bytes: &[u8]) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|err| {
+        format!("Unable to preview spreadsheet ({err}). Open it in your default app instead.")
+    })?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(
+            "Spreadsheet archive has too many entries for inline preview. Open it in your default app instead."
+                .to_string(),
+        );
+    }
+    let check_sheet_dimensions = matches!(ext, "xlsx" | "xlsm" | "xlam")
+        || (!matches!(ext, "xls" | "xla" | "xlsb" | "ods") && is_zip_magic(bytes));
+    let mut total_uncompressed: u64 = 0;
+    let mut scratch = [0u8; 8192];
+
+    for idx in 0..archive.len() {
+        let entry = archive.by_index(idx).map_err(|err| {
+            format!("Unable to preview spreadsheet ({err}). Open it in your default app instead.")
+        })?;
+        let name = entry
+            .name()
+            .map_err(|err| {
+                format!(
+                    "Unable to preview spreadsheet ({err}). Open it in your default app instead."
+                )
+            })?
+            .into_owned();
+        if entry.is_dir() || name.ends_with('/') {
+            continue;
+        }
+        let is_sheet_xml = check_sheet_dimensions && is_worksheet_xml_part(&name);
+        let entry_limit = if is_sheet_xml {
+            MAX_SHEET_XML_BYTES
+        } else {
+            MAX_ZIP_ENTRY_BYTES
+        };
+        let compressed = entry.compressed_size();
+        let declared = entry.size();
+        if declared > entry_limit {
+            return Err(
+                "Spreadsheet part exceeds the inline preview size limit. Open it in your default app instead."
+                    .to_string(),
+            );
+        }
+        check_zip_ratio(compressed, declared)?;
+        if total_uncompressed.saturating_add(declared) > MAX_ZIP_UNCOMPRESSED_BYTES {
+            return Err(
+                "Spreadsheet exceeds the uncompressed inline preview limit. Open it in your default app instead."
+                    .to_string(),
+            );
+        }
+        let remaining = MAX_ZIP_UNCOMPRESSED_BYTES - total_uncompressed;
+        let read_cap = entry_limit.min(remaining);
+        let mut header_buf = if is_sheet_xml {
+            Vec::with_capacity((declared as usize).min(MAX_SHEET_HEADER_SCAN_BYTES))
+        } else {
+            Vec::new()
+        };
+        let mut actual: u64 = 0;
+        let mut limited = entry.take(read_cap + 1);
+        loop {
+            let n = limited.read(&mut scratch).map_err(|err| {
+                format!(
+                    "Unable to preview spreadsheet ({err}). Open it in your default app instead."
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            actual = actual.saturating_add(n as u64);
+            if actual > read_cap {
+                return Err(
+                    "Spreadsheet exceeds the uncompressed inline preview limit. Open it in your default app instead."
+                        .to_string(),
+                );
+            }
+            if is_sheet_xml && header_buf.len() < MAX_SHEET_HEADER_SCAN_BYTES {
+                let take_n = n.min(MAX_SHEET_HEADER_SCAN_BYTES - header_buf.len());
+                header_buf.extend_from_slice(&scratch[..take_n]);
+            }
+        }
+        check_zip_ratio(compressed, actual)?;
+        total_uncompressed = total_uncompressed.saturating_add(actual);
+        if is_sheet_xml
+            && let Some(dim_ref) = extract_dimension_ref(&header_buf)
+            && parse_dimension_cell_count(dim_ref)
+                .is_some_and(|cells| cells > MAX_SHEET_BOUNDING_CELLS)
+        {
+            return Err(
+                "Spreadsheet sheet dimensions exceed the inline preview limit. Open it in your default app instead."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn extract_dimension_ref(xml_prefix: &[u8]) -> Option<&str> {
+    let text = match std::str::from_utf8(xml_prefix) {
+        Ok(s) => s,
+        Err(err) => std::str::from_utf8(&xml_prefix[..err.valid_up_to()]).ok()?,
+    };
+    let mut rest = text;
+    while let Some(lt) = rest.find('<') {
+        let after_lt = &rest[lt + 1..];
+        if after_lt.starts_with("!--") {
+            let end = after_lt.find("-->")?;
+            rest = &after_lt[end + 3..];
+            continue;
+        }
+        let gt = after_lt.find('>')?;
+        let tag = after_lt[..gt].trim();
+        rest = &after_lt[gt + 1..];
+        if tag.starts_with('?') || tag.starts_with('!') || tag.starts_with('/') {
+            continue;
+        }
+        let name_end = tag
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(tag.len());
+        let raw_name = &tag[..name_end];
+        let local_name = raw_name.rsplit_once(':').map_or(raw_name, |(_, l)| l);
+        if local_name.eq_ignore_ascii_case("sheetData") {
+            break;
+        }
+        if local_name.eq_ignore_ascii_case("dimension")
+            && let Some(val) = extract_xml_attr(&tag[name_end..], "ref")
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn extract_xml_attr<'a>(mut attrs: &'a str, target: &str) -> Option<&'a str> {
+    loop {
+        attrs = attrs.trim_start();
+        if attrs.is_empty() || attrs.starts_with('/') {
+            return None;
+        }
+        let name_end = attrs.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '/'))?;
+        let name = &attrs[..name_end];
+        attrs = attrs[name_end..]
+            .trim_start()
+            .strip_prefix('=')?
+            .trim_start();
+        let quote = attrs.as_bytes().first().copied()?;
+        if quote != b'"' && quote != b'\'' {
+            return None;
+        }
+        let after_quote = &attrs[1..];
+        let val_end = after_quote.find(quote as char)?;
+        let val = &after_quote[..val_end];
+        if name == target {
+            return Some(val);
+        }
+        attrs = &after_quote[val_end + 1..];
+    }
+}
+
+fn parse_cell_ref(raw: &str) -> Option<(u64, u64)> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if bytes.get(i) == Some(&b'$') {
+        i += 1;
+    }
+    let col_start = i;
+    let mut col: u64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        let digit = u64::from(bytes[i].to_ascii_uppercase() - b'A' + 1);
+        col = col.saturating_mul(26).saturating_add(digit);
+        i += 1;
+    }
+    if i == col_start {
+        return None;
+    }
+    if bytes.get(i) == Some(&b'$') {
+        i += 1;
+    }
+    let row_str = &s[i..];
+    if row_str.is_empty() || !row_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let row = row_str.parse::<u64>().unwrap_or(u64::MAX);
+    if row == 0 {
+        return None;
+    }
+    Some((row, col))
+}
+
+fn parse_dimension_cell_count(dim_ref: &str) -> Option<u64> {
+    let trimmed = dim_ref.trim();
+    let (start_str, end_str) = trimmed.split_once(':').unwrap_or((trimmed, trimmed));
+    let (r0, c0) = parse_cell_ref(start_str)?;
+    let (r1, c1) = parse_cell_ref(end_str)?;
+    if r1 < r0 || c1 < c0 {
+        return None;
+    }
+    let rows = (r1 - r0).saturating_add(1);
+    let cols = (c1 - c0).saturating_add(1);
+    Some(rows.saturating_mul(cols))
 }
 
 fn decode_csv_preview(
@@ -556,5 +806,74 @@ mod tests {
             let parsed: f64 = formatted.parse().expect("formatted float must parse");
             assert_eq!(parsed, val, "value must round-trip losslessly: {formatted}");
         }
+    }
+
+    #[test]
+    fn dimension_parser_handles_normal_and_huge_ranges() {
+        assert_eq!(super::parse_dimension_cell_count("A1"), Some(1));
+        assert_eq!(super::parse_dimension_cell_count("A1:D3"), Some(12));
+        assert_eq!(super::parse_dimension_cell_count("$A$1:$Z$10"), Some(260));
+        assert_eq!(
+            super::parse_dimension_cell_count("A1:XFD1048576"),
+            Some(16_384 * 1_048_576)
+        );
+        assert_eq!(
+            super::parse_dimension_cell_count("A1:A99999999999999999999999"),
+            Some(u64::MAX)
+        );
+        assert_eq!(super::parse_dimension_cell_count("A0:B2"), None);
+        assert_eq!(super::parse_dimension_cell_count("B2:A1"), None);
+
+        let xml = b"<?xml version=\"1.0\"?><worksheet><sheetPr/><!-- <dimension ref=\"A1:A1\"/> --><x:dimension ref='A1:XFD1048576'/><sheetData/></worksheet>";
+        assert_eq!(super::extract_dimension_ref(xml), Some("A1:XFD1048576"));
+
+        let after_data = b"<worksheet><sheetData><c r=\"A1\"/></sheetData><dimension ref=\"A1:XFD1048576\"/></worksheet>";
+        assert_eq!(super::extract_dimension_ref(after_data), None);
+    }
+
+    #[test]
+    fn zip_validation_rejects_high_ratio_and_oversized_sheet_dimensions() {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+
+        // 256 KiB of zeroes deflates to a few hundred bytes (> 100x expansion ratio).
+        let mut bomb = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let deflated =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        bomb.start_file("xl/sharedStrings.xml", deflated).unwrap();
+        bomb.write_all(&vec![b'0'; 256 * 1024]).unwrap();
+        let bomb_bytes = bomb.finish().unwrap().into_inner();
+        let err = super::validate_spreadsheet_zip("xlsx", &bomb_bytes)
+            .expect_err("high-ratio zip entry should be rejected");
+        assert!(err.contains("compression ratio"), "{err}");
+
+        // Huge sparse worksheet dimension bounding box is rejected before calamine allocates.
+        let mut sparse = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        sparse
+            .start_file("xl/worksheets/sheet1.xml", stored)
+            .unwrap();
+        sparse
+            .write_all(b"<worksheet><dimension ref=\"A1:XFD1048576\"/><sheetData/></worksheet>")
+            .unwrap();
+        let sparse_bytes = sparse.finish().unwrap().into_inner();
+        let err = super::validate_spreadsheet_zip("xlsx", &sparse_bytes)
+            .expect_err("huge sparse dimension should be rejected");
+        assert!(err.contains("dimensions"), "{err}");
+
+        // Zero-length compressed entry claiming nonzero uncompressed bytes fails ratio check.
+        assert!(super::check_zip_ratio(0, 10).is_err());
+        assert!(super::check_zip_ratio(0, 0).is_ok());
+
+        // Entry count cap rejects archives with more than MAX_ZIP_ENTRIES entries.
+        let mut many = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for i in 0..=super::MAX_ZIP_ENTRIES {
+            many.start_file(format!("e{i}"), stored).unwrap();
+        }
+        let many_bytes = many.finish().unwrap().into_inner();
+        let err = super::validate_spreadsheet_zip("ods", &many_bytes)
+            .expect_err("too many zip entries should be rejected");
+        assert!(err.contains("too many entries"), "{err}");
     }
 }

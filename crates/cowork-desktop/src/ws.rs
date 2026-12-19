@@ -28,6 +28,7 @@ use crate::actions::{CoalescedDeltaChunk, StoreEvent};
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 10;
 pub const BASE_RECONNECT_DELAY_MS: u64 = 500;
 pub const MAX_RECONNECT_DELAY_MS: u64 = 30_000;
@@ -619,12 +620,12 @@ async fn workspace_connection_actor(
         let init_result = match init_outcome {
             HandshakeOutcome::Ready(res) => res,
             HandshakeOutcome::DisconnectedByClient => {
-                let _ = ws_stream.close(None).await;
+                let _ = timeout(CLOSE_TIMEOUT, ws_stream.close(None)).await;
                 stopped_intentionally = true;
                 break;
             }
             HandshakeOutcome::Failed(reason) => {
-                let _ = ws_stream.close(None).await;
+                let _ = timeout(CLOSE_TIMEOUT, ws_stream.close(None)).await;
                 match wait_for_reconnect(
                     &mut reconnect_attempt,
                     reason,
@@ -928,7 +929,7 @@ where
                 match msg {
                     Some(WorkspaceActorMsg::Disconnect) | None => {
                         flush_pending_delta(&mut pending_delta, event_tx, waker, workspace_id);
-                        let _ = ws_stream.close().await;
+                        let _ = timeout(CLOSE_TIMEOUT, ws_stream.close()).await;
                         requeue_or_fail_pending(
                             &mut pending,
                             queued,

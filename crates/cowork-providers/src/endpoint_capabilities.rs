@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::sse::build_http_client;
+use crate::sse::{build_http_client, read_body_limited};
 
 /// Internal request-scoped `provider_options` key carrying the resolved [`NativeToolCallingPlan`].
 /// Keeping this in `provider_options` avoids breaking `ProviderStepRequest` / `ToolDefinition`
@@ -46,6 +46,7 @@ const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const DEFAULT_CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_ENDPOINT_CHECK_TIMEOUT: Duration = Duration::from_millis(2_500);
 const MAX_CACHED_ENDPOINTS: usize = 512;
+const MAX_ENDPOINT_PROBE_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -886,7 +887,14 @@ async fn probe_anthropic_model_endpoint(
     };
 
     let status = resp.status();
-    let body_json: Option<Value> = resp.json().await.ok();
+    let body_json: Option<Value> = if status.is_success() {
+        read_body_limited(resp, MAX_ENDPOINT_PROBE_BODY_BYTES)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    } else {
+        None
+    };
 
     if status.is_success()
         && let Some(json) = body_json
@@ -1055,7 +1063,14 @@ async fn probe_openai_model_endpoint(
 
     let status = resp.status();
     let has_openai_processing_header = resp.headers().contains_key("openai-processing-ms");
-    let body_json: Option<Value> = resp.json().await.ok();
+    let body_json: Option<Value> = if status.is_success() {
+        read_body_limited(resp, MAX_ENDPOINT_PROBE_BODY_BYTES)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    } else {
+        None
+    };
 
     if status.is_success()
         && let Some(json) = body_json

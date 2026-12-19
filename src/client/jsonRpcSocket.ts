@@ -295,12 +295,13 @@ export class JsonRpcSocket {
     this.settleReadyPromise(closedError);
     this.rejectQueuedRequests(closedError);
     this.rejectPendingRequests(closedError, false);
+    const ws = this.ws;
+    this.ws = null;
     try {
-      this.ws?.close();
+      ws?.close();
     } catch {
       // ignore
     }
-    this.ws = null;
   }
 
   async request(

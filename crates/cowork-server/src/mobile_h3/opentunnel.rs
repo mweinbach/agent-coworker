@@ -19,16 +19,21 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use url::Url;
 
 use crate::mobile_h3::cert::{
     CERT_RENEWAL_BUFFER_MS, EphemeralQuicCertificate, certificate_from_pem,
     resolve_h3_pairing_store_dir,
 };
 use crate::mobile_h3::pairing_store::read_regular_file_bounded;
+use crate::observability::is_strict_loopback_url;
 
 pub const DEFAULT_OPENTUNNEL_API_URL: &str = "https://opentunnel.xyz";
 const OPENTUNNEL_IDENTITY_FILE_NAME: &str = "opentunnel-identity.json";
 const MAX_OPENTUNNEL_IDENTITY_BYTES: u64 = 1024 * 1024;
+const MAX_OPENTUNNEL_RESPONSE_BYTES: usize = 1024 * 1024;
+const OPENTUNNEL_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const OPENTUNNEL_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_CERT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub const DEFAULT_CERT_POLL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,6 +123,66 @@ pub fn normalize_api_url(raw: Option<&str>) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_OPENTUNNEL_API_URL);
     trimmed.trim_end_matches('/').to_owned()
+}
+
+fn validate_open_tunnel_api_url(raw: &str) -> anyhow::Result<Url> {
+    let reject = || {
+        anyhow::anyhow!(
+            "Invalid OpenTunnel API URL (must use https:// or loopback http:// without userinfo, query, or fragment)."
+        )
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(reject());
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| reject())?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(reject());
+    }
+    let allowed = match parsed.scheme() {
+        "https" => parsed.has_host(),
+        "http" => is_strict_loopback_url(&parsed),
+        _ => false,
+    };
+    if !allowed {
+        return Err(reject());
+    }
+    Ok(parsed)
+}
+
+fn build_open_tunnel_http_client(no_proxy: bool) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(OPENTUNNEL_HTTP_CONNECT_TIMEOUT)
+        .timeout(OPENTUNNEL_HTTP_TIMEOUT);
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}
+
+async fn read_open_tunnel_json_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<Value> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        anyhow::bail!("OpenTunnel response exceeded {max_bytes}-byte limit.");
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+            anyhow::bail!("OpenTunnel response exceeded {max_bytes}-byte limit.");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&buf)?)
 }
 
 fn to_websocket_base_url(api_url: &str) -> String {
@@ -221,8 +286,11 @@ async fn clear_persisted_identity(
         let stored_api = parsed.get("apiUrl").and_then(Value::as_str);
         if !id.is_empty() && !token.is_empty() {
             let api = normalize_api_url(override_api_url.or(stored_api));
-            let url = format!("{api}/api/tunnel/{}", encode_path_segment(id));
-            let _ = http.delete(url).bearer_auth(token).send().await;
+            if let Ok(parsed_api) = validate_open_tunnel_api_url(&api) {
+                let validated_api = parsed_api.as_str().trim_end_matches('/');
+                let url = format!("{validated_api}/api/tunnel/{}", encode_path_segment(id));
+                let _ = http.delete(url).bearer_auth(token).send().await;
+            }
         }
     }
     let _ = std::fs::remove_file(&path);
@@ -260,8 +328,10 @@ pub async fn load_or_provision_open_tunnel_identity(
     options: OpenTunnelProvisionOptions,
 ) -> anyhow::Result<OpenTunnelCertificateBundle> {
     ensure_default_crypto_provider();
-    let api_url = normalize_api_url(Some(&options.api_url));
-    let http = reqwest::Client::builder().no_proxy().build()?;
+    let normalized = normalize_api_url(Some(&options.api_url));
+    let parsed_api_url = validate_open_tunnel_api_url(&normalized)?;
+    let api_url = parsed_api_url.as_str().trim_end_matches('/').to_owned();
+    let http = build_open_tunnel_http_client(is_strict_loopback_url(&parsed_api_url))?;
 
     if options.force_rotate {
         clear_persisted_identity(&options.store_root_path, Some(&api_url), &http).await;
@@ -282,7 +352,7 @@ pub async fn load_or_provision_open_tunnel_identity(
             create_res.status().as_u16()
         );
     }
-    let created: Value = create_res.json().await?;
+    let created = read_open_tunnel_json_bounded(create_res, MAX_OPENTUNNEL_RESPONSE_BYTES).await?;
     let tunnel_id = created
         .pointer("/tunnel/id")
         .and_then(Value::as_str)
@@ -323,7 +393,12 @@ pub async fn load_or_provision_open_tunnel_identity(
         );
     }
 
-    let mut cert_status: Value = bind_res.json().await.unwrap_or_else(|_| json!({}));
+    let mut cert_status =
+        match read_open_tunnel_json_bounded(bind_res, MAX_OPENTUNNEL_RESPONSE_BYTES).await {
+            Ok(value) => value,
+            Err(err) if err.is::<serde_json::Error>() => json!({}),
+            Err(err) => return Err(err),
+        };
     let poll_interval = options.poll_interval.max(Duration::from_millis(10));
     let poll_timeout = options.poll_timeout.max(poll_interval);
     let started = Instant::now();
@@ -347,7 +422,8 @@ pub async fn load_or_provision_open_tunnel_identity(
                 poll_res.status().as_u16()
             );
         }
-        cert_status = poll_res.json().await?;
+        cert_status =
+            read_open_tunnel_json_bounded(poll_res, MAX_OPENTUNNEL_RESPONSE_BYTES).await?;
     }
 
     let certificate_pem = cert_status
@@ -962,10 +1038,12 @@ pub async fn connect_open_tunnel_bridge(
     options: OpenTunnelBridgeOptions,
 ) -> anyhow::Result<OpenTunnelBridgeHandle> {
     ensure_default_crypto_provider();
-    let api_url = normalize_api_url(Some(&options.api_url));
+    let normalized = normalize_api_url(Some(&options.api_url));
+    let parsed_api_url = validate_open_tunnel_api_url(&normalized)?;
+    let api_url = parsed_api_url.as_str().trim_end_matches('/');
     let ws_url = format!(
         "{}/api/tunnel/{}/connect",
-        to_websocket_base_url(&api_url),
+        to_websocket_base_url(api_url),
         encode_path_segment(&options.tunnel_id)
     );
 
@@ -1287,5 +1365,183 @@ mod tests {
             .await
             .expect("mux task should abort when bridge guard drops")
             .unwrap_err();
+    }
+
+    #[test]
+    fn validate_open_tunnel_api_url_enforces_scheme_loopback_and_parts() {
+        for (raw, expected) in [
+            ("https://opentunnel.xyz", "https://opentunnel.xyz"),
+            ("https://opentunnel.xyz/", "https://opentunnel.xyz"),
+            ("HTTPS://OPENTUNNEL.XYZ/sub/", "https://opentunnel.xyz/sub"),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("http://localhost:8080", "http://localhost:8080"),
+            ("http://LOCALHOST/", "http://localhost"),
+            ("http://[::1]:8080/", "http://[::1]:8080"),
+        ] {
+            let parsed = validate_open_tunnel_api_url(raw).expect(raw);
+            assert_eq!(parsed.as_str().trim_end_matches('/'), expected, "{raw}");
+        }
+
+        for bad in [
+            "",
+            "http://opentunnel.xyz",
+            "http://127.0.0.2:8080",
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://localhost.evil.example",
+            "http://0.0.0.0:8080",
+            "ws://127.0.0.1:8080",
+            "wss://opentunnel.xyz",
+            "ftp://127.0.0.1:8080",
+            "file:///etc/passwd",
+            "https://user:supersecret@opentunnel.xyz",
+            "https://user@opentunnel.xyz",
+            "https://:pass@opentunnel.xyz",
+            "https://opentunnel.xyz?a=1",
+            "https://opentunnel.xyz?",
+            "https://opentunnel.xyz#frag",
+            "https://opentunnel.xyz#",
+            "https://opentunnel.xyz\n/a",
+            "not-a-url",
+        ] {
+            let err = validate_open_tunnel_api_url(bad).expect_err(bad);
+            assert!(
+                !err.to_string().contains("supersecret"),
+                "error must not echo credentials: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_tunnel_client_disables_redirects_bounds_json_and_validates_urls() {
+        use std::convert::Infallible;
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::StatusCode;
+        use axum::response::Response;
+        use axum::routing::{delete, get};
+        use tokio::net::TcpListener;
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&target_hits);
+        let del_hits = Arc::clone(&delete_hits);
+        let app = Router::new()
+            .route("/ok", get(|| async { r#"{"ok":1}"# }))
+            .route("/over", get(|| async { r#"{"ok":12}"# }))
+            .route(
+                "/chunked",
+                get(|| async {
+                    let stream = futures_util::stream::iter([
+                        Ok::<_, Infallible>(axum::body::Bytes::from_static(br#"{"ok":"#)),
+                        Ok(axum::body::Bytes::from_static(br#"123456}"#)),
+                    ]);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/redir",
+                get(|| async { (StatusCode::FOUND, [("location", "/target")], "") }),
+            )
+            .route(
+                "/target",
+                get(move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "ok"
+                    }
+                }),
+            )
+            .route(
+                "/api/tunnel/{id}",
+                delete(move || {
+                    let del_hits = Arc::clone(&del_hits);
+                    async move {
+                        del_hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        assert!(build_open_tunnel_http_client(false).is_ok());
+        let client = build_open_tunnel_http_client(true).unwrap();
+
+        let resp = client.get(format!("{base}/ok")).send().await.unwrap();
+        assert_eq!(
+            read_open_tunnel_json_bounded(resp, 8).await.unwrap(),
+            json!({ "ok": 1 })
+        );
+
+        let resp = client.get(format!("{base}/over")).send().await.unwrap();
+        let err = read_open_tunnel_json_bounded(resp, 8).await.unwrap_err();
+        assert!(err.to_string().contains("exceeded 8-byte limit"), "{err}");
+
+        let resp = client.get(format!("{base}/chunked")).send().await.unwrap();
+        let err = read_open_tunnel_json_bounded(resp, 8).await.unwrap_err();
+        assert!(err.to_string().contains("exceeded 8-byte limit"), "{err}");
+
+        let redir = client.get(format!("{base}/redir")).send().await.unwrap();
+        assert_eq!(redir.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let id_path = resolve_identity_path(tmp.path());
+        std::fs::create_dir_all(id_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &id_path,
+            json!({
+                "id": "tun_1",
+                "token": "secret-tok",
+                "apiUrl": format!("{base}?leak=1"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        clear_persisted_identity(tmp.path(), None, &client).await;
+        assert!(!id_path.exists());
+        assert_eq!(delete_hits.load(Ordering::SeqCst), 0);
+
+        let prov_err = load_or_provision_open_tunnel_identity(OpenTunnelProvisionOptions {
+            store_root_path: tmp.path().to_path_buf(),
+            api_url: "http://opentunnel.xyz".to_owned(),
+            tunnel_name: None,
+            force_rotate: false,
+            poll_interval: Duration::from_millis(10),
+            poll_timeout: Duration::from_millis(50),
+        })
+        .await
+        .unwrap_err();
+        assert!(prov_err.to_string().contains("Invalid OpenTunnel API URL"));
+
+        let bridge_err = connect_open_tunnel_bridge(OpenTunnelBridgeOptions {
+            api_url: "ws://127.0.0.1:9".to_owned(),
+            tunnel_id: "tun_1".to_owned(),
+            token: "tok".to_owned(),
+            local_host: "127.0.0.1".to_owned(),
+            local_port: 9,
+            attach_timeout: Duration::from_millis(50),
+            reconnect_base_delay: Duration::from_millis(10),
+            reconnect_max_delay: Duration::from_millis(10),
+        })
+        .await
+        .err()
+        .expect("expected invalid OpenTunnel API URL error");
+        assert!(
+            bridge_err
+                .to_string()
+                .contains("Invalid OpenTunnel API URL")
+        );
+
+        server.abort();
     }
 }

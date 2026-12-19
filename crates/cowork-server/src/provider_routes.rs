@@ -47,7 +47,9 @@ use cowork_providers::codex_app_server::{
 };
 use cowork_providers::oauth::{OAuthMode, PkceOAuthConfig};
 use serde_json::{Map, Value, json};
+use tokio::io::AsyncReadExt;
 
+use crate::observability::is_strict_loopback_url;
 use crate::registry::ServerRuntimeState;
 
 pub(crate) struct PendingCodexLogin {
@@ -90,9 +92,81 @@ fn validate_external_auth_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+const BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_BROWSER_OPEN_STDERR_BYTES: usize = 16 * 1024;
+const SAFE_BROWSER_OPENER_ENV_KEYS: &[&str] = &[
+    "COWORK_TEST_AUTH_OPEN_LOG",
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_CURRENT_DESKTOP",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "BROWSER",
+    "XAUTHORITY",
+    "SystemRoot",
+    "WINDIR",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "USERPROFILE",
+    "COMSPEC",
+    "PATHEXT",
+    "XPC_FLAGS",
+    "XPC_SERVICE_NAME",
+    "__CF_USER_TEXT_ENCODING",
+];
+
+fn is_safe_browser_opener_env_key(key: &str) -> bool {
+    if cfg!(windows) {
+        key.as_bytes()
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"LC_"))
+            || SAFE_BROWSER_OPENER_ENV_KEYS
+                .iter()
+                .any(|allowed| key.eq_ignore_ascii_case(allowed))
+    } else {
+        key.starts_with("LC_") || SAFE_BROWSER_OPENER_ENV_KEYS.contains(&key)
+    }
+}
+
+fn build_provider_probe_http_client(base_url: Option<&str>) -> Option<reqwest::Client> {
+    let is_loopback = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| url::Url::parse(raw).ok())
+        .is_some_and(|parsed| is_strict_loopback_url(&parsed));
+    if is_loopback {
+        // `cowork_providers::sse::build_loopback_http_client` is `pub(crate)`; build a `.no_proxy()`
+        // client directly so loopback probes bypass `HTTP_PROXY`/`ALL_PROXY`.
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .ok()
+    } else {
+        cowork_providers::build_http_client().ok()
+    }
+}
+
 async fn open_external_url_for_auth(
     url: &str,
     env: &HashMap<String, String>,
+) -> Result<(), String> {
+    open_external_url_for_auth_with_timeout(url, env, BROWSER_OPEN_TIMEOUT).await
+}
+
+async fn open_external_url_for_auth_with_timeout(
+    url: &str,
+    env: &HashMap<String, String>,
+    timeout: Duration,
 ) -> Result<(), String> {
     validate_external_auth_url(url)?;
 
@@ -129,17 +203,42 @@ async fn open_external_url_for_auth(
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .envs(env);
+        .env_clear()
+        .envs(
+            env.iter()
+                .filter(|(k, _)| is_safe_browser_opener_env_key(k)),
+        )
+        .kill_on_drop(true);
 
-    let output = cmd.output().await.map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         format!("Unable to open the Codex app-server ChatGPT login URL in a browser: {e}")
     })?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let stderr = child.stderr.take();
+    let (status_res, stderr_bytes) = tokio::time::timeout(timeout, async move {
+        let read_stderr = async move {
+            let mut buf = Vec::new();
+            if let Some(stderr) = stderr {
+                let _ = stderr
+                    .take(MAX_BROWSER_OPEN_STDERR_BYTES as u64)
+                    .read_to_end(&mut buf)
+                    .await;
+            }
+            buf
+        };
+        tokio::join!(child.wait(), read_stderr)
+    })
+    .await
+    .map_err(|_| {
+        "Unable to open the Codex app-server ChatGPT login URL in a browser: timed out.".to_owned()
+    })?;
+    let status = status_res.map_err(|e| {
+        format!("Unable to open the Codex app-server ChatGPT login URL in a browser: {e}")
+    })?;
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         return Err(if detail.is_empty() {
             format!(
-                "Unable to open the Codex app-server ChatGPT login URL in a browser (exit status {}).",
-                output.status
+                "Unable to open the Codex app-server ChatGPT login URL in a browser (exit status {status})."
             )
         } else {
             format!("Unable to open the Codex app-server ChatGPT login URL in a browser: {detail}")
@@ -407,7 +506,7 @@ impl ServerRuntimeState {
             ) else {
                 return;
             };
-            let Ok(client) = cowork_providers::build_http_client() else {
+            let Some(client) = build_provider_probe_http_client(base_url.as_deref()) else {
                 return;
             };
 
@@ -701,7 +800,8 @@ impl ServerRuntimeState {
             );
             if let Some(ref key) = api_key
                 && (refresh || resolved.needs_probe())
-                && let Ok(client) = cowork_providers::build_http_client()
+                && let Some(client) =
+                    build_provider_probe_http_client(effective_base_url.as_deref())
             {
                 let outcome = cowork_providers::probe_google_model_reasoning_efforts(
                     &paths,
@@ -2377,5 +2477,183 @@ mod tests {
         }
 
         runtime.shutdown().await;
+    }
+
+    #[test]
+    fn browser_opener_env_allowlist_and_probe_client_builders() {
+        use super::{build_provider_probe_http_client, is_safe_browser_opener_env_key};
+
+        for allowed in [
+            "COWORK_TEST_AUTH_OPEN_LOG",
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "LC_MESSAGES",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "XDG_CURRENT_DESKTOP",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "BROWSER",
+            "XAUTHORITY",
+            "SystemRoot",
+            "WINDIR",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "USERPROFILE",
+            "COMSPEC",
+            "PATHEXT",
+            "XPC_FLAGS",
+            "XPC_SERVICE_NAME",
+            "__CF_USER_TEXT_ENCODING",
+        ] {
+            assert!(is_safe_browser_opener_env_key(allowed), "{allowed}");
+        }
+        for denied in [
+            "COWORK_BROWSER_ACCESS_TOKEN",
+            "COWORK_DESKTOP_PARENT_MANAGED",
+            "COWORK_BROWSER_OPENER_COMMAND",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "LC",
+        ] {
+            assert!(!is_safe_browser_opener_env_key(denied), "{denied}");
+        }
+
+        assert!(build_provider_probe_http_client(Some("http://127.0.0.1:8080")).is_some());
+        assert!(build_provider_probe_http_client(Some("https://localhost:8443")).is_some());
+        assert!(build_provider_probe_http_client(Some("http://[::1]:8080")).is_some());
+        assert!(
+            build_provider_probe_http_client(Some("https://generativelanguage.googleapis.com"))
+                .is_some()
+        );
+        assert!(build_provider_probe_http_client(None).is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_external_url_for_auth_filters_env_caps_stderr_and_times_out() {
+        use std::collections::HashMap;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        use super::{MAX_BROWSER_OPEN_STDERR_BYTES, open_external_url_for_auth_with_timeout};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path_env =
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".to_owned());
+
+        let env_log = tmp.path().join("env.log");
+        let dump_script = tmp.path().join("dump_env.sh");
+        std::fs::write(
+            &dump_script,
+            "#!/bin/sh\nenv > \"$COWORK_TEST_AUTH_OPEN_LOG\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&dump_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HashMap::from([
+            ("PATH".to_owned(), path_env.clone()),
+            ("LANG".to_owned(), "en_US.UTF-8".to_owned()),
+            ("LC_CTYPE".to_owned(), "UTF-8".to_owned()),
+            (
+                "COWORK_TEST_AUTH_OPEN_LOG".to_owned(),
+                env_log.to_string_lossy().into_owned(),
+            ),
+            (
+                "COWORK_BROWSER_OPENER_COMMAND".to_owned(),
+                dump_script.to_string_lossy().into_owned(),
+            ),
+            (
+                "COWORK_BROWSER_ACCESS_TOKEN".to_owned(),
+                "supersecret-token".to_owned(),
+            ),
+            ("COWORK_DESKTOP_PARENT_MANAGED".to_owned(), "1".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-supersecret".to_owned()),
+        ]);
+        open_external_url_for_auth_with_timeout(
+            "http://127.0.0.1:9/callback",
+            &env,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let dumped = std::fs::read_to_string(&env_log).unwrap();
+        assert!(dumped.contains("COWORK_TEST_AUTH_OPEN_LOG="), "{dumped}");
+        assert!(dumped.contains("LANG=en_US.UTF-8"), "{dumped}");
+        assert!(dumped.contains("LC_CTYPE=UTF-8"), "{dumped}");
+        assert!(!dumped.contains("COWORK_BROWSER_ACCESS_TOKEN"), "{dumped}");
+        assert!(
+            !dumped.contains("COWORK_DESKTOP_PARENT_MANAGED"),
+            "{dumped}"
+        );
+        assert!(!dumped.contains("OPENAI_API_KEY"), "{dumped}");
+        assert!(
+            !dumped.contains("COWORK_BROWSER_OPENER_COMMAND"),
+            "{dumped}"
+        );
+
+        let noisy_script = tmp.path().join("noisy.sh");
+        std::fs::write(
+            &noisy_script,
+            "#!/bin/sh\ndd if=/dev/zero bs=1024 count=128 >&2 2>/dev/null\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&noisy_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let noisy_env = HashMap::from([
+            ("PATH".to_owned(), path_env.clone()),
+            (
+                "COWORK_BROWSER_OPENER_COMMAND".to_owned(),
+                noisy_script.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let err = open_external_url_for_auth_with_timeout(
+            "http://127.0.0.1:9/callback",
+            &noisy_env,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("Unable to open the Codex app-server ChatGPT login URL"));
+        assert!(
+            err.len() > MAX_BROWSER_OPEN_STDERR_BYTES
+                && err.len() <= MAX_BROWSER_OPEN_STDERR_BYTES + 256,
+            "stderr should be capped at 16 KiB, got {} bytes",
+            err.len()
+        );
+
+        let slow_script = tmp.path().join("slow.sh");
+        std::fs::write(&slow_script, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let slow_env = HashMap::from([
+            ("PATH".to_owned(), path_env),
+            (
+                "COWORK_BROWSER_OPENER_COMMAND".to_owned(),
+                slow_script.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let started = Instant::now();
+        let err = open_external_url_for_auth_with_timeout(
+            "http://127.0.0.1:9/callback",
+            &slow_env,
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "slow opener should time out promptly: {:?}",
+            started.elapsed()
+        );
     }
 }

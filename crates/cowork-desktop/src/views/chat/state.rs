@@ -19,6 +19,7 @@ pub const DEFAULT_VISIBLE_FEED_COUNT: usize = 80;
 pub const FEED_OLDER_PAGE_SIZE: usize = 60;
 const COPY_FEEDBACK_DURATION_SECS: f64 = 1.6;
 const MAX_TOOL_DIFF_STATES: usize = 32;
+const MAX_GENUI_INPUTS: usize = 128;
 
 /// Resolved external source attached to an assistant citation chip or sources popover.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -260,6 +261,7 @@ pub struct ChatUiState {
     pub(crate) charts: super::interactive_chart::Charts,
     pub(crate) genui: super::genui::GenUiHost,
     pub(crate) genui_inputs: HashMap<String, TextEdit>,
+    genui_inputs_order: VecDeque<String>,
     pub(crate) genui_inputs_snapshot: Rc<HashMap<String, TextEdit>>,
     pub(crate) genui_inputs_dirty: bool,
     pub(crate) html_renders: super::html_render::HtmlRenders,
@@ -361,6 +363,7 @@ impl Default for ChatUiState {
             charts: Default::default(),
             genui: Default::default(),
             genui_inputs: HashMap::new(),
+            genui_inputs_order: VecDeque::new(),
             genui_inputs_snapshot: Rc::new(HashMap::new()),
             genui_inputs_dirty: false,
             html_renders: Default::default(),
@@ -427,6 +430,29 @@ impl std::fmt::Debug for ChatUiState {
 }
 
 impl ChatUiState {
+    /// Returns a mutable GenUI text input buffer for `key`, seeding it with `seed` when absent,
+    /// marking the snapshot dirty, refreshing recency, and evicting the oldest entries past
+    /// `MAX_GENUI_INPUTS`.
+    pub(crate) fn genui_input_mut(&mut self, key: &str, seed: &str) -> &mut TextEdit {
+        self.genui_inputs_dirty = true;
+        let is_new = !self.genui_inputs.contains_key(key);
+        self.genui_inputs_order.retain(|existing| existing != key);
+        if is_new {
+            while self.genui_inputs.len() >= MAX_GENUI_INPUTS {
+                let Some(oldest) = self.genui_inputs_order.pop_front() else {
+                    break;
+                };
+                self.genui_inputs.remove(&oldest);
+            }
+        }
+        self.genui_inputs_order.push_back(key.to_string());
+        self.genui_inputs.entry(key.to_string()).or_insert_with(|| {
+            let mut edit = TextEdit::default();
+            edit.replace_text(seed);
+            edit
+        })
+    }
+
     /// Refreshes the immutable `Rc` snapshot of interactive GenUI text inputs when edited.
     pub(crate) fn sync_genui_inputs_snapshot(&mut self) -> bool {
         if !self.genui_inputs_dirty {
@@ -780,5 +806,31 @@ mod tests {
                 .map(|e| e.text.as_str()),
             Some("keep")
         );
+    }
+
+    #[test]
+    fn genui_input_mut_caps_entries_and_refreshes_recency() {
+        let mut ui = ChatUiState::default();
+        for i in 0..MAX_GENUI_INPUTS {
+            let key = format!("field-{i}");
+            let seed = format!("seed-{i}");
+            assert_eq!(ui.genui_input_mut(&key, &seed).text, seed);
+        }
+        assert_eq!(ui.genui_inputs.len(), MAX_GENUI_INPUTS);
+        assert_eq!(ui.genui_inputs_order.len(), MAX_GENUI_INPUTS);
+        assert!(ui.genui_inputs_dirty);
+
+        // Accessing field-0 preserves its existing buffer, marks dirty, and moves it to newest.
+        ui.genui_inputs_dirty = false;
+        assert_eq!(ui.genui_input_mut("field-0", "ignored-seed").text, "seed-0");
+        assert!(ui.genui_inputs_dirty);
+
+        ui.genui_input_mut("field-extra", "extra");
+        assert_eq!(ui.genui_inputs.len(), MAX_GENUI_INPUTS);
+        assert_eq!(ui.genui_inputs_order.len(), MAX_GENUI_INPUTS);
+        assert!(ui.genui_inputs.contains_key("field-0"));
+        assert!(ui.genui_inputs.contains_key("field-extra"));
+        assert!(!ui.genui_inputs.contains_key("field-1"));
+        assert!(!ui.genui_inputs_order.iter().any(|k| k == "field-1"));
     }
 }

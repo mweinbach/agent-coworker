@@ -551,9 +551,13 @@ pub fn read_confined_file_bytes(
     Ok(out)
 }
 
-/// UTF-8 text variant of [`read_confined_file_bytes`].
+const MAX_CONFINED_SKILL_TEXT_BYTES: u64 = 1024 * 1024;
+const MAX_CONFINED_ICON_FILE_BYTES: u64 = 256 * 1024;
+const MAX_INLINE_ICON_DATA_URI_BYTES: usize = 350 * 1024;
+
+/// UTF-8 text variant of [`read_confined_file_bytes`], capped at 1 MiB.
 pub fn read_confined_text_file(root_canon: &Path, path: &Path) -> std::io::Result<String> {
-    let bytes = read_confined_file_bytes(root_canon, path, None)?;
+    let bytes = read_confined_file_bytes(root_canon, path, Some(MAX_CONFINED_SKILL_TEXT_BYTES))?;
     String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
@@ -789,13 +793,37 @@ pub fn read_skill_agent_interface_metadata(skill_dir: &Path) -> Option<SkillInte
     None
 }
 
+fn is_allowed_inline_icon_data_uri(uri: &str) -> bool {
+    if uri.len() > MAX_INLINE_ICON_DATA_URI_BYTES {
+        return false;
+    }
+    let Some((header, payload)) = uri.split_once(',') else {
+        return false;
+    };
+    if payload.is_empty() {
+        return false;
+    }
+    const ALLOWED_HEADERS: [&str; 4] = [
+        "data:image/png;base64",
+        "data:image/jpeg;base64",
+        "data:image/webp;base64",
+        "data:image/gif;base64",
+    ];
+    ALLOWED_HEADERS
+        .iter()
+        .any(|allowed| header.eq_ignore_ascii_case(allowed))
+}
+
 pub fn encode_confined_icon_data_url(root_canon: &Path, raw_ref: &str) -> Option<String> {
     let trimmed = raw_ref.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with("data:image/") {
-        return Some(trimmed.to_owned());
+    if trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        return is_allowed_inline_icon_data_uri(trimmed).then(|| trimmed.to_owned());
     }
     let candidate = root_canon.join(trimmed);
     // Manifest-supplied: gate lexically before the filesystem sees it (a Windows UNC ref would
@@ -809,7 +837,8 @@ pub fn encode_confined_icon_data_url(root_canon: &Path, raw_ref: &str) -> Option
     }
     // No-follow open, re-checked against the root, so an icon swapped for a link after the
     // canonical check cannot pull in a file from outside the skill.
-    let bytes = read_confined_file_bytes(root_canon, &canon, Some(256 * 1024)).ok()?;
+    let bytes =
+        read_confined_file_bytes(root_canon, &canon, Some(MAX_CONFINED_ICON_FILE_BYTES)).ok()?;
     if bytes.is_empty() {
         return None;
     }
@@ -1243,5 +1272,107 @@ impl BuiltinTool for SkillTool {
         };
 
         Ok(ToolOutput::Text(render_skill_body_for_model(skill)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_confined_text_file_enforces_size_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+
+        let exact = root.join("exact.md");
+        fs::write(&exact, vec![b'a'; MAX_CONFINED_SKILL_TEXT_BYTES as usize]).unwrap();
+        let content = read_confined_text_file(&root, &exact).unwrap();
+        assert_eq!(content.len(), MAX_CONFINED_SKILL_TEXT_BYTES as usize);
+
+        let oversized = root.join("oversized.md");
+        fs::write(
+            &oversized,
+            vec![b'a'; MAX_CONFINED_SKILL_TEXT_BYTES as usize + 1],
+        )
+        .unwrap();
+        let err = read_confined_text_file(&root, &oversized).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+
+        // `read_skill_agent_interface_metadata` skips oversized agent YAML files.
+        let agents = root.join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        let yaml_prefix = "interface:\n  display_name: ";
+        let pad_len = MAX_CONFINED_SKILL_TEXT_BYTES as usize - yaml_prefix.len() + 1;
+        fs::write(
+            agents.join("openai.yaml"),
+            format!("{yaml_prefix}{}", "x".repeat(pad_len)),
+        )
+        .unwrap();
+        assert!(read_skill_agent_interface_metadata(&root).is_none());
+    }
+
+    #[test]
+    fn encode_confined_icon_data_url_validates_inline_data_uris() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+
+        for valid in [
+            "data:image/png;base64,iVBORw0KGgo=",
+            "DATA:IMAGE/JPEG;BASE64,/9j/4AAQ",
+            "data:image/webp;base64,UklGRg==",
+            "Data:Image/Gif;Base64,R0lGODlh",
+        ] {
+            assert_eq!(
+                encode_confined_icon_data_url(&root, valid).as_deref(),
+                Some(valid),
+                "expected valid: {valid}"
+            );
+        }
+        assert_eq!(
+            encode_confined_icon_data_url(&root, "  data:image/png;base64,AA==  ").as_deref(),
+            Some("data:image/png;base64,AA==")
+        );
+
+        let prefix = "data:image/png;base64,";
+        let exact = format!(
+            "{prefix}{}",
+            "A".repeat(MAX_INLINE_ICON_DATA_URI_BYTES - prefix.len())
+        );
+        assert_eq!(exact.len(), MAX_INLINE_ICON_DATA_URI_BYTES);
+        assert_eq!(
+            encode_confined_icon_data_url(&root, &exact),
+            Some(exact.clone())
+        );
+
+        let too_big = format!("{exact}A");
+        assert_eq!(encode_confined_icon_data_url(&root, &too_big), None);
+
+        for invalid in [
+            "",
+            "   ",
+            "data:image/svg+xml;base64,PHN2Zy8+",
+            "DATA:IMAGE/SVG+XML;BASE64,PHN2Zy8+",
+            "data:image/svg+xml,<svg/>",
+            "data:image/png,raw-not-base64",
+            "data:image/png;charset=utf-8;base64,AA==",
+            "data:image/png;base64,",
+            "data:image/png;base64",
+            "data:image/x-icon;base64,AA==",
+            "data:text/html;base64,PHNjcmlwdD4=",
+            "DATA:text/html,<script>alert(1)</script>",
+        ] {
+            assert_eq!(
+                encode_confined_icon_data_url(&root, invalid),
+                None,
+                "expected rejected: {invalid}"
+            );
+        }
+
+        // Local SVG icon files remain supported.
+        fs::write(root.join("icon.svg"), "<svg/>").unwrap();
+        assert!(
+            encode_confined_icon_data_url(&root, "./icon.svg")
+                .is_some_and(|u| u.starts_with("data:image/svg+xml;base64,"))
+        );
     }
 }

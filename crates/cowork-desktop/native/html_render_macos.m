@@ -362,11 +362,6 @@ static NSString *buildSsrfContentRules(NSString *baseOrigin, NSString *frameOrig
 
   self.mainLoaded = NO;
   [self.webView stopLoading];
-  if (self.ssrfRuleList) {
-    [self.ucc removeContentRuleList:self.ssrfRuleList];
-    self.ssrfRuleList = nil;
-    self.ssrfRuleKey = nil;
-  }
 
   static NSMutableDictionary<NSString *, WKContentRuleList *> *sRuleCache = nil;
   if (!sRuleCache) {
@@ -374,10 +369,46 @@ static NSString *buildSsrfContentRules(NSString *baseOrigin, NSString *frameOrig
   }
   WKContentRuleList *cached = sRuleCache[cacheKey];
   if (cached) {
+    if (self.ssrfRuleList) {
+      [self.ucc removeContentRuleList:self.ssrfRuleList];
+    }
     [self.ucc addContentRuleList:cached];
     self.ssrfRuleList = cached;
     self.ssrfRuleKey = cacheKey;
     [self loadWrapper];
+    return;
+  }
+
+  typedef void (^CoworkRuleCompileFn)(WKContentRuleList *ruleList, NSError *error);
+  __weak typeof(self) weakSelf = self;
+  CoworkRuleCompileFn apply = ^(WKContentRuleList *ruleList, NSError *error) {
+    __strong typeof(weakSelf) strong = weakSelf;
+    if (!strong || strong.destroyed || strong.ruleGeneration != gen) {
+      return;
+    }
+    if (error || !ruleList) {
+      [strong emitDict:@{@"type" : @"error"}];
+      return;
+    }
+    if (strong.ssrfRuleList) {
+      [strong.ucc removeContentRuleList:strong.ssrfRuleList];
+    }
+    [strong.ucc addContentRuleList:ruleList];
+    strong.ssrfRuleList = ruleList;
+    strong.ssrfRuleKey = cacheKey;
+    [strong loadWrapper];
+  };
+
+  // Coalesce concurrent compilations for the same key so mounting multiple renders at once does
+  // not race `WKContentRuleListStore` on the same identifier (WebKit bug 296313 on macOS < 26).
+  static NSMutableDictionary<NSString *, NSMutableArray<CoworkRuleCompileFn> *> *sPendingCompiles =
+      nil;
+  if (!sPendingCompiles) {
+    sPendingCompiles = [NSMutableDictionary dictionary];
+  }
+  NSMutableArray<CoworkRuleCompileFn> *existingWaiters = sPendingCompiles[cacheKey];
+  if (existingWaiters) {
+    [existingWaiters addObject:[apply copy]];
     return;
   }
 
@@ -386,29 +417,24 @@ static NSString *buildSsrfContentRules(NSString *baseOrigin, NSString *frameOrig
     [self emitDict:@{@"type" : @"error"}];
     return;
   }
+  sPendingCompiles[cacheKey] = [NSMutableArray arrayWithObject:[apply copy]];
   NSString *identifier = [NSString
       stringWithFormat:@"cowork-html-render-ssrf-v1-%@", sanitizeRuleIdentifier(cacheKey)];
-  __weak typeof(self) weakSelf = self;
   [[WKContentRuleListStore defaultStore]
       compileContentRuleListForIdentifier:identifier
                    encodedContentRuleList:rulesJson
                         completionHandler:^(WKContentRuleList *ruleList, NSError *error) {
-                          __strong typeof(weakSelf) strong = weakSelf;
-                          if (!strong || strong.destroyed || strong.ruleGeneration != gen) {
-                            return;
+                          NSMutableArray<CoworkRuleCompileFn> *pending = sPendingCompiles[cacheKey];
+                          [sPendingCompiles removeObjectForKey:cacheKey];
+                          if (!error && ruleList) {
+                            if (sRuleCache.count >= 64) {
+                              [sRuleCache removeAllObjects];
+                            }
+                            sRuleCache[cacheKey] = ruleList;
                           }
-                          if (error || !ruleList) {
-                            [strong emitDict:@{@"type" : @"error"}];
-                            return;
+                          for (CoworkRuleCompileFn cb in pending) {
+                            cb(ruleList, error);
                           }
-                          if (sRuleCache.count >= 64) {
-                            [sRuleCache removeAllObjects];
-                          }
-                          sRuleCache[cacheKey] = ruleList;
-                          [strong.ucc addContentRuleList:ruleList];
-                          strong.ssrfRuleList = ruleList;
-                          strong.ssrfRuleKey = cacheKey;
-                          [strong loadWrapper];
                         }];
 }
 

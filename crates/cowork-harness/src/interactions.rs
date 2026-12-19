@@ -106,8 +106,9 @@ pub struct InteractionManager {
     sink: Arc<dyn HarnessEventSink>,
     yolo: AtomicBool,
     require_file_change_approval: AtomicBool,
-    /// Serializes prompt resolution/cancellation/re-emission so `serverRequest/resolved` cannot
-    /// overtake a re-emitted prompt, without holding `state` across sink callbacks.
+    /// Serializes prompt emission/resolution/cancellation/re-emission so `serverRequest/resolved`
+    /// cannot overtake an emitted or re-emitted prompt, without holding `state` across sink
+    /// callbacks.
     /// Lock order: `emit_lock` -> `state`, and `emit_lock` -> sink (never `state` -> sink or
     /// `state` -> `emit_lock`).
     emit_lock: Mutex<()>,
@@ -514,6 +515,21 @@ impl InteractionManager {
         }
     }
 
+    /// Inserts `prompt` into `pending` and emits the initial server request while holding
+    /// `emit_lock` (dropping `state` before invoking `sink`) so a concurrent `cancel_all_pending`
+    /// cannot emit `serverRequest/resolved` ahead of the prompt.
+    fn insert_and_emit_prompt(&self, request_id: &str, prompt: PendingPrompt) {
+        let (method, params) = match &prompt {
+            PendingPrompt::Approval { method, params, .. }
+            | PendingPrompt::UserInput { method, params, .. } => (method.clone(), params.clone()),
+        };
+        let _emit = self.emit_lock.lock();
+        let mut state = self.state.lock();
+        state.pending.insert(request_id.to_owned(), prompt);
+        drop(state);
+        self.sink.send_server_request(request_id, &method, params);
+    }
+
     fn build_base_request_params(&self, request_id: &str, item_id: String) -> Map<String, Value> {
         let mut map = Map::new();
         map.insert("threadId".to_owned(), Value::String(self.thread_id.clone()));
@@ -686,15 +702,7 @@ impl ApprovalHandler for InteractionManager {
         let params = Value::Object(params_map);
 
         let (tx, rx) = oneshot::channel();
-        self.state.lock().pending.insert(
-            request_id.clone(),
-            PendingPrompt::Approval {
-                method: method.clone(),
-                params: params.clone(),
-                tx,
-            },
-        );
-        self.sink.send_server_request(&request_id, &method, params);
+        self.insert_and_emit_prompt(&request_id, PendingPrompt::Approval { method, params, tx });
         self.await_prompt(
             &request_id,
             PromptKind::Approval,
@@ -737,15 +745,7 @@ impl ApprovalHandler for InteractionManager {
         let params = Value::Object(params_map);
 
         let (tx, rx) = oneshot::channel();
-        self.state.lock().pending.insert(
-            request_id.clone(),
-            PendingPrompt::Approval {
-                method: method.clone(),
-                params: params.clone(),
-                tx,
-            },
-        );
-        self.sink.send_server_request(&request_id, &method, params);
+        self.insert_and_emit_prompt(&request_id, PendingPrompt::Approval { method, params, tx });
         self.await_prompt(
             &request_id,
             PromptKind::Approval,
@@ -774,15 +774,7 @@ impl ApprovalHandler for InteractionManager {
         let params = Value::Object(params_map);
 
         let (tx, rx) = oneshot::channel();
-        self.state.lock().pending.insert(
-            request_id.clone(),
-            PendingPrompt::UserInput {
-                method: method.clone(),
-                params: params.clone(),
-                tx,
-            },
-        );
-        self.sink.send_server_request(&request_id, &method, params);
+        self.insert_and_emit_prompt(&request_id, PendingPrompt::UserInput { method, params, tx });
         self.await_prompt(
             &request_id,
             PromptKind::Ask,
@@ -1133,5 +1125,67 @@ mod tests {
         assert_eq!(waiter.await.unwrap(), Err("cancelled".to_owned()));
         assert_eq!(im.pending_flags(), (false, false));
         assert_eq!(*sink.events.lock(), vec!["reemit", "resolved"]);
+    }
+
+    #[tokio::test]
+    async fn initial_prompt_emit_orders_before_concurrent_cancel_without_holding_state() {
+        use std::sync::{OnceLock, Weak, mpsc};
+
+        struct OrderingSink {
+            manager: OnceLock<Weak<InteractionManager>>,
+            emit_entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            events: Mutex<Vec<&'static str>>,
+        }
+
+        impl HarnessEventSink for OrderingSink {
+            fn send_notification(&self, method: &str, _params: Value) {
+                if method == "serverRequest/resolved" {
+                    self.events.lock().push("resolved");
+                }
+            }
+
+            fn send_server_request(&self, _request_id: &str, _method: &str, _params: Value) {
+                // Reading `pending_flags` inside the sink must not deadlock (`state` is unlocked).
+                let im = self
+                    .manager
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .expect("manager registered");
+                assert_eq!(im.pending_flags(), (true, false));
+                if let Some(tx) = self.emit_entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(Duration::from_millis(40));
+                self.events.lock().push("emit");
+            }
+        }
+
+        let (emit_entered_tx, emit_entered_rx) = mpsc::channel();
+        let sink = Arc::new(OrderingSink {
+            manager: OnceLock::new(),
+            emit_entered_tx: Mutex::new(Some(emit_entered_tx)),
+            events: Mutex::new(Vec::new()),
+        });
+        let im = Arc::new(
+            InteractionManager::new("thread-1", sink.clone() as Arc<dyn HarnessEventSink>)
+                .with_prompt_timeout(None),
+        );
+        assert!(sink.manager.set(Arc::downgrade(&im)).is_ok());
+
+        let canceller = {
+            let im = Arc::clone(&im);
+            std::thread::spawn(move || {
+                emit_entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("emit entered");
+                im.cancel_all_pending("cancelled");
+            })
+        };
+
+        let result = im.approve_command(command_request()).await;
+        canceller.join().expect("canceller thread finished");
+        assert_eq!(result, Err("cancelled".to_owned()));
+        assert_eq!(im.pending_flags(), (false, false));
+        assert_eq!(*sink.events.lock(), vec!["emit", "resolved"]);
     }
 }

@@ -759,10 +759,20 @@ impl AdvancedMemoryStore {
         slug_or_name: &str,
     ) -> ToolResult<(String, bool)> {
         let dir = self.resolve_scope_dir(scope, explicit_folder)?;
+        let check_dir = || {
+            assert_memory_dir_not_symlink(&dir).map_err(|e| {
+                ToolError::Execution(format!(
+                    "Failed to access memory dir '{}': {e}",
+                    dir.display()
+                ))
+            })
+        };
+        check_dir()?;
         resolve_entry_target(&dir, slug_or_name)?;
         self.with_dir_lock(&dir, || {
+            check_dir()?;
             let (slug, target) = resolve_entry_target(&dir, slug_or_name)?;
-            if !target.is_file() {
+            if !is_regular_file_no_follow(&target) {
                 return Ok((slug, false));
             }
             fs::remove_file(&target)
@@ -2443,5 +2453,75 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn delete_entry_refuses_symlinks_and_handles_missing_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        let chats = home.join("chats");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let store = AdvancedMemoryStore::new(home, ws, chats);
+
+        // Missing scope directory returns `(slug, false)` without creating it.
+        assert_eq!(
+            store
+                .delete_entry_resolved("workspace", None, "missing")
+                .unwrap(),
+            ("missing".to_owned(), false)
+        );
+        let dir = store.resolve_scope_dir("workspace", None).unwrap();
+        assert!(!dir.exists());
+
+        store
+            .upsert_entry("workspace", None, "keep", "Keep", "desc", "note", "body")
+            .unwrap();
+        assert_eq!(
+            store
+                .delete_entry_resolved("workspace", None, "keep")
+                .unwrap(),
+            ("keep".to_owned(), true)
+        );
+        assert!(!dir.join("keep.md").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlinked entry is not unlinked and its target is untouched.
+            let outside = tmp.path().join("outside.md");
+            fs::write(&outside, "---\nname: Secret\n---\n\nsecret\n").unwrap();
+            let link = dir.join("escape.md");
+            symlink(&outside, &link).unwrap();
+            assert_eq!(
+                store
+                    .delete_entry_resolved("workspace", None, "escape")
+                    .unwrap(),
+                ("escape".to_owned(), false)
+            );
+            assert!(fs::symlink_metadata(&link).is_ok());
+            assert!(fs::read_to_string(&outside).unwrap().contains("secret"));
+
+            // Symlinked scope directory is rejected and its files are untouched.
+            let outside_dir = tmp.path().join("outside-dir");
+            fs::create_dir_all(&outside_dir).unwrap();
+            let victim = outside_dir.join("victim.md");
+            fs::write(&victim, "victim").unwrap();
+            let link_dir = store.memories_base_dir().join("_global");
+            symlink(&outside_dir, &link_dir).unwrap();
+            assert!(store.delete_entry("global", None, "victim").is_err());
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "victim");
+        }
+
+        // Non-directory entry in place of a scope directory is rejected.
+        let not_a_dir = store.memories_base_dir().join("not-a-dir");
+        fs::write(&not_a_dir, "file").unwrap();
+        assert!(
+            store
+                .delete_entry("workspace", Some("not-a-dir"), "x")
+                .is_err()
+        );
     }
 }

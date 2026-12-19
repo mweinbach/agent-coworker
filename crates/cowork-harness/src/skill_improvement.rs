@@ -511,6 +511,17 @@ fn read_opened_bounded_utf8(
     String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+fn is_symlink_read_error(path: &Path, err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(code) if code == libc::ELOOP || code == libc::EMLINK) {
+        return true;
+    }
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Other
+    ) && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
 fn read_bounded_utf8_no_follow_io(path: &Path, max_bytes: usize) -> std::io::Result<String> {
     let file = open_no_follow(path)?;
     let meta = file.metadata()?;
@@ -1281,12 +1292,22 @@ impl SkillImprovementJobStore {
                 // `state.json` without persisting the rebuilt registry, so rebuild backups from
                 // the sidecars here too; sidecars exist only for live backups (they are removed
                 // together with their record), so a fresh install still reads as empty.
-                return SkillImprovementState {
-                    backups: self.read_backup_sidecars(),
-                    ..SkillImprovementState::default()
-                };
+                return self.fallback_state();
             }
-            Err(_) => return self.recover_corrupt_state(),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::InvalidData
+                    || is_symlink_read_error(&self.state_path, &err) =>
+            {
+                return self.recover_corrupt_state();
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.state_path.display(),
+                    error = %err,
+                    "Failed reading skill-improvement state; returning fallback without renaming state.json"
+                );
+                return self.fallback_state();
+            }
         };
         let Ok(mut parsed) = serde_json::from_str::<SkillImprovementState>(&raw) else {
             return self.recover_corrupt_state();
@@ -1298,6 +1319,13 @@ impl SkillImprovementJobStore {
         parsed
     }
 
+    fn fallback_state(&self) -> SkillImprovementState {
+        SkillImprovementState {
+            backups: self.read_backup_sidecars(),
+            ..SkillImprovementState::default()
+        }
+    }
+
     fn recover_corrupt_state(&self) -> SkillImprovementState {
         if fs::symlink_metadata(&self.state_path).is_ok() {
             let corrupt_name =
@@ -1306,10 +1334,7 @@ impl SkillImprovementJobStore {
         }
         // Never silently discard backups (TS `recoverFromCorruptState`): rebuild the registry
         // from the `originals/*.meta.json` sidecars so "Restore original" keeps working.
-        SkillImprovementState {
-            backups: self.read_backup_sidecars(),
-            ..SkillImprovementState::default()
-        }
+        self.fallback_state()
     }
 
     /// Parses every `originals/*.meta.json` sidecar, skipping unreadable or invalid ones,
@@ -2785,5 +2810,87 @@ mod tests {
         assert!(loaded.backups.is_empty());
         assert!(outside_state.exists());
         assert!(outside_sidecar.exists());
+    }
+
+    #[test]
+    fn job_store_read_recovers_corrupt_state_without_renaming_on_transient_io_errors() {
+        let has_corrupt_backup = |dir: &Path| {
+            fs::read_dir(dir).ok().is_some_and(|entries| {
+                entries.filter_map(Result::ok).any(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    name.starts_with("state.corrupt.") && name.ends_with(".json")
+                })
+            })
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        for (label, bytes) in [
+            ("utf8", vec![0xff, 0xfe, 0xfd]),
+            ("json", b"{not valid json".to_vec()),
+            ("version", br#"{"version": 2}"#.to_vec()),
+        ] {
+            let store = SkillImprovementJobStore::new(&tmp.path().join(label));
+            fs::create_dir_all(&store.root_dir).unwrap();
+            fs::write(&store.state_path, bytes).unwrap();
+            let loaded = store.read();
+            assert_eq!(loaded.version, 1, "{label}");
+            assert!(!store.state_path.exists(), "{label} should be moved aside");
+            assert!(
+                has_corrupt_backup(&store.root_dir),
+                "{label} should create state.corrupt.*.json"
+            );
+        }
+
+        let regular = tmp.path().join("regular.json");
+        fs::write(&regular, "{}").unwrap();
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted,
+        ] {
+            let err = std::io::Error::new(kind, "transient");
+            assert!(!is_symlink_read_error(&regular, &err), "{kind:?}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let store = SkillImprovementJobStore::new(&tmp.path().join("perm"));
+            fs::create_dir_all(&store.root_dir).unwrap();
+            let payload = serde_json::json!({
+                "version": 1,
+                "pendingJobs": {},
+                "runHistory": [{
+                    "id": "keep-1",
+                    "skillName": "demo",
+                    "status": "completed",
+                    "startedAt": "2026-01-01T00:00:00.000Z",
+                    "finishedAt": "2026-01-01T00:00:00.000Z",
+                    "message": "kept",
+                    "usageCount": 1
+                }],
+                "backups": {}
+            });
+            fs::write(&store.state_path, payload.to_string()).unwrap();
+            fs::set_permissions(&store.state_path, fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = fs::File::open(&store.state_path).is_err();
+            let fallback = if unreadable { Some(store.read()) } else { None };
+            let still_present = store.state_path.exists();
+            let moved_aside = has_corrupt_backup(&store.root_dir);
+            fs::set_permissions(&store.state_path, fs::Permissions::from_mode(0o600)).unwrap();
+            if let Some(loaded) = fallback {
+                assert!(loaded.run_history.is_empty());
+                assert!(still_present, "state.json must not be renamed on EACCES");
+                assert!(
+                    !moved_aside,
+                    "no corrupt backup should be created on EACCES"
+                );
+                let restored = store.read();
+                assert_eq!(restored.run_history.len(), 1);
+                assert_eq!(restored.run_history[0].id, "keep-1");
+            }
+        }
     }
 }

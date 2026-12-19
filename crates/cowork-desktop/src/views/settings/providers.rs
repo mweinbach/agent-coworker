@@ -1312,25 +1312,7 @@ fn expanded_provider_body(
                                     .icon(&icons::SLIDERS_HORIZONTAL)
                                     .control_size(ControlSize::Small)
                                     .on_press(move |s: &mut AppState| {
-                                        s.settings_ui.manage_models_workspace_id = s
-                                            .resolve_management_workspace_id()
-                                            .filter(|id| s.is_workspace_ws_connected(id))
-                                            .map(str::to_owned);
-                                        s.settings_ui.manage_models_provider_id =
-                                            Some(pid_manage.clone());
-                                        s.settings_ui.manage_models_context_menu = None;
-                                        if s.settings_ui.manage_models_for.as_deref()
-                                            != Some(pid_manage.as_str())
-                                        {
-                                            s.settings_ui.manage_models_for =
-                                                Some(pid_manage.clone());
-                                            s.settings_ui.models_search_edit =
-                                                rune::TextEdit::new("");
-                                            s.settings_ui.custom_model_id_edit =
-                                                rune::TextEdit::new("");
-                                            s.settings_ui.custom_model_name_edit =
-                                                rune::TextEdit::new("");
-                                        }
+                                        open_manage_models(s, &pid_manage);
                                     })
                                     .build(k),
                             ),
@@ -1416,6 +1398,25 @@ fn collapse_provider(s: &mut AppState) {
     s.settings_ui.expanded_provider_id = None;
     s.settings_ui.api_key_revealed = false;
     s.settings_ui.provider_config_field_edits.clear();
+}
+
+fn open_manage_models(s: &mut AppState, provider_id: &str) {
+    let prev_ws = s.settings_ui.manage_models_workspace_id.clone();
+    let next_ws = s
+        .resolve_management_workspace_id()
+        .filter(|id| s.is_workspace_ws_connected(id))
+        .map(str::to_owned);
+    let reset_edits =
+        prev_ws != next_ws || s.settings_ui.manage_models_for.as_deref() != Some(provider_id);
+    s.settings_ui.manage_models_workspace_id = next_ws;
+    s.settings_ui.manage_models_provider_id = Some(provider_id.to_owned());
+    s.settings_ui.manage_models_context_menu = None;
+    if reset_edits {
+        s.settings_ui.manage_models_for = Some(provider_id.to_owned());
+        s.settings_ui.models_search_edit = rune::TextEdit::new("");
+        s.settings_ui.custom_model_id_edit = rune::TextEdit::new("");
+        s.settings_ui.custom_model_name_edit = rune::TextEdit::new("");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1882,8 +1883,9 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
 #[cfg(test)]
 mod tests {
-    use super::{collapse_provider, expand_provider};
-    use crate::state::AppState;
+    use super::{collapse_provider, expand_provider, open_manage_models};
+    use crate::state::{AppState, WorkspaceRecord};
+    use crate::ws::WsConnectionState;
 
     #[test]
     fn collapse_and_switch_reset_reveal_and_clear_structured_field_edits() {
@@ -1914,5 +1916,50 @@ mod tests {
         );
         assert!(!s.settings_ui.api_key_revealed);
         assert!(s.settings_ui.provider_config_field_edits.is_empty());
+    }
+
+    #[test]
+    fn open_manage_models_resets_edits_when_workspace_or_provider_changes() {
+        let mut s = AppState::default();
+        s.workspaces
+            .push(WorkspaceRecord::new("ws-1", "One", "/tmp/one", 1));
+        s.workspaces
+            .push(WorkspaceRecord::new("ws-2", "Two", "/tmp/two", 2));
+        s.workspace_socket_by_id
+            .insert("ws-1".into(), WsConnectionState::Connected);
+        s.workspace_socket_by_id
+            .insert("ws-2".into(), WsConnectionState::Connected);
+        s.active_workspace_id = Some("ws-1".into());
+
+        open_manage_models(&mut s, "openai");
+        s.settings_ui.models_search_edit = rune::TextEdit::new("gpt");
+        s.settings_ui.custom_model_id_edit = rune::TextEdit::new("custom-1");
+        s.settings_ui.custom_model_name_edit = rune::TextEdit::new("Custom");
+
+        // Re-opening same provider in same workspace preserves edits.
+        open_manage_models(&mut s, "openai");
+        assert_eq!(s.settings_ui.models_search_edit.text, "gpt");
+        assert_eq!(s.settings_ui.custom_model_id_edit.text, "custom-1");
+        assert_eq!(s.settings_ui.custom_model_name_edit.text, "Custom");
+
+        // Switching workspace for the same provider resets edits.
+        s.active_workspace_id = Some("ws-2".into());
+        open_manage_models(&mut s, "openai");
+        assert_eq!(
+            s.settings_ui.manage_models_workspace_id.as_deref(),
+            Some("ws-2")
+        );
+        assert!(s.settings_ui.models_search_edit.text.is_empty());
+        assert!(s.settings_ui.custom_model_id_edit.text.is_empty());
+        assert!(s.settings_ui.custom_model_name_edit.text.is_empty());
+
+        // Switching provider in the same workspace also resets edits.
+        s.settings_ui.models_search_edit = rune::TextEdit::new("claude");
+        open_manage_models(&mut s, "anthropic");
+        assert_eq!(
+            s.settings_ui.manage_models_provider_id.as_deref(),
+            Some("anthropic")
+        );
+        assert!(s.settings_ui.models_search_edit.text.is_empty());
     }
 }

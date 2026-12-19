@@ -46,6 +46,18 @@ const UNREGISTERED_WORKSPACE_METHODS: &[&str] = &["cowork/creation/preflight"];
 /// TS `MAX_ATTACHMENT_UPLOAD_BASE64_SIZE`: the base64 length of a 100 MB upload.
 const MAX_ATTACHMENT_UPLOAD_BASE64_SIZE: usize = (100usize * 1024 * 1024).div_ceil(3) * 4;
 
+fn fallback_backup_dir_name() -> String {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        format!("cowork-session-backups-{}", unsafe { libc::geteuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        "cowork-session-backups".to_owned()
+    }
+}
+
 /// Turn id of the synthetic leading turn `thread/read` uses for unjournaled seed messages
 /// (matches the TS thread-management `readThread` "seed" turn).
 const SEED_TURN_ID: &str = "seed";
@@ -930,7 +942,7 @@ impl ServerRuntimeState {
             .or_else(|| env.get("TEMP"))
             .map(PathBuf::from)
             .unwrap_or_else(|| ai_paths.root_dir.join("tmp"))
-            .join("cowork-session-backups");
+            .join(fallback_backup_dir_name());
         let backup_manager = Arc::new(
             cowork_harness::backups::WorkspaceBackupManager::with_fallback_root(
                 ai_paths.root_dir.clone(),
@@ -7556,5 +7568,20 @@ mod tests {
         );
 
         runtime.shutdown().await;
+    }
+
+    #[test]
+    fn fallback_backup_dir_name_is_uid_scoped_on_unix() {
+        let name = fallback_backup_dir_name();
+        #[cfg(unix)]
+        {
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            let expected = format!("cowork-session-backups-{}", unsafe { libc::geteuid() });
+            assert_eq!(name, expected);
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(name, "cowork-session-backups");
+        }
     }
 }

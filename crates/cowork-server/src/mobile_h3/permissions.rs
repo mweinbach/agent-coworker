@@ -678,7 +678,9 @@ pub fn get_h3_request_denial(
     // shared folder such as `(chats)`).
     if matches!(
         method,
-        "cowork/memory/advanced/upsert" | "cowork/memory/advanced/delete"
+        "cowork/memory/advanced/upsert"
+            | "cowork/memory/advanced/delete"
+            | "cowork/memory/advanced/generate"
     ) {
         return (!workspace_targets_allowed(cwd, &[]))
             .then_some(H3RequestDenial::UserMemoryMutation);
@@ -811,7 +813,7 @@ fn is_shared_advanced_memory_folder(folder: &str) -> bool {
 }
 
 /// Checks H3 request refusals that require `runtime` state:
-/// - `cowork/memory/advanced/{upsert,delete}` and
+/// - `cowork/memory/advanced/{upsert,delete,generate}` and
 ///   `cowork/memory/advanced/folder/{list,upsert,delete,generate}` must stay within `cwd`'s own
 ///   non-shared `workspace_folder_key()`.
 /// - `cowork/skills/installation/checkUpdate` and `cowork/skills/installation/update` take only
@@ -830,7 +832,9 @@ pub(super) fn get_h3_local_source_denial(
     };
     if matches!(
         method,
-        "cowork/memory/advanced/upsert" | "cowork/memory/advanced/delete"
+        "cowork/memory/advanced/upsert"
+            | "cowork/memory/advanced/delete"
+            | "cowork/memory/advanced/generate"
     ) || is_advanced_memory_folder_method(method)
     {
         let raw_cwd = params.and_then(|p| p.get("cwd")).and_then(Value::as_str);
@@ -1791,6 +1795,7 @@ mod tests {
         for method in [
             "cowork/memory/advanced/upsert",
             "cowork/memory/advanced/delete",
+            "cowork/memory/advanced/generate",
         ] {
             let msg = request(method, json!({}));
             assert_eq!(scope_denial(&msg), None, "{method}");
@@ -1952,6 +1957,7 @@ mod tests {
         for method in [
             "cowork/memory/advanced/upsert",
             "cowork/memory/advanced/delete",
+            "cowork/memory/advanced/generate",
         ] {
             assert_eq!(
                 get_h3_local_source_denial(&runtime, &request(method, json!({ "cwd": cwd }))),
@@ -2009,26 +2015,34 @@ mod tests {
         let outside = cowork_config::canonicalize_sync(&outside)
             .to_string_lossy()
             .into_owned();
-        assert_eq!(
-            get_h3_local_source_denial(
-                &runtime,
-                &request("cowork/memory/advanced/upsert", json!({ "cwd": outside }))
-            ),
-            denied
-        );
+        for method in [
+            "cowork/memory/advanced/upsert",
+            "cowork/memory/advanced/delete",
+            "cowork/memory/advanced/generate",
+        ] {
+            assert_eq!(
+                get_h3_local_source_denial(&runtime, &request(method, json!({ "cwd": outside }))),
+                denied,
+                "{method} outside"
+            );
+        }
 
         let chat_dir = cowork_config::get_one_off_chats_root(&home).join("chat-1");
         std::fs::create_dir_all(&chat_dir).unwrap();
         let chat_cwd = cowork_config::canonicalize_sync(&chat_dir)
             .to_string_lossy()
             .into_owned();
-        assert_eq!(
-            get_h3_local_source_denial(
-                &runtime,
-                &request("cowork/memory/advanced/upsert", json!({ "cwd": chat_cwd }))
-            ),
-            denied
-        );
+        for method in [
+            "cowork/memory/advanced/upsert",
+            "cowork/memory/advanced/delete",
+            "cowork/memory/advanced/generate",
+        ] {
+            assert_eq!(
+                get_h3_local_source_denial(&runtime, &request(method, json!({ "cwd": chat_cwd }))),
+                denied,
+                "{method} chat_cwd"
+            );
+        }
         assert_eq!(
             get_h3_local_source_denial(
                 &runtime,

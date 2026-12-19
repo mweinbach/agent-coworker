@@ -978,6 +978,8 @@ pub struct ChatViewReadOnlyNotice {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadRuntime {
+    #[serde(skip)]
+    pub(crate) workspace_id: Option<String>,
     pub hydrated: bool,
     pub hydrating: bool,
     #[serde(default)]
@@ -6171,7 +6173,24 @@ impl AppState {
                 continue;
             }
             if meta.len() <= MAX_INLINE_BYTES {
-                match std::fs::read(&path) {
+                use std::io::Read as _;
+                let read_result = crate::native::security::open_regular_file_no_follow(&path)
+                    .and_then(|(file, opened_meta)| {
+                        if opened_meta.len() > MAX_INLINE_BYTES {
+                            return Err(std::io::Error::other(
+                                "file exceeds the 10 MB inline limit",
+                            ));
+                        }
+                        let mut bytes = Vec::new();
+                        file.take(MAX_INLINE_BYTES + 1).read_to_end(&mut bytes)?;
+                        if bytes.len() as u64 > MAX_INLINE_BYTES {
+                            return Err(std::io::Error::other(
+                                "file exceeds the 10 MB inline limit",
+                            ));
+                        }
+                        Ok(bytes)
+                    });
+                match read_result {
                     Ok(bytes) => {
                         self.attach_bytes_to_composer(key, filename, mime_type, &bytes);
                     }
@@ -6861,8 +6880,12 @@ impl AppState {
                     let stale_resume_ids: Vec<u64> = self
                         .pending_resume_threads_by_rpc_id
                         .iter()
-                        .filter(|(_, tid)| {
-                            self.workspace_for_thread(tid).as_deref() == Some(workspace_id.as_str())
+                        .filter(|&(rpc_id, tid)| {
+                            self.pending_thread_rpc_belongs_to_workspace(
+                                *rpc_id,
+                                tid,
+                                &workspace_id,
+                            )
                         })
                         .map(|(&id, _)| id)
                         .collect();
@@ -6872,8 +6895,12 @@ impl AppState {
                     let stale_hydrate_entries: Vec<(u64, String)> = self
                         .pending_hydrate_threads_by_rpc_id
                         .iter()
-                        .filter(|(_, tid)| {
-                            self.workspace_for_thread(tid).as_deref() == Some(workspace_id.as_str())
+                        .filter(|&(rpc_id, tid)| {
+                            self.pending_thread_rpc_belongs_to_workspace(
+                                *rpc_id,
+                                tid,
+                                &workspace_id,
+                            )
                         })
                         .map(|(&id, tid)| (id, tid.clone()))
                         .collect();
@@ -6974,6 +7001,9 @@ impl AppState {
                 epoch,
                 result,
             } => {
+                if !self.workspaces.iter().any(|w| w.id == workspace_id) {
+                    return false;
+                }
                 let current_epoch = self
                     .workspace_ws_epoch_by_id
                     .get(&workspace_id)
@@ -7008,7 +7038,7 @@ impl AppState {
                     return false;
                 }
                 let suppress_bg_repaint = self.should_suppress_bg_delta_repaint(&method, &params);
-                let applied = self.apply_ws_delta_batch(&method, params, chunks);
+                let applied = self.apply_ws_delta_batch(&workspace_id, &method, params, chunks);
                 return applied && !suppress_bg_repaint;
             }
             StoreEvent::WsServerRequest {
@@ -7058,7 +7088,7 @@ impl AppState {
                     .thread_runtime_by_id
                     .keys()
                     .filter(|tid| {
-                        self.workspace_for_thread(tid).as_deref() == Some(workspace_id.as_str())
+                        self.workspace_for_thread_strict(tid) == Some(workspace_id.as_str())
                     })
                     .cloned()
                     .collect();
@@ -7343,8 +7373,24 @@ impl AppState {
                 }
                 self.pending_local_transcript_request_by_thread
                     .remove(&thread_id);
-                if !self.threads.iter().any(|t| t.id == thread_id) {
-                    return false;
+                let known_thread = self.threads.iter().any(|t| t.id == thread_id)
+                    || self.archived_threads.iter().any(|t| t.id == thread_id)
+                    || self
+                        .agent_viewer
+                        .as_ref()
+                        .is_some_and(|v| v.agent_id == thread_id)
+                    || self
+                        .thread_runtime_by_id
+                        .values()
+                        .any(|rt| rt.agents.iter().any(|a| a.agent_id == thread_id))
+                    || self.route().active_thread_id.as_deref() == Some(thread_id.as_str())
+                    || self.persisted_active_thread_id.as_deref() == Some(thread_id.as_str());
+                if !known_thread {
+                    let cleared = self
+                        .thread_runtime_by_id
+                        .get_mut(&thread_id)
+                        .is_some_and(|rt| std::mem::take(&mut rt.hydrating));
+                    return cleared;
                 }
                 match result {
                     Ok(entries) => self.replay_local_transcript(&thread_id, entries),
@@ -13126,6 +13172,7 @@ impl AppState {
                     .open_file_previews
                     .retain(|(ws_id, _), _| ws_id != &workspace_id);
                 let mut removed_preview = self.shell_ui.open_file_previews.len() < previews_before;
+                let mut removed_active_preview = false;
                 if self
                     .active_file_preview
                     .as_ref()
@@ -13135,6 +13182,7 @@ impl AppState {
                     self.active_file_preview_request_id = None;
                     self.shell_ui.preview_maximized = false;
                     removed_preview = true;
+                    removed_active_preview = true;
                 }
                 if removed_preview {
                     self.shell_ui.side_tabs.retain(|tab| match tab {
@@ -13152,11 +13200,16 @@ impl AppState {
                     });
                     if self.shell_ui.active_side_tab.as_ref().is_some_and(|tab| {
                         matches!(tab, crate::views::shell::side_tabs::SideTab::File { .. })
-                            && !self.shell_ui.side_tabs.contains(tab)
+                            && (removed_active_preview || !self.shell_ui.side_tabs.contains(tab))
                     }) {
                         self.shell_ui.active_side_tab = None;
                     }
                     self.sync_preview_ui();
+                }
+                if self.settings_ui.manage_models_workspace_id.as_deref()
+                    == Some(workspace_id.as_str())
+                {
+                    self.clear_manage_models_state();
                 }
                 if self
                     .settings_ui
@@ -13353,7 +13406,9 @@ impl AppState {
         let stale_resume_ids: Vec<u64> = self
             .pending_resume_threads_by_rpc_id
             .iter()
-            .filter(|(_, tid)| self.workspace_for_thread(tid).as_deref() == Some(workspace_id))
+            .filter(|&(rpc_id, tid)| {
+                self.pending_thread_rpc_belongs_to_workspace(*rpc_id, tid, workspace_id)
+            })
             .map(|(&id, _)| id)
             .collect();
         for id in stale_resume_ids {
@@ -13362,7 +13417,9 @@ impl AppState {
         let stale_hydrate_entries: Vec<(u64, String)> = self
             .pending_hydrate_threads_by_rpc_id
             .iter()
-            .filter(|(_, tid)| self.workspace_for_thread(tid).as_deref() == Some(workspace_id))
+            .filter(|&(rpc_id, tid)| {
+                self.pending_thread_rpc_belongs_to_workspace(*rpc_id, tid, workspace_id)
+            })
             .map(|(&id, tid)| (id, tid.clone()))
             .collect();
         for (id, tid) in stale_hydrate_entries {
@@ -13559,6 +13616,7 @@ impl AppState {
 
     fn apply_ws_delta_batch(
         &mut self,
+        workspace_id: &str,
         method: &str,
         mut params: Value,
         chunks: Vec<CoalescedDeltaChunk>,
@@ -13623,6 +13681,9 @@ impl AppState {
             "item/reasoning/delta" => self.reduce_reasoning_delta(&params, now_ms),
             _ => {}
         }
+        if let Some(tid) = tid.as_deref() {
+            self.record_thread_workspace(tid, workspace_id);
+        }
         true
     }
 
@@ -13639,6 +13700,20 @@ impl AppState {
         now_ms: i64,
         record_transcript: bool,
     ) {
+        let event_tid = if record_transcript {
+            params
+                .get("threadId")
+                .or_else(|| params.get("sessionId"))
+                .or_else(|| {
+                    params
+                        .get("event")
+                        .and_then(|e| e.get("sessionId").or_else(|| e.get("threadId")))
+                })
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        } else {
+            None
+        };
         if let Some(seq) = params.get("seq").and_then(Value::as_u64)
             && seq > 0
             && let Some(tid) = params.get("threadId").and_then(Value::as_str)
@@ -13854,6 +13929,9 @@ impl AppState {
                     self.reduce_cowork_event(workspace_id, &params, now_ms);
                 }
             }
+        }
+        if let Some(tid) = event_tid.as_deref() {
+            self.record_thread_workspace(tid, workspace_id);
         }
     }
 
@@ -15079,7 +15157,7 @@ impl AppState {
 
     fn apply_ws_server_request(
         &mut self,
-        _workspace_id: &str,
+        workspace_id: &str,
         id: JsonRpcLiteId,
         method: &str,
         params: Value,
@@ -15092,6 +15170,9 @@ impl AppState {
             return;
         };
         let rt = self.thread_runtime_by_id.entry(thread_id).or_default();
+        if !workspace_id.is_empty() {
+            rt.workspace_id = Some(workspace_id.to_string());
+        }
         match method {
             "item/commandExecution/requestApproval" => {
                 let category = params.get("category").and_then(Value::as_str);
@@ -15345,6 +15426,9 @@ impl AppState {
                         .get(&tid)
                         .is_some_and(|rt| rt.hydrated && !rt.feed.is_empty());
                     if let Some(rt) = self.thread_runtime_by_id.get_mut(&tid) {
+                        if !workspace_id.is_empty() {
+                            rt.workspace_id = Some(workspace_id.to_string());
+                        }
                         let stale = thread_seq > 0 && rt.last_event_seq > thread_seq;
                         if !stale {
                             reconcile_thread_running_status(rt, &payload);
@@ -15354,6 +15438,9 @@ impl AppState {
                         }
                     } else if extract_thread_running_status(&payload).is_some() {
                         let rt = self.thread_runtime_by_id.entry(tid.clone()).or_default();
+                        if !workspace_id.is_empty() {
+                            rt.workspace_id = Some(workspace_id.to_string());
+                        }
                         reconcile_thread_running_status(rt, &payload);
                     }
                     if !already_hydrated {
@@ -15385,6 +15472,9 @@ impl AppState {
                         self.apply_thread_snapshot_response(workspace_id, &payload);
                     } else if needs_snapshot {
                         let rt = self.thread_runtime_by_id.entry(tid.clone()).or_default();
+                        if !workspace_id.is_empty() {
+                            rt.workspace_id = Some(workspace_id.to_string());
+                        }
                         rt.last_event_seq = 0;
                         rt.hydrating = true;
                         rt.snapshot_required = true;
@@ -15406,6 +15496,9 @@ impl AppState {
                             .and_then(Value::as_u64)
                             .unwrap_or(0);
                         let rt = self.thread_runtime_by_id.entry(tid).or_default();
+                        if !workspace_id.is_empty() {
+                            rt.workspace_id = Some(workspace_id.to_string());
+                        }
                         let stale = thread_seq > 0 && rt.last_event_seq > thread_seq;
                         if !stale {
                             reconcile_thread_running_status(rt, &payload);
@@ -17274,6 +17367,9 @@ impl AppState {
             .thread_runtime_by_id
             .entry(session_id.clone())
             .or_default();
+        if !workspace_id.is_empty() {
+            rt.workspace_id = Some(workspace_id.to_string());
+        }
         let was_hydrated = rt.hydrated;
         let was_snapshot_required = rt.snapshot_required;
         // Guard against out-of-order stale snapshots when live events already advanced `last_event_seq`.
@@ -18179,13 +18275,36 @@ impl AppState {
             || self.active_workspace_id.is_none()
     }
 
+    fn clear_manage_models_state(&mut self) {
+        self.settings_ui.manage_models_provider_id = None;
+        self.settings_ui.manage_models_workspace_id = None;
+        self.settings_ui.manage_models_for = None;
+        self.settings_ui.manage_models_context_menu = None;
+        self.settings_ui.models_search_edit = TextEdit::new("");
+        self.settings_ui.custom_model_id_edit = TextEdit::new("");
+        self.settings_ui.custom_model_name_edit = TextEdit::new("");
+    }
+
     fn clear_mcp_auth_drafts(&mut self) {
         self.settings_ui.mcp_api_key_edits.clear();
         self.settings_ui.mcp_oauth_entry_key = None;
         self.settings_ui.mcp_oauth_code_edit = TextEdit::new("");
+        self.settings_ui.provider_config_field_edits.clear();
+        self.settings_ui.api_key_revealed = false;
         self.settings_ui.tool_key_exa_edit = TextEdit::new("");
         self.settings_ui.tool_key_parallel_edit = TextEdit::new("");
         self.settings_ui.skill_restore_confirm_name = None;
+        let current_ws = self
+            .resolve_management_workspace_id()
+            .or(self.active_workspace_id.as_deref());
+        if self
+            .settings_ui
+            .manage_models_workspace_id
+            .as_deref()
+            .is_some_and(|pinned| current_ws != Some(pinned))
+        {
+            self.clear_manage_models_state();
+        }
     }
 
     fn sync_active_workspace_mcp_servers(&mut self) {
@@ -19472,16 +19591,36 @@ impl AppState {
         }
     }
 
-    fn workspace_for_thread(&self, thread_id: &str) -> Option<String> {
+    fn record_thread_workspace(&mut self, thread_id: &str, workspace_id: &str) {
+        if !workspace_id.is_empty()
+            && let Some(rt) = self.thread_runtime_by_id.get_mut(thread_id)
+        {
+            rt.workspace_id = Some(workspace_id.to_string());
+        }
+    }
+
+    fn pending_thread_rpc_belongs_to_workspace(
+        &self,
+        rpc_id: u64,
+        thread_id: &str,
+        workspace_id: &str,
+    ) -> bool {
+        match self.pending_rpc_meta.get(&rpc_id) {
+            Some(meta) => meta.workspace_id == workspace_id,
+            None => self.workspace_for_thread_strict(thread_id) == Some(workspace_id),
+        }
+    }
+
+    fn workspace_for_thread_strict(&self, thread_id: &str) -> Option<&str> {
         self.threads
             .iter()
             .find(|t| t.id == thread_id)
-            .map(|t| t.workspace_id.clone())
+            .map(|t| t.workspace_id.as_str())
             .or_else(|| {
                 self.archived_threads
                     .iter()
                     .find(|t| t.id == thread_id)
-                    .map(|t| t.workspace_id.clone())
+                    .map(|t| t.workspace_id.as_str())
             })
             .or_else(|| {
                 self.agent_viewer
@@ -19491,7 +19630,18 @@ impl AppState {
                         self.threads
                             .iter()
                             .find(|t| t.id == v.thread_id)
-                            .map(|t| t.workspace_id.clone())
+                            .map(|t| t.workspace_id.as_str())
+                            .or_else(|| {
+                                self.archived_threads
+                                    .iter()
+                                    .find(|t| t.id == v.thread_id)
+                                    .map(|t| t.workspace_id.as_str())
+                            })
+                            .or_else(|| {
+                                self.thread_runtime_by_id
+                                    .get(&v.thread_id)
+                                    .and_then(|rt| rt.workspace_id.as_deref())
+                            })
                     })
             })
             .or_else(|| {
@@ -19502,12 +19652,29 @@ impl AppState {
                             self.threads
                                 .iter()
                                 .find(|t| t.id == *parent_id)
-                                .map(|t| t.workspace_id.clone())
+                                .map(|t| t.workspace_id.as_str())
+                                .or_else(|| {
+                                    self.archived_threads
+                                        .iter()
+                                        .find(|t| t.id == *parent_id)
+                                        .map(|t| t.workspace_id.as_str())
+                                })
+                                .or(rt.workspace_id.as_deref())
                         } else {
                             None
                         }
                     })
             })
+            .or_else(|| {
+                self.thread_runtime_by_id
+                    .get(thread_id)
+                    .and_then(|rt| rt.workspace_id.as_deref())
+            })
+    }
+
+    fn workspace_for_thread(&self, thread_id: &str) -> Option<String> {
+        self.workspace_for_thread_strict(thread_id)
+            .map(str::to_owned)
             .or_else(|| self.active_workspace_id.clone())
     }
 
@@ -42503,5 +42670,373 @@ mod tests {
         assert!(!state.image_bytes_by_request.contains_key("big-0"));
         assert!(state.image_bytes_by_request.contains_key("big-1"));
         assert!(state.image_bytes_by_request.contains_key("big-2"));
+    }
+
+    #[test]
+    fn strict_workspace_for_thread_isolates_unindexed_threads_and_guards_ws_initialized() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-a", "Alpha", "/tmp/alpha", 1));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-b", "Beta", "/tmp/beta", 2));
+        state.active_workspace_id = Some("ws-a".into());
+
+        // Unindexed runtime with no recorded workspace must not match active workspace `ws-a`.
+        state.thread_runtime_by_id.insert(
+            "th-unknown".into(),
+            ThreadRuntime {
+                pending_interactions: vec![ChatInteraction::UserInput {
+                    request_id: JsonRpcLiteId::Number(7),
+                    item_id: "item-7".into(),
+                    questions: json!([]),
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.workspace_for_thread_strict("th-unknown"), None);
+        assert_eq!(
+            state.workspace_for_thread("th-unknown").as_deref(),
+            Some("ws-a")
+        );
+        state.apply_store_event(StoreEvent::WsServerResponseResult {
+            workspace_id: "ws-a".into(),
+            request_id: JsonRpcLiteId::Number(7),
+            ok: true,
+            error: None,
+        });
+        assert_eq!(
+            state.thread_runtime_by_id["th-unknown"]
+                .pending_interactions
+                .len(),
+            1
+        );
+
+        // Live server request, delta batch, and notification record workspace ownership.
+        state.apply_store_event(StoreEvent::WsServerRequest {
+            workspace_id: "ws-b".into(),
+            id: JsonRpcLiteId::Number(8),
+            method: "item/commandExecution/requestApproval".into(),
+            params: json!({ "threadId": "th-b-srv", "itemId": "c-8", "command": "ls" }),
+        });
+        assert_eq!(state.workspace_for_thread_strict("th-b-srv"), Some("ws-b"));
+        state.apply_store_event(StoreEvent::WsServerResponseResult {
+            workspace_id: "ws-a".into(),
+            request_id: JsonRpcLiteId::Number(8),
+            ok: true,
+            error: None,
+        });
+        assert_eq!(
+            state.thread_runtime_by_id["th-b-srv"]
+                .pending_interactions
+                .len(),
+            1
+        );
+        state.apply_store_event(StoreEvent::WsServerResponseResult {
+            workspace_id: "ws-b".into(),
+            request_id: JsonRpcLiteId::Number(8),
+            ok: true,
+            error: None,
+        });
+        assert!(
+            state.thread_runtime_by_id["th-b-srv"]
+                .pending_interactions
+                .is_empty()
+        );
+
+        state.apply_store_event(StoreEvent::WsDeltaBatch {
+            workspace_id: "ws-b".into(),
+            method: "item/agentMessage/delta".into(),
+            params: json!({ "threadId": "th-b-delta", "itemId": "m-1" }),
+            chunks: vec![CoalescedDeltaChunk {
+                seq: Some(1),
+                delta: "hi".into(),
+            }],
+        });
+        assert_eq!(
+            state.workspace_for_thread_strict("th-b-delta"),
+            Some("ws-b")
+        );
+
+        state.apply_store_event(StoreEvent::WsNotification {
+            workspace_id: "ws-b".into(),
+            method: "turn/started".into(),
+            params: json!({ "threadId": "th-b-notif", "turnId": "turn-1" }),
+        });
+        assert_eq!(
+            state.workspace_for_thread_strict("th-b-notif"),
+            Some("ws-b")
+        );
+
+        // Pending resume/hydrate RPCs for unindexed threads respect pending_rpc_meta & strict lookup.
+        state
+            .pending_resume_threads_by_rpc_id
+            .insert(100, "th-unindexed-no-meta".into());
+        state
+            .pending_hydrate_threads_by_rpc_id
+            .insert(101, "th-unindexed-meta-b".into());
+        state.pending_rpc_meta.insert(
+            101,
+            PendingRpcMeta {
+                workspace_id: "ws-b".into(),
+                method: "thread/hydrate".into(),
+            },
+        );
+        state
+            .thread_runtime_by_id
+            .entry("th-unindexed-meta-b".into())
+            .or_default()
+            .hydrating = true;
+        state
+            .pending_resume_threads_by_rpc_id
+            .insert(102, "th-b-srv".into());
+
+        state.apply_store_event(StoreEvent::WsStateChanged {
+            workspace_id: "ws-a".into(),
+            epoch: 1,
+            state: WsConnectionState::Disconnected,
+        });
+        assert!(state.pending_resume_threads_by_rpc_id.contains_key(&100));
+        assert!(state.pending_hydrate_threads_by_rpc_id.contains_key(&101));
+        assert!(state.pending_resume_threads_by_rpc_id.contains_key(&102));
+
+        state.apply_store_event(StoreEvent::WsStateChanged {
+            workspace_id: "ws-b".into(),
+            epoch: 1,
+            state: WsConnectionState::Disconnected,
+        });
+        assert!(state.pending_resume_threads_by_rpc_id.contains_key(&100));
+        assert!(!state.pending_hydrate_threads_by_rpc_id.contains_key(&101));
+        assert!(!state.thread_runtime_by_id["th-unindexed-meta-b"].hydrating);
+        assert!(!state.pending_resume_threads_by_rpc_id.contains_key(&102));
+
+        // WsInitialized for an unknown workspace is ignored without allocating runtime or RPCs.
+        let init_res: InitializeResult = serde_json::from_value(json!({
+            "protocolVersion": "1",
+            "serverInfo": { "name": "cowork-server" },
+            "capabilities": { "experimentalApi": true },
+            "transport": { "type": "websocket", "protocolMode": "jsonrpc-lite" }
+        }))
+        .unwrap();
+        state.services.emitted_ws_commands.clear();
+        assert!(!state.apply_store_event_tracked(StoreEvent::WsInitialized {
+            workspace_id: "ws-missing".into(),
+            epoch: 1,
+            result: Box::new(init_res.clone()),
+        }));
+        assert!(!state.workspace_runtime_by_id.contains_key("ws-missing"));
+        assert!(state.services.emitted_ws_commands.is_empty());
+
+        // WsInitialized for ws-a still does not prune unindexed RPC 100.
+        assert!(state.apply_store_event_tracked(StoreEvent::WsInitialized {
+            workspace_id: "ws-a".into(),
+            epoch: 1,
+            result: Box::new(init_res),
+        }));
+        assert!(state.pending_resume_threads_by_rpc_id.contains_key(&100));
+    }
+
+    #[test]
+    fn local_transcript_loaded_accepts_restored_archived_and_subagents_and_clears_hydrating() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "One", "/tmp/one", 1));
+        state.active_workspace_id = Some("ws-1".into());
+        state.archived_threads.push(ArchivedThreadSummary {
+            id: "th-arch".into(),
+            workspace_id: "ws-1".into(),
+            title: "Archived".into(),
+            ..Default::default()
+        });
+        state.agent_viewer = Some(AgentViewerState {
+            thread_id: "th-parent".into(),
+            agent_id: "ag-viewer".into(),
+            title: "Agent".into(),
+        });
+        state.thread_runtime_by_id.insert(
+            "th-parent".into(),
+            ThreadRuntime {
+                workspace_id: Some("ws-1".into()),
+                agents: vec![ThreadAgentSummary {
+                    agent_id: "ag-child".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        state.persisted_active_thread_id = Some("th-persisted".into());
+        state.nav.replace_current(NavigationSnapshot {
+            active_thread_id: Some("th-routed".into()),
+            ..NavigationSnapshot::default()
+        });
+
+        let load_ok = |s: &mut AppState, tid: &str| {
+            s.request_local_transcript(tid);
+            let req_id = s.pending_local_transcript_request_by_thread[tid].clone();
+            s.apply_store_event_tracked(StoreEvent::LocalTranscriptLoaded {
+                request_id: req_id,
+                thread_id: tid.into(),
+                result: Ok(vec![TranscriptLogEntry {
+                    ts: "2026-01-01T00:00:00Z".into(),
+                    thread_id: tid.into(),
+                    direction: "client".into(),
+                    payload: json!({ "type": "user_message", "text": "hello" }),
+                }]),
+            })
+        };
+
+        for tid in [
+            "th-arch",
+            "ag-viewer",
+            "ag-child",
+            "th-persisted",
+            "th-routed",
+        ] {
+            assert!(load_ok(&mut state, tid), "{tid} should be accepted");
+            assert!(state.thread_runtime_by_id[tid].hydrated);
+            assert!(state.thread_runtime_by_id[tid].transcript_only);
+        }
+
+        // Unknown thread without a runtime is rejected and does not insert one.
+        assert!(!load_ok(&mut state, "th-gone"));
+        assert!(!state.thread_runtime_by_id.contains_key("th-gone"));
+
+        // Unknown thread with an existing runtime clears `hydrating` without hydrating it.
+        state.thread_runtime_by_id.insert(
+            "th-gone-rt".into(),
+            ThreadRuntime {
+                hydrating: true,
+                ..Default::default()
+            },
+        );
+        assert!(load_ok(&mut state, "th-gone-rt"));
+        assert!(!state.thread_runtime_by_id["th-gone-rt"].hydrating);
+        assert!(!state.thread_runtime_by_id["th-gone-rt"].hydrated);
+    }
+
+    #[test]
+    fn remove_workspace_and_switch_clear_active_file_tab_manage_models_and_provider_drafts() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "One", "/tmp/one", 1));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-2", "Two", "/tmp/two", 2));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-3", "Three", "/tmp/three", 3));
+        state.active_workspace_id = Some("ws-1".into());
+
+        let p1 = FilePreviewState {
+            workspace_id: "ws-1".into(),
+            path: "/shared/a.txt".into(),
+            title: "a.txt".into(),
+            ..Default::default()
+        };
+        let p2 = FilePreviewState {
+            workspace_id: "ws-2".into(),
+            path: "/shared/a.txt".into(),
+            title: "a.txt".into(),
+            ..Default::default()
+        };
+        let shared_tab = crate::views::shell::side_tabs::SideTab::File {
+            path: "/shared/a.txt".into(),
+            title: "a.txt".into(),
+        };
+        state
+            .shell_ui
+            .open_file_previews
+            .insert(("ws-1".into(), "/shared/a.txt".into()), p1.clone());
+        state
+            .shell_ui
+            .open_file_previews
+            .insert(("ws-2".into(), "/shared/a.txt".into()), p2);
+        state.active_file_preview = Some(p1);
+        state.shell_ui.side_tabs = vec![shared_tab.clone()];
+        state.shell_ui.active_side_tab = Some(shared_tab.clone());
+
+        state.settings_ui.manage_models_provider_id = Some("openai".into());
+        state.settings_ui.manage_models_workspace_id = Some("ws-1".into());
+        state.settings_ui.manage_models_for = Some("openai".into());
+        state.settings_ui.models_search_edit = TextEdit::new("gpt");
+        state.settings_ui.custom_model_id_edit = TextEdit::new("m-1");
+        state.settings_ui.custom_model_name_edit = TextEdit::new("Model 1");
+        state
+            .settings_ui
+            .provider_config_field_edits
+            .insert("bedrock:secret".into(), TextEdit::new("top-secret"));
+        state.settings_ui.api_key_revealed = true;
+
+        state.dispatch(Action::Native(NativeAction::RemoveWorkspace("ws-1".into())));
+        assert!(state.active_file_preview.is_none());
+        assert!(state.shell_ui.side_tabs.contains(&shared_tab));
+        assert!(state.shell_ui.active_side_tab.is_none());
+        assert!(state.settings_ui.manage_models_provider_id.is_none());
+        assert!(state.settings_ui.manage_models_workspace_id.is_none());
+        assert!(state.settings_ui.manage_models_for.is_none());
+        assert!(state.settings_ui.manage_models_context_menu.is_none());
+        assert!(state.settings_ui.models_search_edit.text.is_empty());
+        assert!(state.settings_ui.custom_model_id_edit.text.is_empty());
+        assert!(state.settings_ui.custom_model_name_edit.text.is_empty());
+        assert!(state.settings_ui.provider_config_field_edits.is_empty());
+        assert!(!state.settings_ui.api_key_revealed);
+
+        // Switching away from the pinned workspace clears manage_models_* and provider drafts.
+        state.settings_ui.manage_models_provider_id = Some("openai".into());
+        state.settings_ui.manage_models_workspace_id = Some("ws-2".into());
+        state.settings_ui.manage_models_for = Some("openai".into());
+        state.settings_ui.models_search_edit = TextEdit::new("gpt");
+        state
+            .settings_ui
+            .provider_config_field_edits
+            .insert("bedrock:secret".into(), TextEdit::new("secret-2"));
+        state.settings_ui.api_key_revealed = true;
+        state.dispatch(Action::Navigate(NavAction::SelectWorkspace("ws-3".into())));
+        assert!(state.settings_ui.manage_models_provider_id.is_none());
+        assert!(state.settings_ui.manage_models_workspace_id.is_none());
+        assert!(state.settings_ui.models_search_edit.text.is_empty());
+        assert!(state.settings_ui.provider_config_field_edits.is_empty());
+        assert!(!state.settings_ui.api_key_revealed);
+
+        // Removing an unrelated workspace preserves manage_models_* pinned to the active workspace.
+        state.settings_ui.manage_models_provider_id = Some("openai".into());
+        state.settings_ui.manage_models_workspace_id = Some("ws-3".into());
+        state.settings_ui.models_search_edit = TextEdit::new("keep");
+        state.dispatch(Action::Native(NativeAction::RemoveWorkspace("ws-2".into())));
+        assert_eq!(
+            state.settings_ui.manage_models_workspace_id.as_deref(),
+            Some("ws-3")
+        );
+        assert_eq!(state.settings_ui.models_search_edit.text, "keep");
+    }
+
+    #[test]
+    fn ingest_composer_path_sources_reads_regular_file_and_rejects_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("note.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let mut state = AppState::default();
+        let key = state.landing_composer_key();
+        state.ingest_composer_path_sources(&key, vec![(file.clone(), None)]);
+        let draft = &state.composer_drafts[&key];
+        assert_eq!(draft.attachments.len(), 1);
+        assert!(matches!(
+            &draft.attachments[0],
+            TurnAttachmentInputPart::InlineFile { filename, .. } if filename == "note.txt"
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("note-link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            state.ingest_composer_path_sources(&key, vec![(link, None)]);
+            let draft = &state.composer_drafts[&key];
+            assert_eq!(draft.attachments.len(), 1);
+            assert!(draft.submission_error.is_some());
+        }
     }
 }

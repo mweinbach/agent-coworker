@@ -5,7 +5,7 @@ pub mod watcher;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
@@ -17,6 +17,7 @@ use cowork_mcp::plugin_overrides::{
     PluginEnableOverride, PluginScope, discover_installed_plugin_roots, mutate_plugin_overrides,
     plugin_skill_override_key, read_plugin_overrides,
 };
+use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode};
 use cowork_tools::{
     DiscoveredSkill, SkillScope, discover_skills_for_config, parse_and_validate_skill_md,
     read_confined_text_file, read_skill_md_confined, resolve_scoped_skill_dir,
@@ -175,7 +176,7 @@ fn marketplaces_file_path(cfg: &AgentConfig) -> PathBuf {
 /// A missing file is an empty registry; any other read failure or an undecodable document is an
 /// error so that add/remove never clobber user marketplaces they could not read.
 fn try_read_persisted_marketplaces(path: &Path) -> Result<Vec<StoredMarketplaceRecord>, String> {
-    let raw = match fs::read_to_string(path) {
+    let raw = match read_extension_text_bounded(path, MAX_PLUGIN_MANIFEST_BYTES) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
@@ -1122,16 +1123,13 @@ impl ExtensionManager {
                     .then(|| origin.source_path.clone())
                     .flatten();
 
-                let existing_id = final_dir
-                    .join(".cowork-skill.json")
-                    .exists()
-                    .then(|| {
-                        fs::read_to_string(final_dir.join(".cowork-skill.json"))
-                            .ok()
-                            .and_then(|s| serde_json::from_str::<SkillInstallManifest>(&s).ok())
-                            .map(|m| m.installation_id)
-                    })
-                    .flatten();
+                let existing_id = read_extension_text_bounded(
+                    &final_dir.join(".cowork-skill.json"),
+                    MAX_PLUGIN_INSTALL_MANIFEST_BYTES,
+                )
+                .ok()
+                .and_then(|s| serde_json::from_str::<SkillInstallManifest>(&s).ok())
+                .map(|m| m.installation_id);
 
                 let manifest = SkillInstallManifest {
                     version: 1,
@@ -2734,15 +2732,68 @@ fn remove_path_entry(path: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Reads a UTF-8 extension file without following a final-component symlink (or Windows reparse
+/// point), rejecting non-regular files and contents exceeding `max_bytes` before UTF-8 decoding.
+fn read_extension_text_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let file = open_no_follow(path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds {max_bytes} bytes", path.display()),
+        ));
+    }
+    restore_blocking_mode(&file);
+    let initial_cap = usize::try_from(meta.len().min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds {max_bytes} bytes", path.display()),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 fn discover_skill_candidates_in_tree(
     root: &Path,
 ) -> Result<Vec<(Option<String>, PathBuf, DiscoveredSkill)>, String> {
     let root_md = root.join("SKILL.md");
-    if root_md.is_file() {
-        let raw = fs::read_to_string(&root_md).map_err(|e| e.to_string())?;
-        // Root dir name in temp staging may be random (`cowork-gh-src-...`), so validate via parsed name slug!
-        let parsed = parse_candidate_skill_md(root, &root_md, &raw, false)?;
-        return Ok(vec![(None, root.to_path_buf(), parsed)]);
+    if let Ok(meta) = fs::symlink_metadata(&root_md) {
+        let ft = meta.file_type();
+        if ft.is_symlink() || is_reparse_point(&meta) {
+            return Err(format!(
+                "Refusing to read symlinked SKILL.md at {}",
+                root_md.display()
+            ));
+        }
+        if ft.is_file() {
+            let raw = read_extension_text_bounded(&root_md, MAX_SKILL_MD_BYTES)
+                .map_err(|e| e.to_string())?;
+            // Root dir name in temp staging may be random (`cowork-gh-src-...`), so validate via parsed name slug!
+            let parsed = parse_candidate_skill_md(root, &root_md, &raw, false)?;
+            return Ok(vec![(None, root.to_path_buf(), parsed)]);
+        }
     }
 
     let mut out: Vec<(Option<String>, PathBuf, DiscoveredSkill)> = Vec::new();
@@ -2758,10 +2809,14 @@ fn discover_skill_candidates_in_tree(
         dirs.sort();
         for dir in dirs {
             let md = dir.join("SKILL.md");
-            if !md.is_file() {
+            let Ok(meta) = fs::symlink_metadata(&md) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() || is_reparse_point(&meta) || !ft.is_file() {
                 continue;
             }
-            if let Ok(raw) = fs::read_to_string(&md)
+            if let Ok(raw) = read_extension_text_bounded(&md, MAX_SKILL_MD_BYTES)
                 && let Ok(parsed) = parse_candidate_skill_md(&dir, &md, &raw, true)
             {
                 let rel = dir
@@ -2863,7 +2918,7 @@ fn read_plugin_manifest_json(dir: &Path) -> Value {
         ".claude-plugin/plugin.json",
     ] {
         let p = dir.join(rel);
-        if let Ok(s) = fs::read_to_string(&p)
+        if let Ok(s) = read_extension_text_bounded(&p, MAX_PLUGIN_MANIFEST_BYTES)
             && let Ok(v) = serde_json::from_str::<Value>(&s)
         {
             return v;
@@ -2875,7 +2930,7 @@ fn read_plugin_manifest_json(dir: &Path) -> Value {
 fn read_plugin_install_manifest(dir: &Path) -> Option<PluginInstallManifest> {
     for rel in [".cowork-plugin/install.json", ".codex-plugin/install.json"] {
         let p = dir.join(rel);
-        let Ok(s) = fs::read_to_string(&p) else {
+        let Ok(s) = read_extension_text_bounded(&p, MAX_PLUGIN_INSTALL_MANIFEST_BYTES) else {
             continue;
         };
         if let Ok(m) = serde_json::from_str::<PluginInstallManifest>(&s) {
@@ -2958,6 +3013,10 @@ fn decode_legacy_plugin_install_manifest(raw: &str, path: &Path) -> Option<Plugi
 }
 
 const MAX_PLUGIN_ICON_BYTES: u64 = 256 * 1024;
+const MAX_PLUGIN_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PLUGIN_INSTALL_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_PLUGIN_MCP_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SKILL_MD_BYTES: u64 = 1024 * 1024;
 const MAX_TRUSTED_WORKSPACE_ORIGINS_BYTES: u64 = 2 * 1024 * 1024;
 const NO_SKILL_UPDATE_SOURCE_MSG: &str = "Skill installation has no remote/local source URL.";
 
@@ -3089,7 +3148,7 @@ fn build_plugin_skill_summaries(
 }
 
 fn list_plugin_mcp_names(mcp_path: &Path) -> Vec<String> {
-    let Ok(raw) = fs::read_to_string(mcp_path) else {
+    let Ok(raw) = read_extension_text_bounded(mcp_path, MAX_PLUGIN_MCP_CONFIG_BYTES) else {
         return Vec::new();
     };
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
@@ -3413,9 +3472,12 @@ mod path_safety_tests {
     use serde_json::json;
 
     use super::{
-        ExtensionManager, MAX_PLUGIN_ICON_BYTES, SkillOriginMetadata, confined_install_path,
-        encode_plugin_icon, reconstruct_origin_source, reconstruct_origin_source_checked,
-        resolve_marketplace_item_install_source,
+        ExtensionManager, MAX_PLUGIN_ICON_BYTES, MAX_PLUGIN_INSTALL_MANIFEST_BYTES,
+        MAX_PLUGIN_MANIFEST_BYTES, MAX_PLUGIN_MCP_CONFIG_BYTES, MAX_SKILL_MD_BYTES,
+        SkillOriginMetadata, confined_install_path, discover_skill_candidates_in_tree,
+        encode_plugin_icon, list_plugin_mcp_names, read_extension_text_bounded,
+        read_plugin_install_manifest, read_plugin_manifest_json, reconstruct_origin_source,
+        reconstruct_origin_source_checked, resolve_marketplace_item_install_source,
     };
 
     #[test]
@@ -3969,5 +4031,133 @@ mod path_safety_tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn extension_readers_reject_symlinked_and_oversized_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let valid_manifest = json!({ "name": "secret-plugin" }).to_string();
+        let valid_install = json!({
+            "version": 1,
+            "installedAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "source": { "kind": "local", "sourcePath": "/tmp/x" }
+        })
+        .to_string();
+        let valid_mcp = json!({ "mcpServers": { "secret": {} } }).to_string();
+        let valid_skill = "---\nname: demo-skill\ndescription: demo\n---\nbody\n";
+
+        let sample_skill = root.join("sample-SKILL.md");
+        fs::write(&sample_skill, valid_skill).unwrap();
+        let err = read_extension_text_bounded(&sample_skill, 4).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            read_extension_text_bounded(&sample_skill, valid_skill.len() as u64).unwrap(),
+            valid_skill
+        );
+
+        let plugin = root.join("plugin");
+        let meta_dir = plugin.join(".cowork-plugin");
+        fs::create_dir_all(&meta_dir).unwrap();
+        let manifest_path = meta_dir.join("plugin.json");
+        fs::write(&manifest_path, &valid_manifest).unwrap();
+        assert_eq!(
+            read_plugin_manifest_json(&plugin),
+            json!({ "name": "secret-plugin" })
+        );
+        let mut big_manifest = valid_manifest.as_bytes().to_vec();
+        big_manifest.resize((MAX_PLUGIN_MANIFEST_BYTES + 1) as usize, b' ');
+        fs::write(&manifest_path, big_manifest).unwrap();
+        assert_eq!(read_plugin_manifest_json(&plugin), json!({}));
+
+        let install_path = meta_dir.join("install.json");
+        fs::write(&install_path, &valid_install).unwrap();
+        assert!(read_plugin_install_manifest(&plugin).is_some());
+        let mut big_install = valid_install.as_bytes().to_vec();
+        big_install.resize((MAX_PLUGIN_INSTALL_MANIFEST_BYTES + 1) as usize, b' ');
+        fs::write(&install_path, big_install).unwrap();
+        assert!(read_plugin_install_manifest(&plugin).is_none());
+
+        let mcp_path = root.join("plugin.mcp.json");
+        fs::write(&mcp_path, &valid_mcp).unwrap();
+        assert_eq!(list_plugin_mcp_names(&mcp_path), vec!["secret"]);
+        let mut big_mcp = valid_mcp.as_bytes().to_vec();
+        big_mcp.resize((MAX_PLUGIN_MCP_CONFIG_BYTES + 1) as usize, b' ');
+        fs::write(&mcp_path, big_mcp).unwrap();
+        assert!(list_plugin_mcp_names(&mcp_path).is_empty());
+
+        let mut big_skill = valid_skill.as_bytes().to_vec();
+        big_skill.resize((MAX_SKILL_MD_BYTES + 1) as usize, b'a');
+
+        let root_skill = root.join("root-skill");
+        fs::create_dir_all(&root_skill).unwrap();
+        fs::write(root_skill.join("SKILL.md"), valid_skill).unwrap();
+        assert_eq!(
+            discover_skill_candidates_in_tree(&root_skill)
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::write(root_skill.join("SKILL.md"), &big_skill).unwrap();
+        assert!(discover_skill_candidates_in_tree(&root_skill).is_err());
+
+        let nested_skill = root.join("nested-skill");
+        let nested_dir = nested_skill.join("skills/demo-skill");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(nested_dir.join("SKILL.md"), valid_skill).unwrap();
+        assert_eq!(
+            discover_skill_candidates_in_tree(&nested_skill)
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::write(nested_dir.join("SKILL.md"), &big_skill).unwrap();
+        assert!(
+            discover_skill_candidates_in_tree(&nested_skill)
+                .unwrap()
+                .is_empty()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside_manifest = root.join("outside-plugin.json");
+            let outside_install = root.join("outside-install.json");
+            let outside_mcp = root.join("outside.mcp.json");
+            fs::write(&outside_manifest, &valid_manifest).unwrap();
+            fs::write(&outside_install, &valid_install).unwrap();
+            fs::write(&outside_mcp, &valid_mcp).unwrap();
+
+            let linked_plugin = root.join("linked-plugin");
+            let linked_meta = linked_plugin.join(".cowork-plugin");
+            fs::create_dir_all(&linked_meta).unwrap();
+            symlink(&outside_manifest, linked_meta.join("plugin.json")).unwrap();
+            assert_eq!(read_plugin_manifest_json(&linked_plugin), json!({}));
+
+            symlink(&outside_install, linked_meta.join("install.json")).unwrap();
+            assert!(read_plugin_install_manifest(&linked_plugin).is_none());
+
+            let linked_mcp = root.join("linked.mcp.json");
+            symlink(&outside_mcp, &linked_mcp).unwrap();
+            assert!(list_plugin_mcp_names(&linked_mcp).is_empty());
+
+            let linked_root_skill = root.join("linked-root-skill");
+            fs::create_dir_all(&linked_root_skill).unwrap();
+            symlink(&sample_skill, linked_root_skill.join("SKILL.md")).unwrap();
+            assert!(discover_skill_candidates_in_tree(&linked_root_skill).is_err());
+
+            let linked_nested = root.join("linked-nested-skill");
+            let linked_nested_dir = linked_nested.join("skills/demo-skill");
+            fs::create_dir_all(&linked_nested_dir).unwrap();
+            symlink(&sample_skill, linked_nested_dir.join("SKILL.md")).unwrap();
+            assert!(
+                discover_skill_candidates_in_tree(&linked_nested)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 }

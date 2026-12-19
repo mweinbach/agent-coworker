@@ -33,6 +33,61 @@ const BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OAUTH_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_OAUTH_JSON_BODY_BYTES: usize = 1024 * 1024;
 
+const SAFE_BROWSER_OPENER_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_CURRENT_DESKTOP",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "BROWSER",
+    "XAUTHORITY",
+    "SystemRoot",
+    "WINDIR",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "USERPROFILE",
+    "COMSPEC",
+    "PATHEXT",
+    "XPC_FLAGS",
+    "XPC_SERVICE_NAME",
+    "__CF_USER_TEXT_ENCODING",
+];
+
+fn is_safe_browser_opener_env_key(key: &str) -> bool {
+    if key.starts_with("LC_") || key.starts_with("COWORK_TEST_") {
+        return true;
+    }
+    if cfg!(windows) {
+        SAFE_BROWSER_OPENER_ENV_KEYS
+            .iter()
+            .any(|allowed| key.eq_ignore_ascii_case(allowed))
+    } else {
+        SAFE_BROWSER_OPENER_ENV_KEYS.contains(&key)
+    }
+}
+
+fn is_safe_browser_open_url(url: &str) -> bool {
+    if url.is_empty()
+        || url != url.trim()
+        || url.starts_with('-')
+        || url.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let Ok(parsed) = require_secure_oauth_endpoint("browser URL", url) else {
+        return false;
+    };
+    parsed.username().is_empty() && parsed.password().is_none()
+}
+
 /// Opens an MCP OAuth authorization URL in the user's browser (TS `UrlOpener`). Returns whether
 /// the browser was launched.
 #[async_trait::async_trait]
@@ -63,6 +118,10 @@ impl SystemUrlOpener {
     }
 
     fn command(&self, url: &str) -> Option<tokio::process::Command> {
+        if !is_safe_browser_open_url(url) {
+            tracing::debug!("refused to launch browser for unsafe MCP OAuth URL");
+            return None;
+        }
         if self
             .env
             .get("COWORK_DISABLE_BROWSER_OPEN")
@@ -82,7 +141,7 @@ impl SystemUrlOpener {
             c
         } else if cfg!(target_os = "macos") {
             let mut c = tokio::process::Command::new("open");
-            c.arg(url);
+            c.arg("--").arg(url);
             c
         } else if cfg!(target_os = "windows") {
             let mut c = tokio::process::Command::new("rundll32.exe");
@@ -90,13 +149,18 @@ impl SystemUrlOpener {
             c
         } else {
             let mut c = tokio::process::Command::new("xdg-open");
-            c.arg(url);
+            c.arg("--").arg(url);
             c
         };
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .envs(&self.env)
+            .env_clear()
+            .envs(
+                self.env
+                    .iter()
+                    .filter(|(k, _)| is_safe_browser_opener_env_key(k)),
+            )
             .kill_on_drop(true);
         Some(cmd)
     }
@@ -142,22 +206,89 @@ fn ct_eq(left: &str, right: &str) -> bool {
     diff == 0
 }
 
-fn build_oauth_http_client_with_proxy(no_proxy: bool) -> Result<reqwest::Client, String> {
-    build_oauth_http_client_pinned(None, None, no_proxy)
+type DnsResolveError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Connect-time DNS resolver that fails closed when a hostname is internal, DNS lookup fails or
+/// returns no addresses, or any resolved IP is blocked by [`is_blocked_ssrf_ip`].
+struct SsrfValidatingDnsResolver {
+    allow_loopback: bool,
+}
+
+fn validate_resolved_addrs(
+    host: &str,
+    addrs: Vec<SocketAddr>,
+    allow_loopback: bool,
+) -> std::io::Result<Vec<SocketAddr>> {
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("DNS lookup for {host} returned no IP addresses"),
+        ));
+    }
+    for addr in &addrs {
+        if is_blocked_ssrf_ip(addr.ip(), allow_loopback) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("DNS lookup for {host} resolved to a blocked/private IP address"),
+            ));
+        }
+    }
+    Ok(addrs)
+}
+
+impl reqwest::dns::Resolve for SsrfValidatingDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let allow_loopback = self.allow_loopback;
+        Box::pin(async move {
+            if is_blocked_internal_hostname(&host, allow_loopback) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Refused DNS lookup for blocked/internal hostname: {host}"),
+                )) as DnsResolveError);
+            }
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as DnsResolveError)?
+                .collect();
+            let validated = validate_resolved_addrs(&host, resolved, allow_loopback)
+                .map_err(|err| Box::new(err) as DnsResolveError)?;
+            let addrs: reqwest::dns::Addrs = Box::new(validated.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+fn build_oauth_http_client_with_proxy(
+    no_proxy: bool,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, String> {
+    build_oauth_http_client_pinned(None, None, no_proxy, allow_loopback)
 }
 
 fn build_oauth_http_client_pinned(
     host: Option<&str>,
     pinned_addrs: Option<&[SocketAddr]>,
     no_proxy: bool,
+    allow_loopback: bool,
 ) -> Result<reqwest::Client, String> {
     // Disable redirects on OAuth discovery/token/registration requests so a 307/308 response
     // cannot downgrade a POST carrying authorization codes, PKCE verifiers, refresh tokens, or
     // client secrets to plaintext `http://` or pivot to an internal SSRF target.
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none());
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(SsrfValidatingDnsResolver { allow_loopback });
     if let (Some(domain), Some(addrs)) = (host, pinned_addrs) {
+        if addrs.is_empty()
+            || addrs
+                .iter()
+                .any(|addr| is_blocked_ssrf_ip(addr.ip(), allow_loopback))
+        {
+            return Err(format!(
+                "OAuth pinned address for {domain} is empty or targets a blocked/private IP address"
+            ));
+        }
         // Pin validated addresses and disable proxies so reqwest (or an HTTP proxy) cannot
         // re-resolve the hostname to a private or loopback IP.
         builder = builder.resolve_to_addrs(domain, addrs).no_proxy();
@@ -170,29 +301,35 @@ fn build_oauth_http_client_pinned(
 fn build_oauth_http_client_for_url(
     url: &Url,
     pinned_addrs: Option<&[SocketAddr]>,
+    allow_loopback: bool,
 ) -> Result<reqwest::Client, String> {
     if let (Some(url::Host::Domain(domain)), Some(addrs)) = (url.host(), pinned_addrs) {
-        build_oauth_http_client_pinned(Some(domain), Some(addrs), true)
+        build_oauth_http_client_pinned(Some(domain), Some(addrs), true, allow_loopback)
     } else {
-        build_oauth_http_client_with_proxy(url.host().as_ref().is_some_and(is_loopback_host))
+        build_oauth_http_client_with_proxy(
+            allow_loopback && url.host().as_ref().is_some_and(is_loopback_host),
+            allow_loopback,
+        )
     }
 }
 
 struct OAuthHttpClients {
     default: reqwest::Client,
     loopback: reqwest::Client,
+    server_is_loopback: bool,
 }
 
 impl OAuthHttpClients {
-    fn new() -> Result<Self, String> {
+    fn new(server_is_loopback: bool) -> Result<Self, String> {
         Ok(Self {
-            default: build_oauth_http_client_with_proxy(false)?,
-            loopback: build_oauth_http_client_with_proxy(true)?,
+            default: build_oauth_http_client_with_proxy(false, server_is_loopback)?,
+            loopback: build_oauth_http_client_with_proxy(true, server_is_loopback)?,
+            server_is_loopback,
         })
     }
 
     fn for_url(&self, url: &Url) -> &reqwest::Client {
-        if url.host().as_ref().is_some_and(is_loopback_host) {
+        if self.server_is_loopback && url.host().as_ref().is_some_and(is_loopback_host) {
             &self.loopback
         } else {
             &self.default
@@ -205,7 +342,7 @@ impl OAuthHttpClients {
         pinned_addrs: Option<&[SocketAddr]>,
     ) -> Result<reqwest::Client, String> {
         if let (Some(url::Host::Domain(domain)), Some(addrs)) = (url.host(), pinned_addrs) {
-            build_oauth_http_client_pinned(Some(domain), Some(addrs), true)
+            build_oauth_http_client_pinned(Some(domain), Some(addrs), true, self.server_is_loopback)
         } else {
             Ok(self.for_url(url).clone())
         }
@@ -305,7 +442,9 @@ async fn validate_oauth_discovery_url(
 ) -> Result<(Url, Option<Vec<SocketAddr>>), String> {
     validate_oauth_discovery_url_with(kind, raw, server_url, |domain, port| async move {
         // Keep DNS lookup failures open so offline callers/tests passing RFC 2606 synthetic
-        // domains (e.g. `https://idp.example/authorize`) continue to succeed.
+        // domains (e.g. `https://idp.example/authorize`) continue to succeed; actual outbound
+        // HTTP requests enforce SSRF checks fail-closed at connect time via
+        // `SsrfValidatingDnsResolver`.
         tokio::net::lookup_host((domain.as_str(), port))
             .await
             .ok()
@@ -1137,7 +1276,8 @@ pub async fn start_mcp_oauth_authorization_with_opener(
         _ => (None, None, "auto".to_owned()),
     };
 
-    let http_clients = OAuthHttpClients::new()?;
+    let http_clients =
+        OAuthHttpClients::new(server_url.host().as_ref().is_some_and(is_loopback_host))?;
 
     let endpoints =
         discover_oauth_endpoints(&http_clients, &remote_url, configured_resource.as_deref())
@@ -1331,6 +1471,7 @@ pub async fn wait_and_complete_auto_mcp_oauth(
     plugin_scope: Option<&str>,
 ) -> Result<Option<McpAuthMutationResult>, String> {
     let resolved = resolve_target_mcp_server(config, name, source, plugin_id, plugin_scope)?;
+    ensure_mcp_server_trusted(config, &resolved)?;
     let cred_path = crate::credentials::credentials_path_for_scope(config, resolved.auth_scope);
     let map_key = listener_map_key(&cred_path, &resolved.config.name);
 
@@ -1366,6 +1507,15 @@ pub async fn wait_and_complete_auto_mcp_oauth(
     }
 
     let _guard = acquire_exchange_lock(&map_key).await;
+    let resolved = resolve_target_mcp_server(config, name, source, plugin_id, plugin_scope)?;
+    ensure_mcp_server_trusted(config, &resolved)?;
+    let refreshed_cred_path =
+        crate::credentials::credentials_path_for_scope(config, resolved.auth_scope);
+    if refreshed_cred_path != cred_path
+        || listener_map_key(&refreshed_cred_path, &resolved.config.name) != map_key
+    {
+        return Ok(None);
+    }
     let Some(outcome) = captured_arc.lock().take() else {
         return Ok(None);
     };
@@ -1449,6 +1599,7 @@ async fn complete_mcp_oauth_callback_locked(
     map_key: &str,
     provided_code: Option<&str>,
 ) -> Result<McpAuthMutationResult, String> {
+    ensure_mcp_server_trusted(config, resolved)?;
     let store = crate::credentials::read_scoped_credentials_file(resolved.auth_scope, cred_path);
     let oauth_entry = store
         .servers
@@ -1548,7 +1699,9 @@ async fn complete_mcp_oauth_callback_locked(
         validate_oauth_discovery_url("token_endpoint", &pending.token_endpoint, &server_url)
             .await?;
 
-    let http_client = build_oauth_http_client_for_url(&token_endpoint, token_pinned.as_deref())?;
+    let allow_loopback = server_url.host().as_ref().is_some_and(is_loopback_host);
+    let http_client =
+        build_oauth_http_client_for_url(&token_endpoint, token_pinned.as_deref(), allow_loopback)?;
 
     let mut form = vec![
         ("grant_type".to_owned(), "authorization_code".to_owned()),
@@ -1724,7 +1877,8 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
         });
 
     let server_url = Url::parse(&ctx.remote_url).map_err(|e| format!("Invalid MCP URL: {e}"))?;
-    let http_clients = OAuthHttpClients::new()?;
+    let http_clients =
+        OAuthHttpClients::new(server_url.host().as_ref().is_some_and(is_loopback_host))?;
     let endpoints = discover_oauth_endpoints(
         &http_clients,
         &ctx.remote_url,
@@ -2305,7 +2459,7 @@ mod tests {
                 let _ = axum::serve(listener, app).await;
             });
 
-            let http_clients = OAuthHttpClients::new().unwrap();
+            let http_clients = OAuthHttpClients::new(true).unwrap();
             let err = discover_oauth_endpoints(&http_clients, &format!("{base}/mcp"), None)
                 .await
                 .err()
@@ -2456,7 +2610,7 @@ mod tests {
             let server = tokio::spawn(async move {
                 let _ = axum::serve(listener, app).await;
             });
-            let http_clients = OAuthHttpClients::new().unwrap();
+            let http_clients = OAuthHttpClients::new(true).unwrap();
             let res = discover_oauth_endpoints(&http_clients, &format!("{base}/mcp"), None).await;
             match expected_err {
                 Some(needle) => {
@@ -2540,7 +2694,7 @@ mod tests {
         });
         let pinned_url =
             Url::parse(&format!("http://oauth-pin-test.invalid:{}/ok", addr.port())).unwrap();
-        let client = build_oauth_http_client_for_url(&pinned_url, Some(&[addr])).unwrap();
+        let client = build_oauth_http_client_for_url(&pinned_url, Some(&[addr]), true).unwrap();
         let body = client
             .get(pinned_url)
             .send()
@@ -2632,5 +2786,359 @@ mod tests {
             !OAUTH_EXCHANGE_LOCKS.contains_key(&key),
             "unused OAUTH_EXCHANGE_LOCKS entry must be pruned after release"
         );
+    }
+
+    #[test]
+    fn system_url_opener_validates_urls_uses_end_of_options_and_filters_env() {
+        let env = HashMap::from([
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("HOME".to_owned(), "/home/tester".to_owned()),
+            ("LC_ALL".to_owned(), "en_US.UTF-8".to_owned()),
+            ("LC_CTYPE".to_owned(), "UTF-8".to_owned()),
+            ("DISPLAY".to_owned(), ":0".to_owned()),
+            ("XPC_SERVICE_NAME".to_owned(), "0".to_owned()),
+            ("SystemRoot".to_owned(), "C:\\Windows".to_owned()),
+            ("COWORK_TEST_HOOK".to_owned(), "1".to_owned()),
+            ("COWORK_BROWSER_ACCESS_TOKEN".to_owned(), "tok".to_owned()),
+            ("COWORK_DESKTOP_PARENT_MANAGED".to_owned(), "1".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+            ("ANTHROPIC_API_KEY".to_owned(), "sk-ant".to_owned()),
+            ("SECRET_TOKEN".to_owned(), "nope".to_owned()),
+        ]);
+        let opener = SystemUrlOpener::new(env.clone());
+
+        for bad in [
+            "",
+            " ",
+            " https://idp.example/auth",
+            "https://idp.example/auth ",
+            "-a",
+            "--args",
+            "-https://idp.example/auth",
+            "https://idp.example/auth\n",
+            "https://idp.example/auth\r\n",
+            "https://idp.example/auth\0",
+            "https://idp.example/auth\x1b",
+            "https://user:pass@idp.example/auth",
+            "https://user@idp.example/auth",
+            "https://:pass@idp.example/auth",
+            "http://idp.example/auth",
+            "http://169.254.169.254/latest/meta-data",
+            "http://foo.localhost:8080/auth",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                opener.command(bad).is_none(),
+                "SystemUrlOpener must reject unsafe URL {bad:?}"
+            );
+        }
+
+        for good in [
+            "https://idp.example/authorize?client_id=abc",
+            "http://127.0.0.1:8080/authorize",
+            "http://localhost:8080/authorize",
+            "http://[::1]:8080/authorize",
+        ] {
+            let cmd = opener
+                .command(good)
+                .unwrap_or_else(|| panic!("SystemUrlOpener should accept {good:?}"));
+            let args: Vec<String> = cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            if cfg!(target_os = "windows") {
+                assert_eq!(args, vec!["url.dll,FileProtocolHandler", good]);
+            } else {
+                assert_eq!(args, vec!["--", good]);
+            }
+        }
+
+        let cmd = opener.command("https://idp.example/authorize").unwrap();
+        let envs: HashMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for kept in [
+            "PATH",
+            "HOME",
+            "LC_ALL",
+            "LC_CTYPE",
+            "DISPLAY",
+            "XPC_SERVICE_NAME",
+            "SystemRoot",
+            "COWORK_TEST_HOOK",
+        ] {
+            assert!(envs.contains_key(kept), "expected allowlisted env {kept}");
+        }
+        for dropped in [
+            "COWORK_BROWSER_ACCESS_TOKEN",
+            "COWORK_DESKTOP_PARENT_MANAGED",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "SECRET_TOKEN",
+        ] {
+            assert!(
+                !envs.contains_key(dropped),
+                "expected sensitive env {dropped} to be stripped"
+            );
+        }
+
+        let mut custom_env = env;
+        custom_env.insert(
+            "COWORK_BROWSER_OPENER_COMMAND".to_owned(),
+            "/custom/opener".to_owned(),
+        );
+        let custom_cmd = SystemUrlOpener::new(custom_env.clone())
+            .command("https://idp.example/authorize")
+            .unwrap();
+        let custom_args: Vec<String> = custom_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(custom_args, vec!["https://idp.example/authorize"]);
+        assert!(
+            !custom_cmd
+                .as_std()
+                .get_envs()
+                .any(|(k, _)| k == "COWORK_BROWSER_OPENER_COMMAND")
+        );
+
+        custom_env.insert("COWORK_DISABLE_BROWSER_OPEN".to_owned(), "1".to_owned());
+        assert!(
+            SystemUrlOpener::new(custom_env)
+                .command("https://idp.example/authorize")
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn system_url_opener_clears_inherited_process_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("opener.sh");
+        let out = tmp.path().join("env.txt");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"${HOME:-UNSET}\" \"${COWORK_TEST_KEEP:-UNSET}\" \"${OPENAI_API_KEY:-UNSET}\" > \"$COWORK_TEST_OUT\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let opener = SystemUrlOpener::new(HashMap::from([
+            (
+                "COWORK_BROWSER_OPENER_COMMAND".to_owned(),
+                script.to_string_lossy().into_owned(),
+            ),
+            (
+                "COWORK_TEST_OUT".to_owned(),
+                out.to_string_lossy().into_owned(),
+            ),
+            ("COWORK_TEST_KEEP".to_owned(), "kept".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+        ]));
+        assert!(opener.open_url("https://idp.example/authorize").await);
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "UNSET\nkept\nUNSET\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_and_complete_auto_mcp_oauth_rejects_untrusted_workspace_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        let builtin = tmp.path().join("builtin");
+        std::fs::create_dir_all(home.join(".cowork/config")).unwrap();
+        std::fs::create_dir_all(ws.join(".cowork")).unwrap();
+        std::fs::create_dir_all(builtin.join("config")).unwrap();
+        std::fs::write(
+            builtin.join("config/mcp-servers.json"),
+            "{\"servers\":[]}\n",
+        )
+        .unwrap();
+        let mut env = HashMap::new();
+        env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".to_owned(),
+            home.join(".cowork").to_string_lossy().into_owned(),
+        );
+        env.insert("COWORK_DISABLE_RUNTIME".to_owned(), "1".to_owned());
+        let cfg = cowork_config::load_config(cowork_config::LoadConfigOptions {
+            cwd: Some(ws),
+            homedir: Some(home),
+            built_in_dir: Some(builtin),
+            env: Some(env),
+        })
+        .unwrap();
+        crate::registry::upsert_mcp_server(
+            &cfg,
+            McpConfigSource::Workspace,
+            crate::types::McpServerConfig {
+                name: "ws-auto-oauth".to_owned(),
+                transport: crate::types::McpServerTransport::Http {
+                    url: "http://127.0.0.1:1/mcp".to_owned(),
+                    headers: None,
+                },
+                enabled: None,
+                required: None,
+                retries: Some(0),
+                auth: Some(McpServerAuthConfig::OAuth {
+                    scope: None,
+                    resource: None,
+                    oauth_mode: Some("auto".to_owned()),
+                }),
+                icon: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let cred_path = crate::credentials::credentials_path_for_scope(
+            &cfg,
+            crate::types::McpAuthScope::Workspace,
+        );
+        let map_key = listener_map_key(&cred_path, "ws-auto-oauth");
+        let _ = spawn_loopback_callback_server(
+            "state-untrusted".to_owned(),
+            Some((map_key.clone(), now_epoch_ms() + 60_000)),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        let err = wait_and_complete_auto_mcp_oauth(
+            &cfg,
+            "ws-auto-oauth",
+            Some(McpConfigSource::Workspace),
+            None,
+            None,
+        )
+        .await
+        .expect_err("untrusted workspace MCP server auto-callback must be rejected");
+        shutdown_callback_listener(&map_key);
+        assert!(err.contains("untrusted"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ssrf_validating_dns_resolver_checks_ips_and_fails_closed() {
+        use reqwest::dns::Resolve as _;
+
+        let public_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 0);
+        let loopback_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let loopback_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
+        let loopback_mapped = SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), 0);
+        let metadata_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 0);
+
+        assert_eq!(
+            validate_resolved_addrs("idp.example", Vec::new(), true)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(validate_resolved_addrs("idp.example", vec![public_addr], false).is_ok());
+        for addr in [loopback_v4, loopback_v6, loopback_mapped] {
+            assert_eq!(
+                validate_resolved_addrs("idp.example", vec![addr], false)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        assert!(validate_resolved_addrs("localhost", vec![loopback_v4, loopback_v6], true).is_ok());
+        // If any resolved IP is blocked, fail closed for the whole answer.
+        assert_eq!(
+            validate_resolved_addrs("idp.example", vec![public_addr, metadata_addr], true)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            validate_resolved_addrs("idp.example", vec![public_addr, loopback_v4], false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let remote_resolver = SsrfValidatingDnsResolver {
+            allow_loopback: false,
+        };
+        for blocked in [
+            "localhost",
+            "sub.localhost",
+            "metadata.google.internal",
+            "printer.local",
+            "127.0.0.1",
+            "169.254.169.254",
+        ] {
+            assert!(
+                remote_resolver
+                    .resolve(blocked.parse().unwrap())
+                    .await
+                    .is_err(),
+                "remote resolver must reject {blocked}"
+            );
+        }
+        let public_resolved: Vec<SocketAddr> = remote_resolver
+            .resolve("93.184.216.34".parse().unwrap())
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(public_resolved, vec![public_addr]);
+
+        let loopback_resolver = SsrfValidatingDnsResolver {
+            allow_loopback: true,
+        };
+        let local_resolved: Vec<SocketAddr> = loopback_resolver
+            .resolve("127.0.0.1".parse().unwrap())
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(local_resolved, vec![loopback_v4]);
+        assert!(
+            loopback_resolver
+                .resolve("169.254.169.254".parse().unwrap())
+                .await
+                .is_err()
+        );
+        assert!(
+            loopback_resolver
+                .resolve("metadata.google.internal".parse().unwrap())
+                .await
+                .is_err()
+        );
+        assert!(
+            loopback_resolver
+                .resolve("cowork-nonexistent-ssrf-test.invalid".parse().unwrap())
+                .await
+                .is_err()
+        );
+
+        assert!(
+            build_oauth_http_client_pinned(Some("idp.example"), Some(&[]), true, true).is_err()
+        );
+        assert!(
+            build_oauth_http_client_pinned(Some("idp.example"), Some(&[loopback_v4]), true, false)
+                .is_err()
+        );
+
+        let blocked_client = build_oauth_http_client_with_proxy(true, false).unwrap();
+        let req_err = blocked_client
+            .get("http://localhost:1/meta")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(req_err.is_dns(), "{req_err}");
     }
 }

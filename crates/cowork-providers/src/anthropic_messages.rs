@@ -22,7 +22,9 @@ use crate::endpoint_capabilities::{
     record_rejected_native_capability, resolve_endpoint_tool_capabilities,
     write_native_tool_calling_plan,
 };
-use crate::sse::{build_http_client, post_json_sse};
+use crate::sse::{
+    build_http_client, client_for_endpoint, post_json_sse, validate_provider_endpoint_url,
+};
 use crate::transport::{
     ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
     ToolDefinition, request_disables_all_tools,
@@ -120,6 +122,7 @@ impl ProviderTransport for AnthropicMessagesTransport {
         let is_oauth = api_key.contains("sk-ant-oat");
 
         let endpoint = resolve_anthropic_endpoint(request.base_url.as_deref());
+        validate_provider_endpoint_url(&endpoint).map_err(ProviderTransportError::protocol)?;
 
         let mut effective_provider_options = request.provider_options.clone();
         let (wire_body, beta_features, effort_meta) = build_anthropic_messages_payload(
@@ -242,7 +245,7 @@ impl AnthropicMessagesTransport {
             }
             on_event(ev);
         };
-        let client = self.client.clone();
+        let client = client_for_endpoint(endpoint, &self.client)?;
         let turn_id = request.turn_id.clone();
         let model_id = request.model_id.clone();
         let wire_body = Arc::new(wire_body);
@@ -2496,5 +2499,79 @@ mod container_reuse_tests {
         assert!(v47_payload.get("top_k").is_none());
         assert_eq!(v47_payload["stop_sequences"], json!(["STOP", "END"]));
         assert_eq!(v47_payload["service_tier"], json!("auto"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_stream_step_rejects_invalid_endpoints_and_accepts_loopback() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move || {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                async { (axum::http::StatusCode::UNAUTHORIZED, "reached") }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let transport = AnthropicMessagesTransport {
+            client: reqwest::Client::builder()
+                .use_rustls_tls()
+                .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap())
+                .build()
+                .unwrap(),
+        };
+        let make_req = |base_url: &str| ProviderStepRequest {
+            model_id: "claude-sonnet-4-6".into(),
+            base_url: Some(base_url.to_string()),
+            api_key: Some("sk-ant-test".into()),
+            extra_headers: HashMap::new(),
+            system_prompt: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            authorized_tool_names: None,
+            provider_options: Map::new(),
+            continuation: None,
+            policy: cowork_inference::RequestPolicy {
+                timeout_ms: 2_000,
+                step_timeout_ms: 5_000,
+                max_attempts: 1,
+                base_delay_ms: 10,
+                max_retry_delay_ms: 50,
+            },
+            turn_id: "turn-endpoint-test".into(),
+        };
+
+        let userinfo_url = format!("http://user:pass@127.0.0.1:{port}");
+        let budget = StepBudget::new(5_000, None);
+        for bad in [
+            "http://api.example.com",
+            "http://127.0.0.2:8080",
+            userinfo_url.as_str(),
+            "https://user:pass@api.anthropic.com",
+        ] {
+            let err = transport
+                .stream_step(make_req(bad), &budget, &mut |_| {})
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, None, "{bad}: {err:?}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let loopback_url = format!("http://127.0.0.1:{port}");
+        let err = transport
+            .stream_step(make_req(&loopback_url), &budget, &mut |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, Some(401), "{err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

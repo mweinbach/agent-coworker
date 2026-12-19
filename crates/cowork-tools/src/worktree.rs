@@ -19,6 +19,72 @@ pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_millis(30_000);
 #[cfg(unix)]
 const PRIVATE_DIR_MODE: u32 = 0o700;
 
+fn is_allowed_git_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "USERPROFILE"
+            | "HOMEDRIVE"
+            | "HOMEPATH"
+            | "LANG"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "SYSTEMROOT"
+            | "WINDIR"
+            | "PATHEXT"
+            | "COMSPEC"
+            | "LOCALAPPDATA"
+            | "APPDATA"
+            | "GIT_CONFIG_NOSYSTEM"
+            | "GIT_CONFIG_GLOBAL"
+            | "GIT_TERMINAL_PROMPT"
+            | "SSH_AUTH_SOCK"
+            | "GNUPGHOME"
+    ) || upper.starts_with("LC_")
+        || upper.starts_with("GIT_AUTHOR_")
+        || upper.starts_with("GIT_COMMITTER_")
+}
+
+fn build_git_env(source: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut has_path = false;
+    let mut has_terminal_prompt = false;
+    #[cfg(windows)]
+    let mut has_system_root = false;
+    for (k, v) in source {
+        if !is_allowed_git_env_key(k) {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("PATH") {
+            has_path = true;
+        } else if k.eq_ignore_ascii_case("GIT_TERMINAL_PROMPT") {
+            has_terminal_prompt = true;
+        }
+        #[cfg(windows)]
+        if k.eq_ignore_ascii_case("SYSTEMROOT") {
+            has_system_root = true;
+        }
+        out.push((k.clone(), v.clone()));
+    }
+    // Preserve minimal host lookup variables when callers pass an empty env map (e.g. tests).
+    if !has_path && let Ok(path) = std::env::var("PATH") {
+        out.push(("PATH".to_owned(), path));
+    }
+    #[cfg(windows)]
+    if !has_system_root && let Ok(root) = std::env::var("SystemRoot") {
+        out.push(("SystemRoot".to_owned(), root));
+    }
+    if !has_terminal_prompt {
+        out.push(("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()));
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct WorktreeCreateOptions {
     pub source_cwd: PathBuf,
@@ -197,8 +263,11 @@ impl WorktreeService {
 
     async fn run_git(&self, cwd: &Path, args: &[&str]) -> ToolResult<String> {
         let mut cmd = Command::new("git");
-        cmd.args(args)
+        cmd.args(["-c", "core.fsmonitor=false"])
+            .args(args)
             .current_dir(cwd)
+            .env_clear()
+            .envs(build_git_env(&self.env))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -206,9 +275,6 @@ impl WorktreeService {
         // Own process group so a timeout can take down hook / filter grandchildren too.
         #[cfg(unix)]
         cmd.process_group(0);
-        for (k, v) in &self.env {
-            cmd.env(k, v);
-        }
         let mut child = cmd
             .spawn()
             .map_err(|e| ToolError::Execution(format!("Failed to execute git: {e}")))?;
@@ -392,9 +458,10 @@ mod tests {
         fs::create_dir_all(&bin).unwrap();
         let git = bin.join("git");
         let pid_file = tmp.path().join("child.pid");
+        let pid_file_escaped = pid_file.to_string_lossy().replace('\'', "'\\''");
         fs::write(
             &git,
-            "#!/bin/sh\nsleep 30 &\necho $! > \"$FAKE_GIT_PID_FILE\"\nwait\n",
+            format!("#!/bin/sh\nsleep 30 &\necho $! > '{pid_file_escaped}'\nwait\n"),
         )
         .unwrap();
         fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
@@ -403,13 +470,7 @@ mod tests {
             bin.display(),
             std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned())
         );
-        let env = HashMap::from([
-            ("PATH".to_owned(), path),
-            (
-                "FAKE_GIT_PID_FILE".to_owned(),
-                pid_file.to_string_lossy().into_owned(),
-            ),
-        ]);
+        let env = HashMap::from([("PATH".to_owned(), path)]);
         let svc = WorktreeService::with_cowork_home(tmp.path().join("cowork"), env)
             .with_git_timeout(Duration::from_secs(30));
 
@@ -445,5 +506,130 @@ mod tests {
             gone,
             "grandchild {pid} must be killed when run_git is dropped"
         );
+    }
+
+    #[test]
+    fn git_env_allowlist_strips_secrets_and_defaults_terminal_prompt() {
+        let source = HashMap::from([
+            ("PATH".to_owned(), "/custom/bin".to_owned()),
+            ("home".to_owned(), "/home/alice".to_owned()),
+            ("LC_ALL".to_owned(), "C".to_owned()),
+            ("lc_ctype".to_owned(), "C.UTF-8".to_owned()),
+            ("GIT_AUTHOR_NAME".to_owned(), "Alice".to_owned()),
+            ("git_committer_email".to_owned(), "a@example.com".to_owned()),
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            ("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned()),
+            ("SSH_AUTH_SOCK".to_owned(), "/tmp/agent.sock".to_owned()),
+            ("GNUPGHOME".to_owned(), "/home/alice/.gnupg".to_owned()),
+            ("SystemRoot".to_owned(), "C:\\Windows".to_owned()),
+            (
+                "COWORK_BROWSER_ACCESS_TOKEN".to_owned(),
+                "tok-secret".to_owned(),
+            ),
+            ("COWORK_DESKTOP_PARENT_MANAGED".to_owned(), "1".to_owned()),
+            (
+                "COWORK_HOME_OVERRIDE".to_owned(),
+                "/tmp/cowork-home".to_owned(),
+            ),
+            ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+            ("ANTHROPIC_API_KEY".to_owned(), "sk-ant-secret".to_owned()),
+            ("GIT_SSH_COMMAND".to_owned(), "evil".to_owned()),
+            ("GIT_CONFIG_PARAMETERS".to_owned(), "'a=b'".to_owned()),
+            ("LD_PRELOAD".to_owned(), "/tmp/evil.so".to_owned()),
+        ]);
+
+        let filtered: HashMap<String, String> = build_git_env(&source).into_iter().collect();
+        for forbidden in [
+            "COWORK_BROWSER_ACCESS_TOKEN",
+            "COWORK_DESKTOP_PARENT_MANAGED",
+            "COWORK_HOME_OVERRIDE",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_PARAMETERS",
+            "LD_PRELOAD",
+        ] {
+            assert!(!filtered.contains_key(forbidden), "leaked {forbidden}");
+        }
+        assert_eq!(
+            filtered.get("PATH").map(String::as_str),
+            Some("/custom/bin")
+        );
+        assert_eq!(
+            filtered.get("home").map(String::as_str),
+            Some("/home/alice")
+        );
+        assert_eq!(filtered.get("LC_ALL").map(String::as_str), Some("C"));
+        assert_eq!(
+            filtered.get("lc_ctype").map(String::as_str),
+            Some("C.UTF-8")
+        );
+        assert_eq!(
+            filtered.get("GIT_AUTHOR_NAME").map(String::as_str),
+            Some("Alice")
+        );
+        assert_eq!(
+            filtered.get("git_committer_email").map(String::as_str),
+            Some("a@example.com")
+        );
+        assert_eq!(
+            filtered.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
+
+        let mut with_prompt = source;
+        with_prompt.insert("git_terminal_prompt".to_owned(), "1".to_owned());
+        let filtered_with_prompt: HashMap<String, String> =
+            build_git_env(&with_prompt).into_iter().collect();
+        assert_eq!(
+            filtered_with_prompt
+                .get("git_terminal_prompt")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(!filtered_with_prompt.contains_key("GIT_TERMINAL_PROMPT"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_git_strips_secrets_from_child_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let git = bin.join("git");
+        fs::write(&git, "#!/bin/sh\nenv\n").unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned())
+        );
+        let env = HashMap::from([
+            ("PATH".to_owned(), path),
+            ("LC_ALL".to_owned(), "C".to_owned()),
+            ("GIT_AUTHOR_NAME".to_owned(), "Tester".to_owned()),
+            (
+                "COWORK_BROWSER_ACCESS_TOKEN".to_owned(),
+                "cowork-tok-should-not-leak".to_owned(),
+            ),
+            ("COWORK_DESKTOP_PARENT_MANAGED".to_owned(), "1".to_owned()),
+            (
+                "OPENAI_API_KEY".to_owned(),
+                "sk-openai-should-not-leak".to_owned(),
+            ),
+        ]);
+        let svc = WorktreeService::with_cowork_home(tmp.path().join("cowork"), env);
+        let out = svc.run_git(tmp.path(), &["status"]).await.unwrap();
+        assert!(!out.contains("COWORK_BROWSER_ACCESS_TOKEN"), "{out}");
+        assert!(!out.contains("cowork-tok-should-not-leak"), "{out}");
+        assert!(!out.contains("COWORK_DESKTOP_PARENT_MANAGED"), "{out}");
+        assert!(!out.contains("OPENAI_API_KEY"), "{out}");
+        assert!(!out.contains("sk-openai-should-not-leak"), "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines.contains(&"GIT_TERMINAL_PROMPT=0"), "{out}");
+        assert!(lines.contains(&"GIT_AUTHOR_NAME=Tester"), "{out}");
+        assert!(lines.contains(&"LC_ALL=C"), "{out}");
     }
 }

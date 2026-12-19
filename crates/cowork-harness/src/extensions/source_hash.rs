@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode};
@@ -242,20 +242,120 @@ fn dir_inode_key(_dir: &Path) -> Result<Option<(u64, u64)>, String> {
     Ok(None)
 }
 
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
 struct CopyState {
     active_paths: HashSet<PathBuf>,
     active_inodes: HashSet<(u64, u64)>,
     copied_entries: usize,
+    total_bytes: u64,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+}
+
+enum CopyFileError {
+    LimitExceeded,
+    Other(String),
+}
+
+fn copy_regular_file_bounded(
+    src: &Path,
+    dst: &Path,
+    remaining_bytes: u64,
+) -> Result<u64, CopyFileError> {
+    let file = open_no_follow(src)
+        .map_err(|e| CopyFileError::Other(format!("failed to open {}: {e}", src.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| CopyFileError::Other(format!("failed to stat {}: {e}", src.display())))?;
+    if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
+        return Err(CopyFileError::Other(format!(
+            "refusing to copy non-regular file: {}",
+            src.display()
+        )));
+    }
+    if meta.len() > remaining_bytes {
+        return Err(CopyFileError::LimitExceeded);
+    }
+    restore_blocking_mode(&file);
+
+    let mut dst_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| CopyFileError::Other(format!("failed to create {}: {e}", dst.display())))?;
+
+    match io::copy(
+        &mut file.take(remaining_bytes.saturating_add(1)),
+        &mut dst_file,
+    ) {
+        Ok(n) if n <= remaining_bytes => Ok(n),
+        Ok(_) => {
+            drop(dst_file);
+            let _ = fs::remove_file(dst);
+            Err(CopyFileError::LimitExceeded)
+        }
+        Err(e) => {
+            drop(dst_file);
+            let _ = fs::remove_file(dst);
+            Err(CopyFileError::Other(format!(
+                "failed to copy {} to {}: {e}",
+                src.display(),
+                dst.display()
+            )))
+        }
+    }
+}
+
+fn copy_file_into_state(src: &Path, dst: &Path, state: &mut CopyState) -> Result<(), String> {
+    let remaining_total = state.max_total_bytes.saturating_sub(state.total_bytes);
+    let limit = state.max_file_bytes.min(remaining_total);
+    let copied = copy_regular_file_bounded(src, dst, limit).map_err(|err| match err {
+        CopyFileError::LimitExceeded if state.max_file_bytes <= remaining_total => format!(
+            "refusing to copy file '{}' exceeding maximum size ({} bytes)",
+            src.display(),
+            state.max_file_bytes
+        ),
+        CopyFileError::LimitExceeded => format!(
+            "refusing to copy directory tree exceeding maximum total size ({} bytes)",
+            state.max_total_bytes
+        ),
+        CopyFileError::Other(msg) => msg,
+    })?;
+    state.total_bytes = state.total_bytes.saturating_add(copied);
+    Ok(())
 }
 
 /// Recursively copies `src` into `dst`, skipping `.git` and verifying symlinks stay confined to `src`.
 pub fn copy_dir_confined(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_dir_confined_with_limits(src, dst, MAX_HASH_FILE_BYTES, MAX_HASH_TOTAL_BYTES)
+}
+
+fn copy_dir_confined_with_limits(
+    src: &Path,
+    dst: &Path,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<(), String> {
     let canonical_src = fs::canonicalize(src)
         .map_err(|e| format!("failed to canonicalize {}: {e}", src.display()))?;
     let mut state = CopyState {
         active_paths: HashSet::new(),
         active_inodes: HashSet::new(),
         copied_entries: 0,
+        total_bytes: 0,
+        max_file_bytes,
+        max_total_bytes,
     };
     copy_dir_inner(&canonical_src, &canonical_src, dst, 0, &mut state)
 }
@@ -324,7 +424,7 @@ fn copy_dir_inner(
             let dst_path: PathBuf = cur_dst.join(&name);
             let meta = fs::symlink_metadata(&src_path).map_err(|e| e.to_string())?;
             let ft = meta.file_type();
-            if ft.is_symlink() {
+            if ft.is_symlink() || is_reparse_point(&meta) {
                 let resolved = fs::canonicalize(&src_path)
                     .map_err(|_| format!("broken symlink: {}", src_path.display()))?;
                 if !resolved.starts_with(canonical_src) {
@@ -336,12 +436,12 @@ fn copy_dir_inner(
                 if resolved.is_dir() {
                     copy_dir_inner(canonical_src, &resolved, &dst_path, depth + 1, state)?;
                 } else {
-                    fs::copy(&resolved, &dst_path).map_err(|e| e.to_string())?;
+                    copy_file_into_state(&resolved, &dst_path, state)?;
                 }
             } else if ft.is_dir() {
                 copy_dir_inner(canonical_src, &src_path, &dst_path, depth + 1, state)?;
             } else if ft.is_file() {
-                fs::copy(&src_path, &dst_path).map_err(|e| e.to_string())?;
+                copy_file_into_state(&src_path, &dst_path, state)?;
             }
         }
         Ok(())
@@ -475,5 +575,61 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn copy_dir_confined_enforces_byte_limits_and_refuses_symlink_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a.txt"), b"abcd").unwrap();
+        fs::write(src.join("sub/b.txt"), b"efgh").unwrap();
+
+        let dst_file_cap = root.join("dst-file-cap");
+        let file_err = copy_dir_confined_with_limits(&src, &dst_file_cap, 3, 100).unwrap_err();
+        assert!(file_err.contains("maximum size"), "{file_err}");
+        assert!(!dst_file_cap.join("a.txt").exists());
+        assert!(!dst_file_cap.join("sub/b.txt").exists());
+
+        let dst_total_cap = root.join("dst-total-cap");
+        let total_err = copy_dir_confined_with_limits(&src, &dst_total_cap, 4, 7).unwrap_err();
+        assert!(total_err.contains("maximum total size"), "{total_err}");
+        assert!(
+            !(dst_total_cap.join("a.txt").exists() && dst_total_cap.join("sub/b.txt").exists())
+        );
+
+        // Exact fit succeeds.
+        let dst_exact = root.join("dst-exact");
+        copy_dir_confined_with_limits(&src, &dst_exact, 4, 8).unwrap();
+        assert_eq!(fs::read(dst_exact.join("a.txt")).unwrap(), b"abcd");
+        assert_eq!(fs::read(dst_exact.join("sub/b.txt")).unwrap(), b"efgh");
+
+        // Refuses to overwrite an existing regular destination file.
+        let err = copy_dir_confined(&src, &dst_exact).unwrap_err();
+        assert!(err.contains("failed to create"), "{err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Confined symlinked file counts toward the copy byte budget.
+            symlink("a.txt", src.join("alias.txt")).unwrap();
+            let dst_over = root.join("dst-alias-over");
+            let alias_err = copy_dir_confined_with_limits(&src, &dst_over, 4, 11).unwrap_err();
+            assert!(alias_err.contains("maximum total size"), "{alias_err}");
+
+            // Refuses to overwrite an existing symlink destination or its target.
+            let outside = root.join("outside.txt");
+            fs::write(&outside, b"keep").unwrap();
+            let dst_symlink = root.join("dst-symlink");
+            fs::create_dir_all(&dst_symlink).unwrap();
+            let dst_link = dst_symlink.join("a.txt");
+            symlink(&outside, &dst_link).unwrap();
+            assert!(copy_dir_confined(&src, &dst_symlink).is_err());
+            assert_eq!(fs::read(&outside).unwrap(), b"keep");
+            let link_meta = fs::symlink_metadata(&dst_link).unwrap();
+            assert!(link_meta.file_type().is_symlink());
+        }
     }
 }

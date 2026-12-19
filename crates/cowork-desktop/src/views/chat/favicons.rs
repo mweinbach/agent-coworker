@@ -4,11 +4,12 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rune::{Color, El, Image, ImageCache, SurfaceFit, el, text};
 use rune_kit::Kit;
+use tokio::sync::mpsc;
 
 use crate::theme::ThemeTokens;
 
@@ -42,7 +43,7 @@ struct FaviconJob {
 
 struct FaviconCache {
     entries: Mutex<HashMap<String, FaviconEntry>>,
-    tx: mpsc::SyncSender<FaviconJob>,
+    tx: mpsc::Sender<FaviconJob>,
 }
 
 struct InFlightGuard {
@@ -73,7 +74,7 @@ fn insert_cache_entry(
 fn global_cache() -> &'static FaviconCache {
     static CACHE: OnceLock<FaviconCache> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<FaviconJob>(MAX_CACHE_ENTRIES);
+        let (tx, rx) = mpsc::channel::<FaviconJob>(MAX_CACHE_ENTRIES);
         let _ = std::thread::Builder::new()
             .name("cowork-favicons".into())
             .spawn(move || run_worker(rx));
@@ -84,7 +85,7 @@ fn global_cache() -> &'static FaviconCache {
     })
 }
 
-fn run_worker(rx: mpsc::Receiver<FaviconJob>) {
+fn run_worker(mut rx: mpsc::Receiver<FaviconJob>) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -113,7 +114,7 @@ fn run_worker(rx: mpsc::Receiver<FaviconJob>) {
 
     rt.block_on(async move {
         let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-        while let Ok(first) = rx.recv() {
+        while let Some(first) = rx.recv().await {
             let mut batch = vec![first];
             while batch.len() < 32
                 && let Ok(next) = rx.try_recv()
@@ -367,16 +368,19 @@ pub fn get_favicon(
         match guard.get(&norm) {
             Some(existing) => Some(existing.clone()),
             None if fetch => {
-                if let Some(wake) = waker
-                    && cache
-                        .tx
-                        .try_send(FaviconJob {
-                            domain: norm.clone(),
-                            waker: Arc::clone(wake),
-                        })
-                        .is_ok()
-                {
-                    insert_cache_entry(&mut guard, norm, FaviconEntry::Pending);
+                if let Some(wake) = waker {
+                    match cache.tx.try_send(FaviconJob {
+                        domain: norm.clone(),
+                        waker: Arc::clone(wake),
+                    }) {
+                        Ok(()) => {
+                            insert_cache_entry(&mut guard, norm, FaviconEntry::Pending);
+                        }
+                        Err(
+                            mpsc::error::TrySendError::Full(_)
+                            | mpsc::error::TrySendError::Closed(_),
+                        ) => {}
+                    }
                 }
                 None
             }

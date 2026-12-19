@@ -17,6 +17,7 @@ use cowork_config::{
     harden_private_file_sync, is_inside, same_workspace_path, with_file_lock_sync,
     write_text_file_atomic,
 };
+use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode};
 use cowork_storage::task_review_policy::js_locale_compare;
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -35,6 +36,7 @@ pub const MAX_DELTA_FILES: usize = 200;
 pub const MAX_BACKUP_ARCHIVE_ENTRIES: usize = 50_000;
 pub const MAX_BACKUP_ARCHIVE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_BACKUP_ARCHIVE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_BACKUP_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1419,21 +1421,70 @@ fn copy_snapshot_directory_confined(
                     deferred,
                 )?;
             } else if ft.is_file() {
-                let len = meta.len();
+                if is_windows_reparse_point(&meta) {
+                    return Err(format!(
+                        "Refusing to copy reparse-point snapshot entry {rel_str:?}."
+                    ));
+                }
+                let src_file = open_no_follow(&full_path)
+                    .map_err(|e| format!("Failed opening snapshot entry {rel_str:?}: {e}"))?;
+                let fstat = src_file
+                    .metadata()
+                    .map_err(|e| format!("Failed stating snapshot entry {rel_str:?}: {e}"))?;
+                if fstat.file_type().is_symlink()
+                    || is_windows_reparse_point(&fstat)
+                    || !fstat.is_file()
+                {
+                    return Err(format!(
+                        "Refusing to copy non-regular snapshot entry {rel_str:?}."
+                    ));
+                }
+                let len = fstat.len();
                 if len > MAX_BACKUP_ARCHIVE_ENTRY_BYTES {
                     return Err(format!(
                         "Snapshot entry {rel_str:?} ({len} bytes) exceeds single-entry limit ({MAX_BACKUP_ARCHIVE_ENTRY_BYTES})."
                     ));
                 }
-                *total_bytes = total_bytes.saturating_add(len);
-                if *total_bytes > MAX_BACKUP_ARCHIVE_TOTAL_BYTES {
+                let remaining_total = MAX_BACKUP_ARCHIVE_TOTAL_BYTES.saturating_sub(*total_bytes);
+                if len > remaining_total {
                     return Err(format!(
                         "Snapshot directory exceeds total size limit ({MAX_BACKUP_ARCHIVE_TOTAL_BYTES})."
                     ));
                 }
-                fs::copy(&full_path, &target_path)
-                    .map_err(|e| format!("Failed copying snapshot entry {rel_str:?}: {e}"))?;
-                apply_unix_mode(&target_path, entry_mode(&meta));
+                let max_for_entry = MAX_BACKUP_ARCHIVE_ENTRY_BYTES.min(remaining_total);
+                restore_blocking_mode(&src_file);
+                let mut limited = src_file.take(max_for_entry.saturating_add(1));
+                let mut out_file = create_new_file_no_follow(&target_path)
+                    .map_err(|e| format!("Failed creating snapshot entry {rel_str:?}: {e}"))?;
+                let copied = match std::io::copy(&mut limited, &mut out_file) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        drop(out_file);
+                        let _ = fs::remove_file(&target_path);
+                        return Err(format!("Failed copying snapshot entry {rel_str:?}: {e}"));
+                    }
+                };
+                if copied > MAX_BACKUP_ARCHIVE_ENTRY_BYTES {
+                    drop(out_file);
+                    let _ = fs::remove_file(&target_path);
+                    return Err(format!(
+                        "Snapshot entry {rel_str:?} ({copied} bytes) exceeds single-entry limit ({MAX_BACKUP_ARCHIVE_ENTRY_BYTES})."
+                    ));
+                }
+                *total_bytes = total_bytes.saturating_add(copied);
+                if *total_bytes > MAX_BACKUP_ARCHIVE_TOTAL_BYTES {
+                    drop(out_file);
+                    let _ = fs::remove_file(&target_path);
+                    return Err(format!(
+                        "Snapshot directory exceeds total size limit ({MAX_BACKUP_ARCHIVE_TOTAL_BYTES})."
+                    ));
+                }
+                if let Err(e) = out_file.flush() {
+                    drop(out_file);
+                    let _ = fs::remove_file(&target_path);
+                    return Err(format!("Failed flushing snapshot entry {rel_str:?}: {e}"));
+                }
+                set_file_mode_on_handle(&out_file, entry_mode(&fstat));
             }
         }
         Ok(())
@@ -1902,6 +1953,60 @@ struct RestoreRollbackOutcome {
     leftover_restored: Vec<String>,
 }
 
+fn is_windows_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn remove_link_no_follow(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return fs::remove_dir(path);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = meta;
+    fs::remove_file(path)
+}
+
+fn check_backup_dir(path: &Path, require_private_mode: bool) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() || is_windows_reparse_point(&meta) || !ft.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        meta.uid() == euid && (!require_private_mode || (meta.mode() & 0o077) == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = require_private_mode;
+        true
+    }
+}
+
+fn is_trusted_backup_dir(path: &Path) -> bool {
+    check_backup_dir(path, true)
+}
+
 fn roll_back_replaced_entries(
     working_directory: &Path,
     rollback_files_dir: &Path,
@@ -1912,10 +2017,19 @@ fn roll_back_replaced_entries(
     let mut leftover_restored = Vec::new();
     for placed in placed_entries.iter().rev() {
         let target = working_directory.join(placed);
-        let removed = if target.is_dir() && !target.is_symlink() {
-            remove_dir_all_force(&target)
-        } else {
-            fs::remove_file(&target)
+        let removed = match fs::symlink_metadata(&target) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_symlink() || is_windows_reparse_point(&meta) {
+                    remove_link_no_follow(&target, &meta)
+                } else if ft.is_dir() {
+                    remove_dir_all_force(&target)
+                } else {
+                    fs::remove_file(&target)
+                }
+            }
         };
         if let Err(err) = removed
             && err.kind() != std::io::ErrorKind::NotFound
@@ -2013,7 +2127,14 @@ pub struct WorkspaceBackupManager {
 
 impl WorkspaceBackupManager {
     pub fn new(cowork_home: PathBuf) -> Self {
-        let fallback_tmp_root = std::env::temp_dir().join("cowork-session-backups");
+        #[cfg(unix)]
+        let fallback_name = {
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            format!("cowork-session-backups-{}", unsafe { libc::geteuid() })
+        };
+        #[cfg(not(unix))]
+        let fallback_name = "cowork-session-backups";
+        let fallback_tmp_root = std::env::temp_dir().join(fallback_name);
         Self {
             cowork_home,
             fallback_tmp_root,
@@ -2027,11 +2148,19 @@ impl WorkspaceBackupManager {
         }
     }
 
-    fn candidate_roots(&self) -> [PathBuf; 2] {
-        [
-            self.cowork_home.join("session-backups"),
-            self.fallback_tmp_root.clone(),
-        ]
+    /// Returns existing usable backup roots paired with whether the root is the shared-temp
+    /// fallback (which requires strict owner-only permissions on both the root and its session
+    /// subdirectories).
+    fn candidate_roots(&self) -> Vec<(PathBuf, bool)> {
+        let mut roots = Vec::with_capacity(2);
+        let primary = self.cowork_home.join("session-backups");
+        if check_backup_dir(&primary, false) {
+            roots.push((primary, false));
+        }
+        if is_trusted_backup_dir(&self.fallback_tmp_root) {
+            roots.push((self.fallback_tmp_root.clone(), true));
+        }
+        roots
     }
 
     fn run_locked<R, F>(&self, target: &Path, f: F) -> Result<R, String>
@@ -2086,9 +2215,9 @@ impl WorkspaceBackupManager {
         let canon_wd = canonicalize_sync(working_directory);
 
         // If an existing backup directory already exists in one of our roots, prefer it when disjoint.
-        for root in self.candidate_roots() {
+        for (root, is_fallback) in self.candidate_roots() {
             let candidate = root.join(&safe_id);
-            if candidate.exists() {
+            if check_backup_dir(&candidate, is_fallback) {
                 let canon_cand = canonicalize_sync(&candidate);
                 if !is_inside(&canon_wd, &canon_cand) && !is_inside(&canon_cand, &canon_wd) {
                     return Ok(candidate);
@@ -2096,13 +2225,61 @@ impl WorkspaceBackupManager {
             }
         }
 
-        for root in self.candidate_roots() {
-            let _ = ensure_private_dir_sync(&root);
+        let mut skipped_untrusted_fallback = false;
+        let all_roots = [
+            (self.cowork_home.join("session-backups"), false),
+            (self.fallback_tmp_root.clone(), true),
+        ];
+        for (root, is_fallback) in all_roots {
+            match fs::symlink_metadata(&root) {
+                Ok(_) => {
+                    if !check_backup_dir(&root, is_fallback) {
+                        if is_fallback {
+                            skipped_untrusted_fallback = true;
+                        }
+                        continue;
+                    }
+                    if !is_fallback {
+                        let _ = ensure_private_dir_sync(&root);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if ensure_private_dir_sync(&root).is_err()
+                        || !check_backup_dir(&root, is_fallback)
+                    {
+                        if is_fallback {
+                            skipped_untrusted_fallback = true;
+                        }
+                        continue;
+                    }
+                }
+                Err(_) => {
+                    if is_fallback {
+                        skipped_untrusted_fallback = true;
+                    }
+                    continue;
+                }
+            }
             let canon_root = canonicalize_sync(&root);
             let session_dir = canon_root.join(&safe_id);
+            if fs::symlink_metadata(&session_dir).is_ok()
+                && !check_backup_dir(&session_dir, is_fallback)
+            {
+                if is_fallback {
+                    skipped_untrusted_fallback = true;
+                }
+                continue;
+            }
             if !is_inside(&canon_wd, &session_dir) && !is_inside(&session_dir, &canon_wd) {
                 return Ok(session_dir);
             }
+        }
+
+        if skipped_untrusted_fallback {
+            return Err(
+                "Fallback session-backup root failed ownership or permission checks; refusing to use an untrusted directory."
+                    .to_owned(),
+            );
         }
 
         Err(
@@ -2113,9 +2290,11 @@ impl WorkspaceBackupManager {
 
     fn find_existing_session_dir(&self, session_id: &str) -> Result<Option<PathBuf>, String> {
         let safe_id = sanitize_session_dir_name(session_id)?;
-        for root in self.candidate_roots() {
+        for (root, is_fallback) in self.candidate_roots() {
             let candidate = root.join(&safe_id);
-            if candidate.join("metadata.json").is_file() {
+            if check_backup_dir(&candidate, is_fallback)
+                && candidate.join("metadata.json").is_file()
+            {
                 return Ok(Some(candidate));
             }
         }
@@ -2124,8 +2303,36 @@ impl WorkspaceBackupManager {
 
     fn read_metadata(session_dir: &Path) -> Result<StoredSessionBackupMetadata, String> {
         let path = session_dir.join("metadata.json");
-        let raw = fs::read_to_string(&path)
+        let file = open_no_follow(&path)
             .map_err(|e| format!("Failed reading backup metadata {}: {e}", path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Failed stating backup metadata {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) || !meta.is_file() {
+            return Err(format!(
+                "Refusing to read non-regular backup metadata {}.",
+                path.display()
+            ));
+        }
+        if meta.len() > MAX_BACKUP_METADATA_BYTES {
+            return Err(format!(
+                "Backup metadata {} exceeds {MAX_BACKUP_METADATA_BYTES} byte limit.",
+                path.display()
+            ));
+        }
+        restore_blocking_mode(&file);
+        let mut raw_bytes = Vec::new();
+        file.take(MAX_BACKUP_METADATA_BYTES.saturating_add(1))
+            .read_to_end(&mut raw_bytes)
+            .map_err(|e| format!("Failed reading backup metadata {}: {e}", path.display()))?;
+        if raw_bytes.len() as u64 > MAX_BACKUP_METADATA_BYTES {
+            return Err(format!(
+                "Backup metadata {} exceeds {MAX_BACKUP_METADATA_BYTES} byte limit.",
+                path.display()
+            ));
+        }
+        let raw = String::from_utf8(raw_bytes)
+            .map_err(|e| format!("Invalid backup metadata {}: {e}", path.display()))?;
         let parsed: StoredSessionBackupMetadata = serde_json::from_str(&raw)
             .map_err(|e| format!("Invalid backup metadata {}: {e}", path.display()))?;
         if parsed.version != 1 {
@@ -2452,13 +2659,15 @@ impl WorkspaceBackupManager {
         let mut seen_sessions = BTreeSet::new();
         let mut entries = Vec::new();
 
-        for root in self.candidate_roots() {
+        for (root, is_fallback) in self.candidate_roots() {
             let Ok(read_dir) = fs::read_dir(&root) else {
                 continue;
             };
             for dir_entry in read_dir.flatten() {
                 let session_dir = dir_entry.path();
-                if !session_dir.join("metadata.json").is_file() {
+                if !check_backup_dir(&session_dir, is_fallback)
+                    || !session_dir.join("metadata.json").is_file()
+                {
                     continue;
                 }
                 let Ok(meta) = Self::read_metadata(&session_dir) else {
@@ -2847,5 +3056,218 @@ impl WorkspaceBackupManager {
             closed_at: meta.closed_at.clone(),
             failure_reason,
         }
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn write_valid_meta(session_dir: &Path, session_id: &str, ws: &Path) {
+        let meta = serde_json::json!({
+            "version": 1,
+            "sessionId": session_id,
+            "workingDirectory": ws.to_string_lossy(),
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "state": "closed",
+            "originalSnapshot": { "kind": "tar_gz", "path": "original.tar.gz" },
+            "checkpoints": []
+        });
+        fs::write(
+            session_dir.join("metadata.json"),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn new_namespaces_fallback_root_by_uid_on_unix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = WorkspaceBackupManager::new(tmp.path().to_path_buf());
+        let name = mgr
+            .fallback_tmp_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap();
+        #[cfg(unix)]
+        {
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            let expected = format!("cowork-session-backups-{}", unsafe { libc::geteuid() });
+            assert_eq!(name, expected);
+        }
+        #[cfg(not(unix))]
+        assert_eq!(name, "cowork-session-backups");
+    }
+
+    #[test]
+    fn read_metadata_rejects_oversized_and_symlinked_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let oversized_dir = tmp.path().join("oversized");
+        fs::create_dir(&oversized_dir).unwrap();
+        fs::write(
+            oversized_dir.join("metadata.json"),
+            vec![b' '; (MAX_BACKUP_METADATA_BYTES + 1) as usize],
+        )
+        .unwrap();
+        let err = WorkspaceBackupManager::read_metadata(&oversized_dir).unwrap_err();
+        assert!(err.contains("exceeds"), "unexpected: {err}");
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("real.json");
+            fs::write(&target, "{}").unwrap();
+            let link_dir = tmp.path().join("symlinked");
+            fs::create_dir(&link_dir).unwrap();
+            std::os::unix::fs::symlink(&target, link_dir.join("metadata.json")).unwrap();
+            assert!(WorkspaceBackupManager::read_metadata(&link_dir).is_err());
+        }
+    }
+
+    #[test]
+    fn copy_snapshot_directory_confined_uses_create_new_for_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snap = tmp.path().join("snap");
+        let dest = tmp.path().join("dest");
+        fs::create_dir(&snap).unwrap();
+        fs::write(snap.join("note.txt"), "hello").unwrap();
+
+        let _ = copy_snapshot_directory_confined(&snap, &dest).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("note.txt")).unwrap(), "hello");
+
+        // Pre-existing file at the destination must not be overwritten.
+        fs::write(dest.join("note.txt"), "keep").unwrap();
+        assert!(copy_snapshot_directory_confined(&snap, &dest).is_err());
+        assert_eq!(fs::read_to_string(dest.join("note.txt")).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn roll_back_replaced_entries_unlinks_dir_symlink_without_touching_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let rollback = tmp.path().join("rb");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&ws).unwrap();
+        fs::create_dir(&rollback).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel.txt"), "safe").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("linked")).unwrap();
+
+        let outcome = roll_back_replaced_entries(
+            &ws,
+            &rollback,
+            &[],
+            &BTreeMap::new(),
+            &["linked".to_owned()],
+        );
+        assert!(
+            outcome.leftover_restored.is_empty(),
+            "{:?}",
+            outcome.leftover_restored
+        );
+        assert!(fs::symlink_metadata(ws.join("linked")).is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("sentinel.txt")).unwrap(),
+            "safe"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_root_and_session_dir_trust_checks_are_enforced() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonicalize_sync(tmp.path());
+        let ws = base.join("ws");
+        let cowork_home = ws.join(".cowork");
+        let fallback = base.join("fallback");
+        fs::create_dir_all(&cowork_home).unwrap();
+
+        let mgr = WorkspaceBackupManager::with_fallback_root(cowork_home.clone(), fallback.clone());
+        let lookup = |_: &str| SessionLookupMetadata {
+            lifecycle: BackupLifecycle::Closed,
+            title: None,
+            provider: None,
+            model: None,
+            busy: false,
+        };
+
+        // Group/other-accessible fallback root is ignored for lookup, listing, and creation.
+        let loose_sess = fallback.join("sess-loose");
+        fs::create_dir_all(&loose_sess).unwrap();
+        write_valid_meta(&loose_sess, "sess-loose", &ws);
+        fs::set_permissions(&loose_sess, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&fallback, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_trusted_backup_dir(&fallback));
+        assert!(
+            mgr.find_existing_session_dir("sess-loose")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            mgr.read_workspace_backups(&ws, None, lookup)
+                .unwrap()
+                .backups
+                .is_empty()
+        );
+        assert!(
+            mgr.select_session_dir_for_workspace("sess-new", &ws)
+                .is_err()
+        );
+
+        // Tightening fallback root to 0o700 surfaces the 0o700 session, while a 0o755 or symlink
+        // session directory inside fallback is still ignored.
+        fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(is_trusted_backup_dir(&fallback));
+        let wide_sess = fallback.join("sess-wide");
+        fs::create_dir(&wide_sess).unwrap();
+        write_valid_meta(&wide_sess, "sess-wide", &ws);
+        fs::set_permissions(&wide_sess, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&loose_sess, fallback.join("sess-link")).unwrap();
+
+        assert!(
+            mgr.find_existing_session_dir("sess-loose")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            mgr.find_existing_session_dir("sess-wide")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            mgr.find_existing_session_dir("sess-link")
+                .unwrap()
+                .is_none()
+        );
+        let listed = mgr.read_workspace_backups(&ws, None, lookup).unwrap();
+        assert_eq!(listed.backups.len(), 1);
+        assert_eq!(listed.backups[0].target_session_id, "sess-loose");
+
+        // Symlinked fallback root is rejected without altering or following it.
+        let sym_fallback = base.join("sym-fallback");
+        std::os::unix::fs::symlink(&fallback, &sym_fallback).unwrap();
+        assert!(!is_trusted_backup_dir(&sym_fallback));
+        let mgr_sym = WorkspaceBackupManager::with_fallback_root(cowork_home.clone(), sym_fallback);
+        assert!(
+            mgr_sym
+                .select_session_dir_for_workspace("sess-sym", &ws)
+                .is_err()
+        );
+
+        // Nonexistent fallback root is created with 0o700 and selected when primary overlaps ws.
+        let fresh_fallback = base.join("fresh-fallback");
+        let mgr_fresh =
+            WorkspaceBackupManager::with_fallback_root(cowork_home, fresh_fallback.clone());
+        let selected = mgr_fresh
+            .select_session_dir_for_workspace("sess-fresh", &ws)
+            .unwrap();
+        assert_eq!(selected, fresh_fallback.join("sess-fresh"));
+        assert_eq!(
+            fs::symlink_metadata(&fresh_fallback).unwrap().mode() & 0o077,
+            0
+        );
     }
 }

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1862,8 +1862,61 @@ fn check_download_redirect(
     Ok(())
 }
 
-/// Builds a `reqwest::Client` for runtime archive downloads with validated redirects and proxy
-/// bypass when `target_url` is strictly loopback (`127.0.0.1`, `::1`, `localhost`).
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_non_public_ipv4(v4),
+        IpAddr::V6(v6) => is_non_public_ipv6(v6),
+    }
+}
+
+fn validate_public_resolved_addrs(
+    host: &str,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> std::io::Result<Vec<SocketAddr>> {
+    let mut public = Vec::new();
+    for addr in addrs {
+        if is_non_public_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refused connection to {host}: resolved to non-public address {}",
+                    addr.ip()
+                ),
+            ));
+        }
+        public.push(addr);
+    }
+    if public.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("DNS lookup for {host} returned no addresses"),
+        ));
+    }
+    Ok(public)
+}
+
+/// DNS resolver that rejects empty lookups and any hostname resolving to a non-public IP address,
+/// preventing redirects to domains pointing at loopback, private, link-local, or metadata ranges.
+#[derive(Debug)]
+struct PublicOnlyDnsResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str();
+            let addrs = tokio::net::lookup_host((host, 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            let public = validate_public_resolved_addrs(host, addrs)
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Builds a `reqwest::Client` for runtime archive downloads with validated redirects, public-only
+/// DNS resolution for non-loopback targets, and proxy bypass when `target_url` is strictly
+/// loopback (`127.0.0.1`, `::1`, `localhost`).
 fn build_download_http_client(
     target_url: &str,
     connect_timeout: Duration,
@@ -1894,6 +1947,8 @@ fn build_download_http_client(
         .redirect(policy);
     if is_strict_loopback_host(&parsed) {
         builder = builder.no_proxy();
+    } else {
+        builder = builder.dns_resolver(PublicOnlyDnsResolver);
     }
     builder
         .build()
@@ -3112,6 +3167,59 @@ mod tests {
                 true
             )
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn public_only_dns_resolver_rejects_non_public_and_empty_results() {
+        use reqwest::dns::{Name, Resolve};
+
+        let resolver = PublicOnlyDnsResolver;
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "localhost",
+        ] {
+            let name: Name = blocked.parse().expect("valid DNS name");
+            assert!(
+                resolver.resolve(name).await.is_err(),
+                "expected resolver to reject {blocked}"
+            );
+        }
+
+        for allowed in ["1.1.1.1", "2606:4700:4700::1111"] {
+            let name: Name = allowed.parse().expect("valid DNS name");
+            let addrs: Vec<SocketAddr> = resolver
+                .resolve(name)
+                .await
+                .unwrap_or_else(|err| panic!("expected resolver to allow {allowed}: {err}"))
+                .collect();
+            assert_eq!(addrs.len(), 1, "expected one addr for {allowed}");
+        }
+
+        assert!(validate_public_resolved_addrs("empty.example", std::iter::empty()).is_err());
+        let mixed = [
+            SocketAddr::from(([1, 1, 1, 1], 0)),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        ];
+        assert!(validate_public_resolved_addrs("rebind.example", mixed).is_err());
+        let public = [SocketAddr::from(([1, 1, 1, 1], 0))];
+        assert_eq!(
+            validate_public_resolved_addrs("pub.example", public).unwrap(),
+            public
+        );
+
+        assert!(
+            build_download_http_client(
+                "https://github.com/org/repo/releases/download/v1/rt.zip",
+                Duration::from_secs(5),
+                true,
+            )
+            .is_ok()
         );
     }
 }

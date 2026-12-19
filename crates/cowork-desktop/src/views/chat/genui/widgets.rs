@@ -1527,17 +1527,7 @@ fn render_input(
             }
         }))
         .placeholder(placeholder)
-        .on_edit(move |s: &mut AppState| {
-            s.chat_ui.genui_inputs_dirty = true;
-            s.chat_ui
-                .genui_inputs
-                .entry(fk_edit.clone())
-                .or_insert_with(|| {
-                    let mut e = TextEdit::default();
-                    e.replace_text(&seed_val);
-                    e
-                })
-        });
+        .on_edit(move |s: &mut AppState| s.chat_ui.genui_input_mut(&fk_edit, &seed_val));
 
     if let Some(handler) = handlers.get("onChange").cloned() {
         let bk = ctx.block_key.to_owned();

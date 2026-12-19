@@ -26,6 +26,52 @@ const PROCESS_GRACE_MS: u64 = 3_000;
 #[cfg(cowork_has_wkwebview)]
 const MAX_STDIN_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+const SAFE_HELPER_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "XPC_FLAGS",
+    "XPC_SERVICE_NAME",
+    "TERM",
+    "__CF_USER_TEXT_ENCODING",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SystemRoot",
+    "WINDIR",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "USERPROFILE",
+    "COMSPEC",
+    "PATHEXT",
+];
+
+fn is_safe_helper_env_key(key: &str) -> bool {
+    if cfg!(windows) {
+        SAFE_HELPER_ENV_KEYS
+            .iter()
+            .any(|allowed| key.eq_ignore_ascii_case(allowed))
+    } else {
+        SAFE_HELPER_ENV_KEYS.contains(&key)
+    }
+}
+
+fn filter_helper_env<I>(vars: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    vars.into_iter()
+        .filter(|(k, _)| is_safe_helper_env_key(k))
+        .collect()
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -247,6 +293,8 @@ impl ServerHtmlPreviewBridge {
         let payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
         let child = Command::new(exe)
             .arg("__html-preview")
+            .env_clear()
+            .envs(filter_helper_env(std::env::vars()))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -380,6 +428,43 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "oversized helper should be killed promptly instead of waiting for deadline: {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn filter_helper_env_forwards_only_safe_allowlist() {
+        let input = [
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", "/Users/test"),
+            ("TMPDIR", "/tmp"),
+            ("LANG", "en_US.UTF-8"),
+            ("LC_ALL", "en_US.UTF-8"),
+            ("LC_CTYPE", "UTF-8"),
+            ("XPC_FLAGS", "0x0"),
+            ("__CF_USER_TEXT_ENCODING", "0x1F5:0:0"),
+            ("COWORK_BROWSER_ACCESS_TOKEN", "secret-token"),
+            ("COWORK_DESKTOP_PARENT_MANAGED", "1"),
+            ("OPENAI_API_KEY", "sk-secret"),
+            ("ANTHROPIC_API_KEY", "sk-ant-secret"),
+            ("CUSTOM_UNLISTED_VAR", "nope"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+
+        let filtered = filter_helper_env(input);
+        let keys: Vec<&str> = filtered.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "PATH",
+                "HOME",
+                "TMPDIR",
+                "LANG",
+                "LC_ALL",
+                "LC_CTYPE",
+                "XPC_FLAGS",
+                "__CF_USER_TEXT_ENCODING",
+            ]
         );
     }
 }

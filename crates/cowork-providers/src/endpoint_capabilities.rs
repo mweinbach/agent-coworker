@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::sse::{build_http_client, read_body_limited};
+use crate::sse::{build_http_client_for_url, read_body_limited, validate_provider_endpoint_url};
 
 /// Internal request-scoped `provider_options` key carrying the resolved [`NativeToolCallingPlan`].
 /// Keeping this in `provider_options` avoids breaking `ProviderStepRequest` / `ToolDefinition`
@@ -737,11 +737,20 @@ pub async fn check_endpoint_capabilities(
         return caps;
     };
 
-    let Ok(client) = build_http_client() else {
+    let eff_base = effective_base_url(provider, base_url);
+    if let Err(reason) = validate_provider_endpoint_url(&eff_base) {
+        let mut caps = static_caps;
+        caps.native_tool_search = None;
+        caps.native_programmatic_tool_calling = None;
+        caps.checked_at_ms = Some(now_ms);
+        caps.detail = Some(reason);
+        return caps;
+    }
+
+    let Ok(client) = build_http_client_for_url(&eff_base) else {
         return static_caps;
     };
 
-    let eff_base = effective_base_url(provider, base_url);
     let host = parse_endpoint_host(&eff_base);
 
     let probed = match provider {
@@ -1328,5 +1337,76 @@ mod tests {
             );
         }
         assert!(cache.len() <= MAX_CACHED_ENDPOINTS);
+    }
+
+    #[tokio::test]
+    async fn check_endpoint_capabilities_rejects_invalid_endpoints_and_accepts_loopback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let app = axum::Router::new().fallback(move || {
+            let hits = Arc::clone(&hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::NOT_FOUND
+            }
+        });
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let userinfo_url = format!("http://user:pass@127.0.0.1:{port}/v1");
+        for (provider, model_id) in [
+            (ProviderName::Anthropic, "claude-sonnet-4-6-endpoint-guard"),
+            (ProviderName::Openai, "gpt-5.4-endpoint-guard"),
+        ] {
+            for bad in [
+                "http://api.example.com/v1",
+                "http://api.anthropic.com",
+                "http://127.0.0.2:8080/v1",
+                userinfo_url.as_str(),
+                "https://user:pass@api.openai.com/v1",
+            ] {
+                let caps = check_endpoint_capabilities(
+                    provider,
+                    Some(bad),
+                    model_id,
+                    Some("sk-test"),
+                    None,
+                    true,
+                )
+                .await;
+                assert_eq!(
+                    caps.source,
+                    EndpointCapabilitySource::StaticClassifier,
+                    "{provider:?} {bad}"
+                );
+                assert_eq!(caps.native_tool_search, None, "{provider:?} {bad}");
+                assert_eq!(
+                    caps.native_programmatic_tool_calling, None,
+                    "{provider:?} {bad}"
+                );
+                assert!(caps.detail.is_some(), "{provider:?} {bad}");
+            }
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let loopback_v1 = format!("http://127.0.0.1:{port}/v1");
+        let caps = check_endpoint_capabilities(
+            ProviderName::Openai,
+            Some(&loopback_v1),
+            "gpt-5.4-endpoint-guard",
+            Some("sk-test"),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(caps.source, EndpointCapabilitySource::EndpointCheck);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

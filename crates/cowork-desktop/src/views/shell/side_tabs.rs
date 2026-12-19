@@ -1,6 +1,8 @@
 //! Unified OpenCode-style right-side tabbed rail hosting `Files`, `Context`,
 //! `Sources & Plugins`, and inline file previews inside one shared pane.
 
+use std::collections::HashSet;
+
 use rune::{Align, Color, Cursor, El, Side, col, el, icon, row, text};
 use rune_kit::{Kit, scrim, shell};
 
@@ -121,11 +123,29 @@ pub fn open_file_tab(s: &mut AppState, path: String, title: String) {
     if !s.shell_ui.side_tabs.contains(&SideTab::Files) {
         s.shell_ui.side_tabs.insert(0, SideTab::Files);
     }
-    let tab = SideTab::File { path, title };
-    if !s.shell_ui.side_tabs.contains(&tab) {
-        s.shell_ui.side_tabs.push(tab.clone());
+    let mut updated = false;
+    s.shell_ui.side_tabs.retain_mut(|tab| match tab {
+        SideTab::File {
+            path: existing_path,
+            title: existing_title,
+        } if *existing_path == path => {
+            if updated {
+                false
+            } else {
+                existing_title.clone_from(&title);
+                updated = true;
+                true
+            }
+        }
+        _ => true,
+    });
+    if !updated {
+        s.shell_ui.side_tabs.push(SideTab::File {
+            path: path.clone(),
+            title: title.clone(),
+        });
     }
-    s.shell_ui.active_side_tab = Some(tab);
+    s.shell_ui.active_side_tab = Some(SideTab::File { path, title });
     s.shell_ui.side_tab_add_open = false;
     ensure_right_rail_open(s);
     ensure_root_files_loaded(s);
@@ -280,18 +300,20 @@ pub fn close_side_tab(s: &mut AppState, target: &SideTab) {
 /// with live backing state (`active_sources_drawer`, `active_file_preview`). Defaults to `Files`.
 pub fn effective_side_tabs(s: &AppState) -> (Vec<SideTab>, Option<SideTab>) {
     let active_ws = active_preview_workspace_id(s);
+    let mut seen_file_paths = HashSet::<&str>::new();
     let mut tabs: Vec<SideTab> = s
         .shell_ui
         .side_tabs
         .iter()
-        .filter(|tab| match tab {
+        .filter(|tab| match *tab {
             SideTab::Files | SideTab::Context => true,
             SideTab::Sources => s.chat_ui.active_sources_drawer.is_some(),
             SideTab::File { path, .. } => {
-                open_file_preview(s, path).is_some()
+                let backed = open_file_preview(s, path).is_some()
                     || s.active_file_preview.as_ref().is_some_and(|p| {
                         p.path == *path && active_ws == Some(p.workspace_id.as_str())
-                    })
+                    });
+                backed && seen_file_paths.insert(path.as_str())
             }
         })
         .cloned()
@@ -837,6 +859,53 @@ mod tests {
             .filter(|t| matches!(t, SideTab::File { path, .. } if path == "/tmp/report.pdf"))
             .count();
         assert_eq!(matching, 1);
+    }
+
+    #[test]
+    fn open_file_tab_and_effective_side_tabs_deduplicate_by_path() {
+        let mut s = AppState {
+            active_workspace_id: Some("ws-1".into()),
+            ..Default::default()
+        };
+        s.shell_ui.viewport_width = 1280.0;
+        let path = "/tmp/report.pdf".to_string();
+        s.active_file_preview = Some(FilePreviewState {
+            workspace_id: "ws-1".into(),
+            path: path.clone(),
+            title: "Quarterly Report".into(),
+            ..Default::default()
+        });
+
+        open_file_tab(&mut s, path.clone(), "report.pdf".into());
+        open_file_tab(&mut s, path.clone(), "Quarterly Report".into());
+        let expected = SideTab::File {
+            path: path.clone(),
+            title: "Quarterly Report".into(),
+        };
+        assert_eq!(s.shell_ui.side_tabs, vec![SideTab::Files, expected.clone()]);
+        assert_eq!(s.shell_ui.active_side_tab, Some(expected.clone()));
+
+        // Even if duplicate entries with the same path already exist in `side_tabs`,
+        // `effective_side_tabs` emits only one tab per path.
+        s.shell_ui.side_tabs.push(SideTab::File {
+            path: path.clone(),
+            title: "Stale Title".into(),
+        });
+        let (tabs, active) = effective_side_tabs(&s);
+        assert_eq!(tabs, vec![SideTab::Files, expected.clone()]);
+        assert_eq!(active, Some(expected));
+
+        // Re-opening via `open_file_tab` also collapses any pre-existing duplicate entries.
+        open_file_tab(&mut s, path.clone(), "Final Report".into());
+        let final_tab = SideTab::File {
+            path,
+            title: "Final Report".into(),
+        };
+        assert_eq!(
+            s.shell_ui.side_tabs,
+            vec![SideTab::Files, final_tab.clone()]
+        );
+        assert_eq!(s.shell_ui.active_side_tab, Some(final_tab));
     }
 
     #[test]

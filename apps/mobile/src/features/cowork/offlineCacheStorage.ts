@@ -193,7 +193,15 @@ export async function claimOfflineDraftRecovery(desktopId: string): Promise<bool
   await enqueueWrite(DRAFT_RECOVERY_OWNER_KEY, async () => {
     const SecureStore = await getSecureStore();
     const raw = await SecureStore.getItemAsync(DRAFT_RECOVERY_OWNER_KEY);
-    if (raw !== null && JSON.parse(raw) !== desktopId) return;
+    let owner: unknown = null;
+    if (raw !== null) {
+      try {
+        owner = JSON.parse(raw);
+      } catch {
+        owner = null;
+      }
+    }
+    if (owner !== null && owner !== desktopId) return;
     // Persist ownership before copying: interrupted recovery retries on this desktop, never
     // on another trusted host while the source cache is waiting to be removed.
     await SecureStore.setItemAsync(DRAFT_RECOVERY_OWNER_KEY, JSON.stringify(desktopId));

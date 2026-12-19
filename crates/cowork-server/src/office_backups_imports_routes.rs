@@ -989,8 +989,12 @@ impl ServerRuntimeState {
                         BACKUPS_DISABLED_MESSAGE,
                     ));
                 }
-                let busy_guard = self.claim_target_session_busy(&target_sid)?;
                 let lookup = self.collect_backup_session_lookup(&cwd);
+                let busy_guard = if lookup.contains_key(&target_sid) {
+                    self.claim_target_session_busy(&target_sid)?
+                } else {
+                    None
+                };
                 let meta_hint = lookup.get(&target_sid).cloned();
                 // A thread of this workspace (live or persisted) may get its first backup here.
                 let owned_by_workspace = meta_hint.is_some();
@@ -1078,8 +1082,12 @@ impl ServerRuntimeState {
                         BACKUPS_DISABLED_MESSAGE,
                     ));
                 }
-                let busy_guard = self.claim_target_session_busy(&target_sid)?;
                 let lookup = self.collect_backup_session_lookup(&cwd);
+                let busy_guard = if lookup.contains_key(&target_sid) {
+                    self.claim_target_session_busy(&target_sid)?
+                } else {
+                    None
+                };
                 let session_id = self.get_or_create_workspace_state_id(&cwd);
                 let bm = Arc::clone(&self.backup_manager);
                 let cwd_for_op = cwd.clone();
@@ -1137,8 +1145,12 @@ impl ServerRuntimeState {
                         BACKUPS_DISABLED_MESSAGE,
                     ));
                 }
-                let busy_guard = self.claim_target_session_busy(&target_sid)?;
                 let lookup = self.collect_backup_session_lookup(&cwd);
+                let busy_guard = if lookup.contains_key(&target_sid) {
+                    self.claim_target_session_busy(&target_sid)?
+                } else {
+                    None
+                };
                 let session_id = self.get_or_create_workspace_state_id(&cwd);
                 let bm = Arc::clone(&self.backup_manager);
                 let cwd_for_op = cwd.clone();
@@ -1195,8 +1207,12 @@ impl ServerRuntimeState {
                         BACKUPS_DISABLED_MESSAGE,
                     ));
                 }
-                let busy_guard = self.claim_target_session_busy(&target_sid)?;
                 let lookup = self.collect_backup_session_lookup(&cwd);
+                let busy_guard = if lookup.contains_key(&target_sid) {
+                    self.claim_target_session_busy(&target_sid)?
+                } else {
+                    None
+                };
                 let session_id = self.get_or_create_workspace_state_id(&cwd);
                 let bm = Arc::clone(&self.backup_manager);
                 let cwd_for_op = cwd.clone();

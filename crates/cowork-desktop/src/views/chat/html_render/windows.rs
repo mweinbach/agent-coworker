@@ -56,13 +56,15 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
     COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED,
     COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, CreateCoreWebView2EnvironmentWithOptions,
-    GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_4, ICoreWebView2_11,
-    ICoreWebView2_13, ICoreWebView2CompositionController, ICoreWebView2Controller,
-    ICoreWebView2Controller2, ICoreWebView2ControllerOptions3, ICoreWebView2Environment,
-    ICoreWebView2Environment3, ICoreWebView2Environment5, ICoreWebView2Environment10,
-    ICoreWebView2EnvironmentOptions, ICoreWebView2Settings3, ICoreWebView2Settings4,
-    ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2Settings8,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT,
+    CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
+    ICoreWebView2, ICoreWebView2_4, ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_22,
+    ICoreWebView2CompositionController, ICoreWebView2Controller, ICoreWebView2Controller2,
+    ICoreWebView2ControllerOptions3, ICoreWebView2Environment, ICoreWebView2Environment3,
+    ICoreWebView2Environment5, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
+    ICoreWebView2Settings8,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BrowserProcessExitedEventHandler,
@@ -1770,8 +1772,23 @@ fn install_webview_handlers(
     }));
     unsafe {
         let _ = webview.add_WebResourceRequested(&web_res, &mut token);
-        let _ =
-            webview.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+        // Use `ICoreWebView2_22` with `DOCUMENT` source kinds so requests from the opaque-origin
+        // sandboxed iframe (isolated out-of-process since WebView2 132) and dedicated workers
+        // also fire `WebResourceRequested`; fall back on older runtimes.
+        if webview
+            .cast::<ICoreWebView2_22>()
+            .and_then(|wv22| {
+                wv22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    w!("*"),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT,
+                )
+            })
+            .is_err()
+        {
+            let _ = webview
+                .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+        }
     }
 
     // 4. Main-frame navigation gate: only allow the pending wrapper URL (or about:blank).

@@ -24,8 +24,12 @@ static NSString *buildSsrfContentRules(void) {
     @"localhost\\.?[:/]",
     @"[^/]*\\.localhost\\.?$",
     @"[^/]*\\.localhost\\.?[:/]",
+    @"local\\.?$",
+    @"local\\.?[:/]",
     @"[^/]*\\.local\\.?$",
     @"[^/]*\\.local\\.?[:/]",
+    @"internal\\.?$",
+    @"internal\\.?[:/]",
     @"[^/]*\\.internal\\.?$",
     @"[^/]*\\.internal\\.?[:/]",
     @"0\\.",
@@ -250,7 +254,7 @@ static NSString *const kCaptureHookJS =
   });
 
   WKContentRuleListStore *store = [WKContentRuleListStore defaultStore];
-  [store compileContentRuleListForIdentifier:@"cowork-html-preview-ssrf-v3"
+  [store compileContentRuleListForIdentifier:@"cowork-html-preview-ssrf-v4"
                       encodedContentRuleList:buildSsrfContentRules()
                            completionHandler:^(WKContentRuleList *ruleList, NSError *error) {
                              __strong typeof(weakSelf) strong = weakSelf;

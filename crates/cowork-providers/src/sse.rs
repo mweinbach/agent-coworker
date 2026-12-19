@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -123,6 +124,69 @@ pub(crate) fn build_loopback_http_client() -> Result<reqwest::Client, ProviderTr
     let client = new_loopback_http_client()?;
     *cache = Some(client.clone());
     Ok(client)
+}
+
+/// Returns `true` when `url`'s host is strictly `127.0.0.1`, `::1`, or `localhost`
+/// (case-insensitively).
+pub(crate) fn is_strict_loopback_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+/// Validates a provider endpoint URL before sending credentials: trims whitespace, rejects control
+/// characters and embedded userinfo, requires `http(s)`, and allows cleartext `http` only for
+/// strictly loopback hosts (`127.0.0.1`, `::1`, or `localhost`).
+pub(crate) fn validate_provider_endpoint_url(raw: &str) -> Result<url::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Provider endpoint URL must not be empty".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Provider endpoint URL must not contain control characters".to_string());
+    }
+    let parsed =
+        url::Url::parse(trimmed).map_err(|err| format!("Invalid provider endpoint URL: {err}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Provider endpoint URL must not include embedded credentials".to_string());
+    }
+    match parsed.scheme() {
+        "https" if parsed.has_host() => Ok(parsed),
+        "http" if is_strict_loopback_url(&parsed) => Ok(parsed),
+        "http" => Err(
+            "Provider endpoint URL must use https:// (or http:// on localhost, 127.0.0.1, or ::1)"
+                .to_string(),
+        ),
+        _ => Err("Provider endpoint URL must use https:// or http://".to_string()),
+    }
+}
+
+/// Returns the shared loopback (`.no_proxy()`) HTTP client when `url` targets a strictly loopback
+/// host, otherwise clones `default_client`.
+pub(crate) fn client_for_endpoint(
+    url: &str,
+    default_client: &reqwest::Client,
+) -> Result<reqwest::Client, ProviderTransportError> {
+    if url::Url::parse(url.trim()).is_ok_and(|parsed| is_strict_loopback_url(&parsed)) {
+        build_loopback_http_client()
+    } else {
+        Ok(default_client.clone())
+    }
+}
+
+/// Returns the shared loopback (`.no_proxy()`) HTTP client when `url` targets a strictly loopback
+/// host, otherwise the shared pooled default HTTP client.
+pub(crate) fn build_http_client_for_url(
+    url: &str,
+) -> Result<reqwest::Client, ProviderTransportError> {
+    if url::Url::parse(url.trim()).is_ok_and(|parsed| is_strict_loopback_url(&parsed)) {
+        build_loopback_http_client()
+    } else {
+        build_http_client()
+    }
 }
 
 /// Sends `request` and waits for the response headers, failing with a timeout error when they do
@@ -977,5 +1041,138 @@ mod tests {
         let err = read_body_limited(resp, 5).await.unwrap_err();
         server.abort();
         assert!(err.contains("5-byte limit"), "{err}");
+    }
+
+    #[test]
+    fn provider_endpoint_url_validation_allows_https_and_strict_loopback_only() {
+        for loopback in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:8080/v1",
+            "https://127.0.0.1:8443/v1",
+            "http://[::1]:8080/v1",
+            "http://localhost:1234",
+            "http://LOCALHOST/v1/messages",
+            "HTTP://LocalHost:8080/v1",
+        ] {
+            let parsed = url::Url::parse(loopback).unwrap();
+            assert!(is_strict_loopback_url(&parsed), "{loopback}");
+            assert!(
+                validate_provider_endpoint_url(loopback).is_ok(),
+                "{loopback}"
+            );
+        }
+
+        for remote_https in [
+            "https://api.openai.com/v1/responses",
+            "  https://api.anthropic.com/v1/messages  ",
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+        ] {
+            let parsed = validate_provider_endpoint_url(remote_https).unwrap();
+            assert!(!is_strict_loopback_url(&parsed), "{remote_https}");
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "not-a-url",
+            "http://api.example.com/v1",
+            "http://10.0.0.1:8080/v1",
+            "http://127.0.0.2:8080/v1",
+            "http://0.0.0.0:8080/v1",
+            "http://[::ffff:127.0.0.1]:8080/v1",
+            "http://localhost.evil.example/v1",
+            "http://sub.localhost/v1",
+            "http://localhost./v1",
+            "http://user@127.0.0.1:8080/v1",
+            "http://user:supersecret@127.0.0.1:8080/v1",
+            "http://:supersecret@127.0.0.1:8080/v1",
+            "https://user:supersecret@api.openai.com/v1",
+            "http://127.0.0.1@evil.example/v1",
+            "ftp://127.0.0.1/v1",
+            "file:///etc/passwd",
+            "ws://127.0.0.1:8080/v1",
+            "http://loc\talhost:8080/v1",
+        ] {
+            let Err(err) = validate_provider_endpoint_url(invalid) else {
+                panic!("expected rejection for {invalid:?}");
+            };
+            assert!(
+                !err.contains("supersecret"),
+                "validation error leaked embedded password: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn client_for_endpoint_bypasses_default_proxy_only_for_strict_loopback() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let target_url =
+            spawn_fixed_response_server(200, Some("text/plain"), "direct".into()).await;
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&proxy_hits);
+        let proxy_server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = proxy_listener.accept().await {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nvia-proxy",
+                    )
+                    .await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let proxied_default = reqwest::Client::builder()
+            .use_rustls_tls()
+            .proxy(reqwest::Proxy::all(format!("http://{proxy_addr}")).unwrap())
+            .build()
+            .unwrap();
+
+        let loopback_client = client_for_endpoint(&target_url, &proxied_default).unwrap();
+        let direct_body = loopback_client
+            .post(&target_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(direct_body, "direct");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+        let remote_client =
+            client_for_endpoint("http://example.invalid/", &proxied_default).unwrap();
+        let proxied_body = remote_client
+            .get("http://example.invalid/")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(proxied_body, "via-proxy");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        let built_loopback = build_http_client_for_url(&target_url).unwrap();
+        assert_eq!(
+            built_loopback
+                .post(&target_url)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert!(build_http_client_for_url("https://api.example.com/v1").is_ok());
+
+        proxy_server.abort();
     }
 }

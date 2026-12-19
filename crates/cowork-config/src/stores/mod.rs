@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -10,11 +10,39 @@ pub mod model_preferences;
 /// Maximum byte size accepted when reading a JSON store or discovery cache file (16 MiB).
 const MAX_STORE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
+fn is_symlink_or_reparse_point(meta: &Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn restore_blocking_mode(file: &fs::File) {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid open descriptor owned by `file` for the duration of these calls.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 && flags & libc::O_NONBLOCK != 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+}
+
 /// Reads a UTF-8 store file without following a final-component symbolic link (or Windows reparse
 /// point), rejecting non-regular files and files larger than `max_bytes`.
 fn read_store_file_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
     let lmeta = fs::symlink_metadata(path)?;
-    if lmeta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&lmeta) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Store path must not be a symbolic link.",
@@ -35,19 +63,51 @@ fn read_store_file_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
 
     let mut opts = OpenOptions::new();
     opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = opts.open(path)?;
+    let open_res = opts.open(path);
+    #[cfg(unix)]
+    let file = open_res.map_err(|err| match err.raw_os_error() {
+        Some(code) if code == libc::ELOOP || code == libc::EMLINK => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Store path must not be a symbolic link.",
+        ),
+        _ => err,
+    })?;
+    #[cfg(not(unix))]
+    let file = open_res?;
     let fmeta = file.metadata()?;
-    if fmeta.file_type().is_symlink() || !fmeta.is_file() {
+    if is_symlink_or_reparse_point(&fmeta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Store path must not be a symbolic link.",
+        ));
+    }
+    if !fmeta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Store path is not a regular file.",
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (fmeta.dev(), fmeta.ino()) != (lmeta.dev(), lmeta.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Store path changed while opening.",
+            ));
+        }
+        restore_blocking_mode(&file);
     }
     if fmeta.len() > max_bytes {
         return Err(io::Error::new(
@@ -67,6 +127,15 @@ fn read_store_file_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
         ));
     }
     String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Reads a UTF-8 regular file without following a final-component symbolic link (or Windows
+/// reparse point), rejecting non-regular files and files larger than `max_bytes`.
+pub(crate) fn read_regular_file_to_string_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<String> {
+    read_store_file_bounded(path, max_bytes)
 }
 
 fn read_store_file_to_string(path: &Path) -> io::Result<String> {
@@ -150,6 +219,26 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_store_file_bounded_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("store.fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path passed to `mkfifo`.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = read_store_file_bounded(&fifo, 64).map_err(|e| e.kind());
+            let _ = tx.send(res);
+        });
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("FIFO must be rejected without blocking");
+        assert_eq!(res, Err(io::ErrorKind::InvalidInput));
     }
 
     #[tokio::test]

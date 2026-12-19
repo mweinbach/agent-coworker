@@ -50,6 +50,7 @@ fn close_dialog(s: &mut AppState) {
     s.settings_ui.manage_models_workspace_id = None;
     s.settings_ui.manage_models_for = None;
     s.settings_ui.manage_models_context_menu = None;
+    s.settings_ui.models_search_edit = rune::TextEdit::new("");
     s.settings_ui.custom_model_id_edit = rune::TextEdit::new("");
     s.settings_ui.custom_model_name_edit = rune::TextEdit::new("");
 }
@@ -598,10 +599,12 @@ mod tests {
         s.settings_ui.manage_models_provider_id = Some("openai".into());
         s.settings_ui.manage_models_workspace_id = Some("ws-1".into());
         s.settings_ui.manage_models_for = Some("openai".into());
+        s.settings_ui.models_search_edit = rune::TextEdit::new("gpt");
         s.settings_ui.custom_model_id_edit = rune::TextEdit::new("gpt-custom");
         s.settings_ui.custom_model_name_edit = rune::TextEdit::new("Custom");
 
         assert!(ensure_pinned_target(&mut s, "ws-1", "openai"));
+        assert_eq!(s.settings_ui.models_search_edit.text, "gpt");
         assert_eq!(s.settings_ui.custom_model_id_edit.text, "gpt-custom");
 
         // Switching active workspace rejects the pinned target and clears dialog state.
@@ -611,6 +614,7 @@ mod tests {
         assert_eq!(s.settings_ui.manage_models_workspace_id, None);
         assert_eq!(s.settings_ui.manage_models_for, None);
         assert!(s.settings_ui.manage_models_context_menu.is_none());
+        assert!(s.settings_ui.models_search_edit.text.is_empty());
         assert!(s.settings_ui.custom_model_id_edit.text.is_empty());
         assert!(s.settings_ui.custom_model_name_edit.text.is_empty());
     }

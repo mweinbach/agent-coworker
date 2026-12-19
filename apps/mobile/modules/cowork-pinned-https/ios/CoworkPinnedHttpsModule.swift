@@ -57,7 +57,16 @@ public final class CoworkPinnedHttpsModule: Module {
       let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
       defer { session.finishTasksAndInvalidate() }
 
-      let (data, response) = try await session.data(for: urlRequest)
+      let result: (Data, URLResponse)
+      do {
+        result = try await session.data(for: urlRequest)
+      } catch {
+        if delegate.pinMismatchDetected {
+          throw PinnedHttpsCertificateMismatchException()
+        }
+        throw error
+      }
+      let (data, response) = result
       guard let httpResponse = response as? HTTPURLResponse else {
         throw InvalidPinnedHttpsResponseException()
       }
@@ -118,6 +127,20 @@ public final class CoworkPinnedHttpsModule: Module {
 private class PinnedHttpsSessionDelegate: NSObject, URLSessionTaskDelegate {
   private let certSha256: String
   private let spkiSha256: String
+  private let lock = NSLock()
+  private var _pinMismatchDetected = false
+
+  fileprivate var pinMismatchDetected: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return _pinMismatchDetected
+  }
+
+  private func markPinMismatchDetected() {
+    lock.lock()
+    _pinMismatchDetected = true
+    lock.unlock()
+  }
 
   init(certSha256: String, spkiSha256: String) {
     self.certSha256 = certSha256.lowercased()
@@ -140,12 +163,16 @@ private class PinnedHttpsSessionDelegate: NSObject, URLSessionTaskDelegate {
     didReceive challenge: URLAuthenticationChallenge,
     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
   ) {
+    guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
+      completionHandler(.performDefaultHandling, nil)
+      return
+    }
     guard
-      challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
       let trust = challenge.protectionSpace.serverTrust,
       let certificate = SecTrustGetCertificateAtIndex(trust, 0)
     else {
-      completionHandler(.performDefaultHandling, nil)
+      markPinMismatchDetected()
+      completionHandler(.cancelAuthenticationChallenge, nil)
       return
     }
 
@@ -156,6 +183,7 @@ private class PinnedHttpsSessionDelegate: NSObject, URLSessionTaskDelegate {
     if certHash == certSha256 || keyHash == spkiSha256 {
       completionHandler(.useCredential, URLCredential(trust: trust))
     } else {
+      markPinMismatchDetected()
       completionHandler(.cancelAuthenticationChallenge, nil)
     }
   }
@@ -217,7 +245,9 @@ private final class PinnedHttpsStreamDelegate: PinnedHttpsSessionDelegate, URLSe
       sendTerminalEvent([
         "streamId": streamId,
         "type": "error",
-        "message": error.localizedDescription,
+        "message": pinMismatchDetected
+          ? pinnedHttpsCertificateMismatchMessage
+          : error.localizedDescription,
       ])
     } else {
       flushUtf8Data()
@@ -420,6 +450,14 @@ private func subjectPublicKeyInfo(fromCertificateDer certificateDer: Data) -> Da
   }
 
   return certificateDer.subdata(in: subjectPublicKeyInfo.fullRange)
+}
+
+private let pinnedHttpsCertificateMismatchMessage = "Pinned HTTPS certificate mismatch."
+
+private final class PinnedHttpsCertificateMismatchException: Exception {
+  override var reason: String {
+    pinnedHttpsCertificateMismatchMessage
+  }
 }
 
 private final class InvalidPinnedHttpsUrlException: GenericException<String> {

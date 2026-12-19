@@ -264,7 +264,11 @@ pub fn encode_col_name(mut col_0based: usize) -> String {
 }
 
 pub fn encode_cell_address(coords: CellCoords) -> String {
-    format!("{}{}", encode_col_name(coords.col), coords.row + 1)
+    format!(
+        "{}{}",
+        encode_col_name(coords.col),
+        coords.row.saturating_add(1)
+    )
 }
 
 pub fn parse_cell_range(range_ref: &str) -> Option<CellRangeCoords> {
@@ -1404,16 +1408,26 @@ fn parse_worksheet_xml(
                     "row" => {
                         next_col_0based = 0;
                         for attr in e.attributes().flatten() {
-                            if local_tag_name(attr.key.as_ref()) == "r"
-                                && let Ok(r1) = unescape_xml_str(&attr.value).parse::<usize>()
-                                && r1 >= 1
-                            {
-                                cur_row_0based = r1 - 1;
+                            if local_tag_name(attr.key.as_ref()) == "r" {
+                                match unescape_xml_str(&attr.value).parse::<usize>() {
+                                    Ok(r1) if (1..=MAX_SPREADSHEET_ROWS).contains(&r1) => {
+                                        cur_row_0based = r1 - 1;
+                                    }
+                                    _ => {
+                                        // Mark the row out of range so cells without explicit
+                                        // coordinates are skipped instead of aliasing another row
+                                        // or overflowing row indices.
+                                        cur_row_0based = MAX_SPREADSHEET_ROWS;
+                                    }
+                                }
                             }
                         }
                     }
                     "c" => {
-                        in_cell = true;
+                        in_cell = false;
+                        in_v = false;
+                        in_f = false;
+                        in_is_t = false;
                         cur_type.clear();
                         cur_style_idx = None;
                         val_buf.clear();
@@ -1438,9 +1452,12 @@ fn parse_worksheet_xml(
                             row: cur_row_0based,
                             col: next_col_0based,
                         });
-                        next_col_0based = coords.col + 1;
-                        cur_coords = coords;
-                        cur_addr = encode_cell_address(coords);
+                        next_col_0based = coords.col.saturating_add(1);
+                        if coords.row < MAX_SPREADSHEET_ROWS && coords.col < MAX_SPREADSHEET_COLS {
+                            in_cell = true;
+                            cur_coords = coords;
+                            cur_addr = encode_cell_address(coords);
+                        }
                     }
                     "v" if in_cell => {
                         in_v = true;
@@ -1510,31 +1527,33 @@ fn parse_worksheet_xml(
                             row: cur_row_0based,
                             col: next_col_0based,
                         });
-                        next_col_0based = coords.col + 1;
-                        let style = style_idx
-                            .and_then(|idx| styles.map(|st| st.style_for_xf(idx).0))
-                            .flatten();
-                        if style.is_some() {
-                            if let Some(cap) = cell_cap
-                                && cells.len() + 1 > cap
-                            {
-                                return Err(format!(
-                                    "XLSX package exceeds the {MAX_XLSX_CELLS}-cell parsing limit."
-                                ));
-                            }
-                            cells.insert(
-                                coords,
-                                ParsedXlsxCell {
+                        next_col_0based = coords.col.saturating_add(1);
+                        if coords.row < MAX_SPREADSHEET_ROWS && coords.col < MAX_SPREADSHEET_COLS {
+                            let style = style_idx
+                                .and_then(|idx| styles.map(|st| st.style_for_xf(idx).0))
+                                .flatten();
+                            if style.is_some() {
+                                if let Some(cap) = cell_cap
+                                    && cells.len() + 1 > cap
+                                {
+                                    return Err(format!(
+                                        "XLSX package exceeds the {MAX_XLSX_CELLS}-cell parsing limit."
+                                    ));
+                                }
+                                cells.insert(
                                     coords,
-                                    address: encode_cell_address(coords),
-                                    cell_type: None,
-                                    raw_value: None,
-                                    display_value: String::new(),
-                                    formula: None,
-                                    style,
-                                    is_date: false,
-                                },
-                            );
+                                    ParsedXlsxCell {
+                                        coords,
+                                        address: encode_cell_address(coords),
+                                        cell_type: None,
+                                        raw_value: None,
+                                        display_value: String::new(),
+                                        formula: None,
+                                        style,
+                                        is_date: false,
+                                    },
+                                );
+                            }
                         }
                     }
                     "mergeCell" => {
@@ -1602,7 +1621,7 @@ fn parse_worksheet_xml(
                     "f" => in_f = false,
                     "t" => in_is_t = false,
                     "rPh" if phonetic_depth > 0 => phonetic_depth -= 1,
-                    "row" => cur_row_0based += 1,
+                    "row" => cur_row_0based = cur_row_0based.saturating_add(1),
                     "c" if in_cell => {
                         in_cell = false;
                         in_v = false;
@@ -2248,7 +2267,10 @@ mod tests {
     use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
 
-    use super::{parse_shared_strings, parse_worksheet_xml, parse_xlsx_workbook, read_ooxml_color};
+    use super::{
+        CellCoords, encode_cell_address, parse_shared_strings, parse_worksheet_xml,
+        parse_xlsx_workbook, read_ooxml_color,
+    };
 
     fn build_xlsx(entries: &[(&str, &str)]) -> Vec<u8> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -2359,5 +2381,30 @@ mod tests {
         assert_eq!(wb.sheets.len(), 1);
         assert_eq!(wb.sheets[0].tables.len(), 1);
         assert_eq!(wb.sheets[0].charts.len(), 1);
+    }
+
+    #[test]
+    fn out_of_range_row_indices_never_overflow_or_panic() {
+        let xml = concat!(
+            r#"<worksheet><sheetData>"#,
+            r#"<row r="1"><c r="A1"><v>1</v></c></row>"#,
+            r#"<row r="18446744073709551615"><c><v>2</v></c><c s="0"/></row>"#,
+            r#"<row><c><v>3</v></c></row>"#,
+            r#"<row r="1048576"><c><v>4</v></c></row>"#,
+            r#"<row><c><v>5</v></c></row>"#,
+            r#"<row r="2"><c><v>6</v></c></row>"#,
+            r#"</sheetData></worksheet>"#,
+        );
+        let mut used = 0usize;
+        let parsed = parse_worksheet_xml(xml, &[], None, false, None, &mut used, 1024).unwrap();
+        let addresses: Vec<&str> = parsed.cells.values().map(|c| c.address.as_str()).collect();
+        assert_eq!(addresses, vec!["A1", "A2", "A1048576"]);
+        assert_eq!(
+            encode_cell_address(CellCoords {
+                row: usize::MAX,
+                col: 0,
+            }),
+            format!("A{}", usize::MAX)
+        );
     }
 }

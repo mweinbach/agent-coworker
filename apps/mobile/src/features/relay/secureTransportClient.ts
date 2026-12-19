@@ -682,6 +682,9 @@ export class SecureTransportClient {
           }
         },
         onMessage: (text) => {
+          if (this.eventAbortController !== controller) {
+            return;
+          }
           for (const listener of this.plaintextListeners) {
             listener(text);
           }
@@ -1312,6 +1315,9 @@ function createSseParser(
         bufferedBytes = Math.max(0, bufferedBytes - (partBytes + 2));
         eventStart = delimiterIndex + 2;
         dispatch(part);
+        if (failed) {
+          return false;
+        }
         delimiterIndex = buffer.indexOf("\n\n", eventStart);
       }
 

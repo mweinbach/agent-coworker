@@ -929,9 +929,31 @@ fn track_registered_deny_lineage(
     }
 }
 
+/// Whether `path` names a SQLite database or sidecar file (such as those denied by
+/// `SofficeRunner`) that must not be materialized as an empty placeholder directory when absent.
+#[cfg(any(windows, test))]
+fn is_likely_file_deny_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    [
+        ".db",
+        ".db-wal",
+        ".db-shm",
+        ".sqlite",
+        ".sqlite-wal",
+        ".sqlite-shm",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+}
+
 /// Creates each missing component of a credential deny directory and tracks only the components
-/// created by Cowork. Components that appear concurrently are left untouched; cleanup uses
-/// `remove_dir`, so a placeholder that received real credential material is never deleted.
+/// created by Cowork. Components that appear concurrently are left untouched; missing paths that
+/// look like individual SQLite files are skipped so we never create directories where a file will
+/// later live; cleanup uses `remove_dir`, so a placeholder that received real credential material
+/// is never deleted.
 #[cfg(any(windows, test))]
 fn materialize_missing_deny_dir(
     path: &Path,
@@ -957,6 +979,10 @@ fn materialize_missing_deny_dir(
                 path.to_string_lossy()
             ));
         }
+    }
+
+    if is_likely_file_deny_path(path) {
+        return Ok(());
     }
 
     let mut missing = vec![path.to_path_buf()];
@@ -2457,5 +2483,97 @@ mod tests {
             "~/.cowork/config must not be granted read-only in Windows MXC: {:?}",
             spec.readonly_paths
         );
+    }
+
+    #[test]
+    fn prepare_mxc_filesystem_paths_skips_missing_sqlite_file_denies_but_keeps_existing() {
+        for file_like in [
+            "sessions.db",
+            "sessions.db-wal",
+            "sessions.db-shm",
+            "memory.sqlite",
+            "memory.sqlite-wal",
+            "memory.sqlite-shm",
+            r"C:\Users\Alice\.cowork\SESSIONS.DB",
+            r"C:\Users\Alice\.cowork\Memory.SQLite-WAL",
+        ] {
+            assert!(
+                is_likely_file_deny_path(Path::new(file_like)),
+                "{file_like} should be treated as a file deny path"
+            );
+        }
+        for dir_like in [
+            "auth",
+            "config",
+            "mobile-pairing",
+            ".ssh",
+            ".cowork",
+            "db",
+            "sqlite",
+            "sessions.db.bak",
+            "",
+        ] {
+            assert!(
+                !is_likely_file_deny_path(Path::new(dir_like)),
+                "{dir_like} should not be treated as a file deny path"
+            );
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cowork_dir = tmp.path().join(".cowork");
+        std::fs::create_dir_all(&cowork_dir).unwrap();
+
+        let existing_db = cowork_dir.join("sessions.db");
+        std::fs::write(&existing_db, b"sqlite-bytes").unwrap();
+        let missing_files: Vec<PathBuf> = [
+            "sessions.db-wal",
+            "sessions.db-shm",
+            "memory.sqlite",
+            "memory.sqlite-wal",
+            "memory.sqlite-shm",
+        ]
+        .into_iter()
+        .map(|name| cowork_dir.join(name))
+        .collect();
+        let missing_under_absent_parent = tmp.path().join("absent").join("sessions.db");
+
+        let mut denied_paths = vec![existing_db.to_string_lossy().into_owned()];
+        denied_paths.extend(
+            missing_files
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned()),
+        );
+        denied_paths.push(missing_under_absent_parent.to_string_lossy().into_owned());
+
+        let spec = WindowsMxcRequestSpec {
+            command_line: "soffice.exe".to_owned(),
+            working_directory: tmp.path().to_string_lossy().into_owned(),
+            readwrite_paths: Vec::new(),
+            readonly_paths: Vec::new(),
+            protected_readonly_paths: Vec::new(),
+            denied_paths,
+            allow_network: false,
+            environment: Vec::new(),
+        };
+
+        let prepared = prepare_mxc_filesystem_paths(&spec).expect("prepare succeeds");
+        assert_eq!(
+            prepared.denied_paths,
+            vec![existing_db.to_string_lossy().into_owned()],
+            "only the existing SQLite file should be forwarded to MXC denied_paths"
+        );
+        assert!(prepared.placeholders.created.is_empty());
+        assert!(existing_db.is_file());
+        for missing in &missing_files {
+            assert!(
+                !missing.exists(),
+                "must not materialize placeholder directory at {}",
+                missing.display()
+            );
+        }
+        assert!(!tmp.path().join("absent").exists());
+
+        drop(prepared);
+        assert_eq!(std::fs::read(&existing_db).unwrap(), b"sqlite-bytes");
     }
 }

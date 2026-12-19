@@ -673,7 +673,7 @@ fn clean_env(env: &HashMap<String, String>, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn is_strict_loopback_url(parsed: &Url) -> bool {
+pub(crate) fn is_strict_loopback_url(parsed: &Url) -> bool {
     match parsed.host() {
         Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
@@ -1592,19 +1592,41 @@ enum TelemetryCommand {
     Flush(oneshot::Sender<()>),
 }
 
-fn build_telemetry_http_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+fn build_telemetry_http_client(no_proxy: bool) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
         .timeout(TELEMETRY_HTTP_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+        .redirect(reqwest::redirect::Policy::none());
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}
+
+fn is_strict_loopback_endpoint(endpoint: &str) -> bool {
+    Url::parse(endpoint).is_ok_and(|parsed| is_strict_loopback_url(&parsed))
+}
+
+fn select_telemetry_client<'a>(
+    endpoint: &str,
+    default_client: &'a reqwest::Client,
+    loopback_client: &'a reqwest::Client,
+) -> &'a reqwest::Client {
+    if is_strict_loopback_endpoint(endpoint) {
+        loopback_client
+    } else {
+        default_client
+    }
 }
 
 /// Starts the non-blocking export worker and returns its queue.
 fn spawn_telemetry_worker() -> mpsc::Sender<TelemetryCommand> {
     let (tx, mut rx) = mpsc::channel::<TelemetryCommand>(TELEMETRY_QUEUE_CAPACITY);
-    let client = match build_telemetry_http_client() {
-        Ok(client) => client,
-        Err(err) => {
+    let (default_client, loopback_client) = match (
+        build_telemetry_http_client(false),
+        build_telemetry_http_client(true),
+    ) {
+        (Ok(default_client), Ok(loopback_client)) => (default_client, loopback_client),
+        (Err(err), _) | (_, Err(err)) => {
             tracing::warn!(
                 error = %err,
                 "failed to build telemetry HTTP client; disabling telemetry export worker"
@@ -1621,7 +1643,7 @@ fn spawn_telemetry_worker() -> mpsc::Sender<TelemetryCommand> {
                     auth,
                     body,
                 } => {
-                    let _ = client
+                    let _ = select_telemetry_client(&endpoint, &default_client, &loopback_client)
                         .post(&endpoint)
                         .header("authorization", auth)
                         .header("content-type", "application/json")
@@ -1634,7 +1656,7 @@ fn spawn_telemetry_worker() -> mpsc::Sender<TelemetryCommand> {
                     auth,
                     envelope,
                 } => {
-                    let _ = client
+                    let _ = select_telemetry_client(&endpoint, &default_client, &loopback_client)
                         .post(&endpoint)
                         .header("x-sentry-auth", auth)
                         .header("content-type", "application/x-sentry-envelope")
@@ -1643,7 +1665,7 @@ fn spawn_telemetry_worker() -> mpsc::Sender<TelemetryCommand> {
                         .await;
                 }
                 TelemetryCommand::PostHog { endpoint, body } => {
-                    let _ = client
+                    let _ = select_telemetry_client(&endpoint, &default_client, &loopback_client)
                         .post(&endpoint)
                         .header("content-type", "application/json")
                         .json(&body)
@@ -2543,7 +2565,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = build_telemetry_http_client().expect("build telemetry client");
+        let client = build_telemetry_http_client(true).expect("build telemetry client");
         let resp = client
             .post(format!("http://{addr}/ingest"))
             .header("authorization", "Basic secret")
@@ -2651,5 +2673,30 @@ mod tests {
         assert!(resolved.langfuse.is_none());
         assert!(resolved.sentry.is_none());
         assert!(resolved.posthog.is_none());
+    }
+
+    #[test]
+    fn telemetry_loopback_client_selection_and_builders() {
+        assert!(build_telemetry_http_client(false).is_ok());
+        assert!(build_telemetry_http_client(true).is_ok());
+        for loopback in [
+            "http://127.0.0.1:8080/api/public/otel/v1/traces",
+            "https://127.0.0.1:8443/capture/",
+            "http://localhost:3000/ingest",
+            "http://LOCALHOST:3000/ingest",
+            "http://[::1]:9000/api/1/envelope/",
+        ] {
+            assert!(is_strict_loopback_endpoint(loopback), "{loopback}");
+        }
+        for remote in [
+            "https://cloud.langfuse.com/api/public/otel/v1/traces",
+            "https://us.i.posthog.com/capture/",
+            "http://127.0.0.2:8080/ingest",
+            "http://[::ffff:127.0.0.1]:8080/ingest",
+            "http://localhost.evil.example/ingest",
+            "not-a-url",
+        ] {
+            assert!(!is_strict_loopback_endpoint(remote), "{remote}");
+        }
     }
 }

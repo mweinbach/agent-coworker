@@ -1589,7 +1589,9 @@ impl ServerRuntimeState {
         if let Some(existing) = self.interaction_managers.get(thread_id) {
             let im = Arc::clone(existing.value());
             drop(existing);
-            if !im.matches_approval_policy(yolo, require_file_change_approval) {
+            if !self.active_turns.contains_key(thread_id)
+                && !im.matches_approval_policy(yolo, require_file_change_approval)
+            {
                 im.set_approval_policy(yolo, require_file_change_approval);
             }
             return Some(im);
@@ -1609,7 +1611,9 @@ impl ServerRuntimeState {
                 .or_insert(created)
                 .value(),
         );
-        if !im.matches_approval_policy(yolo, require_file_change_approval) {
+        if !self.active_turns.contains_key(thread_id)
+            && !im.matches_approval_policy(yolo, require_file_change_approval)
+        {
             im.set_approval_policy(yolo, require_file_change_approval);
         }
         Some(im)

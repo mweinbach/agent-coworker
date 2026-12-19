@@ -1607,7 +1607,7 @@ impl NativeWorkerContext {
                                     upload_token: Some(token),
                                 });
                             }
-                            let mut file = {
+                            let file = {
                                 let mut reg =
                                     uploads.lock().unwrap_or_else(|e| e.into_inner());
                                 reg.consume_and_open(&token, &path).map_err(|err| {
@@ -1615,9 +1615,16 @@ impl NativeWorkerContext {
                                 })?
                             };
                             let mut bytes = Vec::new();
-                            file.read_to_end(&mut bytes).map_err(|err| {
-                                format!("Unable to read \"{filename_for_task}\": {err}")
-                            })?;
+                            file.take(MAX_COMPOSER_INLINE_BYTES + 1)
+                                .read_to_end(&mut bytes)
+                                .map_err(|err| {
+                                    format!("Unable to read \"{filename_for_task}\": {err}")
+                                })?;
+                            if bytes.len() as u64 > MAX_COMPOSER_INLINE_BYTES {
+                                return Err(format!(
+                                    "\"{filename_for_task}\" changed size while reading and exceeds the 10 MB inline limit. Please attach it again."
+                                ));
+                            }
                             let content_base64 =
                                 base64::engine::general_purpose::STANDARD.encode(&bytes);
                             let (data_url, width, height) = if mime_for_task.starts_with("image/") {

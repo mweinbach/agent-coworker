@@ -256,22 +256,17 @@ async fn hanging_git_times_out_and_its_process_group_is_killed() {
     let bin = r.root.join("fake-bin");
     fs::create_dir_all(&bin).unwrap();
     let pid_file = r.root.join("sleep.pid");
-    write_script(
-        &bin.join("git"),
-        "#!/bin/sh\nsleep 30 &\necho $! > \"$FAKE_GIT_PID_FILE\"\nwait\n",
+    let script = format!(
+        "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
+        pid_file.display()
     );
+    write_script(&bin.join("git"), &script);
     let path = format!(
         "{}:{}",
         bin.display(),
         std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned())
     );
-    let env = HashMap::from([
-        ("PATH".to_owned(), path),
-        (
-            "FAKE_GIT_PID_FILE".to_owned(),
-            pid_file.to_string_lossy().into_owned(),
-        ),
-    ]);
+    let env = HashMap::from([("PATH".to_owned(), path)]);
     let svc = WorktreeService::with_cowork_home(r.cowork_home.clone(), env)
         .with_git_timeout(Duration::from_millis(500));
 

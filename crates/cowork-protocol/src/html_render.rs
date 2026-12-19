@@ -712,39 +712,126 @@ fn decode_basic_entities(s: &str) -> String {
     out
 }
 
-fn scan_css_for_vh(css: &str) -> Option<String> {
+/// Consumes the body of a CSS backslash escape starting immediately after `\`, optionally pushing
+/// the decoded character to `out`, and returns the byte index after the escape.
+fn consume_css_escape(css: &str, mut i: usize, out: Option<&mut String>) -> usize {
+    let bytes = css.as_bytes();
+    if i >= bytes.len() {
+        return bytes.len();
+    }
+    if bytes[i].is_ascii_hexdigit() {
+        let hex_start = i;
+        let hex_end = (i + 6).min(bytes.len());
+        while i < hex_end && bytes[i].is_ascii_hexdigit() {
+            i += 1;
+        }
+        let code = u32::from_str_radix(&css[hex_start..i], 16).unwrap_or(0);
+        if bytes[i..].starts_with(b"\r\n") {
+            i += 2;
+        } else if matches!(bytes.get(i), Some(b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')) {
+            i += 1;
+        }
+        if let Some(buf) = out {
+            let ch = char::from_u32(code)
+                .filter(|&c| c != '\0')
+                .unwrap_or(char::REPLACEMENT_CHARACTER);
+            buf.push(ch);
+        }
+        return i;
+    }
+    if bytes[i..].starts_with(b"\r\n") {
+        return i + 2;
+    }
+    if matches!(bytes[i], b'\n' | b'\r' | b'\x0C') {
+        return i + 1;
+    }
+    let ch = css[i..].chars().next().unwrap();
+    if let Some(buf) = out {
+        buf.push(ch);
+    }
+    i + ch.len_utf8()
+}
+
+/// Decodes CSS backslash escapes (`\<1-6 hex digits>` with optional single trailing whitespace,
+/// escaped newlines, and `\<char>`) into UTF-8 characters.
+fn decode_css_escapes(css: &str) -> String {
+    if !css.contains('\\') {
+        return css.to_owned();
+    }
+    let mut out = String::with_capacity(css.len());
     let bytes = css.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = consume_css_escape(css, i + 1, Some(&mut out));
+            continue;
+        }
+        let ch = css[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn scan_css_segment_for_vh(seg: &str) -> Option<String> {
+    let decoded;
+    let text = if seg.contains('\\') {
+        decoded = decode_css_escapes(seg);
+        decoded.as_str()
+    } else {
+        seg
+    };
+    for i in 0..text.len() {
+        if let Some((found, _)) = match_vh_dimension(text, i, false) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn scan_css_for_vh(css: &str) -> Option<String> {
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i < bytes.len() {
         if bytes[i..].starts_with(b"/*") {
+            if let Some(found) = scan_css_segment_for_vh(&css[seg_start..i]) {
+                return Some(found);
+            }
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
             }
             i = (i + 2).min(bytes.len());
+            seg_start = i;
             continue;
         }
         if bytes[i] == b'"' || bytes[i] == b'\'' {
+            if let Some(found) = scan_css_segment_for_vh(&css[seg_start..i]) {
+                return Some(found);
+            }
             i = skip_quoted(bytes, i).0;
+            seg_start = i;
             continue;
         }
         if bytes[i] == b'\\' {
-            i = (i + 2).min(bytes.len());
+            i = consume_css_escape(css, i + 1, None);
             continue;
         }
         if i + 4 <= bytes.len()
             && bytes[i..i + 4].eq_ignore_ascii_case(b"url(")
             && (i == 0 || !is_ident_char(bytes[i - 1]))
         {
+            if let Some(found) = scan_css_segment_for_vh(&css[seg_start..i]) {
+                return Some(found);
+            }
             i = skip_url_call(bytes, i + 4);
+            seg_start = i;
             continue;
-        }
-        if let Some((found, _)) = match_vh_dimension(css, i, false) {
-            return Some(found);
         }
         i += 1;
     }
-    None
+    scan_css_segment_for_vh(&css[seg_start..])
 }
 
 fn scan_script_for_vh(js: &str) -> Option<String> {
@@ -1254,5 +1341,65 @@ mod tests {
             find_viewport_height_unit("<script>const s = \"\\</script>"),
             None
         );
+    }
+
+    #[test]
+    fn rejects_css_escaped_viewport_height_units_and_handles_utf8() {
+        assert_eq!(
+            find_viewport_height_unit(r"<style>body { height: 100\76 h; }</style>").as_deref(),
+            Some("100vh")
+        );
+        assert_eq!(
+            find_viewport_height_unit(r#"<div style="min-height: 100\76 h"></div>"#).as_deref(),
+            Some("100vh")
+        );
+        assert_eq!(
+            find_viewport_height_unit(r#"<div style="min-height: 100&#x5c;76 h"></div>"#)
+                .as_deref(),
+            Some("100vh")
+        );
+        assert_eq!(
+            find_viewport_height_unit("<style>body { height: 100\\76\r\nh; }</style>").as_deref(),
+            Some("100vh")
+        );
+        assert_eq!(
+            find_viewport_height_unit(r"<style>body { height: 100\000076h; }</style>").as_deref(),
+            Some("100vh")
+        );
+        assert_eq!(
+            find_viewport_height_unit(r"<style>body { height: 100\vh; }</style>").as_deref(),
+            Some("100vh")
+        );
+        assert_eq!(
+            find_viewport_height_unit("<style>.\\\"x { height: 100\\76 h; }</style>").as_deref(),
+            Some("100vh")
+        );
+        assert_eq!(
+            find_viewport_height_unit(
+                "<style>/* 100\\76 h */ .café { content: \"100\\76 h\"; background: url(data:image/svg+xml,100\\76 h); }</style>"
+            ),
+            None
+        );
+        assert_eq!(
+            find_viewport_height_unit(
+                r"<style>body { height: 100\0 h; width: 100\d800 h; max-width: 100\110000 h; }</style>"
+            ),
+            None
+        );
+        assert_eq!(
+            find_viewport_height_unit("<style>body { height: 100/*x*/vh; }</style>"),
+            None
+        );
+        assert_eq!(
+            find_viewport_height_unit("<style>.café\\é { content: \"\\é\"; } \\</style>"),
+            None
+        );
+        assert_eq!(
+            decode_css_escapes(r"\0 \d800 \110000 "),
+            "\u{FFFD}\u{FFFD}\u{FFFD}"
+        );
+        assert_eq!(decode_css_escapes("a\\\nb\\\r\nc"), "abc");
+        assert_eq!(decode_css_escapes(r"100\76  h"), "100v h");
+        assert_eq!(decode_css_escapes("café\\é\\"), "caféé");
     }
 }

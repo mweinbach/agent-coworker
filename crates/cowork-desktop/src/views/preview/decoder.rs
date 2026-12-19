@@ -24,7 +24,7 @@ const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SHEET_XML_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ZIP_EXPANSION_RATIO: u64 = 100;
 const MIN_ZIP_RATIO_CHECK_BYTES: u64 = 64 * 1024;
-const MAX_SHEET_HEADER_SCAN_BYTES: usize = 64 * 1024;
+const SHEET_BUF_INITIAL_CAP: usize = 64 * 1024;
 const MAX_SHEET_BOUNDING_CELLS: u64 = 1_000_000;
 
 /// Decodes bounded bytes from an authorized spreadsheet file into [`SpreadsheetPreviewData`].
@@ -219,8 +219,8 @@ fn validate_spreadsheet_zip(ext: &str, bytes: &[u8]) -> Result<(), String> {
         }
         let remaining = MAX_ZIP_UNCOMPRESSED_BYTES - total_uncompressed;
         let read_cap = entry_limit.min(remaining);
-        let mut header_buf = if is_sheet_xml {
-            Vec::with_capacity((declared as usize).min(MAX_SHEET_HEADER_SCAN_BYTES))
+        let mut sheet_buf = if is_sheet_xml {
+            Vec::with_capacity((declared as usize).min(SHEET_BUF_INITIAL_CAP))
         } else {
             Vec::new()
         };
@@ -242,87 +242,273 @@ fn validate_spreadsheet_zip(ext: &str, bytes: &[u8]) -> Result<(), String> {
                         .to_string(),
                 );
             }
-            if is_sheet_xml && header_buf.len() < MAX_SHEET_HEADER_SCAN_BYTES {
-                let take_n = n.min(MAX_SHEET_HEADER_SCAN_BYTES - header_buf.len());
-                header_buf.extend_from_slice(&scratch[..take_n]);
+            if is_sheet_xml {
+                sheet_buf.extend_from_slice(&scratch[..n]);
             }
         }
         check_zip_ratio(compressed, actual)?;
         total_uncompressed = total_uncompressed.saturating_add(actual);
-        if is_sheet_xml
-            && let Some(dim_ref) = extract_dimension_ref(&header_buf)
-            && parse_dimension_cell_count(dim_ref)
-                .is_some_and(|cells| cells > MAX_SHEET_BOUNDING_CELLS)
-        {
-            return Err(
-                "Spreadsheet sheet dimensions exceed the inline preview limit. Open it in your default app instead."
-                    .to_string(),
-            );
+        if is_sheet_xml {
+            check_worksheet_xml_bounds(&sheet_buf)?;
         }
     }
     Ok(())
 }
 
-fn extract_dimension_ref(xml_prefix: &[u8]) -> Option<&str> {
-    let text = match std::str::from_utf8(xml_prefix) {
-        Ok(s) => s,
-        Err(err) => std::str::from_utf8(&xml_prefix[..err.valid_up_to()]).ok()?,
-    };
-    let mut rest = text;
-    while let Some(lt) = rest.find('<') {
-        let after_lt = &rest[lt + 1..];
-        if after_lt.starts_with("!--") {
-            let end = after_lt.find("-->")?;
-            rest = &after_lt[end + 3..];
-            continue;
-        }
-        let gt = after_lt.find('>')?;
-        let tag = after_lt[..gt].trim();
-        rest = &after_lt[gt + 1..];
-        if tag.starts_with('?') || tag.starts_with('!') || tag.starts_with('/') {
-            continue;
-        }
-        let name_end = tag
-            .find(|c: char| c.is_ascii_whitespace() || c == '/')
-            .unwrap_or(tag.len());
-        let raw_name = &tag[..name_end];
-        let local_name = raw_name.rsplit_once(':').map_or(raw_name, |(_, l)| l);
-        if local_name.eq_ignore_ascii_case("sheetData") {
-            break;
-        }
-        if local_name.eq_ignore_ascii_case("dimension")
-            && let Some(val) = extract_xml_attr(&tag[name_end..], "ref")
-        {
-            return Some(val);
-        }
-    }
-    None
+#[derive(Default)]
+struct SheetBounds {
+    min_row: u64,
+    max_row: u64,
+    min_col: u64,
+    max_col: u64,
+    has_cell: bool,
 }
 
-fn extract_xml_attr<'a>(mut attrs: &'a str, target: &str) -> Option<&'a str> {
-    loop {
-        attrs = attrs.trim_start();
-        if attrs.is_empty() || attrs.starts_with('/') {
-            return None;
+impl SheetBounds {
+    fn include(&mut self, row: u64, col: u64) -> Result<(), String> {
+        if !self.has_cell {
+            self.min_row = row;
+            self.max_row = row;
+            self.min_col = col;
+            self.max_col = col;
+            self.has_cell = true;
+            return Ok(());
         }
-        let name_end = attrs.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '/'))?;
-        let name = &attrs[..name_end];
-        attrs = attrs[name_end..]
-            .trim_start()
-            .strip_prefix('=')?
-            .trim_start();
-        let quote = attrs.as_bytes().first().copied()?;
-        if quote != b'"' && quote != b'\'' {
-            return None;
+        self.min_row = self.min_row.min(row);
+        self.max_row = self.max_row.max(row);
+        self.min_col = self.min_col.min(col);
+        self.max_col = self.max_col.max(col);
+        let rows = u128::from(self.max_row - self.min_row) + 1;
+        let cols = u128::from(self.max_col - self.min_col) + 1;
+        if rows.saturating_mul(cols) > u128::from(MAX_SHEET_BOUNDING_CELLS) {
+            return Err(
+                "Spreadsheet sheet dimensions exceed the inline preview limit. Open it in your default app instead."
+                    .to_string(),
+            );
         }
-        let after_quote = &attrs[1..];
-        let val_end = after_quote.find(quote as char)?;
-        let val = &after_quote[..val_end];
-        if name == target {
-            return Some(val);
-        }
-        attrs = &after_quote[val_end + 1..];
+        Ok(())
     }
+}
+
+/// Quote-aware streaming scan over bounded worksheet XML bytes checking actual bounding-box
+/// dimensions across `<c r="...">` (falling back to `<row r="...">` and sequential columns when
+/// `<c>` omits `r`) plus `<dimension ref="...">`, since `calamine` ignores `<dimension>` when
+/// materializing sparse ranges.
+fn check_worksheet_xml_bounds(xml: &[u8]) -> Result<(), String> {
+    let mut bounds = SheetBounds::default();
+    let mut current_row: u64 = 0;
+    let mut next_col: u64 = 1;
+    let mut i = 0;
+
+    while i < xml.len() {
+        let Some(rel) = xml[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        i += rel + 1;
+        if i >= xml.len() {
+            break;
+        }
+        if xml[i..].starts_with(b"!--") {
+            i += 3;
+            let Some(end) = xml[i..].windows(3).position(|w| w == b"-->") else {
+                break;
+            };
+            i += end + 3;
+            continue;
+        }
+        if xml[i..].starts_with(b"![CDATA[") {
+            i += 8;
+            let Some(end) = xml[i..].windows(3).position(|w| w == b"]]>") else {
+                break;
+            };
+            i += end + 3;
+            continue;
+        }
+        if xml[i] == b'?' {
+            i += 1;
+            let Some(end) = xml[i..].windows(2).position(|w| w == b"?>") else {
+                break;
+            };
+            i += end + 2;
+            continue;
+        }
+        if xml[i] == b'!' {
+            i = skip_xml_declaration(xml, i + 1);
+            continue;
+        }
+        if xml[i] == b'/' {
+            i = skip_xml_tag_body(xml, i + 1);
+            continue;
+        }
+
+        let name_start = i;
+        while i < xml.len() && !xml[i].is_ascii_whitespace() && xml[i] != b'/' && xml[i] != b'>' {
+            i += 1;
+        }
+        let raw_name = &xml[name_start..i];
+        let local_name = raw_name.rsplit(|&b| b == b':').next().unwrap_or(raw_name);
+
+        if local_name.eq_ignore_ascii_case(b"c") {
+            let (next_i, r_attr) = read_xml_tag_attr(xml, i, b"r");
+            i = next_i;
+            if let Some((row, col)) = r_attr
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .and_then(parse_cell_ref)
+            {
+                bounds.include(row, col)?;
+                next_col = col.saturating_add(1);
+            } else if current_row > 0 {
+                bounds.include(current_row, next_col)?;
+                next_col = next_col.saturating_add(1);
+            }
+        } else if local_name.eq_ignore_ascii_case(b"row") {
+            let (next_i, r_attr) = read_xml_tag_attr(xml, i, b"r");
+            i = next_i;
+            if let Some(row) = r_attr
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .and_then(parse_row_number)
+            {
+                current_row = row;
+            } else {
+                current_row = current_row.saturating_add(1);
+            }
+            next_col = 1;
+        } else if local_name.eq_ignore_ascii_case(b"dimension") {
+            let (next_i, ref_attr) = read_xml_tag_attr(xml, i, b"ref");
+            i = next_i;
+            if let Some(((r0, c0), (r1, c1))) = ref_attr
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .and_then(parse_dimension_bounds)
+            {
+                bounds.include(r0, c0)?;
+                bounds.include(r1, c1)?;
+            }
+        } else {
+            i = skip_xml_tag_body(xml, i);
+        }
+    }
+    Ok(())
+}
+
+fn skip_xml_declaration(xml: &[u8], mut i: usize) -> usize {
+    let mut quote: Option<u8> = None;
+    let mut bracket_depth: usize = 0;
+    while i < xml.len() {
+        let b = xml[i];
+        i += 1;
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'[' => bracket_depth = bracket_depth.saturating_add(1),
+                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                b'>' if bracket_depth == 0 => break,
+                _ => {}
+            }
+        }
+    }
+    i
+}
+
+fn skip_xml_tag_body(xml: &[u8], mut i: usize) -> usize {
+    let mut quote: Option<u8> = None;
+    while i < xml.len() {
+        let b = xml[i];
+        i += 1;
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            break;
+        }
+    }
+    i
+}
+
+fn read_xml_tag_attr<'a>(xml: &'a [u8], mut i: usize, target: &[u8]) -> (usize, Option<&'a [u8]>) {
+    let mut found = None;
+    while i < xml.len() {
+        while i < xml.len() && xml[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= xml.len() {
+            break;
+        }
+        let b = xml[i];
+        if b == b'>' {
+            i += 1;
+            break;
+        }
+        if b == b'/' || b == b'=' {
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            i += 1;
+            while i < xml.len() && xml[i] != b {
+                i += 1;
+            }
+            if i < xml.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let name_start = i;
+        while i < xml.len()
+            && !xml[i].is_ascii_whitespace()
+            && !matches!(xml[i], b'=' | b'/' | b'>' | b'"' | b'\'')
+        {
+            i += 1;
+        }
+        let name = &xml[name_start..i];
+        while i < xml.len() && xml[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= xml.len() || xml[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < xml.len() && xml[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= xml.len() {
+            break;
+        }
+        if xml[i] == b'"' || xml[i] == b'\'' {
+            let q = xml[i];
+            i += 1;
+            let val_start = i;
+            while i < xml.len() && xml[i] != q {
+                i += 1;
+            }
+            if found.is_none() && name == target {
+                found = Some(&xml[val_start..i]);
+            }
+            if i < xml.len() {
+                i += 1;
+            }
+        } else {
+            while i < xml.len() && !xml[i].is_ascii_whitespace() && !matches!(xml[i], b'/' | b'>') {
+                i += 1;
+            }
+        }
+    }
+    (i, found)
+}
+
+fn parse_row_number(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let row = s.parse::<u64>().unwrap_or(u64::MAX);
+    (row > 0).then_some(row)
 }
 
 fn parse_cell_ref(raw: &str) -> Option<(u64, u64)> {
@@ -356,7 +542,7 @@ fn parse_cell_ref(raw: &str) -> Option<(u64, u64)> {
     Some((row, col))
 }
 
-fn parse_dimension_cell_count(dim_ref: &str) -> Option<u64> {
+fn parse_dimension_bounds(dim_ref: &str) -> Option<((u64, u64), (u64, u64))> {
     let trimmed = dim_ref.trim();
     let (start_str, end_str) = trimmed.split_once(':').unwrap_or((trimmed, trimmed));
     let (r0, c0) = parse_cell_ref(start_str)?;
@@ -364,6 +550,12 @@ fn parse_dimension_cell_count(dim_ref: &str) -> Option<u64> {
     if r1 < r0 || c1 < c0 {
         return None;
     }
+    Some(((r0, c0), (r1, c1)))
+}
+
+#[cfg(test)]
+fn parse_dimension_cell_count(dim_ref: &str) -> Option<u64> {
+    let ((r0, c0), (r1, c1)) = parse_dimension_bounds(dim_ref)?;
     let rows = (r1 - r0).saturating_add(1);
     let cols = (c1 - c0).saturating_add(1);
     Some(rows.saturating_mul(cols))
@@ -825,10 +1017,65 @@ mod tests {
         assert_eq!(super::parse_dimension_cell_count("B2:A1"), None);
 
         let xml = b"<?xml version=\"1.0\"?><worksheet><sheetPr/><!-- <dimension ref=\"A1:A1\"/> --><x:dimension ref='A1:XFD1048576'/><sheetData/></worksheet>";
-        assert_eq!(super::extract_dimension_ref(xml), Some("A1:XFD1048576"));
+        let err = super::check_worksheet_xml_bounds(xml)
+            .expect_err("namespaced oversized dimension should be rejected");
+        assert!(err.contains("dimensions"), "{err}");
+
+        let commented_only = b"<?xml version=\"1.0\"?><worksheet><!-- <dimension ref=\"A1:XFD1048576\"/> --><sheetData><row r=\"1\"><c r=\"A1\" label=\"&gt;\"/></row></sheetData><![CDATA[<c r=\"XFD1048576\"/>]]></worksheet>";
+        assert!(super::check_worksheet_xml_bounds(commented_only).is_ok());
 
         let after_data = b"<worksheet><sheetData><c r=\"A1\"/></sheetData><dimension ref=\"A1:XFD1048576\"/></worksheet>";
-        assert_eq!(super::extract_dimension_ref(after_data), None);
+        assert!(super::check_worksheet_xml_bounds(after_data).is_err());
+
+        let quoted_gt =
+            b"<worksheet><dimension ref=\"A1:A1\"/><sheetData><row r=\"1\"><c r=\"A1\"/><c note=\"1>2\" r=\"CV1000000\"/></row></sheetData></worksheet>";
+        assert!(super::check_worksheet_xml_bounds(quoted_gt).is_err());
+
+        let attr_fake_tag =
+            b"<worksheet><other note=\"<c r='XFD1048576'/>\"/><sheetData><row r=\"1\"><c r=\"A1\"/></row></sheetData></worksheet>";
+        assert!(super::check_worksheet_xml_bounds(attr_fake_tag).is_ok());
+
+        let implicit_row_cells =
+            b"<worksheet><dimension ref=\"A1:A1\"/><sheetData><row r=\"1\"><c/></row><row r=\"1000000\"><c/><c/></row></sheetData></worksheet>";
+        assert!(super::check_worksheet_xml_bounds(implicit_row_cells).is_err());
+
+        let exact_limit =
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\"/></row><row r=\"1000000\"><c r=\"A1000000\"/></row></sheetData></worksheet>";
+        assert!(super::check_worksheet_xml_bounds(exact_limit).is_ok());
+    }
+
+    #[test]
+    fn zip_validation_rejects_sparse_cells_behind_lying_dimension() {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let padding = " ".repeat(70 * 1024);
+        let xml = format!(
+            "<worksheet><dimension ref=\"A1:A1\"/><sheetData><row r=\"1\"><c r=\"A1\"/></row>{padding}<row r=\"1000000\"><c r=\"CV1000000\"/></row></sheetData></worksheet>"
+        );
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        archive
+            .start_file("xl/worksheets/sheet1.xml", stored)
+            .unwrap();
+        archive.write_all(xml.as_bytes()).unwrap();
+        let bytes = archive.finish().unwrap().into_inner();
+        let err = super::validate_spreadsheet_zip("xlsx", &bytes)
+            .expect_err("sparse cells exceeding limit must be rejected despite lying dimension");
+        assert!(err.contains("dimensions"), "{err}");
+
+        let mut ok_archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        ok_archive
+            .start_file("xl/worksheets/sheet1.xml", stored)
+            .unwrap();
+        ok_archive
+            .write_all(
+                b"<worksheet><dimension ref=\"A1:B2\"/><sheetData><row r=\"1\"><c r=\"A1\"/><c r=\"B2\"/></row></sheetData></worksheet>",
+            )
+            .unwrap();
+        let ok_bytes = ok_archive.finish().unwrap().into_inner();
+        assert!(super::validate_spreadsheet_zip("xlsx", &ok_bytes).is_ok());
     }
 
     #[test]

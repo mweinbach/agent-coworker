@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -21,10 +20,12 @@ use crate::providers::{
     ChildModelRoutingMode, ProviderName, RuntimeName, SandboxConfig, SandboxMode,
     SkillImprovementScope, normalize_runtime_name_for_provider, resolve_provider_name,
 };
+use crate::stores::read_regular_file_to_string_bounded;
 
 pub const DEFAULT_TOOL_OUTPUT_OVERFLOW_CHARS: u64 = 25_000;
 pub const DEFAULT_WORKFLOW_MAX_CONCURRENT_AGENTS: usize = 4;
 const BUILTIN_DEFAULTS_JSON: &str = include_str!("../../../config/defaults.json");
+const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct LoadConfigOptions {
@@ -255,7 +256,7 @@ pub(crate) fn deep_merge_objects(
 }
 
 pub(crate) fn load_json_object_safe(file_path: &Path) -> Result<Map<String, Value>> {
-    let raw = match fs::read_to_string(file_path) {
+    let raw = match read_regular_file_to_string_bounded(file_path, MAX_CONFIG_FILE_BYTES) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
         Err(source) => {
@@ -1268,4 +1269,47 @@ pub fn load_config(options: LoadConfigOptions) -> Result<AgentConfig> {
         provider_options,
         model_settings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn load_json_object_safe_rejects_oversized_and_symlinked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.json");
+        assert!(load_json_object_safe(&missing).unwrap().is_empty());
+
+        let ok = dir.path().join("ok.json");
+        fs::write(&ok, r#"{"provider":"openai"}"#).unwrap();
+        let loaded = load_json_object_safe(&ok).unwrap();
+        assert_eq!(loaded["provider"], "openai");
+
+        let oversized = dir.path().join("oversized.json");
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len(MAX_CONFIG_FILE_BYTES + 1)
+            .unwrap();
+        match load_json_object_safe(&oversized) {
+            Err(ConfigError::Io { source, .. }) => {
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
+            }
+            other => panic!("expected InvalidData Io error, got {other:?}"),
+        }
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&ok, &link).unwrap();
+            match load_json_object_safe(&link) {
+                Err(ConfigError::Io { source, .. }) => {
+                    assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+                }
+                other => panic!("expected InvalidInput Io error, got {other:?}"),
+            }
+        }
+    }
 }

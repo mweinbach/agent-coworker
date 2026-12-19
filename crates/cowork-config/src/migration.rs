@@ -11,6 +11,9 @@ use crate::paths::{
     env_map_from_process, host_platform, is_confined_below, resolve_home_dir,
     write_text_file_atomic,
 };
+use crate::stores::read_regular_file_to_string_bounded;
+
+const MAX_MIGRATION_JSON_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct MigrateAgentConfigOptions {
@@ -54,7 +57,7 @@ struct ScopePaths {
 }
 
 fn read_json_object_if_exists(path: &Path) -> Result<Option<Map<String, Value>>> {
-    let raw = match fs::read_to_string(path) {
+    let raw = match read_regular_file_to_string_bounded(path, MAX_MIGRATION_JSON_BYTES) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
@@ -967,5 +970,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(written["servers"][0]["name"], "good");
+    }
+
+    #[test]
+    fn read_json_object_if_exists_rejects_oversized_and_symlinked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.json");
+        assert_eq!(read_json_object_if_exists(&missing).unwrap(), None);
+
+        let ok = dir.path().join("ok.json");
+        fs::write(&ok, r#"{"k":"v"}"#).unwrap();
+        let loaded = read_json_object_if_exists(&ok).unwrap().unwrap();
+        assert_eq!(loaded["k"], "v");
+
+        let oversized = dir.path().join("oversized.json");
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len(MAX_MIGRATION_JSON_BYTES + 1)
+            .unwrap();
+        match read_json_object_if_exists(&oversized) {
+            Err(ConfigError::Io { source, .. }) => {
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
+            }
+            other => panic!("expected InvalidData Io error, got {other:?}"),
+        }
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&ok, &link).unwrap();
+            match read_json_object_if_exists(&link) {
+                Err(ConfigError::Io { source, .. }) => {
+                    assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+                }
+                other => panic!("expected InvalidInput Io error, got {other:?}"),
+            }
+        }
     }
 }

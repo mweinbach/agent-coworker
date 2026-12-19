@@ -622,6 +622,14 @@ fn stage_claude_plugin_for_install(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "plugin".to_owned());
     let staged_root = stage_dir.join(base_name);
+    if !fs::symlink_metadata(source_root.join(CLAUDE_PLUGIN_MANIFEST_DIR_NAME))
+        .is_ok_and(|meta| meta.file_type().is_dir())
+    {
+        return Err(format!(
+            "Missing {CLAUDE_PLUGIN_MANIFEST_DIR_NAME} directory in {}",
+            source_root.display()
+        ));
+    }
     fs::create_dir_all(&stage_dir).map_err(|e| format!("Failed creating staging dir: {e}"))?;
     let guard = StagedPluginGuard {
         stage_dir,

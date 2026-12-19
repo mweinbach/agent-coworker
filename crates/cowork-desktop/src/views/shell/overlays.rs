@@ -934,18 +934,24 @@ fn push_trash_entry_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer
     let Some(entry) = s.shell_ui.pending_trash_entry.as_ref() else {
         return;
     };
-    let full_path =
-        super::context_sidebar::resolve_explorer_fs_path(s, &entry.workspace_id, &entry.path);
+    let Some(full_path) = super::context_sidebar::resolve_explorer_fs_path_checked(
+        s,
+        &entry.workspace_id,
+        &entry.path,
+    ) else {
+        return;
+    };
     let parent_dir =
         super::context_sidebar::explorer_parent_dir(s, &entry.workspace_id, &entry.path);
     let ws_confirm = entry.workspace_id.clone();
+    let raw_confirm = entry.path.clone();
     let kind_label = if entry.is_dir { "directory" } else { "file" };
     let desc = format!("Are you sure you want to move this {kind_label} to the trash?");
 
     let body = col()
         .w_full()
         .gap(layout::SPACE_MD)
-        .child(code_well(t, full_path.clone()))
+        .child(code_well(t, full_path))
         .child(dialog_footer([
             secondary_button("Cancel")
                 .on_press(|s: &mut AppState| {
@@ -955,7 +961,16 @@ fn push_trash_entry_confirm_dialog(s: &AppState, k: &Kit, t: &ThemeTokens, layer
             danger_button("Move to Trash")
                 .on_press(move |s: &mut AppState| {
                     s.shell_ui.pending_trash_entry = None;
-                    s.dispatch(Action::Native(NativeAction::TrashPath(full_path.clone())));
+                    let Some(verified_path) =
+                        super::context_sidebar::resolve_explorer_fs_path_checked(
+                            s,
+                            &ws_confirm,
+                            &raw_confirm,
+                        )
+                    else {
+                        return;
+                    };
+                    s.dispatch(Action::Native(NativeAction::TrashPath(verified_path)));
                     s.dispatch(Action::Native(NativeAction::ListWorkspaceFiles {
                         workspace_id: ws_confirm.clone(),
                         dir: parent_dir.clone(),
@@ -1264,5 +1279,42 @@ mod tests {
             "onboarding step 2 provider badge must stay pill-sized rather than stretching full modal width, got w={}",
             badge_rect[2]
         );
+    }
+
+    #[test]
+    fn trash_confirm_dialog_skips_unresolvable_workspace_or_traversal() {
+        let root = std::env::temp_dir().join("cowork-trash-dialog-ws");
+        let (k, t) = crate::theme::build_kit_with_accent(
+            false,
+            false,
+            false,
+            crate::theme::AccentPalette::default(),
+        );
+        let mut s = AppState::default();
+        s.workspaces.push(crate::state::WorkspaceRecord {
+            id: "ws-1".into(),
+            name: "Demo".into(),
+            path: root.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+
+        s.shell_ui.pending_trash_entry = Some(super::super::state::PendingTrashEntry {
+            workspace_id: "ws-missing".into(),
+            path: "notes.md".into(),
+            name: "notes.md".into(),
+            is_dir: false,
+        });
+        let mut layer = Vec::new();
+        push_trash_entry_confirm_dialog(&s, &k, &t, &mut layer);
+        assert!(layer.is_empty());
+
+        s.shell_ui.pending_trash_entry = Some(super::super::state::PendingTrashEntry {
+            workspace_id: "ws-1".into(),
+            path: "../outside.md".into(),
+            name: "outside.md".into(),
+            is_dir: false,
+        });
+        push_trash_entry_confirm_dialog(&s, &k, &t, &mut layer);
+        assert!(layer.is_empty());
     }
 }

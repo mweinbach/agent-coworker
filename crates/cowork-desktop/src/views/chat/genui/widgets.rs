@@ -1067,10 +1067,10 @@ fn render_svg(ctx: &RenderCtx<'_>, el_key: &str, props: &Map<String, Value>) -> 
     let alt = prop_nonempty(props, "alt").or(caption).unwrap_or("Diagram");
     let logical_w = prop_f64(props, "width")
         .map(|v| v as f32)
-        .filter(|v| *v > 0.0);
+        .filter(|v| v.is_finite() && *v > 0.0);
     let logical_h = prop_f64(props, "height")
         .map(|v| v as f32)
-        .filter(|v| *v > 0.0);
+        .filter(|v| v.is_finite() && *v > 0.0);
     let frame = match ctx.svgs.get(&hash) {
         Some(SvgSlot::Ready {
             pixels,
@@ -1085,7 +1085,12 @@ fn render_svg(ctx: &RenderCtx<'_>, el_key: &str, props: &Map<String, Value>) -> 
                     180.0
                 }
             });
-            let ratio = (w / h.max(1.0)).clamp(0.2, 10.0);
+            let raw_ratio = w / h.max(1.0);
+            let ratio = if raw_ratio.is_finite() {
+                raw_ratio.clamp(0.2, 10.0)
+            } else {
+                1.0
+            };
             col()
                 .w_full()
                 .min_w(0.0)

@@ -31,6 +31,7 @@ pub(crate) struct PaletteItem {
 /// Open the Command Palette with a clean search query and focused input.
 pub(crate) fn open_command_palette(s: &mut AppState) {
     super::state::close_search(s);
+    super::state::close_thread_context_menu(s);
     s.shell_ui.left_overlay_open = false;
     s.shell_ui.right_overlay_open = false;
     s.settings_ui.mobile_nav_open = false;

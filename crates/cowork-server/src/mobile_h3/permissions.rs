@@ -7,6 +7,7 @@ use cowork_config::{
 use cowork_protocol::JsonRpcLiteClientMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use url::Url;
 
 use crate::jsonrpc::ConnectionRpcState;
 use crate::mobile_h3::pairing_store::H3TrustedDeviceRecord;
@@ -71,8 +72,6 @@ const ALWAYS_ALLOWED_H3_RPC_METHODS: &[&str] = &[
     "cowork/skills/installation/read",
     "cowork/plugins/catalog/read",
     "cowork/plugins/read",
-    "cowork/connectors/openai-native/list",
-    "cowork/connectors/openai-native/refresh",
 ];
 
 const TASK_READ_METHODS: &[&str] = &[
@@ -82,8 +81,9 @@ const TASK_READ_METHODS: &[&str] = &[
     "task/artifact/version/preview",
 ];
 
-/// `cowork/session/config/set` `config` keys that `persist_project_config_patch` routes to the
-/// user-global `~/.cowork/config/config.json` rather than the workspace config.
+/// `cowork/session/config/set` and `cowork/session/defaults/apply` `config` keys that
+/// `persist_project_config_patch` routes to the user-global `~/.cowork/config/config.json` rather
+/// than the workspace config.
 const USER_GLOBAL_SESSION_CONFIG_KEYS: &[&str] = &[
     "observabilityEnabled",
     "advancedMemory",
@@ -175,12 +175,27 @@ pub fn get_required_h3_permissions(message: &JsonRpcLiteClientMessage) -> Vec<Mo
             MobilePermissionKey::Conversations,
         ];
     }
+    // `cowork/session/defaults/apply` persists workspace defaults; when a non-null `threadId` is
+    // supplied it also inspects and mutates that thread, so require `conversations` too.
+    if method == "cowork/session/defaults/apply" {
+        if params
+            .and_then(|p| p.get("threadId"))
+            .is_some_and(|id| !id.is_null())
+        {
+            return vec![
+                MobilePermissionKey::WorkspaceSettings,
+                MobilePermissionKey::Conversations,
+            ];
+        }
+        return vec![MobilePermissionKey::WorkspaceSettings];
+    }
 
     // Routes that spawn a local process or run a model job: starting the local LM Studio server,
-    // replacing the managed Codex app-server binary, generating memories from a thread's
-    // conversation, and running or restoring skill-improvement jobs. They keep the
-    // `workspaceSettings` grant they had and also need `turns`; memory generation reads the
-    // source thread's conversation, so it needs `conversations` too.
+    // replacing the managed Codex app-server binary, listing/refreshing OpenAI native connectors
+    // (which spawns the Codex app-server), generating memories from a thread's conversation, and
+    // running or restoring skill-improvement jobs. They keep the `workspaceSettings` grant and also
+    // need `turns`; memory generation reads the source thread's conversation, so it needs
+    // `conversations` too.
     if matches!(
         method,
         "cowork/memory/advanced/generate" | "cowork/memory/advanced/folder/generate"
@@ -198,6 +213,8 @@ pub fn get_required_h3_permissions(message: &JsonRpcLiteClientMessage) -> Vec<Mo
             | "cowork/provider/runtime/update"
             | "cowork/skills/improvement/run"
             | "cowork/skills/improvement/restore"
+            | "cowork/connectors/openai-native/list"
+            | "cowork/connectors/openai-native/refresh"
     ) {
         return vec![
             MobilePermissionKey::WorkspaceSettings,
@@ -394,12 +411,15 @@ pub enum H3RequestDenial {
     UserAgentProfileConfigMutation,
     /// The request would write or delete user-scoped memory, which every workspace's turns load.
     UserMemoryMutation,
-    /// The request would change a user-global config key (`~/.cowork/config/config.json`), which
-    /// applies across every workspace.
+    /// The request would change user-global config (`~/.cowork/config/config.json`, custom models,
+    /// model preferences, or global Codex connector settings), which applies across every
+    /// workspace.
     UserConfigMutation,
     /// The request would add or remove a marketplace in the global user registry
     /// (`~/.cowork/config/marketplaces.json`).
     UserMarketplaceConfigMutation,
+    /// The request would preview, install or import a skill or plugin from a local host path.
+    LocalExtensionSourceDesktopOnly,
     /// `cowork/conversationImport/import` persists root threads and can register host directories
     /// as workspaces.
     ConversationImportDesktopOnly,
@@ -416,6 +436,7 @@ impl H3RequestDenial {
             Self::UserMemoryMutation => "userMemoryReadOnly",
             Self::UserConfigMutation => "userConfigReadOnly",
             Self::UserMarketplaceConfigMutation => "userMarketplaceConfigReadOnly",
+            Self::LocalExtensionSourceDesktopOnly => "localExtensionSourceDesktopOnly",
             Self::ConversationImportDesktopOnly => "conversationImportDesktopOnly",
         }
     }
@@ -450,6 +471,10 @@ impl H3RequestDenial {
                 "Paired mobile devices cannot add or remove marketplaces. Manage user (global) \
                  marketplaces in Cowork Desktop."
             }
+            Self::LocalExtensionSourceDesktopOnly => {
+                "Paired mobile devices cannot preview, install or import skills or plugins from \
+                 local paths. Use a remote source or install them in Cowork Desktop."
+            }
             Self::ConversationImportDesktopOnly => {
                 "Importing conversations can add workspaces, so it is only available in Cowork \
                  Desktop."
@@ -475,11 +500,15 @@ impl H3RequestDenial {
 /// acts on content the desktop user chose. User (`global`) agent profiles and user-scoped memory
 /// likewise reach every workspace (sub-agent instructions and memory loaded into every turn), so
 /// creating, copying into, changing or deleting them is desktop-only; workspace profiles and
-/// workspace memory stay editable. User-global config keys in `cowork/session/config/set`
-/// (`~/.cowork/config/config.json`) and marketplace registry mutations
-/// (`~/.cowork/config/marketplaces.json`) also apply globally, so they stay desktop-only too. A
-/// conversation import can register arbitrary host directories as workspaces (and persist threads
-/// that can then run turns there), so it is desktop-only too. TS had none of these checks.
+/// workspace memory stay editable. User-global config keys in `cowork/session/config/set` and
+/// `cowork/session/defaults/apply` (`~/.cowork/config/config.json`), user-global custom model and
+/// model-preference mutations, `cowork/connectors/openai-native/setEnabled` (which mutates global
+/// Codex connector config and spawns Codex), and marketplace registry mutations
+/// (`~/.cowork/config/marketplaces.json`) also apply globally, so they stay desktop-only too.
+/// Previewing, installing, or importing skills or plugins from local host paths is refused so a
+/// paired device cannot probe or copy arbitrary host directories. A conversation import can
+/// register arbitrary host directories as workspaces (and persist threads that can then run turns
+/// there), so it is desktop-only too. TS had none of these checks.
 pub fn get_h3_request_denial(
     message: &JsonRpcLiteClientMessage,
     workspace_targets_allowed: impl FnOnce(Option<&str>, &[&str]) -> bool,
@@ -515,8 +544,10 @@ pub fn get_h3_request_denial(
         _ => None,
     };
     if let Some((key, destinations)) = plugin_mutation {
-        return (!is_workspace(param(key)) || !workspace_targets_allowed(cwd, destinations))
-            .then_some(H3RequestDenial::UserPluginConfigMutation);
+        if !is_workspace(param(key)) || !workspace_targets_allowed(cwd, destinations) {
+            return Some(H3RequestDenial::UserPluginConfigMutation);
+        }
+        return local_extension_source_denial(method, params);
     }
 
     // `cowork/skills/*` scopes are `project` | `global`; `cowork/import/skill` uses
@@ -530,8 +561,14 @@ pub fn get_h3_request_denial(
         let is_workspace_skill_scope = param("targetScope")
             .and_then(Value::as_str)
             .is_some_and(|s| s.trim() == workspace_value);
-        return (!is_workspace_skill_scope || !workspace_targets_allowed(cwd, &[".cowork/skills"]))
-            .then_some(H3RequestDenial::UserSkillConfigMutation);
+        if !is_workspace_skill_scope || !workspace_targets_allowed(cwd, &[".cowork/skills"]) {
+            return Some(H3RequestDenial::UserSkillConfigMutation);
+        }
+        return local_extension_source_denial(method, params);
+    }
+
+    if let Some(denial) = local_extension_source_denial(method, params) {
+        return Some(denial);
     }
 
     if method == "cowork/conversationImport/import" {
@@ -545,7 +582,22 @@ pub fn get_h3_request_denial(
         return Some(H3RequestDenial::UserMarketplaceConfigMutation);
     }
 
-    if method == "cowork/session/config/set" {
+    if matches!(
+        method,
+        "cowork/connectors/openai-native/setEnabled"
+            | "cowork/provider/customModel/add"
+            | "cowork/provider/customModel/delete"
+            | "cowork/provider/model/setEnabled"
+            | "cowork/provider/model/resetEnabled"
+            | "cowork/provider/model/setCompaction"
+    ) {
+        return Some(H3RequestDenial::UserConfigMutation);
+    }
+
+    if matches!(
+        method,
+        "cowork/session/config/set" | "cowork/session/defaults/apply"
+    ) {
         let mutates_user_config =
             param("config")
                 .and_then(Value::as_object)
@@ -610,6 +662,111 @@ pub fn get_h3_request_denial(
     };
     (!workspace_scope || !workspace_targets_allowed(cwd, destinations))
         .then_some(H3RequestDenial::UserMcpConfigMutation)
+}
+
+/// Rejects local-path (or non-remote) extension sources in skill/plugin preview, install, and
+/// import requests. Missing or `null` source fields are left to the handler's param validation.
+fn local_extension_source_denial(method: &str, params: Option<&Value>) -> Option<H3RequestDenial> {
+    let param = |key: &str| params.and_then(|p| p.get(key)).filter(|v| !v.is_null());
+    match method {
+        "cowork/plugins/install"
+        | "cowork/skills/install"
+        | "cowork/plugins/install/preview"
+        | "cowork/skills/install/preview" => param("sourceInput")
+            .is_some_and(|source| {
+                !source
+                    .as_str()
+                    .is_some_and(is_remote_extension_source_input)
+            })
+            .then_some(H3RequestDenial::LocalExtensionSourceDesktopOnly),
+        // External imports always read a local host `sourcePath` (never a remote ref).
+        "cowork/import/plugin" | "cowork/import/skill" => param("sourcePath")
+            .is_some()
+            .then_some(H3RequestDenial::LocalExtensionSourceDesktopOnly),
+        _ => None,
+    }
+}
+
+/// Whether `raw` is a remote `http(s)` URL or GitHub `owner/repo[/subdir][#ref]` shorthand
+/// (mirroring `cowork_harness::extensions::remote_source::parse_extension_source` without
+/// allowing local paths, traversal segments, Windows drive prefixes, or `file://` URLs).
+fn is_remote_extension_source_input(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let has_windows_drive =
+        matches!(trimmed.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || matches!(trimmed, "." | ".." | "~")
+        || trimmed.starts_with(['/', '\\'])
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
+        || trimmed.starts_with("./")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("..\\")
+        || has_windows_drive
+    {
+        return false;
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        return matches!(parsed.scheme(), "https" | "http")
+            && parsed.host_str().is_some_and(|host| !host.is_empty());
+    }
+    let path_part = trimmed.split_once('#').map_or(trimmed, |(path, _)| path);
+    if path_part.contains(['\\', '?', '%']) {
+        return false;
+    }
+    let mut segments = path_part.split('/');
+    let (Some(owner), Some(repo)) = (segments.next(), segments.next()) else {
+        return false;
+    };
+    let repo = repo.trim_end_matches(".git");
+    let is_valid_segment = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    };
+    is_valid_segment(owner)
+        && is_valid_segment(repo)
+        && segments.all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Catches `sourceInput` values (such as `owner/repo` shorthand) that look remote syntactically
+/// but resolve to an existing path inside `cwd`, since `remote_source::parse_extension_source`
+/// checks `cwd.join(trimmed).exists()` before URL or GitHub shorthand parsing.
+pub(super) fn get_h3_local_source_denial(
+    runtime: &ServerRuntimeState,
+    message: &JsonRpcLiteClientMessage,
+) -> Option<H3RequestDenial> {
+    let (method, params) = match message {
+        JsonRpcLiteClientMessage::ClientResponse(_) => return None,
+        JsonRpcLiteClientMessage::Request(r) => (r.method.as_str(), r.params.as_ref()),
+        JsonRpcLiteClientMessage::Notification(n) => (n.method.as_str(), n.params.as_ref()),
+    };
+    if !matches!(
+        method,
+        "cowork/plugins/install"
+            | "cowork/skills/install"
+            | "cowork/plugins/install/preview"
+            | "cowork/skills/install/preview"
+    ) {
+        return None;
+    }
+    let source = params
+        .and_then(|p| p.get("sourceInput"))
+        .and_then(Value::as_str)?
+        .trim();
+    if source.is_empty() {
+        return None;
+    }
+    let raw_cwd = params.and_then(|p| p.get("cwd")).and_then(Value::as_str);
+    let cwd = runtime.resolve_workspace_path(raw_cwd, method).ok()?;
+    cwd.join(source)
+        .exists()
+        .then_some(H3RequestDenial::LocalExtensionSourceDesktopOnly)
 }
 
 /// A scope is relative to the requested cwd. Home can itself be a registered workspace,
@@ -1214,5 +1371,265 @@ mod tests {
             )),
             None
         );
+    }
+
+    #[test]
+    fn session_defaults_apply_requires_conversations_only_with_thread_id() {
+        let check = |params: Value| {
+            get_required_h3_permissions(&request("cowork/session/defaults/apply", params))
+        };
+        for params in [
+            json!({}),
+            json!({ "threadId": null }),
+            json!({ "provider": "openai", "model": "gpt-5" }),
+        ] {
+            assert_eq!(check(params.clone()), vec![WorkspaceSettings], "{params}");
+        }
+        for params in [
+            json!({ "threadId": "t-1" }),
+            json!({ "threadId": "" }),
+            json!({ "threadId": 1 }),
+        ] {
+            assert_eq!(
+                check(params.clone()),
+                vec![WorkspaceSettings, Conversations],
+                "{params}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_defaults_apply_denies_user_global_keys_and_allows_workspace_keys() {
+        let denied = Some(H3RequestDenial::UserConfigMutation);
+        for &key in USER_GLOBAL_SESSION_CONFIG_KEYS {
+            for params in [
+                json!({ "config": { key: true } }),
+                json!({ "threadId": "t-1", "config": { key: false } }),
+                json!({ "config": { key: null } }),
+            ] {
+                assert_eq!(
+                    scope_denial(&request("cowork/session/defaults/apply", params.clone())),
+                    denied,
+                    "{key} {params}"
+                );
+            }
+        }
+        let notification = parse_http_jsonrpc_payload(&json!({
+            "method": "cowork/session/defaults/apply",
+            "params": { "config": { "enableMemory": true, "observabilityEnabled": false } }
+        }))
+        .unwrap();
+        assert_eq!(scope_denial(&notification), denied);
+
+        for params in [
+            json!({
+                "provider": "openai",
+                "model": "gpt-5",
+                "config": { "enableMemory": true, "userName": "Alex" }
+            }),
+            json!({ "config": {} }),
+            json!({}),
+        ] {
+            assert_eq!(
+                scope_denial(&request("cowork/session/defaults/apply", params.clone())),
+                None,
+                "{params}"
+            );
+        }
+    }
+
+    #[test]
+    fn openai_native_connectors_require_turns_and_set_enabled_is_desktop_only() {
+        for method in [
+            "cowork/connectors/openai-native/list",
+            "cowork/connectors/openai-native/refresh",
+        ] {
+            assert_eq!(required(method), vec![WorkspaceSettings, Turns], "{method}");
+            assert_eq!(scope_denial(&request(method, json!({}))), None, "{method}");
+        }
+        assert_eq!(
+            scope_denial(&request(
+                "cowork/connectors/openai-native/setEnabled",
+                json!({ "connectorId": "gmail", "enabled": true })
+            )),
+            Some(H3RequestDenial::UserConfigMutation)
+        );
+    }
+
+    #[test]
+    fn provider_model_and_custom_model_mutations_are_desktop_only() {
+        let denied = Some(H3RequestDenial::UserConfigMutation);
+        for method in [
+            "cowork/provider/customModel/add",
+            "cowork/provider/customModel/delete",
+            "cowork/provider/model/setEnabled",
+            "cowork/provider/model/resetEnabled",
+            "cowork/provider/model/setCompaction",
+        ] {
+            assert_eq!(
+                scope_denial(&request(method, json!({}))),
+                denied,
+                "{method}"
+            );
+        }
+        let notification = parse_http_jsonrpc_payload(&json!({
+            "method": "cowork/provider/customModel/add",
+            "params": { "provider": "openai", "modelId": "custom" }
+        }))
+        .unwrap();
+        assert_eq!(scope_denial(&notification), denied);
+    }
+
+    #[test]
+    fn local_extension_sources_are_denied_and_remote_sources_allowed() {
+        let denied = Some(H3RequestDenial::LocalExtensionSourceDesktopOnly);
+        assert_eq!(
+            H3RequestDenial::LocalExtensionSourceDesktopOnly.reason(),
+            "localExtensionSourceDesktopOnly"
+        );
+        let local_sources = [
+            "/etc/passwd",
+            "  /etc/passwd  ",
+            "~/secret",
+            "~\\secret",
+            "~",
+            "./local",
+            ".\\local",
+            "../local",
+            "..\\local",
+            ".",
+            "..",
+            "\\server\\share",
+            "\\\\server\\share",
+            "C:\\Users\\alice\\plugin",
+            "C:/Users/alice/plugin",
+            "c:relative",
+            "file:///etc/passwd",
+            "file://github.com/org/repo",
+            "ftp://github.com/org/repo",
+            "single-dir",
+            "org/repo/..",
+            "org/repo/sub/../etc",
+            "org\\repo",
+            "org/",
+            "org/.git",
+            "",
+            "   ",
+            "https://github.com/org/repo\0",
+        ];
+        let remote_sources = [
+            "https://github.com/org/repo",
+            "  https://github.com/org/repo  ",
+            "http://github.com/org/repo/tree/main",
+            "https://raw.githubusercontent.com/org/repo/main/SKILL.md",
+            "https://skills.sh/org/repo/my-skill",
+            "org/repo",
+            "org/repo.git",
+            "org/repo#main",
+            "org/repo/skills/my-skill#v1.0",
+        ];
+        for (method, scope) in [
+            ("cowork/plugins/install", "workspace"),
+            ("cowork/skills/install", "project"),
+            ("cowork/plugins/install/preview", "user"),
+            ("cowork/skills/install/preview", "global"),
+        ] {
+            for src in local_sources {
+                assert_eq!(
+                    scope_denial(&request(
+                        method,
+                        json!({ "targetScope": scope, "sourceInput": src })
+                    )),
+                    denied,
+                    "{method} {src:?}"
+                );
+            }
+            assert_eq!(
+                scope_denial(&request(
+                    method,
+                    json!({ "targetScope": scope, "sourceInput": 123 })
+                )),
+                denied,
+                "{method} non-string"
+            );
+            for src in remote_sources {
+                assert_eq!(
+                    scope_denial(&request(
+                        method,
+                        json!({ "targetScope": scope, "sourceInput": src })
+                    )),
+                    None,
+                    "{method} {src:?}"
+                );
+            }
+        }
+
+        // Scope and destination checks still report their user-layer reason first.
+        assert_eq!(
+            scope_denial(&request(
+                "cowork/plugins/install",
+                json!({ "targetScope": "user", "sourceInput": "/tmp/plugin" })
+            )),
+            Some(H3RequestDenial::UserPluginConfigMutation)
+        );
+        assert_eq!(
+            get_h3_request_denial(
+                &request(
+                    "cowork/plugins/install",
+                    json!({ "targetScope": "workspace", "sourceInput": "/tmp/plugin" })
+                ),
+                |_, _| false
+            ),
+            Some(H3RequestDenial::UserPluginConfigMutation)
+        );
+        assert_eq!(
+            scope_denial(&request(
+                "cowork/skills/install",
+                json!({ "targetScope": "global", "sourceInput": "/tmp/skill" })
+            )),
+            Some(H3RequestDenial::UserSkillConfigMutation)
+        );
+        assert_eq!(
+            get_h3_request_denial(
+                &request(
+                    "cowork/skills/install",
+                    json!({ "targetScope": "project", "sourceInput": "/tmp/skill" })
+                ),
+                |_, _| false
+            ),
+            Some(H3RequestDenial::UserSkillConfigMutation)
+        );
+
+        // External imports read host paths directly, so any supplied `sourcePath` is denied once
+        // the workspace-scope check passes; user-scope imports keep their user-layer reason.
+        for (method, user_denial) in [
+            (
+                "cowork/import/plugin",
+                H3RequestDenial::UserPluginConfigMutation,
+            ),
+            (
+                "cowork/import/skill",
+                H3RequestDenial::UserSkillConfigMutation,
+            ),
+        ] {
+            for src in ["/tmp/ext", "org/repo"] {
+                assert_eq!(
+                    scope_denial(&request(
+                        method,
+                        json!({ "targetScope": "workspace", "sourcePath": src })
+                    )),
+                    denied,
+                    "{method} {src}"
+                );
+            }
+            assert_eq!(
+                scope_denial(&request(
+                    method,
+                    json!({ "targetScope": "user", "sourcePath": "/tmp/ext" })
+                )),
+                Some(user_denial),
+                "{method} user"
+            );
+        }
     }
 }

@@ -22,7 +22,7 @@ use crate::chat_completions::sse_decoder::{
     CHAT_COMPLETIONS_REASONING_DETAILS_META_KEY, CHAT_COMPLETIONS_REASONING_FIELD_META_KEY,
     CHAT_COMPLETIONS_REASONING_FIELDS, ChatCompletionsStreamAccumulator,
 };
-use crate::sse::{build_http_client, post_json_sse};
+use crate::sse::{build_http_client, build_loopback_http_client, post_json_sse};
 use crate::transport::{
     ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
     ToolDefinition, request_disables_all_tools,
@@ -800,7 +800,11 @@ impl ProviderTransport for ChatCompletionsTransport {
             }
         }
 
-        let client = self.client.clone();
+        let client = if is_loopback_lmstudio_url(&endpoint) {
+            build_loopback_http_client()?
+        } else {
+            self.client.clone()
+        };
         let provider = self.provider;
         let model_id = request.model_id.clone();
         let turn_id = request.turn_id.clone();

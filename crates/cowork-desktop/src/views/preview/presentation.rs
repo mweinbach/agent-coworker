@@ -580,7 +580,11 @@ pub(super) fn extract_svg_text_overlay(svg_bytes: &[u8]) -> Option<SvgTextOverla
                 .filter(|s| !s.is_empty())
                 .filter_map(|s| s.parse::<f32>().ok())
                 .collect();
-            if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+            if nums.len() == 4
+                && nums.iter().all(|n| n.is_finite())
+                && nums[2] > 0.0
+                && nums[3] > 0.0
+            {
                 view_w = nums[2];
                 view_h = nums[3];
             }
@@ -1300,16 +1304,38 @@ pub(super) fn visual_aspect_ratio(visual: &DecodedSlideVisual) -> f32 {
         return w as f32 / h as f32;
     }
     if let Some(ov) = visual.text_overlay.as_ref()
+        && ov.view_w.is_finite()
+        && ov.view_h.is_finite()
         && ov.view_w > 0.0
         && ov.view_h > 0.0
     {
-        return ov.view_w / ov.view_h;
+        let ratio = ov.view_w / ov.view_h;
+        if ratio.is_finite() && ratio > 0.0 {
+            return ratio;
+        }
     }
     16.0 / 9.0
 }
 
 fn render_svg_text_overlay(overlay: &SvgTextOverlay, fit_w_pt: f32, is_thumb: bool) -> El {
-    let scale = (fit_w_pt / overlay.view_w.max(1.0)).max(0.05);
+    let fit_w_pt = if fit_w_pt.is_finite() {
+        fit_w_pt.max(0.0)
+    } else {
+        0.0
+    };
+    let view_w = if overlay.view_w.is_finite() {
+        overlay.view_w.max(1.0)
+    } else {
+        1.0
+    };
+    let raw_scale = fit_w_pt / view_w;
+    let scale = if raw_scale.is_finite() {
+        raw_scale.max(0.05)
+    } else {
+        0.05
+    };
+    let max_pad = (fit_w_pt * 0.25).max(0.0);
+    let min_pad = (if is_thumb { 5.0_f32 } else { 14.0_f32 }).min(max_pad);
     let min_font = if is_thumb {
         6.5
     } else if fit_w_pt < 280.0 {
@@ -1326,10 +1352,21 @@ fn render_svg_text_overlay(overlay: &SvgTextOverlay, fit_w_pt: f32, is_thumb: bo
 
     let max_lines = if is_thumb { 6 } else { usize::MAX };
     for line in overlay.lines.iter().take(max_lines) {
-        let font_pt = (line.font_size_vb * scale).clamp(min_font, max_font);
-        let target_top = line.top_vb * scale;
+        let raw_font = line.font_size_vb * scale;
+        let font_pt = if raw_font.is_nan() {
+            min_font
+        } else {
+            raw_font.clamp(min_font, max_font)
+        };
+        let raw_top = line.top_vb * scale;
+        let target_top = if raw_top.is_finite() { raw_top } else { 0.0 };
         let gap_above = (target_top - cursor_pt).max(0.0);
-        let pad_x = (line.x_vb * scale).clamp(if is_thumb { 5.0 } else { 14.0 }, fit_w_pt * 0.25);
+        let raw_pad_x = line.x_vb * scale;
+        let pad_x = if raw_pad_x.is_nan() {
+            min_pad
+        } else {
+            raw_pad_x.clamp(min_pad, max_pad)
+        };
         let style = TextStyle::new(font_pt, if line.bold { 600.0 } else { 400.0 });
         let content_w = (fit_w_pt - pad_x * 2.0).max(40.0);
         let approx_chars = (content_w / (font_pt * 0.52)).max(12.0);
@@ -1418,7 +1455,12 @@ fn render_slide_canvas_frame(
 ) -> El {
     let visual = decode_slide_visual(s, &slide.png_base64, decode_size_pt, text_only_deck);
     let ratio = visual_aspect_ratio(&visual);
-    let fit_w_pt = box_size.0.min(box_size.1 * ratio).max(40.0);
+    let raw_fit_w = box_size.0.min(box_size.1 * ratio);
+    let fit_w_pt = if raw_fit_w.is_finite() {
+        raw_fit_w.max(40.0)
+    } else {
+        40.0
+    };
     el().aspect_fit(ratio).child(render_slide_frame_with_visual(
         &visual, None, fit_w_pt, is_thumb, t,
     ))
@@ -2039,6 +2081,71 @@ mod slide_cache_tests {
                 assert_eq!(result.pixels.is_some(), valid);
                 assert_eq!(poll_pending_slide_visuals(&state), finished);
             }
+        }
+    }
+
+    #[test]
+    fn svg_text_overlay_guards_non_finite_viewbox_and_narrow_fit_widths() {
+        for vb in [
+            "0 0 inf 900",
+            "0 0 NaN 900",
+            "0 0 -inf 900",
+            "inf 0 640 360",
+        ] {
+            let svg = format!(r#"<svg viewBox="{vb}"><text x="10" y="20">Hi</text></svg>"#);
+            let overlay = extract_svg_text_overlay(svg.as_bytes()).expect("text overlay");
+            assert_eq!(overlay.view_w, 1600.0);
+            assert_eq!(overlay.view_h, 900.0);
+        }
+
+        let overlay = SvgTextOverlay {
+            view_w: f32::NAN,
+            view_h: 900.0,
+            lines: vec![
+                SvgTextLine {
+                    text: "Title".into(),
+                    x_vb: f32::NAN,
+                    top_vb: f32::INFINITY,
+                    font_size_vb: f32::NAN,
+                    bold: true,
+                    color: Color::WHITE,
+                },
+                SvgTextLine {
+                    text: "Body".into(),
+                    x_vb: f32::INFINITY,
+                    top_vb: 40.0,
+                    font_size_vb: 24.0,
+                    bold: false,
+                    color: Color::WHITE,
+                },
+            ],
+        };
+        for (fit_w, is_thumb) in [
+            (10.0, false),
+            (4.0, true),
+            (0.0, false),
+            (-5.0, true),
+            (f32::NAN, false),
+            (f32::INFINITY, false),
+        ] {
+            let _ = render_svg_text_overlay(&overlay, fit_w, is_thumb);
+        }
+
+        let default_ratio = 16.0 / 9.0;
+        for (view_w, view_h) in [
+            (f32::INFINITY, 100.0),
+            (f32::MAX, f32::MIN_POSITIVE),
+            (f32::MIN_POSITIVE, f32::MAX),
+        ] {
+            let visual = DecodedSlideVisual {
+                text_overlay: Some(Arc::new(SvgTextOverlay {
+                    view_w,
+                    view_h,
+                    lines: Vec::new(),
+                })),
+                ..DecodedSlideVisual::default()
+            };
+            assert_eq!(visual_aspect_ratio(&visual), default_ratio);
         }
     }
 }

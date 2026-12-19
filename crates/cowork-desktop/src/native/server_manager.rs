@@ -1146,9 +1146,12 @@ impl ServerManager {
     /// ending this startup.
     async fn startup_cancelled(&self, cancel_flag: &AtomicBool) {
         loop {
-            // A `Notified` receives `notify_waiters` from the moment it is created, so a stop
-            // that sets the flag after the check below still wakes it.
+            // `Notified` does not register with `stop_notify` until polled or enabled; call
+            // `enable()` before checking the flag so a `notify_waiters()` racing after the check
+            // cannot be lost.
             let notified = self.stop_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if cancel_flag.load(Ordering::Acquire) {
                 return;
             }
@@ -1939,6 +1942,8 @@ impl ServerManager {
         let deadline = tokio::time::Instant::now() + GRACEFUL_SERVER_SHUTDOWN_TIMEOUT;
         while !handle.exited.load(Ordering::Acquire) {
             let notified = handle.exited_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if handle.exited.load(Ordering::Acquire) {
                 return;
             }
@@ -1963,6 +1968,8 @@ impl ServerManager {
             + Duration::from_millis(500);
         while !handle.exited.load(Ordering::Acquire) {
             let notified = handle.exited_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if handle.exited.load(Ordering::Acquire) {
                 return;
             }

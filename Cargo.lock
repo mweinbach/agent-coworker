@@ -1436,6 +1436,7 @@ dependencies = [
  "cowork-storage",
  "hex",
  "jsonschema",
+ "libc",
  "oxc_allocator",
  "oxc_ast",
  "oxc_codegen",

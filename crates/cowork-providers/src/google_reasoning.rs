@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::catalog::ProviderCatalogReasoning;
+use crate::sse::{MAX_ERROR_BODY_BYTES, read_body_capped, read_body_limited};
 
 /// Canonical Google Gemini `thinking_level` values in ascending order.
 /// `"dynamic"` and `"none"` are never real Gemini 3+ `thinking_level` values.
@@ -29,6 +30,7 @@ const PROBE_TTL_SUPPORTED_MS: i64 = 7 * 24 * 60 * 60 * 1000; // 7 days
 const PROBE_TTL_UNAVAILABLE_MS: i64 = 60 * 60 * 1000; // 1 hour
 const CACHE_SCHEMA_VERSION: u32 = 1;
 const MAX_GLOBAL_IN_MEMORY_ENTRIES: usize = 512;
+const MAX_GOOGLE_MODEL_METADATA_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Provenance of a resolved Gemini reasoning-effort configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1054,7 +1056,7 @@ async fn probe_single_thinking_level(
     };
 
     let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
+    let text = read_body_capped(resp, MAX_ERROR_BODY_BYTES).await;
     match status {
         200..=299 => {
             if let Ok(val) = serde_json::from_str::<Value>(&text)
@@ -1143,7 +1145,10 @@ pub async fn probe_google_model_reasoning_efforts(
     let get_status = get_resp.status().as_u16();
     match get_status {
         200..=299 => {
-            if let Ok(json_val) = get_resp.json::<Value>().await {
+            if let Ok(body) =
+                read_body_limited(get_resp, MAX_GOOGLE_MODEL_METADATA_BODY_BYTES).await
+                && let Ok(json_val) = serde_json::from_slice::<Value>(&body)
+            {
                 match extract_google_api_model_thinking(&json_val) {
                     GoogleApiThinkingHint::ExplicitLevels(levels) => {
                         let checked = Utc::now().timestamp_millis();

@@ -41,7 +41,9 @@ struct ProxyEnvKey {
     https_proxy: Option<String>,
     https_proxy_lower: Option<String>,
     all_proxy: Option<String>,
+    all_proxy_lower: Option<String>,
     no_proxy: Option<String>,
+    no_proxy_lower: Option<String>,
 }
 
 impl ProxyEnvKey {
@@ -52,12 +54,16 @@ impl ProxyEnvKey {
             https_proxy: std::env::var("HTTPS_PROXY").ok(),
             https_proxy_lower: std::env::var("https_proxy").ok(),
             all_proxy: std::env::var("ALL_PROXY").ok(),
+            all_proxy_lower: std::env::var("all_proxy").ok(),
             no_proxy: std::env::var("NO_PROXY").ok(),
+            no_proxy_lower: std::env::var("no_proxy").ok(),
         }
     }
 }
 
 static SHARED_HTTP_CLIENT: parking_lot::Mutex<Option<(ProxyEnvKey, reqwest::Client)>> =
+    parking_lot::Mutex::new(None);
+static SHARED_LOOPBACK_HTTP_CLIENT: parking_lot::Mutex<Option<reqwest::Client>> =
     parking_lot::Mutex::new(None);
 
 fn pooled_http_client(
@@ -93,6 +99,30 @@ fn new_http_client() -> Result<reqwest::Client, ProviderTransportError> {
 pub fn build_http_client() -> Result<reqwest::Client, ProviderTransportError> {
     let key = ProxyEnvKey::current();
     pooled_http_client(&mut SHARED_HTTP_CLIENT.lock(), key, new_http_client)
+}
+
+fn new_loopback_http_client() -> Result<reqwest::Client, ProviderTransportError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .use_rustls_tls()
+        .redirect(same_origin_redirect_policy())
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .map_err(|err| {
+            ProviderTransportError::network(format!("Failed to build loopback HTTP client: {err}"))
+        })
+}
+
+/// Builds (or reuses) the shared pooled HTTP client configured with `.no_proxy()` for loopback
+/// provider endpoints so host proxy settings never intercept local traffic.
+pub(crate) fn build_loopback_http_client() -> Result<reqwest::Client, ProviderTransportError> {
+    let mut cache = SHARED_LOOPBACK_HTTP_CLIENT.lock();
+    if let Some(client) = cache.as_ref() {
+        return Ok(client.clone());
+    }
+    let client = new_loopback_http_client()?;
+    *cache = Some(client.clone());
+    Ok(client)
 }
 
 /// Sends `request` and waits for the response headers, failing with a timeout error when they do
@@ -178,9 +208,34 @@ pub(crate) async fn read_body_capped(response: reqwest::Response, limit: usize) 
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+/// Reads `response`'s body into bytes, failing if reading fails or the body exceeds `max_bytes`.
+pub(crate) async fn read_body_limited(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(format!("response body exceeded {max_bytes}-byte limit"));
+    }
+    let mut buf = Vec::new();
+    let mut body = response.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|err| err.to_string())?;
+        if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+            return Err(format!("response body exceeded {max_bytes}-byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 /// Decodes a byte stream into SSE frames. Bytes go through [`LossyUtf8Decoder`] first:
 /// `eventsource-stream` buffers everything after an invalid UTF-8 byte forever, stalling the
 /// stream, whereas the SSE spec decodes the body with UTF-8 decode (invalid bytes become U+FFFD).
+/// Also strips a single leading UTF-8 BOM (`\u{feff}`) before handing chunks to
+/// `eventsource-stream` (0.2.3 slices `&string[1..]` on a leading BOM and panics).
 fn sse_frames<S, B, E>(bytes: S) -> BoxedSseStream
 where
     S: Stream<Item = Result<B, E>> + Send + 'static,
@@ -188,20 +243,34 @@ where
     E: std::fmt::Display + 'static,
 {
     let decoded = futures_util::stream::unfold(
-        (Box::pin(bytes), LossyUtf8Decoder::default(), false),
-        |(mut bytes, mut decoder, done)| async move {
+        (Box::pin(bytes), LossyUtf8Decoder::default(), false, false),
+        |(mut bytes, mut decoder, mut seen_non_empty, done)| async move {
             if done {
                 return None;
             }
             match bytes.next().await {
                 Some(Ok(chunk)) => {
-                    let text = decoder.decode(chunk.as_ref());
-                    Some((Ok(text), (bytes, decoder, false)))
+                    let mut text = decoder.decode(chunk.as_ref());
+                    if !seen_non_empty && !text.is_empty() {
+                        seen_non_empty = true;
+                        if let Some(stripped) = text.strip_prefix('\u{feff}') {
+                            // `eventsource-stream 0.2.3` panics with `&string[1..]` if the first
+                            // non-empty string it sees starts with a 3-byte UTF-8 BOM. Emit a
+                            // harmless leading empty line after stripping the single spec-allowed
+                            // BOM so the parser transitions to `Started` even if another BOM
+                            // immediately follows (which the spec keeps as field-name text).
+                            let mut safe = String::with_capacity(stripped.len() + 1);
+                            safe.push('\n');
+                            safe.push_str(stripped);
+                            text = safe;
+                        }
+                    }
+                    Some((Ok(text), (bytes, decoder, seen_non_empty, false)))
                 }
-                Some(Err(err)) => Some((Err(err), (bytes, decoder, false))),
+                Some(Err(err)) => Some((Err(err), (bytes, decoder, seen_non_empty, false))),
                 None => {
                     let tail = decoder.finish();
-                    Some((Ok(tail), (bytes, decoder, true)))
+                    Some((Ok(tail), (bytes, decoder, seen_non_empty, true)))
                 }
             }
         },
@@ -805,12 +874,24 @@ mod tests {
             http_proxy: Some("http://127.0.0.1:8888".to_string()),
             ..Default::default()
         };
+        let all_proxy_lower = ProxyEnvKey {
+            all_proxy_lower: Some("http://127.0.0.1:9999".to_string()),
+            ..Default::default()
+        };
+        let no_proxy_lower = ProxyEnvKey {
+            no_proxy_lower: Some("localhost,127.0.0.1".to_string()),
+            ..Default::default()
+        };
         for (key, expected) in [
             (direct.clone(), 1),
             (direct.clone(), 1),
             (proxy.clone(), 2),
             (proxy, 2),
-            (direct, 3),
+            (all_proxy_lower.clone(), 3),
+            (all_proxy_lower, 3),
+            (no_proxy_lower.clone(), 4),
+            (no_proxy_lower, 4),
+            (direct, 5),
         ] {
             pooled_http_client(&mut cache, key, || {
                 builds += 1;
@@ -833,5 +914,68 @@ mod tests {
         assert_eq!(decoder.decode(b""), "");
         assert_eq!(decoder.pending.capacity(), 0);
         assert_eq!(decoder.finish(), "");
+    }
+
+    #[tokio::test]
+    async fn leading_utf8_bom_and_split_bom_parse_without_panicking() {
+        assert_eq!(
+            collect_frames(vec![b"\xEF\xBB\xBFdata: hello\n\n"]).await,
+            vec!["hello"]
+        );
+        assert_eq!(
+            collect_frames(vec![b"", b"\xEF", b"\xBB\xBF", b"data: split\n\n"]).await,
+            vec!["split"]
+        );
+        assert_eq!(
+            collect_frames(vec![b"\xEF\xBB", b"\xBFdata: split2\n\n"]).await,
+            vec!["split2"]
+        );
+        assert_eq!(
+            collect_frames(vec![
+                b"\xEF\xBB\xBF\xEF\xBB\xBFdata: ignored\n\ndata: after\n\n"
+            ])
+            .await,
+            vec!["after"]
+        );
+        assert_eq!(
+            collect_frames(vec![
+                b"\xEF\xBB\xBF",
+                b"\xEF\xBB\xBFdata: ignored\n\ndata: after\n\n",
+            ])
+            .await,
+            vec!["after"]
+        );
+        assert!(collect_frames(vec![b"\xEF\xBB\xBF"]).await.is_empty());
+        assert_eq!(
+            collect_frames(vec![b"data: \xEF\xBB\xBFmid\n\n"]).await,
+            vec!["\u{feff}mid"]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_enforces_exact_byte_bound() {
+        let client = build_loopback_http_client().unwrap();
+        let exact_url =
+            spawn_fixed_response_server(200, Some("application/json"), "12345".into()).await;
+        let resp = client.post(&exact_url).send().await.unwrap();
+        assert_eq!(read_body_limited(resp, 5).await.unwrap(), b"12345");
+
+        let over_url =
+            spawn_fixed_response_server(200, Some("application/json"), "123456".into()).await;
+        let resp = client.post(&over_url).send().await.unwrap();
+        let err = read_body_limited(resp, 5).await.unwrap_err();
+        assert!(err.contains("5-byte limit"), "{err}");
+
+        let (stream_url, server) = spawn_slow_sse_server(
+            "/",
+            vec!["123".to_owned(), "456".to_owned()],
+            Duration::from_millis(1),
+            false,
+        )
+        .await;
+        let resp = client.post(&stream_url).send().await.unwrap();
+        let err = read_body_limited(resp, 5).await.unwrap_err();
+        server.abort();
+        assert!(err.contains("5-byte limit"), "{err}");
     }
 }

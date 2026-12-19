@@ -411,7 +411,8 @@ async fn spawn_isolated_process_group(
         }
     };
 
-    let mut tree = ProcessTree::attach(&child);
+    let reaped = Arc::new(AtomicBool::new(false));
+    let mut tree = ProcessTree::attach(&child, Arc::clone(&reaped));
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -441,13 +442,23 @@ async fn spawn_isolated_process_group(
     }
 
     let wait_outcome = {
-        // Completion means the root exited AND both pipes reached EOF. A background child that
-        // inherited stdout/stderr (`sleep 600 &`) keeps the pipes open after the root exits, so
-        // the drain must stay inside the timeout/cancellation race or it can block forever.
+        // Completion means both pipes reached EOF AND the root exited. Drain the spawned reader
+        // tasks BEFORE calling `child.wait()` so the root remains unreaped (pinning its PID/PGID
+        // against OS reuse) while a background child still holds stdout/stderr (`sleep 600 &`) or
+        // until an overflow trips; the drain stays inside the timeout/cancellation race so a
+        // lingering pipe holder cannot block forever.
         let completion_fut = async {
-            let status = child.wait().await;
             join_reader(&mut out_task).await;
             join_reader(&mut err_task).await;
+            if overflow.tripped() {
+                // Leave `child` unreaped so the overflow branch can signal the process group
+                // safely without risking PID/PGID reuse.
+                return std::future::pending::<std::io::Result<std::process::ExitStatus>>().await;
+            }
+            let status = child.wait().await;
+            if status.is_ok() || child.id().is_none() {
+                reaped.store(true, Ordering::Release);
+            }
             status
         };
         tokio::pin!(completion_fut);
@@ -490,7 +501,9 @@ async fn spawn_isolated_process_group(
     // (e.g. SIGPIPE after the reader stopped) before the overflow branch was observed.
     let wait_outcome = if overflow.tripped() && !matches!(wait_outcome, WaitOutcome::Overflowed) {
         if matches!(wait_outcome, WaitOutcome::Completed(_)) {
-            // Root reaped and pipes drained: only stragglers in the tree can remain.
+            // Root is already reaped here: on Unix `tree.kill` skips `kill_process_group` to avoid
+            // signaling a reused PID/PGID (`completion_fut` yields on overflow before `wait()`),
+            // while on Windows a Job Object handle can still terminate stragglers safely.
             tree.kill(&mut child).await;
             tree.disarm();
             return finish_outcome(
@@ -664,17 +677,21 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
 ///
 /// While armed, dropping the handle (the run future was abandoned) also kills the tree.
 struct ProcessTree {
+    #[cfg(unix)]
     pid: Option<u32>,
     armed: bool,
+    reaped: Arc<AtomicBool>,
     #[cfg(windows)]
     job: Option<win_job::Job>,
 }
 
 impl ProcessTree {
-    fn attach(child: &tokio::process::Child) -> Self {
+    fn attach(child: &tokio::process::Child, reaped: Arc<AtomicBool>) -> Self {
         Self {
+            #[cfg(unix)]
             pid: child.id(),
             armed: true,
+            reaped,
             #[cfg(windows)]
             job: child.raw_handle().and_then(win_job::Job::assign),
         }
@@ -683,15 +700,25 @@ impl ProcessTree {
     /// Kills every process in the tree, then the root itself.
     async fn kill(&mut self, child: &mut tokio::process::Child) {
         #[cfg(unix)]
-        kill_process_group(self.pid);
+        if !self.reaped.load(Ordering::Acquire) {
+            // Only signal the process group while `child` is still unreaped, so the kernel cannot
+            // have recycled its PID/PGID to an unrelated process.
+            kill_process_group(child.id());
+        }
         #[cfg(windows)]
         {
             let job_killed = self.job.as_ref().is_some_and(win_job::Job::terminate);
-            if !job_killed && let Some(pid) = self.pid {
+            if !job_killed
+                && !self.reaped.load(Ordering::Acquire)
+                && let Some(pid) = child.id()
+            {
                 taskkill_tree(pid).await;
             }
         }
         let _ = child.kill().await;
+        if child.id().is_none() {
+            self.reaped.store(true, Ordering::Release);
+        }
     }
 
     fn disarm(&mut self) {
@@ -705,7 +732,9 @@ impl Drop for ProcessTree {
             return;
         }
         #[cfg(unix)]
-        kill_process_group(self.pid);
+        if !self.reaped.load(Ordering::Acquire) {
+            kill_process_group(self.pid);
+        }
         #[cfg(windows)]
         if let Some(job) = &self.job {
             job.terminate();
@@ -782,10 +811,12 @@ pub(crate) fn kill_process_group(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid
         && pid > 1
+        && let Ok(pgid) = libc::pid_t::try_from(pid)
     {
-        // SAFETY: Child was spawned with `process_group(0)`, making `pid` its own process group leader.
+        // SAFETY: Child was spawned with `process_group(0)` and has not been reaped, making
+        // `pgid` its dedicated process group leader.
         unsafe {
-            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            let _ = libc::kill(-pgid, libc::SIGKILL);
         }
     }
     #[cfg(not(unix))]
@@ -804,4 +835,100 @@ pub(crate) fn extract_exit_code(status: std::process::ExitStatus) -> i32 {
         }
     }
     1
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn process_tree_does_not_signal_reaped_pid_on_kill_or_drop() {
+        let mut reaped_child = TokioCommand::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .expect("spawn short child");
+        let reaped = Arc::new(AtomicBool::new(false));
+        let mut tree = ProcessTree::attach(&reaped_child, Arc::clone(&reaped));
+
+        let status = reaped_child.wait().await.expect("wait short child");
+        assert!(status.success());
+        reaped.store(true, Ordering::Release);
+
+        // Simulate PID reuse by pointing the armed tree at an unrelated live process group.
+        let mut victim = TokioCommand::new("/bin/sh")
+            .args(["-c", "sleep 60"])
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn victim");
+        tree.pid = victim.id();
+
+        tree.kill(&mut reaped_child).await;
+        drop(tree);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            victim.try_wait().expect("poll victim").is_none(),
+            "ProcessTree must not signal a reused PID/PGID after reap"
+        );
+        kill_process_group(victim.id());
+        let _ = victim.kill().await;
+    }
+
+    #[tokio::test]
+    async fn overflow_after_root_exit_kills_detached_straggler() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pid_file = tmp.path().join("bg.pid");
+        let script = format!(
+            "sleep 60 >/dev/null 2>&1 & echo $! > '{}'; printf 0123456789A",
+            pid_file.display()
+        );
+        let env = sanitized_process_env();
+        let args = vec!["-c".to_owned(), script];
+        let outcome = spawn_isolated_process_group(
+            "/bin/sh",
+            &args,
+            tmp.path(),
+            &env,
+            Some(Duration::from_secs(10)),
+            10,
+            None,
+        )
+        .await;
+        assert_eq!(
+            outcome.error_code,
+            Some(SandboxErrorCode::MaxBufferExceeded)
+        );
+        assert_eq!(outcome.stdout, "0123456789");
+
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("pid file")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let dead = if cfg!(target_os = "linux") {
+                match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    Err(_) => true,
+                    Ok(stat) => stat
+                        .rsplit_once(')')
+                        .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+                }
+            } else {
+                // SAFETY: signal 0 only checks whether `pid` still exists.
+                unsafe { libc::kill(pid, 0) != 0 }
+            };
+            if dead {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "detached straggler {pid} was not killed on overflow"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
 }

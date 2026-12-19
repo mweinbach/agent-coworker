@@ -544,9 +544,10 @@ impl Frame {
         ];
         const SPREAD: f64 = 1.45;
         const SAMPLES: usize = 160;
-        let segment = (p.time % 6.9) / 2.3;
-        let shape = segment.floor() as usize;
-        let local = segment.fract() * 2.3;
+        let time = if p.time.is_finite() { p.time } else { 0.0 };
+        let cycle = time.rem_euclid(6.9);
+        let shape = ((cycle / 2.3).floor() as usize).min(2);
+        let local = (cycle - shape as f64 * 2.3).max(0.0);
         let mix = smooth(((local - 1.4) / 0.9).clamp(0.0, 1.0));
         let mut triangle = Outline::new(&TRIANGLE);
         let mut square = Outline::new(&SQUARE);
@@ -744,6 +745,36 @@ mod tests {
                             && d.alpha >= 0.02)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn morph_handles_cycle_boundary_and_non_finite_times() {
+        for time in [
+            6.8999999999999995_f64,
+            -f64::MIN_POSITIVE,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut frame = Frame::default();
+            frame.morph(Params {
+                size: OrbSize::Medium,
+                side: 32.0,
+                time,
+                density: 0.5937,
+                dot_scale: 0.6916,
+                scale: (32.0_f64 / 300.0).powf(0.6),
+            });
+            assert!(!frame.dots.is_empty(), "time={time:?}");
+            assert!(
+                frame
+                    .dots
+                    .iter()
+                    .all(|d| d.point.iter().all(|n| n.is_finite()) && d.radius.is_finite()),
+                "non-finite dot for time={time:?}"
+            );
         }
     }
 }

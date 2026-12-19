@@ -1323,17 +1323,15 @@ impl McpConnection {
     }
 
     /// Waits for the next poll: the task's interval, or earlier when its status is pushed.
-    async fn wait_for_task(&self, state: &TaskState) {
+    /// Callers must pin and enable `notified` before polling `tasks/get` so a concurrent
+    /// `notify_waiters()` push is not lost before waiting begins.
+    async fn wait_for_task(state: &TaskState, notified: impl Future<Output = ()>) {
         let interval = state
             .poll_interval_ms
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_TASK_POLL)
             .clamp(effective_min_task_poll(), MAX_TASK_POLL);
-        let notify = self.handler.task_notifier(&state.task_id);
-        tokio::select! {
-            () = tokio::time::sleep(interval) => {}
-            () = notify.notified() => {}
-        }
+        let _ = tokio::time::timeout(interval, notified).await;
     }
 
     /// A status poll's answer as a task, a malformed one leaving the task's fate unknown.
@@ -1361,6 +1359,10 @@ impl McpConnection {
             )
         })?;
         cancel.task_id = Some(state.task_id.clone());
+        let notify = self.handler.task_notifier(&state.task_id);
+        let next_update = notify.notified();
+        tokio::pin!(next_update);
+        next_update.as_mut().enable();
         let started = tokio::time::Instant::now();
         loop {
             match state.status {
@@ -1414,10 +1416,10 @@ impl McpConnection {
                         )
                         .await?;
                     } else {
-                        self.wait_for_task(&state).await;
+                        Self::wait_for_task(&state, next_update.as_mut()).await;
                     }
                 }
-                TaskStatus::Working => self.wait_for_task(&state).await,
+                TaskStatus::Working => Self::wait_for_task(&state, next_update.as_mut()).await,
             }
             if started.elapsed() > effective_task_hard_timeout() {
                 return Err(TaskError::GivenUp {
@@ -1425,6 +1427,8 @@ impl McpConnection {
                     task_id: state.task_id,
                 });
             }
+            next_update.set(notify.notified());
+            next_update.as_mut().enable();
             let polled = self
                 .task_poll(
                     "tasks/get",
@@ -1452,10 +1456,14 @@ impl McpConnection {
             )
         })?;
         cancel.task_id = Some(state.task_id.clone());
+        let notify = self.handler.task_notifier(&state.task_id);
+        let next_update = notify.notified();
+        tokio::pin!(next_update);
+        next_update.as_mut().enable();
         let started = tokio::time::Instant::now();
         loop {
             match state.status {
-                TaskStatus::Working => self.wait_for_task(&state).await,
+                TaskStatus::Working => Self::wait_for_task(&state, next_update.as_mut()).await,
                 TaskStatus::Cancelled => {
                     self.handler.task_updates.remove(&state.task_id);
                     return Err(format!(
@@ -1491,6 +1499,8 @@ impl McpConnection {
                     task_id: state.task_id,
                 });
             }
+            next_update.set(notify.notified());
+            next_update.as_mut().enable();
             let polled = self
                 .task_poll(
                     "tasks/get",
@@ -2909,6 +2919,38 @@ mod overdue_task_tests {
     #[tokio::test]
     async fn an_unconfirmed_cancel_keeps_an_overdue_legacy_task_to_resume() {
         an_unconfirmed_cancel_keeps_the_overdue_task_to_resume(true).await;
+    }
+
+    #[tokio::test]
+    async fn wait_for_task_catches_pre_armed_notify_waiters() {
+        let notify = tokio::sync::Notify::new();
+        let next_update = notify.notified();
+        tokio::pin!(next_update);
+        next_update.as_mut().enable();
+        notify.notify_waiters();
+
+        let state = TaskState::parse(&json!({
+            "taskId": "t1",
+            "status": "working",
+            "pollIntervalMs": 10_000,
+        }))
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            McpConnection::wait_for_task(&state, next_update.as_mut()),
+        )
+        .await
+        .expect("enabled task notifier must wake before the poll interval");
+
+        next_update.set(notify.notified());
+        next_update.as_mut().enable();
+        notify.notify_waiters();
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            McpConnection::wait_for_task(&state, next_update.as_mut()),
+        )
+        .await
+        .expect("re-armed task notifier must wake before the poll interval");
     }
 }
 

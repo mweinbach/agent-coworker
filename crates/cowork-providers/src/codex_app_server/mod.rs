@@ -1704,8 +1704,8 @@ fn codex_authorized_allows(authorized_tool_names: Option<&[String]>, names: &[&s
 /// Without network access web search is forced off and its tool config dropped; otherwise
 /// `webSearchMode` and the `webSearch` tool options (`contextSize`, `allowedDomains`,
 /// `location`) pass through when valid. Also propagates per-turn `authorized_tool_names`
-/// restrictions to disable native Codex shell, file-edit, code-mode, and web-search tools when
-/// disallowed.
+/// restrictions to disable native Codex shell, file-edit, `view_image`, MCP/apps/plugins,
+/// `experimental_request_user_input`, code-mode, and web-search tools when disallowed.
 fn codex_thread_config(
     provider_options: &serde_json::Map<String, Value>,
     web_search_allowed: bool,
@@ -1750,6 +1750,15 @@ fn codex_thread_config(
         && codex_authorized_allows(authorized_tool_names, &["webSearch", "web_search"]);
     let allow_code_mode =
         codex_authorized_allows(authorized_tool_names, &["codeMode", "code_mode"]);
+    let (allow_mcp, allow_view_image, allow_request_user_input) = match authorized_tool_names {
+        Some(list) => (
+            codex_authorized_allows(Some(list), &["mcpCall", "mcp_call"])
+                || list.iter().any(|n| n.trim().starts_with("mcp__")),
+            codex_authorized_allows(Some(list), &["read", "read_file"]),
+            codex_authorized_allows(Some(list), &["AskUserQuestion", "ask_user_question"]),
+        ),
+        None => (true, true, true),
+    };
 
     // Child lifecycle, scopes, and budgets belong to Cowork's agent control.
     let mut features = serde_json::Map::new();
@@ -1761,6 +1770,14 @@ fn codex_thread_config(
     }
     if !allow_file_edits {
         features.insert("apply_patch_freeform".into(), Value::Bool(false));
+    }
+    if !allow_view_image {
+        features.insert("view_image".into(), Value::Bool(false));
+    }
+    if !allow_mcp {
+        features.insert("apps".into(), Value::Bool(false));
+        features.insert("enable_mcp_apps".into(), Value::Bool(false));
+        features.insert("plugins".into(), Value::Bool(false));
     }
     let explicit_code_mode =
         crate::endpoint_capabilities::read_native_tool_calling_plan(provider_options)
@@ -1777,6 +1794,9 @@ fn codex_thread_config(
         features.insert("code_mode".into(), Value::Bool(cm));
     }
     config.insert("features".into(), Value::Object(features));
+    if !allow_mcp {
+        config.insert("mcp_servers".into(), json!({}));
+    }
     if !allow_web_search {
         config.insert("web_search".into(), Value::String("disabled".into()));
     } else if let Some(mode) = codex_provider_option_str(provider_options, "webSearchMode")
@@ -1787,8 +1807,18 @@ fn codex_thread_config(
     if let Some(verbosity) = codex_text_verbosity(provider_options) {
         config.insert("model_verbosity".into(), Value::String(verbosity));
     }
+    let mut tools = serde_json::Map::new();
     if allow_web_search && let Some(tool_config) = codex_web_search_tool_config(provider_options) {
-        config.insert("tools".into(), json!({ "web_search": tool_config }));
+        tools.insert("web_search".into(), tool_config);
+    }
+    if !allow_request_user_input {
+        tools.insert(
+            "experimental_request_user_input".into(),
+            json!({ "enabled": false }),
+        );
+    }
+    if !tools.is_empty() {
+        config.insert("tools".into(), Value::Object(tools));
     }
     config
 }
@@ -2105,7 +2135,8 @@ mod turn_outcome_tests {
         assert_eq!(empty_cfg["features"]["apply_patch_freeform"], json!(false));
         assert_eq!(empty_cfg["features"]["code_mode"], json!(false));
 
-        // Read-only allowlist disables shell, file edits, web search, and code mode.
+        // Read-only allowlist disables shell, file edits, web search, code mode, MCP/apps/plugins,
+        // and experimental_request_user_input while keeping view_image enabled via `read`.
         let ro_tools = vec!["read".to_string(), "glob".to_string(), "grep".to_string()];
         let ro_cfg = codex_thread_config(&opts, true, false, Some(&ro_tools));
         assert_eq!(ro_cfg["web_search"], json!("disabled"));
@@ -2113,6 +2144,64 @@ mod turn_outcome_tests {
         assert_eq!(ro_cfg["features"]["unified_exec"], json!(false));
         assert_eq!(ro_cfg["features"]["apply_patch_freeform"], json!(false));
         assert_eq!(ro_cfg["features"]["code_mode"], json!(false));
+        assert_eq!(ro_cfg["features"]["apps"], json!(false));
+        assert_eq!(ro_cfg["features"]["enable_mcp_apps"], json!(false));
+        assert_eq!(ro_cfg["features"]["plugins"], json!(false));
+        assert_eq!(ro_cfg["mcp_servers"], json!({}));
+        assert!(ro_cfg["features"].get("view_image").is_none());
+        assert_eq!(
+            ro_cfg["tools"]["experimental_request_user_input"]["enabled"],
+            json!(false)
+        );
+
+        // Allowlist without read/mcp/AskUserQuestion disables view_image, MCP, and user input
+        // while preserving allowed web_search tool config alongside it.
+        let mut search_opts = serde_json::Map::new();
+        search_opts.insert(
+            "codex-cli".into(),
+            json!({ "webSearchMode": "live", "webSearch": { "contextSize": "low" } }),
+        );
+        let search_tools = vec!["write".to_string(), "webSearch".to_string()];
+        let search_cfg = codex_thread_config(&search_opts, true, false, Some(&search_tools));
+        assert_eq!(search_cfg["features"]["view_image"], json!(false));
+        assert_eq!(search_cfg["mcp_servers"], json!({}));
+        assert_eq!(
+            search_cfg["tools"]["web_search"],
+            json!({ "context_size": "low" })
+        );
+        assert_eq!(
+            search_cfg["tools"]["experimental_request_user_input"]["enabled"],
+            json!(false)
+        );
+
+        // Allowing `mcp__*` (or `mcpCall`), `read_file`, and `AskUserQuestion` leaves them enabled.
+        for mcp_tools in [
+            vec![
+                "mcp__github__search".to_string(),
+                "read_file".to_string(),
+                "AskUserQuestion".to_string(),
+            ],
+            vec![
+                "mcpCall".to_string(),
+                "read".to_string(),
+                "ask_user_question".to_string(),
+            ],
+        ] {
+            let cfg = codex_thread_config(&opts, true, false, Some(&mcp_tools));
+            assert!(cfg["features"].get("apps").is_none());
+            assert!(cfg["features"].get("enable_mcp_apps").is_none());
+            assert!(cfg["features"].get("plugins").is_none());
+            assert!(cfg["features"].get("view_image").is_none());
+            assert!(!cfg.contains_key("mcp_servers"));
+            assert!(!cfg.contains_key("tools"));
+        }
+
+        // Unfiltered (`None`) leaves MCP/view_image/user-input unset.
+        let unrestricted = codex_thread_config(&opts, true, false, None);
+        assert!(unrestricted["features"].get("apps").is_none());
+        assert!(unrestricted["features"].get("view_image").is_none());
+        assert!(!unrestricted.contains_key("mcp_servers"));
+        assert!(!unrestricted.contains_key("tools"));
 
         // Continuation fingerprint changes when disable_tools or sandbox_restrictions changes.
         let req = ProviderStepRequest {

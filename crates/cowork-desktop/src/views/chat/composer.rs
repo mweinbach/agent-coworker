@@ -1302,9 +1302,11 @@ fn build_model_option_row(
 fn compact_model_trigger_label(label: &str) -> (&str, bool) {
     let trimmed = label.trim();
     const TAG: &str = "[confidential]";
-    if trimmed.len() >= TAG.len() && trimmed[..TAG.len()].eq_ignore_ascii_case(TAG) {
-        let rest = trimmed[TAG.len()..]
-            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '·' | '-' | ':'));
+    if let Some((prefix, rest)) = trimmed.split_at_checked(TAG.len())
+        && prefix.eq_ignore_ascii_case(TAG)
+    {
+        let rest =
+            rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '·' | '-' | ':'));
         if !rest.is_empty() {
             return (rest, true);
         }
@@ -3893,6 +3895,26 @@ mod tests {
             ("[Confidential]", true)
         );
         assert_eq!(compact_model_trigger_label("GPT-5"), ("GPT-5", false));
+    }
+
+    #[test]
+    fn compact_model_trigger_label_handles_multibyte_utf8_boundaries() {
+        assert_eq!(
+            compact_model_trigger_label("Model · 日本語版"),
+            ("Model · 日本語版", false)
+        );
+        assert_eq!(
+            compact_model_trigger_label("  Model · 日本語版  "),
+            ("Model · 日本語版", false)
+        );
+        assert_eq!(
+            compact_model_trigger_label("[Confidential] · 日本語版"),
+            ("日本語版", true)
+        );
+        assert_eq!(
+            compact_model_trigger_label("日本語モデル"),
+            ("日本語モデル", false)
+        );
     }
 
     #[test]

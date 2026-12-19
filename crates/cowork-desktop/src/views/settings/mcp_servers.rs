@@ -129,6 +129,11 @@ pub fn server_identity_key(server: &McpServerSummary) -> String {
     format!("{}:{}", effective_source(server), server.name)
 }
 
+/// Workspace-scoped UI state key isolating transient MCP credential edits and OAuth callbacks.
+fn scoped_server_key(workspace_id: &str, identity: &str) -> String {
+    format!("{workspace_id}:{identity}")
+}
+
 /// Formats transport command or URL for collapsed/expanded inspection rows.
 pub fn format_connection_line(server: &McpServerSummary) -> String {
     let transport_obj = server.config.get("transport").unwrap_or(&server.config);
@@ -241,13 +246,14 @@ pub fn open_create_editor(s: &mut AppState) {
 }
 
 fn open_edit_editor(s: &mut AppState, summary: &McpServerSummary) {
+    let Some(source) = editable_source(Some(effective_source(summary))) else {
+        return;
+    };
     let draft = draft_from_summary(summary);
     let extras = draft_extras_from_summary(summary);
-    let source = effective_source(summary);
     s.settings_ui.mcp_editor_open = true;
     s.settings_ui.mcp_editing_name = Some(summary.name.clone());
-    s.settings_ui.mcp_editing_source =
-        Some(editable_source(Some(source)).unwrap_or("user").to_string());
+    s.settings_ui.mcp_editing_source = Some(source.to_string());
     s.settings_ui.mcp_editing_base_config = Some(summary.config.clone());
     s.settings_ui.mcp_transport = draft.transport;
     s.settings_ui.mcp_enabled = draft.enabled;
@@ -421,6 +427,7 @@ fn render_server_row(
     t: &ThemeTokens,
 ) -> El {
     let identity = server_identity_key(srv);
+    let scoped_key = scoped_server_key(ws_id, &identity);
     let is_expanded = s.settings_ui.expanded_mcp_servers.contains(&identity);
     let source_str = effective_source(srv).to_string();
     let can_edit = editable_source(Some(source_str.as_str())).is_some();
@@ -536,13 +543,10 @@ fn render_server_row(
                         .find(|entry| {
                             entry.name == name_edit && effective_source(entry) == src_edit
                         })
-                        .or_else(|| {
-                            s.mcp_servers_for_workspace(&ws_edit)
-                                .iter()
-                                .find(|entry| entry.name == name_edit)
-                        })
                         .cloned();
-                    if let Some(summary) = found {
+                    if let Some(summary) = found
+                        && editable_source(Some(effective_source(&summary))).is_some()
+                    {
                         open_edit_editor(s, &summary);
                     }
                 })
@@ -599,7 +603,7 @@ fn render_server_row(
         let ws_oauth = ws_id.to_string();
         let name_oauth = srv.name.clone();
         let src_oauth = source_str.clone();
-        let id_oauth = identity.clone();
+        let id_oauth = scoped_key.clone();
         actions = actions
             .child(
                 secondary_button("Sign in")
@@ -641,7 +645,7 @@ fn render_server_row(
 
     details = details.child(actions);
 
-    if s.settings_ui.mcp_oauth_entry_key.as_deref() == Some(identity.as_str()) {
+    if s.settings_ui.mcp_oauth_entry_key.as_deref() == Some(scoped_key.as_str()) {
         let ws_cb = ws_id.to_string();
         let name_cb = srv.name.clone();
         let src_cb = source_str.clone();
@@ -692,8 +696,8 @@ fn render_server_row(
         let ws_key = ws_id.to_string();
         let name_key = srv.name.clone();
         let src_key = source_str;
-        let id_edit = identity.clone();
-        let id_save = identity;
+        let id_edit = scoped_key.clone();
+        let id_save = scoped_key;
         let empty_key_edit = TextEdit::new("");
         let current_key_edit = s
             .settings_ui
@@ -838,7 +842,10 @@ fn append_editor_dialog(
         .on_pick(|s: &mut AppState, idx, _tx| {
             s.settings_ui.mcp_transport = match idx {
                 1 => "sse".to_string(),
-                2 => "stdio".to_string(),
+                2 => {
+                    s.settings_ui.mcp_auth_type = "none".to_string();
+                    "stdio".to_string()
+                }
                 _ => "http".to_string(),
             };
             s.settings_ui.mcp_editor_error = None;
@@ -1422,5 +1429,61 @@ mod server_icon_tests {
         );
         let only_url = json!([{ "src": "https://example.com/x.png" }]);
         assert_eq!(pick_server_icon(only_url.as_array().unwrap(), true), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{McpServerSummary, open_edit_editor, scoped_server_key, server_identity_key};
+    use crate::state::AppState;
+    use serde_json::json;
+
+    #[test]
+    fn scoped_server_key_isolates_workspaces() {
+        let srv = McpServerSummary {
+            name: "github".into(),
+            source: Some("workspace".into()),
+            ..Default::default()
+        };
+        let identity = server_identity_key(&srv);
+        assert_eq!(
+            scoped_server_key("ws-a", &identity),
+            "ws-a:workspace:github"
+        );
+        assert_ne!(
+            scoped_server_key("ws-a", &identity),
+            scoped_server_key("ws-b", &identity)
+        );
+    }
+
+    #[test]
+    fn open_edit_editor_ignores_non_editable_sources() {
+        let mut s = AppState::default();
+        for source in ["plugin", "system"] {
+            let srv = McpServerSummary {
+                name: "builtin".into(),
+                source: Some(source.into()),
+                config: json!({ "source": source }),
+                ..Default::default()
+            };
+            open_edit_editor(&mut s, &srv);
+            assert!(!s.settings_ui.mcp_editor_open, "source={source}");
+            assert!(s.settings_ui.mcp_editing_name.is_none());
+            assert!(s.settings_ui.mcp_editing_source.is_none());
+        }
+
+        let editable = McpServerSummary {
+            name: "custom".into(),
+            source: Some("workspace".into()),
+            config: json!({ "source": "workspace" }),
+            ..Default::default()
+        };
+        open_edit_editor(&mut s, &editable);
+        assert!(s.settings_ui.mcp_editor_open);
+        assert_eq!(s.settings_ui.mcp_editing_name.as_deref(), Some("custom"));
+        assert_eq!(
+            s.settings_ui.mcp_editing_source.as_deref(),
+            Some("workspace")
+        );
     }
 }

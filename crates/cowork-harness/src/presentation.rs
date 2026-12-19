@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use cowork_env::{
     verify_installed_runtime,
 };
 use cowork_sandbox::scratch_roots;
+use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode, same_file_identity};
 use cowork_storage::sha256_hex;
 use data_encoding::BASE64;
 use regex::Regex;
@@ -131,11 +133,18 @@ pub async fn preview_presentation_file(
         );
     }
 
-    let (bytes, mut version) = match read_stable_presentation_bytes(&resolved) {
-        Ok(pair) => pair,
-        Err(msg) => return PresentationPreviewResult::err("compile_error", msg),
+    let read_path = resolved.clone();
+    let (bytes, version) = match tokio::task::spawn_blocking(move || {
+        let (bytes, mut version) = read_stable_presentation_bytes(&read_path)?;
+        version.fingerprint = format!("sha256:{}", sha256_hex(&bytes));
+        Ok::<_, String>((bytes, version))
+    })
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(msg)) => return PresentationPreviewResult::err("compile_error", msg),
+        Err(e) => return PresentationPreviewResult::err("compile_error", e.to_string()),
     };
-    version.fingerprint = format!("sha256:{}", sha256_hex(&bytes));
 
     let packaged_slides: Option<Vec<PptxSlide>> = if ext == ".pptx" {
         let bytes_clone = bytes.clone();
@@ -366,17 +375,39 @@ fn resolve_verified_native_runtime(
 }
 
 fn read_stable_presentation_bytes(path: &Path) -> Result<(Vec<u8>, FileChangeVersion), String> {
-    let before = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if before.file_type().is_symlink() || !before.is_file() || before.len() > MAX_PRESENTATION_BYTES
-    {
-        return Err("Presentation exceeds the 100 MiB preview limit or is not a file.".to_owned());
+    read_stable_presentation_bytes_with_limit(path, MAX_PRESENTATION_BYTES)
+}
+
+fn read_stable_presentation_bytes_with_limit(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, FileChangeVersion), String> {
+    const SIZE_OR_TYPE_ERR: &str =
+        "Presentation exceeds the 100 MiB preview limit or is not a file.";
+    let file = open_no_follow(path).map_err(|e| e.to_string())?;
+    let before = file.metadata().map_err(|e| e.to_string())?;
+    if !before.is_file() || before.len() > max_bytes {
+        return Err(SIZE_OR_TYPE_ERR.to_owned());
     }
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_PRESENTATION_BYTES {
-        return Err("Presentation exceeds the 100 MiB preview limit or is not a file.".to_owned());
+    restore_blocking_mode(&file);
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(before.len())
+            .unwrap_or(usize::MAX)
+            .min(4 * 1024 * 1024),
+    );
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(SIZE_OR_TYPE_ERR.to_owned());
     }
     let after = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !after.is_file() || after.len() != bytes.len() as u64 {
+    if after.file_type().is_symlink()
+        || !after.is_file()
+        || after.len() != before.len()
+        || after.len() != bytes.len() as u64
+        || !same_file_identity(&before, &after)
+    {
         return Err("File changed or was replaced while the preview was being read.".to_owned());
     }
     Ok((bytes, file_change_version_from_metadata(&after)))
@@ -606,5 +637,30 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
         value.to_owned()
     } else {
         value.chars().take(max_chars).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_stable_presentation_bytes_enforces_limit_type_and_nofollow() {
+        let dir = tempfile::tempdir().unwrap();
+        let deck = dir.path().join("deck.pptx");
+        fs::write(&deck, b"PK\x03\x04test").unwrap();
+
+        let (bytes, _) = read_stable_presentation_bytes_with_limit(&deck, 8).unwrap();
+        assert_eq!(bytes, b"PK\x03\x04test");
+
+        assert!(read_stable_presentation_bytes_with_limit(&deck, 7).is_err());
+        assert!(read_stable_presentation_bytes_with_limit(dir.path(), 1024).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.pptx");
+            std::os::unix::fs::symlink(&deck, &link).unwrap();
+            assert!(read_stable_presentation_bytes_with_limit(&link, 1024).is_err());
+        }
     }
 }

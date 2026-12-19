@@ -411,12 +411,29 @@ pub fn crosses_protected_metadata(base: &Path, target: &Path, platform: &str) ->
     false
 }
 
-/// Resolves the effective user home directory honoring `COWORK_HOME_OVERRIDE`,
-/// `HOME` on non-Windows platforms, and falling back to OS home directory.
+fn get_env_for_platform<'a>(
+    env: &'a HashMap<String, String>,
+    name: &str,
+    platform: &str,
+) -> Option<&'a str> {
+    if let Some(value) = env.get(name) {
+        return Some(value.as_str());
+    }
+    if platform != "win32" {
+        return None;
+    }
+    env.iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .min_by_key(|(key, _)| key.as_str())
+        .map(|(_, value)| value.as_str())
+}
+
+/// Resolves the effective user home directory honoring `COWORK_HOME_OVERRIDE`
+/// (case-insensitively on `win32`), `HOME` on non-Windows platforms, and falling back to the OS
+/// home directory.
 pub fn resolve_home_dir(env: &HashMap<String, String>, platform: &str) -> PathBuf {
-    if let Some(override_dir) = env
-        .get(COWORK_HOME_OVERRIDE_ENV)
-        .map(|s| s.trim())
+    if let Some(override_dir) = get_env_for_platform(env, COWORK_HOME_OVERRIDE_ENV, platform)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         return canonicalize_sync(Path::new(override_dir));
@@ -708,5 +725,48 @@ mod tests {
         );
         // Names that merely start with a device name are ordinary.
         assert!(strip_windows_verbatim_prefix(r"\\?\C:\console\conf\com10\lpt").is_some());
+    }
+
+    #[test]
+    fn resolve_home_dir_matches_override_case_insensitively_on_win32_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let override_dir = tmp.path().join("custom-home");
+        let exact_dir = tmp.path().join("exact-home");
+        let posix_home = tmp.path().join("posix-home");
+        fs::create_dir_all(&override_dir).unwrap();
+        fs::create_dir_all(&exact_dir).unwrap();
+        fs::create_dir_all(&posix_home).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            "cowork_home_override".to_string(),
+            format!(" {} ", override_dir.to_string_lossy()),
+        );
+        env.insert(
+            "HOME".to_string(),
+            posix_home.to_string_lossy().into_owned(),
+        );
+
+        assert_eq!(
+            resolve_home_dir(&env, "win32"),
+            canonicalize_sync(&override_dir)
+        );
+        assert_eq!(
+            resolve_home_dir(&env, "darwin"),
+            canonicalize_sync(&posix_home)
+        );
+        assert_eq!(
+            resolve_home_dir(&env, "linux"),
+            canonicalize_sync(&posix_home)
+        );
+
+        env.insert(
+            COWORK_HOME_OVERRIDE_ENV.to_string(),
+            exact_dir.to_string_lossy().into_owned(),
+        );
+        assert_eq!(
+            resolve_home_dir(&env, "win32"),
+            canonicalize_sync(&exact_dir)
+        );
     }
 }

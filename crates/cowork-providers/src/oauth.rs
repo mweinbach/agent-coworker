@@ -21,10 +21,11 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::sse::{MAX_ERROR_BODY_BYTES, build_http_client, read_body_capped};
+use crate::sse::{MAX_ERROR_BODY_BYTES, build_http_client, read_body_capped, read_body_limited};
 
 const CALLBACK_WAIT_TIMEOUT_SECS: u64 = 180;
 const TOKEN_HTTP_TIMEOUT_SECS: u64 = 30;
+const MAX_OAUTH_TOKEN_BODY_BYTES: usize = 128 * 1024;
 const MAX_OAUTH_EXPIRES_IN_SECS: i64 = 10 * 365 * 24 * 60 * 60;
 const REFRESH_FRESHNESS_SKEW_SECS: i64 = 60;
 
@@ -681,7 +682,12 @@ async fn exchange_oauth_token(
         ));
     }
 
-    let parsed: TokenEndpointResponse = resp.json().await.map_err(|err| {
+    let body = read_body_limited(resp, MAX_OAUTH_TOKEN_BODY_BYTES)
+        .await
+        .map_err(|err| {
+            ProviderTransportError::protocol(format!("Invalid OAuth token JSON response: {err}"))
+        })?;
+    let parsed: TokenEndpointResponse = serde_json::from_slice(&body).map_err(|err| {
         ProviderTransportError::protocol(format!("Invalid OAuth token JSON response: {err}"))
     })?;
 

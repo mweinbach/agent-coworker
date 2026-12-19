@@ -592,6 +592,10 @@ fn is_publicly_routable_ipv4(v4: Ipv4Addr) -> bool {
     if a == 192 && b == 0 && c == 0 {
         return false;
     }
+    // 6to4 relay anycast (192.88.99.0/24)
+    if a == 192 && b == 88 && c == 99 {
+        return false;
+    }
     // Benchmarking (198.18.0.0/15)
     if a == 198 && (b == 18 || b == 19) {
         return false;
@@ -627,12 +631,32 @@ fn is_publicly_routable_ip(ip: IpAddr) -> bool {
             if (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xffc0) == 0xfec0 {
                 return false;
             }
+            // Discard-only prefix (0100::/64)
+            if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
+                return false;
+            }
+            // Teredo tunneling (2001:0000::/32)
+            if segs[0] == 0x2001 && segs[1] == 0x0000 {
+                return false;
+            }
+            // Benchmarking (2001:0002::/48)
+            if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000 {
+                return false;
+            }
             // Documentation prefix (2001:db8::/32)
             if segs[0] == 0x2001 && segs[1] == 0x0db8 {
                 return false;
             }
+            // 6to4 prefix (2002::/16)
+            if segs[0] == 0x2002 {
+                return false;
+            }
             // NAT64 well-known and local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48)
             if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                return false;
+            }
+            // IPv4-translated prefix (::ffff:0:0:0/96)
+            if matches!(segs, [0, 0, 0, 0, 0xffff, 0, _, _]) {
                 return false;
             }
             true
@@ -784,6 +808,33 @@ mod tests {
         )));
         assert!(!is_publicly_routable_ip(IpAddr::V6(
             "64:ff9b:1::10.0.0.1".parse().unwrap()
+        )));
+        assert!(!is_publicly_routable_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 88, 99, 1
+        ))));
+        assert!(!is_publicly_routable_ip(IpAddr::V6(
+            "2002:7f00:1::1".parse().unwrap()
+        )));
+        assert!(!is_publicly_routable_ip(IpAddr::V6(
+            "2001:0000:4136:e378::1".parse().unwrap()
+        )));
+        assert!(!is_publicly_routable_ip(IpAddr::V6(
+            "2001:0002::1".parse().unwrap()
+        )));
+        assert!(!is_publicly_routable_ip(IpAddr::V6(
+            "0100::1".parse().unwrap()
+        )));
+        assert!(!is_publicly_routable_ip(IpAddr::V6(
+            "::ffff:0:127.0.0.1".parse().unwrap()
+        )));
+        assert!(!is_publicly_routable_ip(IpAddr::V6(
+            "::ffff:192.88.99.1".parse().unwrap()
+        )));
+        assert!(is_publicly_routable_ip(IpAddr::V6(
+            "2001:4860:4860::8888".parse().unwrap()
+        )));
+        assert!(is_publicly_routable_ip(IpAddr::V6(
+            "2001:2:1::1".parse().unwrap()
         )));
 
         for blocked in [

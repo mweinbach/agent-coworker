@@ -162,6 +162,34 @@ impl Drop for InFlightCounterGuard {
     }
 }
 
+struct ActiveCancelGuard {
+    active_cancels: Arc<DashMap<u64, watch::Sender<bool>>>,
+    job_id: u64,
+}
+
+impl ActiveCancelGuard {
+    fn register(
+        active_cancels: Arc<DashMap<u64, watch::Sender<bool>>>,
+        job_id: u64,
+    ) -> (Self, watch::Receiver<bool>) {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        active_cancels.insert(job_id, cancel_tx);
+        let guard = Self {
+            active_cancels,
+            job_id,
+        };
+        (guard, cancel_rx)
+    }
+}
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        if let Some((_, cancel_tx)) = self.active_cancels.remove(&self.job_id) {
+            let _ = cancel_tx.send(true);
+        }
+    }
+}
+
 const FORBIDDEN_SOFFICE_SCHEMES: [&str; 12] = [
     "macro:",
     "vnd.sun.star.script:",
@@ -729,8 +757,8 @@ impl SofficeRunner {
         sreq.read_denied_roots = read_denied_roots;
 
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.active_cancels.insert(job_id, cancel_tx);
+        let (cancel_guard, cancel_rx) =
+            ActiveCancelGuard::register(self.active_cancels.clone(), job_id);
 
         let started = Instant::now();
         let exec_res = self
@@ -741,7 +769,7 @@ impl SofficeRunner {
                 None::<fn(Option<&str>) -> std::future::Ready<bool>>,
             )
             .await;
-        self.active_cancels.remove(&job_id);
+        drop(cancel_guard);
         let duration_ms = started.elapsed().as_millis() as u64;
 
         // Clean up the temporary profile & scratch dir immediately now that the child process group has exited.
@@ -866,8 +894,8 @@ impl SofficeRunner {
         sreq.read_denied_roots = read_denied_roots;
 
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.active_cancels.insert(job_id, cancel_tx);
+        let (cancel_guard, cancel_rx) =
+            ActiveCancelGuard::register(self.active_cancels.clone(), job_id);
         let exec_res = self
             .sandbox_runner
             .run_with_approval(
@@ -876,7 +904,7 @@ impl SofficeRunner {
                 None::<fn(Option<&str>) -> std::future::Ready<bool>>,
             )
             .await;
-        self.active_cancels.remove(&job_id);
+        drop(cancel_guard);
         scratch_guard.cleanup_now();
 
         if exec_res.error_code == Some(SandboxErrorCode::Timeout) {
@@ -1153,5 +1181,33 @@ mod tests {
             "linux",
         );
         assert_eq!(linux, "/usr/bin:/LO/program:/bin");
+    }
+
+    #[test]
+    fn active_cancel_guard_removes_and_signals_on_drop() {
+        let active_cancels = Arc::new(DashMap::new());
+        let (guard, cancel_rx) = ActiveCancelGuard::register(active_cancels.clone(), 42);
+        assert!(active_cancels.contains_key(&42));
+        assert!(!*cancel_rx.borrow());
+
+        drop(guard);
+        assert!(!active_cancels.contains_key(&42));
+        assert!(*cancel_rx.borrow());
+    }
+
+    #[test]
+    fn active_cancel_guard_drop_after_shutdown_clear_preserves_newer_jobs() {
+        let active_cancels = Arc::new(DashMap::new());
+        let (guard, cancel_rx) = ActiveCancelGuard::register(active_cancels.clone(), 7);
+        for entry in active_cancels.iter() {
+            let _ = entry.value().send(true);
+        }
+        active_cancels.clear();
+        let (_other, _other_rx) = ActiveCancelGuard::register(active_cancels.clone(), 8);
+
+        drop(guard);
+        assert!(!active_cancels.contains_key(&7));
+        assert!(active_cancels.contains_key(&8));
+        assert!(*cancel_rx.borrow());
     }
 }

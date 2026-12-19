@@ -263,8 +263,13 @@ struct EntrySignature {
     digest: String,
 }
 
+fn is_recovery_directory_name(name: &str) -> bool {
+    name.get(..RECOVERY_DIRECTORY_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(RECOVERY_DIRECTORY_PREFIX))
+}
+
 fn is_excluded_top_level_name(name: &str) -> bool {
-    name == MODEL_SCRATCHPAD_DIRNAME || name.starts_with(RECOVERY_DIRECTORY_PREFIX)
+    name.eq_ignore_ascii_case(MODEL_SCRATCHPAD_DIRNAME) || is_recovery_directory_name(name)
 }
 
 fn sanitize_session_dir_name(session_id: &str) -> Result<String, String> {
@@ -390,7 +395,7 @@ pub fn workspace_recovery_failure_reason(working_directory: &Path) -> Option<Str
     let entries = fs::read_dir(working_directory).ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(RECOVERY_DIRECTORY_PREFIX) {
+        if is_recovery_directory_name(&name) {
             return Some(format!(
                 "Workspace contains an unfinished restore recovery directory ({name}). Resolve or inspect it before running another backup operation."
             ));
@@ -1944,6 +1949,60 @@ mod cross_device_tests;
 #[cfg(all(test, unix))]
 #[path = "backups_readonly_dir_tests.rs"]
 mod readonly_dir_tests;
+
+#[cfg(test)]
+mod excluded_name_tests {
+    use super::*;
+
+    #[test]
+    fn excluded_top_level_and_recovery_names_fold_ascii_case() {
+        for excluded in [
+            ".ModelScratchpad",
+            ".modelscratchpad",
+            ".MODELSCRATCHPAD",
+            ".mOdElScRaTcHpAd",
+            ".restore-rollback-abc",
+            ".RESTORE-ROLLBACK-ABC",
+            ".Restore-Rollback-123",
+        ] {
+            assert!(
+                is_excluded_top_level_name(excluded),
+                "{excluded:?} should be excluded"
+            );
+            assert!(
+                validate_contained_relative_path(&format!("{excluded}/file.txt")).is_err(),
+                "{excluded:?} archive entry should be rejected"
+            );
+            assert!(
+                validate_contained_relative_path(&format!("./{excluded}/file.txt")).is_err(),
+                "./{excluded:?} archive entry should be rejected"
+            );
+        }
+
+        for allowed in [
+            "notes.txt",
+            ".ModelScratchpad2",
+            ".restore-rollback",
+            "éééééééééééééééééé",
+        ] {
+            assert!(
+                !is_excluded_top_level_name(allowed),
+                "{allowed:?} should not be excluded"
+            );
+            assert!(validate_contained_relative_path(&format!("{allowed}/file.txt")).is_ok());
+        }
+        assert!(validate_contained_relative_path("nested/.modelscratchpad/file.txt").is_ok());
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(workspace_recovery_failure_reason(dir.path()).is_none());
+        fs::create_dir(dir.path().join("normal")).unwrap();
+        assert!(workspace_recovery_failure_reason(dir.path()).is_none());
+        fs::create_dir(dir.path().join(".RESTORE-ROLLBACK-upper")).unwrap();
+        let reason = workspace_recovery_failure_reason(dir.path())
+            .expect("uppercase recovery dir must be detected");
+        assert!(reason.contains(".RESTORE-ROLLBACK-upper"), "{reason}");
+    }
+}
 
 /// Manages session & workspace backups across primary and fallback backup roots.
 #[derive(Debug, Clone)]

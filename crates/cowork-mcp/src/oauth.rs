@@ -210,6 +210,27 @@ async fn validate_oauth_discovery_url(
     raw: &str,
     server_url: &Url,
 ) -> Result<Url, String> {
+    validate_oauth_discovery_url_with(kind, raw, server_url, |domain, port| async move {
+        // Keep DNS lookup failures open so offline callers/tests passing RFC 2606 synthetic
+        // domains (e.g. `https://idp.example/authorize`) continue to succeed.
+        tokio::net::lookup_host((domain.as_str(), port))
+            .await
+            .ok()
+            .map(|addrs| addrs.map(|a| a.ip()).collect())
+    })
+    .await
+}
+
+async fn validate_oauth_discovery_url_with<F, Fut>(
+    kind: &str,
+    raw: &str,
+    server_url: &Url,
+    lookup: F,
+) -> Result<Url, String>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: Future<Output = Option<Vec<IpAddr>>>,
+{
     let url = require_secure_oauth_endpoint(kind, raw)?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(format!("OAuth {kind} must not contain credentials: {raw}"));
@@ -236,12 +257,11 @@ async fn validate_oauth_discovery_url(
                     "OAuth {kind} targets a blocked/internal hostname: {raw}"
                 ));
             }
-            if !server_is_loopback
-                && let Some(port) = url.port_or_known_default()
-                && let Ok(addrs) = tokio::net::lookup_host((domain, port)).await
+            if let Some(port) = url.port_or_known_default()
+                && let Some(ips) = lookup(domain.to_owned(), port).await
             {
-                for addr in addrs {
-                    if is_blocked_ssrf_ip(addr.ip(), false) {
+                for ip in ips {
+                    if is_blocked_ssrf_ip(ip, server_is_loopback) {
                         return Err(format!(
                             "OAuth {kind} resolves to a blocked/private IP address: {raw}"
                         ));
@@ -1344,7 +1364,7 @@ async fn complete_mcp_oauth_callback_locked(
     let expires_at = tok_json
         .get("expires_in")
         .and_then(Value::as_u64)
-        .map(|secs| now_epoch_ms() + secs.saturating_mul(1_000));
+        .map(|secs| token_expires_at_ms(now_epoch_ms(), secs));
 
     let tokens = StoredOAuthTokens {
         access_token,
@@ -1379,6 +1399,10 @@ async fn complete_mcp_oauth_callback_locked(
         ok: true,
         message: "OAuth authorization completed.".to_owned(),
     })
+}
+
+fn token_expires_at_ms(now_ms: u64, expires_in_secs: u64) -> u64 {
+    now_ms.saturating_add(expires_in_secs.saturating_mul(1_000))
 }
 
 /// Extracts the authorization code from a manually pasted callback value.
@@ -1519,7 +1543,7 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
     let expires_at = tok_json
         .get("expires_in")
         .and_then(Value::as_u64)
-        .map(|secs| now_epoch_ms() + secs.saturating_mul(1_000));
+        .map(|secs| token_expires_at_ms(now_epoch_ms(), secs));
     let next_refresh_token = tok_json
         .get("refresh_token")
         .and_then(Value::as_str)
@@ -1795,6 +1819,77 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_url_validator_checks_resolved_ips_for_loopback_servers() {
+        let loopback_server = Url::parse("http://127.0.0.1:9000/mcp").unwrap();
+        let remote_server = Url::parse("https://mcp.example.com/rpc").unwrap();
+
+        for blocked_ip in [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+        ] {
+            let err = validate_oauth_discovery_url_with(
+                "resource_metadata",
+                "https://rebind.example/meta",
+                &loopback_server,
+                |_, _| async move { Some(vec![blocked_ip]) },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("resolves to a blocked/private IP"), "{err}");
+        }
+
+        // Loopback servers still allow domains resolving to loopback, public IPs, or NXDOMAIN.
+        for (url, resolved) in [
+            (
+                "http://localhost:9000/token",
+                Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+            ),
+            (
+                "https://idp.example/authorize",
+                Some(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
+            ),
+            ("https://idp.example/authorize", None),
+        ] {
+            assert!(
+                validate_oauth_discovery_url_with(
+                    "authorization_endpoint",
+                    url,
+                    &loopback_server,
+                    |_, _| async move { resolved },
+                )
+                .await
+                .is_ok(),
+                "loopback server should accept {url}"
+            );
+        }
+
+        // Remote servers still block domains resolving to loopback.
+        assert!(
+            validate_oauth_discovery_url_with(
+                "resource_metadata",
+                "https://rebind.example/meta",
+                &remote_server,
+                |_, _| async { Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]) },
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn token_expires_at_ms_saturates_without_overflow() {
+        assert_eq!(token_expires_at_ms(1_000, 3_600), 3_601_000);
+        assert_eq!(token_expires_at_ms(1_700_000_000_000, u64::MAX), u64::MAX);
+        assert_eq!(
+            token_expires_at_ms(1_700_000_000_000, u64::MAX / 1_000),
+            u64::MAX
+        );
+        assert_eq!(token_expires_at_ms(u64::MAX - 500, 1), u64::MAX);
     }
 
     #[tokio::test]

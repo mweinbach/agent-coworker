@@ -537,12 +537,11 @@ pub(super) fn toolbar(
             .label(format!("Value of {}", e.address))
             .placeholder("Cell value")
             .on_edit(|s: &mut AppState| {
-                &mut s
-                    .preview_ui
-                    .sheet_editor
-                    .as_mut()
-                    .expect("editor is mounted")
-                    .input
+                if let Some(editor) = s.preview_ui.sheet_editor.as_mut() {
+                    &mut editor.input
+                } else {
+                    &mut s.preview_ui.retired_field
+                }
             })
             .on_change(|s: &mut AppState, _| {
                 if let Some(e) = &mut s.preview_ui.sheet_editor {

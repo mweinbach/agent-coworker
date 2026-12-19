@@ -425,9 +425,19 @@ impl OpenTunnelBridgeHandle {
     }
 
     pub async fn stop(self) {
+        self.stop_with_timeout(Duration::from_secs(3)).await;
+    }
+
+    async fn stop_with_timeout(self, timeout: Duration) {
         self.stopped.store(true, Ordering::SeqCst);
         self.stop_notify.notify_waiters();
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.supervisor_task).await;
+        let mut supervisor_task = self.supervisor_task;
+        if tokio::time::timeout(timeout, &mut supervisor_task)
+            .await
+            .is_err()
+        {
+            supervisor_task.abort();
+        }
     }
 }
 
@@ -681,7 +691,7 @@ async fn run_single_bridge_session(
     loop {
         let stop_fut = stop_notify.notified();
         tokio::pin!(stop_fut);
-        if stopped.load(Ordering::SeqCst) {
+        if stop_fut.as_mut().enable() || stopped.load(Ordering::SeqCst) {
             break;
         }
 
@@ -978,7 +988,7 @@ pub async fn connect_open_tunnel_bridge(
 
             let stop_fut = stop_notify_clone.notified();
             tokio::pin!(stop_fut);
-            if stopped_clone.load(Ordering::SeqCst) {
+            if stop_fut.as_mut().enable() || stopped_clone.load(Ordering::SeqCst) {
                 break;
             }
             tokio::select! {
@@ -1180,5 +1190,48 @@ mod tests {
             )
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn stop_aborts_unresponsive_supervisor_task_on_timeout() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let supervisor_task = tokio::spawn(async move {
+            let _guard = done_tx;
+            std::future::pending::<()>().await;
+        });
+        let handle = OpenTunnelBridgeHandle {
+            session: Arc::new(RwLock::new(String::new())),
+            routes: Arc::new(RwLock::new(Vec::new())),
+            stopped: Arc::clone(&stopped),
+            stop_notify,
+            supervisor_task,
+        };
+
+        handle.stop_with_timeout(Duration::from_millis(30)).await;
+        assert!(stopped.load(Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .expect("timed-out supervisor task must be aborted promptly")
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn enabled_stop_notified_captures_concurrent_notify_before_select() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+        let stop_fut = stop_notify.notified();
+        tokio::pin!(stop_fut);
+        assert!(!stop_fut.as_mut().enable());
+        assert!(!stopped.load(Ordering::SeqCst));
+
+        // Simulate `stop()` firing after `stopped.load()` returned false and before `select!`.
+        stopped.store(true, Ordering::SeqCst);
+        stop_notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_millis(200), &mut stop_fut)
+            .await
+            .expect("enabled Notified future must not miss a concurrent notify_waiters");
     }
 }

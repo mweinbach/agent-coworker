@@ -157,13 +157,9 @@ pub(super) fn expandable(surface: El, image: &Image, label: &str) -> El {
             let Some(thread) = s.route().active_thread_id.clone() else {
                 return;
             };
-            let viewer = &mut s.chat_ui.image_viewer;
-            viewer.picture = Some(Picture {
-                image: image.clone(),
-                label: label.clone(),
-                thread,
-                backing: None,
-            });
+            s.chat_ui
+                .image_viewer
+                .open_image(thread, image.clone(), label.clone());
             tx.focus(image_zoom::KEY, false);
         })
 }

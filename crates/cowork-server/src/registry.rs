@@ -737,6 +737,33 @@ impl Default for ConnectionAccessFlags {
     }
 }
 
+/// RAII guard holding `LiveSession::busy = true` (with `idle_since` cleared) while a mutating
+/// operation runs on a thread, restoring `idle_since` when unsubscribed and waking
+/// [`ServerRuntimeState::turn_settled_notify`] on drop.
+pub(crate) struct SessionBusyClaimGuard {
+    live: Arc<Mutex<LiveSession>>,
+    turn_settled_notify: Arc<Notify>,
+}
+
+impl SessionBusyClaimGuard {
+    pub(crate) fn live(&self) -> &Arc<Mutex<LiveSession>> {
+        &self.live
+    }
+}
+
+impl Drop for SessionBusyClaimGuard {
+    fn drop(&mut self) {
+        {
+            let mut live = self.live.lock();
+            live.busy = false;
+            if live.subscribers.is_empty() {
+                live.idle_since = Some(Instant::now());
+            }
+        }
+        self.turn_settled_notify.notify_waiters();
+    }
+}
+
 pub struct ServerRuntimeState {
     pub working_directory: PathBuf,
     pub homedir: PathBuf,
@@ -2559,6 +2586,70 @@ impl ServerRuntimeState {
         Ok(Some(installed))
     }
 
+    /// Claims `live.busy` on `thread_id` only if it is currently loaded in memory.
+    /// Returns `Ok(None)` when unloaded (unless a turn is active or in setup).
+    pub(crate) fn try_claim_session_busy_if_loaded(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<SessionBusyClaimGuard>, String> {
+        loop {
+            if self.turn_setup_interrupts.contains_key(thread_id) {
+                return Err("Agent is busy".to_owned());
+            }
+            let Some(live_arc) = self.get_live_thread(thread_id) else {
+                if self.turn_setup_interrupts.contains_key(thread_id)
+                    || self.active_turns.contains_key(thread_id)
+                {
+                    return Err("Agent is busy".to_owned());
+                }
+                return Ok(None);
+            };
+            {
+                let mut live = live_arc.lock();
+                if live.busy || self.active_turns.contains_key(thread_id) {
+                    return Err("Agent is busy".to_owned());
+                }
+                live.busy = true;
+                live.idle_since = None;
+            }
+            let guard = SessionBusyClaimGuard {
+                live: Arc::clone(&live_arc),
+                turn_settled_notify: Arc::clone(&self.turn_settled_notify),
+            };
+            // Re-check after releasing `live_arc.lock()` (preserving `sessions -> live` lock
+            // order) so an idle eviction racing our claim cannot leave us holding a detached
+            // `LiveSession` instead of the active map entry.
+            if self
+                .get_live_thread(thread_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, &live_arc))
+            {
+                return Ok(Some(guard));
+            }
+            drop(guard);
+        }
+    }
+
+    /// Loads `thread_id` from `SessionDb` if needed and claims `live.busy` on the active entry.
+    /// Returns `Ok(None)` when the thread does not exist (unless a turn is active or in setup).
+    pub(crate) fn try_claim_session_busy(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<SessionBusyClaimGuard>, String> {
+        loop {
+            if let Some(guard) = self.try_claim_session_busy_if_loaded(thread_id)? {
+                return Ok(Some(guard));
+            }
+            if self.try_load_thread(thread_id)?.is_none() {
+                if self.turn_setup_interrupts.contains_key(thread_id)
+                    || self.active_turns.contains_key(thread_id)
+                {
+                    return Err("Agent is busy".to_owned());
+                }
+                return Ok(None);
+            }
+        }
+    }
+
     /// Validates that `thread_id` exists and registers `connection_id` as a subscriber, mirroring
     /// `turn/start`. Used by thread-targeting methods that do not otherwise attach a live session.
     pub fn ensure_thread_subscription(
@@ -2683,6 +2774,7 @@ impl ServerRuntimeState {
             // Check and remove under the map's shard lock so a concurrent `subscribe` either
             // registers first (and keeps the session) or observes the eviction and rehydrates.
             if !has_running_children
+                && !self.turn_setup_interrupts.contains_key(&id)
                 && !self.active_turns.contains_key(&id)
                 && self
                     .sessions
@@ -2692,21 +2784,50 @@ impl ServerRuntimeState {
                     })
                     .is_some()
             {
-                if let Some(prev_im) = prev_im {
+                // Preserve `sessions -> active_turns -> interaction_managers` lock order and drop
+                // removed `Arc`s only after the shard locks release. Prune auxiliary per-thread
+                // maps only while `id` stays absent from `sessions`, `turn_setup_interrupts`, and
+                // `active_turns`, and no external holder shares the `Arc`.
+                let _pruned = if let dashmap::mapref::entry::Entry::Vacant(_no_session) =
+                    self.sessions.entry(id.clone())
+                    && !self.turn_setup_interrupts.contains_key(&id)
+                    && let dashmap::mapref::entry::Entry::Vacant(_no_turn) =
+                        self.active_turns.entry(id.clone())
+                {
                     let has_running_children = self
                         .agent_controls
                         .get(&id)
                         .is_some_and(|ctrl| ctrl.list(false).iter().any(|a| a.busy));
-                    // Preserve `active_turns -> interaction_managers` lock order and only drop the
-                    // pre-eviction manager when no turn, child run, or pending prompt is active.
-                    if !has_running_children
-                        && let dashmap::mapref::entry::Entry::Vacant(_no_turn) =
-                            self.active_turns.entry(id.clone())
+                    let im = if let Some(prev_im) = prev_im
+                        && !has_running_children
                     {
                         self.interaction_managers
-                            .remove_if(&id, |_, im| Arc::ptr_eq(im, &prev_im) && !im.has_pending());
-                    }
-                }
+                            .remove_if(&id, |_, im| Arc::ptr_eq(im, &prev_im) && !im.has_pending())
+                    } else {
+                        None
+                    };
+                    let ledger = self
+                        .idempotency_ledgers
+                        .remove_if(&id, |_, v| Arc::strong_count(v) == 1);
+                    let gate = self.thread_emit_gates.remove_if(&id, |_, v| {
+                        Arc::strong_count(v) == 1
+                            && v.all_persisted()
+                            && v.lock().emitted_requests.is_empty()
+                    });
+                    let persist_lock = self
+                        .session_persist_locks
+                        .remove_if(&id, |_, v| Arc::strong_count(v) == 1);
+                    let ctrl = if !has_running_children {
+                        self.agent_controls.remove_if(&id, |_, v| {
+                            Arc::strong_count(v) == 1 && !v.list(false).iter().any(|a| a.busy)
+                        })
+                    } else {
+                        None
+                    };
+                    Some((im, ledger, gate, persist_lock, ctrl))
+                } else {
+                    None
+                };
                 let cache = Arc::clone(&self.mcp_tool_cache);
                 let evicted_id = id.clone();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -2722,7 +2843,24 @@ impl ServerRuntimeState {
     }
 
     pub fn build_replay_health(&self, thread_id: &str, after_seq: u64) -> Option<ReplayHealth> {
-        let health = self.journal.get_health(thread_id).ok()?;
+        let health = match self.journal.get_health(thread_id) {
+            Ok(health) => health,
+            Err(err) => {
+                tracing::warn!(
+                    thread_id,
+                    error = %err,
+                    "failed to read thread journal health; requiring snapshot"
+                );
+                return Some(ReplayHealth {
+                    trusted: false,
+                    snapshot_required: true,
+                    reason: "journal_read_failed".to_owned(),
+                    tail_seq: 0,
+                    failed_write_count: 0,
+                    dropped_event_count: 0,
+                });
+            }
+        };
         let reason = if !health.trusted {
             "journal_write_failed"
         } else if after_seq > health.tail_seq {
@@ -2784,7 +2922,7 @@ impl ServerRuntimeState {
                 }
                 let mut replayed_request_ids = HashSet::new();
                 if after_seq > 0
-                    && replay_health.as_ref().is_none_or(|h| h.trusted)
+                    && replay_health.as_ref().is_some_and(|h| h.trusted)
                     && let Ok(events) = self.journal.list(thread_id, after_seq, None)
                 {
                     for ev in events {
@@ -3412,21 +3550,21 @@ impl ServerRuntimeState {
         model: &str,
     ) -> Result<Value, String> {
         self.ensure_thread_execution_workspace(thread_id)?;
-        let Some(live_arc) = self.load_thread(thread_id) else {
-            return Err("cowork/session/model/set requires threadId and model".to_owned());
-        };
         let trimmed_model = model.trim();
         if trimmed_model.is_empty() {
             return Err("Model ID must not be empty".to_owned());
         }
+        // `ProviderAuthManager.setModel` rejected a switch while the agent was running: the
+        // turn writes its provider continuation state back to the session when it settles.
+        // Hold `SessionBusyClaimGuard` across workspace-default and session persistence so a
+        // concurrent `turn/start`, config write, or idle eviction cannot race the switch.
+        let Some(busy_guard) = self.try_claim_session_busy(thread_id)? else {
+            return Err("cowork/session/model/set requires threadId and model".to_owned());
+        };
+        let live_arc = Arc::clone(busy_guard.live());
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let (event, root_selection) = {
             let mut live = live_arc.lock();
-            // `ProviderAuthManager.setModel` rejected a switch while the agent was running: the
-            // turn writes its provider continuation state back to the session when it settles.
-            if live.busy || self.active_turns.contains_key(thread_id) {
-                return Err("Agent is busy".to_owned());
-            }
             let prev_provider = live.provider;
             let prev_model = live.model.clone();
             if let Some(p_str) = provider_raw.map(str::trim).filter(|s| !s.is_empty()) {
@@ -3479,6 +3617,7 @@ impl ServerRuntimeState {
         self.persist_live_session(&live_arc, "config_updated")
             .await
             .map_err(|e| e.to_string())?;
+        drop(busy_guard);
         // TS `applyPreparedModelSelection` emitted the update through the notification
         // projector, so every client subscribed to the thread (not only the requester) learns
         // the new selection.
@@ -4165,22 +4304,6 @@ impl ServerRuntimeState {
         // Hold an RAII busy reservation on the targeted thread BEFORE mutating
         // `.cowork/config.json` on disk so a concurrent `turn/start` cannot race the write and
         // leave `.cowork/config.json` mutated after returning `Err("Agent is busy")` (`SRV-18`).
-        struct BusyClaimGuard {
-            live: Arc<Mutex<LiveSession>>,
-            turn_settled_notify: Arc<Notify>,
-        }
-        impl Drop for BusyClaimGuard {
-            fn drop(&mut self) {
-                {
-                    let mut live = self.live.lock();
-                    live.busy = false;
-                    if live.subscribers.is_empty() {
-                        live.idle_since = Some(Instant::now());
-                    }
-                }
-                self.turn_settled_notify.notify_waiters();
-            }
-        }
         let busy_guard = if let Some((tid, live_arc)) = &mut target {
             loop {
                 {
@@ -4191,7 +4314,7 @@ impl ServerRuntimeState {
                     live.busy = true;
                     live.idle_since = None;
                 }
-                let guard = BusyClaimGuard {
+                let guard = SessionBusyClaimGuard {
                     live: Arc::clone(live_arc),
                     turn_settled_notify: Arc::clone(&self.turn_settled_notify),
                 };
@@ -4463,6 +4586,8 @@ impl ServerRuntimeState {
     async fn wait_for_turns_to_settle(&self, session_ids: &[String], deadline: Instant) {
         loop {
             let notified = self.turn_settled_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             // In the handoff the runner is installed before its setup flag is removed.
             // Look at setup first so we cannot miss a turn that activates between the reads.
             let Some(busy) = session_ids.iter().find(|id| {
@@ -4944,6 +5069,8 @@ impl ServerRuntimeState {
                 }
             }
             let notified = self.startup_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let st = self.startup_state.lock();
                 if st.ready || st.error.is_some() {
@@ -6906,6 +7033,196 @@ mod tests {
             assert!(!live.busy);
             assert!(live.idle_since.is_none());
         }
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn evict_idle_sessions_prunes_unreferenced_auxiliary_maps() {
+        let (_tmp, ws, runtime) = make_test_runtime().await;
+        let (thread_a, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let _ = runtime.ensure_thread_idempotency_ledger(&thread_a.id);
+        let _ = runtime.thread_emit_gate(&thread_a.id);
+        drop(
+            runtime
+                .session_persist_locks
+                .entry(thread_a.id.clone())
+                .or_default(),
+        );
+        runtime.unsubscribe("conn-1", &thread_a.id);
+        assert_eq!(runtime.evict_idle_sessions(Duration::ZERO), 1);
+        assert!(!runtime.idempotency_ledgers.contains_key(&thread_a.id));
+        assert!(!runtime.thread_emit_gates.contains_key(&thread_a.id));
+        assert!(!runtime.session_persist_locks.contains_key(&thread_a.id));
+
+        let (thread_b, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let held_ledger = runtime.ensure_thread_idempotency_ledger(&thread_b.id);
+        let held_gate = runtime.thread_emit_gate(&thread_b.id);
+        let held_persist = Arc::clone(
+            runtime
+                .session_persist_locks
+                .entry(thread_b.id.clone())
+                .or_default()
+                .value(),
+        );
+        runtime.unsubscribe("conn-1", &thread_b.id);
+        assert_eq!(runtime.evict_idle_sessions(Duration::ZERO), 1);
+        assert!(runtime.idempotency_ledgers.contains_key(&thread_b.id));
+        assert!(runtime.thread_emit_gates.contains_key(&thread_b.id));
+        assert!(runtime.session_persist_locks.contains_key(&thread_b.id));
+        drop((held_ledger, held_gate, held_persist));
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn try_claim_session_busy_and_set_session_model_guard_lifecycle() {
+        let (_tmp, ws, runtime) = make_test_runtime().await;
+        let (thread, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let tid = thread.id;
+        runtime.unsubscribe("conn-1", &tid);
+
+        assert!(
+            runtime
+                .try_claim_session_busy("missing-thread")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            runtime
+                .try_claim_session_busy_if_loaded("missing-thread")
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(runtime.evict_idle_sessions(Duration::ZERO), 1);
+        assert!(
+            runtime
+                .try_claim_session_busy_if_loaded(&tid)
+                .unwrap()
+                .is_none()
+        );
+
+        let guard = runtime
+            .try_claim_session_busy(&tid)
+            .unwrap()
+            .expect("loads and claims evicted thread");
+        let live_arc = Arc::clone(guard.live());
+        assert!(live_arc.lock().busy);
+        assert_eq!(
+            runtime.try_claim_session_busy(&tid).err().as_deref(),
+            Some("Agent is busy")
+        );
+        assert_eq!(
+            runtime
+                .set_session_model(&tid, Some("openai"), "gpt-5")
+                .await
+                .unwrap_err(),
+            "Agent is busy"
+        );
+
+        let notified = runtime.turn_settled_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        drop(guard);
+        {
+            let live = live_arc.lock();
+            assert!(!live.busy);
+            assert!(live.idle_since.is_some());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), notified)
+                .await
+                .is_ok()
+        );
+
+        assert!(
+            runtime
+                .set_session_model(&tid, Some("no-such-provider"), "gpt-5")
+                .await
+                .is_err()
+        );
+        assert!(!live_arc.lock().busy);
+
+        runtime.turn_setup_interrupts.insert(
+            "setup-only".to_owned(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        assert_eq!(
+            runtime
+                .try_claim_session_busy("setup-only")
+                .err()
+                .as_deref(),
+            Some("Agent is busy")
+        );
+        runtime.turn_setup_interrupts.remove("setup-only");
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn build_replay_health_fails_closed_when_journal_errors() {
+        let (_tmp, _ws, runtime) = make_test_runtime().await;
+        runtime.shutdown().await;
+
+        let health = runtime
+            .build_replay_health("thread-after-close", 0)
+            .expect("untrusted health on journal error");
+        assert!(!health.trusted);
+        assert!(health.snapshot_required);
+        assert_eq!(health.reason, "journal_read_failed");
+        assert_eq!(health.tail_seq, 0);
+    }
+
+    #[tokio::test]
+    async fn wait_for_startup_ready_and_turns_to_settle_wake_on_notify() {
+        let (_tmp, _ws, runtime) = make_test_runtime().await;
+        {
+            let mut st = runtime.startup_state.lock();
+            st.ready = false;
+            st.error = None;
+        }
+        let rt_startup = Arc::clone(&runtime);
+        let startup_waiter = tokio::spawn(async move {
+            rt_startup.wait_for_startup_ready().await;
+        });
+        tokio::task::yield_now().await;
+        runtime.startup_state.lock().ready = true;
+        runtime.startup_notify.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(500), startup_waiter)
+            .await
+            .unwrap()
+            .unwrap();
+
+        runtime.turn_setup_interrupts.insert(
+            "t-settle".to_owned(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let rt_settle = Arc::clone(&runtime);
+        let settle_waiter = tokio::spawn(async move {
+            rt_settle
+                .wait_for_turns_to_settle(
+                    &["t-settle".to_owned()],
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .await;
+        });
+        tokio::task::yield_now().await;
+        runtime.turn_setup_interrupts.remove("t-settle");
+        runtime.turn_settled_notify.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(500), settle_waiter)
+            .await
+            .unwrap()
+            .unwrap();
 
         runtime.shutdown().await;
     }

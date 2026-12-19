@@ -215,8 +215,23 @@ fn redact_token_patterns(input: &str) -> String {
         out = redact_assignment_values(&out, needle);
     }
 
-    // Redact common bearer / provider secret prefixes.
-    for prefix in ["Bearer ", "sk-", "AIza", "xoxb-", "ghp_", "gho_"] {
+    // Redact common bearer / HTTP Basic / provider secret prefixes.
+    for prefix in [
+        "Bearer ",
+        "Authorization: Basic ",
+        "sk-",
+        "AIza",
+        "xoxa-",
+        "xoxb-",
+        "xoxp-",
+        "xoxr-",
+        "xoxs-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+    ] {
         out = redact_prefixed_tokens(&out, prefix);
     }
 
@@ -224,40 +239,46 @@ fn redact_token_patterns(input: &str) -> String {
 }
 
 fn redact_assignment_values(input: &str, needle: &str) -> String {
+    // ASCII lowercasing preserves UTF-8 byte lengths and char boundaries.
+    let needle_lower = needle.to_ascii_lowercase();
+    let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(needle) {
-        let prefix_end = pos + needle.len();
-        out.push_str(&rest[..prefix_end]);
+    let mut offset = 0;
+    while let Some(rel_pos) = lower[offset..].find(&needle_lower) {
+        let prefix_end = offset + rel_pos + needle_lower.len();
+        out.push_str(&input[offset..prefix_end]);
         out.push_str("[redacted]");
-        let after = &rest[prefix_end..];
+        let after = &input[prefix_end..];
         let skip = after
             .find(|c: char| is_path_delimiter(c) || c == '&' || c == '#')
             .unwrap_or(after.len());
-        rest = &after[skip..];
+        offset = prefix_end + skip;
     }
-    out.push_str(rest);
+    out.push_str(&input[offset..]);
     out
 }
 
 fn redact_prefixed_tokens(input: &str, prefix: &str) -> String {
+    // ASCII lowercasing preserves UTF-8 byte lengths and char boundaries.
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(prefix) {
-        out.push_str(&rest[..pos]);
-        out.push_str(prefix);
-        let after = &rest[pos + prefix.len()..];
+    let mut offset = 0;
+    while let Some(rel_pos) = lower[offset..].find(&prefix_lower) {
+        let prefix_end = offset + rel_pos + prefix_lower.len();
+        out.push_str(&input[offset..prefix_end]);
+        let after = &input[prefix_end..];
         let token_len = after
             .find(|c: char| is_path_delimiter(c) || matches!(c, ',' | ';' | '&' | '='))
             .unwrap_or(after.len());
         if token_len >= 8 {
             out.push_str("[redacted]");
-            rest = &after[token_len..];
+            offset = prefix_end + token_len;
         } else {
-            rest = after;
+            offset = prefix_end;
         }
     }
-    out.push_str(rest);
+    out.push_str(&input[offset..]);
     out
 }
 
@@ -657,5 +678,54 @@ mod tests {
         let tail = logger.tail(LocalLogFileName::DesktopMain, 4096);
         assert!(!tail.contains("supersecret"));
         assert!(tail.contains("7777"));
+    }
+
+    #[test]
+    fn redact_token_patterns_matches_case_insensitively_and_covers_provider_prefixes() {
+        let assignments = redact_token_patterns(
+            "ws://127.0.0.1/ws?coworkbrowsertoken=tok1&ACCESS_TOKEN=tok2&API_KEY=tok3&ApiKey=tok4&SECRET=tok5",
+        );
+        assert_eq!(
+            assignments,
+            "ws://127.0.0.1/ws?coworkbrowsertoken=[redacted]&ACCESS_TOKEN=[redacted]&API_KEY=[redacted]&ApiKey=[redacted]&SECRET=[redacted]"
+        );
+
+        assert_eq!(
+            redact_token_patterns("café bearer lowertok1234 BEARER UPPERTok1234 naïve"),
+            "café bearer [redacted] BEARER [redacted] naïve"
+        );
+        assert_eq!(
+            redact_token_patterns("Authorization: Basic dXNlcjpwYXNzd29yZA=="),
+            "Authorization: Basic [redacted]=="
+        );
+        assert_eq!(
+            redact_token_patterns("proxy-authorization: basic dXNlcjpwYXNzd29yZA=="),
+            "proxy-authorization: basic [redacted]=="
+        );
+
+        let prose = "basic authentication failed with a basic error";
+        assert_eq!(redact_token_patterns(prose), prose);
+
+        for (prefix, secret) in [
+            ("ghu_", "12345678"),
+            ("GHU_", "abcdefgh"),
+            ("ghs_", "12345678"),
+            ("ghr_", "12345678"),
+            ("xoxa-", "12345678"),
+            ("xoxp-", "12345678"),
+            ("xoxr-", "12345678"),
+            ("xoxs-", "12345678"),
+            ("XOXB-", "abcdefgh"),
+            ("SK-", "12345678"),
+            ("aiza", "12345678"),
+        ] {
+            let input = format!("token={prefix}{secret} ok");
+            let redacted = redact_token_patterns(&input);
+            assert!(
+                !redacted.contains(secret),
+                "expected {prefix}{secret} to be redacted, got {redacted}"
+            );
+            assert_eq!(redacted, format!("token={prefix}[redacted] ok"));
+        }
     }
 }

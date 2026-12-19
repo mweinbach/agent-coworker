@@ -988,6 +988,67 @@ pub(crate) fn resolve_explorer_fs_path(s: &AppState, workspace_id: &str, raw: &s
     }
 }
 
+fn normalize_lexical_abs_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out.is_absolute().then_some(out)
+}
+
+/// Resolves an explorer entry path strictly within its owning workspace root.
+///
+/// Returns `None` when `workspace_id` is missing from `s.workspaces`, the workspace root is not
+/// absolute, or `raw` does not resolve to an absolute path strictly under the workspace root.
+pub(crate) fn resolve_explorer_fs_path_checked(
+    s: &AppState,
+    workspace_id: &str,
+    raw: &str,
+) -> Option<String> {
+    let root = s
+        .workspaces
+        .iter()
+        .find(|w| w.id == workspace_id)
+        .map(|w| w.path.trim())
+        .filter(|p| !p.is_empty())?;
+    let norm_root = normalize_lexical_abs_path(std::path::Path::new(root))?;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut rel = trimmed;
+    while let Some(rest) = rel.strip_prefix("./") {
+        rel = rest;
+    }
+    if rel.is_empty() || rel == "." {
+        return None;
+    }
+    let raw_path = std::path::Path::new(rel);
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        norm_root.join(raw_path)
+    };
+    let norm_target = normalize_lexical_abs_path(&joined)?;
+    if !norm_target.starts_with(&norm_root) || norm_target == norm_root {
+        return None;
+    }
+    Some(norm_target.to_string_lossy().into_owned())
+}
+
 /// Computes the workspace-relative parent directory for refreshing `ListWorkspaceFiles`.
 pub(crate) fn explorer_parent_dir(s: &AppState, workspace_id: &str, raw: &str) -> String {
     let trimmed = raw.trim();
@@ -1742,6 +1803,65 @@ mod tests {
             menu_rect[2] >= 220.0,
             "explorer menu must expand to >= 220px to avoid label truncation, got w={}",
             menu_rect[2]
+        );
+    }
+
+    #[test]
+    fn resolve_explorer_fs_path_checked_rejects_missing_workspace_and_escapes() {
+        let root = std::env::temp_dir().join("cowork-checked-ws");
+        let sibling = std::env::temp_dir().join("cowork-checked-ws-other");
+        let mut s = AppState::default();
+        s.workspaces.push(crate::state::WorkspaceRecord {
+            id: "ws-1".into(),
+            name: "Demo".into(),
+            path: root.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        s.workspaces.push(crate::state::WorkspaceRecord {
+            id: "ws-rel".into(),
+            name: "Relative".into(),
+            path: "relative/ws".into(),
+            ..Default::default()
+        });
+
+        let expected = root
+            .join("src")
+            .join("notes.md")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            resolve_explorer_fs_path_checked(&s, "ws-1", "src/notes.md"),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            resolve_explorer_fs_path_checked(&s, "ws-1", "./src/notes.md"),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            resolve_explorer_fs_path_checked(&s, "ws-1", &expected),
+            Some(expected)
+        );
+
+        assert_eq!(
+            resolve_explorer_fs_path_checked(&s, "ws-missing", "a.md"),
+            None
+        );
+        assert_eq!(resolve_explorer_fs_path_checked(&s, "ws-rel", "a.md"), None);
+        assert_eq!(resolve_explorer_fs_path_checked(&s, "ws-1", ""), None);
+        assert_eq!(resolve_explorer_fs_path_checked(&s, "ws-1", "."), None);
+        assert_eq!(resolve_explorer_fs_path_checked(&s, "ws-1", "./"), None);
+        assert_eq!(
+            resolve_explorer_fs_path_checked(&s, "ws-1", root.to_str().unwrap()),
+            None
+        );
+        assert_eq!(resolve_explorer_fs_path_checked(&s, "ws-1", "src/.."), None);
+        assert_eq!(
+            resolve_explorer_fs_path_checked(&s, "ws-1", "../escape.md"),
+            None
+        );
+        assert_eq!(
+            resolve_explorer_fs_path_checked(&s, "ws-1", sibling.join("a.md").to_str().unwrap()),
+            None
         );
     }
 }

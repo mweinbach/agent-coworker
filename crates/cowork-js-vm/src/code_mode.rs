@@ -876,6 +876,14 @@ fn build_runtime(state: &Arc<HostState>, limits: &CodeModeLimits) -> Runtime {
         })
 }
 
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Strips TypeScript via `oxc` (`SemanticBuilder` + `Transformer`), then runs the `codeMode` async
 /// body on a fresh psychoscript VM with heap, time and value-depth caps and bounded
 /// `tools.search` / `tools.call` RPCs.
@@ -967,6 +975,8 @@ pub async fn execute_code_mode(
         )));
     }
 
+    let _cancel_guard = CancelOnDrop(state.cancel.clone());
+
     let parent_cancel = options.cancel_token;
     let parent_cancelled = async {
         match &parent_cancel {
@@ -1032,4 +1042,72 @@ pub async fn execute_code_mode(
         logs_truncated,
         call_count: state.call_count.load(Ordering::SeqCst),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::Notify;
+
+    struct BlockingCatalog {
+        started: Arc<Notify>,
+        cancelled: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl CodeModeCatalog for BlockingCatalog {
+        async fn search(&self, _query: &str, _cancel: CancellationToken) -> Result<Value, String> {
+            Ok(json!([]))
+        }
+
+        async fn call(
+            &self,
+            _name: &str,
+            _arguments: Value,
+            cancel: CancellationToken,
+        ) -> Result<Value, String> {
+            self.started.notify_one();
+            cancel.cancelled().await;
+            self.cancelled.notify_one();
+            Err("cancelled".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_execute_code_mode_cancels_inflight_catalog_calls() {
+        let started = Arc::new(Notify::new());
+        let cancelled = Arc::new(Notify::new());
+        let catalog = Arc::new(BlockingCatalog {
+            started: Arc::clone(&started),
+            cancelled: Arc::clone(&cancelled),
+        });
+        let started_wait = started.notified();
+        let cancelled_wait = cancelled.notified();
+
+        let task = tokio::spawn(async move {
+            execute_code_mode(
+                r#"return await tools.call("slow", {});"#,
+                catalog,
+                CodeModeOptions {
+                    limits: CodeModeLimits {
+                        timeout_ms: 10_000,
+                        ..CodeModeLimits::default()
+                    },
+                    cancel_token: None,
+                    on_call_event: None,
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), started_wait)
+            .await
+            .expect("catalog call should start");
+        task.abort();
+        let _ = task.await;
+
+        tokio::time::timeout(Duration::from_secs(5), cancelled_wait)
+            .await
+            .expect("dropping execute_code_mode should cancel in-flight catalog call");
+    }
 }

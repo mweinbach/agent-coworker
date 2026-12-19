@@ -853,6 +853,20 @@ fn format_commas(mut n: usize) -> String {
     parts.join(",")
 }
 
+struct WorkflowCancelGuard {
+    cancel_token: CancellationToken,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for WorkflowCancelGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.watcher.take() {
+            h.abort();
+        }
+        self.cancel_token.cancel();
+    }
+}
+
 pub async fn run_workflow(opts: WorkflowRunOptions) -> Result<WorkflowRunOutcome, String> {
     let (compiled_js, compiled_source_hash) = match compile_workflow_source(&opts.script) {
         WorkflowCompileResult::Ok { js, source_hash } => (js, source_hash),
@@ -978,6 +992,10 @@ pub async fn run_workflow(opts: WorkflowRunOptions) -> Result<WorkflowRunOutcome
             }
         })
     });
+    let cancel_guard = WorkflowCancelGuard {
+        cancel_token: cancel_token.clone(),
+        watcher,
+    };
 
     let vm_res = execute_workflow_module(
         WorkflowVmRunOptions {
@@ -988,17 +1006,14 @@ pub async fn run_workflow(opts: WorkflowRunOptions) -> Result<WorkflowRunOutcome
             max_memory_bytes: opts
                 .max_memory_bytes
                 .unwrap_or(DEFAULT_ISOLATE_HEAP_LIMIT_BYTES),
-            cancel_token: Some(cancel_token.clone()),
+            cancel_token: Some(cancel_token),
         },
         Arc::clone(&bridge) as Arc<dyn WorkflowVmBridge>,
     )
     .await;
 
-    if let Some(h) = watcher {
-        h.abort();
-    }
     terminal_claimed.store(true, Ordering::SeqCst);
-    cancel_token.cancel();
+    drop(cancel_guard);
 
     // Ensure any stray live child agents are closed on teardown
     let lingering: Vec<String> = state.lock().live_agent_ids.iter().cloned().collect();
@@ -1064,5 +1079,34 @@ pub async fn run_workflow(opts: WorkflowRunOptions) -> Result<WorkflowRunOutcome
             bridge.emit_progress(Some(outcome_label), Some(&err_msg));
             Err(err_msg)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn workflow_cancel_guard_cancels_token_and_aborts_watcher_on_drop() {
+        let token = CancellationToken::new();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let watcher = tokio::spawn(async move {
+            let _tx = tx;
+            std::future::pending::<()>().await;
+        });
+        let guard = WorkflowCancelGuard {
+            cancel_token: token.clone(),
+            watcher: Some(watcher),
+        };
+        assert!(!token.is_cancelled());
+
+        drop(guard);
+        assert!(token.is_cancelled());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+                .await
+                .expect("watcher should be aborted promptly")
+                .is_err()
+        );
     }
 }

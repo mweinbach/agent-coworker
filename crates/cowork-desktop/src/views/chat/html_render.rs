@@ -625,7 +625,7 @@ impl Expanded {
             .fullscreen_height
             .map(|ch| (ch * zoom_factor + 52.0).ceil())
             .unwrap_or(max_body_h)
-            .clamp(220.0, max_body_h);
+            .clamp(220.0_f32.min(max_body_h), max_body_h);
 
         let endpoint = workspace_http_endpoint(s, self.workspace_id.as_deref());
         let (theme_json, bg_css, theme_sig) = theme_payload(t);

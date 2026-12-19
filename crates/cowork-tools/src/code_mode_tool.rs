@@ -120,6 +120,14 @@ impl Drop for AbortOnDrop {
     }
 }
 
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 struct HarnessCodeModeCatalogBridge {
     catalog: DeferredToolCatalog,
     ctx: ToolExecutionContext,
@@ -403,8 +411,11 @@ impl CodeModeTool {
         code: &str,
         ctx: &ToolExecutionContext,
     ) -> ToolResult<CodeModeExecutionResult> {
-        self.run(code, ctx, self.limits.clone(), CancellationToken::new())
-            .await
+        // Non-yielding path: the token belongs strictly to this call, so dropping the future
+        // cancels the VM immediately without affecting detached cells managed by `code_mode_cells`.
+        let cancel_token = CancellationToken::new();
+        let _cancel_guard = CancelOnDrop(cancel_token.clone());
+        self.run(code, ctx, self.limits.clone(), cancel_token).await
     }
 
     pub(super) async fn run(
@@ -589,4 +600,18 @@ fn base64_image_part(mime_type: &str, data: &str) -> Option<ToolResultPart> {
             data: data.to_owned(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_on_drop_cancels_token_when_dropped() {
+        let token = CancellationToken::new();
+        let guard = CancelOnDrop(token.clone());
+        assert!(!token.is_cancelled());
+        drop(guard);
+        assert!(token.is_cancelled());
+    }
 }

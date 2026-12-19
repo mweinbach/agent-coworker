@@ -34,9 +34,10 @@ use crate::credential_proxy::merge_loopback_no_proxy;
 use crate::managed_runtime::{
     ChecksumAlgorithm, DEFAULT_MAX_METADATA_BYTES, DEFAULT_METADATA_TIMEOUT,
     InstalledManagedBinary, ManagedRuntimeInstallStatus, ManagedRuntimeTarget,
-    atomic_promote_managed_runtime, build_install_http_client, build_isolated_runtime_env,
-    download_and_verify, extract_executable_from_tar_gz, fetch_bounded_bytes,
-    in_flight_install_lock, managed_current_path, managed_executable_path, managed_runtime_root,
+    atomic_promote_managed_runtime, build_install_http_client,
+    build_install_http_client_with_redirect, build_isolated_runtime_env, download_and_verify,
+    extract_executable_from_tar_gz, fetch_bounded_bytes, in_flight_install_lock,
+    managed_current_path, managed_executable_path, managed_runtime_root,
     promote_existing_managed_runtime, resolve_installed_managed_command,
     resolve_managed_runtime_status, validate_download_limits,
 };
@@ -458,6 +459,17 @@ fn antigravity_download_url_is_allowlisted(raw_url: &str) -> bool {
         || host.ends_with(".gvt1.com")
 }
 
+/// Redirect targets allowed when fetching the official Antigravity updater manifest: the official
+/// updater origin itself (over HTTPS, without userinfo) or Google's release-archive hosts.
+fn antigravity_manifest_redirect_is_allowlisted(next: &url::Url) -> bool {
+    if next.scheme() != "https" || !next.username().is_empty() || next.password().is_some() {
+        return false;
+    }
+    let same_manifest_origin = url::Url::parse(DEFAULT_ANTIGRAVITY_MANIFEST_BASE_URL)
+        .is_ok_and(|base| base.origin() == next.origin());
+    same_manifest_origin || antigravity_download_url_is_allowlisted(next.as_str())
+}
+
 /// Latest release Cowork already knows about (explicit env override, else the cached manifest).
 pub fn cached_antigravity_latest_version(
     cowork_home: &Path,
@@ -499,7 +511,14 @@ async fn fetch_antigravity_release(
     opts: &AntigravityAcpInstallOptions,
     platform_key: &str,
 ) -> Result<AntigravityAcpRelease, String> {
-    let client = build_install_http_client(ANTIGRAVITY_DISPLAY_NAME)?;
+    let client = if opts.uses_official_source() {
+        build_install_http_client_with_redirect(
+            ANTIGRAVITY_DISPLAY_NAME,
+            antigravity_manifest_redirect_is_allowlisted,
+        )?
+    } else {
+        build_install_http_client(ANTIGRAVITY_DISPLAY_NAME)?
+    };
     let manifest_url = format!(
         "{}/manifests/{platform_key}.json",
         opts.manifest_base_url.trim().trim_end_matches('/')
@@ -1027,7 +1046,13 @@ async fn install_antigravity_acp_release(
         opts.allows_insecure_http(),
     )?;
 
-    let client = build_install_http_client(ANTIGRAVITY_DISPLAY_NAME)?;
+    let client = if opts.uses_official_source() {
+        build_install_http_client_with_redirect(ANTIGRAVITY_DISPLAY_NAME, |next| {
+            antigravity_download_url_is_allowlisted(next.as_str())
+        })?
+    } else {
+        build_install_http_client(ANTIGRAVITY_DISPLAY_NAME)?
+    };
     let staging_root = managed_runtime_root(cowork_home, ANTIGRAVITY_RUNTIME_DIR).join(".staging");
     fs::create_dir_all(&staging_root)
         .map_err(|e| format!("Failed to create {}: {e}", staging_root.display()))?;
@@ -1156,6 +1181,34 @@ mod tests {
         ] {
             assert!(
                 !antigravity_download_url_is_allowlisted(rejected),
+                "{rejected} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_redirect_allowlist_permits_official_origin_and_google_release_hosts_only() {
+        for allowed in [
+            "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/v2/manifests/darwin_arm64.json",
+            "https://storage.googleapis.com/antigravity-public/manifests/darwin_arm64.json",
+            "https://dl.google.com/antigravity/manifest.json",
+        ] {
+            let parsed = url::Url::parse(allowed).unwrap();
+            assert!(
+                antigravity_manifest_redirect_is_allowlisted(&parsed),
+                "{allowed} must be allowed"
+            );
+        }
+        for rejected in [
+            "http://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json",
+            "https://user@antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json",
+            "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app:8443/manifests/darwin_arm64.json",
+            "https://evil.example/manifest.json",
+            "https://other-service.us-central1.run.app/manifest.json",
+        ] {
+            let parsed = url::Url::parse(rejected).unwrap();
+            assert!(
+                !antigravity_manifest_redirect_is_allowlisted(&parsed),
                 "{rejected} must be rejected"
             );
         }

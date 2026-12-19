@@ -1099,7 +1099,7 @@ fn expanded_provider_body(
                     .label(field.label.as_str())
                     .placeholder(placeholder);
                 if is_secret {
-                    input = input.secure().revealed(s.settings_ui.api_key_revealed);
+                    input = input.secure().revealed(false);
                 }
                 cfg_col = cfg_col.child(
                     FilledInput::new(
@@ -1147,6 +1147,7 @@ fn expanded_provider_body(
                                         values,
                                     },
                                 ));
+                                s.settings_ui.provider_config_field_edits.clear();
                             }
                         })
                         .build(k),
@@ -1386,6 +1387,7 @@ fn expand_provider(s: &mut AppState, provider_id: &str, initial_base: Option<&st
         s.settings_ui.provider_draft_for = Some(provider_id.to_owned());
         s.settings_ui.api_key_edit = rune::TextEdit::new("");
         s.settings_ui.api_key_revealed = false;
+        s.settings_ui.provider_config_field_edits.clear();
         s.settings_ui.base_url_edit = rune::TextEdit::new(base.as_str());
         s.settings_ui.oauth_code_edit = rune::TextEdit::new("");
     }
@@ -1404,6 +1406,12 @@ fn expand_provider(s: &mut AppState, provider_id: &str, initial_base: Option<&st
             check_latest: false,
         }));
     }
+}
+
+fn collapse_provider(s: &mut AppState) {
+    s.settings_ui.expanded_provider_id = None;
+    s.settings_ui.api_key_revealed = false;
+    s.settings_ui.provider_config_field_edits.clear();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1439,7 +1447,7 @@ fn provider_card(
             .label(format!("Toggle {title} settings"))
             .on_press(move |s: &mut AppState| {
                 if s.settings_ui.expanded_provider_id.as_deref() == Some(pid_toggle.as_str()) {
-                    s.settings_ui.expanded_provider_id = None;
+                    collapse_provider(s);
                 } else {
                     expand_provider(s, &pid_toggle, None);
                 }
@@ -1866,4 +1874,41 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     PageContent::simple(settings_page(blocks))
         .with_header_actions(header_actions)
         .with_overlays(overlays)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{collapse_provider, expand_provider};
+    use crate::state::AppState;
+
+    #[test]
+    fn collapse_and_switch_reset_reveal_and_clear_structured_field_edits() {
+        let mut s = AppState::default();
+        expand_provider(&mut s, "bedrock", None);
+        s.settings_ui.api_key_revealed = true;
+        s.settings_ui.provider_config_field_edits.insert(
+            "bedrock:aws_keys:secret".into(),
+            rune::TextEdit::new("super-secret"),
+        );
+
+        collapse_provider(&mut s);
+        assert!(s.settings_ui.expanded_provider_id.is_none());
+        assert!(!s.settings_ui.api_key_revealed);
+        assert!(s.settings_ui.provider_config_field_edits.is_empty());
+
+        expand_provider(&mut s, "bedrock", None);
+        s.settings_ui.api_key_revealed = true;
+        s.settings_ui.provider_config_field_edits.insert(
+            "bedrock:aws_keys:secret".into(),
+            rune::TextEdit::new("another-secret"),
+        );
+
+        expand_provider(&mut s, "openai", None);
+        assert_eq!(
+            s.settings_ui.expanded_provider_id.as_deref(),
+            Some("openai")
+        );
+        assert!(!s.settings_ui.api_key_revealed);
+        assert!(s.settings_ui.provider_config_field_edits.is_empty());
+    }
 }

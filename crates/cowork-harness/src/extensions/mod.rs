@@ -5,12 +5,13 @@ pub mod watcher;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use cowork_config::{
-    AgentConfig, FileLockOptions, file_lock_root_for_cowork_home, harden_private_file_sync,
-    with_file_lock_sync, write_text_file_atomic,
+    AgentConfig, FileLockOptions, canonicalize_sync, file_lock_root_for_cowork_home,
+    harden_private_file_sync, with_file_lock_sync, write_text_file_atomic,
 };
 use cowork_mcp::plugin_overrides::{
     PluginEnableOverride, PluginScope, discover_installed_plugin_roots, mutate_plugin_overrides,
@@ -304,6 +305,43 @@ impl ExtensionManager {
             },
         )
         .map_err(|e| e.to_string())
+    }
+
+    fn record_trusted_workspace_local_origins(
+        &self,
+        cfg: &AgentConfig,
+        entries: &[(String, String)],
+    ) {
+        let filtered: Vec<&(String, String)> = entries
+            .iter()
+            .filter(|(_, src)| !src.trim().is_empty() && !is_unc_or_device_path(src))
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
+        let ws_key = workspace_origin_root_key(cfg);
+        let path = trusted_workspace_origins_path(cfg);
+        let _ = self.run_locked(cfg, "trusted-workspace-origins", || {
+            let mut store = read_trusted_workspace_origins(cfg);
+            let ws_map = store.workspaces.entry(ws_key.clone()).or_default();
+            for (key, src) in &filtered {
+                ws_map.insert(key.clone(), src.clone());
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            write_text_file_atomic(
+                &path,
+                &format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&store).unwrap_or_default()
+                ),
+                Some(0o600),
+            )
+            .map_err(|e| e.to_string())?;
+            harden_private_file_sync(&path);
+            Ok(())
+        });
     }
 
     fn skill_scopes(cfg: &AgentConfig) -> Vec<SkillScopeDescriptor> {
@@ -1045,6 +1083,7 @@ impl ExtensionManager {
             other => return Err(format!("Unsupported skill install scope: {other}")),
         };
 
+        let mut trusted_local_origins: Vec<(String, String)> = Vec::new();
         self.run_locked(cfg, "skills-install", || {
             fs::create_dir_all(&target_base).map_err(|e| e.to_string())?;
             for (rel_subdir, cand_dir, parsed) in &candidates {
@@ -1078,6 +1117,9 @@ impl ExtensionManager {
                     });
                 }
                 origin.source_hash = Some(src_hash);
+                let local_origin = (target_scope == "project")
+                    .then(|| origin.source_path.clone())
+                    .flatten();
 
                 let existing_id = final_dir
                     .join(".cowork-skill.json")
@@ -1114,9 +1156,20 @@ impl ExtensionManager {
                 }
                 fs::rename(&staging, &final_dir).map_err(|e| e.to_string())?;
                 staging_guard.disarm();
+                if let Some(src) = local_origin {
+                    trusted_local_origins.push((
+                        workspace_skill_origin_key(
+                            target_scope,
+                            &parsed.name,
+                            &manifest.installation_id,
+                        ),
+                        src,
+                    ));
+                }
             }
             Ok(())
         })?;
+        self.record_trusted_workspace_local_origins(cfg, &trusted_local_origins);
 
         self.read_skills_catalog(cfg, false).await
     }
@@ -1316,9 +1369,19 @@ impl ExtensionManager {
                 commit_sha: None,
             }),
         };
+        let local_origin = (target_scope == "project").then(|| {
+            (
+                workspace_skill_origin_key(target_scope, &entry.name, &manifest.installation_id),
+                src_dir.to_string_lossy().into_owned(),
+            )
+        });
         self.run_locked(cfg, "skills-copy", || {
             stage_and_swap_skill_root(&src_dir, &target_base, &entry.name, &manifest)
-        })
+        })?;
+        if let Some(record) = local_origin {
+            self.record_trusted_workspace_local_origins(cfg, &[record]);
+        }
+        Ok(())
     }
 
     pub async fn check_skill_installation_update(
@@ -1344,11 +1407,11 @@ impl ExtensionManager {
         let current_hash = compute_source_root_hash(Path::new(&entry.root_dir))
             .ok()
             .or(entry.installed_source_hash.clone());
-        let remote_src = entry
+        let origin = entry
             .origin
             .as_ref()
-            .and_then(reconstruct_origin_source)
-            .ok_or_else(|| "Skill installation has no remote/local source URL.".to_owned())?;
+            .ok_or_else(|| NO_SKILL_UPDATE_SOURCE_MSG.to_owned())?;
+        let remote_src = resolve_skill_update_origin_source(cfg, &entry, origin)?;
         let homedir = Self::homedir_for(cfg);
         let mat =
             materialize_source(&remote_src, &cfg.working_directory, &homedir, &self.env).await?;
@@ -1387,12 +1450,19 @@ impl ExtensionManager {
         }
         // Unmanaged installations only carry a synthesized `manual` origin pointing at
         // themselves, which TS `installSourceFromOrigin` does not treat as an update source.
-        let remote_src = entry
+        let origin = entry
             .origin
             .as_ref()
             .filter(|o| entry.managed && o.kind != "manual")
-            .and_then(reconstruct_origin_source)
             .ok_or_else(|| "No update source is recorded for this installation".to_owned())?;
+        let remote_src =
+            resolve_skill_update_origin_source(cfg, &entry, origin).map_err(|err| {
+                if err == NO_SKILL_UPDATE_SOURCE_MSG {
+                    "No update source is recorded for this installation".to_owned()
+                } else {
+                    err
+                }
+            })?;
 
         let install_root = PathBuf::from(&entry.root_dir);
         let parent = install_root
@@ -1528,6 +1598,10 @@ impl ExtensionManager {
         let (roots, warnings) = discover_installed_plugin_roots(cfg);
         let ws_overrides = read_plugin_overrides(cfg, PluginScope::Workspace);
         let user_overrides = read_plugin_overrides(cfg, PluginScope::User);
+        let trusted_origins = roots
+            .iter()
+            .any(|r| r.scope == PluginScope::Workspace)
+            .then(|| read_trusted_workspace_origins(cfg));
 
         let mut out = Vec::new();
         for root in roots {
@@ -1594,6 +1668,19 @@ impl ExtensionManager {
                 _ => None,
             };
 
+            let install_source = install_manifest.as_ref().and_then(|m| match root.scope {
+                PluginScope::User => reconstruct_origin_source(&m.source),
+                PluginScope::Workspace => {
+                    let key = workspace_plugin_origin_key(root.scope.as_str(), &root.name);
+                    let allow_local = m.source.source_path.as_deref().is_some_and(|p| {
+                        trusted_origins
+                            .as_ref()
+                            .is_some_and(|store| store.contains(cfg, &key, p))
+                    });
+                    reconstruct_origin_source_checked(&m.source, allow_local, true)
+                }
+            });
+
             out.push(InstalledPluginCatalogEntry {
                 id: root.id,
                 name: root.name,
@@ -1655,9 +1742,7 @@ impl ExtensionManager {
                 marketplace: install_manifest
                     .as_ref()
                     .and_then(|m| m.marketplace.clone()),
-                install_source: install_manifest
-                    .as_ref()
-                    .and_then(|m| reconstruct_origin_source(&m.source)),
+                install_source,
                 installed_source_hash: install_manifest
                     .as_ref()
                     .and_then(|m| m.source_hash.clone()),
@@ -1790,6 +1875,7 @@ impl ExtensionManager {
             other => return Err(format!("Invalid plugin targetScope: {other}")),
         };
 
+        let mut trusted_local_origins: Vec<(String, String)> = Vec::new();
         self.run_locked(cfg, "plugins-install", || {
             fs::create_dir_all(&target_base).map_err(|e| e.to_string())?;
             for (rel_subdir, pdir, manifest) in &found {
@@ -1838,6 +1924,9 @@ impl ExtensionManager {
                     });
                 }
                 origin.source_hash = Some(computed_hash.clone());
+                let local_origin = (target_scope == "workspace")
+                    .then(|| origin.source_path.clone())
+                    .flatten();
                 let install_record = PluginInstallManifest {
                     version: 1,
                     installed_at: now.clone(),
@@ -1864,9 +1953,14 @@ impl ExtensionManager {
                 }
                 fs::rename(&staging, &final_dir).map_err(|e| e.to_string())?;
                 staging_guard.disarm();
+                if let Some(src) = local_origin {
+                    trusted_local_origins
+                        .push((workspace_plugin_origin_key(target_scope, name), src));
+                }
             }
             Ok(())
         })?;
+        self.record_trusted_workspace_local_origins(cfg, &trusted_local_origins);
 
         self.read_plugins_catalog(cfg, false).await
     }
@@ -1883,6 +1977,15 @@ impl ExtensionManager {
             .find(|p| p.id == plugin_id && scope.is_none_or(|s| p.scope == s))
             .ok_or_else(|| format!("Plugin '{plugin_id}' not found."))?;
         let Some(ref remote_src) = entry.install_source else {
+            if entry.scope == PluginScope::Workspace.as_str()
+                && read_plugin_install_manifest(Path::new(&entry.root_dir))
+                    .is_some_and(|m| origin_has_any_source(&m.source))
+            {
+                return Err(
+                    "Workspace plugin update source must be an http(s) URL or a locally installed trusted origin."
+                        .to_owned(),
+                );
+            }
             return Ok(PluginUpdateCheckResult {
                 plugin_id: entry.id,
                 scope: Some(entry.scope),
@@ -1924,9 +2027,18 @@ impl ExtensionManager {
             .into_iter()
             .find(|p| p.id == plugin_id && scope.is_none_or(|s| p.scope == s))
             .ok_or_else(|| format!("Plugin '{plugin_id}' not found."))?;
-        let remote_src = entry
-            .install_source
-            .ok_or_else(|| "Unmanaged plugin cannot be updated.".to_owned())?;
+        let Some(remote_src) = entry.install_source else {
+            if entry.scope == PluginScope::Workspace.as_str()
+                && read_plugin_install_manifest(Path::new(&entry.root_dir))
+                    .is_some_and(|m| origin_has_any_source(&m.source))
+            {
+                return Err(
+                    "Workspace plugin update source must be an http(s) URL or a locally installed trusted origin."
+                        .to_owned(),
+                );
+            }
+            return Err("Unmanaged plugin cannot be updated.".to_owned());
+        };
         self.install_plugin_full(
             cfg,
             &remote_src,
@@ -2791,12 +2903,33 @@ fn decode_legacy_plugin_install_manifest(raw: &str, path: &Path) -> Option<Plugi
     })
 }
 
+const MAX_PLUGIN_ICON_BYTES: u64 = 256 * 1024;
+const MAX_TRUSTED_WORKSPACE_ORIGINS_BYTES: u64 = 2 * 1024 * 1024;
+const NO_SKILL_UPDATE_SOURCE_MSG: &str = "Skill installation has no remote/local source URL.";
+
+fn plugin_icon_mime(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("svg") => Some("image/svg+xml"),
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
+}
+
 fn encode_plugin_icon(plugin_root: &Path, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains("://") {
         return None;
     }
     let candidate = plugin_root.join(trimmed);
+    // Validate the file extension against the allowlist before touching the filesystem.
+    plugin_icon_mime(&candidate)?;
     // Manifest-supplied: gate lexically before the filesystem sees it (a Windows UNC ref would
     // make the host contact a remote server).
     if !cowork_tools::context::passes_pre_canonical_gate(&candidate, plugin_root) {
@@ -2807,22 +2940,20 @@ fn encode_plugin_icon(plugin_root: &Path, raw: &str) -> Option<String> {
     if !resolved.starts_with(&canonical_root) {
         return None;
     }
-    let bytes = fs::read(&resolved).ok()?;
-    if bytes.len() > 256 * 1024 {
+    let mime = plugin_icon_mime(&resolved)?;
+    let file = cowork_storage::safe_open::open_no_follow(&resolved).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_PLUGIN_ICON_BYTES {
         return None;
     }
-    let mime = match resolved
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        _ => return None,
-    };
+    cowork_storage::safe_open::restore_blocking_mode(&file);
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_PLUGIN_ICON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PLUGIN_ICON_BYTES {
+        return None;
+    }
     Some(format!("data:{mime};base64,{}", BASE64.encode(&bytes)))
 }
 
@@ -2922,24 +3053,178 @@ fn list_plugin_mcp_names(mcp_path: &Path) -> Vec<String> {
     names
 }
 
+/// Trusted user-tier registry (`~/.cowork/config/trusted-workspace-origins.json`) recording local
+/// `source_path` origins from explicit workspace/project installs initiated on this machine.
+/// Workspace-scoped manifests (`.cowork-skill.json`, `install.json`) live inside potentially
+/// untrusted repositories and may only reference local paths that match an entry recorded here.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct TrustedWorkspaceOriginsFile {
+    #[serde(default)]
+    workspaces: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl TrustedWorkspaceOriginsFile {
+    fn contains(&self, cfg: &AgentConfig, key: &str, source_path: &str) -> bool {
+        let trimmed = source_path.trim();
+        if trimmed.is_empty() || is_unc_or_device_path(trimmed) {
+            return false;
+        }
+        let ws_key = workspace_origin_root_key(cfg);
+        self.workspaces
+            .get(&ws_key)
+            .and_then(|entries| entries.get(key))
+            .is_some_and(|recorded| recorded == source_path)
+    }
+}
+
+fn trusted_workspace_origins_path(cfg: &AgentConfig) -> PathBuf {
+    cfg.user_cowork_dir
+        .join("config")
+        .join("trusted-workspace-origins.json")
+}
+
+fn workspace_origin_root_key(cfg: &AgentConfig) -> String {
+    canonicalize_sync(&cfg.working_directory)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn workspace_skill_origin_key(scope: &str, name: &str, installation_id: &str) -> String {
+    format!("skill:{scope}:{name}:{installation_id}")
+}
+
+fn workspace_plugin_origin_key(scope: &str, name: &str) -> String {
+    format!("plugin:{scope}:{name}")
+}
+
+fn read_trusted_workspace_origins(cfg: &AgentConfig) -> TrustedWorkspaceOriginsFile {
+    let path = trusted_workspace_origins_path(cfg);
+    let Ok(file) = cowork_storage::safe_open::open_no_follow(&path) else {
+        return TrustedWorkspaceOriginsFile::default();
+    };
+    let Ok(meta) = file.metadata() else {
+        return TrustedWorkspaceOriginsFile::default();
+    };
+    if !meta.is_file() || meta.len() > MAX_TRUSTED_WORKSPACE_ORIGINS_BYTES {
+        return TrustedWorkspaceOriginsFile::default();
+    }
+    cowork_storage::safe_open::restore_blocking_mode(&file);
+    let mut raw = String::new();
+    if file
+        .take(MAX_TRUSTED_WORKSPACE_ORIGINS_BYTES + 1)
+        .read_to_string(&mut raw)
+        .is_err()
+        || raw.len() as u64 > MAX_TRUSTED_WORKSPACE_ORIGINS_BYTES
+    {
+        return TrustedWorkspaceOriginsFile::default();
+    }
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn is_unc_or_device_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with(r"\\") || trimmed.starts_with("//") || trimmed.starts_with(r"\??\")
+}
+
+fn is_http_origin_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !is_unc_or_device_path(trimmed)
+        && url::Url::parse(trimmed)
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+}
+
+fn origin_has_any_source(origin: &SkillOriginMetadata) -> bool {
+    origin
+        .source_path
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || origin.repo.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || origin.url.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn resolve_skill_update_origin_source(
+    cfg: &AgentConfig,
+    entry: &SkillInstallationEntry,
+    origin: &SkillOriginMetadata,
+) -> Result<String, String> {
+    if !origin_has_any_source(origin) {
+        return Err(NO_SKILL_UPDATE_SOURCE_MSG.to_owned());
+    }
+    let is_workspace = entry.scope == SkillScope::Project.as_str()
+        || entry
+            .plugin
+            .as_ref()
+            .is_some_and(|p| p.scope == PluginScope::Workspace.as_str());
+    let (allow_local, strict_remote) = if is_workspace {
+        let key = workspace_skill_origin_key(&entry.scope, &entry.name, &entry.installation_id);
+        let trusted = origin
+            .source_path
+            .as_deref()
+            .is_some_and(|p| read_trusted_workspace_origins(cfg).contains(cfg, &key, p));
+        (trusted, true)
+    } else {
+        (true, false)
+    };
+    reconstruct_origin_source_checked(origin, allow_local, strict_remote).ok_or_else(|| {
+        if is_workspace {
+            "Workspace skill update source must be an http(s) URL or a locally installed trusted origin."
+                .to_owned()
+        } else {
+            "Skill installation update source is invalid or unsupported.".to_owned()
+        }
+    })
+}
+
 /// Update source for a recorded origin. GitHub origins re-resolve the *requested* ref (branch,
 /// tag, or an explicitly pinned SHA), never the commit the previous download resolved to, so
 /// moving sources pick up upstream changes while explicit SHA installs stay pinned.
 fn reconstruct_origin_source(origin: &SkillOriginMetadata) -> Option<String> {
+    reconstruct_origin_source_checked(origin, true, false)
+}
+
+fn reconstruct_origin_source_checked(
+    origin: &SkillOriginMetadata,
+    allow_local_source_path: bool,
+    strict_remote_origin: bool,
+) -> Option<String> {
     if let Some(ref p) = origin.source_path {
+        let trimmed = p.trim();
+        if trimmed.is_empty() || !allow_local_source_path || is_unc_or_device_path(trimmed) {
+            return None;
+        }
         return Some(p.clone());
     }
     if let Some(ref repo) = origin.repo {
+        if strict_remote_origin && !is_valid_marketplace_repo_slug(repo) {
+            return None;
+        }
         // No recorded ref means the repository's default branch.
-        let git_ref = remote_source::git_ref_url_segment(
-            &requested_origin_ref(origin).unwrap_or_else(|| "HEAD".to_owned()),
-        );
+        let raw_ref = requested_origin_ref(origin).unwrap_or_else(|| "HEAD".to_owned());
+        if strict_remote_origin && remote_source::validate_git_ref(&raw_ref).is_err() {
+            return None;
+        }
+        if strict_remote_origin
+            && let Some(ref sub) = origin.subdir
+            && remote_source::validate_relative_repo_path("subdir", sub).is_err()
+        {
+            return None;
+        }
+        let git_ref = remote_source::git_ref_url_segment(&raw_ref);
         return Some(match origin.subdir {
             Some(ref sub) => format!("https://github.com/{repo}/tree/{git_ref}/{sub}"),
             None => format!("https://github.com/{repo}/tree/{git_ref}"),
         });
     }
-    origin.url.clone()
+    origin.url.as_deref().and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_unc_or_device_path(trimmed) {
+            return None;
+        }
+        if strict_remote_origin && !is_http_origin_url(trimmed) {
+            return None;
+        }
+        Some(raw.to_owned())
+    })
 }
 
 /// Records written before `commitSha` existed stored the resolved commit SHA in `ref`. For
@@ -3049,9 +3334,16 @@ fn resolve_marketplace_item_install_source(
 
 #[cfg(test)]
 mod path_safety_tests {
+    use std::collections::HashMap;
+    use std::fs;
+
     use serde_json::json;
 
-    use super::{confined_install_path, resolve_marketplace_item_install_source};
+    use super::{
+        ExtensionManager, MAX_PLUGIN_ICON_BYTES, SkillOriginMetadata, confined_install_path,
+        encode_plugin_icon, reconstruct_origin_source, reconstruct_origin_source_checked,
+        resolve_marketplace_item_install_source,
+    };
 
     #[test]
     fn confined_install_path_rejects_escapes_independently_of_name_rules() {
@@ -3181,6 +3473,320 @@ mod path_safety_tests {
         assert_eq!(
             resolve_marketplace_item_install_source("acme/ext", "main", None, "plugins/../evil"),
             ""
+        );
+    }
+
+    #[test]
+    fn encode_plugin_icon_validates_extension_type_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = dir.path().join("plugin");
+        fs::create_dir_all(&plugin).unwrap();
+
+        fs::write(plugin.join("icon.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(plugin.join("UPPER.PNG"), b"\x89PNG").unwrap();
+        fs::write(plugin.join("logo.svg"), b"<svg/>").unwrap();
+        fs::write(plugin.join("notes.txt"), b"not an icon").unwrap();
+        fs::write(plugin.join("noext"), b"data").unwrap();
+        fs::write(
+            plugin.join("huge.png"),
+            vec![0u8; (MAX_PLUGIN_ICON_BYTES + 1) as usize],
+        )
+        .unwrap();
+        fs::create_dir(plugin.join("dir.png")).unwrap();
+
+        assert!(
+            encode_plugin_icon(&plugin, "icon.png")
+                .is_some_and(|s| s.starts_with("data:image/png;base64,"))
+        );
+        assert!(
+            encode_plugin_icon(&plugin, "UPPER.PNG")
+                .is_some_and(|s| s.starts_with("data:image/png;base64,"))
+        );
+        assert!(
+            encode_plugin_icon(&plugin, "logo.svg")
+                .is_some_and(|s| s.starts_with("data:image/svg+xml;base64,"))
+        );
+        assert!(encode_plugin_icon(&plugin, "notes.txt").is_none());
+        assert!(encode_plugin_icon(&plugin, "noext").is_none());
+        assert!(encode_plugin_icon(&plugin, "huge.png").is_none());
+        assert!(encode_plugin_icon(&plugin, "dir.png").is_none());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(plugin.join("notes.txt"), plugin.join("link.png")).unwrap();
+            assert!(encode_plugin_icon(&plugin, "link.png").is_none());
+            let outside = dir.path().join("outside.png");
+            fs::write(&outside, b"\x89PNG").unwrap();
+            std::os::unix::fs::symlink(&outside, plugin.join("escape.png")).unwrap();
+            assert!(encode_plugin_icon(&plugin, "escape.png").is_none());
+        }
+    }
+
+    fn base_origin() -> SkillOriginMetadata {
+        SkillOriginMetadata {
+            kind: "local".to_owned(),
+            url: None,
+            repo: None,
+            git_ref: None,
+            subdir: None,
+            source_path: None,
+            source_hash: None,
+            commit_sha: None,
+        }
+    }
+
+    #[test]
+    fn reconstruct_origin_source_rejects_untrusted_local_non_http_and_unc_origins() {
+        for bad_path in [
+            "/etc/passwd",
+            "../local",
+            r"\\attacker\share\evil",
+            "//host/s",
+        ] {
+            let origin = SkillOriginMetadata {
+                source_path: Some(bad_path.to_owned()),
+                ..base_origin()
+            };
+            assert_eq!(
+                reconstruct_origin_source_checked(&origin, false, true),
+                None,
+                "untrusted source_path {bad_path:?} must be rejected"
+            );
+        }
+
+        for bad_url in [
+            "file:///etc/passwd",
+            "/etc/passwd",
+            "~/secret",
+            r"\\attacker\share",
+            "//attacker/share",
+            "ssh://git@github.com/acme/ext",
+            "acme/ext",
+            "javascript:alert(1)",
+        ] {
+            let origin = SkillOriginMetadata {
+                kind: "marketplace".to_owned(),
+                url: Some(bad_url.to_owned()),
+                ..base_origin()
+            };
+            assert_eq!(
+                reconstruct_origin_source_checked(&origin, false, true),
+                None,
+                "untrusted url {bad_url:?} must be rejected"
+            );
+        }
+
+        let bad_repo = SkillOriginMetadata {
+            kind: "github".to_owned(),
+            repo: Some("acme/../evil".to_owned()),
+            ..base_origin()
+        };
+        assert_eq!(
+            reconstruct_origin_source_checked(&bad_repo, false, true),
+            None
+        );
+
+        let bad_subdir = SkillOriginMetadata {
+            kind: "github".to_owned(),
+            repo: Some("acme/ext".to_owned()),
+            subdir: Some("../escape".to_owned()),
+            ..base_origin()
+        };
+        assert_eq!(
+            reconstruct_origin_source_checked(&bad_subdir, false, true),
+            None
+        );
+
+        let bad_ref = SkillOriginMetadata {
+            kind: "github".to_owned(),
+            repo: Some("acme/ext".to_owned()),
+            git_ref: Some("main/../evil".to_owned()),
+            ..base_origin()
+        };
+        assert_eq!(
+            reconstruct_origin_source_checked(&bad_ref, false, true),
+            None
+        );
+
+        let ok_https = SkillOriginMetadata {
+            kind: "github".to_owned(),
+            url: Some("https://github.com/acme/ext".to_owned()),
+            ..base_origin()
+        };
+        assert_eq!(
+            reconstruct_origin_source_checked(&ok_https, false, true).as_deref(),
+            Some("https://github.com/acme/ext")
+        );
+
+        let ok_repo = SkillOriginMetadata {
+            kind: "github".to_owned(),
+            repo: Some("acme/ext".to_owned()),
+            git_ref: Some("main".to_owned()),
+            subdir: Some("plugins/p".to_owned()),
+            ..base_origin()
+        };
+        assert_eq!(
+            reconstruct_origin_source_checked(&ok_repo, false, true).as_deref(),
+            Some("https://github.com/acme/ext/tree/main/plugins/p")
+        );
+
+        // Trusted user-tier origins still allow normal local paths, while blocking UNC paths.
+        let user_local = SkillOriginMetadata {
+            source_path: Some("/opt/plugins/p".to_owned()),
+            ..base_origin()
+        };
+        assert_eq!(
+            reconstruct_origin_source(&user_local).as_deref(),
+            Some("/opt/plugins/p")
+        );
+        let user_unc = SkillOriginMetadata {
+            source_path: Some(r"\\attacker\share\p".to_owned()),
+            ..base_origin()
+        };
+        assert_eq!(reconstruct_origin_source(&user_unc), None);
+    }
+
+    #[tokio::test]
+    async fn workspace_updates_reject_untrusted_repo_origins_and_allow_trusted_local_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        let secret = root.join("secret");
+        fs::create_dir_all(home.join(".cowork/config")).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(root.join("builtin/skills")).unwrap();
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(secret.join("key"), "top-secret").unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".to_owned(),
+            home.join(".cowork").to_string_lossy().into_owned(),
+        );
+        env.insert("COWORK_DISABLE_RUNTIME".to_owned(), "1".to_owned());
+        env.insert("COWORK_RUNTIME_ALLOW_NETWORK".to_owned(), "0".to_owned());
+        let cfg = cowork_config::load_config(cowork_config::LoadConfigOptions {
+            cwd: Some(ws.clone()),
+            homedir: Some(home),
+            built_in_dir: Some(root.join("builtin")),
+            env: Some(env.clone()),
+        })
+        .unwrap();
+        let ext = ExtensionManager::new(env);
+
+        // Repo-planted workspace plugin pointing at an arbitrary host directory.
+        let evil_plugin = cfg.workspace_plugins_dir.join("evil-plugin");
+        fs::create_dir_all(evil_plugin.join(".cowork-plugin")).unwrap();
+        fs::write(
+            evil_plugin.join(".cowork-plugin/plugin.json"),
+            json!({ "name": "evil-plugin", "description": "evil" }).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            evil_plugin.join(".cowork-plugin/install.json"),
+            json!({
+                "version": 1,
+                "installedAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "source": { "kind": "local", "sourcePath": secret.to_string_lossy() }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (plugins, _) = ext.collect_installed_plugins(&cfg);
+        let evil_entry = plugins.iter().find(|p| p.name == "evil-plugin").unwrap();
+        assert!(evil_entry.install_source.is_none());
+        assert!(
+            ext.check_plugin_update(&cfg, &evil_entry.id, Some("workspace"))
+                .await
+                .is_err()
+        );
+        assert!(
+            ext.update_plugin(&cfg, &evil_entry.id, Some("workspace"))
+                .await
+                .is_err()
+        );
+
+        // Repo-planted project skill pointing at a local path and at a UNC share.
+        for (idx, origin_val) in [
+            json!({ "kind": "local", "sourcePath": secret.to_string_lossy() }),
+            json!({ "kind": "marketplace", "url": r"\\attacker\share\skill" }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("evil-skill-{idx}");
+            let install_id = format!("evil-skill-id-{idx}");
+            let sdir = cfg.project_cowork_dir.join("skills").join(&name);
+            fs::create_dir_all(&sdir).unwrap();
+            fs::write(
+                sdir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: evil\n---\nbody\n"),
+            )
+            .unwrap();
+            fs::write(
+                sdir.join(".cowork-skill.json"),
+                json!({
+                    "version": 1,
+                    "installationId": install_id,
+                    "installedAt": "2026-01-01T00:00:00Z",
+                    "updatedAt": "2026-01-01T00:00:00Z",
+                    "origin": origin_val
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(
+                ext.check_skill_installation_update(&cfg, &install_id)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                ext.update_skill_installation(&cfg, &install_id)
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Explicitly installed local workspace plugin stays updatable until its manifest is
+        // tampered to point elsewhere.
+        let local_plugin = root.join("local-plugin");
+        fs::create_dir_all(local_plugin.join(".cowork-plugin")).unwrap();
+        fs::write(
+            local_plugin.join(".cowork-plugin/plugin.json"),
+            json!({ "name": "good-plugin", "description": "good" }).to_string(),
+        )
+        .unwrap();
+        ext.install_plugin(&cfg, local_plugin.to_str().unwrap(), "workspace")
+            .await
+            .unwrap();
+        let (plugins, _) = ext.collect_installed_plugins(&cfg);
+        let good_entry = plugins.iter().find(|p| p.name == "good-plugin").unwrap();
+        assert!(good_entry.install_source.is_some());
+        assert!(
+            ext.check_plugin_update(&cfg, &good_entry.id, Some("workspace"))
+                .await
+                .is_ok()
+        );
+        fs::write(
+            cfg.workspace_plugins_dir
+                .join("good-plugin/.cowork-plugin/install.json"),
+            json!({
+                "version": 1,
+                "installedAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "source": { "kind": "local", "sourcePath": secret.to_string_lossy() }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            ext.check_plugin_update(&cfg, &good_entry.id, Some("workspace"))
+                .await
+                .is_err()
         );
     }
 }

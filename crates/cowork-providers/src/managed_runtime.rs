@@ -349,10 +349,49 @@ pub fn parse_override_args(raw: Option<&str>) -> Vec<String> {
     out
 }
 
+const MAX_INSTALL_REDIRECTS: usize = 10;
+
+fn check_install_redirect(
+    previous: &[reqwest::Url],
+    next: &reqwest::Url,
+    allow_url: &impl Fn(&reqwest::Url) -> bool,
+) -> Result<(), &'static str> {
+    if previous.len() > MAX_INSTALL_REDIRECTS {
+        return Err("too many redirects");
+    }
+    if previous.iter().any(|prev| prev.scheme() == "https") && next.scheme() != "https" {
+        return Err("refused redirect downgrading HTTPS to non-HTTPS");
+    }
+    if !allow_url(next) {
+        return Err("refused redirect to disallowed URL");
+    }
+    Ok(())
+}
+
+/// Builds an HTTP client for managed-runtime installs (max 10 redirects, never downgrading
+/// HTTPS to non-HTTPS).
 pub fn build_install_http_client(label: &str) -> Result<reqwest::Client, String> {
+    build_install_http_client_with_redirect(label, |_| true)
+}
+
+/// Builds an HTTP client for managed-runtime installs (max 10 redirects, never downgrading
+/// HTTPS to non-HTTPS) and validates every redirect target with `allow_url`.
+pub fn build_install_http_client_with_redirect<F>(
+    label: &str,
+    allow_url: F,
+) -> Result<reqwest::Client, String>
+where
+    F: Fn(&reqwest::Url) -> bool + Send + Sync + 'static,
+{
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        match check_install_redirect(attempt.previous(), attempt.url(), &allow_url) {
+            Ok(()) => attempt.follow(),
+            Err(msg) => attempt.error(msg),
+        }
+    });
     reqwest::Client::builder()
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(policy)
         .build()
         .map_err(|e| format!("Failed to build HTTP client for {label} install: {e}"))
 }
@@ -781,6 +820,7 @@ const AMBIENT_CREDENTIAL_ENV_PREFIXES: &[&str] = &[
     "GEMINI_",
     "GOOGLE_API_KEY",
     "GOOGLE_GEMINI_",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
     "OPENROUTER_API_KEY",
@@ -791,12 +831,22 @@ const AMBIENT_CREDENTIAL_ENV_PREFIXES: &[&str] = &[
     "MINIMAX_API_KEY",
     "OPENCODE_API_KEY",
     "LMSTUDIO_API_KEY",
+    "LM_STUDIO_API_KEY",
+    "LM_STUDIO_API_TOKEN",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
     "LANGFUSE_SECRET_KEY",
     "LANGFUSE_PUBLIC_KEY",
+];
+
+/// Internal Cowork host secrets that managed runtime subprocesses must never inherit.
+const INTERNAL_SECRET_ENV_VARS: [&str; 3] = [
+    "COWORK_BROWSER_ACCESS_TOKEN",
+    "COWORK_CLOUD_SYNC_TOKEN",
+    "COWORK_UPDATER_SIGNING_KEY",
 ];
 
 /// Environment variables that change where a shell command's relative paths point, which no
@@ -959,6 +1009,9 @@ pub fn build_isolated_runtime_env(
                 .iter()
                 .any(|prefix| upper.starts_with(prefix))
             || k.eq_ignore_ascii_case(cowork_sandbox::PARENT_MANAGED_ENV_VAR)
+            || INTERNAL_SECRET_ENV_VARS
+                .iter()
+                .any(|name| k.eq_ignore_ascii_case(name))
             || SHELL_PATH_REDIRECT_ENV_VARS
                 .iter()
                 .chain(&UTILITY_OPTION_ENV_VARS)
@@ -1588,6 +1641,34 @@ mod isolated_env_tests {
         assert_eq!(env.get("GREP_COLORS").map(String::as_str), Some("mt=01;31"));
         assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
     }
+
+    #[test]
+    fn isolated_runtime_env_drops_internal_secrets_and_additional_credentials() {
+        let home = tempfile::tempdir().unwrap();
+        let dropped = [
+            "COWORK_BROWSER_ACCESS_TOKEN",
+            "cowork_browser_access_token",
+            "COWORK_CLOUD_SYNC_TOKEN",
+            "Cowork_Cloud_Sync_Token",
+            "COWORK_UPDATER_SIGNING_KEY",
+            "cowork_updater_signing_key",
+            "GOOGLE_GENERATIVE_AI_API_KEY",
+            "google_generative_ai_api_key",
+            "LM_STUDIO_API_KEY",
+            "LM_STUDIO_API_TOKEN",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+        ];
+        let mut parent = HashMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
+        for name in dropped {
+            parent.insert(name.to_owned(), "secret".to_owned());
+        }
+        let (_, env) = build_isolated_runtime_env(home.path(), "example", &[], &[], &parent);
+        for name in dropped {
+            assert!(!env.contains_key(name), "{name} leaked: {env:?}");
+        }
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+    }
 }
 
 #[cfg(test)]
@@ -1663,5 +1744,130 @@ mod stderr_tail_tests {
             .map(|i| format!("line {i}"))
             .collect();
         assert_eq!(format_stderr_tail(&tail).unwrap(), lines.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod install_redirect_tests {
+    use super::*;
+
+    #[test]
+    fn check_install_redirect_blocks_https_downgrades_hop_limit_and_disallowed_urls() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        let allow_all = |_: &reqwest::Url| true;
+
+        assert!(
+            check_install_redirect(
+                &[u("https://a.example/1")],
+                &u("https://b.example/2"),
+                &allow_all
+            )
+            .is_ok()
+        );
+        assert!(
+            check_install_redirect(
+                &[u("http://127.0.0.1/1")],
+                &u("http://127.0.0.1/2"),
+                &allow_all
+            )
+            .is_ok()
+        );
+        assert!(
+            check_install_redirect(
+                &[u("http://a.example/1")],
+                &u("https://a.example/2"),
+                &allow_all
+            )
+            .is_ok()
+        );
+        assert!(
+            check_install_redirect(
+                &[u("https://a.example/1")],
+                &u("http://a.example/2"),
+                &allow_all
+            )
+            .unwrap_err()
+            .contains("HTTPS")
+        );
+        assert!(
+            check_install_redirect(
+                &[u("http://a.example/1"), u("https://b.example/2")],
+                &u("http://c.example/3"),
+                &allow_all,
+            )
+            .unwrap_err()
+            .contains("HTTPS")
+        );
+
+        let ten = vec![u("https://a.example/x"); MAX_INSTALL_REDIRECTS];
+        assert!(check_install_redirect(&ten, &u("https://a.example/y"), &allow_all).is_ok());
+        let eleven = vec![u("https://a.example/x"); MAX_INSTALL_REDIRECTS + 1];
+        assert_eq!(
+            check_install_redirect(&eleven, &u("https://a.example/y"), &allow_all),
+            Err("too many redirects")
+        );
+
+        assert_eq!(
+            check_install_redirect(
+                &[u("https://a.example/1")],
+                &u("https://evil.example/2"),
+                &|next| { next.host_str() == Some("a.example") }
+            ),
+            Err("refused redirect to disallowed URL")
+        );
+    }
+
+    #[tokio::test]
+    async fn install_client_enforces_redirect_predicate_against_server() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::response::Redirect;
+        use axum::routing::get;
+
+        let blocked_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&blocked_hits);
+        let app = Router::new()
+            .route("/to-ok", get(|| async { Redirect::temporary("/allowed") }))
+            .route("/allowed", get(|| async { "ok" }))
+            .route(
+                "/to-blocked",
+                get(|| async { Redirect::temporary("/forbidden") }),
+            )
+            .route(
+                "/forbidden",
+                get(move || {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    async { "nope" }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client =
+            build_install_http_client_with_redirect("test", |next| next.path() != "/forbidden")
+                .unwrap();
+        let body = client
+            .get(format!("{base}/to-ok"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "ok");
+
+        assert!(
+            client
+                .get(format!("{base}/to-blocked"))
+                .send()
+                .await
+                .is_err()
+        );
+        assert_eq!(blocked_hits.load(Ordering::SeqCst), 0);
+        server.abort();
     }
 }

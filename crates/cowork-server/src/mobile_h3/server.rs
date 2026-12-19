@@ -1,6 +1,8 @@
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
@@ -15,6 +17,7 @@ use hyper_util::service::TowerToHyperService;
 use parking_lot::{Mutex, RwLock};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -37,8 +40,8 @@ use crate::mobile_h3::pairing_store::{
     remember_h3_trusted_device, update_h3_trusted_device_permissions, verify_h3_session_token,
 };
 use crate::mobile_h3::permissions::{
-    apply_trusted_device_permissions, get_h3_request_denial, get_required_h3_permissions,
-    parse_http_jsonrpc_payload, workspace_targets_allowed,
+    apply_trusted_device_permissions, get_h3_local_source_denial, get_h3_request_denial,
+    get_required_h3_permissions, parse_http_jsonrpc_payload, workspace_targets_allowed,
 };
 use crate::mobile_h3::ticket::{
     CoworkPairingTicket, CoworkTicketScheme, H3PairingSession, create_h3_pairing_session,
@@ -52,6 +55,9 @@ const MAX_MOBILE_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const PAIRING_SESSION_LIFETIME_MS: i64 = 10 * 60 * 1000;
 const MAX_CONCURRENT_MOBILE_CONNECTIONS: usize = 256;
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP2_CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 #[derive(Clone)]
 pub struct StartMobileH3ServerOptions {
@@ -582,7 +588,9 @@ async fn handle_mobile_request(
             // granting would not fix); a notification has no id to answer, so it gets the 403.
             if let Some(denial) = get_h3_request_denial(&message, |cwd, paths| {
                 workspace_targets_allowed(&st.runtime, cwd, paths)
-            }) {
+            })
+            .or_else(|| get_h3_local_source_denial(&st.runtime, &message))
+            {
                 let error = JsonRpcLiteError::with_data(
                     error_codes::INVALID_REQUEST,
                     denial.message(),
@@ -681,8 +689,9 @@ fn open_tunnel_host_hints(
     hints
 }
 
-/// Builds the HTTP/1+HTTP/2 connection builder with a Tokio timer and HTTP/1 header-read timeout
-/// (`hyper` panics if `header_read_timeout` is configured without a timer).
+/// Builds the HTTP/1+HTTP/2 connection builder with a Tokio timer, HTTP/1 header-read timeout,
+/// and HTTP/2 keep-alive pings (`hyper` panics if `header_read_timeout` is configured without a
+/// timer).
 fn build_mobile_conn_builder(header_read_timeout: Duration) -> AutoConnBuilder<TokioExecutor> {
     let mut builder = AutoConnBuilder::new(TokioExecutor::new());
     builder
@@ -690,6 +699,107 @@ fn build_mobile_conn_builder(header_read_timeout: Duration) -> AutoConnBuilder<T
         .timer(TokioTimer::new())
         .header_read_timeout(header_read_timeout);
     builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
+        .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT);
+    builder
+}
+
+/// Stream that replays an already-read prefix before delegating reads to `inner`.
+struct PrefixedStream<S> {
+    prefix: [u8; HTTP2_CLIENT_PREFACE.len()],
+    pos: usize,
+    len: usize,
+    inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.pos < this.len {
+            let available = &this.prefix[this.pos..this.len];
+            let to_copy = available.len().min(buf.remaining());
+            buf.put_slice(&available[..to_copy]);
+            this.pos += to_copy;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+}
+
+/// Bounds `AutoConnBuilder`'s initial protocol-sniffing read (`ReadVersion`), which has no timer
+/// of its own and would otherwise stall indefinitely on a peer sending 0 bytes or a partial HTTP/2
+/// preface. Returns as soon as the bytes diverge from [`HTTP2_CLIENT_PREFACE`] or the full
+/// 24-byte preface arrives.
+async fn read_http_version_prefix<S>(
+    mut stream: S,
+    timeout: Duration,
+) -> std::io::Result<PrefixedStream<S>>
+where
+    S: AsyncRead + Unpin,
+{
+    tokio::time::timeout(timeout, async {
+        let mut prefix = [0u8; HTTP2_CLIENT_PREFACE.len()];
+        let mut len = 0;
+        while len < HTTP2_CLIENT_PREFACE.len() {
+            let n = stream.read(&mut prefix[len..]).await?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            len += n;
+            if prefix[..len] != HTTP2_CLIENT_PREFACE[..len] {
+                break;
+            }
+        }
+        Ok(PrefixedStream {
+            prefix,
+            pos: 0,
+            len,
+            inner: stream,
+        })
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out waiting for HTTP version prefix",
+        )
+    })?
 }
 
 pub async fn start_mobile_h3_server(
@@ -892,7 +1002,14 @@ pub async fn start_mobile_h3_server(
                 else {
                     return;
                 };
-                let io = TokioIo::new(tls_stream);
+                let prefixed = tokio::select! {
+                    _ = conn_shutdown.cancelled() => return,
+                    res = read_http_version_prefix(tls_stream, HTTP1_HEADER_READ_TIMEOUT) => res,
+                };
+                let Ok(stream) = prefixed else {
+                    return;
+                };
+                let io = TokioIo::new(stream);
                 let svc = TowerToHyperService::new(app);
                 let builder = build_mobile_conn_builder(HTTP1_HEADER_READ_TIMEOUT);
                 let conn = builder.serve_connection(io, svc);
@@ -1015,5 +1132,109 @@ mod tests {
         .expect("header read timeout should close stalled HTTP/1 connection");
         assert!(res.is_err());
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn read_http_version_prefix_times_out_on_stalled_zero_byte_and_partial_h2_streams() {
+        use tokio::io::AsyncWriteExt;
+
+        for (label, initial) in [
+            ("zero-byte", &b""[..]),
+            ("single-h2-byte", &b"P"[..]),
+            ("partial-h2-preface", &b"PRI * HTTP/2.0"[..]),
+        ] {
+            let (mut client, server) = tokio::io::duplex(64);
+            if !initial.is_empty() {
+                client.write_all(initial).await.unwrap();
+            }
+            let res = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_http_version_prefix(server, Duration::from_millis(50)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{label}: prefix read should time out promptly"));
+            let Err(err) = res else {
+                panic!("{label}: expected timeout error, got prefixed stream");
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{label}");
+            let mut buf = [0u8; 8];
+            let eof = tokio::time::timeout(Duration::from_secs(1), client.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("{label}: server stream should drop on timeout"))
+                .unwrap();
+            assert_eq!(eof, 0, "{label}: expected EOF after dropped server stream");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_http_version_prefix_replays_h2_preface_and_serves_http1() {
+        use tokio::io::AsyncWriteExt;
+
+        // Immediate EOF fails closed without waiting for the timeout.
+        let (client, server) = tokio::io::duplex(64);
+        drop(client);
+        let eof_res = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_http_version_prefix(server, Duration::from_secs(5)),
+        )
+        .await
+        .expect("EOF should return immediately");
+        let Err(err) = eof_res else {
+            panic!("expected UnexpectedEof");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // Full HTTP/2 preface stops at 24 bytes and replays cleanly in small reads before inner.
+        let (mut client, server) = tokio::io::duplex(64);
+        let mut payload = HTTP2_CLIENT_PREFACE.to_vec();
+        payload.extend_from_slice(b"extra");
+        client.write_all(&payload).await.unwrap();
+        drop(client);
+        let h2_res = read_http_version_prefix(server, Duration::from_secs(1)).await;
+        let Ok(mut prefixed) = h2_res else {
+            panic!("expected full HTTP/2 preface to succeed");
+        };
+        assert_eq!(prefixed.len, HTTP2_CLIENT_PREFACE.len());
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 5];
+        loop {
+            let n = prefixed.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(out, payload);
+
+        // HTTP/1 request diverges on the first byte and serves cleanly through AutoConnBuilder.
+        let (mut client, server) = tokio::io::duplex(1024);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let h1_res = read_http_version_prefix(server, Duration::from_secs(1)).await;
+        let Ok(prefixed) = h1_res else {
+            panic!("expected HTTP/1 prefix to succeed");
+        };
+        let app: Router = Router::new().route("/", any(|| async { "ok" }));
+        let builder = build_mobile_conn_builder(Duration::from_secs(1));
+        let (serve_res, resp) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                builder.serve_connection(TokioIo::new(prefixed), TowerToHyperService::new(app)),
+            ),
+            async {
+                let mut buf = Vec::new();
+                tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut buf))
+                    .await
+                    .expect("HTTP/1 response should complete")
+                    .unwrap();
+                buf
+            }
+        );
+        serve_res.expect("serve_connection should finish").unwrap();
+        let resp_text = String::from_utf8(resp).unwrap();
+        assert!(resp_text.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_text}");
+        assert!(resp_text.ends_with("\r\n\r\nok"), "{resp_text}");
     }
 }

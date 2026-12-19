@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -909,10 +909,18 @@ fn find_listed_entry(dir: &Path, slug: &str) -> Option<(String, String)> {
 
 fn sanitize_folder_key(raw: &str) -> ToolResult<String> {
     let trimmed = raw.trim();
+    let mut components = Path::new(trimmed).components();
+    let is_single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    );
     if trimmed.is_empty()
+        || trimmed == "."
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
+        || !is_single_normal
     {
         return Err(ToolError::InvalidArguments(format!(
             "Invalid memory folder name '{raw}'."
@@ -2143,5 +2151,47 @@ mod tests {
         assert!(out.starts_with("USER: yyy") && out.ends_with('…'));
         assert_eq!(truncate_utf16("héllo", 5), "héllo");
         assert_eq!(truncate_utf16("a😀b", 3), "a…");
+    }
+
+    #[test]
+    fn sanitize_folder_key_rejects_dot_control_and_traversal() {
+        for valid in [
+            "client-bd2a1720aaac",
+            "  _global  ",
+            "(chats)",
+            ".hidden",
+            "project.v1",
+        ] {
+            assert_eq!(sanitize_folder_key(valid).unwrap(), valid.trim());
+        }
+        for invalid in [
+            "",
+            "   ",
+            ".",
+            " . ",
+            "..",
+            "a..b",
+            "a/b",
+            "a\\b",
+            "foo\0bar",
+            "\0",
+            "foo\nbar",
+            "foo\rbar",
+            "foo\x1fbar",
+            "foo\x7fbar",
+        ] {
+            assert!(
+                matches!(
+                    sanitize_folder_key(invalid),
+                    Err(ToolError::InvalidArguments(_))
+                ),
+                "expected invalid folder key: {invalid:?}"
+            );
+        }
+        #[cfg(windows)]
+        assert!(matches!(
+            sanitize_folder_key("C:"),
+            Err(ToolError::InvalidArguments(_))
+        ));
     }
 }

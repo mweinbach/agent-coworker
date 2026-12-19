@@ -33,15 +33,29 @@ pub(crate) enum OcrState {
 }
 
 enum Event {
-    Started(PageKey),
-    Finished(PageKey, usize),
-    Nothing(PageKey),
-    Unavailable(PageKey, String),
-    Failed(PageKey, String),
-    Cancelled(PageKey),
+    Started(PageKey, u64),
+    Finished(PageKey, u64, usize),
+    Nothing(PageKey, u64),
+    Unavailable(PageKey, u64, String),
+    Failed(PageKey, u64, String),
+    Cancelled(PageKey, u64),
+}
+
+impl Event {
+    fn key_and_id(&self) -> (PageKey, u64) {
+        match self {
+            Self::Started(k, id)
+            | Self::Finished(k, id, _)
+            | Self::Nothing(k, id)
+            | Self::Unavailable(k, id, _)
+            | Self::Failed(k, id, _)
+            | Self::Cancelled(k, id) => (*k, *id),
+        }
+    }
 }
 
 struct Job {
+    id: u64,
     doc: Document,
     page: usize,
     force: bool,
@@ -51,7 +65,7 @@ struct Job {
 struct Shared {
     queue: VecDeque<Job>,
     wanted: HashSet<PageKey>,
-    running: Vec<(PageKey, CancelToken, bool)>,
+    running: Vec<(u64, PageKey, CancelToken, bool)>,
     waker: Option<Waker>,
     shutdown: bool,
 }
@@ -66,6 +80,8 @@ pub(crate) struct OcrPoll {
 /// Lazily started background OCR worker pool owned by `PdfViewerState`.
 pub(crate) struct PdfOcr {
     states: HashMap<PageKey, OcrState>,
+    generations: HashMap<PageKey, u64>,
+    next_job_id: u64,
     shared: Arc<(Mutex<Shared>, Condvar)>,
     events: Receiver<Event>,
     tx: Sender<Event>,
@@ -82,6 +98,8 @@ impl Default for PdfOcr {
             .map(|dir| OcrCache::new(dir, OcrCache::DEFAULT_MAX_BYTES));
         Self {
             states: HashMap::new(),
+            generations: HashMap::new(),
+            next_job_id: 0,
             shared: Arc::default(),
             events,
             tx,
@@ -139,8 +157,12 @@ impl PdfOcr {
             let key = (doc_id, page);
             wanted.insert(key);
             if let std::collections::hash_map::Entry::Vacant(e) = self.states.entry(key) {
+                self.next_job_id = self.next_job_id.wrapping_add(1);
+                let id = self.next_job_id;
                 e.insert(OcrState::Queued);
+                self.generations.insert(key, id);
                 to_queue.push(Job {
+                    id,
                     doc: doc.clone(),
                     page,
                     force: false,
@@ -160,7 +182,7 @@ impl PdfOcr {
             ..
         } = &mut *sh;
         *sh_wanted = wanted;
-        for (key, cancel, forced) in running.iter() {
+        for (_, key, cancel, forced) in running.iter() {
             if !*forced && !sh_wanted.contains(key) {
                 cancel.cancel();
             }
@@ -170,16 +192,19 @@ impl PdfOcr {
             let key = (j.doc.id(), j.page);
             let keep = j.force || sh_wanted.contains(&key);
             if !keep {
-                evicted.push(key);
+                evicted.push((key, j.id));
             }
             keep
         });
         queue.extend(to_queue);
         drop(sh);
         cv.notify_all();
-        for key in evicted {
-            if self.states.get(&key) == Some(&OcrState::Queued) {
-                self.states.remove(&key);
+        for (key, job_id) in evicted {
+            if self.generations.get(&key).copied() == Some(job_id) {
+                self.generations.remove(&key);
+                if self.states.get(&key) == Some(&OcrState::Queued) {
+                    self.states.remove(&key);
+                }
             }
         }
     }
@@ -187,14 +212,23 @@ impl PdfOcr {
     /// Explicitly forces OCR on `page` (even when `doc.ocr_regions` would otherwise skip it).
     pub(crate) fn recognize_page(&mut self, doc: &Document, page: usize) {
         let key = (doc.id(), page);
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        let id = self.next_job_id;
         self.states.insert(key, OcrState::Queued);
+        self.generations.insert(key, id);
         doc.hash_file_in_background();
         self.start();
         let (lock, cv) = &*self.shared;
         let mut sh = lock.lock().unwrap_or_else(|e| e.into_inner());
         sh.wanted.insert(key);
+        for (_, k, cancel, _) in &sh.running {
+            if *k == key {
+                cancel.cancel();
+            }
+        }
         sh.queue.retain(|j| (j.doc.id(), j.page) != key);
         sh.queue.push_front(Job {
+            id,
             doc: doc.clone(),
             page,
             force: true,
@@ -208,6 +242,7 @@ impl PdfOcr {
         for &(a, b) in pairs {
             to.entry(a).or_default().push(b);
         }
+        self.generations.retain(|k, _| k.0 != old);
         let moved: Vec<(PageKey, OcrState)> = self.states.extract_if(|k, _| k.0 == old).collect();
         for ((_, p), st) in moved {
             if matches!(st, OcrState::Done(_) | OcrState::Nothing) {
@@ -223,48 +258,58 @@ impl PdfOcr {
             let mut sh = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             sh.queue.retain(|j| j.doc.id() != doc_id);
             sh.wanted.retain(|k| k.0 != doc_id);
-            for (k, cancel, _) in &sh.running {
+            for (_, k, cancel, _) in &sh.running {
                 if k.0 == doc_id {
                     cancel.cancel();
                 }
             }
         }
         self.states.retain(|k, _| k.0 != doc_id);
+        self.generations.retain(|k, _| k.0 != doc_id);
     }
 
     pub(crate) fn poll(&mut self) -> OcrPoll {
         let mut out = OcrPoll::default();
         while let Ok(event) = self.events.try_recv() {
+            let (key, job_id) = event.key_and_id();
+            if self.generations.get(&key).copied() != Some(job_id) {
+                continue;
+            }
             match event {
-                Event::Started(key) => {
+                Event::Started(_, _) => {
                     if self.states.insert(key, OcrState::Running) != Some(OcrState::Running) {
                         out.changed = true;
                     }
                 }
-                Event::Finished(key, words) => {
+                Event::Finished(_, _, words) => {
+                    self.generations.remove(&key);
                     self.states.insert(key, OcrState::Done(words));
                     if words > 0 {
                         out.text_added_docs.insert(key.0);
                     }
                     out.changed = true;
                 }
-                Event::Nothing(key) => {
+                Event::Nothing(_, _) => {
+                    self.generations.remove(&key);
                     self.states.insert(key, OcrState::Nothing);
                     out.changed = true;
                 }
-                Event::Unavailable(key, msg) => {
+                Event::Unavailable(_, _, msg) => {
+                    self.generations.remove(&key);
                     if !UNAVAILABLE_LOGGED.swap(true, Ordering::Relaxed) {
                         tracing::info!("PDF OCR unavailable on this system: {msg}");
                     }
                     self.states.insert(key, OcrState::Unavailable);
                     out.changed = true;
                 }
-                Event::Failed(key, msg) => {
+                Event::Failed(_, _, msg) => {
+                    self.generations.remove(&key);
                     tracing::warn!("PDF OCR failed on page {}: {msg}", key.1 + 1);
                     self.states.insert(key, OcrState::Failed);
                     out.changed = true;
                 }
-                Event::Cancelled(key) => {
+                Event::Cancelled(_, _) => {
+                    self.generations.remove(&key);
                     if matches!(
                         self.states.get(&key),
                         Some(OcrState::Queued | OcrState::Running)
@@ -285,7 +330,7 @@ impl Drop for PdfOcr {
             let mut sh = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             sh.shutdown = true;
             sh.queue.clear();
-            for (_, cancel, _) in &sh.running {
+            for (_, _, cancel, _) in &sh.running {
                 cancel.cancel();
             }
         }
@@ -337,10 +382,10 @@ fn worker(
                     let key = (job.doc.id(), job.page);
                     if job.force || sh.wanted.contains(&key) {
                         let cancel = CancelToken::new();
-                        sh.running.push((key, cancel.clone(), job.force));
+                        sh.running.push((job.id, key, cancel.clone(), job.force));
                         break (job, cancel);
                     }
-                    let _ = tx.send(Event::Cancelled(key));
+                    let _ = tx.send(Event::Cancelled(key, job.id));
                     continue;
                 }
                 drop(sh);
@@ -356,17 +401,18 @@ fn worker(
             }
         };
         let key = (job.doc.id(), job.page);
+        let job_id = job.id;
         let needs_ocr = if job.force {
             Ok(true)
         } else {
             job.doc.ocr_regions(job.page).map(|r| !r.is_empty())
         };
         let event = match needs_ocr {
-            Ok(false) => Event::Nothing(key),
+            Ok(false) => Event::Nothing(key, job_id),
             Ok(true) => match shared_engine(&engine) {
-                Err(msg) => Event::Unavailable(key, msg),
+                Err(msg) => Event::Unavailable(key, job_id, msg),
                 Ok(ocr) => {
-                    let _ = tx.send(Event::Started(key));
+                    let _ = tx.send(Event::Started(key, job_id));
                     wake(&shared);
                     let params = OcrParams {
                         force: job.force,
@@ -387,22 +433,87 @@ fn worker(
                         );
                     }
                     match res {
-                        Ok(page) => Event::Finished(key, page.word_count()),
-                        Err(e) if e.kind == ErrorKind::Cancelled => Event::Cancelled(key),
+                        Ok(page) => Event::Finished(key, job_id, page.word_count()),
+                        Err(e) if e.kind == ErrorKind::Cancelled => Event::Cancelled(key, job_id),
                         Err(e) if e.kind == ErrorKind::Unsupported => {
-                            Event::Unavailable(key, e.to_string())
+                            Event::Unavailable(key, job_id, e.to_string())
                         }
-                        Err(e) => Event::Failed(key, e.to_string()),
+                        Err(e) => Event::Failed(key, job_id, e.to_string()),
                     }
                 }
             },
-            Err(e) => Event::Failed(key, e.to_string()),
+            Err(e) => Event::Failed(key, job_id, e.to_string()),
         };
         lock.lock()
             .unwrap_or_else(|e| e.into_inner())
             .running
-            .retain(|(k, _, _)| *k != key);
+            .retain(|(id, _, _, _)| *id != job_id);
         let _ = tx.send(event);
         wake(&shared);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_ignores_stale_job_events_for_superseded_or_forgotten_pages() {
+        let mut ocr = PdfOcr::default();
+        let key = (7, 2);
+        ocr.states.insert(key, OcrState::Queued);
+        ocr.generations.insert(key, 2);
+
+        let _ = ocr.tx.send(Event::Started(key, 1));
+        let _ = ocr.tx.send(Event::Finished(key, 1, 99));
+        let _ = ocr.tx.send(Event::Cancelled(key, 1));
+        let _ = ocr.tx.send(Event::Failed((8, 0), 3, "boom".into()));
+
+        let poll = ocr.poll();
+        assert!(!poll.changed);
+        assert!(poll.text_added_docs.is_empty());
+        assert_eq!(ocr.state(7, 2), Some(OcrState::Queued));
+        assert_eq!(ocr.state(8, 0), None);
+
+        let _ = ocr.tx.send(Event::Started(key, 2));
+        let poll = ocr.poll();
+        assert!(poll.changed);
+        assert_eq!(ocr.state(7, 2), Some(OcrState::Running));
+
+        let _ = ocr.tx.send(Event::Finished(key, 2, 12));
+        let poll = ocr.poll();
+        assert!(poll.changed);
+        assert!(poll.text_added_docs.contains(&7));
+        assert_eq!(ocr.state(7, 2), Some(OcrState::Done(12)));
+        assert!(!ocr.generations.contains_key(&key));
+    }
+
+    #[test]
+    fn forget_cancels_all_running_jobs_for_doc_and_clears_generations() {
+        let mut ocr = PdfOcr::default();
+        let cancel_old = CancelToken::new();
+        let cancel_new = CancelToken::new();
+        let cancel_other = CancelToken::new();
+        {
+            let mut sh = ocr.shared.0.lock().unwrap();
+            sh.running.push((1, (7, 0), cancel_old.clone(), false));
+            sh.running.push((2, (7, 0), cancel_new.clone(), true));
+            sh.running.push((3, (9, 0), cancel_other.clone(), false));
+            sh.running.retain(|(id, _, _, _)| *id != 1);
+            assert_eq!(sh.running.len(), 2);
+        }
+        ocr.states.insert((7, 0), OcrState::Running);
+        ocr.generations.insert((7, 0), 2);
+        ocr.states.insert((9, 0), OcrState::Running);
+        ocr.generations.insert((9, 0), 3);
+
+        ocr.forget(7);
+        assert!(!cancel_old.is_cancelled());
+        assert!(cancel_new.is_cancelled());
+        assert!(!cancel_other.is_cancelled());
+        assert_eq!(ocr.state(7, 0), None);
+        assert!(!ocr.generations.contains_key(&(7, 0)));
+        assert_eq!(ocr.state(9, 0), Some(OcrState::Running));
+        assert_eq!(ocr.generations.get(&(9, 0)), Some(&3));
     }
 }

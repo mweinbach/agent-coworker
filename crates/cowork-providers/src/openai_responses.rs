@@ -1554,7 +1554,7 @@ impl OpenAiStreamState {
                     return Ok(());
                 };
                 let slot = env.output_index.unwrap_or(self.next_auto_slot);
-                self.next_auto_slot = self.next_auto_slot.max(slot + 1);
+                self.next_auto_slot = self.next_auto_slot.max(slot.saturating_add(1));
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
                 let item_id = item
                     .get("id")
@@ -1827,7 +1827,7 @@ impl OpenAiStreamState {
                 let removed_active = resolved_slot.and_then(|s| self.open_items.remove(&s));
                 let slot = resolved_slot.unwrap_or_else(|| {
                     let s = env.output_index.unwrap_or(self.next_auto_slot);
-                    self.next_auto_slot = self.next_auto_slot.max(s + 1);
+                    self.next_auto_slot = self.next_auto_slot.max(s.saturating_add(1));
                     s
                 });
 
@@ -2677,5 +2677,34 @@ mod payload_options_tests {
                     && name == "bash"
                     && arguments.get("command").and_then(Value::as_str) == Some("ls")
         )));
+    }
+
+    #[test]
+    fn output_index_max_saturates_next_auto_slot() {
+        let mut added_state = OpenAiStreamState::new("turn_max_a".into(), "gpt-5.4".into());
+        let added: OpenAiResponsesSseEnvelope = serde_json::from_value(json!({
+            "type": "response.output_item.added",
+            "output_index": usize::MAX,
+            "item": { "id": "msg_max", "type": "message" }
+        }))
+        .unwrap();
+        added_state.handle_event(added, &mut |_| {}).unwrap();
+        assert_eq!(added_state.next_auto_slot, usize::MAX);
+
+        let mut done_state = OpenAiStreamState::new("turn_max_d".into(), "gpt-5.4".into());
+        let done: OpenAiResponsesSseEnvelope = serde_json::from_value(json!({
+            "type": "response.output_item.done",
+            "output_index": usize::MAX,
+            "item": {
+                "id": "fc_max",
+                "call_id": "call_max",
+                "type": "function_call",
+                "name": "bash",
+                "arguments": "{}"
+            }
+        }))
+        .unwrap();
+        done_state.handle_event(done, &mut |_| {}).unwrap();
+        assert_eq!(done_state.next_auto_slot, usize::MAX);
     }
 }

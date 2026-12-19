@@ -6229,11 +6229,21 @@ impl AppState {
                 self.feature_flag_overrides = persisted.feature_flags;
                 self.feature_flags =
                     resolve_feature_flags(is_packaged, &self.feature_flag_overrides);
+                let prev_active_ws = self.active_workspace_id.clone();
+                let prev_mgmt_ws = self.resolve_management_workspace_id().map(str::to_owned);
                 self.workspaces = persisted.workspaces;
                 self.workspace_order = persisted.workspace_order;
                 self.bump_settings_rev();
                 self.bump_workspaces_rev();
                 let ws_ids: HashSet<&str> = self.workspaces.iter().map(|w| w.id.as_str()).collect();
+                if self
+                    .shell_ui
+                    .pending_trash_entry
+                    .as_ref()
+                    .is_some_and(|entry| !ws_ids.contains(entry.workspace_id.as_str()))
+                {
+                    self.shell_ui.pending_trash_entry = None;
+                }
                 self.threads = persisted
                     .threads
                     .into_iter()
@@ -6314,6 +6324,11 @@ impl AppState {
                         path,
                         yolo,
                     });
+                }
+                if self.active_workspace_id != prev_active_ws
+                    || self.resolve_management_workspace_id() != prev_mgmt_ws.as_deref()
+                {
+                    self.clear_mcp_auth_drafts();
                 }
                 // Archived chats keep their drafts: archiving is reversible, and a deleted or
                 // expired chat drops its draft when it is removed.
@@ -6531,6 +6546,8 @@ impl AppState {
                 }
             }
             StoreEvent::WorkspaceAdded(workspace) => {
+                let prev_active_ws = self.active_workspace_id.clone();
+                let prev_mgmt_ws = self.resolve_management_workspace_id().map(str::to_owned);
                 let workspace_id = workspace.id.clone();
                 let path = workspace.path.clone();
                 let yolo = workspace.yolo;
@@ -6545,6 +6562,11 @@ impl AppState {
                 }
                 self.bump_workspaces_rev();
                 self.active_workspace_id = Some(workspace_id.clone());
+                if self.active_workspace_id != prev_active_ws
+                    || self.resolve_management_workspace_id() != prev_mgmt_ws.as_deref()
+                {
+                    self.clear_mcp_auth_drafts();
+                }
                 self.sync_active_explorer_dir();
                 if !self.scene_mode {
                     self.persist_state();
@@ -7654,6 +7676,7 @@ impl AppState {
             self.settings_ui.conversation_import = None;
         }
         if self.active_workspace_id != prev_ws {
+            self.clear_mcp_auth_drafts();
             self.sync_active_workspace_mcp_servers();
             self.sync_active_workspace_plugins();
             self.sync_active_workspace_skills();
@@ -12590,6 +12613,7 @@ impl AppState {
                 if let Some(params) = inherited_defaults {
                     self.enqueue_pending_workspace_defaults(&id, params);
                 }
+                self.clear_mcp_auth_drafts();
                 self.sync_active_workspace_mcp_servers();
                 self.sync_active_workspace_plugins();
                 self.sync_active_workspace_skills();
@@ -12605,6 +12629,8 @@ impl AppState {
                 });
             }
             NativeAction::RemoveWorkspace(workspace_id) => {
+                let prev_active_ws = self.active_workspace_id.clone();
+                let prev_mgmt_ws = self.resolve_management_workspace_id().map(str::to_owned);
                 let old_composer_key = self.composer_key();
                 let mut removed_thread_ids: Vec<String> = Vec::new();
                 let push_unique_id = |list: &mut Vec<String>, id: &str| {
@@ -12772,6 +12798,14 @@ impl AppState {
                     self.shell_ui.pending_delete_thread_id = None;
                 }
                 if self
+                    .shell_ui
+                    .pending_trash_entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.workspace_id == workspace_id)
+                {
+                    self.shell_ui.pending_trash_entry = None;
+                }
+                if self
                     .settings_ui
                     .chats_confirm_delete_id
                     .as_deref()
@@ -12827,6 +12861,11 @@ impl AppState {
                     self.pending_mcp_upsert_rpc = None;
                     self.settings_ui.mcp_editor_saving = false;
                     self.settings_ui.mcp_editor_error = None;
+                }
+                if self.active_workspace_id != prev_active_ws
+                    || self.resolve_management_workspace_id() != prev_mgmt_ws.as_deref()
+                {
+                    self.clear_mcp_auth_drafts();
                 }
                 self.sync_active_workspace_mcp_servers();
                 self.sync_active_workspace_plugins();
@@ -12973,8 +13012,12 @@ impl AppState {
                 });
             }
             NativeAction::TrashPath(path) => {
-                let resolved = self.resolve_active_workspace_fs_path(&path);
-                self.send_native(NativeCommand::TrashPath(resolved));
+                // Only accept already-resolved absolute paths so a relative fallback from a
+                // removed workspace cannot be re-targeted onto whichever workspace is now active.
+                let trimmed = path.trim();
+                if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
+                    self.send_native(NativeCommand::TrashPath(path));
+                }
             }
             NativeAction::RenameWorkspaceEntry {
                 workspace_id,
@@ -17791,6 +17834,12 @@ impl AppState {
             || self.active_workspace_id.is_none()
     }
 
+    fn clear_mcp_auth_drafts(&mut self) {
+        self.settings_ui.mcp_api_key_edits.clear();
+        self.settings_ui.mcp_oauth_entry_key = None;
+        self.settings_ui.mcp_oauth_code_edit = TextEdit::new("");
+    }
+
     fn sync_active_workspace_mcp_servers(&mut self) {
         if let Some(ws_id) = self.active_workspace_id.as_deref() {
             self.mcp_servers = self
@@ -19200,6 +19249,7 @@ impl AppState {
                 .map(|w| (w.path.clone(), w.yolo))
         {
             self.active_workspace_id = Some(ws_id.clone());
+            self.clear_mcp_auth_drafts();
             self.send_native(NativeCommand::StartWorkspaceServer {
                 workspace_id: ws_id,
                 path,
@@ -19459,6 +19509,7 @@ impl AppState {
             self.bump_workspaces_rev();
             if self.active_workspace_id.is_none() {
                 self.active_workspace_id = added_ids.first().cloned();
+                self.clear_mcp_auth_drafts();
             }
             self.persist_state();
             for ws_id in added_ids {
@@ -37809,6 +37860,146 @@ mod tests {
             .active_thread()
             .expect("sending from landing after workspace removal should create a new thread");
         assert_eq!(active.workspace_id, "ws-b");
+    }
+
+    #[test]
+    fn remove_workspace_clears_matching_pending_trash_entry_and_trash_path_rejects_relative() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-a", "Alpha", "/tmp/a", 1));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-b", "Beta", "/tmp/b", 2));
+        state.active_workspace_id = Some("ws-b".to_string());
+        state.shell_ui.pending_trash_entry = Some(crate::views::shell::state::PendingTrashEntry {
+            workspace_id: "ws-a".to_string(),
+            path: "src/notes.md".to_string(),
+            name: "notes.md".to_string(),
+            is_dir: false,
+        });
+
+        // Removing an unrelated workspace leaves the pending trash prompt intact.
+        state.dispatch(Action::Native(NativeAction::RemoveWorkspace(
+            "ws-b".to_string(),
+        )));
+        assert!(state.shell_ui.pending_trash_entry.is_some());
+
+        // Removing the owning workspace clears the pending trash prompt.
+        state.dispatch(Action::Native(NativeAction::RemoveWorkspace(
+            "ws-a".to_string(),
+        )));
+        assert!(state.shell_ui.pending_trash_entry.is_none());
+
+        // Relative and empty paths are dropped instead of being re-based onto the active workspace.
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-c", "Gamma", "/tmp/c", 3));
+        state.active_workspace_id = Some("ws-c".to_string());
+        state.services.emitted_native_commands.clear();
+        state.dispatch(Action::Native(NativeAction::TrashPath(
+            "src/notes.md".to_string(),
+        )));
+        state.dispatch(Action::Native(NativeAction::TrashPath("   ".to_string())));
+        assert!(
+            !state
+                .services
+                .emitted_native_commands
+                .iter()
+                .any(|cmd| matches!(cmd, NativeCommand::TrashPath(_)))
+        );
+
+        let abs_path = std::env::temp_dir()
+            .join("demo")
+            .join("notes.md")
+            .to_string_lossy()
+            .into_owned();
+        state.dispatch(Action::Native(NativeAction::TrashPath(abs_path.clone())));
+        assert!(
+            state
+                .services
+                .emitted_native_commands
+                .iter()
+                .any(|cmd| matches!(cmd, NativeCommand::TrashPath(p) if p == &abs_path))
+        );
+    }
+
+    #[test]
+    fn switching_workspace_clears_mcp_auth_drafts_only_when_target_changes() {
+        let seed_drafts = |state: &mut AppState| {
+            state
+                .settings_ui
+                .mcp_api_key_edits
+                .insert("workspace::srv".to_string(), TextEdit::new("secret-key"));
+            state.settings_ui.mcp_oauth_entry_key = Some("workspace::oauth".to_string());
+            state.settings_ui.mcp_oauth_code_edit = TextEdit::new("oauth-code");
+        };
+        let assert_drafts_present = |state: &AppState| {
+            assert_eq!(state.settings_ui.mcp_api_key_edits.len(), 1);
+            assert_eq!(
+                state.settings_ui.mcp_oauth_entry_key.as_deref(),
+                Some("workspace::oauth")
+            );
+            assert_eq!(state.settings_ui.mcp_oauth_code_edit.text, "oauth-code");
+        };
+        let assert_drafts_cleared = |state: &AppState| {
+            assert!(state.settings_ui.mcp_api_key_edits.is_empty());
+            assert!(state.settings_ui.mcp_oauth_entry_key.is_none());
+            assert!(state.settings_ui.mcp_oauth_code_edit.text.is_empty());
+        };
+
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-a", "Alpha", "/tmp/a", 1));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-b", "Beta", "/tmp/b", 2));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-c", "Gamma", "/tmp/c", 3));
+        state.active_workspace_id = Some("ws-a".to_string());
+        state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+            SettingsPageId::ToolAccess,
+        ))));
+        seed_drafts(&mut state);
+
+        // No-op re-selection, same-workspace update, and removing an unrelated workspace keep drafts.
+        state.dispatch(Action::Navigate(NavAction::SelectWorkspace(
+            "ws-a".to_string(),
+        )));
+        assert_drafts_present(&state);
+
+        state.apply_store_event(StoreEvent::WorkspaceAdded(WorkspaceRecord::new(
+            "ws-a", "Alpha", "/tmp/a", 1,
+        )));
+        assert_drafts_present(&state);
+
+        state.dispatch(Action::Native(NativeAction::RemoveWorkspace(
+            "ws-c".to_string(),
+        )));
+        assert_drafts_present(&state);
+
+        // Switching to a different workspace clears drafts.
+        state.dispatch(Action::Navigate(NavAction::SelectWorkspace(
+            "ws-b".to_string(),
+        )));
+        assert_drafts_cleared(&state);
+
+        // Removing the active workspace clears drafts.
+        seed_drafts(&mut state);
+        state.dispatch(Action::Native(NativeAction::RemoveWorkspace(
+            "ws-b".to_string(),
+        )));
+        assert_drafts_cleared(&state);
+
+        // Removing the fallback management workspace when active_workspace_id is None clears drafts.
+        state.active_workspace_id = None;
+        seed_drafts(&mut state);
+        state.dispatch(Action::Native(NativeAction::RemoveWorkspace(
+            "ws-a".to_string(),
+        )));
+        assert_drafts_cleared(&state);
     }
 
     #[test]

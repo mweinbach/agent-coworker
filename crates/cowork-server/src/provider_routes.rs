@@ -114,6 +114,17 @@ async fn open_external_url_for_auth(
     Ok(())
 }
 
+fn is_valid_loopback_lmstudio_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    is_loopback_lmstudio_url(raw)
+        && matches!(parsed.scheme(), "http" | "https")
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.fragment().is_none()
+}
+
 fn is_opencode_sibling_pair(target: ProviderName, source: ProviderName) -> bool {
     matches!(
         (target, source),
@@ -937,6 +948,14 @@ impl ServerRuntimeState {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        if let Some(raw_url) = requested_base_url
+            && !is_valid_loopback_lmstudio_url(raw_url)
+        {
+            return Err(JsonRpcLiteError::new(
+                error_codes::INVALID_PARAMS,
+                "Only http/https loopback LM Studio URLs without credentials or fragments may be queried",
+            ));
+        }
         let client_overrode_base_url = requested_base_url.is_some_and(|raw| {
             cowork_config::normalize_lmstudio_base_url(Some(raw)) != configured_lms.base_url
         });
@@ -2160,5 +2179,39 @@ impl ServerRuntimeState {
         .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.message))?;
 
         Ok(json!({ "event": event }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_loopback_lmstudio_url;
+
+    #[test]
+    fn loopback_lmstudio_status_url_validation() {
+        for valid in [
+            "http://127.0.0.1:1234",
+            "https://127.0.0.1:1234",
+            "http://localhost:1234/v1",
+            "http://[::1]:1234",
+            "https://LOCALHOST:1234/api/v1",
+        ] {
+            assert!(is_valid_loopback_lmstudio_url(valid), "{valid}");
+        }
+
+        for invalid in [
+            "https://example.com:1234",
+            "http://169.254.169.254/latest/meta-data",
+            "http://user@127.0.0.1:1234",
+            "http://user:pass@127.0.0.1:1234",
+            "http://:pass@127.0.0.1:1234",
+            "http://127.0.0.1:1234#frag",
+            "http://127.0.0.1:1234#",
+            "ftp://localhost:1234",
+            "file://localhost/etc/passwd",
+            "ws://127.0.0.1:1234",
+            "not-a-url",
+        ] {
+            assert!(!is_valid_loopback_lmstudio_url(invalid), "{invalid}");
+        }
     }
 }

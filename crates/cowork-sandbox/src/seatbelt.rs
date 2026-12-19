@@ -204,18 +204,11 @@ pub fn build_seatbelt_command_with_read_denies(
                 if *is_file {
                     continue;
                 }
-                let param = format!("WRITABLE_ROOT_RE_{idx}");
-                dir_params.push(format!(
-                    "-D{param}={}",
-                    escape_seatbelt_posix_ere(root, true)
-                ));
-                let tail = if explicit_scan_set.contains(root) {
-                    "(/.*)?/(\\.[gG][iI][tT]|\\.[cC][oO][wW][oO][rR][kK])(/|$)"
-                } else {
-                    "/(\\.[gG][iI][tT]|\\.[cC][oO][wW][oO][rR][kK])(/|$)"
-                };
-                exclude_clauses.push(format!(
-                    "(require-not (regex (string-append \"^\" (param \"{param}\") \"{tail}\")))"
+                exclude_clauses.push(protected_metadata_exclude_regex_clause(
+                    idx,
+                    root,
+                    explicit_scan_set.contains(root),
+                    &mut dir_params,
                 ));
             }
 
@@ -287,16 +280,44 @@ fn push_lexical_and_canonical(
     }
 }
 
+/// Upper bound (in bytes) on paths case-folded into `[aA]` POSIX ERE character classes.
+/// Covers macOS `PATH_MAX` (1024) with headroom up to Linux `PATH_MAX` (4096) while still
+/// bounding regex expansion on synthetic inputs.
+const MAX_CASE_FOLD_PATH_BYTES: usize = 4096;
+
+/// Renders the POSIX ERE write-exclusion clause blocking `.git` / `.cowork` under a directory
+/// writable root (case-insensitively). Non-root paths travel via `-DWRITABLE_ROOT_RE_<idx>`.
+fn protected_metadata_exclude_regex_clause(
+    idx: usize,
+    root: &Path,
+    recursive: bool,
+    dir_params: &mut Vec<String>,
+) -> String {
+    let tail = if recursive {
+        "(/.*)?/(\\.[gG][iI][tT]|\\.[cC][oO][wW][oO][rR][kK])(/|$)"
+    } else {
+        "/(\\.[gG][iI][tT]|\\.[cC][oO][wW][oO][rR][kK])(/|$)"
+    };
+    let escaped = escape_seatbelt_posix_ere(root, true);
+    if escaped.is_empty() {
+        // Root `/` yields an empty prefix so `^` + `tail` matches `/.git` and `/.cowork`
+        // without emitting a `^//` double slash.
+        format!("(require-not (regex \"^{tail}\"))")
+    } else {
+        let param = format!("WRITABLE_ROOT_RE_{idx}");
+        dir_params.push(format!("-D{param}={escaped}"));
+        format!("(require-not (regex (string-append \"^\" (param \"{param}\") \"{tail}\")))")
+    }
+}
+
 /// Escapes a literal filesystem path for POSIX Extended Regular Expressions (macOS Seatbelt
 /// `(regex ...)`), optionally case-folding ASCII letters for case-insensitive APFS matching.
+/// Trailing `/` separators are stripped (so `/` yields `""`) because callers append their own
+/// `/`-anchored suffix.
 fn escape_seatbelt_posix_ere(path: &Path, case_insensitive: bool) -> String {
     let raw = path.to_string_lossy();
-    let trimmed = if raw.len() > 1 {
-        raw.trim_end_matches('/')
-    } else {
-        raw.as_ref()
-    };
-    let fold_case = case_insensitive && trimmed.len() <= 256;
+    let trimmed = raw.trim_end_matches('/');
+    let fold_case = case_insensitive && trimmed.len() <= MAX_CASE_FOLD_PATH_BYTES;
     let mut out = String::with_capacity(trimmed.len() * if fold_case { 4 } else { 2 });
     for ch in trimmed.chars() {
         match ch {
@@ -339,17 +360,107 @@ fn read_deny_section(read_denied_roots: &[PathBuf], dir_params: &mut Vec<String>
         let param = format!("READ_DENIED_{idx}");
         dir_params.push(format!("-D{param}={}", path.to_string_lossy()));
         clauses.push(format!("(subpath (param \"{param}\"))"));
-        let re_param = format!("READ_DENIED_RE_{idx}");
-        dir_params.push(format!(
-            "-D{re_param}={}",
-            escape_seatbelt_posix_ere(path, true)
-        ));
-        clauses.push(format!(
-            "(regex (string-append \"^\" (param \"{re_param}\") \"(/|$)\"))"
-        ));
+        let escaped = escape_seatbelt_posix_ere(path, true);
+        if !escaped.is_empty() {
+            let re_param = format!("READ_DENIED_RE_{idx}");
+            dir_params.push(format!("-D{re_param}={escaped}"));
+            clauses.push(format!(
+                "(regex (string-append \"^\" (param \"{re_param}\") \"(/|$)\"))"
+            ));
+        }
     }
     format!(
         "; deny credential paths (reads and writes)\n(deny file-read* file-write*\n  {}\n)",
         clauses.join("\n  ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_seatbelt_posix_ere_case_folds_paths_above_256_bytes() {
+        let deep = "ab/".repeat(120);
+        let long_path = format!("/Users/{deep}Secret");
+        assert!(long_path.len() > 256 && long_path.len() <= 1024);
+
+        let escaped = escape_seatbelt_posix_ere(Path::new(&long_path), true);
+        assert!(escaped.ends_with("/[sS][eE][cC][rR][eE][tT]"));
+
+        let re = regex::Regex::new(&format!("^{escaped}(/|$)")).expect("valid regex");
+        assert!(re.is_match(&long_path.to_uppercase()));
+        assert!(re.is_match(&format!("{}/token", long_path.to_lowercase())));
+
+        let max_macos = format!("/{}", "a".repeat(1023));
+        assert_eq!(max_macos.len(), 1024);
+        assert_eq!(
+            escape_seatbelt_posix_ere(Path::new(&max_macos), true).len(),
+            1 + 1023 * 4
+        );
+    }
+
+    #[test]
+    fn root_path_avoids_double_slash_in_protected_metadata_regex() {
+        assert_eq!(escape_seatbelt_posix_ere(Path::new("/"), true), "");
+        assert_eq!(escape_seatbelt_posix_ere(Path::new("///"), true), "");
+
+        let mut params = Vec::new();
+        let recursive_clause =
+            protected_metadata_exclude_regex_clause(0, Path::new("/"), true, &mut params);
+        assert!(params.is_empty(), "{params:?}");
+        let pattern = recursive_clause
+            .strip_prefix("(require-not (regex \"")
+            .and_then(|s| s.strip_suffix("\"))"))
+            .expect("regex clause");
+        assert!(
+            !pattern.contains("//"),
+            "unexpected double slash: {pattern}"
+        );
+        let re = regex::Regex::new(pattern).expect("valid recursive regex");
+        for blocked in [
+            "/.git",
+            "/.git/hooks/pre-commit",
+            "/.GIT",
+            "/.cowork",
+            "/.CoWoRk/config.json",
+            "/nested/.git",
+        ] {
+            assert!(
+                re.is_match(blocked),
+                "expected {pattern} to match {blocked}"
+            );
+        }
+        for allowed in ["/.gitignore", "/not.git", "/tmp/file.txt"] {
+            assert!(
+                !re.is_match(allowed),
+                "expected {pattern} not to match {allowed}"
+            );
+        }
+
+        let shallow_clause =
+            protected_metadata_exclude_regex_clause(1, Path::new("/"), false, &mut params);
+        assert!(params.is_empty(), "{params:?}");
+        let shallow_pattern = shallow_clause
+            .strip_prefix("(require-not (regex \"")
+            .and_then(|s| s.strip_suffix("\"))"))
+            .expect("shallow regex clause");
+        assert!(!shallow_pattern.contains("//"), "{shallow_pattern}");
+        let shallow_re = regex::Regex::new(shallow_pattern).expect("valid shallow regex");
+        assert!(shallow_re.is_match("/.git"));
+        assert!(shallow_re.is_match("/.cowork/x"));
+        assert!(!shallow_re.is_match("/nested/.git"));
+        assert!(!shallow_re.is_match("/.gitignore"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_deny_section_for_root_omits_double_slash_regex() {
+        let mut params = Vec::new();
+        let section = read_deny_section(&[PathBuf::from("/")], &mut params);
+        assert!(section.contains("(subpath (param \"READ_DENIED_0\"))"));
+        assert!(!section.contains("READ_DENIED_RE_"));
+        assert!(!section.contains("(regex "));
+        assert_eq!(params, vec!["-DREAD_DENIED_0=/"]);
+    }
 }

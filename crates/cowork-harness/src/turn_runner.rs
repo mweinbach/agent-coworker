@@ -810,8 +810,9 @@ impl TurnStepRunner {
         // True only when the final loop iteration ran to completion (no `break`), i.e. the turn
         // used up its step budget.
         let mut steps_exhausted = false;
-        // Native steers that settled only as a step aborted or failed without partial assistant
-        // output; held here without emitting `UserMessage` so turn-end settlement rejects them.
+        // Native steers that could not be recorded into history because their step aborted or
+        // failed without partial assistant output; held here so turn-end settlement rejects them
+        // with correlated errors.
         let mut unrecorded_native_steers = Vec::new();
         // Precompute static tool definitions once per turn; only harness `toolSearch` mutates them.
         let mut static_step_tools: Option<(Vec<ToolDefinition>, Vec<String>)> =
@@ -1156,6 +1157,7 @@ impl TurnStepRunner {
                     });
                     if is_abort {
                         status = "interrupted".to_owned();
+                        unrecorded_native_steers.extend(delivered_steers);
                         unrecorded_native_steers.extend(settled_steers);
                     } else {
                         status = "failed".to_owned();
@@ -1174,6 +1176,7 @@ impl TurnStepRunner {
                                 .extend(delivered_steers.into_iter().map(build_steer_user_message));
                             history.push(partial);
                         } else {
+                            unrecorded_native_steers.extend(delivered_steers);
                             unrecorded_native_steers.extend(settled_steers);
                         }
                         emit_stream_event(
@@ -1431,6 +1434,10 @@ impl TurnStepRunner {
                             &mut projector,
                             &emit_stream_event,
                         ));
+                        if self.cancel_token.is_cancelled() || *self.cancel_rx.borrow() {
+                            interrupted_mid_batch = true;
+                            break;
+                        }
                         idx += 1;
                         continue;
                     }
@@ -1481,6 +1488,10 @@ impl TurnStepRunner {
                             &mut projector,
                             &emit_stream_event,
                         ));
+                        if self.cancel_token.is_cancelled() || *self.cancel_rx.borrow() {
+                            interrupted_mid_batch = true;
+                            break;
+                        }
                         idx += 1;
                         continue;
                     }
@@ -2766,10 +2777,13 @@ fn is_codex_file_change_approval(method: &str) -> bool {
 
 /// Blocks writes targeting protected credential roots, `cowork_home`, or `.git` / `.cowork`
 /// segments even on unscoped `DangerFullAccess` Codex file approvals (where arbitrary
-/// out-of-workspace roots such as `/somewhere/else` remain permitted).
+/// out-of-workspace roots such as `/somewhere/else` remain permitted). When `is_grant_root` is
+/// `true`, also rejects any root that covers a protected root as an ancestor (such as `/`,
+/// `<HOME>`, a parent of `cowork_home`, or a strict ancestor of `working_directory`).
 fn assert_not_protected_write_target(
     path: &Path,
     ctx: &ToolExecutionContext,
+    is_grant_root: bool,
 ) -> Result<(), String> {
     let lexical = normalize_lexical_path(path);
     let resolved = canonicalize_with_missing_tail(path);
@@ -2786,6 +2800,26 @@ fn assert_not_protected_write_target(
         }
         true
     };
+    let same_path = |a: &Path, b: &Path| path_within(a, b) && path_within(b, a);
+    let ws_lex = normalize_lexical_path(&ctx.working_directory);
+    let ws_canon = canonicalize_with_missing_tail(&ctx.working_directory);
+    let is_workspace_root = same_path(&lexical, &ws_lex) || same_path(&resolved, &ws_canon);
+    let mut ws_auth_roots = vec![ctx.working_directory.join(".cowork").join("auth")];
+    if let Some(project_root) = ctx
+        .agent_config
+        .as_ref()
+        .and_then(|c| c.project_cowork_dir.parent())
+    {
+        ws_auth_roots.push(project_root.join(".cowork").join("auth"));
+    }
+    let is_ws_auth_root = |root_lex: &Path, root_canon: &Path| {
+        ws_auth_roots.iter().any(|wa| {
+            let wa_lex = normalize_lexical_path(wa);
+            let wa_canon = canonicalize_with_missing_tail(wa);
+            same_path(root_lex, &wa_lex) || same_path(root_canon, &wa_canon)
+        })
+    };
+
     let mut protected_roots = protected_credential_roots(ctx);
     protected_roots.push(ctx.cowork_home.clone());
     for root in protected_roots {
@@ -2801,9 +2835,39 @@ fn assert_not_protected_write_target(
                 resolved.display()
             ));
         }
+        if is_grant_root
+            && (path_within(&root_lex, &lexical)
+                || path_within(&root_canon, &lexical)
+                || path_within(&root_lex, &resolved)
+                || path_within(&root_canon, &resolved))
+        {
+            // An exact `grantRoot` of `working_directory` remains permitted when workspace MCP
+            // credentials (`<workspace>/.cowork/auth`) are absent; any strict ancestor of the
+            // workspace or any root covering user/home/Cowork-home protected directories is denied.
+            let allow_exact_workspace_without_auth = is_workspace_root
+                && is_ws_auth_root(&root_lex, &root_canon)
+                && std::fs::symlink_metadata(&root_lex).is_err()
+                && std::fs::symlink_metadata(&root_canon).is_err();
+            if !allow_exact_workspace_without_auth {
+                return Err(format!(
+                    "Write grant root covering protected path is blocked: {}",
+                    resolved.display()
+                ));
+            }
+        }
     }
-    let ws_lex = normalize_lexical_path(&ctx.working_directory);
-    let ws_canon = canonicalize_with_missing_tail(&ctx.working_directory);
+    if is_grant_root
+        && !is_workspace_root
+        && (path_within(&ws_lex, &lexical)
+            || path_within(&ws_canon, &lexical)
+            || path_within(&ws_lex, &resolved)
+            || path_within(&ws_canon, &resolved))
+    {
+        return Err(format!(
+            "Write grant root covering workspace root is blocked: {}",
+            resolved.display()
+        ));
+    }
     for (candidate, ws) in [(&lexical, &ws_lex), (&resolved, &ws_canon)] {
         let rel = candidate.strip_prefix(ws).unwrap_or(candidate);
         for comp in rel.components() {
@@ -2933,7 +2997,11 @@ fn assert_codex_approval_preserves_policy(
     }
 
     let grant_root_val = grant_root.map(|s| Value::String(s.to_owned()));
-    for target in grant_root_val.iter().chain(targets) {
+    for (is_grant_root, target) in grant_root_val
+        .iter()
+        .map(|v| (true, v))
+        .chain(targets.into_iter().map(|v| (false, v)))
+    {
         let Some(raw) = target
             .as_str()
             .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
@@ -2945,7 +3013,7 @@ fn assert_codex_approval_preserves_policy(
         if scoped || !full_access {
             assert_write_path_allowed(&resolved, ctx).map_err(|e| e.to_string())?;
         } else {
-            assert_not_protected_write_target(&resolved, ctx)?;
+            assert_not_protected_write_target(&resolved, ctx, is_grant_root)?;
         }
     }
     Ok(())
@@ -5276,5 +5344,217 @@ mod tests {
         assert_eq!(outcome2.messages.len(), 1);
         let notifs2 = recorder2.notifications.lock().clone();
         assert_steer_rejected(&outcome2, &notifs2, &steer2, STEER_REJECTED_TURN_ENDED);
+    }
+
+    #[test]
+    fn danger_full_access_grant_root_blocks_ancestors_of_protected_roots() {
+        let home_tmp = tempfile::tempdir().unwrap();
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let home_parent = home_tmp.path().canonicalize().unwrap();
+        let home = home_parent.join("home");
+        let cowork_parent = home_parent.join("state");
+        let cowork_home = cowork_parent.join(".cowork");
+        let ws_parent = ws_tmp.path().canonicalize().unwrap();
+        let ws = ws_parent.join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cowork_home).unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+
+        let mut ctx = ToolExecutionContext::new_for_tests(
+            home.clone(),
+            ws.clone(),
+            ProviderName::CodexCli,
+            "m",
+        );
+        ctx.cowork_home = cowork_home.clone();
+        ctx.sandbox_policy = SandboxPolicy::DangerFullAccess {
+            network: Some(true),
+        };
+        ctx.yolo = true;
+
+        let blocked_roots = [
+            home_parent.clone(),
+            home.clone(),
+            cowork_parent,
+            cowork_home,
+            ws_parent,
+            home.join(".ssh"),
+            home.join(".aws"),
+            home.join(".gnupg"),
+            home.join(".kube"),
+            home.join(".azure"),
+            ws.join(".git"),
+            ws.join(".cowork"),
+        ];
+        for root in blocked_roots {
+            assert!(
+                assert_codex_approval_preserves_policy(
+                    &ctx,
+                    true,
+                    &json!({ "grantRoot": root.to_string_lossy() }),
+                )
+                .is_err(),
+                "grantRoot {} must be blocked under DangerFullAccess",
+                root.display()
+            );
+        }
+        #[cfg(unix)]
+        assert!(
+            assert_codex_approval_preserves_policy(&ctx, true, &json!({ "grantRoot": "/" }))
+                .is_err(),
+            "grantRoot '/' must be blocked under DangerFullAccess"
+        );
+
+        // Exact workspace root without `.cowork/auth`, a subdirectory, and an unrelated external
+        // root remain permitted.
+        assert!(
+            assert_codex_approval_preserves_policy(
+                &ctx,
+                true,
+                &json!({ "grantRoot": ws.to_string_lossy() }),
+            )
+            .is_ok()
+        );
+        assert!(
+            assert_codex_approval_preserves_policy(
+                &ctx,
+                true,
+                &json!({ "grantRoot": ws.join("src").to_string_lossy() }),
+            )
+            .is_ok()
+        );
+        assert!(
+            assert_codex_approval_preserves_policy(
+                &ctx,
+                true,
+                &json!({ "grantRoot": "/somewhere/else" }),
+            )
+            .is_ok()
+        );
+
+        // Once `<workspace>/.cowork/auth` exists, granting the whole workspace root is blocked.
+        std::fs::create_dir_all(ws.join(".cowork/auth")).unwrap();
+        assert!(
+            assert_codex_approval_preserves_policy(
+                &ctx,
+                true,
+                &json!({ "grantRoot": ws.to_string_lossy() }),
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_step_native_steer_is_rejected_on_abort_and_partial_less_failure() {
+        struct MidStepNativeSteerFailTransport {
+            steer: Arc<SteerCoordinator>,
+            recorder: Arc<RecordingSink>,
+            handle: TurnCancellationHandle,
+            abort: bool,
+        }
+        #[async_trait]
+        impl ProviderTransport for MidStepNativeSteerFailTransport {
+            async fn stream_step(
+                &self,
+                _req: ProviderStepRequest,
+                _budget: &StepBudget,
+                _on_event: &mut cowork_providers::StreamEventCallback<'_>,
+            ) -> Result<
+                cowork_providers::ProviderStepResult,
+                cowork_inference::ProviderTransportError,
+            > {
+                let resp = self
+                    .steer
+                    .enqueue_steer("Mid-step guidance".to_owned(), Some("cm-mid".to_owned()))
+                    .unwrap();
+                let req_id = resp["steerRequestId"].as_str().unwrap().to_owned();
+                self.steer.mark_natively_delivered_for_tests(&req_id);
+                // Ensure the select loop drained the entry into `delivered_steers` before returning.
+                for _ in 0..32 {
+                    if self.recorder.notifications.lock().iter().any(|(m, p)| {
+                        m == "item/completed"
+                            && p["item"]["type"] == "userMessage"
+                            && p["item"]["steerRequestId"] == req_id
+                    }) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                if self.abort {
+                    self.handle.interrupt("stop");
+                    Err(cowork_inference::ProviderTransportError::aborted("aborted"))
+                } else {
+                    Err(cowork_inference::ProviderTransportError::protocol("boom"))
+                }
+            }
+        }
+
+        for (abort, expected_status, expected_msg) in [
+            (true, "interrupted", STEER_REJECTED_INTERRUPTED),
+            (false, "failed", STEER_REJECTED_TURN_ENDED),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = TurnStepRunner::new(test_config(ProviderName::CodexCli, "m", 4));
+            let recorder = Arc::new(RecordingSink::default());
+            let sink: Arc<dyn HarnessEventSink> = recorder.clone();
+            let im = Arc::new(InteractionManager::new("t", Arc::clone(&sink)));
+            let steer = Arc::new(SteerCoordinator::new("t", "turn", Arc::clone(&sink), None));
+            let transport = Arc::new(MidStepNativeSteerFailTransport {
+                steer: Arc::clone(&steer),
+                recorder: Arc::clone(&recorder),
+                handle: runner.cancellation_handle(),
+                abort,
+            });
+            let mut ctx = ToolExecutionContext::new_for_tests(
+                dir.path().to_path_buf(),
+                dir.path().to_path_buf(),
+                ProviderName::CodexCli,
+                "m",
+            );
+            let mut cost = SessionCostTracker::new("t", None);
+            let outcome = runner
+                .run_turn(
+                    transport,
+                    vec![new_user_text_message("hi")],
+                    &mut ctx,
+                    &im,
+                    &steer,
+                    &mut cost,
+                    None,
+                    sink,
+                )
+                .await;
+            assert_eq!(outcome.status, expected_status);
+            assert_eq!(
+                outcome.messages.len(),
+                1,
+                "unrecorded steer must stay out of history"
+            );
+            assert!(!steer.has_pending());
+            let notifs = recorder.notifications.lock().clone();
+            let req_id = notifs
+                .iter()
+                .find(|(m, _)| m == "cowork/session/steerAccepted")
+                .and_then(|(_, p)| p["steerRequestId"].as_str())
+                .expect("steer accepted")
+                .to_owned();
+            let err_idx = notifs
+                .iter()
+                .position(|(m, p)| {
+                    m == "item/completed"
+                        && p["item"]["type"] == "error"
+                        && p["item"]["steerRequestId"] == req_id
+                })
+                .expect("mid-step delivered steer must be rejected with a correlated error");
+            assert_eq!(notifs[err_idx].1["item"]["clientMessageId"], "cm-mid");
+            assert_eq!(notifs[err_idx].1["item"]["message"], expected_msg);
+            assert_eq!(notifs[err_idx].1["item"]["code"], "validation_failed");
+            let completed_idx = notifs
+                .iter()
+                .position(|(m, _)| m == "turn/completed")
+                .expect("turn completed");
+            assert!(err_idx < completed_idx);
+        }
     }
 }

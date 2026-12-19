@@ -275,7 +275,10 @@ pub fn effective_side_tabs(s: &AppState) -> (Vec<SideTab>, Option<SideTab>) {
             path: preview.path.clone(),
             title,
         };
-        if !tabs.contains(&file_tab) {
+        if !tabs
+            .iter()
+            .any(|t| matches!(t, SideTab::File { path, .. } if path == &preview.path))
+        {
             tabs.push(file_tab);
         }
     }
@@ -758,5 +761,27 @@ mod tests {
         assert!(rt.find("side-tab:context").is_some());
         assert!(rt.find("side-tab:sources").is_some());
         assert!(rt.find("side-tabs-add").is_some());
+    }
+
+    #[test]
+    fn effective_side_tabs_deduplicates_file_tab_by_path_when_title_changes() {
+        let mut s = AppState::default();
+        s.shell_ui.side_tabs = vec![SideTab::File {
+            path: "/tmp/report.pdf".into(),
+            title: "report.pdf".into(),
+        }];
+        s.active_file_preview = Some(FilePreviewState {
+            workspace_id: "ws-1".into(),
+            path: "/tmp/report.pdf".into(),
+            title: "Quarterly Report".into(),
+            ..Default::default()
+        });
+
+        let (tabs, _) = effective_side_tabs(&s);
+        let matching = tabs
+            .iter()
+            .filter(|t| matches!(t, SideTab::File { path, .. } if path == "/tmp/report.pdf"))
+            .count();
+        assert_eq!(matching, 1);
     }
 }

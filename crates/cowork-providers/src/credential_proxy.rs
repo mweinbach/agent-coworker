@@ -166,9 +166,17 @@ impl CredentialBrokerProxy {
 
         // Disable automatic redirects so an upstream 3xx can never forward the real
         // provider credential to an attacker-controlled third-party host.
-        let client = reqwest::Client::builder()
+        let mut client_builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(PROXY_CONNECT_TIMEOUT)
+            .connect_timeout(PROXY_CONNECT_TIMEOUT);
+        if upstream_base
+            .host()
+            .as_ref()
+            .is_some_and(is_strict_loopback_host)
+        {
+            client_builder = client_builder.no_proxy();
+        }
+        let client = client_builder
             .build()
             .map_err(|err| format!("Failed to construct credential proxy HTTP client: {err}"))?;
 
@@ -226,7 +234,7 @@ impl Drop for CredentialBrokerProxy {
     }
 }
 
-/// Ensures `127.0.0.1` and `localhost` are present in `NO_PROXY` / `no_proxy` so host proxy
+/// Ensures `127.0.0.1`, `localhost`, and `::1` are present in `NO_PROXY` / `no_proxy` so host proxy
 /// settings never intercept local loopback credential brokering.
 pub(crate) fn merge_loopback_no_proxy(existing: Option<&str>) -> String {
     let mut entries: Vec<String> = existing
@@ -236,7 +244,7 @@ pub(crate) fn merge_loopback_no_proxy(existing: Option<&str>) -> String {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .collect();
-    for required in ["127.0.0.1", "localhost"] {
+    for required in ["127.0.0.1", "localhost", "::1"] {
         if !entries.iter().any(|e| e.eq_ignore_ascii_case(required)) {
             entries.push(required.to_owned());
         }
@@ -561,5 +569,18 @@ mod tests {
             .unwrap_or_else(|| panic!("upstream URL should be rejected: {rejected}"));
             assert!(err.contains("https://"), "{rejected}: {err}");
         }
+    }
+
+    #[test]
+    fn merge_loopback_no_proxy_includes_ipv6_loopback_without_duplicates() {
+        assert_eq!(merge_loopback_no_proxy(None), "127.0.0.1,localhost,::1");
+        assert_eq!(
+            merge_loopback_no_proxy(Some("corp.internal, LOCALHOST , ::1")),
+            "corp.internal,LOCALHOST,::1,127.0.0.1"
+        );
+        assert_eq!(
+            merge_loopback_no_proxy(Some("127.0.0.1,localhost")),
+            "127.0.0.1,localhost,::1"
+        );
     }
 }

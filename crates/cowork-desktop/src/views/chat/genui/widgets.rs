@@ -1412,8 +1412,10 @@ fn render_stepper(
     props: &Map<String, Value>,
     handlers: &BTreeMap<String, String>,
 ) -> El {
-    let min = prop_f64(props, "min").unwrap_or(f64::NEG_INFINITY);
-    let max = prop_f64(props, "max").unwrap_or(f64::INFINITY);
+    let (min, max) = normalize_bounds(
+        prop_f64(props, "min").unwrap_or(f64::NEG_INFINITY),
+        prop_f64(props, "max").unwrap_or(f64::INFINITY),
+    );
     let step = prop_f64(props, "step").unwrap_or(1.0).max(0.0001);
     let value = prop_f64(props, "value").unwrap_or(0.0).clamp(min, max);
     let label = prop_nonempty(props, "label");
@@ -1634,7 +1636,24 @@ fn render_handoff(ctx: &RenderCtx<'_>, el_key: &str, props: &Map<String, Value>)
     handoff::render(ctx.k, ctx.t, &val, el_key, ctx.workspace_id)
 }
 
+fn normalize_bounds(mut min: f64, mut max: f64) -> (f64, f64) {
+    if min.is_nan() {
+        min = f64::NEG_INFINITY;
+    }
+    if max.is_nan() {
+        max = f64::INFINITY;
+    }
+    if min > max {
+        std::mem::swap(&mut min, &mut max);
+    }
+    (min, max)
+}
+
 fn round_to_step(val: f64, min: f64, max: f64, step: f64) -> f64 {
+    let (min, max) = normalize_bounds(min, max);
+    if val.is_nan() {
+        return 0.0_f64.clamp(min, max);
+    }
     let clamped = val.clamp(min, max);
     if !step.is_finite() || step <= 0.0 || !min.is_finite() {
         return (clamped * 1_000_000.0).round() / 1_000_000.0;
@@ -1653,4 +1672,30 @@ fn format_number(v: f64) -> String {
     }
     let s = format!("{v:.4}");
     s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_bounds_and_round_to_step_handle_inverted_and_nan_inputs() {
+        let (lo, hi) = normalize_bounds(10.0, 5.0);
+        assert!((lo - 5.0).abs() < 1e-9 && (hi - 10.0).abs() < 1e-9);
+
+        let (lo, hi) = normalize_bounds(f64::NAN, 10.0);
+        assert!(lo.is_infinite() && lo.is_sign_negative() && (hi - 10.0).abs() < 1e-9);
+
+        let (lo, hi) = normalize_bounds(2.0, f64::NAN);
+        assert!((lo - 2.0).abs() < 1e-9 && hi.is_infinite() && hi.is_sign_positive());
+
+        let (lo, hi) = normalize_bounds(f64::NAN, f64::NAN);
+        assert!(lo.is_infinite() && lo.is_sign_negative());
+        assert!(hi.is_infinite() && hi.is_sign_positive());
+
+        assert!((round_to_step(7.4, 10.0, 5.0, 0.5) - 7.5).abs() < 1e-9);
+        assert!((round_to_step(1.0, 10.0, 5.0, 1.0) - 5.0).abs() < 1e-9);
+        assert!((round_to_step(3.0, f64::NAN, f64::NAN, 1.0) - 3.0).abs() < 1e-9);
+        assert!((round_to_step(f64::NAN, 5.0, 10.0, 1.0) - 5.0).abs() < 1e-9);
+    }
 }

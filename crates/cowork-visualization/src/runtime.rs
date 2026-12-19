@@ -269,6 +269,10 @@ function __harden() {
     if (genCtor && genCtor.prototype) {
       __defineProperty(genCtor.prototype, "constructor", { value: undefined, writable: false, configurable: false });
     }
+    const asyncGenCtor = __getProto(async function*(){}).constructor;
+    if (asyncGenCtor && asyncGenCtor.prototype) {
+      __defineProperty(asyncGenCtor.prototype, "constructor", { value: undefined, writable: false, configurable: false });
+    }
   } catch (_) {}
   for (const obj of [
     Object.prototype,
@@ -816,3 +820,39 @@ function __run(rootFn, input) {
   return { tree, state: outState };
 }
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harden_neutralizes_async_generator_function_constructor() {
+        let src = concat!(
+            "const t1 = typeof Object.getPrototypeOf(async function*(){}).constructor;\n",
+            "const t2 = typeof (async function*(){}).constructor;\n",
+            "<Text>{t1}:{t2}</Text>",
+        );
+        let program = crate::compiler::compile(src, true).expect("compile");
+        let evaluated = evaluate(
+            &program,
+            &UiStateSnapshot::new(),
+            &UiTheme::light_default(),
+            720.0,
+            None,
+        )
+        .expect("evaluate");
+        match evaluated.tree {
+            UiNode::Element { children, .. } => {
+                let rendered: String = children
+                    .into_iter()
+                    .filter_map(|child| match child {
+                        UiNode::Text { text } => Some(text),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(rendered, "undefined:undefined");
+            }
+            other => panic!("expected Text element, got {other:?}"),
+        }
+    }
+}

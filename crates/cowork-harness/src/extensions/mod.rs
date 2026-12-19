@@ -2067,7 +2067,8 @@ impl ExtensionManager {
                     category: p.marketplace.category,
                     installed: installed.is_some(),
                     enabled: installed.map(|plugin| plugin.enabled),
-                    install_source: installed.is_none().then_some(p.install_source),
+                    install_source: (installed.is_none() && !p.install_source.is_empty())
+                        .then_some(p.install_source),
                     skills: installed
                         .into_iter()
                         .flat_map(|plugin| &plugin.skills)
@@ -2103,7 +2104,8 @@ impl ExtensionManager {
                     category: Some(s.category),
                     installed: installed.is_some(),
                     enabled: installed.map(|skill| skill.enabled),
-                    install_source: installed.is_none().then_some(s.install_source),
+                    install_source: (installed.is_none() && !s.install_source.is_empty())
+                        .then_some(s.install_source),
                 }
             })
             .collect();
@@ -3012,28 +3014,44 @@ fn resolve_marketplace_item_install_source(
     default_subdir: &str,
 ) -> String {
     let git_ref = remote_source::git_ref_url_segment(git_ref);
+    let is_http_url = |s: &str| s.starts_with("http://") || s.starts_with("https://");
+    let tree_url = |raw_path: &str| {
+        let clean = raw_path
+            .trim()
+            .trim_start_matches("./")
+            .trim_end_matches('/');
+        remote_source::validate_relative_repo_path("source path", clean)
+            .map(|valid| format!("https://github.com/{repo}/tree/{git_ref}/{valid}"))
+            .unwrap_or_default()
+    };
     if let Some(Value::String(s)) = source_val {
-        let clean = s.trim_start_matches("./").trim_matches('/');
-        if s.starts_with("http://") || s.starts_with("https://") {
-            return s.clone();
+        let trimmed = s.trim();
+        if is_http_url(trimmed) {
+            return trimmed.to_owned();
         }
-        return format!("https://github.com/{repo}/tree/{git_ref}/{clean}");
+        return tree_url(trimmed);
     }
     if let Some(Value::Object(obj)) = source_val {
         if let Some(url) = obj.get("url").and_then(Value::as_str) {
-            return url.to_owned();
+            let trimmed = url.trim();
+            return if is_http_url(trimmed) {
+                trimmed.to_owned()
+            } else {
+                String::new()
+            };
         }
         if let Some(path) = obj.get("path").and_then(Value::as_str) {
-            let clean = path.trim_start_matches("./").trim_matches('/');
-            return format!("https://github.com/{repo}/tree/{git_ref}/{clean}");
+            return tree_url(path);
         }
     }
-    format!("https://github.com/{repo}/tree/{git_ref}/{default_subdir}")
+    tree_url(default_subdir)
 }
 
 #[cfg(test)]
 mod path_safety_tests {
-    use super::confined_install_path;
+    use serde_json::json;
+
+    use super::{confined_install_path, resolve_marketplace_item_install_source};
 
     #[test]
     fn confined_install_path_rejects_escapes_independently_of_name_rules() {
@@ -3062,6 +3080,107 @@ mod path_safety_tests {
         assert_eq!(
             confined_install_path(&base, "Not_Kebab.Case").unwrap(),
             base.join("Not_Kebab.Case")
+        );
+    }
+
+    #[test]
+    fn marketplace_install_source_rejects_non_http_urls_and_path_traversal() {
+        assert_eq!(
+            resolve_marketplace_item_install_source(
+                "acme/ext",
+                "main",
+                Some(&json!({ "url": "https://github.com/other/repo/tree/main/p" })),
+                "plugins/p",
+            ),
+            "https://github.com/other/repo/tree/main/p"
+        );
+        assert_eq!(
+            resolve_marketplace_item_install_source(
+                "acme/ext",
+                "main",
+                Some(&json!({ "url": "http://127.0.0.1:8080/repo" })),
+                "plugins/p",
+            ),
+            "http://127.0.0.1:8080/repo"
+        );
+        assert_eq!(
+            resolve_marketplace_item_install_source(
+                "acme/ext",
+                "main",
+                Some(&json!({ "path": "./plugins/acme-suite/" })),
+                "plugins/p",
+            ),
+            "https://github.com/acme/ext/tree/main/plugins/acme-suite"
+        );
+        assert_eq!(
+            resolve_marketplace_item_install_source(
+                "acme/ext",
+                "main",
+                Some(&json!("./skills/sql-helper")),
+                "skills/sql-helper",
+            ),
+            "https://github.com/acme/ext/tree/main/skills/sql-helper"
+        );
+
+        for bad_url in [
+            "file:///etc/passwd",
+            "/etc/passwd",
+            "./local/plugin",
+            "~/secret",
+            "javascript:alert(1)",
+            "ssh://git@github.com/acme/ext",
+            "",
+        ] {
+            assert_eq!(
+                resolve_marketplace_item_install_source(
+                    "acme/ext",
+                    "main",
+                    Some(&json!({ "url": bad_url, "path": "./plugins/ok" })),
+                    "plugins/ok",
+                ),
+                "",
+                "url {bad_url:?} must be rejected"
+            );
+        }
+
+        for bad_path in [
+            "../evil",
+            "./../../evil",
+            "plugins/../evil",
+            "/etc/passwd",
+            "plugins/a?x=1",
+            "plugins/a#frag",
+            "plugins/a%2fb",
+            "plugins\\evil",
+            ".",
+            "./",
+            "",
+        ] {
+            assert_eq!(
+                resolve_marketplace_item_install_source(
+                    "acme/ext",
+                    "main",
+                    Some(&json!({ "path": bad_path })),
+                    "plugins/ok",
+                ),
+                "",
+                "object path {bad_path:?} must be rejected"
+            );
+            assert_eq!(
+                resolve_marketplace_item_install_source(
+                    "acme/ext",
+                    "main",
+                    Some(&json!(bad_path)),
+                    "plugins/ok",
+                ),
+                "",
+                "string path {bad_path:?} must be rejected"
+            );
+        }
+
+        assert_eq!(
+            resolve_marketplace_item_install_source("acme/ext", "main", None, "plugins/../evil"),
+            ""
         );
     }
 }

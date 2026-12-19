@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::context::{
     ToolError, ToolExecutionContext, ToolOutput, ToolResult, assert_spill_path_allowed,
 };
+use crate::fs_tools::is_symlink_open_error;
 
 pub const DEFAULT_TOOL_OUTPUT_OVERFLOW_CHARS: usize = 25_000;
 pub const TOOL_OUTPUT_PREVIEW_CHARS: usize = 5_000;
@@ -182,13 +183,25 @@ fn write_spill_file(
             ));
         }
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let mut f = opts.open(target).map_err(|_| SpillFailure::Io)?;
+        let mut f = opts.open(target).map_err(|err| {
+            if is_symlink_open_error(&err) {
+                SpillFailure::Symlink("Refusing to overwrite symlink in scratchpad".to_owned())
+            } else {
+                SpillFailure::Io
+            }
+        })?;
+        let meta = f.metadata().map_err(|_| SpillFailure::Io)?;
+        if !meta.is_file() {
+            return Err(SpillFailure::Io);
+        }
+        f.set_len(0).map_err(|_| SpillFailure::Io)?;
         f.write_all(contents.as_bytes())
             .map_err(|_| SpillFailure::Io)
     })();
@@ -345,4 +358,99 @@ pub fn maybe_spill_tool_output_with_inner(
         "preview": preview,
         "hint": hint
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cowork_config::ProviderName;
+
+    fn test_ctx() -> (tempfile::TempDir, ToolExecutionContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let mut ctx = ToolExecutionContext::new_for_tests(
+            fs::canonicalize(&home).unwrap(),
+            ws_canon.clone(),
+            ProviderName::Openai,
+            "gpt-5.4",
+        );
+        ctx.sandbox_policy = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![ws_canon],
+            writable_root_kinds: Default::default(),
+            network: false,
+        };
+        (tmp, ctx)
+    }
+
+    #[test]
+    fn write_spill_file_truncates_existing_regular_file_without_leaving_tail() {
+        let (_tmp, ctx) = test_ctx();
+        let target = ctx
+            .working_directory
+            .join(".cowork")
+            .join(".cowork-scratchpad")
+            .join("spill.txt");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "much longer previous contents").unwrap();
+
+        assert!(write_spill_file(&ctx, &target, "short").is_ok());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "short");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_spill_file_refuses_symlinks_and_fifos_without_blocking() {
+        use std::ffi::CString;
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let (_tmp, ctx) = test_ctx();
+        let scratch = ctx
+            .working_directory
+            .join(".cowork")
+            .join(".cowork-scratchpad");
+        fs::create_dir_all(&scratch).unwrap();
+
+        let outside = ctx.working_directory.join("target.txt");
+        fs::write(&outside, "keep").unwrap();
+        let link = scratch.join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(matches!(
+            write_spill_file(&ctx, &link, "overwrite"),
+            Err(SpillFailure::Symlink(_))
+        ));
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
+
+        let fifo = scratch.join("pipe.txt");
+        let c_fifo = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        // Without a reader, O_NONBLOCK returns ENXIO immediately.
+        assert!(matches!(
+            write_spill_file(&ctx, &fifo, "payload"),
+            Err(SpillFailure::Io)
+        ));
+        // With a non-blocking reader, open succeeds and `f.metadata()?.is_file()` rejects it
+        // without writing any bytes.
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        assert!(matches!(
+            write_spill_file(&ctx, &fifo, "payload"),
+            Err(SpillFailure::Io)
+        ));
+        let mut buf = [0u8; 16];
+        let bytes_read = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+            Err(e) => panic!("unexpected FIFO read error: {e}"),
+        };
+        assert_eq!(bytes_read, 0);
+    }
 }

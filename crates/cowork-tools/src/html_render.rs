@@ -304,6 +304,9 @@ fn inline_local_images(html: &str, ctx: &ToolExecutionContext) -> ToolResult<Str
         if raw_file.starts_with("//") {
             continue;
         }
+        if is_inside_comment_or_text_attr(html, start) {
+            continue;
+        }
         let explicit_file = whole.as_str().to_ascii_lowercase().starts_with("file://");
         let looks_local_abs = explicit_file
             || raw_file.starts_with("/Users/")
@@ -313,14 +316,8 @@ fn inline_local_images(html: &str, ctx: &ToolExecutionContext) -> ToolResult<Str
             || raw_file.starts_with("/private/")
             || raw_file.starts_with("/Volumes/")
             || raw_file.starts_with("/opt/");
-        if !looks_local_abs && !Path::new(raw_file).exists() {
-            continue;
-        }
-        if is_inside_comment_or_text_attr(html, start) {
-            continue;
-        }
         if !can_read_local {
-            if !denied.iter().any(|p| p == raw_file) {
+            if looks_local_abs && !denied.iter().any(|p| p == raw_file) {
                 denied.push(raw_file.to_owned());
             }
             continue;
@@ -331,7 +328,7 @@ fn inline_local_images(html: &str, ctx: &ToolExecutionContext) -> ToolResult<Str
             let resolved = match assert_read_path_allowed(Path::new(raw_file), ctx) {
                 Ok(p) => p,
                 Err(_) => {
-                    if !missing.iter().any(|p| p == raw_file) {
+                    if looks_local_abs && !missing.iter().any(|p| p == raw_file) {
                         missing.push(raw_file.to_owned());
                     }
                     continue;
@@ -339,6 +336,9 @@ fn inline_local_images(html: &str, ctx: &ToolExecutionContext) -> ToolResult<Str
             };
             let meta = match fs::symlink_metadata(&resolved) {
                 Ok(m) if m.is_file() && is_single_link(&m) => m,
+                Err(e) if !looks_local_abs && e.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
                 _ => {
                     if !missing.iter().any(|p| p == raw_file) {
                         missing.push(raw_file.to_owned());
@@ -893,5 +893,58 @@ mod tests {
         .unwrap();
         assert!(stored.contains("src=\"data:image/png;base64,"));
         assert!(stored.contains(&format!("alt=\"{p}\"")));
+    }
+
+    #[test]
+    fn inline_local_images_avoids_outside_oracle_and_preserves_web_paths() {
+        let (_tmp, mut ctx) = test_ctx();
+        let web_html = "<!doctype html><html><body><img src=\"/assets/logo.png\"></body></html>";
+        assert_eq!(inline_local_images(web_html, &ctx).unwrap(), web_html);
+
+        // Inside comments or text attributes, even local-looking missing paths are ignored.
+        let comment_html = "<!-- /Users/missing/pic.png --><img alt=\"/Users/missing/pic.png\">";
+        assert_eq!(
+            inline_local_images(comment_html, &ctx).unwrap(),
+            comment_html
+        );
+
+        // Outside-root local-looking paths report the same generic error whether they exist or not.
+        #[cfg(unix)]
+        {
+            let outside_existing = _tmp.path().join("outside-exists.png");
+            fs::write(&outside_existing, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+            let outside_missing = _tmp.path().join("outside-missing.png");
+            let err_exists = inline_local_images(
+                &format!("<img src=\"file://{}\">", outside_existing.display()),
+                &ctx,
+            )
+            .unwrap_err();
+            let err_missing = inline_local_images(
+                &format!("<img src=\"file://{}\">", outside_missing.display()),
+                &ctx,
+            )
+            .unwrap_err();
+            assert!(matches!(err_exists, ToolError::InvalidArguments(_)));
+            assert!(matches!(err_missing, ToolError::InvalidArguments(_)));
+            assert_eq!(
+                err_exists
+                    .to_string()
+                    .replace(&outside_existing.display().to_string(), "<P>"),
+                err_missing
+                    .to_string()
+                    .replace(&outside_missing.display().to_string(), "<P>"),
+            );
+        }
+
+        // Read-only mode denies explicit local-looking paths without rejecting web-relative paths
+        // or paths inside comments.
+        ctx.sandbox_policy = SandboxPolicy::ReadOnly { network: true };
+        assert_eq!(inline_local_images(web_html, &ctx).unwrap(), web_html);
+        assert_eq!(
+            inline_local_images(comment_html, &ctx).unwrap(),
+            comment_html
+        );
+        let denied = inline_local_images("<img src=\"/Users/missing/pic.png\">", &ctx).unwrap_err();
+        assert!(matches!(denied, ToolError::PathDenied(_)), "{denied}");
     }
 }

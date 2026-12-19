@@ -570,13 +570,21 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
             turn_id: turn_id.clone(),
         };
 
+        let require_file_approval = merged_provider_opts
+            .get("requireFileChangeApproval")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && !effective_yolo;
         let parent_approval: Option<Arc<dyn ApprovalHandler>> = if effective_yolo {
             None
         } else {
             runtime
-                .interaction_managers
-                .get(&input.parent_session_id)
-                .map(|im| Arc::clone(im.value()) as Arc<dyn ApprovalHandler>)
+                .ensure_thread_interaction_manager(
+                    &input.parent_session_id,
+                    effective_yolo,
+                    require_file_approval,
+                )
+                .map(|im| im as Arc<dyn ApprovalHandler>)
         };
 
         let mut tool_env = runtime.effective_tool_env();

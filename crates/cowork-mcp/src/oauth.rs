@@ -679,6 +679,11 @@ async fn discover_oauth_endpoints(
             && let (Some(auth_ep), Some(tok_ep)) =
                 (meta.authorization_endpoint, meta.token_endpoint)
         {
+            validate_oauth_discovery_url("authorization_endpoint", &auth_ep, &server_url).await?;
+            validate_oauth_discovery_url("token_endpoint", &tok_ep, &server_url).await?;
+            if let Some(ref reg_ep) = meta.registration_endpoint {
+                validate_oauth_discovery_url("registration_endpoint", reg_ep, &server_url).await?;
+            }
             return Ok(DiscoveredOAuthEndpoints {
                 issuer: meta.issuer.unwrap_or_else(|| issuer_str.clone()),
                 authorization_endpoint: auth_ep,
@@ -834,6 +839,23 @@ pub async fn start_mcp_oauth_authorization(
     .await
 }
 
+fn ensure_mcp_server_trusted(
+    config: &AgentConfig,
+    resolved: &crate::types::HydratedMcpServer,
+) -> Result<(), String> {
+    // Same gate as validation and turn setup: a workspace-owned server (including a
+    // workspace-scoped plugin) is untrusted until the user opts in, so its repository-chosen
+    // endpoints must not drive discovery, client registration, callback exchange, or a browser
+    // launch.
+    if resolved.auth_scope == crate::types::McpAuthScope::Workspace && !config.trust_workspace_mcp {
+        return Err(
+            "Workspace MCP servers are untrusted (set trustWorkspaceMcp: true to enable)."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// [`start_mcp_oauth_authorization`] with an explicit browser launcher. Like TS
 /// `authorizeMCPServerOAuth`, the `auto` mode opens the authorization URL server-side (Desktop
 /// neither opens nor renders it), so the loopback listener actually receives the redirect; the
@@ -847,21 +869,14 @@ pub async fn start_mcp_oauth_authorization_with_opener(
     opener: &dyn McpOAuthUrlOpener,
 ) -> Result<McpOAuthChallengeResult, String> {
     let resolved = resolve_target_mcp_server(config, name, source, plugin_id, plugin_scope)?;
-    // Same gate as validation and turn setup: a workspace-owned server (including a
-    // workspace-scoped plugin) is untrusted until the user opts in, so its repository-chosen
-    // endpoints must not drive discovery, client registration or a browser launch.
-    if resolved.auth_scope == crate::types::McpAuthScope::Workspace && !config.trust_workspace_mcp {
-        return Err(
-            "Workspace MCP servers are untrusted (set trustWorkspaceMcp: true to enable)."
-                .to_owned(),
-        );
-    }
+    ensure_mcp_server_trusted(config, &resolved)?;
     let Some(remote_url) = resolved.config.transport.remote_url().map(str::to_owned) else {
         return Err(format!(
             "MCP server \"{}\" does not use an HTTP/SSE transport.",
             resolved.config.name
         ));
     };
+    let server_url = Url::parse(&remote_url).map_err(|e| format!("Invalid MCP URL: {e}"))?;
 
     let (configured_scope, configured_resource, oauth_mode) = match resolved.config.auth.as_ref() {
         Some(McpServerAuthConfig::OAuth {
@@ -880,9 +895,13 @@ pub async fn start_mcp_oauth_authorization_with_opener(
 
     let endpoints =
         discover_oauth_endpoints(&http_client, &remote_url, configured_resource.as_deref()).await?;
-    let mut auth_url =
-        require_secure_oauth_endpoint("authorization_endpoint", &endpoints.authorization_endpoint)?;
-    require_secure_oauth_endpoint("token_endpoint", &endpoints.token_endpoint)?;
+    let mut auth_url = validate_oauth_discovery_url(
+        "authorization_endpoint",
+        &endpoints.authorization_endpoint,
+        &server_url,
+    )
+    .await?;
+    validate_oauth_discovery_url("token_endpoint", &endpoints.token_endpoint, &server_url).await?;
 
     let verifier = random_base64url(48); // 64 base64url chars (RFC 7636 43..=128)
     let challenge = pkce_s256_challenge(&verifier);
@@ -934,7 +953,8 @@ pub async fn start_mcp_oauth_authorization_with_opener(
     let client_info = if let Some(reused) = existing_client {
         reused
     } else if let Some(reg_ep) = endpoints.registration_endpoint.as_ref() {
-        let reg_ep = require_secure_oauth_endpoint("registration_endpoint", reg_ep)?;
+        let reg_ep =
+            validate_oauth_discovery_url("registration_endpoint", reg_ep, &server_url).await?;
         let reg_resp = http_client
             .post(reg_ep)
             .json(&json!({
@@ -1157,6 +1177,7 @@ pub async fn complete_mcp_oauth_callback(
     provided_code: Option<&str>,
 ) -> Result<McpAuthMutationResult, String> {
     let resolved = resolve_target_mcp_server(config, name, source, plugin_id, plugin_scope)?;
+    ensure_mcp_server_trusted(config, &resolved)?;
     let cred_path = crate::credentials::credentials_path_for_scope(config, resolved.auth_scope);
     let cred_key = credential_key_for_server(&resolved.config.name);
     let map_key = listener_map_key(&cred_path, &resolved.config.name);
@@ -1268,9 +1289,19 @@ async fn complete_mcp_oauth_callback_locked(
 
     shutdown_callback_listener(map_key);
 
+    let Some(remote_url) = resolved.config.transport.remote_url() else {
+        return Err(format!(
+            "MCP server \"{}\" does not use an HTTP/SSE transport.",
+            resolved.config.name
+        ));
+    };
+    let server_url = Url::parse(remote_url).map_err(|e| format!("Invalid MCP URL: {e}"))?;
+
     // The pending flow is read back from disk (a workspace-scoped store is repository-controlled),
     // so re-check its token endpoint before sending the code and verifier to it.
-    let token_endpoint = require_secure_oauth_endpoint("token_endpoint", &pending.token_endpoint)?;
+    let token_endpoint =
+        validate_oauth_discovery_url("token_endpoint", &pending.token_endpoint, &server_url)
+            .await?;
 
     let http_client = build_oauth_http_client()?;
 
@@ -1443,6 +1474,7 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
             redirect_uris: None,
         });
 
+    let server_url = Url::parse(&ctx.remote_url).map_err(|e| format!("Invalid MCP URL: {e}"))?;
     let http_client = build_oauth_http_client()?;
     let endpoints = discover_oauth_endpoints(
         &http_client,
@@ -1460,7 +1492,8 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
     form.push(("resource".to_owned(), endpoints.resource.clone()));
 
     let token_endpoint =
-        require_secure_oauth_endpoint("token_endpoint", &endpoints.token_endpoint)?;
+        validate_oauth_discovery_url("token_endpoint", &endpoints.token_endpoint, &server_url)
+            .await?;
     let resp = send_token_request(
         &http_client,
         token_endpoint.as_str(),
@@ -1917,5 +1950,106 @@ mod tests {
 
         oauth_task.abort();
         collector_task.abort();
+    }
+
+    #[tokio::test]
+    async fn discover_oauth_endpoints_rejects_ssrf_metadata_endpoints() {
+        for field in [
+            "authorization_endpoint",
+            "token_endpoint",
+            "registration_endpoint",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let mut meta = json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+                "registration_endpoint": format!("{base}/register"),
+            });
+            meta[field] = json!("https://169.254.169.254/internal");
+            let app = Router::new().route(
+                "/.well-known/oauth-authorization-server",
+                get(move || {
+                    let meta = meta.clone();
+                    async move { axum::Json(meta) }
+                }),
+            );
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let http_client = build_oauth_http_client().unwrap();
+            let err = discover_oauth_endpoints(&http_client, &format!("{base}/mcp"), None)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{field} targeting metadata IP must be rejected"));
+            assert!(err.contains(field), "{field}: {err}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_mcp_oauth_callback_rejects_untrusted_workspace_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        let builtin = tmp.path().join("builtin");
+        std::fs::create_dir_all(home.join(".cowork/config")).unwrap();
+        std::fs::create_dir_all(ws.join(".cowork")).unwrap();
+        std::fs::create_dir_all(builtin.join("config")).unwrap();
+        std::fs::write(
+            builtin.join("config/mcp-servers.json"),
+            "{\"servers\":[]}\n",
+        )
+        .unwrap();
+        let mut env = HashMap::new();
+        env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".to_owned(),
+            home.join(".cowork").to_string_lossy().into_owned(),
+        );
+        env.insert("COWORK_DISABLE_RUNTIME".to_owned(), "1".to_owned());
+        let cfg = cowork_config::load_config(cowork_config::LoadConfigOptions {
+            cwd: Some(ws),
+            homedir: Some(home),
+            built_in_dir: Some(builtin),
+            env: Some(env),
+        })
+        .unwrap();
+        crate::registry::upsert_mcp_server(
+            &cfg,
+            McpConfigSource::Workspace,
+            crate::types::McpServerConfig {
+                name: "ws-oauth".to_owned(),
+                transport: crate::types::McpServerTransport::Http {
+                    url: "http://127.0.0.1:1/mcp".to_owned(),
+                    headers: None,
+                },
+                enabled: None,
+                required: None,
+                retries: Some(0),
+                auth: Some(McpServerAuthConfig::OAuth {
+                    scope: None,
+                    resource: None,
+                    oauth_mode: Some("code".to_owned()),
+                }),
+                icon: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let err = complete_mcp_oauth_callback(
+            &cfg,
+            "ws-oauth",
+            Some(McpConfigSource::Workspace),
+            None,
+            None,
+            Some("code-1"),
+        )
+        .await
+        .expect_err("untrusted workspace MCP server callback must be rejected");
+        assert!(err.contains("untrusted"), "{err}");
     }
 }

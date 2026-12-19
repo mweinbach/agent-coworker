@@ -167,7 +167,11 @@ pub fn assert_mutation_path_within_roots(
     };
 
     let entry_path = canonical_parent.join(file_name);
-    if canonical_roots.iter().any(|root| root == &entry_path) {
+    let platform = cowork_config::host_platform();
+    if canonical_roots
+        .iter()
+        .any(|root| cowork_config::same_path(root, &entry_path, platform))
+    {
         return Err(FsRouteError::bad_request(
             "Cannot rename or trash a workspace root",
         ));
@@ -823,6 +827,107 @@ pub async fn handle_fs_open(
         .unwrap())
 }
 
+#[cfg(unix)]
+fn is_symlink_open_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(code) if code == libc::ELOOP || code == libc::EMLINK
+    )
+}
+
+/// Opens `dir` without following a final symlink and verifies the kernel-reported real path of
+/// the opened descriptor lies within `canonical_roots`, preventing parent-directory symlink-swap
+/// TOCTOU races on Unix mutations.
+#[cfg(unix)]
+fn open_confined_dir(
+    canonical_roots: &[PathBuf],
+    dir: &Path,
+) -> Result<std::fs::File, FsRouteError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|err| {
+            if is_symlink_open_error(&err)
+                || (err.raw_os_error() == Some(libc::ENOTDIR)
+                    && std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()))
+            {
+                FsRouteError::forbidden("Directory must not be a symlink")
+            } else {
+                FsRouteError::from_io(err)
+            }
+        })?;
+    assert_opened_file_within_roots(canonical_roots, &file, dir)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn mkdirat_checked(dir: &std::fs::File, name: &str, mode: libc::mode_t) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let c_name = std::ffi::CString::new(name)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "name contains NUL"))?;
+    // SAFETY: `dir` is a valid open directory fd and `c_name` is a valid NUL-terminated C string.
+    let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), c_name.as_ptr(), mode) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Ensures `.cowork-trash` exists directly inside a pinned `containing_root` descriptor and opens
+/// it with `O_DIRECTORY | O_NOFOLLOW`, rejecting symlinks and escapes outside `containing_root`.
+#[cfg(unix)]
+fn open_or_create_confined_trash_dir(
+    containing_root: &Path,
+    trash_dir: &Path,
+) -> Result<std::fs::File, FsRouteError> {
+    use std::ffi::OsStr;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    const TRASH_NAME: &str = ".cowork-trash";
+    let confined_root = [containing_root.to_path_buf()];
+    let confined_root = confined_root.as_slice();
+    let root_dir = open_confined_dir(confined_root, containing_root)?;
+    match mkdirat_checked(&root_dir, TRASH_NAME, 0o777) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(FsRouteError::from_io(err)),
+    }
+    // SAFETY: `root_dir` is a valid open directory fd and the C literal is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            root_dir.as_raw_fd(),
+            c".cowork-trash".as_ptr(),
+            libc::O_RDONLY
+                | libc::O_DIRECTORY
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if is_symlink_open_error(&err)
+            || (err.raw_os_error() == Some(libc::ENOTDIR)
+                && no_replace_rename::lstat_at(&root_dir, OsStr::new(TRASH_NAME))
+                    .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFLNK))
+        {
+            return Err(FsRouteError::forbidden(
+                ".cowork-trash must not be a symlink",
+            ));
+        }
+        return Err(FsRouteError::from_io(err));
+    }
+    // SAFETY: `fd` was just returned by a successful `openat` and is owned exclusively here.
+    let trash_file = unsafe { std::fs::File::from_raw_fd(fd) };
+    assert_opened_file_within_roots(confined_root, &trash_file, trash_dir)?;
+    Ok(trash_file)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateDirPayload {
@@ -839,8 +944,18 @@ pub fn handle_fs_create_directory(
         serde_json::from_slice(body).map_err(|_| FsRouteError::bad_request("Invalid JSON body"))?;
     let safe_parent = assert_path_within_roots(allowed_roots, default_cwd, &payload.parent_path)?;
     let valid_name = validate_single_entry_name(&payload.name)?;
-    let target = safe_parent.join(valid_name);
-    std::fs::create_dir(&target).map_err(FsRouteError::from_io)?;
+    #[cfg(unix)]
+    {
+        let canonical_roots: Vec<PathBuf> =
+            allowed_roots.iter().map(|p| canonicalize_sync(p)).collect();
+        let parent_dir = open_confined_dir(&canonical_roots, &safe_parent)?;
+        mkdirat_checked(&parent_dir, &valid_name, 0o777).map_err(FsRouteError::from_io)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let target = safe_parent.join(valid_name);
+        std::fs::create_dir(&target).map_err(FsRouteError::from_io)?;
+    }
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
         .body(Body::empty())
@@ -872,24 +987,66 @@ pub fn handle_fs_rename_with_listener(
 ) -> Result<Response<Body>, FsRouteError> {
     let payload: RenamePayload =
         serde_json::from_slice(body).map_err(|_| FsRouteError::bad_request("Invalid JSON body"))?;
-    let (src_path, _) =
+    let (src_path, containing_root) =
         assert_mutation_path_within_roots(allowed_roots, default_cwd, &payload.path)?;
-    if std::fs::symlink_metadata(&src_path).is_err() {
-        return Err(FsRouteError::not_found("Source entry does not exist"));
-    }
-    let valid_name = validate_single_entry_name(&payload.new_name)?;
-    let dst_path = src_path.parent().unwrap().join(&valid_name);
 
     // The destination check and the rename run together under a per-destination lock, as an
     // atomic no-replace rename where the OS supports one, so concurrent requests aiming at the
     // same name cannot replace each other's entries (`renameWithoutReplacing`).
-    no_replace_rename::rename_without_replacing(&src_path, &dst_path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::AlreadyExists {
-            FsRouteError::conflict("An entry with that name already exists")
-        } else {
-            FsRouteError::from_io(err)
+    #[cfg(unix)]
+    let dst_path = {
+        let src_parent = src_path
+            .parent()
+            .ok_or_else(|| FsRouteError::bad_request("Cannot rename or trash a workspace root"))?;
+        let src_name = src_path
+            .file_name()
+            .ok_or_else(|| FsRouteError::bad_request("Cannot rename or trash a workspace root"))?;
+        let parent_dir = open_confined_dir(std::slice::from_ref(&containing_root), src_parent)
+            .map_err(|err| {
+                if err.status == StatusCode::NOT_FOUND {
+                    FsRouteError::not_found("Source entry does not exist")
+                } else {
+                    err
+                }
+            })?;
+        if no_replace_rename::lstat_at(&parent_dir, src_name).is_err() {
+            return Err(FsRouteError::not_found("Source entry does not exist"));
         }
-    })?;
+        let valid_name = validate_single_entry_name(&payload.new_name)?;
+        let dst_path = src_parent.join(&valid_name);
+        no_replace_rename::rename_without_replacing_at(
+            &parent_dir,
+            src_name,
+            &parent_dir,
+            std::ffi::OsStr::new(&valid_name),
+            &dst_path,
+        )
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                FsRouteError::conflict("An entry with that name already exists")
+            } else {
+                FsRouteError::from_io(err)
+            }
+        })?;
+        dst_path
+    };
+    #[cfg(not(unix))]
+    let dst_path = {
+        let _ = containing_root;
+        if std::fs::symlink_metadata(&src_path).is_err() {
+            return Err(FsRouteError::not_found("Source entry does not exist"));
+        }
+        let valid_name = validate_single_entry_name(&payload.new_name)?;
+        let dst_path = src_path.parent().unwrap().join(&valid_name);
+        no_replace_rename::rename_without_replacing(&src_path, &dst_path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                FsRouteError::conflict("An entry with that name already exists")
+            } else {
+                FsRouteError::from_io(err)
+            }
+        })?;
+        dst_path
+    };
     on_file_changed(WorkspaceFileChangeEvent::deleted(src_path));
     // Directories and unreadable targets are left to the workspace watcher.
     if let Some(version) =
@@ -930,46 +1087,98 @@ pub fn handle_fs_trash_with_listener(
         serde_json::from_slice(body).map_err(|_| FsRouteError::bad_request("Invalid JSON body"))?;
     let (src_path, containing_root) =
         assert_mutation_path_within_roots(allowed_roots, default_cwd, &payload.path)?;
-    if std::fs::symlink_metadata(&src_path).is_err() {
-        return Err(FsRouteError::not_found("Entry does not exist"));
-    }
-
     let trash_dir = containing_root.join(".cowork-trash");
-    if is_inside(&trash_dir, &src_path) {
-        return Err(FsRouteError::bad_request(
-            "Cannot trash items already inside .cowork-trash",
-        ));
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(&trash_dir)
-        && meta.file_type().is_symlink()
-    {
-        return Err(FsRouteError::forbidden(
-            ".cowork-trash must not be a symlink",
-        ));
-    }
-    std::fs::create_dir_all(&trash_dir).map_err(FsRouteError::from_io)?;
-
-    let ts = chrono::Utc::now()
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        .replace([':', '.'], "-");
-    let basename = src_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "item".to_owned());
 
     // Concurrent trash requests can compute the same `<timestamp>-<name>`; each candidate is
     // claimed with a no-replace rename, moving on to the next suffix when it is taken
     // (`movePathToWorkspaceTrash`), so one trashed entry never replaces another.
-    for suffix in 0u32.. {
-        let dst = if suffix == 0 {
-            trash_dir.join(format!("{ts}-{basename}"))
-        } else {
-            trash_dir.join(format!("{ts}-{basename}-{suffix}"))
-        };
-        match no_replace_rename::rename_without_replacing(&src_path, &dst) {
-            Ok(()) => break,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(FsRouteError::from_io(err)),
+    #[cfg(unix)]
+    {
+        let src_parent = src_path
+            .parent()
+            .ok_or_else(|| FsRouteError::bad_request("Cannot rename or trash a workspace root"))?;
+        let src_name = src_path
+            .file_name()
+            .ok_or_else(|| FsRouteError::bad_request("Cannot rename or trash a workspace root"))?;
+        let src_parent_dir = open_confined_dir(std::slice::from_ref(&containing_root), src_parent)
+            .map_err(|err| {
+                if err.status == StatusCode::NOT_FOUND {
+                    FsRouteError::not_found("Entry does not exist")
+                } else {
+                    err
+                }
+            })?;
+        if no_replace_rename::lstat_at(&src_parent_dir, src_name).is_err() {
+            return Err(FsRouteError::not_found("Entry does not exist"));
+        }
+        if is_inside(&trash_dir, &src_path) {
+            return Err(FsRouteError::bad_request(
+                "Cannot trash items already inside .cowork-trash",
+            ));
+        }
+        let trash_parent = open_or_create_confined_trash_dir(&containing_root, &trash_dir)?;
+        let ts = chrono::Utc::now()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            .replace([':', '.'], "-");
+        let basename = src_name.to_string_lossy().into_owned();
+        for suffix in 0u32.. {
+            let dst_name = if suffix == 0 {
+                format!("{ts}-{basename}")
+            } else {
+                format!("{ts}-{basename}-{suffix}")
+            };
+            let dst = trash_dir.join(&dst_name);
+            match no_replace_rename::rename_without_replacing_at(
+                &src_parent_dir,
+                src_name,
+                &trash_parent,
+                std::ffi::OsStr::new(&dst_name),
+                &dst,
+            ) {
+                Ok(()) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(FsRouteError::from_io(err)),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::symlink_metadata(&src_path).is_err() {
+            return Err(FsRouteError::not_found("Entry does not exist"));
+        }
+        if is_inside(&trash_dir, &src_path) {
+            return Err(FsRouteError::bad_request(
+                "Cannot trash items already inside .cowork-trash",
+            ));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&trash_dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(FsRouteError::forbidden(
+                ".cowork-trash must not be a symlink",
+            ));
+        }
+        std::fs::create_dir_all(&trash_dir).map_err(FsRouteError::from_io)?;
+
+        let ts = chrono::Utc::now()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            .replace([':', '.'], "-");
+        let basename = src_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "item".to_owned());
+
+        for suffix in 0u32.. {
+            let dst = if suffix == 0 {
+                trash_dir.join(format!("{ts}-{basename}"))
+            } else {
+                trash_dir.join(format!("{ts}-{basename}-{suffix}"))
+            };
+            match no_replace_rename::rename_without_replacing(&src_path, &dst) {
+                Ok(()) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(FsRouteError::from_io(err)),
+            }
         }
     }
     on_file_changed(WorkspaceFileChangeEvent::deleted(src_path));
@@ -977,4 +1186,84 @@ pub fn handle_fs_trash_with_listener(
         .status(StatusCode::NO_CONTENT)
         .body(Body::empty())
         .unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mutation_path_rejects_nested_workspace_root_with_alternate_casing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = canonicalize_sync(tmp.path());
+        let inner = outer.join("project");
+        std::fs::create_dir(&inner).unwrap();
+        let roots = [outer.clone(), inner.clone()];
+
+        let exact = assert_mutation_path_within_roots(&roots, &outer, &inner.to_string_lossy())
+            .unwrap_err();
+        assert_eq!(exact.status, StatusCode::BAD_REQUEST);
+        assert_eq!(exact.message, "Cannot rename or trash a workspace root");
+
+        let alt = outer.join("PROJECT");
+        if std::fs::symlink_metadata(&alt).is_err() {
+            // Case-sensitive filesystem: `PROJECT` is a distinct sibling, not the nested root.
+            return;
+        }
+        let err =
+            assert_mutation_path_within_roots(&roots, &outer, &alt.to_string_lossy()).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.message, "Cannot rename or trash a workspace root");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_confined_dir_rejects_symlink_and_ancestor_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonicalize_sync(tmp.path());
+        let workspace = base.join("ws");
+        let outside_leaf = base.join("outside").join("leaf");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside_leaf).unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), workspace.join("link")).unwrap();
+
+        let roots = [workspace.clone()];
+        let link_err = open_confined_dir(&roots, &workspace.join("link")).unwrap_err();
+        assert_eq!(link_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(link_err.message, "Directory must not be a symlink");
+
+        let escape_err =
+            open_confined_dir(&roots, &workspace.join("link").join("leaf")).unwrap_err();
+        assert_eq!(escape_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            escape_err.message,
+            "Path is outside allowed workspace roots"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_rejects_symlink_cowork_trash_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = canonicalize_sync(tmp.path());
+        let workspace = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let file = workspace.join("keep.txt");
+        std::fs::write(&file, "keep").unwrap();
+
+        let trash_link = workspace.join(".cowork-trash");
+        for target in [outside.clone(), outside.join("dangling")] {
+            let _ = std::fs::remove_file(&trash_link);
+            std::os::unix::fs::symlink(&target, &trash_link).unwrap();
+            let body = serde_json::to_vec(&json!({ "path": file })).unwrap();
+            let err =
+                handle_fs_trash(std::slice::from_ref(&workspace), &workspace, &body).unwrap_err();
+            assert_eq!(err.status, StatusCode::FORBIDDEN);
+            assert_eq!(err.message, ".cowork-trash must not be a symlink");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+        }
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
 }

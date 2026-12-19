@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use cowork_config::{
     AgentConfig, ProviderName, SandboxMode as ConfigSandboxMode, ToolCallingConfig,
@@ -91,11 +91,11 @@ fn parse_references_param(raw: Option<&[Value]>) -> Result<Vec<TurnReference>, J
 }
 
 struct ServerHarnessEventSink {
-    runtime: Arc<ServerRuntimeState>,
+    runtime: Weak<ServerRuntimeState>,
     thread_id: String,
     fallback_conn_id: Mutex<Option<String>>,
     turn_id: Mutex<Option<String>>,
-    live_session: Arc<Mutex<LiveSession>>,
+    live_session: Weak<Mutex<LiveSession>>,
     journal_tx: Mutex<Option<mpsc::UnboundedSender<ThreadJournalEventInput>>>,
     deferred_turn_completed: Mutex<Option<Value>>,
     /// Orders this thread's journaled broadcasts against the `thread/resume` replay cut.
@@ -161,12 +161,15 @@ impl ServerHarnessEventSink {
     /// The Langfuse exporter the current on-disk config consents to. Re-resolved for every span
     /// so a consent change (e.g. `observabilityEnabled` turned off through
     /// `cowork/session/defaults/apply`) applies to the next span without a restart.
-    fn current_langfuse(&self) -> Option<crate::observability::LangfuseExporterConfig> {
-        let telemetry = self.runtime.observability.telemetry();
+    fn current_langfuse(
+        &self,
+        runtime: &ServerRuntimeState,
+    ) -> Option<crate::observability::LangfuseExporterConfig> {
+        let telemetry = runtime.observability.telemetry();
         if telemetry.langfuse_disabled_for_process() {
             return None;
         }
-        let cfg = self.runtime.load_workspace_config(&self.config_cwd).ok();
+        let cfg = runtime.load_workspace_config(&self.config_cwd).ok();
         telemetry.resolve_langfuse(cfg.as_ref())
     }
 
@@ -189,7 +192,13 @@ impl ServerHarnessEventSink {
         let Some(turn_id) = self.turn_id.lock().clone() else {
             return;
         };
-        let Some(active_tracker) = self.live_session.lock().active_cost_tracker.clone() else {
+        let Some(live_session) = self.live_session.upgrade() else {
+            return;
+        };
+        let Some(active_tracker) = live_session.lock().active_cost_tracker.clone() else {
+            return;
+        };
+        let Some(runtime) = self.runtime.upgrade() else {
             return;
         };
         // Snapshot without mutating `active_cost_tracker`: `TurnStepRunner` records the
@@ -205,8 +214,7 @@ impl ServerHarnessEventSink {
             method: "cowork/session/usage".to_owned(),
             params: Some(event),
         });
-        self.runtime
-            .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+        runtime.broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
     }
 
     /// Exports the turn's own `cowork.turn` span when the current config consents.
@@ -216,10 +224,13 @@ impl ServerHarnessEventSink {
         duration_ms: u64,
         attributes: std::collections::BTreeMap<String, Value>,
     ) {
-        let Some(langfuse) = self.current_langfuse() else {
+        let Some(runtime) = self.runtime.upgrade() else {
             return;
         };
-        self.runtime.observability.emit_span(
+        let Some(langfuse) = self.current_langfuse(&runtime) else {
+            return;
+        };
+        runtime.observability.emit_span(
             &langfuse,
             &crate::observability::ObservabilitySpanInput {
                 name: "cowork.turn".to_owned(),
@@ -253,6 +264,10 @@ impl ServerHarnessEventSink {
         persist_error: Option<&str>,
         skip_journal: bool,
     ) {
+        let Some(runtime) = self.runtime.upgrade() else {
+            live_session.lock().busy = false;
+            return;
+        };
         if let Some(error) = persist_error {
             let err_payload = SessionErrorNotification::new(self.thread_id.clone(), error)
                 .with_code("internal_error")
@@ -264,8 +279,7 @@ impl ServerHarnessEventSink {
                     method: "error".to_owned(),
                     params: Some(err_payload),
                 });
-                self.runtime
-                    .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+                runtime.broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
             } else {
                 self.send_notification("error", err_payload);
             }
@@ -284,7 +298,7 @@ impl ServerHarnessEventSink {
             let done_rx = if !skip_journal && let Some(ref params) = params {
                 let (done_tx, done_rx) = tokio::sync::oneshot::channel();
                 self.emit_gate.begin_journal_write();
-                let journal = Arc::clone(&self.runtime.journal);
+                let journal = Arc::clone(&runtime.journal);
                 let gate = Arc::clone(&self.emit_gate);
                 let entry = ThreadJournalEventInput {
                     thread_id: self.thread_id.clone(),
@@ -312,7 +326,7 @@ impl ServerHarnessEventSink {
             // (lock order: `emit_gate` -> `live_session`, matching `resume_thread`) so a client
             // reacting immediately to `turn/completed` never hits a stale busy error, while no
             // concurrent mutator/evictor could see `busy == false` before DB persistence.
-            self.runtime.active_turns.remove(&self.thread_id);
+            runtime.active_turns.remove(&self.thread_id);
             live_session.lock().busy = false;
 
             if let Some(params) = params {
@@ -321,20 +335,19 @@ impl ServerHarnessEventSink {
                     method: "turn/completed".to_owned(),
                     params: Some(params),
                 });
-                self.runtime
-                    .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+                runtime.broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
             }
             (done_rx, ())
         };
         if let Some(done_rx) = done_rx {
             let _ = done_rx.await;
         }
-        self.runtime.turn_settled_notify.notify_waiters();
+        runtime.turn_settled_notify.notify_waiters();
     }
 
     /// Queues `entry` for the journal; called under the emit gate. The turn's journal writer
     /// (or the fallback task) marks the write finished once it is durable.
-    fn enqueue_journal(&self, entry: ThreadJournalEventInput) {
+    fn enqueue_journal(&self, runtime: &ServerRuntimeState, entry: ThreadJournalEventInput) {
         self.emit_gate.begin_journal_write();
         let entry = match self.journal_tx.lock().as_ref() {
             Some(tx) => match tx.send(entry) {
@@ -343,7 +356,7 @@ impl ServerHarnessEventSink {
             },
             None => entry,
         };
-        let journal = Arc::clone(&self.runtime.journal);
+        let journal = Arc::clone(&runtime.journal);
         let gate = Arc::clone(&self.emit_gate);
         tokio::spawn(async move {
             let _ = journal.enqueue(entry).await;
@@ -356,11 +369,14 @@ impl HarnessEventSink for ServerHarnessEventSink {
     fn record_model_call(&self, call: &ModelCallRecord<'_>) {
         // Always push live token counts between steps, independent of Langfuse consent.
         self.emit_live_step_usage(call);
-        // Nothing is built (and no payload serialized) unless the current config consents.
-        let Some(langfuse) = self.current_langfuse() else {
+        let Some(runtime) = self.runtime.upgrade() else {
             return;
         };
-        let observability = &self.runtime.observability;
+        // Nothing is built (and no payload serialized) unless the current config consents.
+        let Some(langfuse) = self.current_langfuse(&runtime) else {
+            return;
+        };
+        let observability = &runtime.observability;
         let trace = crate::observability::ObservabilitySpanTrace {
             trace_id: self.span_trace_id.clone(),
             span_id: crate::observability::ObservabilitySpanTrace::new_span_id(),
@@ -379,12 +395,19 @@ impl HarnessEventSink for ServerHarnessEventSink {
     }
 
     fn send_notification(&self, method: &str, params: Value) {
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
         if method == "serverRequest/resolved"
-            && let Some(im) = self.runtime.interaction_managers.get(&self.thread_id)
+            && let Some((has_approval, has_ask)) = runtime
+                .interaction_managers
+                .get(&self.thread_id)
+                .map(|im| (im.has_pending_approval(), im.has_pending_ask()))
+            && let Some(live_session) = self.live_session.upgrade()
         {
-            let mut live = self.live_session.lock();
-            live.has_pending_approval = im.has_pending_approval();
-            live.has_pending_ask = im.has_pending_ask();
+            let mut live = live_session.lock();
+            live.has_pending_approval = has_approval;
+            live.has_pending_ask = has_ask;
         }
 
         if method == "cowork/log" {
@@ -393,7 +416,7 @@ impl HarnessEventSink for ServerHarnessEventSink {
                 .or_else(|| params.get("message"))
                 .and_then(Value::as_str)
             {
-                self.runtime
+                runtime
                     .observability
                     .record_session_log(&self.thread_id, line);
             }
@@ -401,7 +424,7 @@ impl HarnessEventSink for ServerHarnessEventSink {
             if let Some(msg) = params.get("message").and_then(Value::as_str) {
                 let code = params.get("code").and_then(Value::as_str);
                 let source = params.get("source").and_then(Value::as_str);
-                self.runtime
+                runtime
                     .observability
                     .record_session_error(&self.thread_id, msg, code, source);
             }
@@ -413,7 +436,7 @@ impl HarnessEventSink for ServerHarnessEventSink {
                     if let Some(msg) = item.get("message").and_then(Value::as_str) {
                         let code = item.get("code").and_then(Value::as_str);
                         let source = item.get("source").and_then(Value::as_str);
-                        self.runtime.observability.record_session_error(
+                        runtime.observability.record_session_error(
                             &self.thread_id,
                             msg,
                             code,
@@ -427,7 +450,7 @@ impl HarnessEventSink for ServerHarnessEventSink {
                         .or_else(|| item.get("line"))
                         .and_then(Value::as_str)
                     {
-                        self.runtime
+                        runtime
                             .observability
                             .record_session_log(&self.thread_id, line);
                     }
@@ -474,31 +497,36 @@ impl HarnessEventSink for ServerHarnessEventSink {
         {
             gate.emitted_requests.remove(request_id);
         }
-        self.enqueue_journal(ThreadJournalEventInput {
-            thread_id: self.thread_id.clone(),
-            ts,
-            event_type: method.to_owned(),
-            turn_id,
-            item_id,
-            request_id: req_id,
-            payload: params.clone(),
-        });
+        self.enqueue_journal(
+            &runtime,
+            ThreadJournalEventInput {
+                thread_id: self.thread_id.clone(),
+                ts,
+                event_type: method.to_owned(),
+                turn_id,
+                item_id,
+                request_id: req_id,
+                payload: params.clone(),
+            },
+        );
 
         let fallback = self.fallback_conn_id.lock().clone();
         let outbound = JsonRpcLiteOutbound::Notification(JsonRpcLiteNotification {
             method: method.to_owned(),
             params: Some(params),
         });
-        self.runtime
-            .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+        runtime.broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
     }
 
     fn send_server_request(&self, request_id: &str, method: &str, params: Value) {
         if capture_replayed_request(request_id, method, &params) {
             return;
         }
-        {
-            let mut live = self.live_session.lock();
+        let Some(runtime) = self.runtime.upgrade() else {
+            return;
+        };
+        if let Some(live_session) = self.live_session.upgrade() {
+            let mut live = live_session.lock();
             if method == "item/tool/requestUserInput" {
                 live.has_pending_ask = true;
             } else {
@@ -515,18 +543,21 @@ impl HarnessEventSink for ServerHarnessEventSink {
 
         let mut gate = self.emit_gate.lock();
         gate.emitted_requests.insert(request_id.to_owned());
-        self.enqueue_journal(ThreadJournalEventInput {
-            thread_id: self.thread_id.clone(),
-            ts,
-            event_type: format!("request:{method}"),
-            turn_id,
-            item_id: params
-                .get("itemId")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            request_id: Some(request_id.to_owned()),
-            payload: params.clone(),
-        });
+        self.enqueue_journal(
+            &runtime,
+            ThreadJournalEventInput {
+                thread_id: self.thread_id.clone(),
+                ts,
+                event_type: format!("request:{method}"),
+                turn_id,
+                item_id: params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                request_id: Some(request_id.to_owned()),
+                payload: params.clone(),
+            },
+        );
 
         let fallback = self.fallback_conn_id.lock().clone();
         let outbound = JsonRpcLiteOutbound::ServerRequest(JsonRpcLiteRequest {
@@ -534,8 +565,7 @@ impl HarnessEventSink for ServerHarnessEventSink {
             method: method.to_owned(),
             params: Some(params),
         });
-        self.runtime
-            .broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
+        runtime.broadcast_to_thread(&self.thread_id, fallback.as_deref(), &outbound);
     }
 }
 
@@ -1503,6 +1533,77 @@ impl ServerRuntimeState {
         })
     }
 
+    /// Drops retired interaction managers past [`RETIRED_INTERACTION_MANAGER_TTL`], removing
+    /// empty per-thread buckets so idle threads do not retain expired entries indefinitely.
+    pub(crate) fn prune_retired_interaction_managers(&self) {
+        let now = std::time::Instant::now();
+        self.retired_interaction_managers.retain(|_, retired| {
+            retired.retain(|(at, _)| now.duration_since(*at) <= RETIRED_INTERACTION_MANAGER_TTL);
+            !retired.is_empty()
+        });
+    }
+
+    fn new_thread_event_sink(
+        self: &Arc<Self>,
+        thread_id: &str,
+        fallback_conn_id: Option<String>,
+        turn_id: Option<String>,
+        live_session: &Arc<Mutex<LiveSession>>,
+        config_cwd: PathBuf,
+    ) -> Arc<ServerHarnessEventSink> {
+        Arc::new(ServerHarnessEventSink {
+            runtime: Arc::downgrade(self),
+            thread_id: thread_id.to_owned(),
+            fallback_conn_id: Mutex::new(fallback_conn_id),
+            turn_id: Mutex::new(turn_id),
+            live_session: Arc::downgrade(live_session),
+            journal_tx: Mutex::new(None),
+            deferred_turn_completed: Mutex::new(None),
+            emit_gate: self.thread_emit_gate(thread_id),
+            span_trace_id: crate::observability::ObservabilitySpanTrace::new_trace_id(),
+            turn_span_id: crate::observability::ObservabilitySpanTrace::new_span_id(),
+            config_cwd,
+        })
+    }
+
+    /// Returns the thread's registered `InteractionManager` with its approval policy synchronized
+    /// to `(yolo, require_file_change_approval)`, creating and registering one bound to the
+    /// thread's live session when none is currently installed.
+    pub(crate) fn ensure_thread_interaction_manager(
+        self: &Arc<Self>,
+        thread_id: &str,
+        yolo: bool,
+        require_file_change_approval: bool,
+    ) -> Option<Arc<InteractionManager>> {
+        if let Some(existing) = self.interaction_managers.get(thread_id) {
+            let im = Arc::clone(existing.value());
+            drop(existing);
+            if !im.matches_approval_policy(yolo, require_file_change_approval) {
+                im.set_approval_policy(yolo, require_file_change_approval);
+            }
+            return Some(im);
+        }
+        let live_arc = self.load_thread(thread_id)?;
+        let config_cwd = PathBuf::from(live_arc.lock().cwd.clone());
+        let sink: Arc<dyn HarnessEventSink> =
+            self.new_thread_event_sink(thread_id, None, None, &live_arc, config_cwd);
+        let created = Arc::new(
+            InteractionManager::new(thread_id, sink)
+                .with_yolo(yolo)
+                .with_file_change_approval(require_file_change_approval),
+        );
+        let im = Arc::clone(
+            self.interaction_managers
+                .entry(thread_id.to_owned())
+                .or_insert(created)
+                .value(),
+        );
+        if !im.matches_approval_policy(yolo, require_file_change_approval) {
+            im.set_approval_policy(yolo, require_file_change_approval);
+        }
+        Some(im)
+    }
+
     pub(crate) fn resolve_client_interaction_response(
         &self,
         connection_id: &str,
@@ -2130,19 +2231,13 @@ impl ServerRuntimeState {
             .unwrap_or(false)
             && !effective_yolo;
 
-        let sink_impl = Arc::new(ServerHarnessEventSink {
-            runtime: Arc::clone(self),
-            thread_id: params.thread_id.clone(),
-            fallback_conn_id: Mutex::new(Some(connection_id.to_owned())),
-            turn_id: Mutex::new(Some(turn_id.clone())),
-            live_session: Arc::clone(&live_arc),
-            journal_tx: Mutex::new(None),
-            deferred_turn_completed: Mutex::new(None),
-            emit_gate: self.thread_emit_gate(&params.thread_id),
-            span_trace_id: crate::observability::ObservabilitySpanTrace::new_trace_id(),
-            turn_span_id: crate::observability::ObservabilitySpanTrace::new_span_id(),
-            config_cwd: cwd_path.clone(),
-        });
+        let sink_impl = self.new_thread_event_sink(
+            &params.thread_id,
+            Some(connection_id.to_owned()),
+            Some(turn_id.clone()),
+            &live_arc,
+            cwd_path.clone(),
+        );
         let sink: Arc<dyn HarnessEventSink> = sink_impl.clone();
 
         let interactions = Arc::new(
@@ -3571,11 +3666,16 @@ impl ServerRuntimeState {
                 ),
             ));
         }
+        // Release the `active_turns` shard read guard before resolving/enqueueing the steer,
+        // locking `sessions -> live`, or running attachment I/O to preserve lock order.
+        let steer = Arc::clone(&ctrl.steer);
+        let mention_context = Arc::clone(&ctrl.mention_context);
+        drop(ctrl);
 
         // Legacy `resolveSteerReferences`: explicit references (then `@` mentions) fold the
         // referenced skills' bodies into the model-facing steer message ahead of its content.
         let references = parse_references_param(params.references.as_deref())?;
-        let mentions = ctrl.mention_context.resolve(&extracted.text, &references);
+        let mentions = mention_context.resolve(&extracted.text, &references);
         let reference_context = (!mentions.injected_skill_blocks.is_empty()).then(|| {
             new_text_block(&format!(
                 "Reference context for this steer:\n\n{}",
@@ -3607,7 +3707,7 @@ impl ServerRuntimeState {
                 }
                 None => Vec::new(),
             };
-            return ctrl.steer.enqueue_steer_with_content(
+            return steer.enqueue_steer_with_content(
                 extracted.text,
                 content,
                 dedupe_key,
@@ -3671,7 +3771,7 @@ impl ServerRuntimeState {
         if let Some(reference_block) = reference_context {
             content.insert(0, reference_block);
         }
-        let result = ctrl.steer.enqueue_steer_with_content(
+        let result = steer.enqueue_steer_with_content(
             materialized.display_text.clone(),
             content,
             dedupe_key,
@@ -4367,5 +4467,100 @@ mod tests {
         let second = start_params("cid-next", "second message");
         let next = runtime.handle_turn_start("conn-1", false, &second).await;
         assert!(next.is_ok(), "the thread must accept a new turn: {next:?}");
+    }
+
+    #[tokio::test]
+    async fn event_sink_uses_weak_refs_and_ensure_interaction_manager_syncs_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cowork_root = home.join(".cowork");
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".into(),
+            cowork_root.to_string_lossy().into_owned(),
+        );
+        let db = Arc::new(
+            cowork_storage::SessionDb::open(cowork_storage::SessionDbOptions {
+                root_dir: cowork_root.clone(),
+                db_path: Some(cowork_root.join("sessions.db")),
+                sessions_dir: cowork_root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let journal = Arc::new(cowork_storage::ThreadJournal::new(Arc::clone(&db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            ws.clone(),
+            home,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            env,
+            false,
+            db,
+            journal,
+            None,
+            None,
+            None,
+            false,
+            64,
+        ));
+
+        let (thread, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let tid = thread.id;
+        assert!(
+            runtime
+                .ensure_thread_interaction_manager("missing-thread", false, false)
+                .is_none()
+        );
+
+        let im1 = runtime
+            .ensure_thread_interaction_manager(&tid, true, false)
+            .expect("registers interaction manager for existing thread");
+        assert!(im1.matches_approval_policy(true, false));
+        assert!(runtime.interaction_managers.contains_key(&tid));
+
+        let im2 = runtime
+            .ensure_thread_interaction_manager(&tid, false, true)
+            .expect("reuses registered interaction manager");
+        assert!(Arc::ptr_eq(&im1, &im2));
+        assert!(im2.matches_approval_policy(false, true));
+        drop(im2);
+
+        let (live_weak, held_sink) = {
+            let live_arc = runtime.get_live_thread(&tid).unwrap();
+            let sink: Arc<dyn HarnessEventSink> =
+                runtime.new_thread_event_sink(&tid, None, None, &live_arc, ws.clone());
+            (Arc::downgrade(&live_arc), sink)
+        };
+        let rt_weak = Arc::downgrade(&runtime);
+
+        // Dropping `runtime` while `interaction_managers`, `im1`, and `held_sink` remain live
+        // must release both `ServerRuntimeState` and `LiveSession`.
+        drop(runtime);
+        assert!(
+            rt_weak.upgrade().is_none(),
+            "event sink must not retain ServerRuntimeState"
+        );
+        assert!(
+            live_weak.upgrade().is_none(),
+            "event sink must not retain LiveSession"
+        );
+
+        // Late sink notifications and requests after runtime drop must no-op cleanly.
+        held_sink.send_notification("cowork/log", json!({ "line": "after drop" }));
+        held_sink.send_server_request(
+            "req-after-drop",
+            "item/commandExecution/requestApproval",
+            json!({}),
+        );
+        drop(im1);
+        drop(held_sink);
     }
 }

@@ -1318,17 +1318,67 @@ pub fn should_use_explicit_bedrock_endpoint(
     true
 }
 
-/// Returns `true` only when `raw_url` uses HTTPS, has no embedded userinfo, and targets an
-/// AWS-owned endpoint host (`is_aws_owned_endpoint_host`). Required before sending raw Bedrock
-/// Bearer tokens anywhere.
-pub fn is_valid_bedrock_bearer_endpoint_url(raw_url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+/// True for Amazon Bedrock service endpoints (standard, FIPS, China partition, and PrivateLink VPC
+/// endpoints). Rejects arbitrary customer-controlled AWS hosts such as API Gateway, ALB, EC2, or S3.
+fn is_bedrock_service_endpoint_host(host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    let Some(prefix) = host
+        .strip_suffix(".amazonaws.com.cn")
+        .or_else(|| host.strip_suffix(".amazonaws.com"))
+    else {
         return false;
     };
-    parsed.scheme().eq_ignore_ascii_case("https")
+    if prefix.is_empty() {
+        return false;
+    }
+    let labels: Vec<&str> = prefix.split('.').collect();
+    if labels.iter().any(|l| l.is_empty()) {
+        return false;
+    }
+    let is_service = |label: &str| {
+        matches!(
+            label,
+            "bedrock" | "bedrock-fips" | "bedrock-runtime" | "bedrock-runtime-fips"
+        )
+    };
+    let is_region = |label: &str| {
+        label.contains('-')
+            && label.ends_with(|c: char| c.is_ascii_digit())
+            && crate::bedrock::bedrock_host_region(label).is_ok()
+    };
+    match labels.as_slice() {
+        [service, region] => is_service(service) && is_region(region),
+        [vpce_prefix @ .., service, region, "vpce"] if !vpce_prefix.is_empty() => {
+            vpce_prefix.iter().all(|l| {
+                l.len() <= 63
+                    && !l.starts_with('-')
+                    && !l.ends_with('-')
+                    && l.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            }) && is_service(service)
+                && is_region(region)
+        }
+        _ => false,
+    }
+}
+
+fn parse_bedrock_bearer_url(raw_url: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let valid = parsed.scheme().eq_ignore_ascii_case("https")
         && parsed.username().is_empty()
         && parsed.password().is_none()
-        && parsed.host_str().is_some_and(is_aws_owned_endpoint_host)
+        && parsed.fragment().is_none()
+        && parsed
+            .host_str()
+            .is_some_and(is_bedrock_service_endpoint_host);
+    valid.then_some(parsed)
+}
+
+/// Returns `true` only when `raw_url` uses HTTPS, has no embedded userinfo, query string, or
+/// fragment, and targets a strict Amazon Bedrock service or PrivateLink VPC endpoint host.
+/// Required before accepting a configured base URL for raw Bedrock Bearer tokens.
+pub fn is_valid_bedrock_bearer_endpoint_url(raw_url: &str) -> bool {
+    parse_bedrock_bearer_url(raw_url).is_some_and(|parsed| parsed.query().is_none())
 }
 
 pub fn sign_bedrock_request(
@@ -1340,7 +1390,7 @@ pub fn sign_bedrock_request(
 ) -> Result<(), ProviderTransportError> {
     match &auth_cfg.auth {
         BedrockAuthMethod::BearerToken { token } => {
-            if !is_valid_bedrock_bearer_endpoint_url(url) {
+            if parse_bedrock_bearer_url(url).is_none() {
                 return Err(ProviderTransportError::protocol(
                     "Bedrock API-key authentication is only sent over HTTPS to amazonaws.com endpoints; configure AWS SigV4 credentials to use a custom Bedrock endpoint.",
                 ));
@@ -1517,15 +1567,51 @@ mod tests {
         assert!(is_valid_bedrock_bearer_endpoint_url(
             "https://bedrock-runtime.us-east-1.amazonaws.com"
         ));
-        assert!(!is_valid_bedrock_bearer_endpoint_url(
-            "http://bedrock-runtime.us-east-1.amazonaws.com"
+        assert!(is_valid_bedrock_bearer_endpoint_url(
+            "https://bedrock.us-west-2.amazonaws.com"
         ));
-        assert!(!is_valid_bedrock_bearer_endpoint_url(
-            "https://proxy.example.com"
+        assert!(is_valid_bedrock_bearer_endpoint_url(
+            "https://bedrock-fips.us-gov-west-1.amazonaws.com"
         ));
-        assert!(!is_valid_bedrock_bearer_endpoint_url(
-            "https://user:pass@bedrock-runtime.us-east-1.amazonaws.com"
+        assert!(is_valid_bedrock_bearer_endpoint_url(
+            "https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com"
         ));
+        assert!(is_valid_bedrock_bearer_endpoint_url(
+            "https://bedrock-runtime.cn-north-1.amazonaws.com.cn"
+        ));
+        assert!(is_valid_bedrock_bearer_endpoint_url(
+            "https://vpce-0abc123-xyz.bedrock-runtime.eu-central-1.vpce.amazonaws.com"
+        ));
+        assert!(is_valid_bedrock_bearer_endpoint_url(
+            "https://vpce-0abc123.bedrock.cn-north-1.vpce.amazonaws.com.cn"
+        ));
+        assert!(is_valid_bedrock_bearer_endpoint_url(
+            "https://vpce-0abc123.bedrock-runtime-fips.us-gov-west-1.vpce.amazonaws.com"
+        ));
+        for bad in [
+            "http://bedrock-runtime.us-east-1.amazonaws.com",
+            "https://proxy.example.com",
+            "https://user:pass@bedrock-runtime.us-east-1.amazonaws.com",
+            "https://abc123.execute-api.us-east-1.amazonaws.com",
+            "https://my-alb-123.us-east-1.elb.amazonaws.com",
+            "https://bucket.s3.us-east-1.amazonaws.com",
+            "https://ec2-1-2-3-4.compute-1.amazonaws.com",
+            "https://evil.bedrock-runtime.us-east-1.amazonaws.com",
+            "https://bedrock-runtime.amazonaws.com",
+            "https://bedrock-runtime.invalid.amazonaws.com",
+            "https://bedrock-runtime.us--east-1.amazonaws.com",
+            "https://.bedrock.us-east-1.amazonaws.com",
+            "https://vpce..bedrock.us-east-1.vpce.amazonaws.com",
+            "https://.vpce-123.bedrock.us-east-1.vpce.amazonaws.com",
+            "https://bedrock.us-east-1.vpce.amazonaws.com",
+            "https://bedrock-runtime.us-east-1.amazonaws.com?foo=bar",
+            "https://bedrock-runtime.us-east-1.amazonaws.com#frag",
+        ] {
+            assert!(
+                !is_valid_bedrock_bearer_endpoint_url(bad),
+                "bearer endpoint URL must be rejected: {bad}"
+            );
+        }
 
         let bearer_auth = BedrockAuthConfig {
             method_id: "api_key".into(),
@@ -1548,7 +1634,37 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            sign_bedrock_request(
+                "GET",
+                "https://abc123.execute-api.us-east-1.amazonaws.com/prod",
+                &mut headers,
+                &[],
+                &bearer_auth,
+            )
+            .is_err()
+        );
+        assert!(
+            sign_bedrock_request(
+                "GET",
+                "https://bedrock.us-east-1.amazonaws.com/foundation-models#frag",
+                &mut headers,
+                &[],
+                &bearer_auth,
+            )
+            .is_err()
+        );
         assert!(headers.get(AUTHORIZATION).is_none());
+        assert!(
+            sign_bedrock_request(
+                "GET",
+                "https://bedrock.us-east-1.amazonaws.com/inference-profiles?maxResults=1000",
+                &mut headers,
+                &[],
+                &bearer_auth,
+            )
+            .is_ok()
+        );
 
         let mut raw = HashMap::new();
         raw.insert("secretAccessKey".into(), "abcdefghi".into()); // 9 chars

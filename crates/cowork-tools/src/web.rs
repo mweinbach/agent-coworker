@@ -75,6 +75,8 @@ fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
         || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
         // 192.0.0.0/24 (IETF Protocol Assignments)
         || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+        // 192.88.99.0/24 (6to4 relay anycast)
+        || (oct[0] == 192 && oct[1] == 88 && oct[2] == 99)
         // 198.18.0.0/15 (Benchmarking)
         || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
         // 240.0.0.0/4 (Reserved class E)
@@ -89,12 +91,24 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
+        // ::/96 (deprecated IPv4-compatible)
+        || seg[..6] == [0; 6]
+        // ::ffff:0:0:0/96 (IPv4-translated, RFC 2765)
+        || (seg[..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0)
+        // 100::/64 (Discard-Only, RFC 6666)
+        || seg[..4] == [0x0100, 0, 0, 0]
         // fc00::/7 Unique Local
         || (seg[0] & 0xfe00) == 0xfc00
         // fe80::/10 Link-Local
         || (seg[0] & 0xffc0) == 0xfe80
+        // fec0::/10 Site-Local (deprecated)
+        || (seg[0] & 0xffc0) == 0xfec0
+        // 2001:0000::/32 Teredo
+        || (seg[0] == 0x2001 && seg[1] == 0x0000)
         // 2001:db8::/32 Documentation
         || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        // 2002::/16 6to4
+        || seg[0] == 0x2002
         // 64:ff9b::/96 & 64:ff9b:1::/48 NAT64
         || (seg[0] == 0x0064 && seg[1] == 0xff9b)
 }
@@ -1227,5 +1241,47 @@ impl BuiltinTool for WebSearchTool {
             "count": results.len(),
             "results": results,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_transition_and_special_use_ip_ranges() {
+        for blocked in [
+            "192.88.99.0",
+            "192.88.99.255",
+            "2002::1",
+            "2002:c000:0204::",
+            "2001::1",
+            "2001:0:4136:e378::1",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::ffff:0:0:0",
+            "::ffff:0:127.0.0.1",
+            "fec0::1",
+            "feff::1",
+            "100::",
+            "100::ffff:ffff:ffff:ffff",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_blocked_ip(ip), "{blocked} must be blocked");
+        }
+
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "192.88.98.1",
+            "192.88.100.1",
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+            "::ffff:1.1.1.1",
+            "100:0:0:1::1",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!is_blocked_ip(ip), "{allowed} should not be blocked");
+        }
     }
 }

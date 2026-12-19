@@ -2672,6 +2672,10 @@ impl ServerRuntimeState {
         }
         let mut count = 0;
         for id in to_evict {
+            let prev_im = self
+                .interaction_managers
+                .get(&id)
+                .map(|im| Arc::clone(im.value()));
             let has_running_children = self
                 .agent_controls
                 .get(&id)
@@ -2688,6 +2692,21 @@ impl ServerRuntimeState {
                     })
                     .is_some()
             {
+                if let Some(prev_im) = prev_im {
+                    let has_running_children = self
+                        .agent_controls
+                        .get(&id)
+                        .is_some_and(|ctrl| ctrl.list(false).iter().any(|a| a.busy));
+                    // Preserve `active_turns -> interaction_managers` lock order and only drop the
+                    // pre-eviction manager when no turn, child run, or pending prompt is active.
+                    if !has_running_children
+                        && let dashmap::mapref::entry::Entry::Vacant(_no_turn) =
+                            self.active_turns.entry(id.clone())
+                    {
+                        self.interaction_managers
+                            .remove_if(&id, |_, im| Arc::ptr_eq(im, &prev_im) && !im.has_pending());
+                    }
+                }
                 let cache = Arc::clone(&self.mcp_tool_cache);
                 let evicted_id = id.clone();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -2698,6 +2717,7 @@ impl ServerRuntimeState {
                 count += 1;
             }
         }
+        self.prune_retired_interaction_managers();
         count
     }
 
@@ -4089,7 +4109,7 @@ impl ServerRuntimeState {
         };
         // Resolve and validate the target thread before any write: an unknown, foreign,
         // running or task-locked thread must not change the workspace defaults either.
-        let target = match thread_id {
+        let mut target = match thread_id {
             Some(tid) => {
                 let Some(live_arc) = self.load_thread(tid) else {
                     return Err("Unknown thread".to_owned());
@@ -4147,21 +4167,50 @@ impl ServerRuntimeState {
         // leave `.cowork/config.json` mutated after returning `Err("Agent is busy")` (`SRV-18`).
         struct BusyClaimGuard {
             live: Arc<Mutex<LiveSession>>,
+            turn_settled_notify: Arc<Notify>,
         }
         impl Drop for BusyClaimGuard {
             fn drop(&mut self) {
-                self.live.lock().busy = false;
+                {
+                    let mut live = self.live.lock();
+                    live.busy = false;
+                    if live.subscribers.is_empty() {
+                        live.idle_since = Some(Instant::now());
+                    }
+                }
+                self.turn_settled_notify.notify_waiters();
             }
         }
-        let busy_guard = if let Some((tid, live_arc)) = &target {
-            let mut live = live_arc.lock();
-            if live.busy || self.active_turns.contains_key(*tid) {
-                return Err("Agent is busy".to_owned());
+        let busy_guard = if let Some((tid, live_arc)) = &mut target {
+            loop {
+                {
+                    let mut live = live_arc.lock();
+                    if live.busy || self.active_turns.contains_key(*tid) {
+                        return Err("Agent is busy".to_owned());
+                    }
+                    live.busy = true;
+                    live.idle_since = None;
+                }
+                let guard = BusyClaimGuard {
+                    live: Arc::clone(live_arc),
+                    turn_settled_notify: Arc::clone(&self.turn_settled_notify),
+                };
+                // Re-check after releasing `live_arc.lock()` (preserving `sessions -> live` lock
+                // order) so idle eviction racing config loads cannot leave us claiming a detached
+                // `LiveSession` instead of the active map entry.
+                if self
+                    .get_live_thread(tid)
+                    .is_some_and(|current| Arc::ptr_eq(&current, live_arc))
+                {
+                    break Some(guard);
+                }
+                drop(guard);
+                let Some(reloaded) = self.load_thread(tid) else {
+                    return Err("Unknown thread".to_owned());
+                };
+                self.check_session_defaults_target(cwd, tid, &reloaded)?;
+                *live_arc = reloaded;
             }
-            live.busy = true;
-            Some(BusyClaimGuard {
-                live: Arc::clone(live_arc),
-            })
         } else {
             None
         };
@@ -4376,7 +4425,13 @@ impl ServerRuntimeState {
             self.sessions.remove(id);
             self.thread_emit_gates.remove(id);
             self.session_persist_locks.remove(id);
+            if let Some((_, im)) = self.interaction_managers.remove(id) {
+                im.cancel_all_pending("Chat deleted");
+            }
             self.retired_interaction_managers.remove(id);
+            if !self.active_turns.contains_key(id) {
+                self.idempotency_ledgers.remove(id);
+            }
         }
         self.creation_keys
             .retain(|_, bound_id| !tree_ids.contains(bound_id));
@@ -5144,6 +5199,16 @@ impl ServerRuntimeState {
         self.connection_access.clear();
         self.ws_sinks.clear();
         self.sessions.clear();
+        let active_ims: Vec<Arc<cowork_harness::InteractionManager>> = self
+            .interaction_managers
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+        self.interaction_managers.clear();
+        for im in active_ims {
+            im.cancel_all_pending("Server shutting down");
+        }
+        self.retired_interaction_managers.clear();
         self.journal.close().await;
         self.session_db.close();
         self.observability
@@ -6634,5 +6699,214 @@ mod tests {
         assert!(!declared(&before).iter().any(|e| e == "none"));
         // Reads between installs reuse one registry.
         assert!(Arc::ptr_eq(&after, &runtime.model_registry()));
+    }
+
+    async fn make_test_runtime() -> (tempfile::TempDir, PathBuf, Arc<ServerRuntimeState>) {
+        use cowork_storage::{SessionDb, SessionDbOptions};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(ws.join(".cowork")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let ws = canonicalize_sync(&ws);
+        let home = canonicalize_sync(&home);
+        let cowork_root = home.join(".cowork");
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".into(),
+            cowork_root.to_string_lossy().into_owned(),
+        );
+        let session_db = Arc::new(
+            SessionDb::open(SessionDbOptions {
+                root_dir: cowork_root.clone(),
+                db_path: Some(cowork_root.join("sessions.db")),
+                sessions_dir: cowork_root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let journal = Arc::new(ThreadJournal::new(Arc::clone(&session_db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            ws.clone(),
+            home,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            env,
+            false,
+            session_db,
+            journal,
+            None,
+            None,
+            None,
+            false,
+            64,
+        ));
+        (tmp, ws, runtime)
+    }
+
+    #[tokio::test]
+    async fn evict_delete_and_shutdown_clean_up_interaction_managers() {
+        use cowork_harness::{HarnessEventSink, InteractionManager};
+        use cowork_tools::{ApprovalDecisionRequest, ApprovalHandler};
+
+        struct NoopSink;
+        impl HarnessEventSink for NoopSink {
+            fn send_notification(&self, _method: &str, _params: Value) {}
+            fn send_server_request(&self, _request_id: &str, _method: &str, _params: Value) {}
+        }
+
+        let (_tmp, ws, runtime) = make_test_runtime().await;
+        let sink: Arc<dyn HarnessEventSink> = Arc::new(NoopSink);
+        let cmd_req = || ApprovalDecisionRequest {
+            command: "rm -rf build".to_owned(),
+            reason: String::new(),
+            detail: None,
+            category: None,
+            cwd: ws.clone(),
+        };
+
+        // Idle eviction removes an interaction manager with no pending prompts.
+        let (thread_a, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let im_a = Arc::new(InteractionManager::new(&thread_a.id, Arc::clone(&sink)));
+        runtime
+            .interaction_managers
+            .insert(thread_a.id.clone(), im_a);
+        runtime.unsubscribe("conn-1", &thread_a.id);
+        assert_eq!(runtime.evict_idle_sessions(Duration::ZERO), 1);
+        assert!(!runtime.interaction_managers.contains_key(&thread_a.id));
+
+        // Idle eviction preserves an interaction manager while a prompt is pending; delete
+        // cancels and removes it along with retired managers and the idempotency ledger.
+        let (thread_b, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let im_b = Arc::new(
+            InteractionManager::new(&thread_b.id, Arc::clone(&sink)).with_prompt_timeout(None),
+        );
+        runtime
+            .interaction_managers
+            .insert(thread_b.id.clone(), Arc::clone(&im_b));
+        runtime
+            .retired_interaction_managers
+            .entry(thread_b.id.clone())
+            .or_default()
+            .push_back((Instant::now(), Arc::clone(&im_b)));
+        let _ = runtime.ensure_thread_idempotency_ledger(&thread_b.id);
+        let waiter_b = {
+            let im = Arc::clone(&im_b);
+            let req = cmd_req();
+            tokio::spawn(async move { im.approve_command(req).await })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !im_b.has_pending() {
+            assert!(Instant::now() < deadline, "prompt b did not become pending");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        runtime.unsubscribe("conn-1", &thread_b.id);
+        assert_eq!(runtime.evict_idle_sessions(Duration::ZERO), 1);
+        assert!(runtime.interaction_managers.contains_key(&thread_b.id));
+
+        runtime.delete_session(&ws, &thread_b.id).await.unwrap();
+        assert!(!runtime.interaction_managers.contains_key(&thread_b.id));
+        assert!(
+            !runtime
+                .retired_interaction_managers
+                .contains_key(&thread_b.id)
+        );
+        assert!(!runtime.idempotency_ledgers.contains_key(&thread_b.id));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), waiter_b)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+
+        // Shutdown cancels pending prompts and clears both active and retired manager maps.
+        let (thread_c, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let im_c = Arc::new(InteractionManager::new(&thread_c.id, sink).with_prompt_timeout(None));
+        runtime
+            .interaction_managers
+            .insert(thread_c.id.clone(), Arc::clone(&im_c));
+        runtime
+            .retired_interaction_managers
+            .entry(thread_c.id.clone())
+            .or_default()
+            .push_back((Instant::now(), Arc::clone(&im_c)));
+        let waiter_c = {
+            let im = Arc::clone(&im_c);
+            let req = cmd_req();
+            tokio::spawn(async move { im.approve_command(req).await })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !im_c.has_pending() {
+            assert!(Instant::now() < deadline, "prompt c did not become pending");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        runtime.shutdown().await;
+        assert!(runtime.interaction_managers.is_empty());
+        assert!(runtime.retired_interaction_managers.is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), waiter_c)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_session_defaults_restores_idle_since_and_notifies_waiters() {
+        let (_tmp, ws, runtime) = make_test_runtime().await;
+        let (thread, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let tid = thread.id;
+        runtime.unsubscribe("conn-1", &tid);
+        let live_arc = runtime.get_live_thread(&tid).unwrap();
+        live_arc.lock().idle_since = None;
+
+        let notified = runtime.turn_settled_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        runtime
+            .apply_session_defaults(&ws, Some(&tid), None, None, Some(false), None)
+            .await
+            .unwrap();
+        {
+            let live = live_arc.lock();
+            assert!(!live.busy);
+            assert!(live.idle_since.is_some());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), notified)
+                .await
+                .is_ok(),
+            "BusyClaimGuard::drop must wake turn_settled_notify waiters"
+        );
+
+        let subscribed = runtime.subscribe("conn-2", &tid).unwrap();
+        runtime
+            .apply_session_defaults(&ws, Some(&tid), None, None, Some(true), None)
+            .await
+            .unwrap();
+        {
+            let live = subscribed.lock();
+            assert!(!live.busy);
+            assert!(live.idle_since.is_none());
+        }
+
+        runtime.shutdown().await;
     }
 }

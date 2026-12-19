@@ -650,7 +650,7 @@ async fn srv16_closed_connection_cannot_resubscribe_zombie_entry() {
 }
 
 /// SRV-21 + SRV-23: HTTP `/rpc` rejects lossy float IDs and malformed `ClientResponse` frames;
-/// `/cowork/desktop/transcripts/batch` rejects >272 KiB via fast 413 check.
+/// `/cowork/desktop/transcript/batch` rejects >272 KiB via fast 413 check.
 #[tokio::test]
 async fn srv21_and_srv23_http_rpc_envelope_and_route_body_limits() {
     assert!(parse_http_jsonrpc_payload(&json!({ "id": 1e30, "method": "ping" })).is_err());
@@ -674,7 +674,7 @@ async fn srv21_and_srv23_http_rpc_envelope_and_route_body_limits() {
         .unwrap();
     let base_http = server.ws_url().replacen("ws://", "http://", 1);
     let base_http = base_http.trim_end_matches("/ws");
-    let url = format!("{base_http}/cowork/desktop/transcripts/batch");
+    let url = format!("{base_http}/cowork/desktop/transcript/batch");
     // Require rejection on the declared length, before any bytes are uploaded.
     // Sending the full body races the early 413 with a connection reset on Windows.
     let oversized = futures_util::stream::pending::<std::io::Result<Vec<u8>>>();

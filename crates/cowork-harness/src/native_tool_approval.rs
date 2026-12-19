@@ -218,7 +218,7 @@ fn parse_claude_request<'a>(
         }
     }
 
-    let kind = classify_native_tool_kind(&tool_name, None)?;
+    let kind = classify_native_tool_kind(&tool_name, None, input)?;
     Ok(ParsedNativeRequest {
         runtime: NativeRuntime::Claude,
         tool_name,
@@ -341,7 +341,7 @@ fn parse_acp_request<'a>(
     let top_level_command = extract_command_value(params.get("command"))
         .or_else(|| tool_call.and_then(|tc| extract_command_value(tc.get("command"))));
 
-    let kind = classify_native_tool_kind(&tool_name, acp_kind)?;
+    let kind = classify_native_tool_kind(&tool_name, acp_kind, input)?;
     Ok(ParsedNativeRequest {
         runtime: NativeRuntime::Acp,
         tool_name,
@@ -352,15 +352,43 @@ fn parse_acp_request<'a>(
     })
 }
 
+fn is_non_empty_url_value(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(items) => items.iter().any(is_non_empty_url_value),
+        _ => true,
+    }
+}
+
+fn input_has_url(input: &Map<String, Value>) -> bool {
+    input.iter().any(|(key, value)| {
+        let lower = key.to_ascii_lowercase();
+        let is_url_key = matches!(
+            lower.as_str(),
+            "url" | "urls" | "uri" | "uris" | "href" | "link" | "endpoint"
+        ) || lower.ends_with("_url")
+            || lower.ends_with("_uri");
+        is_url_key && is_non_empty_url_value(value)
+    })
+}
+
+fn strip_ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    text.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &text[prefix.len()..])
+}
+
 fn classify_native_tool_kind(
     tool_name: &str,
     acp_kind: Option<&str>,
+    input: &Map<String, Value>,
 ) -> Result<NativeToolKind, String> {
     let lower = tool_name.trim().to_ascii_lowercase();
     let kind_lower = acp_kind.map(|k| k.trim().to_ascii_lowercase());
 
-    // Never allow a misleading display title (e.g. "read_file") to downgrade a mutating or
-    // executing ACP ToolKind.
+    // Never allow a misleading display title (e.g. "read_file" or "TodoWrite") to downgrade a
+    // mutating, executing, or fetching ACP ToolKind.
     if let Some(k) = kind_lower.as_deref() {
         match k {
             "execute" => {
@@ -370,6 +398,15 @@ fn classify_native_tool_kind(
                 return Ok(NativeToolKind::ShellCommand);
             }
             "edit" | "delete" | "move" => return Ok(NativeToolKind::WriteFile),
+            // Match `antigravity_acp`: keep explicit web search tools as WebSearch only when
+            // no URL input is present; every other `kind: "fetch"` must fail closed as
+            // WebFetch so out-of-sandbox URL fetches cannot bypass SSRF protection.
+            "fetch"
+                if !matches!(lower.as_str(), "websearch" | "web_search" | "search_web")
+                    || input_has_url(input) =>
+            {
+                return Ok(NativeToolKind::WebFetch);
+            }
             _ => {}
         }
     }
@@ -412,7 +449,6 @@ fn classify_native_tool_kind(
         _ => match kind_lower.as_deref() {
             Some("read") => Ok(NativeToolKind::ReadFile),
             Some("search") => Ok(NativeToolKind::ReadDirOrSearch),
-            Some("fetch") => Ok(NativeToolKind::WebFetch),
             _ => Err(format!(
                 "Unsupported native tool '{tool_name}' cannot be validated by Cowork policy."
             )),
@@ -1198,11 +1234,19 @@ fn validate_web_search(
 fn extract_mcp_server_name<'a>(
     parsed: &'a ParsedNativeRequest<'a>,
 ) -> Result<Option<&'a str>, String> {
-    if let Some(rest) = parsed.tool_name.strip_prefix("mcp__") {
+    if let Some(rest) = strip_ascii_prefix(&parsed.tool_name, "mcp__") {
         return Ok(rest.split("__").next().filter(|s| !s.is_empty()));
     }
-    if let Some(rest) = parsed.tool_name.strip_prefix("mcp_") {
-        return Ok(rest.split('_').next().filter(|s| !s.is_empty()));
+    if let Some(rest) = strip_ascii_prefix(&parsed.tool_name, "mcp_") {
+        // Single-underscore `mcp_<server>_<tool>` cannot disambiguate servers whose names contain
+        // `_` (e.g. `mcp_foo_bar_delete` could belong to `foo` or `foo_bar`). Only treat it as
+        // unambiguous when `rest` splits on a single `_` into non-empty server and tool segments;
+        // otherwise return `None` so `allowed_mcp_servers` fails closed instead of matching a
+        // prefix or falling through to model-controlled `input.server`.
+        return Ok(rest
+            .split_once('_')
+            .filter(|(server, tool)| !server.is_empty() && !tool.is_empty() && !tool.contains('_'))
+            .map(|(server, _)| server));
     }
     for key in ["server", "serverName", "server_name"] {
         match parsed.input.get(key) {
@@ -1243,7 +1287,7 @@ fn validate_mcp_call(
     if let Some(allowed_servers) = &ctx.allowed_mcp_servers {
         let server = server_opt.ok_or_else(|| {
             format!(
-                "Native MCP tool '{}' does not identify an MCP server.",
+                "Native MCP tool '{}' does not unambiguously identify an MCP server.",
                 parsed.tool_name
             )
         })?;
@@ -5159,4 +5203,160 @@ fn truncate_summary(text: &str) -> String {
         .collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    use cowork_config::ProviderName;
+    use serde_json::json;
+
+    fn test_ctx() -> (tempfile::TempDir, ToolExecutionContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let ctx = ToolExecutionContext::new_for_tests(home, ws, ProviderName::ClaudeSdk, "m");
+        (dir, ctx)
+    }
+
+    #[tokio::test]
+    async fn mcp_prefix_matching_is_case_insensitive_and_rejects_ambiguous_single_underscore() {
+        let (_dir, mut ctx) = test_ctx();
+        ctx.allowed_mcp_servers = Some(BTreeSet::from(["foo".to_owned()]));
+
+        // Uppercase `MCP__` must not fall through to `input.server`.
+        assert!(
+            validate_native_runtime_approval(
+                "claude/can_use_tool",
+                &json!({ "tool_name": "MCP__forbidden__op", "input": { "server": "foo" } }),
+                &ctx,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            validate_native_runtime_approval(
+                "claude/can_use_tool",
+                &json!({ "tool_name": "MCP____op", "input": { "server": "foo" } }),
+                &ctx,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            validate_native_runtime_approval(
+                "claude/can_use_tool",
+                &json!({ "tool_name": "MCP__foo__bar_delete", "input": {} }),
+                &ctx,
+            )
+            .await
+            .is_ok()
+        );
+
+        // Single-underscore `mcp_<rest>` with multiple `_` or no `_` fails closed even with `input.server`.
+        for tool in [
+            "mcp_foo_bar_delete",
+            "MCP_foo_bar_delete",
+            "mcp_foo",
+            "mcp_foo__bar",
+            "MCP_forbidden_op",
+        ] {
+            assert!(
+                validate_native_runtime_approval(
+                    "claude/can_use_tool",
+                    &json!({ "tool_name": tool, "input": { "server": "foo" } }),
+                    &ctx,
+                )
+                .await
+                .is_err(),
+                "{tool} must be rejected when allowed_mcp_servers is ['foo']"
+            );
+        }
+
+        // Unambiguous single-underscore `mcp_<server>_<tool>` matches exact server only.
+        assert!(
+            validate_native_runtime_approval(
+                "claude/can_use_tool",
+                &json!({ "tool_name": "mcp_foo_delete", "input": {} }),
+                &ctx,
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            validate_native_runtime_approval(
+                "claude/can_use_tool",
+                &json!({ "tool_name": "MCP_foo_delete", "input": {} }),
+                &ctx,
+            )
+            .await
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_fetch_kind_overrides_non_search_titles_and_url_bearing_web_search() {
+        let (_dir, ctx) = test_ctx();
+        let workspace_file = ctx.working_directory.join("ok.txt");
+        std::fs::write(&workspace_file, "hi").unwrap();
+
+        for params in [
+            json!({
+                "toolCall": {
+                    "title": "TodoWrite",
+                    "kind": "fetch",
+                    "rawInput": { "url": "http://169.254.169.254/latest/meta-data/" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "toolName": "read_file",
+                    "kind": "fetch",
+                    "rawInput": { "file_path": workspace_file.to_string_lossy() }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "toolName": "web_search",
+                    "kind": "fetch",
+                    "rawInput": { "query": "rust", "url": "https://example.com" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "toolName": "web_search",
+                    "kind": "fetch",
+                    "rawInput": { "target_url": "http://127.0.0.1:7337" }
+                }
+            }),
+        ] {
+            assert!(
+                validate_native_runtime_approval("session/request_permission", &params, &ctx)
+                    .await
+                    .is_err(),
+                "ACP fetch request must be rejected as WebFetch: {params}"
+            );
+        }
+
+        assert!(
+            validate_native_runtime_approval(
+                "session/request_permission",
+                &json!({
+                    "toolCall": {
+                        "toolName": "web_search",
+                        "kind": "fetch",
+                        "rawInput": { "query": "rust lang" }
+                    }
+                }),
+                &ctx,
+            )
+            .await
+            .is_ok()
+        );
+    }
 }

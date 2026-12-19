@@ -329,6 +329,8 @@ impl SteerCoordinator {
     pub(crate) async fn next_native_delivery(&self) -> Vec<SteerEntry> {
         loop {
             let settled = self.native_settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
             let delivered = self.take_natively_delivered();
             if !delivered.is_empty() {
                 return delivered;
@@ -361,6 +363,8 @@ impl SteerCoordinator {
         let deadline = tokio::time::Instant::now() + self.native_settlement_timeout;
         while self.native_in_flight.load(Ordering::SeqCst) > 0 {
             let notified = self.native_settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.native_in_flight.load(Ordering::SeqCst) == 0 {
                 break;
             }
@@ -368,6 +372,33 @@ impl SteerCoordinator {
                 break;
             }
         }
+    }
+
+    /// Drains queued steers whose native `turn/steer` RPC is still in flight (e.g. after
+    /// [`Self::settle_native_deliveries`] timed out at turn end) and clears
+    /// `native_in_flight_ids` so they can be rejected instead of silently lost. Already
+    /// natively delivered entries are retained for [`Self::take_natively_delivered`]. Does not
+    /// decrement `native_in_flight` because each active [`InFlightSteerGuard`] owns its
+    /// increment and will decrement it when the RPC finishes or drops.
+    pub fn drain_unsettled_native(&self) -> Vec<SteerEntry> {
+        let mut q = self.queue.lock();
+        let SteerQueue {
+            entries,
+            native_in_flight_ids,
+            ..
+        } = &mut *q;
+        let mut unsettled = Vec::new();
+        let mut retained = VecDeque::new();
+        while let Some(entry) = entries.pop_front() {
+            if native_in_flight_ids.remove(&entry.request_id) && !entry.delivered_natively {
+                unsettled.push(entry);
+            } else {
+                retained.push_back(entry);
+            }
+        }
+        *entries = retained;
+        native_in_flight_ids.clear();
+        unsettled
     }
 
     /// Removes and returns the steers the native Codex turn already accepted.
@@ -492,5 +523,91 @@ impl CodexTurnObserver for SteerCoordinator {
             self.forward_native(&binding, entry, native_in_flight_ids);
         }
         *slot = Some(binding);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NullSink;
+
+    impl HarnessEventSink for NullSink {
+        fn send_notification(&self, _method: &str, _params: Value) {}
+        fn send_server_request(&self, _request_id: &str, _method: &str, _params: Value) {}
+    }
+
+    #[test]
+    fn drain_unsettled_native_removes_stuck_entries_and_unblocks_delivered_tail() {
+        let steer = SteerCoordinator::new("thr", "turn", Arc::new(NullSink), None);
+        let r1 = steer
+            .enqueue_steer("stuck".into(), Some("c1".into()))
+            .unwrap();
+        let id1 = r1["steerRequestId"].as_str().unwrap().to_owned();
+        let guard = steer.mark_native_in_flight_for_tests(&id1);
+
+        let r2 = steer
+            .enqueue_steer("delivered behind".into(), None)
+            .unwrap();
+        let id2 = r2["steerRequestId"].as_str().unwrap().to_owned();
+        steer.mark_natively_delivered_for_tests(&id2);
+
+        let r3 = steer.enqueue_steer("pending".into(), None).unwrap();
+        let id3 = r3["steerRequestId"].as_str().unwrap().to_owned();
+
+        assert!(steer.take_natively_delivered().is_empty());
+
+        let unsettled = steer.drain_unsettled_native();
+        assert_eq!(unsettled.len(), 1);
+        assert_eq!(unsettled[0].request_id, id1);
+        assert_eq!(unsettled[0].client_message_id.as_deref(), Some("c1"));
+        assert!(steer.drain_unsettled_native().is_empty());
+
+        let delivered = steer.take_natively_delivered();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].request_id, id2);
+
+        let pending = steer.drain_pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].request_id, id3);
+
+        // Dropping the late guard must not underflow or resurrect the drained entry.
+        drop(guard);
+        assert_eq!(steer.native_in_flight_count_for_tests(), 0);
+        assert!(steer.drain_pending().is_empty());
+        assert!(steer.take_natively_delivered().is_empty());
+    }
+
+    #[tokio::test]
+    async fn next_native_delivery_and_settle_wake_when_notified() {
+        let steer = Arc::new(
+            SteerCoordinator::new("thr", "turn", Arc::new(NullSink), None)
+                .with_native_settlement_timeout_for_tests(Duration::from_secs(5)),
+        );
+        let r = steer.enqueue_steer("hi".into(), None).unwrap();
+        let id = r["steerRequestId"].as_str().unwrap().to_owned();
+        let guard = steer.mark_native_in_flight_for_tests(&id);
+
+        let steer_settle = Arc::clone(&steer);
+        let settle_task = tokio::spawn(async move {
+            steer_settle.settle_native_deliveries().await;
+        });
+        let steer_next = Arc::clone(&steer);
+        let next_task = tokio::spawn(async move { steer_next.next_native_delivery().await });
+
+        tokio::task::yield_now().await;
+        steer.mark_natively_delivered_for_tests(&id);
+        drop(guard);
+
+        tokio::time::timeout(Duration::from_secs(2), settle_task)
+            .await
+            .expect("settle woke")
+            .unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(2), next_task)
+            .await
+            .expect("next_native_delivery woke")
+            .unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].request_id, id);
     }
 }

@@ -165,10 +165,23 @@ impl PdfOcr {
                 cancel.cancel();
             }
         }
-        queue.retain(|j| j.force || sh_wanted.contains(&(j.doc.id(), j.page)));
+        let mut evicted = Vec::new();
+        queue.retain(|j| {
+            let key = (j.doc.id(), j.page);
+            let keep = j.force || sh_wanted.contains(&key);
+            if !keep {
+                evicted.push(key);
+            }
+            keep
+        });
         queue.extend(to_queue);
         drop(sh);
         cv.notify_all();
+        for key in evicted {
+            if self.states.get(&key) == Some(&OcrState::Queued) {
+                self.states.remove(&key);
+            }
+        }
     }
 
     /// Explicitly forces OCR on `page` (even when `doc.ocr_regions` would otherwise skip it).

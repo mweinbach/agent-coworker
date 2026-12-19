@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -130,6 +131,39 @@ fn kill_process_group(pid: Option<u32>) {
 #[cfg(not(unix))]
 fn kill_process_group(_pid: Option<u32>) {}
 
+/// Kills a spawned git process group on drop unless disarmed after the child is reaped.
+/// Declare immediately after `child` so Rust drops this guard (while the leader PID is still
+/// unreaped) before dropping `child`.
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            kill_process_group(Some(pid));
+        }
+    }
+}
+
+async fn read_pipe<R: AsyncRead + Unpin>(pipe: Option<R>) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    if let Some(mut reader) = pipe {
+        reader.read_to_end(&mut buf).await?;
+    }
+    Ok(buf)
+}
+
 impl WorktreeService {
     pub fn new(homedir: PathBuf, env: HashMap<String, String>) -> Self {
         let cowork_home = env
@@ -175,33 +209,47 @@ impl WorktreeService {
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| ToolError::Execution(format!("Failed to execute git: {e}")))?;
-        let pid = child.id();
-        let out = match tokio::time::timeout(self.git_timeout, child.wait_with_output()).await {
-            Ok(res) => {
-                res.map_err(|e| ToolError::Execution(format!("Failed to execute git: {e}")))?
-            }
-            Err(_) => {
-                // The timed-out future (and with it the child, via `kill_on_drop`) is dropped;
-                // kill the rest of the group explicitly.
-                kill_process_group(pid);
-                return Err(ToolError::Execution(format!(
-                    "git {} failed: timed out after {}ms",
-                    args.join(" "),
-                    self.git_timeout.as_millis()
-                )));
-            }
+        let mut group_guard = ProcessGroupGuard::new(child.id());
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let wait_and_read = async {
+            let (stdout, stderr) =
+                tokio::try_join!(read_pipe(stdout_pipe), read_pipe(stderr_pipe))?;
+            let status = child.wait().await?;
+            Ok::<_, std::io::Error>((status, stdout, stderr))
         };
-        if !out.status.success() {
+        let (status, stdout, stderr) =
+            match tokio::time::timeout(self.git_timeout, wait_and_read).await {
+                Ok(res) => {
+                    let (status, stdout, stderr) = res
+                        .map_err(|e| ToolError::Execution(format!("Failed to execute git: {e}")))?;
+                    group_guard.disarm();
+                    (status, stdout, stderr)
+                }
+                Err(_) => {
+                    // Kill the whole process group while `child` is still owned and unreaped,
+                    // then give the child a brief moment to be reaped before returning.
+                    drop(group_guard);
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+                    return Err(ToolError::Execution(format!(
+                        "git {} failed: timed out after {}ms",
+                        args.join(" "),
+                        self.git_timeout.as_millis()
+                    )));
+                }
+            };
+        if !status.success() {
             return Err(ToolError::Execution(format_git_failure(
                 args,
-                &String::from_utf8_lossy(&out.stderr),
-                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&stderr),
+                &String::from_utf8_lossy(&stdout),
             )));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
     }
 
     pub async fn detect_repo_root(&self, cwd: &Path) -> ToolResult<PathBuf> {
@@ -331,6 +379,71 @@ mod tests {
         assert_eq!(
             format_git_failure(&["x"], " err ", "out"),
             "git x failed: err"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_run_git_kills_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let git = bin.join("git");
+        let pid_file = tmp.path().join("child.pid");
+        fs::write(
+            &git,
+            "#!/bin/sh\nsleep 30 &\necho $! > \"$FAKE_GIT_PID_FILE\"\nwait\n",
+        )
+        .unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned())
+        );
+        let env = HashMap::from([
+            ("PATH".to_owned(), path),
+            (
+                "FAKE_GIT_PID_FILE".to_owned(),
+                pid_file.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let svc = WorktreeService::with_cowork_home(tmp.path().join("cowork"), env)
+            .with_git_timeout(Duration::from_secs(30));
+
+        let pid: libc::pid_t = tokio::select! {
+            res = svc.run_git(tmp.path(), &["status"]) => {
+                panic!("expected run_git to stay pending until cancelled, got {res:?}");
+            }
+            pid = async {
+                for _ in 0..200 {
+                    if let Ok(raw) = fs::read_to_string(&pid_file)
+                        && raw.ends_with('\n')
+                        && let Some(line) = raw.lines().next()
+                        && let Ok(pid) = line.trim().parse::<libc::pid_t>()
+                    {
+                        return pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                panic!("timed out waiting for fake git pid file");
+            } => pid,
+        };
+
+        let mut gone = false;
+        for _ in 0..200 {
+            // SAFETY: signal 0 only probes whether `pid` exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            gone,
+            "grandchild {pid} must be killed when run_git is dropped"
         );
     }
 }

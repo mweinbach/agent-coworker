@@ -351,6 +351,30 @@ fn acp_bridged_tool_if_authorized<'a>(
     Some(canonical)
 }
 
+fn acp_input_contains_url_field(value: Option<&Value>) -> bool {
+    fn visit(val: &Value, depth: usize) -> bool {
+        if depth == 0 {
+            return true;
+        }
+        match val {
+            Value::Object(map) => map.iter().any(|(key, v)| {
+                let lower = key.to_ascii_lowercase();
+                lower.ends_with("url")
+                    || lower.ends_with("urls")
+                    || lower.starts_with("url_")
+                    || lower.ends_with("uri")
+                    || lower.ends_with("uris")
+                    || lower.starts_with("uri_")
+                    || lower.ends_with("href")
+                    || visit(v, depth - 1)
+            }),
+            Value::Array(items) => items.iter().any(|item| visit(item, depth - 1)),
+            _ => false,
+        }
+    }
+    value.is_some_and(|v| !v.is_null() && visit(v, 16))
+}
+
 /// Fail-closed authorization check for ACP `session/request_permission` requests against
 /// `tools_disabled` and `request.authorized_tool_names` before delegating to approval handlers.
 fn acp_permission_is_authorized(
@@ -362,7 +386,7 @@ fn acp_permission_is_authorized(
         return false;
     }
     let tool_call = params.get("toolCall");
-    if let Some(raw_input) = tool_call
+    let raw_input = tool_call
         .and_then(|tc| {
             tc.get("rawInput")
                 .or_else(|| tc.get("input"))
@@ -373,7 +397,8 @@ fn acp_permission_is_authorized(
                 .get("rawInput")
                 .or_else(|| params.get("input"))
                 .or_else(|| params.get("arguments"))
-        })
+        });
+    if let Some(raw_input) = raw_input
         && !raw_input.is_null()
         && !raw_input.is_object()
     {
@@ -382,6 +407,18 @@ fn acp_permission_is_authorized(
     let kind = tool_call
         .and_then(|tc| tc.get("kind"))
         .or_else(|| params.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let explicit_name = tool_call
+        .and_then(|tc| tc.get("toolName").or_else(|| tc.get("name")))
+        .or_else(|| {
+            params
+                .get("toolName")
+                .or_else(|| params.get("tool_name"))
+                .or_else(|| params.get("name"))
+        })
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -403,10 +440,14 @@ fn acp_permission_is_authorized(
         .filter(|s| !s.is_empty());
 
     // Never allow provider-native URL fetching outside Cowork's DNS-pinned `webFetch` bridge.
-    let is_explicit_web_search =
-        raw_name.is_some_and(|name| acp_name_canonical_tools(name) == ["webSearch"]);
-    let is_native_web_fetch = raw_name
+    // A display `title` or an input carrying URL/URI fields can never qualify `kind: "fetch"` as
+    // `webSearch`.
+    let is_explicit_web_search = explicit_name
+        .is_some_and(|name| acp_name_canonical_tools(name) == ["webSearch"])
+        && !acp_input_contains_url_field(raw_input);
+    let is_native_web_fetch = explicit_name
         .is_some_and(|name| acp_name_canonical_tools(name) == ["webFetch"])
+        || raw_name.is_some_and(|name| acp_name_canonical_tools(name) == ["webFetch"])
         || (kind.is_some_and(|k| k.eq_ignore_ascii_case("fetch")) && !is_explicit_web_search);
     if is_native_web_fetch {
         return false;
@@ -727,6 +768,23 @@ fn acp_permission_tool_call_id(params: &Value) -> Option<&str> {
         .and_then(|tc| tc.get("toolCallId").or_else(|| tc.get("id")))
         .or_else(|| params.get("toolCallId"))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+async fn approve_acp_bridged_tool(
+    bridged_name: &str,
+    params: &Value,
+    coordinator: &NativePermissionCoordinator,
+) -> bool {
+    if !bridged_tool_may_mutate_filesystem(bridged_name) {
+        return true;
+    }
+    let Some(id) = acp_permission_tool_call_id(params) else {
+        return false;
+    };
+    let _serialization_permit = coordinator.begin_filesystem_decision().await;
+    coordinator.track_mutation(Some(id)).await
 }
 
 fn acp_permission_canonical_tools(params: &Value) -> Vec<&'static str> {
@@ -1855,14 +1913,12 @@ impl ProviderTransport for AntigravityAcpTransport {
                                         })
                                         .flatten();
                                     let approved = if let Some(bridged_name) = bridged_canonical {
-                                        if bridged_tool_may_mutate_filesystem(bridged_name) {
-                                            let _serialization_permit =
-                                                coordinator.begin_filesystem_decision().await;
-                                            if let Some(id) = acp_permission_tool_call_id(&params) {
-                                                coordinator.track_mutation(Some(id)).await;
-                                            }
-                                        }
-                                        true
+                                        approve_acp_bridged_tool(
+                                            bridged_name,
+                                            &params,
+                                            &coordinator,
+                                        )
+                                        .await
                                     } else if acp_permission_accesses_filesystem(&params) {
                                         let _serialization_permit =
                                             coordinator.begin_filesystem_decision().await;
@@ -3060,5 +3116,106 @@ mod tests {
         assert_eq!(models[1].id, "agy-example-b");
         assert_eq!(models[1].display_name, "agy-example-b");
         assert_eq!(models[1].is_default, None);
+    }
+
+    #[test]
+    fn acp_permission_blocks_native_fetch_and_title_spoofing() {
+        let search_only = ["webSearch".to_owned()];
+        let read_only = ["read".to_owned()];
+
+        for denied in [
+            // Display title cannot disguise `kind: "fetch"` as `webSearch`.
+            json!({ "toolCall": { "title": "webSearch", "kind": "fetch", "rawInput": { "query": "x" } } }),
+            json!({ "toolCall": { "title": "web_search", "kind": "fetch", "rawInput": { "url": "https://example.com" } } }),
+            // Explicit `web_search` with URL/URI/href fields in input is still rejected.
+            json!({ "toolCall": { "toolName": "web_search", "kind": "fetch", "rawInput": { "url": "https://example.com" } } }),
+            json!({ "toolCall": { "toolName": "web_search", "kind": "fetch", "rawInput": { "uri": "http://169.254.169.254" } } }),
+            json!({ "toolCall": { "toolName": "web_search", "kind": "fetch", "rawInput": { "href": "https://example.com" } } }),
+            json!({ "toolCall": { "name": "webSearch", "kind": "fetch", "rawInput": { "nested": { "targetUrl": "https://example.com" } } } }),
+            // Native fetch toolName cannot be overridden by a `webSearch` title.
+            json!({ "toolCall": { "toolName": "read_url_content", "title": "webSearch", "kind": "fetch" } }),
+            json!({ "toolCall": { "title": "Read File", "kind": "other" }, "toolName": "read_url_content" }),
+            // Unrecognized `kind: "fetch"` fails closed.
+            json!({ "toolCall": { "toolName": "custom_fetch", "kind": "fetch", "rawInput": {} } }),
+        ] {
+            assert!(
+                !acp_permission_is_authorized(&denied, false, None),
+                "must deny without allowlist: {denied}"
+            );
+            assert!(
+                !acp_permission_is_authorized(&denied, false, Some(&search_only)),
+                "must deny with webSearch allowlist: {denied}"
+            );
+        }
+
+        let valid_search = json!({
+            "toolCall": {
+                "toolName": "web_search",
+                "kind": "fetch",
+                "rawInput": { "query": "rust 2024", "during": "week" }
+            }
+        });
+        assert!(acp_permission_is_authorized(&valid_search, false, None));
+        assert!(acp_permission_is_authorized(
+            &valid_search,
+            false,
+            Some(&search_only)
+        ));
+        assert!(!acp_permission_is_authorized(
+            &valid_search,
+            false,
+            Some(&read_only)
+        ));
+    }
+
+    #[tokio::test]
+    async fn acp_bridged_mutation_requires_non_blank_tool_call_id() {
+        assert_eq!(acp_permission_tool_call_id(&json!({})), None);
+        assert_eq!(
+            acp_permission_tool_call_id(&json!({ "toolCall": { "toolCallId": "   " } })),
+            None
+        );
+        assert_eq!(
+            acp_permission_tool_call_id(&json!({ "toolCall": { "id": "  tc-42 " } })),
+            Some("tc-42")
+        );
+        assert_eq!(
+            acp_permission_tool_call_id(&json!({ "toolCallId": "tc-top" })),
+            Some("tc-top")
+        );
+
+        let coordinator = Arc::new(NativePermissionCoordinator::default());
+        assert!(!approve_acp_bridged_tool("codeMode", &json!({}), &coordinator).await);
+        assert!(
+            !approve_acp_bridged_tool(
+                "codeMode",
+                &json!({ "toolCall": { "toolCallId": "  " } }),
+                &coordinator,
+            )
+            .await
+        );
+        assert!(approve_acp_bridged_tool("webFetch", &json!({}), &coordinator).await);
+
+        assert!(
+            approve_acp_bridged_tool(
+                "codeMode",
+                &json!({ "toolCall": { "toolCallId": " tc-9 " } }),
+                &coordinator,
+            )
+            .await
+        );
+        let waiter = {
+            let coord = Arc::clone(&coordinator);
+            tokio::spawn(async move {
+                let _permit = coord.begin_filesystem_decision().await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        coordinator.complete_tool("tc-9").await;
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("released after completion")
+            .unwrap();
     }
 }

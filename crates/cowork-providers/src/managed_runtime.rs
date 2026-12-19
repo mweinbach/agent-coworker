@@ -1154,14 +1154,21 @@ pub async fn kill_managed_process_tree(mut child: Child) {
             .stderr(Stdio::null())
             .status()
             .await;
-        let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-        let _ = Command::new("kill")
-            .args(["-s", "KILL", "--", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        if tokio::time::timeout(Duration::from_millis(500), child.wait())
+            .await
+            .is_err()
+            && child.id().is_some()
+        {
+            // Only escalate to SIGKILL while the leader has not been reaped, so a recycled
+            // PID/PGID can never be signalled.
+            let _ = Command::new("kill")
+                .args(["-s", "KILL", "--", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
     }
     #[cfg(windows)]
     if let Some(pid) = child.id() {

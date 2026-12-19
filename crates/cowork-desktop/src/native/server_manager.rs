@@ -602,9 +602,11 @@ impl ServerManager {
         emit_event: Option<EventEmitter>,
     ) -> Self {
         let http_client = reqwest::Client::builder()
+            // Keep loopback sidecar requests and bearer tokens off system HTTP proxies.
+            .no_proxy()
             .timeout(SERVER_HEALTH_TIMEOUT)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to initialize local no-proxy HTTP client");
         Self {
             runtime,
             logger,

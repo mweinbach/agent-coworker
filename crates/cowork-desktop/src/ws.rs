@@ -895,7 +895,7 @@ where
 
     while let Some(req) = queued.pop_front() {
         if let Err((req, err)) = send_request_wire(&mut ws_stream, &mut pending, req).await {
-            if req.retry_on_disconnect && queued.len() < MAX_QUEUED_REQUESTS {
+            if req.retry_on_disconnect {
                 queued.push_front(req);
             } else {
                 fail_disconnected_request(
@@ -941,7 +941,7 @@ where
                     }
                     Some(WorkspaceActorMsg::SendRequest(req)) => {
                         if let Err((req, err)) = send_request_wire(&mut ws_stream, &mut pending, req).await {
-                            if req.retry_on_disconnect && queued.len() < MAX_QUEUED_REQUESTS {
+                            if req.retry_on_disconnect {
                                 queued.push_back(req);
                             } else {
                                 fail_disconnected_request(event_tx, waker, workspace_id, req.request_id, req.method);
@@ -1279,9 +1279,12 @@ fn requeue_or_fail_pending(
 ) {
     let mut items: Vec<InFlightRequest> = pending.drain().map(|(_, v)| v).collect();
     items.sort_by_key(|r| r.request_id);
+
+    let mut retryable = Vec::with_capacity(items.len());
+    let mut to_fail = Vec::new();
     for item in items {
-        if item.retry_on_disconnect && queued.len() < MAX_QUEUED_REQUESTS {
-            queued.push_back(QueuedRequest {
+        if item.retry_on_disconnect {
+            retryable.push(QueuedRequest {
                 request_id: item.request_id,
                 method: item.method,
                 params: item.params,
@@ -1289,21 +1292,34 @@ fn requeue_or_fail_pending(
                 retry_on_disconnect: true,
             });
         } else {
-            emit_event(
-                event_tx,
-                waker,
-                StoreEvent::WsResponse {
-                    workspace_id: workspace_id.to_string(),
-                    request_id: item.request_id,
-                    method: item.method,
-                    result: Err(WsRpcError {
-                        code: WsRpcError::DISCONNECTED,
-                        message: reason.to_string(),
-                        data: None,
-                    }),
-                },
-            );
+            to_fail.push((item.request_id, item.method));
         }
+    }
+
+    let existing = std::mem::take(queued);
+    for req in retryable.into_iter().chain(existing) {
+        if queued.len() < MAX_QUEUED_REQUESTS {
+            queued.push_back(req);
+        } else {
+            to_fail.push((req.request_id, req.method));
+        }
+    }
+
+    for (request_id, method) in to_fail {
+        emit_event(
+            event_tx,
+            waker,
+            StoreEvent::WsResponse {
+                workspace_id: workspace_id.to_string(),
+                request_id,
+                method,
+                result: Err(WsRpcError {
+                    code: WsRpcError::DISCONNECTED,
+                    message: reason.to_string(),
+                    data: None,
+                }),
+            },
+        );
     }
 }
 
@@ -2147,5 +2163,73 @@ mod tests {
             "stale reasoning chunk seq 55 must not be duplicated: {:?}",
             rt.feed.first()
         );
+    }
+
+    #[test]
+    fn requeue_or_fail_pending_preserves_order_and_bounds_queue() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let waker = EventWake::default();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let make_in_flight = |request_id: u64, retry_on_disconnect: bool| InFlightRequest {
+            request_id,
+            method: format!("m/{request_id}"),
+            params: json!({}),
+            timeout_ms: None,
+            retry_on_disconnect,
+            deadline,
+        };
+        let make_queued = |request_id: u64| QueuedRequest {
+            request_id,
+            method: format!("m/{request_id}"),
+            params: json!({}),
+            timeout_ms: None,
+            retry_on_disconnect: true,
+        };
+
+        let mut pending = HashMap::from([
+            ("3".to_string(), make_in_flight(3, true)),
+            ("1".to_string(), make_in_flight(1, true)),
+            ("2".to_string(), make_in_flight(2, false)),
+        ]);
+        let mut queued = VecDeque::from([make_queued(4), make_queued(5)]);
+
+        requeue_or_fail_pending(&mut pending, &mut queued, &event_tx, &waker, "ws-1", "lost");
+
+        assert!(pending.is_empty());
+        let ids: Vec<u64> = queued.iter().map(|r| r.request_id).collect();
+        assert_eq!(ids, vec![1, 3, 4, 5]);
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            StoreEvent::WsResponse {
+                request_id: 2,
+                result: Err(err),
+                ..
+            } if err.code == WsRpcError::DISCONNECTED
+        ));
+        assert!(event_rx.try_recv().is_err());
+
+        // When pending + queued exceeds MAX_QUEUED_REQUESTS, keep oldest and fail newest overflow.
+        let mut pending = HashMap::new();
+        for id in 1..=MAX_QUEUED_REQUESTS as u64 {
+            pending.insert(id.to_string(), make_in_flight(id, true));
+        }
+        let overflow_id = MAX_QUEUED_REQUESTS as u64 + 1;
+        let mut queued = VecDeque::from([make_queued(overflow_id)]);
+        requeue_or_fail_pending(&mut pending, &mut queued, &event_tx, &waker, "ws-1", "lost");
+        assert_eq!(queued.len(), MAX_QUEUED_REQUESTS);
+        assert_eq!(queued.front().unwrap().request_id, 1);
+        assert_eq!(
+            queued.back().unwrap().request_id,
+            MAX_QUEUED_REQUESTS as u64
+        );
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            StoreEvent::WsResponse {
+                request_id,
+                result: Err(err),
+                ..
+            } if request_id == overflow_id && err.code == WsRpcError::DISCONNECTED
+        ));
+        assert!(event_rx.try_recv().is_err());
     }
 }

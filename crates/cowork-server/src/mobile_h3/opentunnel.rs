@@ -36,6 +36,15 @@ const DEFAULT_HEARTBEAT_MS: u64 = 15_000;
 pub(crate) const OPEN_TUNNEL_MAX_CONNS: usize = 256;
 /// `reset` code sent for an `open` beyond [`OPEN_TUNNEL_MAX_CONNS`].
 const OPEN_TUNNEL_CONN_LIMIT_CODE: &str = "conn_limit";
+/// `reset` code sent when a multiplexed connection's inbound write queue overflows.
+const OPEN_TUNNEL_BACKPRESSURE_CODE: &str = "backpressure";
+/// Per-connection bounded queue capacity for inbound mux write commands.
+const OPEN_TUNNEL_CMD_QUEUE_CAPACITY: usize = 256;
+/// Bounded outbound WebSocket frame queue capacity shared by the bridge session.
+const OPEN_TUNNEL_WS_OUT_CAPACITY: usize = 512;
+/// Maximum time the WebSocket reader loop waits to enqueue a control frame when `ws_out_tx` is
+/// full before closing the bridge session.
+const OPEN_TUNNEL_WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn ensure_default_crypto_provider() {
     static ONCE: Once = Once::new();
@@ -373,8 +382,29 @@ enum MuxWriteCmd {
 
 struct ActiveMuxConn {
     token: u64,
-    cmd_tx: mpsc::UnboundedSender<MuxWriteCmd>,
+    cmd_tx: mpsc::Sender<MuxWriteCmd>,
     task: JoinHandle<()>,
+}
+
+/// Aborts a spawned task when dropped so auxiliary tasks never outlive their owner on abort.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn encode_reset_frame(conn_id: u32, code: &str) -> WsMessage {
+    WsMessage::Text(
+        serde_json::to_string(&json!({
+            "type": "reset",
+            "conn": conn_id,
+            "code": code
+        }))
+        .unwrap_or_default()
+        .into(),
+    )
 }
 
 pub struct OpenTunnelBridgeHandle {
@@ -407,9 +437,9 @@ fn spawn_local_tcp_mux_conn(
     conn_token: u64,
     local_host: String,
     local_port: u16,
-    ws_out_tx: mpsc::UnboundedSender<WsMessage>,
+    ws_out_tx: mpsc::Sender<WsMessage>,
     active_conns: Arc<Mutex<HashMap<u32, ActiveMuxConn>>>,
-    mut cmd_rx: mpsc::UnboundedReceiver<MuxWriteCmd>,
+    mut cmd_rx: mpsc::Receiver<MuxWriteCmd>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let tcp = match TcpStream::connect((local_host.as_str(), local_port)).await {
@@ -424,22 +454,16 @@ fn spawn_local_tcp_mux_conn(
                     }
                 };
                 if removed {
-                    let _ = ws_out_tx.send(WsMessage::Text(
-                        serde_json::to_string(&json!({
-                            "type": "reset",
-                            "conn": conn_id,
-                            "code": "upstream_error"
-                        }))
-                        .unwrap_or_default()
-                        .into(),
-                    ));
+                    let _ = ws_out_tx
+                        .send(encode_reset_frame(conn_id, "upstream_error"))
+                        .await;
                 }
                 return;
             }
         };
 
         let (mut rd, mut wr) = tcp.into_split();
-        let write_task = tokio::spawn(async move {
+        let write_task = AbortOnDrop(tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     MuxWriteCmd::Data(bytes) => {
@@ -456,7 +480,7 @@ fn spawn_local_tcp_mux_conn(
                     }
                 }
             }
-        });
+        }));
 
         let mut buf = vec![0u8; 16 * 1024];
         loop {
@@ -467,14 +491,16 @@ fn spawn_local_tcp_mux_conn(
                         .get(&conn_id)
                         .is_some_and(|e| e.token == conn_token);
                     if still_active {
-                        let _ = ws_out_tx.send(WsMessage::Text(
-                            serde_json::to_string(&json!({
-                                "type": "end",
-                                "conn": conn_id
-                            }))
-                            .unwrap_or_default()
-                            .into(),
-                        ));
+                        let _ = ws_out_tx
+                            .send(WsMessage::Text(
+                                serde_json::to_string(&json!({
+                                    "type": "end",
+                                    "conn": conn_id
+                                }))
+                                .unwrap_or_default()
+                                .into(),
+                            ))
+                            .await;
                     }
                     break;
                 }
@@ -487,7 +513,11 @@ fn spawn_local_tcp_mux_conn(
                         break;
                     }
                     let frame = encode_open_tunnel_binary_frame(conn_id, &buf[..n]);
-                    if ws_out_tx.send(WsMessage::Binary(frame.into())).is_err() {
+                    if ws_out_tx
+                        .send(WsMessage::Binary(frame.into()))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -501,22 +531,16 @@ fn spawn_local_tcp_mux_conn(
                         }
                     };
                     if removed {
-                        let _ = ws_out_tx.send(WsMessage::Text(
-                            serde_json::to_string(&json!({
-                                "type": "reset",
-                                "conn": conn_id,
-                                "code": "upstream_error"
-                            }))
-                            .unwrap_or_default()
-                            .into(),
-                        ));
+                        let _ = ws_out_tx
+                            .send(encode_reset_frame(conn_id, "upstream_error"))
+                            .await;
                     }
                     break;
                 }
             }
         }
 
-        write_task.abort();
+        drop(write_task);
         let mut map = active_conns.lock();
         if map.get(&conn_id).is_some_and(|e| e.token == conn_token) {
             map.remove(&conn_id);
@@ -527,6 +551,57 @@ fn spawn_local_tcp_mux_conn(
 /// Whether an inbound `open` for `conn_id` would exceed [`OPEN_TUNNEL_MAX_CONNS`].
 fn open_exceeds_conn_cap<V>(active_conns: &HashMap<u32, V>, conn_id: u32) -> bool {
     !active_conns.contains_key(&conn_id) && active_conns.len() >= OPEN_TUNNEL_MAX_CONNS
+}
+
+/// Attempts to queue `cmd` on `conn_id` without blocking the WebSocket reader loop. Returns
+/// `true` when the queue was full, removing the connection and aborting its task so the caller
+/// can send a `reset`.
+fn try_send_mux_cmd(
+    active_conns: &Mutex<HashMap<u32, ActiveMuxConn>>,
+    conn_id: u32,
+    cmd: MuxWriteCmd,
+) -> bool {
+    let mut map = active_conns.lock();
+    let full = map.get(&conn_id).is_some_and(|entry| {
+        matches!(
+            entry.cmd_tx.try_send(cmd),
+            Err(mpsc::error::TrySendError::Full(_))
+        )
+    });
+    if full && let Some(prev) = map.remove(&conn_id) {
+        prev.task.abort();
+        return true;
+    }
+    false
+}
+
+/// Enqueues an outbound control frame from the WebSocket reader loop without ignoring shutdown or
+/// stalling indefinitely on a full outbound queue. Returns `false` when the bridge session should
+/// exit (stopped, writer closed, or queue remained full for `timeout`).
+async fn enqueue_ws_control_frame(
+    ws_out_tx: &mpsc::Sender<WsMessage>,
+    msg: WsMessage,
+    stop_notify: &Notify,
+    stopped: &AtomicBool,
+    timeout: Duration,
+) -> bool {
+    match ws_out_tx.try_send(msg) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Full(msg)) => {
+            let stop_fut = stop_notify.notified();
+            tokio::pin!(stop_fut);
+            if stop_fut.as_mut().enable() || stopped.load(Ordering::SeqCst) {
+                return false;
+            }
+            tokio::select! {
+                _ = &mut stop_fut => false,
+                res = tokio::time::timeout(timeout, ws_out_tx.send(msg)) => {
+                    matches!(res, Ok(Ok(())))
+                }
+            }
+        }
+    }
 }
 
 async fn run_single_bridge_session(
@@ -569,9 +644,9 @@ async fn run_single_bridge_session(
     };
 
     let (mut ws_sink, mut ws_rx) = ws_stream.split();
-    let (ws_out_tx, mut ws_out_rx) = mpsc::unbounded_channel::<WsMessage>();
+    let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<WsMessage>(OPEN_TUNNEL_WS_OUT_CAPACITY);
 
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         while let Some(msg) = ws_out_rx.recv().await {
             if ws_sink.send(msg).await.is_err() {
                 break;
@@ -580,19 +655,21 @@ async fn run_single_bridge_session(
         let _ = ws_sink.close().await;
     });
 
-    let _ = ws_out_tx.send(WsMessage::Text(
-        serde_json::to_string(&json!({
-            "type": "attach",
-            "token": options.token,
-            "transport": "ws",
-            "routes": ["@", "cowork"],
-            "client": {
-                "version": "0.1.0",
-                "max_conns": OPEN_TUNNEL_MAX_CONNS
-            }
-        }))?
-        .into(),
-    ));
+    let _ = ws_out_tx
+        .send(WsMessage::Text(
+            serde_json::to_string(&json!({
+                "type": "attach",
+                "token": options.token,
+                "transport": "ws",
+                "routes": ["@", "cowork"],
+                "client": {
+                    "version": "0.1.0",
+                    "max_conns": OPEN_TUNNEL_MAX_CONNS
+                }
+            }))?
+            .into(),
+        ))
+        .await;
 
     let active_conns: Arc<Mutex<HashMap<u32, ActiveMuxConn>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -640,9 +717,17 @@ async fn run_single_bridge_session(
         match msg {
             WsMessage::Binary(bin) => {
                 if let Some((conn_id, payload)) = decode_open_tunnel_binary_frame(&bin)
-                    && let Some(entry) = active_conns.lock().get(&conn_id)
+                    && try_send_mux_cmd(&active_conns, conn_id, MuxWriteCmd::Data(payload.to_vec()))
+                    && !enqueue_ws_control_frame(
+                        &ws_out_tx,
+                        encode_reset_frame(conn_id, OPEN_TUNNEL_BACKPRESSURE_CODE),
+                        stop_notify,
+                        stopped,
+                        OPEN_TUNNEL_WS_SEND_TIMEOUT,
+                    )
+                    .await
                 {
-                    let _ = entry.cmd_tx.send(MuxWriteCmd::Data(payload.to_vec()));
+                    break;
                 }
             }
             WsMessage::Text(txt) => {
@@ -690,7 +775,7 @@ async fn run_single_bridge_session(
                                     "time_sent": Utc::now().timestamp_millis(),
                                 }))
                                 .unwrap_or_default();
-                                if hb_tx.send(WsMessage::Text(ping.into())).is_err() {
+                                if hb_tx.send(WsMessage::Text(ping.into())).await.is_err() {
                                     break;
                                 }
                             }
@@ -722,23 +807,26 @@ async fn run_single_bridge_session(
                         // The relay must not open more than the advertised `max_conns`; refuse
                         // the excess instead of spawning another local TCP connection. A
                         // re-`open` of a live id replaces that connection, so it never counts.
-                        if open_exceeds_conn_cap(&active_conns.lock(), conn_id) {
-                            let _ = ws_out_tx.send(WsMessage::Text(
-                                serde_json::to_string(&json!({
-                                    "type": "reset",
-                                    "conn": conn_id,
-                                    "code": OPEN_TUNNEL_CONN_LIMIT_CODE
-                                }))
-                                .unwrap_or_default()
-                                .into(),
-                            ));
+                        let exceeds_cap = open_exceeds_conn_cap(&active_conns.lock(), conn_id);
+                        if exceeds_cap {
+                            if !enqueue_ws_control_frame(
+                                &ws_out_tx,
+                                encode_reset_frame(conn_id, OPEN_TUNNEL_CONN_LIMIT_CODE),
+                                stop_notify,
+                                stopped,
+                                OPEN_TUNNEL_WS_SEND_TIMEOUT,
+                            )
+                            .await
+                            {
+                                break;
+                            }
                             continue;
                         }
                         let token = next_conn_token;
                         next_conn_token += 1;
-                        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+                        let (cmd_tx, cmd_rx) = mpsc::channel(OPEN_TUNNEL_CMD_QUEUE_CAPACITY);
                         if let Some(prev) = active_conns.lock().remove(&conn_id) {
-                            let _ = prev.cmd_tx.send(MuxWriteCmd::Reset);
+                            let _ = prev.cmd_tx.try_send(MuxWriteCmd::Reset);
                             prev.task.abort();
                         }
                         let task = spawn_local_tcp_mux_conn(
@@ -762,9 +850,17 @@ async fn run_single_bridge_session(
                     Some("end") => {
                         if let Some(conn_u64) = ctrl.get("conn").and_then(Value::as_u64)
                             && let Ok(conn_id) = u32::try_from(conn_u64)
-                            && let Some(entry) = active_conns.lock().get(&conn_id)
+                            && try_send_mux_cmd(&active_conns, conn_id, MuxWriteCmd::End)
+                            && !enqueue_ws_control_frame(
+                                &ws_out_tx,
+                                encode_reset_frame(conn_id, OPEN_TUNNEL_BACKPRESSURE_CODE),
+                                stop_notify,
+                                stopped,
+                                OPEN_TUNNEL_WS_SEND_TIMEOUT,
+                            )
+                            .await
                         {
-                            let _ = entry.cmd_tx.send(MuxWriteCmd::End);
+                            break;
                         }
                     }
                     Some("reset") => {
@@ -772,20 +868,31 @@ async fn run_single_bridge_session(
                             && let Ok(conn_id) = u32::try_from(conn_u64)
                             && let Some(prev) = active_conns.lock().remove(&conn_id)
                         {
-                            let _ = prev.cmd_tx.send(MuxWriteCmd::Reset);
+                            let _ = prev.cmd_tx.try_send(MuxWriteCmd::Reset);
                             prev.task.abort();
                         }
                     }
                     Some("ping") => {
                         let ts = ctrl.get("time_sent").and_then(Value::as_i64).unwrap_or(0);
-                        let _ = ws_out_tx.send(WsMessage::Text(
+                        let pong = WsMessage::Text(
                             serde_json::to_string(&json!({
                                 "type": "pong",
                                 "time_sent": ts,
                             }))
                             .unwrap_or_default()
                             .into(),
-                        ));
+                        );
+                        if !enqueue_ws_control_frame(
+                            &ws_out_tx,
+                            pong,
+                            stop_notify,
+                            stopped,
+                            OPEN_TUNNEL_WS_SEND_TIMEOUT,
+                        )
+                        .await
+                        {
+                            break;
+                        }
                     }
                     _ => {}
                 }
@@ -807,11 +914,12 @@ async fn run_single_bridge_session(
     }
     let drained: Vec<ActiveMuxConn> = active_conns.lock().drain().map(|(_, v)| v).collect();
     for entry in drained {
-        let _ = entry.cmd_tx.send(MuxWriteCmd::Reset);
+        let _ = entry.cmd_tx.try_send(MuxWriteCmd::Reset);
         entry.task.abort();
     }
     drop(ws_out_tx);
-    let _ = tokio::time::timeout(Duration::from_millis(500), writer_task).await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), &mut writer_task).await;
+    writer_task.abort();
     Ok(())
 }
 
@@ -919,5 +1027,158 @@ mod tests {
         assert!(open_exceeds_conn_cap(&conns, 10_000));
         // Re-opening a live id replaces it, so it stays within the cap.
         assert!(!open_exceeds_conn_cap(&conns, 9_999));
+    }
+
+    #[tokio::test]
+    async fn full_mux_cmd_queue_removes_and_aborts_connection() {
+        let active_conns = Mutex::new(HashMap::new());
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _guard = done_tx;
+            std::future::pending::<()>().await;
+        });
+        active_conns.lock().insert(
+            42,
+            ActiveMuxConn {
+                token: 1,
+                cmd_tx,
+                task,
+            },
+        );
+
+        assert!(!try_send_mux_cmd(
+            &active_conns,
+            42,
+            MuxWriteCmd::Data(vec![1])
+        ));
+        assert!(active_conns.lock().contains_key(&42));
+
+        // Second frame overflows the 1-slot queue: remove, abort, and signal a reset.
+        assert!(try_send_mux_cmd(&active_conns, 42, MuxWriteCmd::End));
+        assert!(!active_conns.lock().contains_key(&42));
+        tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .expect("overflowed mux task should abort promptly")
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn aborting_mux_conn_task_aborts_write_task() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ws_out_tx, _ws_out_rx) = mpsc::channel(8);
+        let (cmd_tx, cmd_rx) = mpsc::channel(OPEN_TUNNEL_CMD_QUEUE_CAPACITY);
+        let active_conns = Arc::new(Mutex::new(HashMap::new()));
+
+        let task = spawn_local_tcp_mux_conn(
+            7,
+            1,
+            "127.0.0.1".to_owned(),
+            port,
+            ws_out_tx,
+            active_conns,
+            cmd_rx,
+        );
+        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        cmd_tx
+            .send(MuxWriteCmd::Data(b"ok".to_vec()))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"ok");
+
+        task.abort();
+        let _ = task.await;
+        // `cmd_tx` stays alive here; `closed()` only resolves once `write_task` is aborted and
+        // drops `cmd_rx`.
+        tokio::time::timeout(Duration::from_secs(2), cmd_tx.closed())
+            .await
+            .expect("aborting mux conn task must abort write_task and drop cmd_rx");
+        let read_res = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut buf))
+            .await
+            .expect("peer should observe closed write half");
+        assert!(matches!(read_res, Ok(0) | Err(_)));
+    }
+
+    #[tokio::test]
+    async fn enqueue_ws_control_frame_bounds_full_queue_and_respects_stop() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let stop_notify = Arc::new(Notify::new());
+        let stopped = Arc::new(AtomicBool::new(false));
+        tx.send(WsMessage::Text("fill".to_owned().into()))
+            .await
+            .unwrap();
+
+        // Full queue returns `false` once the timeout elapses.
+        assert!(
+            !enqueue_ws_control_frame(
+                &tx,
+                WsMessage::Text("timeout".to_owned().into()),
+                &stop_notify,
+                &stopped,
+                Duration::from_millis(30),
+            )
+            .await
+        );
+
+        // Full queue succeeds when a slot drains before the timeout.
+        let drain_fut = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            rx.recv().await
+        };
+        let (sent, drained) = tokio::join!(
+            enqueue_ws_control_frame(
+                &tx,
+                WsMessage::Text("queued".to_owned().into()),
+                &stop_notify,
+                &stopped,
+                Duration::from_secs(2),
+            ),
+            drain_fut,
+        );
+        assert!(sent);
+        assert!(drained.is_some());
+
+        // Full queue returns `false` once shutdown is signaled.
+        let notify_clone = Arc::clone(&stop_notify);
+        let stopped_clone = Arc::clone(&stopped);
+        let wake = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stopped_clone.store(true, Ordering::SeqCst);
+            notify_clone.notify_waiters();
+        });
+        assert!(
+            !enqueue_ws_control_frame(
+                &tx,
+                WsMessage::Text("stopped".to_owned().into()),
+                &stop_notify,
+                &stopped,
+                Duration::from_secs(5),
+            )
+            .await
+        );
+        wake.await.unwrap();
+
+        // Closed receiver returns `false` immediately even when `stopped` is false.
+        stopped.store(false, Ordering::SeqCst);
+        drop(rx);
+        assert!(
+            !enqueue_ws_control_frame(
+                &tx,
+                WsMessage::Text("closed".to_owned().into()),
+                &stop_notify,
+                &stopped,
+                Duration::from_secs(5),
+            )
+            .await
+        );
     }
 }

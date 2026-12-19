@@ -1092,8 +1092,10 @@ impl SessionDb {
         after_seq: u64,
         limit: Option<usize>,
     ) -> Result<Vec<PersistedThreadJournalEvent>> {
-        // SQLite treats a negative LIMIT as unbounded.
-        let limit = limit.map_or(-1, |n| n.max(1) as i64);
+        let Ok(after_seq) = i64::try_from(after_seq) else {
+            return Ok(Vec::new());
+        };
+        let limit = clamp_journal_limit(limit);
         self.with_read_conn(|conn| {
             query_journal_events(
                 conn,
@@ -1102,7 +1104,7 @@ impl SessionDb {
                  FROM thread_journal_events
                  WHERE thread_id = ?1 AND seq > ?2
                  ORDER BY seq ASC LIMIT ?3",
-                params![thread_id, after_seq as i64, limit],
+                params![thread_id, after_seq, limit],
             )
         })
     }
@@ -3076,6 +3078,11 @@ struct RawSessionRecordRow {
     cost_tracker_json: Option<String>,
 }
 
+fn clamp_journal_limit(limit: Option<usize>) -> i64 {
+    // SQLite treats a negative LIMIT as unbounded.
+    limit.map_or(-1, |n| i64::try_from(n.max(1)).unwrap_or(i64::MAX))
+}
+
 fn query_journal_events(
     conn: &Connection,
     thread_id: &str,
@@ -3128,5 +3135,80 @@ fn parse_persisted_sandbox(session_id: &str, raw: &str) -> Option<SandboxConfig>
             );
             Some(UNPARSEABLE_SANDBOX_FALLBACK)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn list_thread_journal_events_handles_u64_and_usize_overflow() {
+        assert_eq!(clamp_journal_limit(None), -1);
+        assert_eq!(clamp_journal_limit(Some(0)), 1);
+        assert_eq!(clamp_journal_limit(Some(5)), 5);
+        assert!(clamp_journal_limit(Some(usize::MAX)) > 0);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(clamp_journal_limit(Some(usize::MAX)), i64::MAX);
+            assert_eq!(clamp_journal_limit(Some((i64::MAX as usize) + 1)), i64::MAX);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let db = SessionDb::open(SessionDbOptions {
+            root_dir: tmp.path().join("root"),
+            sessions_dir,
+            db_path: None,
+            busy_timeout_ms: Some(5_000),
+        })
+        .await
+        .unwrap();
+
+        let inputs: Vec<ThreadJournalEventInput> = (1..=2)
+            .map(|n| ThreadJournalEventInput {
+                thread_id: "thread-1".to_owned(),
+                ts: "2026-01-01T00:00:00.000Z".to_owned(),
+                event_type: "item/completed".to_owned(),
+                turn_id: None,
+                item_id: None,
+                request_id: None,
+                payload: json!({ "n": n }),
+            })
+            .collect();
+        assert_eq!(
+            db.append_thread_journal_events(&inputs).await.unwrap(),
+            vec![1, 2]
+        );
+
+        for after_seq in [i64::MAX as u64, (i64::MAX as u64) + 1, u64::MAX] {
+            let events = db
+                .list_thread_journal_events("thread-1", after_seq, None)
+                .unwrap();
+            assert!(
+                events.is_empty(),
+                "after_seq={after_seq} must not wrap negative and replay history: {events:?}"
+            );
+        }
+
+        assert_eq!(
+            db.list_thread_journal_events("thread-1", 0, Some(1))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.list_thread_journal_events("thread-1", 0, Some(usize::MAX))
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let snap = db
+            .read_thread_journal_replay_snapshot("thread-1", u64::MAX)
+            .unwrap();
+        assert_eq!(snap.tail_seq, 2);
+        assert!(snap.events.is_none());
     }
 }

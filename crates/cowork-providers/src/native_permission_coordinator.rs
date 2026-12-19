@@ -8,7 +8,7 @@
 //! state. The coordinator therefore admits one filesystem decision at a time and holds later
 //! ones until every approved mutating call has reported a terminal event.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex as SyncMutex;
@@ -57,7 +57,7 @@ pub(crate) fn bridged_tool_may_mutate_filesystem(tool: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct NativePermissionCoordinator {
     approval_lock: TokioMutex<()>,
-    active_mutations: SyncMutex<HashSet<String>>,
+    active_mutations: SyncMutex<HashMap<String, usize>>,
     mutation_completed: Notify,
 }
 
@@ -71,13 +71,31 @@ pub(crate) struct BridgedMutationGuard {
 
 impl Drop for BridgedMutationGuard {
     fn drop(&mut self) {
-        if self.coordinator.active_mutations.lock().remove(&self.id) {
-            self.coordinator.mutation_completed.notify_waiters();
-        }
+        self.coordinator.release_mutation(&self.id);
     }
 }
 
 impl NativePermissionCoordinator {
+    fn release_mutation(&self, id: &str) {
+        let removed = {
+            let mut active = self.active_mutations.lock();
+            if let Some(count) = active.get_mut(id) {
+                if *count > 1 {
+                    *count -= 1;
+                    false
+                } else {
+                    active.remove(id);
+                    true
+                }
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.mutation_completed.notify_waiters();
+        }
+    }
+
     /// Serializes a filesystem permission decision: returns once no other decision is running
     /// and every approved native or bridged mutation has completed. Hold the guard until the
     /// decision (and any [`Self::track_mutation`]) is done.
@@ -109,7 +127,7 @@ impl NativePermissionCoordinator {
     pub(crate) async fn begin_bridged_mutation(self: &Arc<Self>) -> BridgedMutationGuard {
         let _permit = self.approval_lock.lock().await;
         let id = format!("bridged:{}", Uuid::new_v4());
-        self.active_mutations.lock().insert(id.clone());
+        *self.active_mutations.lock().entry(id.clone()).or_insert(0) += 1;
         drop(_permit);
         BridgedMutationGuard {
             coordinator: Arc::clone(self),
@@ -123,15 +141,17 @@ impl NativePermissionCoordinator {
         let Some(id) = tool_call_id.map(str::trim).filter(|id| !id.is_empty()) else {
             return false;
         };
-        self.active_mutations.lock().insert(id.to_owned());
+        *self
+            .active_mutations
+            .lock()
+            .entry(id.to_owned())
+            .or_insert(0) += 1;
         true
     }
 
     /// Marks a tool call terminal (completed, failed or cancelled).
     pub(crate) async fn complete_tool(&self, tool_call_id: &str) {
-        if self.active_mutations.lock().remove(tool_call_id.trim()) {
-            self.mutation_completed.notify_waiters();
-        }
+        self.release_mutation(tool_call_id.trim());
     }
 
     /// Releases every waiter when the runtime stream ends.
@@ -235,5 +255,35 @@ mod tests {
             .await
             .expect("dropping BridgedMutationGuard releases waiting filesystem decision")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_mutation_ids_are_reference_counted() {
+        let coordinator = Arc::new(NativePermissionCoordinator::default());
+        assert!(coordinator.track_mutation(Some("dup-1")).await);
+        assert!(coordinator.track_mutation(Some("  dup-1  ")).await);
+
+        let waiter = {
+            let coordinator = Arc::clone(&coordinator);
+            tokio::spawn(async move {
+                let _permit = coordinator.begin_filesystem_decision().await;
+            })
+        };
+
+        coordinator.complete_tool("dup-1").await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !waiter.is_finished(),
+            "first completion of duplicate id must keep waiting decision blocked"
+        );
+
+        coordinator.complete_tool("dup-1").await;
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("second completion releases waiting decision")
+            .unwrap();
+
+        // Extra completion must not panic or underflow.
+        coordinator.complete_tool("dup-1").await;
     }
 }

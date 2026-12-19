@@ -152,6 +152,12 @@ impl WorkspaceRootsController {
         Ok(canonical)
     }
 
+    /// Returns `true` if `workspace_id` is already bound to a persisted or unpersisted root.
+    pub fn is_workspace_registered(&self, workspace_id: &str) -> bool {
+        self.persisted_by_workspace_id.contains_key(workspace_id)
+            || self.unpersisted_by_workspace_id.contains_key(workspace_id)
+    }
+
     /// Creates and approves a new one-off chat workspace directory strictly inside `one_off_chats_root`.
     pub fn approve_one_off_chat_workspace(
         &mut self,
@@ -160,6 +166,9 @@ impl WorkspaceRootsController {
         one_off_chats_root: &Path,
     ) -> Result<PathBuf> {
         assert_safe_id(workspace_id, "workspaceId")?;
+        if self.is_workspace_registered(workspace_id) {
+            bail!("Workspace root is already registered for {workspace_id}");
+        }
         let lexical = cowork_config::normalize_lexical_path(root_path);
         let chats_lexical = cowork_config::normalize_lexical_path(one_off_chats_root);
         let canonical_chats = canonicalize_sync(one_off_chats_root);
@@ -491,6 +500,65 @@ mod tests {
                 .approve_one_off_chat_workspace("ws-esc", &outside, &chats_root)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn approve_one_off_chat_workspace_rejects_already_registered_workspace_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let chats_root = temp.path().join("chats");
+        fs::create_dir_all(&repo).unwrap();
+
+        let mut controller = WorkspaceRootsController::new();
+        controller.set_persisted_workspaces([("ws-persisted", repo.as_path())]);
+
+        let persisted_hijack = chats_root.join("chat-persisted");
+        assert!(
+            controller
+                .approve_one_off_chat_workspace("ws-persisted", &persisted_hijack, &chats_root)
+                .is_err()
+        );
+        assert!(!persisted_hijack.exists());
+        assert!(
+            controller
+                .resolve_authorized_workspace_root("ws-persisted", Some(&repo))
+                .is_ok()
+        );
+        assert!(
+            controller
+                .resolve_authorized_workspace_root("ws-persisted", Some(&persisted_hijack))
+                .is_err()
+        );
+
+        let chat_a = chats_root.join("chat-a");
+        let chat_b = chats_root.join("chat-b");
+        assert!(
+            controller
+                .approve_one_off_chat_workspace("ws-oneoff", &chat_a, &chats_root)
+                .is_ok()
+        );
+        assert!(
+            controller
+                .approve_one_off_chat_workspace("ws-oneoff", &chat_b, &chats_root)
+                .is_err()
+        );
+        assert!(!chat_b.exists());
+        assert!(
+            controller
+                .resolve_authorized_workspace_root("ws-oneoff", Some(&chat_a))
+                .is_ok()
+        );
+        assert!(
+            controller
+                .resolve_authorized_workspace_root("ws-oneoff", Some(&chat_b))
+                .is_err()
+        );
+
+        assert!(controller.is_workspace_registered("ws-persisted"));
+        assert!(controller.is_workspace_registered("ws-oneoff"));
+        assert!(!controller.is_workspace_registered("ws-unknown"));
+        controller.unregister_workspace("ws-oneoff");
+        assert!(!controller.is_workspace_registered("ws-oneoff"));
     }
 
     #[cfg(unix)]

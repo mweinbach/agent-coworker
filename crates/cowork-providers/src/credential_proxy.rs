@@ -137,15 +137,30 @@ pub(crate) struct CredentialBrokerProxy {
     server_task: JoinHandle<()>,
 }
 
+fn is_strict_loopback_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Ipv4(ip) => *ip == std::net::Ipv4Addr::LOCALHOST,
+        url::Host::Ipv6(ip) => *ip == std::net::Ipv6Addr::LOCALHOST,
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+fn is_allowed_upstream_url(url: &Url) -> bool {
+    match url.scheme() {
+        "https" => url.host().is_some(),
+        "http" => url.host().as_ref().is_some_and(is_strict_loopback_host),
+        _ => false,
+    }
+}
+
 impl CredentialBrokerProxy {
     pub(crate) async fn start(upstream_base_url: &str, auth: UpstreamAuth) -> Result<Self, String> {
         let trimmed = upstream_base_url.trim().trim_end_matches('/');
         let upstream_base = Url::parse(trimmed)
             .map_err(|err| format!("Invalid upstream provider URL '{trimmed}': {err}"))?;
-        if !matches!(upstream_base.scheme(), "http" | "https") || upstream_base.host_str().is_none()
-        {
+        if !is_allowed_upstream_url(&upstream_base) {
             return Err(format!(
-                "Upstream provider URL must use http:// or https:// with a host: '{trimmed}'"
+                "Upstream provider URL must use https:// (or http:// on loopback) with a host: '{trimmed}'"
             ));
         }
 
@@ -508,6 +523,43 @@ mod tests {
                 build_upstream_url(&base, bad, None, false).is_err(),
                 "path should have been rejected: {bad:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn start_requires_https_unless_upstream_host_is_strictly_loopback() {
+        for allowed in [
+            "https://api.anthropic.com",
+            "https://gateway.example.com:8443/v1",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+            "http://LOCALHOST/v1",
+        ] {
+            let parsed = Url::parse(allowed).unwrap();
+            assert!(
+                is_allowed_upstream_url(&parsed),
+                "upstream URL should be allowed: {allowed}"
+            );
+        }
+
+        for rejected in [
+            "http://api.anthropic.com",
+            "http://10.0.0.1:8080",
+            "http://127.0.0.2:8080",
+            "http://127.0.0.1@evil.example",
+            "http://localhost.evil.example",
+            "http://[::ffff:127.0.0.1]:8080",
+            "ftp://127.0.0.1:21",
+        ] {
+            let err = CredentialBrokerProxy::start(
+                rejected,
+                UpstreamAuth::AnthropicApiKey("sk-ant-test".to_owned()),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("upstream URL should be rejected: {rejected}"));
+            assert!(err.contains("https://"), "{rejected}: {err}");
         }
     }
 }

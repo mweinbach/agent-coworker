@@ -79,7 +79,18 @@ static WORKER: LazyLock<Result<mpsc::SyncSender<Job>, String>> = LazyLock::new(|
             let mut compiled_cache = CompiledCache::new();
             let mut svg_cache: HashMap<String, RenderedSvg> = HashMap::new();
             for job in receive {
-                let result = run_job(&job, &mut compiled_cache, &mut svg_cache);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_job(&job, &mut compiled_cache, &mut svg_cache)
+                }))
+                .unwrap_or_else(|payload| {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("unexpected panic");
+                    tracing::error!(panic = msg, "GenUI worker panicked during evaluation");
+                    Err(format!("UI worker panicked: {msg}"))
+                });
                 let reply = JobReply {
                     source_hash: job.source_hash,
                     complete: job.complete,

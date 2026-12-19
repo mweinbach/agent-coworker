@@ -191,7 +191,7 @@ const MAX_DESKTOP_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FS_MUTATION_BODY_BYTES: usize = 64 * 1024;
 
 fn max_desktop_route_body_bytes(pathname: &str) -> (usize, &'static str) {
-    if pathname == "/cowork/desktop/transcripts/batch" {
+    if pathname == "/cowork/desktop/transcript/batch" {
         (
             crate::desktop_transcript_inbox::TRANSCRIPT_REQUEST_BODY_MAX_BYTES,
             "Transcript request body exceeds the byte limit",
@@ -262,15 +262,28 @@ async fn dispatch_http_or_ws(
                 return handle_workspace_lifecycle(action, &body, &state.runtime).await;
             }
         }
-        return handle_desktop_route(
-            method,
-            pathname,
-            query,
-            &headers,
-            &body,
-            &state.runtime.working_directory,
-            state.runtime.desktop_service.as_deref(),
-        );
+        let method = method.clone();
+        let pathname = pathname.to_owned();
+        let query = query.map(str::to_owned);
+        let runtime = Arc::clone(&state.runtime);
+        return tokio::task::spawn_blocking(move || {
+            handle_desktop_route(
+                &method,
+                &pathname,
+                query.as_deref(),
+                &headers,
+                &body,
+                &runtime.working_directory,
+                runtime.desktop_service.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or_else(|err| {
+            plain_text(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Desktop route task failed: {err}"),
+            )
+        });
     }
 
     if method == Method::GET
@@ -715,4 +728,27 @@ pub fn parse_http_jsonrpc_payload(raw: &Value) -> Result<JsonRpcLiteClientMessag
             .map_err(|err| err.error.message);
     }
     parse_client_message_value(raw).map_err(|err| err.error.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_desktop_route_body_bytes_uses_transcript_limit_for_batch_route() {
+        let (limit, msg) = max_desktop_route_body_bytes("/cowork/desktop/transcript/batch");
+        assert_eq!(limit, 272 * 1024);
+        assert_eq!(
+            limit,
+            crate::desktop_transcript_inbox::TRANSCRIPT_REQUEST_BODY_MAX_BYTES
+        );
+        assert_eq!(msg, "Transcript request body exceeds the byte limit");
+
+        let (other_limit, other_msg) = max_desktop_route_body_bytes("/cowork/desktop/state");
+        assert_eq!(other_limit, MAX_DESKTOP_JSON_BODY_BYTES);
+        assert_eq!(other_msg, "Payload too large");
+
+        let (typo_limit, _) = max_desktop_route_body_bytes("/cowork/desktop/transcripts/batch");
+        assert_eq!(typo_limit, MAX_DESKTOP_JSON_BODY_BYTES);
+    }
 }

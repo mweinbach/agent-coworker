@@ -833,6 +833,50 @@ async function writeNativeLatestJson(params: {
   return { latestJsonPath, targetKeys, signed, coworkRelease };
 }
 
+async function resolveOutputPath(target: string): Promise<string> {
+  try {
+    return await fs.realpath(target);
+  } catch (error) {
+    if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) {
+      throw error;
+    }
+    const parent = path.dirname(target);
+    if (parent === target) throw error;
+    return path.join(await resolveOutputPath(parent), path.basename(target));
+  }
+}
+
+function containsPath(parent: string, target: string): boolean {
+  const relative = path.relative(parent, target);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+async function validateOutputDirectory(
+  root: string,
+  artifactsDir: string,
+  outDir: string,
+): Promise<void> {
+  const resolvedOutDir = await resolveOutputPath(outDir);
+  if (resolvedOutDir === path.parse(resolvedOutDir).root) {
+    throw new Error(`Unsafe release output directory: ${outDir} is the filesystem root.`);
+  }
+  const resolvedArtifactsDir = await resolveOutputPath(artifactsDir);
+  if (
+    containsPath(resolvedOutDir, resolvedArtifactsDir) ||
+    containsPath(resolvedArtifactsDir, resolvedOutDir)
+  ) {
+    throw new Error(
+      `Unsafe release output directory: ${outDir} overlaps artifacts directory ${artifactsDir}.`,
+    );
+  }
+  const resolvedRoot = await resolveOutputPath(path.resolve(root));
+  if (containsPath(resolvedOutDir, resolvedRoot)) {
+    throw new Error(
+      `Unsafe release output directory: ${outDir} equals or encloses repository root ${root}.`,
+    );
+  }
+}
+
 export async function assembleRuneRelease(params: {
   artifactsDir: string;
   outDir: string;
@@ -883,6 +927,7 @@ export async function assembleRuneRelease(params: {
 
   const artifactsDir = path.resolve(params.artifactsDir);
   const outDir = path.resolve(params.outDir);
+  await validateOutputDirectory(root, artifactsDir, outDir);
 
   await fs.rm(outDir, { recursive: true, force: true });
   await fs.mkdir(outDir, { recursive: true });

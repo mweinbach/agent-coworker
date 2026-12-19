@@ -82,6 +82,20 @@ const TASK_READ_METHODS: &[&str] = &[
     "task/artifact/version/preview",
 ];
 
+/// `cowork/session/config/set` `config` keys that `persist_project_config_patch` routes to the
+/// user-global `~/.cowork/config/config.json` rather than the workspace config.
+const USER_GLOBAL_SESSION_CONFIG_KEYS: &[&str] = &[
+    "observabilityEnabled",
+    "advancedMemory",
+    "memoryGenerationModel",
+    "clearMemoryGenerationModel",
+    "skillImprovementEnabled",
+    "skillImprovementModel",
+    "clearSkillImprovementModel",
+    "skillImprovementScope",
+    "skillImprovementExcludedSkills",
+];
+
 /// Use the desktop HTTP validation rules while preserving the mobile endpoint's
 /// established diagnostic strings for malformed messages.
 pub fn parse_http_jsonrpc_payload(raw: &Value) -> Result<JsonRpcLiteClientMessage, &'static str> {
@@ -150,6 +164,15 @@ pub fn get_required_h3_permissions(message: &JsonRpcLiteClientMessage) -> Vec<Mo
         return vec![
             MobilePermissionKey::Conversations,
             MobilePermissionKey::Turns,
+        ];
+    }
+    // `cowork/session/config/set` mutates a thread's persisted config overrides (and can re-render
+    // a child thread's prompt) and persists root-session defaults to workspace config, so it needs
+    // both `workspaceSettings` and `conversations`.
+    if method == "cowork/session/config/set" {
+        return vec![
+            MobilePermissionKey::WorkspaceSettings,
+            MobilePermissionKey::Conversations,
         ];
     }
 
@@ -371,6 +394,12 @@ pub enum H3RequestDenial {
     UserAgentProfileConfigMutation,
     /// The request would write or delete user-scoped memory, which every workspace's turns load.
     UserMemoryMutation,
+    /// The request would change a user-global config key (`~/.cowork/config/config.json`), which
+    /// applies across every workspace.
+    UserConfigMutation,
+    /// The request would add or remove a marketplace in the global user registry
+    /// (`~/.cowork/config/marketplaces.json`).
+    UserMarketplaceConfigMutation,
     /// `cowork/conversationImport/import` persists root threads and can register host directories
     /// as workspaces.
     ConversationImportDesktopOnly,
@@ -385,6 +414,8 @@ impl H3RequestDenial {
             Self::UserSkillConfigMutation => "userSkillConfigReadOnly",
             Self::UserAgentProfileConfigMutation => "userAgentProfileConfigReadOnly",
             Self::UserMemoryMutation => "userMemoryReadOnly",
+            Self::UserConfigMutation => "userConfigReadOnly",
+            Self::UserMarketplaceConfigMutation => "userMarketplaceConfigReadOnly",
             Self::ConversationImportDesktopOnly => "conversationImportDesktopOnly",
         }
     }
@@ -411,6 +442,14 @@ impl H3RequestDenial {
                 "Paired mobile devices can only change workspace memory. Edit user memory in \
                  Cowork Desktop."
             }
+            Self::UserConfigMutation => {
+                "Paired mobile devices can only change workspace and session settings. Edit user \
+                 (global) settings in Cowork Desktop."
+            }
+            Self::UserMarketplaceConfigMutation => {
+                "Paired mobile devices cannot add or remove marketplaces. Manage user (global) \
+                 marketplaces in Cowork Desktop."
+            }
             Self::ConversationImportDesktopOnly => {
                 "Importing conversations can add workspaces, so it is only available in Cowork \
                  Desktop."
@@ -436,9 +475,11 @@ impl H3RequestDenial {
 /// acts on content the desktop user chose. User (`global`) agent profiles and user-scoped memory
 /// likewise reach every workspace (sub-agent instructions and memory loaded into every turn), so
 /// creating, copying into, changing or deleting them is desktop-only; workspace profiles and
-/// workspace memory stay editable. A conversation import can register arbitrary host directories
-/// as workspaces (and persist threads that can then run turns there), so it is desktop-only too.
-/// TS had none of these checks.
+/// workspace memory stay editable. User-global config keys in `cowork/session/config/set`
+/// (`~/.cowork/config/config.json`) and marketplace registry mutations
+/// (`~/.cowork/config/marketplaces.json`) also apply globally, so they stay desktop-only too. A
+/// conversation import can register arbitrary host directories as workspaces (and persist threads
+/// that can then run turns there), so it is desktop-only too. TS had none of these checks.
 pub fn get_h3_request_denial(
     message: &JsonRpcLiteClientMessage,
     workspace_targets_allowed: impl FnOnce(Option<&str>, &[&str]) -> bool,
@@ -495,6 +536,25 @@ pub fn get_h3_request_denial(
 
     if method == "cowork/conversationImport/import" {
         return Some(H3RequestDenial::ConversationImportDesktopOnly);
+    }
+
+    if matches!(
+        method,
+        "cowork/marketplaces/add" | "cowork/marketplaces/remove"
+    ) {
+        return Some(H3RequestDenial::UserMarketplaceConfigMutation);
+    }
+
+    if method == "cowork/session/config/set" {
+        let mutates_user_config =
+            param("config")
+                .and_then(Value::as_object)
+                .is_some_and(|config| {
+                    USER_GLOBAL_SESSION_CONFIG_KEYS
+                        .iter()
+                        .any(|key| config.contains_key(*key))
+                });
+        return mutates_user_config.then_some(H3RequestDenial::UserConfigMutation);
     }
 
     // Agent profile scopes are `workspace` | `global`. `workspaceAvailability/set` only toggles a
@@ -1049,6 +1109,108 @@ mod tests {
             scope_denial(&request(
                 "cowork/plugins/install/preview",
                 json!({ "targetScope": "user" })
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn session_config_set_requires_workspace_settings_and_conversations() {
+        assert_eq!(
+            required("cowork/session/config/set"),
+            vec![WorkspaceSettings, Conversations]
+        );
+    }
+
+    #[test]
+    fn session_config_set_denies_user_global_keys_and_allows_workspace_keys() {
+        let denied = Some(H3RequestDenial::UserConfigMutation);
+        assert_eq!(
+            H3RequestDenial::UserConfigMutation.reason(),
+            "userConfigReadOnly"
+        );
+        for &key in USER_GLOBAL_SESSION_CONFIG_KEYS {
+            for value in [json!(true), json!(false), json!(null), json!("x")] {
+                assert_eq!(
+                    scope_denial(&request(
+                        "cowork/session/config/set",
+                        json!({ "threadId": "t-1", "config": { key: value } })
+                    )),
+                    denied,
+                    "{key}"
+                );
+            }
+        }
+        // Mixing a global key with workspace/session keys is still denied, including notifications.
+        assert_eq!(
+            scope_denial(&request(
+                "cowork/session/config/set",
+                json!({
+                    "threadId": "t-1",
+                    "config": { "enableMemory": true, "advancedMemory": true }
+                })
+            )),
+            denied
+        );
+        let notification = parse_http_jsonrpc_payload(&json!({
+            "method": "cowork/session/config/set",
+            "params": { "threadId": "t-1", "config": { "observabilityEnabled": false } }
+        }))
+        .unwrap();
+        assert_eq!(scope_denial(&notification), denied);
+
+        // Workspace- and session-scoped keys stay allowed; malformed params are left to the handler.
+        for params in [
+            json!({
+                "threadId": "t-1",
+                "config": {
+                    "enableMemory": true,
+                    "userName": "Alex",
+                    "userProfile": { "work": "eng" },
+                    "toolCalling": { "codeMode": true },
+                    "providerOptions": { "openai": { "reasoningEffort": "high" } }
+                }
+            }),
+            json!({ "threadId": "t-1", "config": {} }),
+            json!({ "threadId": "t-1" }),
+        ] {
+            assert_eq!(
+                scope_denial(&request("cowork/session/config/set", params.clone())),
+                None,
+                "{params}"
+            );
+        }
+    }
+
+    #[test]
+    fn marketplace_mutations_are_desktop_only_and_reads_allowed() {
+        let denied = Some(H3RequestDenial::UserMarketplaceConfigMutation);
+        assert_eq!(
+            H3RequestDenial::UserMarketplaceConfigMutation.reason(),
+            "userMarketplaceConfigReadOnly"
+        );
+        assert_eq!(
+            scope_denial(&request(
+                "cowork/marketplaces/add",
+                json!({ "sourceInput": "org/repo" })
+            )),
+            denied
+        );
+        assert_eq!(
+            scope_denial(&request(
+                "cowork/marketplaces/remove",
+                json!({ "id": "org/repo" })
+            )),
+            denied
+        );
+        assert_eq!(
+            scope_denial(&request("cowork/marketplaces/read", json!({}))),
+            None
+        );
+        assert_eq!(
+            scope_denial(&request(
+                "cowork/marketplaces/detail",
+                json!({ "id": "org/repo" })
             )),
             None
         );

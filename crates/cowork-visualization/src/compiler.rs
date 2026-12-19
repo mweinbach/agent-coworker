@@ -661,8 +661,10 @@ fn insert_jsx_semicolons(src: &str) -> String {
         let b = bytes[i];
         if in_template_text {
             if b == b'\\' && i + 1 < len {
-                out.push_str(&src[i..i + 2]);
-                i += 2;
+                let next_len = src[i + 1..].chars().next().map_or(0, char::len_utf8);
+                let end = i + 1 + next_len;
+                out.push_str(&src[i..end]);
+                i = end;
                 continue;
             }
             if b == b'`' {
@@ -807,8 +809,10 @@ fn insert_jsx_semicolons(src: &str) -> String {
                     while i < len {
                         let c = bytes[i];
                         if c == b'\\' && i + 1 < len {
-                            out.push_str(&src[i..i + 2]);
-                            i += 2;
+                            let next_len = src[i + 1..].chars().next().map_or(0, char::len_utf8);
+                            let end = i + 1 + next_len;
+                            out.push_str(&src[i..end]);
+                            i = end;
                             continue;
                         }
                         let ch = src[i..].chars().next().unwrap();
@@ -1195,4 +1199,29 @@ fn transpile_wrapped(wrapped: &str) -> Result<String, String> {
         return Err(format!("UI transform error: {joined}"));
     }
     Ok(Codegen::new().build(&program).code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_jsx_semicolons_handles_escaped_multibyte_utf8() {
+        let src = concat!(
+            "const a = \"\\é\"\n",
+            "const b = \"C:\\資料\"\n",
+            "const c = '\\é'\n",
+            "const d = `\\é`\n",
+            "<Text>{a}{b}{c}{d}</Text>",
+        );
+        let normalized = insert_jsx_semicolons(src);
+        assert!(normalized.contains("\"\\é\""));
+        assert!(normalized.contains("\"C:\\資料\""));
+        assert!(normalized.contains("'\\é'"));
+        assert!(normalized.contains("`\\é`;"));
+        assert!(compile(src, true).is_ok());
+        assert!(compile(src, false).is_ok());
+        assert_eq!(insert_jsx_semicolons("const s = \"\\"), "const s = \"\\");
+        assert_eq!(insert_jsx_semicolons("`\\"), "`\\");
+    }
 }

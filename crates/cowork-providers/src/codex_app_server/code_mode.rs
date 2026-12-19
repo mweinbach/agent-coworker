@@ -19,6 +19,7 @@ use super::citations::{projected_tool_output, referenced_citation_sources};
 use super::policy::from_codex_mcp_tool_name;
 
 const CODE_MODE_FALLBACK_TOOL_NAME: &str = "codeExecution";
+const MAX_TEMPLATE_DEPTH: usize = 128;
 
 fn is_ident_start(c: Option<&char>) -> bool {
     matches!(c, Some(c) if c.is_ascii_alphabetic() || *c == '_' || *c == '$')
@@ -59,7 +60,14 @@ fn is_comment_start(s: &[char], i: usize, second: char) -> bool {
     s[i] == '/' && s.get(i + 1) == Some(&second)
 }
 
-fn find_template_interpolation_end(s: &[char], start: usize) -> Option<usize> {
+fn find_template_interpolation_end(
+    s: &[char],
+    start: usize,
+    template_depth: usize,
+) -> Option<usize> {
+    if template_depth >= MAX_TEMPLATE_DEPTH {
+        return None;
+    }
     let mut i = start;
     let mut depth = 1usize;
     while i < s.len() {
@@ -69,7 +77,7 @@ fn find_template_interpolation_end(s: &[char], start: usize) -> Option<usize> {
             continue;
         }
         if c == '`' {
-            i = skip_template_literal(s, i, &mut |_| {});
+            i = skip_template_literal(s, i, template_depth + 1, &mut |_| {});
             continue;
         }
         if is_comment_start(s, i, '/') {
@@ -96,8 +104,12 @@ fn find_template_interpolation_end(s: &[char], start: usize) -> Option<usize> {
 fn skip_template_literal(
     s: &[char],
     start: usize,
+    template_depth: usize,
     on_interpolation: &mut dyn FnMut(&[char]),
 ) -> usize {
+    if template_depth >= MAX_TEMPLATE_DEPTH {
+        return s.len();
+    }
     let mut i = start + 1;
     while i < s.len() {
         if s[i] == '\\' {
@@ -109,7 +121,8 @@ fn skip_template_literal(
         }
         if s[i] == '$' && s.get(i + 1) == Some(&'{') {
             let expr_start = i + 2;
-            let Some(expr_end) = find_template_interpolation_end(s, expr_start) else {
+            let Some(expr_end) = find_template_interpolation_end(s, expr_start, template_depth)
+            else {
                 return s.len();
             };
             on_interpolation(&s[expr_start..expr_end]);
@@ -164,7 +177,15 @@ fn read_bracket_property(s: &[char], start: usize) -> Option<(String, usize)> {
     (s.get(i) == Some(&']')).then_some((value, i + 1))
 }
 
-fn collect_nested_tool_names(s: &[char], names: &mut Vec<String>, seen: &mut HashSet<String>) {
+fn collect_nested_tool_names(
+    s: &[char],
+    names: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    template_depth: usize,
+) {
+    if template_depth >= MAX_TEMPLATE_DEPTH {
+        return;
+    }
     let mut i = 0;
     while i < s.len() {
         let c = s[i];
@@ -173,8 +194,8 @@ fn collect_nested_tool_names(s: &[char], names: &mut Vec<String>, seen: &mut Has
             continue;
         }
         if c == '`' {
-            i = skip_template_literal(s, i, &mut |expr| {
-                collect_nested_tool_names(expr, names, seen)
+            i = skip_template_literal(s, i, template_depth + 1, &mut |expr| {
+                collect_nested_tool_names(expr, names, seen, template_depth + 1)
             });
             continue;
         }
@@ -236,7 +257,7 @@ pub fn code_mode_nested_tool_names(input: &Value) -> Vec<String> {
     };
     let chars: Vec<char> = source.chars().collect();
     let mut names = Vec::new();
-    collect_nested_tool_names(&chars, &mut names, &mut HashSet::new());
+    collect_nested_tool_names(&chars, &mut names, &mut HashSet::new(), 0);
     names
 }
 
@@ -662,5 +683,19 @@ mod tests {
             Some("c9")
         );
         assert!(running_code_mode_cell_id(&json!("done")).is_none());
+    }
+
+    #[test]
+    fn deeply_nested_template_literals_stop_at_depth_limit() {
+        assert_eq!(
+            code_mode_nested_tool_names(&json!("`${`${tools.inner()}`}`")),
+            vec!["inner"]
+        );
+
+        let depth = MAX_TEMPLATE_DEPTH + 64;
+        let open = "`${".repeat(depth);
+        let close = "}`".repeat(depth);
+        let src = format!("tools.before(); const x = {open}tools.deep(){close}; tools.after();");
+        assert_eq!(code_mode_nested_tool_names(&json!(src)), vec!["before"]);
     }
 }

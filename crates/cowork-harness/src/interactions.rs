@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -103,8 +104,8 @@ pub struct InteractionManager {
     thread_id: String,
     turn_id: Option<String>,
     sink: Arc<dyn HarnessEventSink>,
-    yolo: bool,
-    require_file_change_approval: bool,
+    yolo: AtomicBool,
+    require_file_change_approval: AtomicBool,
     state: Mutex<InteractionState>,
     /// `None` disables the abandoned-prompt backstop.
     prompt_timeout: Option<Duration>,
@@ -164,8 +165,8 @@ impl InteractionManager {
             thread_id: thread_id.into(),
             turn_id: None,
             sink,
-            yolo: false,
-            require_file_change_approval: false,
+            yolo: AtomicBool::new(false),
+            require_file_change_approval: AtomicBool::new(false),
             state: Mutex::new(InteractionState {
                 pending: HashMap::new(),
                 receipts: VecDeque::new(),
@@ -190,13 +191,25 @@ impl InteractionManager {
     }
 
     pub fn with_yolo(mut self, yolo: bool) -> Self {
-        self.yolo = yolo;
+        self.yolo = AtomicBool::new(yolo);
         self
     }
 
     pub fn with_file_change_approval(mut self, required: bool) -> Self {
-        self.require_file_change_approval = required;
+        self.require_file_change_approval = AtomicBool::new(required);
         self
+    }
+
+    pub fn matches_approval_policy(&self, yolo: bool, require_file_change_approval: bool) -> bool {
+        self.yolo.load(Ordering::Acquire) == yolo
+            && self.require_file_change_approval.load(Ordering::Acquire)
+                == require_file_change_approval
+    }
+
+    pub fn set_approval_policy(&self, yolo: bool, require_file_change_approval: bool) {
+        self.yolo.store(yolo, Ordering::Release);
+        self.require_file_change_approval
+            .store(require_file_change_approval, Ordering::Release);
     }
 
     pub fn thread_id(&self) -> &str {
@@ -210,6 +223,10 @@ impl InteractionManager {
         }
         state.prune_expired_receipts(Instant::now());
         state.receipts.iter().any(|r| r.request_id == request_id)
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.state.lock().pending.is_empty()
     }
 
     pub fn has_pending_approval(&self) -> bool {
@@ -600,7 +617,7 @@ fn parse_single_user_input_answer(result: &Value) -> Result<String, String> {
 #[async_trait]
 impl ApprovalHandler for InteractionManager {
     async fn approve_command(&self, req: ApprovalDecisionRequest) -> Result<bool, String> {
-        if self.yolo {
+        if self.yolo.load(Ordering::Acquire) {
             return Ok(true);
         }
         let request_id = format!("req_cmd_{}", Uuid::new_v4());
@@ -650,7 +667,9 @@ impl ApprovalHandler for InteractionManager {
     }
 
     async fn approve_file_change(&self, path: &Path, reason: Option<&str>) -> Result<bool, String> {
-        if self.yolo || !self.require_file_change_approval {
+        if self.yolo.load(Ordering::Acquire)
+            || !self.require_file_change_approval.load(Ordering::Acquire)
+        {
             return Ok(true);
         }
         let request_id = format!("req_file_{}", Uuid::new_v4());
@@ -925,5 +944,70 @@ mod tests {
         im.resolve_client_response(&request_id, &json!({ "answer": "yes" }))
             .expect("answer applied");
         assert_eq!(waiter.await.unwrap(), Ok("yes".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn approval_policy_updates_and_has_pending_reflect_live_state() {
+        let sink = Arc::new(RecordingSink::default());
+        let im = Arc::new(
+            InteractionManager::new("thread-1", sink.clone() as Arc<dyn HarnessEventSink>)
+                .with_yolo(true)
+                .with_prompt_timeout(None),
+        );
+        assert!(!im.has_pending());
+        assert!(im.matches_approval_policy(true, false));
+        assert!(!im.matches_approval_policy(false, false));
+        assert_eq!(im.approve_command(command_request()).await, Ok(true));
+        assert_eq!(
+            im.approve_file_change(Path::new("a.txt"), None).await,
+            Ok(true)
+        );
+        assert!(sink.requests.lock().is_empty());
+
+        im.set_approval_policy(false, true);
+        assert!(im.matches_approval_policy(false, true));
+        assert!(!im.matches_approval_policy(true, false));
+
+        let cmd_waiter = {
+            let im = Arc::clone(&im);
+            tokio::spawn(async move { im.approve_command(command_request()).await })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let cmd_req_id = loop {
+            if let Some(req) = sink.requests.lock().first() {
+                break req.0.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "command approval was not emitted"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(im.has_pending());
+        im.resolve_client_response(&cmd_req_id, &json!({ "decision": "decline" }))
+            .expect("decline applied");
+        assert_eq!(cmd_waiter.await.unwrap(), Ok(false));
+        assert!(!im.has_pending());
+
+        let file_waiter = {
+            let im = Arc::clone(&im);
+            tokio::spawn(async move {
+                im.approve_file_change(Path::new("a.txt"), Some("edit"))
+                    .await
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let file_req_id = loop {
+            if let Some(req) = sink.requests.lock().get(1) {
+                break req.0.clone();
+            }
+            assert!(Instant::now() < deadline, "file approval was not emitted");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(im.has_pending());
+        im.resolve_client_response(&file_req_id, &json!({ "decision": "accept" }))
+            .expect("accept applied");
+        assert_eq!(file_waiter.await.unwrap(), Ok(true));
+        assert!(!im.has_pending());
     }
 }

@@ -797,6 +797,7 @@ impl SseTransport {
         let sse_url = Url::parse(sse_url_str).map_err(|e| format!("Invalid SSE URL: {e}"))?;
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .redirect(same_origin_redirect_policy())
             .build()
             .map_err(|e| e.to_string())?;
         let mut headers = initial_headers.cloned().unwrap_or_default();
@@ -1164,6 +1165,7 @@ impl StreamableHttpTransport {
         // streams (GET server stream, `subscriptions/listen`) must stay open.
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .redirect(same_origin_redirect_policy())
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Arc::new(Self {
@@ -1906,10 +1908,29 @@ pub async fn validate_mcp_server_with_env(
 // Helpers
 // ============================================================================
 
+const MAX_HTTP_REDIRECTS: usize = 5;
+
 fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme()
         && a.host_str() == b.host_str()
         && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn should_follow_redirect(previous: &[Url], next: &Url) -> bool {
+    previous.len() <= MAX_HTTP_REDIRECTS
+        && previous.last().is_some_and(|prev| {
+            same_origin(prev, next) && !(prev.scheme() == "https" && next.scheme() == "http")
+        })
+}
+
+fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if should_follow_redirect(attempt.previous(), attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 fn set_bearer_header(headers: &mut HashMap<String, String>, token: &str) {
@@ -2048,6 +2069,48 @@ fn extract_matching_rpc_result(msg: &Value, want_id: u64) -> Option<Result<Value
     route_http_message(msg, want_id, &DefaultServerMessageSink)
         .0
         .map(|r| r.map_err(|e| e.to_string()))
+}
+
+#[cfg(test)]
+mod redirect_policy_tests {
+    use super::*;
+
+    #[test]
+    fn allows_same_origin_redirects_up_to_limit_and_blocks_cross_origin_or_downgrade() {
+        let base = Url::parse("https://mcp.example.com/v1").unwrap();
+        let same_path = Url::parse("https://mcp.example.com/v2").unwrap();
+        let same_default_port = Url::parse("https://mcp.example.com:443/v2").unwrap();
+        let other_host = Url::parse("https://evil.example/v2").unwrap();
+        let downgrade = Url::parse("http://mcp.example.com/v2").unwrap();
+        let other_port = Url::parse("http://127.0.0.1:8081/mcp").unwrap();
+        let local = Url::parse("http://127.0.0.1:8080/mcp").unwrap();
+
+        assert!(should_follow_redirect(
+            std::slice::from_ref(&base),
+            &same_path
+        ));
+        assert!(should_follow_redirect(
+            std::slice::from_ref(&base),
+            &same_default_port
+        ));
+        let at_limit: [Url; MAX_HTTP_REDIRECTS] = std::array::from_fn(|_| base.clone());
+        let over_limit: [Url; MAX_HTTP_REDIRECTS + 1] = std::array::from_fn(|_| base.clone());
+        assert!(should_follow_redirect(&at_limit, &same_path));
+        assert!(!should_follow_redirect(&over_limit, &same_path));
+        assert!(!should_follow_redirect(&[], &same_path));
+        assert!(!should_follow_redirect(
+            std::slice::from_ref(&base),
+            &other_host
+        ));
+        assert!(!should_follow_redirect(
+            std::slice::from_ref(&base),
+            &downgrade
+        ));
+        assert!(!should_follow_redirect(
+            std::slice::from_ref(&local),
+            &other_port
+        ));
+    }
 }
 
 #[cfg(test)]

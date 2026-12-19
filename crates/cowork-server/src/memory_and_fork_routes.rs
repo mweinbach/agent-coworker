@@ -798,7 +798,7 @@ impl ServerRuntimeState {
             requested_model: None,
             effective_model: None,
             execution_state: None,
-            sandbox: None,
+            sandbox: src_snapshot.sandbox.clone(),
             cwd: target_cwd,
             output_directory,
             uploads_directory,
@@ -2257,5 +2257,128 @@ impl ThreadControlBridge for ServerThreadControlBridge {
             .set_thread_archived(thread_id, archived)
             .await?;
         Ok(json!({ "thread": thread }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn handle_thread_fork_preserves_source_sandbox_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cowork_root = home.join(".cowork");
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        env.insert(
+            "COWORK_HOME_OVERRIDE".into(),
+            cowork_root.to_string_lossy().into_owned(),
+        );
+        let db = Arc::new(
+            cowork_storage::SessionDb::open(cowork_storage::SessionDbOptions {
+                root_dir: cowork_root.clone(),
+                db_path: Some(cowork_root.join("sessions.db")),
+                sessions_dir: cowork_root.join("sessions"),
+                busy_timeout_ms: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let journal = Arc::new(cowork_storage::ThreadJournal::new(Arc::clone(&db)));
+        let runtime = Arc::new(ServerRuntimeState::new(
+            ws.clone(),
+            home,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            env,
+            false,
+            db,
+            journal,
+            None,
+            None,
+            None,
+            false,
+            64,
+        ));
+
+        let (src, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let expected_sandbox = cowork_config::SandboxConfig {
+            mode: cowork_config::SandboxMode::ReadOnly,
+            network: false,
+            require_backend: true,
+        };
+        let src_live = runtime.get_live_thread(&src.id).unwrap();
+        src_live.lock().sandbox = Some(expected_sandbox.clone());
+        runtime
+            .persist_live_session(&src_live, "sandbox")
+            .await
+            .unwrap();
+
+        let forked = runtime
+            .handle_thread_fork(
+                Some("conn-1"),
+                &ThreadForkParams {
+                    thread_id: src.id.clone(),
+                    environment: None,
+                    title: Some("Forked".to_owned()),
+                    prompt: None,
+                    model: None,
+                    thinking: None,
+                },
+            )
+            .await
+            .unwrap();
+        let fork_id = forked["thread"]["id"].as_str().unwrap();
+        assert_eq!(
+            runtime.get_live_thread(fork_id).unwrap().lock().sandbox,
+            Some(expected_sandbox.clone())
+        );
+        assert_eq!(
+            runtime
+                .session_db
+                .get_session_record(fork_id)
+                .unwrap()
+                .unwrap()
+                .sandbox,
+            Some(expected_sandbox)
+        );
+
+        let (plain, _) = runtime
+            .start_or_get_thread(&ws, None, None, None, "conn-1")
+            .await
+            .unwrap();
+        let plain_fork = runtime
+            .handle_thread_fork(
+                Some("conn-1"),
+                &ThreadForkParams {
+                    thread_id: plain.id,
+                    environment: None,
+                    title: None,
+                    prompt: None,
+                    model: None,
+                    thinking: None,
+                },
+            )
+            .await
+            .unwrap();
+        let plain_fork_id = plain_fork["thread"]["id"].as_str().unwrap();
+        assert_eq!(
+            runtime
+                .get_live_thread(plain_fork_id)
+                .unwrap()
+                .lock()
+                .sandbox,
+            None
+        );
+
+        runtime.shutdown().await;
     }
 }

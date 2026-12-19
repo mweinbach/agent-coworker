@@ -1,6 +1,6 @@
 //! Native Rust `.pptx` snapshot extractor (`src/server/artifacts/pptx.ts` parity).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use cowork_storage::sha256_hex;
@@ -101,8 +101,15 @@ pub fn extract_pptx_snapshot_with_options(
     }
 
     let mut slides = Vec::with_capacity(ordered.len());
+    let mut seen_notes = HashSet::new();
     for (index, entry) in ordered.into_iter().enumerate() {
-        slides.push(read_slide(&mut archive, entry, index, options)?);
+        slides.push(read_slide(
+            &mut archive,
+            entry,
+            index,
+            options,
+            &mut seen_notes,
+        )?);
     }
 
     let media = if options.include_media {
@@ -120,6 +127,7 @@ pub(super) fn read_ordered_slide_parts(
     if let Some(pres_xml) = try_read_zip_text(archive, "ppt/presentation.xml")? {
         let rels = read_relationships(archive, "ppt/presentation.xml")?;
         let mut ordered = Vec::new();
+        let mut seen_parts = HashSet::new();
         let mut reader = Reader::from_str(&pres_xml);
         let mut buf = Vec::new();
         loop {
@@ -142,10 +150,13 @@ pub(super) fn read_ordered_slide_parts(
                         && let Some(rel) = rels.get(&r_id)
                         && rel.rel_type.contains("/slide")
                     {
-                        ordered.push(OrderedSlidePart {
-                            id: stable_id.unwrap_or_else(|| r_id.clone()),
-                            part: resolve_relationship_target("ppt/presentation.xml", &rel.target),
-                        });
+                        let part = resolve_relationship_target("ppt/presentation.xml", &rel.target);
+                        if seen_parts.insert(part.clone()) {
+                            ordered.push(OrderedSlidePart {
+                                id: stable_id.unwrap_or(r_id),
+                                part,
+                            });
+                        }
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -163,6 +174,7 @@ pub(super) fn read_ordered_slide_parts(
     let slide_re = SLIDE_RE.get_or_init(|| {
         Regex::new(r"(?i)^ppt/slides/slide(\d+)\.xml$").expect("valid slide regex")
     });
+    let mut seen_parts = HashSet::new();
     let mut fallback: Vec<(usize, String)> = archive_file_names(archive)
         .into_iter()
         .filter_map(|name| {
@@ -172,7 +184,7 @@ pub(super) fn read_ordered_slide_parts(
                 .as_str()
                 .parse::<usize>()
                 .unwrap_or(usize::MAX);
-            Some((num, name))
+            seen_parts.insert(name.clone()).then_some((num, name))
         })
         .collect();
     fallback.sort_by_key(|(num, _)| *num);
@@ -195,6 +207,7 @@ fn read_slide(
     entry: OrderedSlidePart,
     index: usize,
     options: &PptxExtractOptions,
+    seen_notes: &mut HashSet<String>,
 ) -> Result<PptxSlide, String> {
     let slide_xml = read_zip_text(archive, &entry.part)?;
     let rels = read_relationships(archive, &entry.part)?;
@@ -224,7 +237,9 @@ fn read_slide(
         ));
     }
 
-    let notes = if let Some(np) = notes_part {
+    let notes = if let Some(np) = notes_part
+        && seen_notes.insert(np.clone())
+    {
         match try_read_zip_text(archive, &np)? {
             Some(notes_xml) => collect_drawing_text(&notes_xml)?,
             None => String::new(),
@@ -558,4 +573,66 @@ fn collect_drawing_text(xml: &str) -> Result<String, String> {
         buf.clear();
     }
     Ok(normalize_whitespace(&tokens.join(" ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    use super::extract_pptx_snapshot;
+
+    fn build_pptx(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for &(name, data) in entries {
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(data.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn duplicate_slide_and_notes_targets_are_deduplicated() {
+        let pptx = build_pptx(&[
+            (
+                "ppt/presentation.xml",
+                r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId1"/><p:sldId id="258" r:id="rId2"/><p:sldId id="259" r:id="rId3"/></p:sldIdLst></p:presentation>"#,
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="./slides/slide1.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slides/slide1.xml",
+                r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>One</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            ),
+            (
+                "ppt/slides/slide2.xml",
+                r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Two</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            ),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slides/_rels/slide2.xml.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/notesSlides/notesSlide1.xml",
+                r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:t>Shared note</a:t></p:notes>"#,
+            ),
+        ]);
+
+        let snap = extract_pptx_snapshot(&pptx).unwrap();
+        assert_eq!(snap.slides.len(), 2);
+        assert_eq!(snap.slides[0].part, "ppt/slides/slide1.xml");
+        assert_eq!(snap.slides[0].notes, "Shared note");
+        assert_eq!(snap.slides[1].part, "ppt/slides/slide2.xml");
+        assert_eq!(snap.slides[1].notes, "");
+    }
 }

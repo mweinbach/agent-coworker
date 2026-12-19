@@ -339,12 +339,7 @@ export class JsonRpcSocket {
       }
       return false;
     }
-    try {
-      this.ws.send(JSON.stringify({ method, ...(params !== undefined ? { params } : {}) }));
-      return true;
-    } catch {
-      return false;
-    }
+    return this.sendPayload({ method, ...(params !== undefined ? { params } : {}) }) === "sent";
   }
 
   respond(id: string | number, result: unknown, opts?: { retryable?: boolean }): boolean {
@@ -362,11 +357,25 @@ export class JsonRpcSocket {
       }
       return false;
     }
+    return this.sendPayload({ id, result }) === "sent";
+  }
+
+  private sendPayload(payload: unknown): "sent" | "serialize_failed" | "send_failed" {
+    const ws = this.ws;
+    if (!this.initialized || !ws || ws.readyState !== this.WebSocketImpl.OPEN) {
+      return "send_failed";
+    }
+    let serialized: string;
     try {
-      this.ws.send(JSON.stringify({ id, result }));
-      return true;
+      serialized = JSON.stringify(payload);
     } catch {
-      return false;
+      return "serialize_failed";
+    }
+    try {
+      ws.send(serialized);
+      return "sent";
+    } catch {
+      return "send_failed";
     }
   }
 
@@ -719,14 +728,19 @@ export class JsonRpcSocket {
         return;
       }
       if (operation.kind === "notification") {
-        if (!this.notify(operation.method, operation.params)) {
+        const outcome = this.sendPayload({
+          method: operation.method,
+          ...(operation.params !== undefined ? { params: operation.params } : {}),
+        });
+        if (outcome === "send_failed") {
           this.queuedOperations.unshift(...queued.slice(index));
           return;
         }
         continue;
       }
       if (operation.kind === "response") {
-        if (!this.respond(operation.id, operation.result)) {
+        const outcome = this.sendPayload({ id: operation.id, result: operation.result });
+        if (outcome === "send_failed") {
           this.queuedOperations.unshift(...queued.slice(index));
           return;
         }

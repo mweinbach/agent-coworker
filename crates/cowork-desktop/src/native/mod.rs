@@ -1131,7 +1131,9 @@ impl NativeWorkerContext {
             return Ok(valid);
         }
 
-        if let Some(raw_path) = candidate {
+        if !guard.is_workspace_registered(workspace_id)
+            && let Some(raw_path) = candidate
+        {
             let env = cowork_config::env_map_from_process();
             let home = cowork_config::resolve_home_dir(&env, cowork_config::host_platform());
             let chats_root = cowork_config::get_one_off_chats_root(&home);
@@ -1165,16 +1167,18 @@ impl NativeWorkerContext {
             return Ok(resolved);
         }
 
-        // Allow newly created one-off chat directories strictly inside `~/.cowork/chats`.
-        let env = cowork_config::env_map_from_process();
-        let home = cowork_config::resolve_home_dir(&env, cowork_config::host_platform());
-        let chats_root = cowork_config::get_one_off_chats_root(&home);
-        let lexical = cowork_config::normalize_lexical_path(raw_path);
-        let chats_lexical = cowork_config::normalize_lexical_path(&chats_root);
-        if cowork_config::is_inside(&chats_lexical, &lexical) && lexical != chats_lexical {
-            return guard
-                .approve_one_off_chat_workspace(workspace_id, raw_path, &chats_root)
-                .map_err(|err| err.to_string());
+        if !guard.is_workspace_registered(workspace_id) {
+            // Allow newly created one-off chat directories strictly inside `~/.cowork/chats`.
+            let env = cowork_config::env_map_from_process();
+            let home = cowork_config::resolve_home_dir(&env, cowork_config::host_platform());
+            let chats_root = cowork_config::get_one_off_chats_root(&home);
+            let lexical = cowork_config::normalize_lexical_path(raw_path);
+            let chats_lexical = cowork_config::normalize_lexical_path(&chats_root);
+            if cowork_config::is_inside(&chats_lexical, &lexical) && lexical != chats_lexical {
+                return guard
+                    .approve_one_off_chat_workspace(workspace_id, raw_path, &chats_root)
+                    .map_err(|err| err.to_string());
+            }
         }
 
         Err(

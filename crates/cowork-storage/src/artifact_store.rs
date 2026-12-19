@@ -8,7 +8,7 @@
 //!   live workspace files, returning `StorageError::ArtifactFingerprintConflict`
 //!   when the live file drifted externally.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::error::{Result, StorageError};
 use crate::hardening::{ensure_private_directory, harden_private_file};
+use crate::safe_open::{open_no_follow, restore_blocking_mode};
 
 #[cfg(unix)]
 const PRIVATE_FILE_MODE: u32 = 0o600;
@@ -191,18 +192,36 @@ impl ArtifactVersionStore {
     }
 
     pub fn fingerprint_file_sync(&self, file_path: &Path) -> Result<Option<StoredArtifactBlob>> {
-        let meta = match fs::metadata(file_path) {
+        let meta = match fs::symlink_metadata(file_path) {
             Ok(m) => m,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(StorageError::Io(err)),
         };
+        if meta.file_type().is_symlink() {
+            return Err(StorageError::Task(format!(
+                "Artifact cannot be a symbolic link: {}",
+                file_path.display()
+            )));
+        }
         if !meta.is_file() {
             return Err(StorageError::Task(format!(
                 "Artifact is not a file: {}",
                 file_path.display()
             )));
         }
-        let mut file = File::open(file_path)?;
+        let mut file = match open_no_follow(file_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(StorageError::Io(err)),
+        };
+        let opened_meta = file.metadata()?;
+        if opened_meta.file_type().is_symlink() || !opened_meta.is_file() {
+            return Err(StorageError::Task(format!(
+                "Artifact is not a regular file: {}",
+                file_path.display()
+            )));
+        }
+        restore_blocking_mode(&file);
         let mut hasher = Sha256::new();
         let mut size_bytes: u64 = 0;
         let mut buf = [0u8; 64 * 1024];
@@ -250,6 +269,20 @@ impl ArtifactVersionStore {
         &self,
         input: &RestoreArtifactFileInput,
     ) -> Result<StoredArtifactBlob> {
+        let existing_meta = match fs::symlink_metadata(&input.file_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(StorageError::Task(format!(
+                        "Artifact target is not a regular file: {}",
+                        input.file_path.display()
+                    )));
+                }
+                Some(meta)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(StorageError::Io(err)),
+        };
+
         if let Some(expected) = &input.expected_fingerprint {
             let current = self.fingerprint_file_sync(&input.file_path)?;
             let actual_sha = current.as_ref().map(|b| b.sha256.clone());
@@ -269,32 +302,46 @@ impl ArtifactVersionStore {
                 input.file_path.display()
             ))
         })?;
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
 
         #[cfg(unix)]
-        let existing_mode = fs::metadata(&input.file_path)
-            .ok()
-            .map(|m| m.permissions().mode());
+        let target_mode = existing_meta
+            .as_ref()
+            .map_or(PRIVATE_FILE_MODE, |m| m.permissions().mode() & 0o777);
+        #[cfg(not(unix))]
+        let _ = existing_meta;
 
         let file_name = input
             .file_path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "artifact".to_string());
-        let temp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+        let temp_path = parent.join(format!(
+            ".{file_name}.{}.{}.tmp",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
 
-        let copy_res = (|| -> Result<()> {
-            fs::write(&temp_path, &bytes)?;
-            fs::copy(&temp_path, &input.file_path)?;
+        let write_res = (|| -> Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
             #[cfg(unix)]
-            if let Some(mode) = existing_mode {
-                let _ = fs::set_permissions(&input.file_path, fs::Permissions::from_mode(mode));
-            }
+            opts.mode(PRIVATE_FILE_MODE);
+            let mut file = opts.open(&temp_path)?;
+            file.write_all(&bytes)?;
+            #[cfg(unix)]
+            file.set_permissions(fs::Permissions::from_mode(target_mode))?;
+            file.sync_all()?;
+            drop(file);
+
+            fs::rename(&temp_path, &input.file_path)?;
             Ok(())
         })();
 
         let _ = fs::remove_file(&temp_path);
-        copy_res?;
+        write_res?;
 
         Ok(StoredArtifactBlob {
             sha256: normalized,
@@ -323,4 +370,132 @@ pub fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_store(root: &Path) -> ArtifactVersionStore {
+        ArtifactVersionStore::new(ArtifactVersionStoreOptions {
+            root_dir: Some(root.join("artifacts")),
+            homedir: None,
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_and_fingerprint_reject_symlinks_without_modifying_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = test_store(tmp.path());
+        let blob = store.put_bytes_sync(b"restored").unwrap();
+
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"secret").unwrap();
+        let link = tmp.path().join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        assert!(store.fingerprint_file_sync(&link).is_err());
+        assert!(
+            store
+                .restore_file_sync(&RestoreArtifactFileInput {
+                    blob_sha256: blob.sha256.clone(),
+                    file_path: link.clone(),
+                    expected_fingerprint: None,
+                })
+                .is_err()
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"secret");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let missing = tmp.path().join("missing.txt");
+        let dangling = tmp.path().join("dangling.txt");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        assert!(store.fingerprint_file_sync(&dangling).is_err());
+        assert!(
+            store
+                .restore_file_sync(&RestoreArtifactFileInput {
+                    blob_sha256: blob.sha256,
+                    file_path: dangling,
+                    expected_fingerprint: None,
+                })
+                .is_err()
+        );
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn restore_file_rejects_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = test_store(tmp.path());
+        let blob = store.put_bytes_sync(b"data").unwrap();
+        let dir = tmp.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+
+        assert!(
+            store
+                .restore_file_sync(&RestoreArtifactFileInput {
+                    blob_sha256: blob.sha256,
+                    file_path: dir,
+                    expected_fingerprint: None,
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn restore_file_replaces_atomically_and_applies_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = test_store(tmp.path());
+        let v1 = store.put_bytes_sync(b"hello").unwrap();
+        let v2 = store.put_bytes_sync(b"updated").unwrap();
+
+        let nested = tmp.path().join("nested");
+        let target = nested.join("file.txt");
+        store
+            .restore_file_sync(&RestoreArtifactFileInput {
+                blob_sha256: v1.sha256.clone(),
+                file_path: target.clone(),
+                expected_fingerprint: None,
+            })
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"hello");
+
+        #[cfg(unix)]
+        let old_ino = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::symlink_metadata(&target).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+            meta.ino()
+        };
+
+        store
+            .restore_file_sync(&RestoreArtifactFileInput {
+                blob_sha256: v2.sha256,
+                file_path: target.clone(),
+                expected_fingerprint: Some(v1.sha256),
+            })
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"updated");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::symlink_metadata(&target).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+            assert_ne!(meta.ino(), old_ino);
+        }
+
+        let entries: Vec<String> = fs::read_dir(&nested)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["file.txt"]);
+    }
 }

@@ -725,7 +725,7 @@ fn scan_css_for_vh(css: &str) -> Option<String> {
             continue;
         }
         if bytes[i] == b'"' || bytes[i] == b'\'' {
-            i = skip_quoted(bytes, i);
+            i = skip_quoted(bytes, i).0;
             continue;
         }
         if bytes[i] == b'\\' {
@@ -766,8 +766,9 @@ fn scan_script_for_vh(js: &str) -> Option<String> {
             continue;
         }
         if bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'`' {
-            let end = skip_quoted(bytes, i);
-            let inner = &js[i + 1..end.saturating_sub(1).max(i + 1)];
+            let (end, closed) = skip_quoted(bytes, i);
+            let inner_end = if closed { end - 1 } else { end };
+            let inner = &js[i + 1..inner_end];
             if let Some(found) = scan_string_literal_for_vh(inner) {
                 return Some(found);
             }
@@ -806,7 +807,7 @@ fn scan_string_literal_for_vh(s: &str) -> Option<String> {
     None
 }
 
-fn skip_quoted(bytes: &[u8], start: usize) -> usize {
+fn skip_quoted(bytes: &[u8], start: usize) -> (usize, bool) {
     let q = bytes[start];
     let mut i = start + 1;
     while i < bytes.len() {
@@ -815,11 +816,11 @@ fn skip_quoted(bytes: &[u8], start: usize) -> usize {
             continue;
         }
         if bytes[i] == q {
-            return i + 1;
+            return (i + 1, true);
         }
         i += 1;
     }
-    bytes.len()
+    (bytes.len(), false)
 }
 
 fn skip_url_call(bytes: &[u8], mut i: usize) -> usize {
@@ -829,7 +830,7 @@ fn skip_url_call(bytes: &[u8], mut i: usize) -> usize {
             continue;
         }
         if bytes[i] == b'"' || bytes[i] == b'\'' {
-            i = skip_quoted(bytes, i);
+            i = skip_quoted(bytes, i).0;
             continue;
         }
         if bytes[i] == b')' {
@@ -923,7 +924,7 @@ pub fn inject_bootstrap(html: &str) -> String {
 }
 
 fn bootstrap_markup(scan: &str) -> String {
-    let head_slice = &scan[..scan.len().min(4096)];
+    let head_slice = &scan[..scan.floor_char_boundary(scan.len().min(4096))];
     let mut out = String::with_capacity(
         DEFAULT_THEME_CSS.len()
             + HTML_RENDER_BASE_CSS.len()
@@ -1226,5 +1227,32 @@ mod tests {
         assert!(starts_with_html_document("<!DOCTYPE html><html></html>"));
         assert!(starts_with_html_document("  <html lang=\"en\"></html>"));
         assert!(!starts_with_html_document("<div>fragment</div>"));
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_at_charset_boundary_and_unclosed_quotes() {
+        let prefix = "<html><p data-x=\"";
+        let pad = "a".repeat(4095 - prefix.len());
+        let html = format!("{prefix}{pad}é\"></p></html>");
+        assert!(!html.is_char_boundary(4096));
+        let out = inject_bootstrap(&html);
+        assert!(out.contains("meta charset=\"utf-8\""));
+
+        assert_eq!(
+            find_viewport_height_unit("<script>const s = \"café</script>"),
+            None
+        );
+        assert_eq!(
+            find_viewport_height_unit("<script>const s = \"100vh café</script>").as_deref(),
+            Some("100vh")
+        );
+        assert_eq!(
+            find_viewport_height_unit("<script>const s = \"café\\\"</script>"),
+            None
+        );
+        assert_eq!(
+            find_viewport_height_unit("<script>const s = \"\\</script>"),
+            None
+        );
     }
 }

@@ -572,88 +572,95 @@ export async function prepareMacSigningEnv(
     ? env.APPLE_CERTIFICATE_PASSWORD || env.CSC_KEY_PASSWORD || ""
     : env.CSC_KEY_PASSWORD || env.APPLE_CERTIFICATE_PASSWORD || "";
 
-  let p12PathForIdentityProbe: string | undefined;
-  if (rawCert) {
-    let base64Cert = rawCert;
-    if (fsSync.existsSync(rawCert)) {
-      const bytes = await fs.readFile(rawCert);
-      base64Cert = bytes.toString("base64");
-      p12PathForIdentityProbe = rawCert;
-    } else {
-      const normalizedBase64 = rawCert.replace(/\s+/g, "");
-      base64Cert = normalizedBase64;
-      const p12Path = path.join(tempDir, `cowork-cert-${process.pid}-${Date.now()}.p12`);
-      await fs.writeFile(p12Path, Buffer.from(normalizedBase64, "base64"), { mode: 0o600 });
-      p12PathForIdentityProbe = p12Path;
-      tempFilesToCleanup.push(p12Path);
-    }
-    resolved.APPLE_CERTIFICATE = base64Cert;
-    resolved.APPLE_CERTIFICATE_PASSWORD = certPassword;
-  }
-
-  let signingIdentity = env.APPLE_SIGNING_IDENTITY?.trim() || env.CSC_NAME?.trim() || undefined;
-  if (!signingIdentity && p12PathForIdentityProbe && currentPlatform === "darwin") {
-    signingIdentity = await extractSigningIdentityFromP12(
-      p12PathForIdentityProbe,
-      certPassword,
-      tempDir,
-    );
-  }
-  if (signingIdentity) {
-    resolved.APPLE_SIGNING_IDENTITY = signingIdentity;
-  }
-
-  let hasNotarizeCredentials = false;
-  if (!options.skipNotarize) {
-    const apiKeyContent =
-      env.APPLE_API_KEY_CONTENT?.trim() ||
-      (env.APPLE_API_KEY?.includes("-----BEGIN") ? env.APPLE_API_KEY.trim() : undefined);
-    const apiKeyId =
-      env.APPLE_API_KEY_ID?.trim() ||
-      (!env.APPLE_API_KEY?.includes("-----BEGIN") ? env.APPLE_API_KEY?.trim() : undefined);
-    const apiKeyPath = env.APPLE_API_KEY_PATH?.trim();
-    const apiIssuer = env.APPLE_API_ISSUER?.trim() || env.APPLE_API_KEY_ISSUER?.trim();
-
-    if (apiKeyId && apiIssuer && (apiKeyPath || apiKeyContent)) {
-      let resolvedPath = apiKeyPath;
-      if (!resolvedPath && apiKeyContent) {
-        const keyFile = path.join(tempDir, `AuthKey_${apiKeyId}_${process.pid}.p8`);
-        await fs.writeFile(keyFile, apiKeyContent, { mode: 0o600 });
-        tempFilesToCleanup.push(keyFile);
-        resolvedPath = keyFile;
+  try {
+    let p12PathForIdentityProbe: string | undefined;
+    if (rawCert) {
+      let base64Cert = rawCert;
+      if (fsSync.existsSync(rawCert)) {
+        const bytes = await fs.readFile(rawCert);
+        base64Cert = bytes.toString("base64");
+        p12PathForIdentityProbe = rawCert;
+      } else {
+        const normalizedBase64 = rawCert.replace(/\s+/g, "");
+        base64Cert = normalizedBase64;
+        const p12Path = path.join(tempDir, `cowork-cert-${process.pid}-${Date.now()}.p12`);
+        tempFilesToCleanup.push(p12Path);
+        await fs.writeFile(p12Path, Buffer.from(normalizedBase64, "base64"), { mode: 0o600 });
+        p12PathForIdentityProbe = p12Path;
       }
-      if (resolvedPath) {
-        resolved.APPLE_API_KEY = apiKeyId;
-        resolved.APPLE_API_KEY_PATH = resolvedPath;
-        resolved.APPLE_API_ISSUER = apiIssuer;
+      resolved.APPLE_CERTIFICATE = base64Cert;
+      resolved.APPLE_CERTIFICATE_PASSWORD = certPassword;
+    }
+
+    let signingIdentity = env.APPLE_SIGNING_IDENTITY?.trim() || env.CSC_NAME?.trim() || undefined;
+    if (!signingIdentity && p12PathForIdentityProbe && currentPlatform === "darwin") {
+      signingIdentity = await extractSigningIdentityFromP12(
+        p12PathForIdentityProbe,
+        certPassword,
+        tempDir,
+      );
+    }
+    if (signingIdentity) {
+      resolved.APPLE_SIGNING_IDENTITY = signingIdentity;
+    }
+
+    let hasNotarizeCredentials = false;
+    if (!options.skipNotarize) {
+      const apiKeyContent =
+        env.APPLE_API_KEY_CONTENT?.trim() ||
+        (env.APPLE_API_KEY?.includes("-----BEGIN") ? env.APPLE_API_KEY.trim() : undefined);
+      const apiKeyId =
+        env.APPLE_API_KEY_ID?.trim() ||
+        (!env.APPLE_API_KEY?.includes("-----BEGIN") ? env.APPLE_API_KEY?.trim() : undefined);
+      const apiKeyPath = env.APPLE_API_KEY_PATH?.trim();
+      const apiIssuer = env.APPLE_API_ISSUER?.trim() || env.APPLE_API_KEY_ISSUER?.trim();
+
+      if (apiKeyId && apiIssuer && (apiKeyPath || apiKeyContent)) {
+        let resolvedPath = apiKeyPath;
+        if (!resolvedPath && apiKeyContent) {
+          const keyFile = path.join(tempDir, `AuthKey_${apiKeyId}_${process.pid}.p8`);
+          tempFilesToCleanup.push(keyFile);
+          await fs.writeFile(keyFile, apiKeyContent, { mode: 0o600 });
+          resolvedPath = keyFile;
+        }
+        if (resolvedPath) {
+          resolved.APPLE_API_KEY = apiKeyId;
+          resolved.APPLE_API_KEY_PATH = resolvedPath;
+          resolved.APPLE_API_ISSUER = apiIssuer;
+          hasNotarizeCredentials = true;
+        }
+      } else if (
+        env.APPLE_ID?.trim() &&
+        (env.APPLE_PASSWORD?.trim() || env.APPLE_APP_SPECIFIC_PASSWORD?.trim()) &&
+        env.APPLE_TEAM_ID?.trim()
+      ) {
+        resolved.APPLE_ID = env.APPLE_ID.trim();
+        resolved.APPLE_PASSWORD = (
+          env.APPLE_PASSWORD?.trim() ||
+          env.APPLE_APP_SPECIFIC_PASSWORD?.trim() ||
+          ""
+        ).trim();
+        resolved.APPLE_TEAM_ID = env.APPLE_TEAM_ID.trim();
+        hasNotarizeCredentials = true;
+      } else if (env.APPLE_KEYCHAIN_PROFILE?.trim()) {
+        resolved.APPLE_KEYCHAIN_PROFILE = env.APPLE_KEYCHAIN_PROFILE.trim();
         hasNotarizeCredentials = true;
       }
-    } else if (
-      env.APPLE_ID?.trim() &&
-      (env.APPLE_PASSWORD?.trim() || env.APPLE_APP_SPECIFIC_PASSWORD?.trim()) &&
-      env.APPLE_TEAM_ID?.trim()
-    ) {
-      resolved.APPLE_ID = env.APPLE_ID.trim();
-      resolved.APPLE_PASSWORD = (
-        env.APPLE_PASSWORD?.trim() ||
-        env.APPLE_APP_SPECIFIC_PASSWORD?.trim() ||
-        ""
-      ).trim();
-      resolved.APPLE_TEAM_ID = env.APPLE_TEAM_ID.trim();
-      hasNotarizeCredentials = true;
-    } else if (env.APPLE_KEYCHAIN_PROFILE?.trim()) {
-      resolved.APPLE_KEYCHAIN_PROFILE = env.APPLE_KEYCHAIN_PROFILE.trim();
-      hasNotarizeCredentials = true;
     }
-  }
 
-  return {
-    env: resolved,
-    hasCertificate: Boolean(resolved.APPLE_CERTIFICATE || signingIdentity),
-    hasNotarizeCredentials,
-    signingIdentity,
-    tempFilesToCleanup,
-  };
+    return {
+      env: resolved,
+      hasCertificate: Boolean(resolved.APPLE_CERTIFICATE || signingIdentity),
+      hasNotarizeCredentials,
+      signingIdentity,
+      tempFilesToCleanup,
+    };
+  } catch (err) {
+    for (const tempFile of tempFilesToCleanup) {
+      await fs.rm(tempFile, { force: true });
+    }
+    throw err;
+  }
 }
 
 async function execSpawn(
@@ -1098,59 +1105,75 @@ async function prepareWindowsAuthenticode(
   const pfxPassword = resolved.pfxPassword ?? "";
 
   const pfxPath = path.join(tempDir, `cowork-win-sign-${process.pid}.pfx`);
-  if (fsSync.existsSync(rawPfx)) {
-    await fs.copyFile(rawPfx, pfxPath);
-  } else {
-    await fs.writeFile(pfxPath, Buffer.from(rawPfx.replace(/\s+/g, ""), "base64"), {
-      mode: 0o600,
-    });
-  }
-
-  const importScript = [
-    "$ErrorActionPreference = 'Stop'",
-    "$pw = if ($env:COWORK_PFX_PASS) { ConvertTo-SecureString $env:COWORK_PFX_PASS -AsPlainText -Force } else { $null }",
-    "$cert = Import-PfxCertificate -FilePath $env:COWORK_PFX_PATH -CertStoreLocation 'Cert:\\CurrentUser\\My' -Password $pw",
-    "Write-Output $cert.Thumbprint",
-  ].join("; ");
-
-  const importResult = await execSpawn(["pwsh", "-NoProfile", "-Command", importScript], {
-    env: {
-      ...env,
-      COWORK_PFX_PATH: pfxPath,
-      COWORK_PFX_PASS: pfxPassword,
-    },
-    captureOutput: true,
-  });
-  const thumbprint = importResult.stdout.trim().split(/\r?\n/).pop()?.trim();
-  if (!thumbprint) {
-    await fs.rm(pfxPath, { force: true });
-    throw new Error("Failed to import Windows signing certificate into Cert:\\CurrentUser\\My.");
-  }
-
+  let thumbprint: string | undefined;
   try {
-    await signStagedWindowsExesWithThumbprint(stagedDir, thumbprint, env);
+    if (fsSync.existsSync(rawPfx)) {
+      await fs.copyFile(rawPfx, pfxPath);
+      await fs.chmod(pfxPath, 0o600);
+    } else {
+      await fs.writeFile(pfxPath, Buffer.from(rawPfx.replace(/\s+/g, ""), "base64"), {
+        mode: 0o600,
+      });
+    }
+
+    const importScript = [
+      "$ErrorActionPreference = 'Stop'",
+      "$pw = if ($env:COWORK_PFX_PASS) { ConvertTo-SecureString $env:COWORK_PFX_PASS -AsPlainText -Force } else { $null }",
+      "$cert = Import-PfxCertificate -FilePath $env:COWORK_PFX_PATH -CertStoreLocation 'Cert:\\CurrentUser\\My' -Password $pw",
+      "Write-Output $cert.Thumbprint",
+    ].join("; ");
+
+    const importResult = await execSpawn(["pwsh", "-NoProfile", "-Command", importScript], {
+      env: {
+        ...env,
+        COWORK_PFX_PATH: pfxPath,
+        COWORK_PFX_PASS: pfxPassword,
+      },
+      captureOutput: true,
+    });
+    const importedThumbprint = importResult.stdout.trim().split(/\r?\n/).pop()?.trim();
+    if (!importedThumbprint) {
+      throw new Error("Failed to import Windows signing certificate into Cert:\\CurrentUser\\My.");
+    }
+    thumbprint = importedThumbprint;
+
+    await signStagedWindowsExesWithThumbprint(stagedDir, importedThumbprint, env);
+
+    return {
+      thumbprint: importedThumbprint,
+      cleanup: async () => removeWindowsCert(importedThumbprint, pfxPath),
+    };
   } catch (err) {
-    await removeWindowsCert(thumbprint, pfxPath);
+    if (thumbprint) {
+      await removeWindowsCert(thumbprint, pfxPath);
+    } else {
+      await fs.rm(pfxPath, { force: true });
+    }
     throw err;
   }
-
-  return {
-    thumbprint,
-    cleanup: async () => removeWindowsCert(thumbprint, pfxPath),
-  };
 }
 
 async function removeWindowsCert(thumbprint: string, pfxPath: string): Promise<void> {
-  await execSpawn(
-    [
-      "pwsh",
-      "-NoProfile",
-      "-Command",
-      `Get-ChildItem -Path "Cert:\\CurrentUser\\My\\${thumbprint}" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue`,
-    ],
-    { allowFailure: true },
-  );
-  await fs.rm(pfxPath, { force: true });
+  try {
+    if (/^[0-9A-Fa-f]+$/.test(thumbprint)) {
+      await execSpawn(
+        [
+          "pwsh",
+          "-NoProfile",
+          "-Command",
+          'Get-ChildItem -Path "Cert:\\CurrentUser\\My\\$env:COWORK_CERT_THUMBPRINT" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue',
+        ],
+        {
+          env: { ...process.env, COWORK_CERT_THUMBPRINT: thumbprint },
+          allowFailure: true,
+        },
+      );
+    } else {
+      console.warn("[package] Skipping Windows certificate removal: invalid thumbprint format.");
+    }
+  } finally {
+    await fs.rm(pfxPath, { force: true });
+  }
 }
 
 async function listStagedWindowsExes(stagedDir: string): Promise<string[]> {
@@ -1244,8 +1267,14 @@ async function signWindowsExesWithCommand(
   cwd: string,
 ): Promise<void> {
   for (const exePath of exes) {
-    const expanded = commandTemplate.replaceAll("%1", exePath);
-    await runCommand(["pwsh", "-NoProfile", "-Command", expanded], { cwd });
+    const expanded = commandTemplate
+      .replaceAll("'%1'", '"$env:COWORK_SIGN_TARGET"')
+      .replaceAll('"%1"', '"$env:COWORK_SIGN_TARGET"')
+      .replaceAll("%1", '"$env:COWORK_SIGN_TARGET"');
+    await runCommand(["pwsh", "-NoProfile", "-Command", expanded], {
+      cwd,
+      env: { ...process.env, COWORK_SIGN_TARGET: exePath },
+    });
   }
 }
 

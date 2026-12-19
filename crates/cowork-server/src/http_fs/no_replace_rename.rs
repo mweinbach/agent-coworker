@@ -58,6 +58,7 @@ fn with_destination_lock<T>(destination: &Path, f: impl FnOnce() -> T) -> T {
 }
 
 /// Whether `dir` contains an entry whose name is byte-for-byte `name`.
+#[cfg(not(unix))]
 fn directory_has_exact_entry(dir: &Path, name: &OsStr) -> io::Result<bool> {
     for entry in std::fs::read_dir(dir)? {
         if entry?.file_name() == name {
@@ -71,6 +72,7 @@ fn directory_has_exact_entry(dir: &Path, name: &OsStr) -> io::Result<bool> {
 /// itself on a case-insensitive filesystem: the names differ only in case and the directory has
 /// no entry spelled exactly like `destination` (on a case-sensitive filesystem `Report.txt` and
 /// `report.txt` can both exist, and the latter is a distinct entry).
+#[cfg(not(unix))]
 fn is_case_only_rename(source: &Path, destination: &Path) -> io::Result<bool> {
     let (Some(source_name), Some(destination_name), Some(parent)) = (
         source.file_name(),
@@ -93,6 +95,7 @@ fn is_case_only_rename(source: &Path, destination: &Path) -> io::Result<bool> {
 /// source on a case-insensitive filesystem is allowed, and `source == destination` only checks
 /// that the source exists. Works for files, directories and symlinks (which are not followed).
 /// Blocking.
+#[cfg(not(unix))]
 pub(super) fn rename_without_replacing(source: &Path, destination: &Path) -> io::Result<()> {
     if source == destination {
         return std::fs::symlink_metadata(source).map(|_| ());
@@ -115,6 +118,168 @@ pub(super) fn rename_without_replacing(source: &Path, destination: &Path) -> io:
     })
 }
 
+#[cfg(unix)]
+fn same_dir(a: &std::fs::File, b: &std::fs::File) -> io::Result<bool> {
+    if std::ptr::eq(a, b) {
+        return Ok(true);
+    }
+    Ok(cowork_storage::safe_open::same_file_identity(
+        &a.metadata()?,
+        &b.metadata()?,
+    ))
+}
+
+#[cfg(unix)]
+pub(super) fn lstat_at(dir: &std::fs::File, name: &OsStr) -> io::Result<libc::stat> {
+    use std::os::fd::AsRawFd;
+    let c_name = c_os_str(name)?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir` is a valid open directory fd, `c_name` is a valid NUL-terminated C string,
+    // and `fstatat` initializes `stat` on return `0`.
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        // SAFETY: `fstatat` returned `0`, so `stat` is initialized.
+        Ok(unsafe { stat.assume_init() })
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether the pinned directory `dir` contains an entry whose name is byte-for-byte `name`.
+#[cfg(unix)]
+fn directory_has_exact_entry_at(dir: &std::fs::File, name: &OsStr) -> io::Result<bool> {
+    use std::ffi::CStr;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from a successful `fdopendir` and is closed exactly once.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+
+    let target = name.as_bytes();
+    // Open a fresh description of the same directory inode at offset 0 so `fdopendir`/`closedir`
+    // owns its own descriptor without disturbing `dir` or traversing any parent path.
+    // SAFETY: `dir` is a valid open directory fd and `c"."` is a valid NUL-terminated C string.
+    let scan_fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if scan_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `scan_fd` is a freshly opened directory fd owned exclusively here.
+    let dirp = unsafe { libc::fdopendir(scan_fd) };
+    if dirp.is_null() {
+        let err = io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so ownership of `scan_fd` remains here.
+        unsafe { libc::close(scan_fd) };
+        return Err(err);
+    }
+    let _guard = DirGuard(dirp);
+
+    loop {
+        // SAFETY: `dirp` is a valid directory stream used exclusively by this call.
+        let entry = unsafe { libc::readdir(dirp) };
+        if entry.is_null() {
+            return Ok(false);
+        }
+        // SAFETY: `entry` is non-null until the next `readdir`/`closedir`, and `d_name` is a
+        // NUL-terminated C string per POSIX.
+        let entry_name =
+            unsafe { CStr::from_ptr((&raw const (*entry).d_name).cast::<libc::c_char>()) };
+        if entry_name.to_bytes() == target {
+            return Ok(true);
+        }
+    }
+}
+
+/// Whether renaming `source_name` in `source_dir` to an existing `destination_name` in
+/// `destination_dir` is strictly a case change of the same entry on a case-insensitive filesystem.
+#[cfg(unix)]
+fn is_case_only_rename_at(
+    is_same_dir: bool,
+    source_dir: &std::fs::File,
+    source_name: &OsStr,
+    destination_dir: &std::fs::File,
+    destination_name: &OsStr,
+    dst_stat: &libc::stat,
+) -> io::Result<bool> {
+    if !is_same_dir
+        || !source_name
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&destination_name.to_string_lossy())
+    {
+        return Ok(false);
+    }
+    let src_stat = lstat_at(source_dir, source_name)?;
+    if src_stat.st_dev != dst_stat.st_dev || src_stat.st_ino != dst_stat.st_ino {
+        return Ok(false);
+    }
+    Ok(!directory_has_exact_entry_at(
+        destination_dir,
+        destination_name,
+    )?)
+}
+
+/// Directory-fd-pinned counterpart of `rename_without_replacing` on Unix. All metadata checks and
+/// renames run relative to `source_dir` and `destination_dir` so swapping an ancestor directory
+/// for a symlink cannot redirect the operation. `destination_lock_path` keys the process-wide
+/// per-destination lock and is never passed to a filesystem syscall. Blocking.
+#[cfg(unix)]
+pub(super) fn rename_without_replacing_at(
+    source_dir: &std::fs::File,
+    source_name: &OsStr,
+    destination_dir: &std::fs::File,
+    destination_name: &OsStr,
+    destination_lock_path: &Path,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let is_same_dir = same_dir(source_dir, destination_dir)?;
+    if is_same_dir && source_name == destination_name {
+        return lstat_at(source_dir, source_name).map(|_| ());
+    }
+    let src_fd = source_dir.as_raw_fd();
+    let dst_fd = destination_dir.as_raw_fd();
+    with_destination_lock(destination_lock_path, || {
+        match lstat_at(destination_dir, destination_name) {
+            Ok(dst_stat) => {
+                if !is_case_only_rename_at(
+                    is_same_dir,
+                    source_dir,
+                    source_name,
+                    destination_dir,
+                    destination_name,
+                    &dst_stat,
+                )? {
+                    return Err(already_exists());
+                }
+                // The "existing" destination is the source itself; a no-replace rename would
+                // refuse it, and a plain rename only changes the name's case.
+                plain_rename_fds(src_fd, source_name, dst_fd, destination_name)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                atomic_rename_no_replace_fds(src_fd, source_name, dst_fd, destination_name)
+            }
+            Err(err) => Err(err),
+        }
+    })
+}
+
 fn already_exists() -> io::Error {
     io::Error::new(
         io::ErrorKind::AlreadyExists,
@@ -123,10 +288,29 @@ fn already_exists() -> io::Error {
 }
 
 #[cfg(unix)]
-fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
+fn c_os_str(name: &OsStr) -> io::Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
-    std::ffi::CString::new(path.as_os_str().as_bytes())
+    std::ffi::CString::new(name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
+}
+
+#[cfg(unix)]
+fn plain_rename_fds(
+    from_dirfd: libc::c_int,
+    source_name: &OsStr,
+    to_dirfd: libc::c_int,
+    destination_name: &OsStr,
+) -> io::Result<()> {
+    let from = c_os_str(source_name)?;
+    let to = c_os_str(destination_name)?;
+    // SAFETY: both descriptors are valid open directories and both pointers are valid
+    // NUL-terminated C strings that outlive the call.
+    let rc = unsafe { libc::renameat(from_dirfd, from.as_ptr(), to_dirfd, to.as_ptr()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Errors meaning the kernel or filesystem does not support the no-replace flag. A genuine error
@@ -145,17 +329,23 @@ fn no_replace_unsupported(err: &io::Error) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn atomic_rename_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
-    let from = c_path(source)?;
-    let to = c_path(destination)?;
+fn atomic_rename_no_replace_fds(
+    from_dirfd: libc::c_int,
+    source_name: &OsStr,
+    to_dirfd: libc::c_int,
+    destination_name: &OsStr,
+) -> io::Result<()> {
+    let from = c_os_str(source_name)?;
+    let to = c_os_str(destination_name)?;
     // Raw syscall rather than the `renameat2` wrapper, which needs glibc 2.28+.
-    // SAFETY: both pointers are valid NUL-terminated strings that outlive the call.
+    // SAFETY: both descriptors are valid open directories and both pointers are valid
+    // NUL-terminated strings that outlive the call.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
-            libc::AT_FDCWD,
+            from_dirfd,
             from.as_ptr(),
-            libc::AT_FDCWD,
+            to_dirfd,
             to.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
@@ -165,27 +355,56 @@ fn atomic_rename_no_replace(source: &Path, destination: &Path) -> io::Result<()>
     }
     let err = io::Error::last_os_error();
     if no_replace_unsupported(&err) {
-        std::fs::rename(source, destination)
+        plain_rename_fds(from_dirfd, source_name, to_dirfd, destination_name)
     } else {
         Err(err)
     }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn atomic_rename_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
-    let from = c_path(source)?;
-    let to = c_path(destination)?;
-    // SAFETY: both pointers are valid NUL-terminated strings that outlive the call.
-    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+fn atomic_rename_no_replace_fds(
+    from_dirfd: libc::c_int,
+    source_name: &OsStr,
+    to_dirfd: libc::c_int,
+    destination_name: &OsStr,
+) -> io::Result<()> {
+    let from = c_os_str(source_name)?;
+    let to = c_os_str(destination_name)?;
+    // SAFETY: both descriptors are valid open directories and both pointers are valid
+    // NUL-terminated strings that outlive the call.
+    let rc = unsafe {
+        libc::renameatx_np(
+            from_dirfd,
+            from.as_ptr(),
+            to_dirfd,
+            to.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
     if rc == 0 {
         return Ok(());
     }
     let err = io::Error::last_os_error();
     if no_replace_unsupported(&err) {
-        std::fs::rename(source, destination)
+        plain_rename_fds(from_dirfd, source_name, to_dirfd, destination_name)
     } else {
         Err(err)
     }
+}
+
+/// No atomic no-replace rename on this Unix platform: the destination lock keeps the check and
+/// the rename race-free within the server.
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "macos", target_os = "ios"))
+))]
+fn atomic_rename_no_replace_fds(
+    from_dirfd: libc::c_int,
+    source_name: &OsStr,
+    to_dirfd: libc::c_int,
+    destination_name: &OsStr,
+) -> io::Result<()> {
+    plain_rename_fds(from_dirfd, source_name, to_dirfd, destination_name)
 }
 
 #[cfg(windows)]
@@ -217,7 +436,7 @@ fn atomic_rename_no_replace(source: &Path, destination: &Path) -> io::Result<()>
 
 /// No atomic no-replace rename on this platform: the destination lock keeps the check and the
 /// rename race-free within the server.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
+#[cfg(not(any(unix, windows)))]
 fn atomic_rename_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
     std::fs::rename(source, destination)
 }
@@ -225,6 +444,28 @@ fn atomic_rename_no_replace(source: &Path, destination: &Path) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn open_parent(path: &Path) -> (std::fs::File, &OsStr) {
+        let parent = path.parent().expect("parent");
+        let name = path.file_name().expect("file_name");
+        (std::fs::File::open(parent).expect("open parent"), name)
+    }
+
+    #[cfg(unix)]
+    fn rename_without_replacing(source: &Path, destination: &Path) -> io::Result<()> {
+        let (src_dir, src_name) = open_parent(source);
+        let (dst_dir, dst_name) = open_parent(destination);
+        rename_without_replacing_at(&src_dir, src_name, &dst_dir, dst_name, destination)
+    }
+
+    #[cfg(unix)]
+    fn atomic_rename_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let (src_dir, src_name) = open_parent(source);
+        let (dst_dir, dst_name) = open_parent(destination);
+        atomic_rename_no_replace_fds(src_dir.as_raw_fd(), src_name, dst_dir.as_raw_fd(), dst_name)
+    }
 
     #[test]
     fn refuses_existing_destination_and_keeps_both_entries() {
@@ -288,5 +529,35 @@ mod tests {
         std::fs::write(&a, "a").unwrap();
         rename_without_replacing(&a, &a).unwrap();
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "a");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_rename_ignores_parent_swap_for_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("real");
+        let moved_dir = tmp.path().join("moved");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir(&real_dir).unwrap();
+        std::fs::create_dir(&outside_dir).unwrap();
+        std::fs::write(real_dir.join("a.txt"), "inside").unwrap();
+
+        let pinned = std::fs::File::open(&real_dir).unwrap();
+        std::fs::rename(&real_dir, &moved_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, &real_dir).unwrap();
+
+        rename_without_replacing_at(
+            &pinned,
+            OsStr::new("a.txt"),
+            &pinned,
+            OsStr::new("b.txt"),
+            &real_dir.join("b.txt"),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(moved_dir.join("b.txt")).unwrap(),
+            "inside"
+        );
+        assert!(!outside_dir.join("b.txt").exists());
     }
 }

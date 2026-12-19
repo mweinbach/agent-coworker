@@ -623,20 +623,13 @@ impl CodexAppServerClient {
         self.accepted_steers.lock().clear();
         // Also stops the stdin writer task, which drops the child's stdin.
         self.shutdown.cancel();
-        if let Some(mut child) = self.child.lock().await.take() {
-            let pid = child.id();
-            if tokio::time::timeout(CLOSE_EOF_GRACE, child.wait())
-                .await
-                .is_ok()
-            {
-                // The root exited on EOF; still take down anything left in its process group
-                // (sandboxed shells, MCP servers) so no grandchild is orphaned.
-                if let Some(pid) = pid {
-                    kill_process_tree(pid).await;
-                }
-            } else {
-                kill_managed_process_tree(child).await;
-            }
+        if let Some(mut child) = self.child.lock().await.take()
+            && !matches!(
+                tokio::time::timeout(CLOSE_EOF_GRACE, child.wait()).await,
+                Ok(Ok(_))
+            )
+        {
+            kill_managed_process_tree(child).await;
         }
     }
 }
@@ -671,19 +664,6 @@ fn process_tree_kill_command(pid: u32) -> std::process::Command {
     cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
         .creation_flags(CREATE_NO_WINDOW);
     cmd
-}
-
-async fn kill_process_tree(pid: u32) {
-    #[cfg(any(unix, windows))]
-    {
-        let mut cmd = Command::from(process_tree_kill_command(pid));
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let _ = tokio::time::timeout(Duration::from_secs(5), cmd.status()).await;
-    }
-    #[cfg(not(any(unix, windows)))]
-    let _ = pid;
 }
 
 fn kill_process_tree_blocking(pid: u32) {

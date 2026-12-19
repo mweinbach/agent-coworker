@@ -798,12 +798,29 @@ impl rune::Compositor<AppState> for PdfCompositor {
             f.restore_device_callbacks();
         }
 
-        if let Some(rx) = &self.pending
-            && let Ok(built) = rx.try_recv()
-        {
-            self.pending = None;
-            let gpu = make_gpu(f);
-            self.install(gpu, built, f.rt.state.preview_ui.pdf.gpu.as_ref());
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(built) => {
+                    self.pending = None;
+                    let gpu = make_gpu(f);
+                    self.install(gpu, built, f.rt.state.preview_ui.pdf.gpu.as_ref());
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    if self.key == Some(f.device_key()) {
+                        let gpu = make_gpu(f);
+                        self.install(
+                            gpu,
+                            Err(reader_core::Error::new(
+                                reader_core::ErrorKind::Unsupported,
+                                "GPU device unavailable during pipeline build",
+                            )),
+                            f.rt.state.preview_ui.pdf.gpu.as_ref(),
+                        );
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
 
         if self.settle_visible

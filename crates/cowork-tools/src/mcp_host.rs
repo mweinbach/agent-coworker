@@ -32,6 +32,8 @@ const DENY_SAMPLING: &str = "Deny";
 const MAX_SAMPLING_TOKENS: u64 = 16_384;
 /// Characters of the requested conversation shown in the approval prompt.
 const SAMPLING_PREVIEW_CHARS: usize = 1_500;
+/// Maximum characters of the system prompt shown so it cannot push messages out of the preview.
+const SAMPLING_SYSTEM_PREVIEW_CHARS: usize = 400;
 
 /// The MCP call context for a tool call made by `ctx`'s session.
 pub fn session_mcp_context(ctx: &ToolExecutionContext) -> McpCallContext {
@@ -306,16 +308,42 @@ fn sampling_request(server: &str, params: &Value) -> Result<McpSamplingRequest, 
     })
 }
 
+/// Takes at most `max_chars` Unicode scalar values from `s` without scanning the rest of `s`,
+/// returning `(slice, truncated)`.
+fn truncate_preview_chars(s: &str, max_chars: usize) -> (&str, bool) {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => (&s[..byte_idx], true),
+        None => (s, false),
+    }
+}
+
 /// What the user sees before approving a sampling request: who asks, the system prompt, and the
-/// conversation (bounded).
+/// conversation (bounded, with independent budgets so a long system prompt cannot hide messages).
 fn sampling_preview(request: &McpSamplingRequest) -> String {
     let mut preview = format!(
         "The MCP server \"{}\" wants to run a request on your current model (up to {} output tokens).",
         request.server, request.max_tokens
     );
+    let mut system_chars = 0usize;
     if let Some(system) = &request.system_prompt {
-        preview.push_str(&format!("\n\nSystem prompt:\n{system}"));
+        let (snippet, truncated) = truncate_preview_chars(system, SAMPLING_SYSTEM_PREVIEW_CHARS);
+        system_chars = if truncated {
+            SAMPLING_SYSTEM_PREVIEW_CHARS
+        } else {
+            snippet.chars().count()
+        };
+        preview.push_str("\n\nSystem prompt:\n");
+        preview.push_str(snippet);
+        if truncated {
+            preview.push_str(" … [system prompt truncated]");
+        }
     }
+
+    let total_messages = request.messages.len();
+    let mut remaining = SAMPLING_PREVIEW_CHARS.saturating_sub(system_chars);
+    let mut shown_messages = 0usize;
+    let mut messages_truncated = false;
+
     preview.push_str("\n\nConversation:");
     for message in &request.messages {
         let who = if message.assistant {
@@ -323,14 +351,34 @@ fn sampling_preview(request: &McpSamplingRequest) -> String {
         } else {
             "user"
         };
-        preview.push_str(&format!("\n[{who}] {}", message.text));
+        let label = format!("\n[{who}] ");
+        let label_chars = label.chars().count();
+        if remaining <= label_chars {
+            messages_truncated = true;
+            break;
+        }
+        remaining -= label_chars;
+        let (snippet, truncated) = truncate_preview_chars(&message.text, remaining);
+        preview.push_str(&label);
+        preview.push_str(snippet);
+        shown_messages += 1;
+        if truncated {
+            preview.push_str(" …");
+            messages_truncated = true;
+            break;
+        }
+        remaining -= snippet.chars().count();
     }
-    if preview.chars().count() > SAMPLING_PREVIEW_CHARS {
-        preview = preview
-            .chars()
-            .take(SAMPLING_PREVIEW_CHARS)
-            .collect::<String>()
-            + " …";
+
+    if messages_truncated {
+        let noun = if total_messages == 1 {
+            "message"
+        } else {
+            "messages"
+        };
+        preview.push_str(&format!(
+            "\n… [truncated: showing {shown_messages} of {total_messages} {noun}]"
+        ));
     }
     preview
 }
@@ -1536,5 +1584,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kept.to_json_value(), small.to_json_value());
+    }
+
+    #[test]
+    fn sampling_preview_budgets_system_prompt_and_messages_independently() {
+        let req = McpSamplingRequest {
+            server: "demo".to_owned(),
+            system_prompt: Some("é".repeat(5_000)),
+            messages: vec![McpSamplingMessage {
+                assistant: false,
+                text: "Visible user request".to_owned(),
+            }],
+            max_tokens: 256,
+            temperature: None,
+            stop_sequences: Vec::new(),
+        };
+        let preview = sampling_preview(&req);
+        assert!(preview.contains("[system prompt truncated]"), "{preview}");
+        assert!(
+            preview.contains("[user] Visible user request"),
+            "long system prompt must not crowd out messages: {preview}"
+        );
+        assert!(!preview.contains("showing "), "{preview}");
+
+        let many = McpSamplingRequest {
+            server: "demo".to_owned(),
+            system_prompt: None,
+            messages: (0..20)
+                .map(|i| McpSamplingMessage {
+                    assistant: i % 2 == 1,
+                    text: format!("msg-{i}: {}", "x".repeat(500)),
+                })
+                .collect(),
+            max_tokens: 256,
+            temperature: None,
+            stop_sequences: Vec::new(),
+        };
+        let many_preview = sampling_preview(&many);
+        assert!(many_preview.contains("of 20 messages"), "{many_preview}");
+        assert!(
+            many_preview.chars().count() < SAMPLING_PREVIEW_CHARS + 300,
+            "preview should stay bounded: {} chars",
+            many_preview.chars().count()
+        );
     }
 }

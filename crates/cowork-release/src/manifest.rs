@@ -343,6 +343,11 @@ pub fn verify_manifest(params: &VerifyParams<'_>) -> Result<VerifyReport> {
             doc.release.version
         );
     }
+    if let Some(prefix) = &params.expected_url_prefix
+        && !prefix.ends_with('/')
+    {
+        bail!("expected URL prefix {prefix:?} must end with '/'");
+    }
     let public_key = decode_public_key(params.public_key_b64)?;
     for required in params.require_targets {
         if !doc.release.targets.contains_key(required) {
@@ -374,20 +379,36 @@ pub fn verify_manifest(params: &VerifyParams<'_>) -> Result<VerifyReport> {
         verify_signature_strict(&[public_key], &message, signature)
             .map_err(|e| anyhow!("target {key}: {e}"))?;
 
-        if let Some(prefix) = &params.expected_url_prefix
-            && !target.url.starts_with(prefix.as_str())
-        {
-            bail!("target {key} URL {} is not under {prefix}", target.url);
-        }
-        let raw_name = target
-            .url
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .with_context(|| format!("target {key} URL has no file name"))?;
+        let raw_name = if let Some(prefix) = &params.expected_url_prefix {
+            let url = &target.url;
+            let rest = url
+                .strip_prefix(prefix.as_str())
+                .with_context(|| format!("target {key} URL {url} is not under {prefix}"))?;
+            if rest.is_empty() {
+                bail!("target {key} URL has no file name");
+            }
+            if rest.contains(['/', '\\', '?', '#']) {
+                bail!("target {key} URL {url} must name a file directly under {prefix}");
+            }
+            rest
+        } else {
+            let raw_name = target
+                .url
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .with_context(|| format!("target {key} URL has no file name"))?;
+            if raw_name.contains(['\\', '?', '#']) {
+                bail!("target {key} URL {} has an invalid file name", target.url);
+            }
+            raw_name
+        };
         let file_name = decode_path_segment(raw_name)?;
         if !is_safe_file_name(&file_name) {
             bail!("target {key} URL names an unsafe file {file_name:?}");
+        }
+        if params.expected_url_prefix.is_some() && encode_path_segment(&file_name) != raw_name {
+            bail!("target {key} URL {} is not canonically encoded", target.url);
         }
         let path = params.payload_dir.join(&file_name);
         let (size, digest) =
@@ -578,5 +599,68 @@ mod tests {
         let seed = decode_signing_key(&pair.secret_key_base64()).unwrap();
         assert_eq!(public_key_base64(&seed), pair.public_key_base64());
         assert!(decode_signing_key("AAAA").is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_or_escaped_target_urls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = write_payload(tmp.path(), "Cowork 1.4.0.tar.zst", b"payload");
+        t.target_key = "darwin-aarch64".into();
+        let fragments = vec![Fragment {
+            platform_key: "macos-aarch64".into(),
+            version: "1.4.0".into(),
+            targets: vec![t],
+        }];
+        let pair = rune_update::packaging::manifest::generate_keypair().unwrap();
+        let body = build_manifest(&params("v1.4.0"), &fragments, Some(pair.secret_key())).unwrap();
+        let prefix = release_download_prefix(DEFAULT_OWNER, DEFAULT_REPO, "v1.4.0");
+        let encoded = "Cowork%201.4.0.tar.zst";
+
+        let verify_url = |url: &str, expected_prefix: Option<&str>| {
+            let mut doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+            doc["release"]["targets"]["darwin-aarch64"]["url"] =
+                serde_json::Value::String(url.to_owned());
+            let tampered = serde_json::to_string(&doc).unwrap();
+            verify_manifest(&VerifyParams {
+                body: &tampered,
+                public_key_b64: &pair.public_key_base64(),
+                payload_dir: tmp.path(),
+                identity: ReleaseIdentity::default(),
+                expected_version: Some("1.4.0"),
+                expected_url_prefix: expected_prefix.map(str::to_owned),
+                require_targets: &[],
+            })
+        };
+
+        assert!(verify_url(&format!("{prefix}{encoded}"), Some(&prefix)).is_ok());
+        assert!(verify_url(&format!("{prefix}{encoded}"), None).is_ok());
+        let bad_prefix = prefix.trim_end_matches('/');
+        assert!(verify_url(&format!("{prefix}{encoded}"), Some(bad_prefix)).is_err());
+        assert!(verify_url(&format!("{bad_prefix}{encoded}"), Some(bad_prefix)).is_err());
+
+        for bad in [
+            prefix.clone(),
+            format!("{prefix}sub/{encoded}"),
+            format!("{prefix}../v1.4.0/{encoded}"),
+            format!("{prefix}sub\\{encoded}"),
+            format!("{prefix}{encoded}?x=1"),
+            format!("{prefix}{encoded}#frag"),
+            format!("{prefix}?x=/{encoded}"),
+            format!("{prefix}#x/{encoded}"),
+            format!("{prefix}%43owork%201.4.0.tar.zst"),
+            format!("{prefix}Cowork 1.4.0.tar.zst"),
+            format!("{prefix}..%2F{encoded}"),
+            format!("{prefix}..%5C{encoded}"),
+        ] {
+            assert!(verify_url(&bad, Some(&prefix)).is_err(), "{bad}");
+        }
+
+        for bad in [
+            format!("{prefix}{encoded}?x=1"),
+            format!("{prefix}{encoded}#frag"),
+            format!("{prefix}sub\\{encoded}"),
+        ] {
+            assert!(verify_url(&bad, None).is_err(), "{bad}");
+        }
     }
 }

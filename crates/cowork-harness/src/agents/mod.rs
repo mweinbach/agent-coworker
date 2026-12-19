@@ -907,6 +907,9 @@ impl AgentControl {
             Ok(seq) => seq,
             Err(e) => return Err(format!("Failed saving child agent session: {e}")),
         };
+        // Reserve the child thread before registering it in memory or emitting `agentSpawned` so
+        // a direct `turn/start` cannot slip in before the spawned loop begins.
+        let turn_reservation = self.executor.reserve_child_turn(&agent_id)?;
 
         let cancel_token = CancellationToken::new();
         let loop_finished = CancellationToken::new();
@@ -957,7 +960,13 @@ impl AgentControl {
         );
         self.emit_agent_list();
 
-        self.launch_turn_loop(agent_id, req.message, cancel_token, loop_finished, None);
+        self.launch_turn_loop(
+            agent_id,
+            req.message,
+            cancel_token,
+            loop_finished,
+            Some(turn_reservation),
+        );
         Ok(summary)
     }
 
@@ -992,10 +1001,49 @@ impl AgentControl {
             let mut held_reservation = initial_reservation;
             while let Some((prompt, cancel_token)) = next_prompt.take() {
                 // A direct `turn/start` on the child holds the same reservation: a run that
-                // cannot take it is rejected rather than racing that turn.
+                // cannot take it exits cleanly without touching SQLite so it never overwrites the
+                // active turn's transcript, usage, or execution state.
                 let reservation = match held_reservation.take() {
-                    Some(held) => Ok(held),
-                    None => executor.reserve_child_turn(&agent_id),
+                    Some(held) => held,
+                    None => match executor.reserve_child_turn(&agent_id) {
+                        Ok(res) => res,
+                        Err(message) => {
+                            tracing::warn!(
+                                agent_id = %agent_id,
+                                error = %message,
+                                "Skipping child turn because another turn already holds the thread reservation"
+                            );
+                            let updated_summary = {
+                                let mut guard = state.lock();
+                                guard.children.get_mut(&agent_id).map(|entry| {
+                                    entry.cancel_token = None;
+                                    entry.pending_inputs.clear();
+                                    entry.summary.updated_at = Utc::now().to_rfc3339();
+                                    if entry.summary.lifecycle_state != "closed" {
+                                        entry.summary.execution_state =
+                                            if cancel_token.is_cancelled() {
+                                                "completed".to_owned()
+                                            } else {
+                                                "errored".to_owned()
+                                            };
+                                    }
+                                    entry.summary.busy = false;
+                                    entry.summary.clone()
+                                })
+                            };
+                            if let Some(updated_summary) = updated_summary {
+                                (event_sink)(
+                                    "cowork/session/agentStatus",
+                                    json!({
+                                        "type": "agent_status",
+                                        "sessionId": parent_id,
+                                        "agent": updated_summary,
+                                    }),
+                                );
+                            }
+                            break;
+                        }
+                    },
                 };
                 let stored = session_db.get_session_record(&agent_id).ok().flatten();
                 let turn_input = {
@@ -1040,12 +1088,7 @@ impl AgentControl {
                     }
                 };
 
-                let (outcome, reservation) = match reservation {
-                    Ok(reservation) => {
-                        (executor.run_child_turn(turn_input).await, Some(reservation))
-                    }
-                    Err(message) => (Err(ChildTurnError::from(message)), None),
-                };
+                let outcome = executor.run_child_turn(turn_input).await;
                 let was_cancelled = cancel_token.is_cancelled();
 
                 // Update transcript/usage/preview and snapshot the DB mutation, but keep the
@@ -1133,41 +1176,19 @@ impl AgentControl {
                     .persist_session_mutation_reconciled(mutation, keep_server_owned_child_metadata)
                     .await;
 
-                // Check if another input is queued; if so keep the reservation straight into the
-                // next turn. Otherwise release `reservation` BEFORE publishing the terminal state.
-                let continued_summary = {
+                // Keep `reservation` held while checking/popping `pending_inputs` and deciding
+                // whether to stay running or enter a terminal state, so a direct turn cannot claim
+                // the child between releasing the reservation and picking up a queued input. Drop
+                // `reservation` only on exit and AFTER releasing `state.lock()` (its `Drop` may
+                // acquire server locks); `wait()` also requires `loop_finished` to be cancelled,
+                // which `_loop_guard` performs after `reservation` drops.
+                let updated_summary = {
                     let mut guard = state.lock();
-                    if let Some(entry) = guard.children.get_mut(&agent_id) {
+                    guard.children.get_mut(&agent_id).map(|entry| {
                         if let Ok((seq, ref written)) = persist_result {
                             entry.persisted_seq = entry.persisted_seq.max(seq);
                             entry.summary.title = written.title.clone();
                         }
-                        if entry.summary.lifecycle_state != "closed"
-                            && let Some(queued) = entry.pending_inputs.pop_front()
-                        {
-                            let tok = CancellationToken::new();
-                            entry.cancel_token = Some(tok.clone());
-                            entry.summary.execution_state = "running".to_owned();
-                            entry.summary.busy = true;
-                            next_prompt = Some((queued, tok));
-                            Some(entry.summary.clone())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-
-                let updated_summary = if let Some(summary) = continued_summary {
-                    held_reservation = reservation;
-                    Some(summary)
-                } else {
-                    // Release the thread reservation before publishing `"completed"` / `"errored"`,
-                    // so callers woken by `wait()` can immediately start a direct turn.
-                    drop(reservation);
-                    let mut guard = state.lock();
-                    guard.children.get_mut(&agent_id).map(|entry| {
                         if entry.summary.lifecycle_state != "closed"
                             && let Some(queued) = entry.pending_inputs.pop_front()
                         {
@@ -1186,6 +1207,12 @@ impl AgentControl {
                         entry.summary.clone()
                     })
                 };
+
+                if next_prompt.is_some() {
+                    held_reservation = Some(reservation);
+                } else {
+                    drop(reservation);
+                }
 
                 if let Some(updated_summary) = updated_summary {
                     (event_sink)(
@@ -1333,8 +1360,17 @@ impl AgentControl {
             .unwrap_or_else(|| now + Duration::from_secs(MAX_CHILD_WAIT_SECS));
         let mut timed_out = false;
 
+        let is_settled = |c: &ChildRuntimeEntry| {
+            is_terminal_execution_state(&c.summary.execution_state)
+                && c.loop_finished
+                    .as_ref()
+                    .is_none_or(CancellationToken::is_cancelled)
+        };
+
         loop {
             let notified = self.status_bus.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let satisfied = {
                 let guard = self.state.lock();
                 if target_ids.is_empty() {
@@ -1342,11 +1378,7 @@ impl AgentControl {
                 } else {
                     let settled_count = target_ids
                         .iter()
-                        .filter(|id| {
-                            guard.children.get(*id).is_some_and(|c| {
-                                is_terminal_execution_state(&c.summary.execution_state)
-                            })
-                        })
+                        .filter(|id| guard.children.get(*id).is_some_and(is_settled))
                         .count();
                     if wait_mode == "all" {
                         settled_count == target_ids.len()
@@ -1381,7 +1413,7 @@ impl AgentControl {
                     // Same predicate that woke the waiter: `readyAgentIds` means "stopped
                     // running" (completed, errored, or closed), not "succeeded". Failures are
                     // additionally flagged in `erroredAgentIds` (legacy StatusBus parity).
-                    if is_terminal_execution_state(&entry.summary.execution_state) {
+                    if is_settled(entry) {
                         ready_ids.push(id.clone());
                     }
                     if entry.summary.execution_state == "errored" {
@@ -1600,6 +1632,8 @@ impl AgentControl {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.status_bus.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let any_busy = {
                 let mut guard = self.state.lock();
                 let mut busy = guard.reserved_spawns > 0;
@@ -2337,5 +2371,193 @@ mod tests {
             restore_latest_assistant_text(&messages, Some(preview)).as_deref(),
             Some(full.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_reserves_across_queued_turns_and_failed_reserve_preserves_sqlite() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use cowork_config::{LoadConfigOptions, load_config};
+        use cowork_storage::SessionDbOptions;
+
+        struct TrackedGuard(Arc<AtomicBool>);
+        impl Drop for TrackedGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        struct ReserveProbeExecutor {
+            active: Arc<AtomicBool>,
+            fail_reserve: AtomicBool,
+            reserve_calls: AtomicUsize,
+            run_calls: AtomicUsize,
+            release: CancellationToken,
+        }
+
+        #[async_trait]
+        impl ChildTurnExecutor for ReserveProbeExecutor {
+            fn reserve_child_turn(&self, _agent_id: &str) -> Result<ChildTurnReservation, String> {
+                self.reserve_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_reserve.load(Ordering::SeqCst) {
+                    return Err("already running a turn".to_owned());
+                }
+                self.active.store(true, Ordering::SeqCst);
+                Ok(ChildTurnReservation::new(TrackedGuard(Arc::clone(
+                    &self.active,
+                ))))
+            }
+
+            async fn run_child_turn(
+                &self,
+                input: ChildTurnInput,
+            ) -> Result<ChildTurnResult, ChildTurnError> {
+                self.run_calls.fetch_add(1, Ordering::SeqCst);
+                self.release.cancelled().await;
+                let reply = format!("reply:{}", input.prompt);
+                let mut msgs = input.initial_messages;
+                msgs.push(crate::turn_runner::new_user_text_message(input.prompt));
+                msgs.push(assistant_with_texts(&[&reply]));
+                Ok(ChildTurnResult {
+                    messages: msgs,
+                    latest_assistant_text: Some(reply),
+                    usage: TurnUsage::default(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let home = root.join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let cfg = Arc::new(
+            load_config(LoadConfigOptions {
+                cwd: Some(ws),
+                homedir: Some(home.clone()),
+                env: Some(std::collections::HashMap::new()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let db = Arc::new(
+            SessionDb::open(SessionDbOptions {
+                root_dir: home.join(".cowork"),
+                sessions_dir: home.join(".cowork/sessions"),
+                db_path: None,
+                busy_timeout_ms: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let exec = Arc::new(ReserveProbeExecutor {
+            active: Arc::new(AtomicBool::new(false)),
+            fail_reserve: AtomicBool::new(false),
+            reserve_calls: AtomicUsize::new(0),
+            run_calls: AtomicUsize::new(0),
+            release: CancellationToken::new(),
+        });
+        let control = AgentControl::new(
+            AgentControlConfig {
+                parent_session_id: format!("parent-{}", Uuid::new_v4()),
+                parent_depth: 0,
+                agent_config: cfg,
+                session_db: Arc::clone(&db),
+                connected_providers: BTreeSet::new(),
+            },
+            exec.clone(),
+            Arc::new(|_, _| {}),
+        );
+
+        let spawned = control
+            .spawn(
+                AgentSpawnRequest {
+                    message: "first".to_owned(),
+                    ..Default::default()
+                },
+                &[],
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(exec.active.load(Ordering::SeqCst));
+        assert_eq!(exec.reserve_calls.load(Ordering::SeqCst), 1);
+
+        // Queue a follow-up while the first turn runs; the reservation must stay held across both.
+        control
+            .send_input(&spawned.agent_id, "second", false)
+            .await
+            .unwrap();
+        exec.release.cancel();
+
+        let waited = control
+            .wait(
+                std::slice::from_ref(&spawned.agent_id),
+                Some(5_000),
+                Some("all"),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!waited.timed_out);
+        assert!(!exec.active.load(Ordering::SeqCst));
+        assert_eq!(exec.reserve_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.run_calls.load(Ordering::SeqCst), 2);
+
+        // When `reserve_child_turn` fails inside `launch_turn_loop`, SQLite must remain untouched.
+        let before = db.get_session_record(&spawned.agent_id).unwrap().unwrap();
+        assert_eq!(before.execution_state, Some(AgentExecutionState::Completed));
+        exec.fail_reserve.store(true, Ordering::SeqCst);
+
+        let tok = CancellationToken::new();
+        let finished = CancellationToken::new();
+        {
+            let mut guard = control.state.lock();
+            let entry = guard.children.get_mut(&spawned.agent_id).unwrap();
+            entry.cancel_token = Some(tok.clone());
+            entry.loop_finished = Some(finished.clone());
+            entry.summary.execution_state = "running".to_owned();
+            entry.summary.busy = true;
+        }
+        control.launch_turn_loop(
+            spawned.agent_id.clone(),
+            "conflicting".to_owned(),
+            tok,
+            finished,
+            None,
+        );
+
+        let waited_err = control
+            .wait(
+                std::slice::from_ref(&spawned.agent_id),
+                Some(5_000),
+                Some("all"),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!waited_err.timed_out);
+        assert_eq!(waited_err.errored_agent_ids, vec![spawned.agent_id.clone()]);
+        assert_eq!(exec.run_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            control
+                .inspect(&spawned.agent_id)
+                .unwrap()
+                .agent
+                .last_message_preview
+                .as_deref(),
+            Some("reply:second")
+        );
+
+        let after = db.get_session_record(&spawned.agent_id).unwrap().unwrap();
+        assert_eq!(after.last_event_seq, before.last_event_seq);
+        assert_eq!(after.messages, before.messages);
+        assert_eq!(after.execution_state, before.execution_state);
+        assert_eq!(after.cost_tracker, before.cost_tracker);
     }
 }

@@ -348,6 +348,8 @@ impl ShutdownCoordinator {
             return;
         }
         let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_triggered() {
             return;
         }
@@ -403,6 +405,32 @@ impl ShutdownCoordinator {
                     }
                 }
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_coordinator_cancelled_does_not_lose_wakeup() {
+        let already = ShutdownCoordinator::new();
+        already.trigger();
+        tokio::time::timeout(std::time::Duration::from_secs(1), already.cancelled())
+            .await
+            .expect("already-triggered coordinator should resolve immediately");
+
+        for _ in 0..200 {
+            let coord = ShutdownCoordinator::new();
+            let trigger_coord = coord.clone();
+            let handle = tokio::spawn(async move {
+                trigger_coord.trigger();
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), coord.cancelled())
+                .await
+                .expect("cancelled() must not lose a concurrent trigger() wakeup");
+            handle.await.unwrap();
         }
     }
 }

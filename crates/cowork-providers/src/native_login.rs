@@ -97,17 +97,21 @@ impl Client {
         let Some(stdout) = child.stdout.take() else {
             return false;
         };
-        let Some(stderr) = child.stderr.take() else {
+        let Some(mut stderr) = child.stderr.take() else {
             return false;
         };
         let mut output = Vec::new();
         let result = tokio::time::timeout(PROBE_TIMEOUT, async {
-            let mut stdout = stdout.take(64 * 1024);
-            let mut stderr = stderr.take(64 * 1024);
-            let mut sink = tokio::io::sink();
+            let mut stdout_limited = stdout.take(64 * 1024);
+            let read_and_drain_stdout = async {
+                stdout_limited.read_to_end(&mut output).await?;
+                let mut stdout_rest = stdout_limited.into_inner();
+                tokio::io::copy(&mut stdout_rest, &mut tokio::io::sink()).await
+            };
+            let mut stderr_sink = tokio::io::sink();
             let (_, _, status) = tokio::try_join!(
-                stdout.read_to_end(&mut output),
-                tokio::io::copy(&mut stderr, &mut sink),
+                read_and_drain_stdout,
+                tokio::io::copy(&mut stderr, &mut stderr_sink),
                 child.wait()
             )?;
             Ok::<_, std::io::Error>(status.success())
@@ -291,4 +295,25 @@ pub(crate) fn cached(provider: ProviderName, root: &Path, env: &Env) -> bool {
                 .try_lock()
                 .is_ok_and(|v| v.is_some_and(|(at, yes)| yes && at.elapsed() < CACHE_TTL))
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn signed_in_drains_large_stdout_and_stderr_without_deadlocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 4 * 4^8 = 262_144 bytes on both stdout and stderr (well above 64 KiB and OS pipe buffers).
+        let script = "s=aaaa; s=$s$s$s$s; s=$s$s$s$s; s=$s$s$s$s; s=$s$s$s$s; s=$s$s$s$s; s=$s$s$s$s; s=$s$s$s$s; s=$s$s$s$s; printf '%s' \"$s\"; printf '%s' \"$s\" >&2";
+        let client = Client {
+            provider: ProviderName::AntigravityAcp,
+            root: tmp.path().to_path_buf(),
+            profile: None,
+            command: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), script.to_owned()],
+        };
+        let env = HashMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+        assert!(client.signed_in(&env).await);
+    }
 }

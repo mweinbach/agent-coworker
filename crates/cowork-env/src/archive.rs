@@ -355,14 +355,12 @@ fn create_deferred_symlinks(dest_dir: &Path, symlinks: &HashMap<String, String>)
         }
         #[cfg(windows)]
         {
-            let resolved_target = full_path
-                .parent()
-                .unwrap_or(dest_dir)
-                .join(target.replace('/', "\\"));
+            let rel_target = target.replace('/', "\\");
+            let resolved_target = full_path.parent().unwrap_or(dest_dir).join(&rel_target);
             if resolved_target.is_dir() {
-                std::os::windows::fs::symlink_dir(&resolved_target, &full_path)?;
+                std::os::windows::fs::symlink_dir(&rel_target, &full_path)?;
             } else {
-                std::os::windows::fs::symlink_file(&resolved_target, &full_path)?;
+                std::os::windows::fs::symlink_file(&rel_target, &full_path)?;
             }
         }
         // Unconditional: a dangling link to a not-yet-existing external path must still fail.

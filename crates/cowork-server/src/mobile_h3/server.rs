@@ -9,13 +9,14 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use axum::routing::any;
 use cowork_protocol::{JsonRpcLiteError, JsonRpcLiteResponse, error_codes};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use hyper_util::service::TowerToHyperService;
 use parking_lot::{Mutex, RwLock};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
@@ -49,6 +50,8 @@ use crate::startup::{MobileH3ListeningInfo, MobileTrustedDevice, ShutdownCoordin
 const MOBILE_DEVICE_ID_HEADER: &str = "x-cowork-mobile-device-id";
 const MAX_MOBILE_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const PAIRING_SESSION_LIFETIME_MS: i64 = 10 * 60 * 1000;
+const MAX_CONCURRENT_MOBILE_CONNECTIONS: usize = 256;
+const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct StartMobileH3ServerOptions {
@@ -678,6 +681,17 @@ fn open_tunnel_host_hints(
     hints
 }
 
+/// Builds the HTTP/1+HTTP/2 connection builder with a Tokio timer and HTTP/1 header-read timeout
+/// (`hyper` panics if `header_read_timeout` is configured without a timer).
+fn build_mobile_conn_builder(header_read_timeout: Duration) -> AutoConnBuilder<TokioExecutor> {
+    let mut builder = AutoConnBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout);
+    builder
+}
+
 pub async fn start_mobile_h3_server(
     options: StartMobileH3ServerOptions,
 ) -> anyhow::Result<Arc<MobileH3Server>> {
@@ -853,6 +867,7 @@ pub async fn start_mobile_h3_server(
 
     let shutdown = ShutdownCoordinator::new();
     let accept_shutdown = shutdown.clone();
+    let conn_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_MOBILE_CONNECTIONS));
     let accept_task = tokio::spawn(async move {
         loop {
             let accepted = tokio::select! {
@@ -862,10 +877,15 @@ pub async fn start_mobile_h3_server(
             let Ok((tcp_stream, _)) = accepted else {
                 continue;
             };
+            let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+                drop(tcp_stream);
+                continue;
+            };
             let acceptor = tls_acceptor.clone();
             let app = router.clone();
             let conn_shutdown = accept_shutdown.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let Ok(Ok(tls_stream)) =
                     tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp_stream))
                         .await
@@ -874,7 +894,7 @@ pub async fn start_mobile_h3_server(
                 };
                 let io = TokioIo::new(tls_stream);
                 let svc = TowerToHyperService::new(app);
-                let builder = AutoConnBuilder::new(TokioExecutor::new());
+                let builder = build_mobile_conn_builder(HTTP1_HEADER_READ_TIMEOUT);
                 let conn = builder.serve_connection(io, svc);
                 tokio::pin!(conn);
                 tokio::select! {
@@ -965,5 +985,35 @@ mod tests {
             open_tunnel_host_hints("tun_1.opentunnel.xyz", &["127.0.0.1".to_owned()], 50_123),
             vec!["tun_1.opentunnel.xyz"]
         );
+    }
+
+    #[test]
+    fn connection_semaphore_caps_at_max_concurrent_connections() {
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MOBILE_CONNECTIONS));
+        let mut held = Vec::with_capacity(MAX_CONCURRENT_MOBILE_CONNECTIONS);
+        for _ in 0..MAX_CONCURRENT_MOBILE_CONNECTIONS {
+            held.push(Arc::clone(&sem).try_acquire_owned().unwrap());
+        }
+        assert!(Arc::clone(&sem).try_acquire_owned().is_err());
+        held.pop();
+        assert!(Arc::clone(&sem).try_acquire_owned().is_ok());
+    }
+
+    #[tokio::test]
+    async fn mobile_conn_builder_closes_stalled_http1_headers() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut client, server) = tokio::io::duplex(64);
+        client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        let app: Router = Router::new().route("/", any(|| async { "ok" }));
+        let builder = build_mobile_conn_builder(Duration::from_millis(50));
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            builder.serve_connection(TokioIo::new(server), TowerToHyperService::new(app)),
+        )
+        .await
+        .expect("header read timeout should close stalled HTTP/1 connection");
+        assert!(res.is_err());
+        drop(client);
     }
 }

@@ -301,6 +301,22 @@ impl WorkflowJournal {
         let path_cloned = path.clone();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             ensure_unlinked_cowork_path(&cowork_dir_cloned, &path_cloned)?;
+            match fs::symlink_metadata(&path_cloned) {
+                Ok(meta) if !meta.is_file() => {
+                    return Err(format!(
+                        "refusing to write non-regular workflow journal {}",
+                        path_cloned.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed inspecting workflow journal {}: {e}",
+                        path_cloned.display()
+                    ));
+                }
+            }
             let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)

@@ -201,7 +201,7 @@ pub struct ShellUiState {
     pub active_side_tab: Option<super::side_tabs::SideTab>,
     pub side_tab_add_open: bool,
     pub files_drop_hover: bool,
-    pub open_file_previews: HashMap<String, crate::state::FilePreviewState>,
+    pub open_file_previews: HashMap<(String, String), crate::state::FilePreviewState>,
     pub inline_toast_claims: HashMap<String, usize>,
     pub renaming_file_key: Option<(String, String)>,
     pub renaming_file_edit: TextEdit,

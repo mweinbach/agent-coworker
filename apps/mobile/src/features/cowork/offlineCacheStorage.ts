@@ -211,19 +211,26 @@ export async function clearUnpairedThreadCache(): Promise<void> {
 
 export async function clearLegacyOfflineCache(forgottenDesktopId?: string): Promise<void> {
   const SecureStore = await getSecureStore();
-  await Promise.all([
-    ...[
-      ...OFFLINE_WORKSPACE_CACHE_KEYS.map((key) => `cowork.cache.${key}`),
-      LEGACY_RECOVERY_KEY,
-    ].map((key) => enqueueWrite(key, () => SecureStore.deleteItemAsync(key))),
-    enqueueWrite(DRAFT_RECOVERY_OWNER_KEY, async () => {
-      const raw = await SecureStore.getItemAsync(DRAFT_RECOVERY_OWNER_KEY);
-      const owner: unknown = raw === null ? null : JSON.parse(raw);
-      if (forgottenDesktopId !== undefined && owner !== forgottenDesktopId) return;
-      if (forgottenDesktopId !== undefined) await clearUnpairedThreadCache();
-      await SecureStore.deleteItemAsync(DRAFT_RECOVERY_OWNER_KEY);
-    }),
-  ]);
+  await enqueueWrite(DRAFT_RECOVERY_OWNER_KEY, async () => {
+    const raw = await SecureStore.getItemAsync(DRAFT_RECOVERY_OWNER_KEY);
+    let owner: unknown = null;
+    if (raw !== null) {
+      try {
+        owner = JSON.parse(raw);
+      } catch {
+        owner = null;
+      }
+    }
+    if (forgottenDesktopId !== undefined && owner !== forgottenDesktopId) return;
+    await Promise.all([
+      ...[
+        ...OFFLINE_WORKSPACE_CACHE_KEYS.map((key) => `cowork.cache.${key}`),
+        LEGACY_RECOVERY_KEY,
+      ].map((key) => enqueueWrite(key, () => SecureStore.deleteItemAsync(key))),
+      ...(forgottenDesktopId !== undefined ? [clearUnpairedThreadCache()] : []),
+    ]);
+    await SecureStore.deleteItemAsync(DRAFT_RECOVERY_OWNER_KEY);
+  });
 }
 
 export async function clearAllOfflineWorkspaceCache(desktopId = scope.desktopId): Promise<void> {

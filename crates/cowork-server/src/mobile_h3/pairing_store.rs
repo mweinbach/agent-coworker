@@ -1,8 +1,10 @@
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use cowork_config::now_iso;
 use cowork_config::{canonicalize_sync, ensure_private_dir_sync, write_text_file_atomic};
+use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode};
 use dashmap::DashMap;
 use data_encoding::BASE64URL_NOPAD;
 use serde::{Deserialize, Serialize};
@@ -11,9 +13,11 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::mobile_h3::cert::resolve_h3_pairing_store_dir;
+use crate::security::constant_time_token_eq;
 use crate::startup::{MobileDevicePermissions, MobileTrustedDevice};
 
 const DEVICES_FILE_NAME: &str = "devices.json";
+const MAX_DEVICES_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,15 +154,68 @@ fn normalize_store_state(raw: &Value) -> H3PairingStoreState {
     }
 }
 
-fn load_store_unlocked(store_root: &Path) -> H3PairingStoreState {
+pub(super) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let file = open_no_follow(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    restore_blocking_mode(&file);
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn load_store_unlocked(store_root: &Path) -> anyhow::Result<H3PairingStoreState> {
     let path = resolve_devices_file(store_root);
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return H3PairingStoreState::default();
+    let raw = match read_regular_file_bounded(&path, MAX_DEVICES_FILE_BYTES) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(H3PairingStoreState::default());
+        }
+        Err(err) => {
+            anyhow::bail!("failed to read pairing store {}: {err}", path.display());
+        }
     };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return H3PairingStoreState::default();
-    };
-    normalize_store_state(&val)
+    let val: Value = serde_json::from_str(&raw).map_err(|err| {
+        anyhow::anyhow!("failed to parse pairing store {}: {err}", path.display())
+    })?;
+    if !val.is_object() {
+        anyhow::bail!(
+            "failed to parse pairing store {}: expected a JSON object",
+            path.display()
+        );
+    }
+    Ok(normalize_store_state(&val))
+}
+
+fn load_store_or_default(store_root: &Path) -> H3PairingStoreState {
+    match load_store_unlocked(store_root) {
+        Ok(state) => state,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to read mobile pairing store; treating as empty for read"
+            );
+            H3PairingStoreState::default()
+        }
+    }
 }
 
 fn persist_store_unlocked(
@@ -176,11 +233,11 @@ fn persist_store_unlocked(
 }
 
 pub async fn load_h3_pairing_store_state(store_root: &Path) -> H3PairingStoreState {
-    load_store_unlocked(store_root)
+    load_store_or_default(store_root)
 }
 
 pub async fn list_h3_trusted_devices(store_root: &Path) -> Vec<H3TrustedDeviceRecord> {
-    load_store_unlocked(store_root).trusted_devices
+    load_store_or_default(store_root).trusted_devices
 }
 
 pub async fn remember_h3_trusted_device(
@@ -196,7 +253,7 @@ pub async fn remember_h3_trusted_device(
     let now = now_iso();
     let fp_full = sha256_base64url(identity_pub);
     let fingerprint = fp_full.chars().take(16).collect::<String>();
-    let state = load_store_unlocked(store_root);
+    let state = load_store_unlocked(store_root)?;
     let existing = state
         .trusted_devices
         .iter()
@@ -273,7 +330,7 @@ pub async fn update_h3_trusted_device_permissions(
     let mutex = lock_for_store(store_root);
     let _guard = mutex.lock().await;
 
-    let mut state = load_store_unlocked(store_root);
+    let mut state = load_store_unlocked(store_root)?;
     let Some(target) = state
         .trusted_devices
         .iter_mut()
@@ -310,9 +367,9 @@ pub async fn find_h3_trusted_device_by_session_token(
     let token = session_token.filter(|s| !s.is_empty())?;
     let expected = parse_expected_device_id(expected_device_id)?;
     let token_hash = sha256_base64url(token);
-    let state = load_store_unlocked(store_root);
+    let state = load_store_or_default(store_root);
     state.trusted_devices.into_iter().find(|d| {
-        d.session_token_hash == token_hash
+        constant_time_token_eq(Some(token_hash.as_str()), &d.session_token_hash)
             && expected.is_none_or(|expected_id| d.device_id == expected_id)
     })
 }
@@ -332,9 +389,9 @@ pub async fn verify_h3_session_token(
     let _guard = mutex.lock().await;
 
     let token_hash = sha256_base64url(token);
-    let mut state = load_store_unlocked(store_root);
+    let mut state = load_store_unlocked(store_root)?;
     let Some(matched) = state.trusted_devices.iter_mut().find(|d| {
-        d.session_token_hash == token_hash
+        constant_time_token_eq(Some(token_hash.as_str()), &d.session_token_hash)
             && expected.is_none_or(|expected_id| d.device_id == expected_id)
     }) else {
         return Ok(None);
@@ -353,7 +410,7 @@ pub async fn forget_h3_trusted_device(store_root: &Path, device_id: &str) -> any
     let mutex = lock_for_store(store_root);
     let _guard = mutex.lock().await;
 
-    let mut state = load_store_unlocked(store_root);
+    let mut state = load_store_unlocked(store_root)?;
     let before = state.trusted_devices.len();
     state
         .trusted_devices
@@ -370,4 +427,162 @@ pub async fn forget_h3_trusted_devices(store_root: &Path) -> anyhow::Result<()> 
     let _guard = mutex.lock().await;
     persist_store_unlocked(store_root, &H3PairingStoreState::default())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_devices_json_starts_empty_and_verifies_tokens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        assert!(
+            load_h3_pairing_store_state(root)
+                .await
+                .trusted_devices
+                .is_empty()
+        );
+        assert!(list_h3_trusted_devices(root).await.is_empty());
+        assert!(
+            find_h3_trusted_device_by_session_token(root, Some("tok-1"), ExpectedDeviceId::Any)
+                .await
+                .is_none()
+        );
+
+        let saved = remember_h3_trusted_device(root, "dev-1", "pub-1", Some("Phone"), "tok-1")
+            .await
+            .unwrap();
+        assert_eq!(saved.device_id, "dev-1");
+        assert!(
+            find_h3_trusted_device_by_session_token(root, Some("tok-1"), ExpectedDeviceId::Any)
+                .await
+                .is_some()
+        );
+        assert!(
+            find_h3_trusted_device_by_session_token(root, Some("tok-2"), ExpectedDeviceId::Any)
+                .await
+                .is_none()
+        );
+        assert!(
+            verify_h3_session_token(root, Some("tok-2"), ExpectedDeviceId::Any)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            verify_h3_session_token(root, Some("tok-1"), ExpectedDeviceId::Header(Some("dev-1")))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_and_non_object_devices_json_are_not_wiped_by_mutations() {
+        for raw in ["{not valid json", "[]", "null", "\"str\""] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let dir = resolve_h3_pairing_store_dir(root);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = resolve_devices_file(root);
+            std::fs::write(&path, raw).unwrap();
+
+            assert!(
+                remember_h3_trusted_device(root, "dev-1", "pub-1", None, "tok-1")
+                    .await
+                    .is_err(),
+                "{raw}"
+            );
+            assert!(
+                update_h3_trusted_device_permissions(root, "dev-1", &Map::new())
+                    .await
+                    .is_err(),
+                "{raw}"
+            );
+            assert!(
+                verify_h3_session_token(root, Some("tok-1"), ExpectedDeviceId::Any)
+                    .await
+                    .is_err(),
+                "{raw}"
+            );
+            assert!(
+                forget_h3_trusted_device(root, "dev-1").await.is_err(),
+                "{raw}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw, "{raw}");
+
+            assert!(
+                load_h3_pairing_store_state(root)
+                    .await
+                    .trusted_devices
+                    .is_empty()
+            );
+            assert!(
+                find_h3_trusted_device_by_session_token(root, Some("tok-1"), ExpectedDeviceId::Any)
+                    .await
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_devices_json_is_rejected_without_wiping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = resolve_h3_pairing_store_dir(root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = resolve_devices_file(root);
+        let oversized = vec![b' '; (MAX_DEVICES_FILE_BYTES as usize) + 1];
+        std::fs::write(&path, &oversized).unwrap();
+
+        assert!(
+            remember_h3_trusted_device(root, "dev-1", "pub-1", None, "tok-1")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            oversized.len() as u64
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_devices_json_is_rejected_without_following() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let target = tmp.path().join("outside.json");
+        let payload = json!({
+            "version": 1,
+            "trustedDevices": [{
+                "deviceId": "dev-1",
+                "identityPub": "pub-1",
+                "fingerprint": "0123456789abcdef",
+                "sessionTokenHash": sha256_base64url("tok-1"),
+                "lastPairedAt": "2026-01-01T00:00:00Z",
+                "lastConnectedAt": null,
+                "permissions": {}
+            }]
+        })
+        .to_string();
+        std::fs::write(&target, &payload).unwrap();
+        let dir = resolve_h3_pairing_store_dir(root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = resolve_devices_file(root);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        assert!(
+            remember_h3_trusted_device(root, "dev-2", "pub-2", None, "tok-2")
+                .await
+                .is_err()
+        );
+        assert!(
+            find_h3_trusted_device_by_session_token(root, Some("tok-1"), ExpectedDeviceId::Any)
+                .await
+                .is_none()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), payload);
+    }
 }

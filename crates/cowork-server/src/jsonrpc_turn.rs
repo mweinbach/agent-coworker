@@ -412,7 +412,7 @@ impl HarnessEventSink for ServerHarnessEventSink {
             && let Some((has_approval, has_ask)) = runtime
                 .interaction_managers
                 .get(&self.thread_id)
-                .map(|im| (im.has_pending_approval(), im.has_pending_ask()))
+                .map(|im| im.pending_flags())
             && let Some(live_session) = self.live_session.upgrade()
         {
             let mut live = live_session.lock();
@@ -1686,10 +1686,13 @@ impl ServerRuntimeState {
                         .interaction_managers
                         .get(&thread_id)
                         .is_some_and(|cur| Arc::ptr_eq(cur.value(), &mgr));
-                if still_active_owner && let Some(live_arc) = self.get_live_thread(&thread_id) {
-                    let mut live = live_arc.lock();
-                    live.has_pending_approval = mgr.has_pending_approval();
-                    live.has_pending_ask = mgr.has_pending_ask();
+                if still_active_owner {
+                    let (has_approval, has_ask) = mgr.pending_flags();
+                    if let Some(live_arc) = self.get_live_thread(&thread_id) {
+                        let mut live = live_arc.lock();
+                        live.has_pending_approval = has_approval;
+                        live.has_pending_ask = has_ask;
+                    }
                 }
                 if val.get("status").and_then(Value::as_str) == Some("already_applied") {
                     self.send_to_connection(
@@ -3821,11 +3824,13 @@ impl ServerRuntimeState {
         }
         let interrupted_in_setup = self.interrupt_turn_setup(&params.thread_id);
         if let Some(ctrl) = self.active_turns.get(&params.thread_id) {
-            ctrl.cancel.interrupt("Turn interrupted by user");
-            ctrl.steer.interrupt_codex_if_bound();
-            ctrl.interactions
-                .cancel_all_pending("Turn interrupted by user");
+            let cancel = ctrl.cancel.clone();
+            let steer = Arc::clone(&ctrl.steer);
+            let interactions = Arc::clone(&ctrl.interactions);
             drop(ctrl);
+            cancel.interrupt("Turn interrupted by user");
+            steer.interrupt_codex_if_bound();
+            interactions.cancel_all_pending("Turn interrupted by user");
             if let Some(live_arc) = self.get_live_thread(&params.thread_id) {
                 let mut live = live_arc.lock();
                 live.provider_state = None;

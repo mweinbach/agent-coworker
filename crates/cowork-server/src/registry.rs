@@ -1364,9 +1364,15 @@ impl ServerRuntimeState {
     pub(crate) fn interrupt_session_for_quiesce(&self, session_id: &str, reason: &str) {
         self.interrupt_turn_setup(session_id);
         if let Some(ctrl) = self.active_turns.get(session_id) {
-            ctrl.cancel.interrupt(reason);
-            ctrl.steer.interrupt_codex_if_bound();
-            ctrl.interactions.cancel_all_pending(reason);
+            // Release the `active_turns` shard read guard before interrupting or cancelling
+            // pending interactions to preserve lock order (matching `handle_turn_steer`).
+            let cancel = ctrl.cancel.clone();
+            let steer = Arc::clone(&ctrl.steer);
+            let interactions = Arc::clone(&ctrl.interactions);
+            drop(ctrl);
+            cancel.interrupt(reason);
+            steer.interrupt_codex_if_bound();
+            interactions.cancel_all_pending(reason);
         }
         if let Some(live_arc) = self.get_live_thread(session_id) {
             let mut live = live_arc.lock();

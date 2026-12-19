@@ -75,13 +75,24 @@ pub(crate) fn resolve_allowed_reveal_roots_with(
 }
 
 fn spawn_detached_os_command(program: &str, args: &[String]) -> Result<()> {
-    Command::new(program)
+    let child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("Failed to launch {program}"))?;
+    #[cfg(unix)]
+    {
+        let mut child = child;
+        let _ = std::thread::Builder::new()
+            .name("cowork-reap".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    let _ = child;
     Ok(())
 }
 
@@ -463,14 +474,19 @@ pub async fn fetch_image_bytes(
         let Some((header, payload)) = rest.split_once(',') else {
             bail!("Malformed data URL");
         };
-        if !header.ends_with(";base64") {
-            bail!("Only base64-encoded image data URLs are supported");
-        }
         let mime = header
-            .strip_suffix(";base64")
+            .split(';')
+            .next()
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        let is_base64 = header
+            .split(';')
+            .skip(1)
+            .any(|p| p.trim().eq_ignore_ascii_case("base64"));
+        if !is_base64 {
+            bail!("Only base64-encoded image data URLs are supported");
+        }
         if !mime.starts_with("image/") || mime == "image/svg+xml" {
             bail!("Blocked unsupported data URL image MIME type");
         }
@@ -756,6 +772,12 @@ mod tests {
         assert_eq!(mime.as_deref(), Some("image/png"));
         assert_eq!(bytes, b"hello");
 
+        let (mime, bytes) = fetch_image_bytes("data:image/png;charset=utf-8;base64,aGVsbG8=", 1024)
+            .await
+            .unwrap();
+        assert_eq!(mime.as_deref(), Some("image/png"));
+        assert_eq!(bytes, b"hello");
+
         let err = fetch_image_bytes("file:///etc/passwd", 1024)
             .await
             .unwrap_err()
@@ -846,6 +868,10 @@ mod tests {
             "http://localhost:7337/a.png",
             "https://user:pass@8.8.8.8/a.png",
             "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+            "data:image/svg+xml;charset=utf-8;base64,PHN2Zz48L3N2Zz4=",
+            "data:IMAGE/SVG+XML ; charset=utf-8 ; base64,PHN2Zz48L3N2Zz4=",
+            "data:image/svg+xml;base64;charset=utf-8,PHN2Zz48L3N2Zz4=",
+            "data:image/png,not-base64",
         ] {
             assert!(
                 fetch_image_bytes(blocked, 1024).await.is_err(),

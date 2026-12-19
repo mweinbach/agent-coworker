@@ -45,6 +45,34 @@ pub fn can_configure_compaction(provider_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn close_dialog(s: &mut AppState) {
+    s.settings_ui.manage_models_provider_id = None;
+    s.settings_ui.manage_models_workspace_id = None;
+    s.settings_ui.manage_models_for = None;
+    s.settings_ui.manage_models_context_menu = None;
+    s.settings_ui.custom_model_id_edit = rune::TextEdit::new("");
+    s.settings_ui.custom_model_name_edit = rune::TextEdit::new("");
+}
+
+fn workspace_matches_pinned(pinned: Option<&str>, active: Option<&str>) -> bool {
+    pinned == active
+}
+
+fn ensure_pinned_target(s: &mut AppState, ws_id: &str, provider_id: &str) -> bool {
+    let pinned_ok = s.settings_ui.manage_models_workspace_id.as_deref() == Some(ws_id)
+        && s.settings_ui.manage_models_provider_id.as_deref() == Some(provider_id);
+    let active_ok = s
+        .resolve_management_workspace_id()
+        .filter(|id| s.is_workspace_ws_connected(id))
+        == Some(ws_id);
+    if pinned_ok && active_ok {
+        true
+    } else {
+        close_dialog(s);
+        false
+    }
+}
+
 /// Builds and pushes the Manage Models modal into `overlays` when open.
 pub fn push_overlay(
     s: &AppState,
@@ -57,6 +85,12 @@ pub fn push_overlay(
     let Some(provider_id) = s.settings_ui.manage_models_provider_id.as_deref() else {
         return;
     };
+    if !workspace_matches_pinned(
+        s.settings_ui.manage_models_workspace_id.as_deref(),
+        active_ws_id,
+    ) {
+        return;
+    }
 
     let summary = catalog.iter().find(|entry| entry.id == provider_id);
     let provider_label = summary
@@ -106,6 +140,9 @@ pub fn push_overlay(
                 .control_size(ControlSize::Small)
                 .disabled(enable_ids.is_empty())
                 .on_press(move |s: &mut AppState| {
+                    if !ensure_pinned_target(s, &ws_en, &prov_en) {
+                        return;
+                    }
                     if !enable_ids.is_empty() {
                         let models = enable_ids.iter().map(|id| (id.clone(), true)).collect();
                         s.dispatch(Action::Settings(SettingsAction::SetModelsEnabled {
@@ -126,6 +163,9 @@ pub fn push_overlay(
                 .control_size(ControlSize::Small)
                 .disabled(disable_ids.is_empty())
                 .on_press(move |s: &mut AppState| {
+                    if !ensure_pinned_target(s, &ws_dis, &prov_dis) {
+                        return;
+                    }
                     if !disable_ids.is_empty() {
                         let models = disable_ids.iter().map(|id| (id.clone(), false)).collect();
                         s.dispatch(Action::Settings(SettingsAction::SetModelsEnabled {
@@ -144,6 +184,9 @@ pub fn push_overlay(
             ghost_button("Reset defaults")
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
+                    if !ensure_pinned_target(s, &ws_reset, &prov_reset) {
+                        return;
+                    }
                     s.settings_ui.manage_models_context_menu = None;
                     s.dispatch(Action::Settings(
                         SettingsAction::ResetProviderModelPreferences {
@@ -157,6 +200,7 @@ pub fn push_overlay(
 
         let refreshing = s.is_provider_catalog_refreshing(ws_id);
         let ws_refresh = ws_id.to_string();
+        let prov_refresh = provider_id.to_string();
         search_bar = search_bar.child(
             secondary_button(if refreshing {
                 "Refreshing…"
@@ -167,6 +211,9 @@ pub fn push_overlay(
             .icon(&icons::REFRESH_CCW)
             .disabled(refreshing)
             .on_press(move |s: &mut AppState| {
+                if !ensure_pinned_target(s, &ws_refresh, &prov_refresh) {
+                    return;
+                }
                 s.settings_ui.manage_models_context_menu = None;
                 s.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
                     workspace_id: ws_refresh.clone(),
@@ -254,6 +301,9 @@ pub fn push_overlay(
             }
             if let Some(ws_id) = ws_toggle {
                 toggle_area = toggle_area.on_press(move |s: &mut AppState| {
+                    if !ensure_pinned_target(s, &ws_id, &prov_toggle) {
+                        return;
+                    }
                     s.dispatch(Action::Settings(SettingsAction::SetModelEnabled {
                         workspace_id: ws_id.clone(),
                         provider: prov_toggle.clone(),
@@ -278,6 +328,9 @@ pub fn push_overlay(
                         .control_size(ControlSize::Small)
                         .label(format!("Remove custom model {}", model.id))
                         .on_press(move |s: &mut AppState| {
+                            if !ensure_pinned_target(s, &ws_del, &prov_del) {
+                                return;
+                            }
                             s.dispatch(Action::Settings(SettingsAction::DeleteCustomModel {
                                 workspace_id: ws_del.clone(),
                                 provider: prov_del.clone(),
@@ -352,9 +405,21 @@ pub fn push_overlay(
         );
 
     if can_add_custom_model(provider_id) {
-        let custom_id = s.settings_ui.custom_model_id_edit.text.trim().to_string();
+        let draft_stale = s
+            .settings_ui
+            .manage_models_for
+            .as_deref()
+            .is_some_and(|for_id| for_id != provider_id);
+        let empty_custom_edit = rune::TextEdit::new("");
+        let custom_edit = if draft_stale {
+            &empty_custom_edit
+        } else {
+            &s.settings_ui.custom_model_id_edit
+        };
+        let custom_id = custom_edit.text.trim().to_string();
         let add_disabled = !can_mutate || custom_id.is_empty();
         let ws_add = active_ws_id.map(str::to_owned);
+        let prov_edit = provider_id.to_string();
         let prov_add = provider_id.to_string();
 
         body = body.child(
@@ -364,11 +429,22 @@ pub fn push_overlay(
                 .flex_wrap()
                 .gap(8.0)
                 .child(
-                    FilledField::new(&s.settings_ui.custom_model_id_edit)
+                    FilledField::new(custom_edit)
                         .label("Custom model ID")
                         .placeholder("Add custom model ID (e.g. gpt-4.1-mini)")
                         .width(300.0)
-                        .on_edit(|s: &mut AppState| &mut s.settings_ui.custom_model_id_edit)
+                        .on_edit(move |s: &mut AppState| {
+                            if s.settings_ui.manage_models_for.as_deref()
+                                != Some(prov_edit.as_str())
+                            {
+                                if s.settings_ui.manage_models_for.is_some() {
+                                    s.settings_ui.custom_model_id_edit = rune::TextEdit::new("");
+                                    s.settings_ui.custom_model_name_edit = rune::TextEdit::new("");
+                                }
+                                s.settings_ui.manage_models_for = Some(prov_edit.clone());
+                            }
+                            &mut s.settings_ui.custom_model_id_edit
+                        })
                         .build(k, t),
                 )
                 .child(
@@ -377,6 +453,19 @@ pub fn push_overlay(
                         .disabled(add_disabled)
                         .on_press(move |s: &mut AppState| {
                             if let Some(ws_id) = &ws_add {
+                                if !ensure_pinned_target(s, ws_id, &prov_add) {
+                                    return;
+                                }
+                                if s.settings_ui
+                                    .manage_models_for
+                                    .as_deref()
+                                    .is_some_and(|for_id| for_id != prov_add.as_str())
+                                {
+                                    s.settings_ui.custom_model_id_edit = rune::TextEdit::new("");
+                                    s.settings_ui.custom_model_name_edit = rune::TextEdit::new("");
+                                    s.settings_ui.manage_models_for = Some(prov_add.clone());
+                                    return;
+                                }
                                 let mid =
                                     s.settings_ui.custom_model_id_edit.text.trim().to_string();
                                 if !mid.is_empty() {
@@ -397,14 +486,10 @@ pub fn push_overlay(
     }
 
     body = body.child(
-        row().w_full().justify_end().child(
-            ghost_button("Done")
-                .on_press(|s: &mut AppState| {
-                    s.settings_ui.manage_models_provider_id = None;
-                    s.settings_ui.manage_models_context_menu = None;
-                })
-                .build(k),
-        ),
+        row()
+            .w_full()
+            .justify_end()
+            .child(ghost_button("Done").on_press(close_dialog).build(k)),
     );
 
     Dialog::new(
@@ -414,10 +499,7 @@ pub fn push_overlay(
     .open(true)
     .width(640.0)
     .fit()
-    .on_close(|s: &mut AppState| {
-        s.settings_ui.manage_models_provider_id = None;
-        s.settings_ui.manage_models_context_menu = None;
-    })
+    .on_close(close_dialog)
     .child(body)
     .build(k, overlays);
 
@@ -442,15 +524,18 @@ pub fn push_overlay(
                 .disabled(!can_mutate)
                 .on_click(move |s: &mut AppState| {
                     close(s);
-                    if current != mode
-                        && let Some(ws_id) = &ws_opt
-                    {
-                        s.dispatch(Action::Settings(SettingsAction::SetModelCompaction {
-                            workspace_id: ws_id.clone(),
-                            provider: prov_opt.clone(),
-                            model: mid_opt.clone(),
-                            compaction: mode,
-                        }));
+                    if let Some(ws_id) = &ws_opt {
+                        if !ensure_pinned_target(s, ws_id, &prov_opt) {
+                            return;
+                        }
+                        if current != mode {
+                            s.dispatch(Action::Settings(SettingsAction::SetModelCompaction {
+                                workspace_id: ws_id.clone(),
+                                provider: prov_opt.clone(),
+                                model: mid_opt.clone(),
+                                compaction: mode,
+                            }));
+                        }
                     }
                 })
                 .build(k, t)
@@ -472,5 +557,61 @@ pub fn push_overlay(
             t,
             overlays,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::WorkspaceRecord;
+    use crate::ws::WsConnectionState;
+
+    #[test]
+    fn workspace_matches_pinned_checks_exact_equality() {
+        assert!(workspace_matches_pinned(Some("ws-1"), Some("ws-1")));
+        assert!(workspace_matches_pinned(None, None));
+        assert!(!workspace_matches_pinned(Some("ws-1"), Some("ws-2")));
+        assert!(!workspace_matches_pinned(Some("ws-1"), None));
+        assert!(!workspace_matches_pinned(None, Some("ws-1")));
+    }
+
+    #[test]
+    fn close_dialog_and_ensure_pinned_target_clear_stale_state() {
+        let mut s = AppState {
+            active_workspace_id: Some("ws-1".into()),
+            ..Default::default()
+        };
+        s.workspaces.push(WorkspaceRecord {
+            id: "ws-1".into(),
+            name: "One".into(),
+            path: "/tmp/one".into(),
+            ..Default::default()
+        });
+        s.workspaces.push(WorkspaceRecord {
+            id: "ws-2".into(),
+            name: "Two".into(),
+            path: "/tmp/two".into(),
+            ..Default::default()
+        });
+        s.workspace_socket_by_id
+            .insert("ws-1".into(), WsConnectionState::Connected);
+        s.settings_ui.manage_models_provider_id = Some("openai".into());
+        s.settings_ui.manage_models_workspace_id = Some("ws-1".into());
+        s.settings_ui.manage_models_for = Some("openai".into());
+        s.settings_ui.custom_model_id_edit = rune::TextEdit::new("gpt-custom");
+        s.settings_ui.custom_model_name_edit = rune::TextEdit::new("Custom");
+
+        assert!(ensure_pinned_target(&mut s, "ws-1", "openai"));
+        assert_eq!(s.settings_ui.custom_model_id_edit.text, "gpt-custom");
+
+        // Switching active workspace rejects the pinned target and clears dialog state.
+        s.active_workspace_id = Some("ws-2".into());
+        assert!(!ensure_pinned_target(&mut s, "ws-1", "openai"));
+        assert_eq!(s.settings_ui.manage_models_provider_id, None);
+        assert_eq!(s.settings_ui.manage_models_workspace_id, None);
+        assert_eq!(s.settings_ui.manage_models_for, None);
+        assert!(s.settings_ui.manage_models_context_menu.is_none());
+        assert!(s.settings_ui.custom_model_id_edit.text.is_empty());
+        assert!(s.settings_ui.custom_model_name_edit.text.is_empty());
     }
 }

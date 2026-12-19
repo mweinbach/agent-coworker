@@ -126,6 +126,14 @@ export default function McpServersScreen() {
     setApiKeyDrafts({});
     setOauthCodeDrafts({});
     setCredentialPending({});
+    draftRevision.current += 1;
+    setEditorVisible(false);
+    setDraftState(emptyDraft());
+    setPreviousName(undefined);
+    setEditingSource(undefined);
+    setLocalError(null);
+    savingRef.current = false;
+    setIsSaving(false);
   }, [scopeKey]);
 
   useEffect(() => {
@@ -135,9 +143,17 @@ export default function McpServersScreen() {
   }, [isConnected, activeWorkspaceCwd, fetchServers]);
 
   const handleDelete = (name: string, source: EditableMcpServerSource) => {
+    const requestScope = scopeRef.current;
     Alert.alert("Delete MCP server?", `Remove "${name}" from this ${source} configuration?`, [
       { text: "Cancel", style: "cancel" },
-      { text: "Delete", style: "destructive", onPress: () => void deleteServer(name, source) },
+      {
+        text: "Delete",
+        style: "destructive",
+        onPress: () => {
+          if (scopeRef.current !== requestScope) return;
+          void deleteServer(name, source);
+        },
+      },
     ]);
   };
 
@@ -162,22 +178,27 @@ export default function McpServersScreen() {
 
   const saveDraft = async () => {
     if (savingRef.current) return;
+    const requestScope = scopeRef.current;
     savingRef.current = true;
     setIsSaving(true);
     setLocalError(null);
     const revision = draftRevision.current;
     try {
       const saved = await upsertServer(toServerConfig(draft), previousName, editingSource);
+      if (scopeRef.current !== requestScope) return;
       if (!saved || revision !== draftRevision.current) return;
       setEditorVisible(false);
       setDraft(emptyDraft());
       setPreviousName(undefined);
       setEditingSource(undefined);
     } catch (error) {
+      if (scopeRef.current !== requestScope) return;
       setLocalError(error instanceof Error ? error.message : "Could not save this integration.");
     } finally {
-      savingRef.current = false;
-      setIsSaving(false);
+      if (scopeRef.current === requestScope) {
+        savingRef.current = false;
+        setIsSaving(false);
+      }
     }
   };
 

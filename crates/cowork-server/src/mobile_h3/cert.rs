@@ -11,11 +11,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
+use crate::mobile_h3::pairing_store::read_regular_file_bounded;
+
 const CERT_COMMON_NAME: &str = "Cowork Mobile Pairing";
 const MOBILE_PAIRING_DIRNAME: &str = "mobile-pairing";
 const TLS_CERT_FILE_NAME: &str = "tls-cert.pem";
 const TLS_KEY_FILE_NAME: &str = "tls-key.pem";
 const LISTENER_CONFIG_FILE_NAME: &str = "listener.json";
+const MAX_PEM_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_LISTENER_CONFIG_BYTES: u64 = 64 * 1024;
 
 pub const CERT_RENEWAL_BUFFER_MS: i64 = 5 * 60 * 1000;
 pub const PERSISTED_CERT_LIFETIME_MS: i64 = 365 * 24 * 60 * 60 * 1000;
@@ -171,8 +175,8 @@ pub fn load_or_create_persisted_quic_certificate(
     if force_rotate {
         clear_persisted_h3_listener_identity(store_root);
     } else if let (Ok(cert_pem), Ok(key_pem)) = (
-        std::fs::read_to_string(&cert_path),
-        std::fs::read_to_string(&key_path),
+        read_regular_file_bounded(&cert_path, MAX_PEM_FILE_BYTES),
+        read_regular_file_bounded(&key_path, MAX_PEM_FILE_BYTES),
     ) && let Ok(existing) = certificate_from_pem(&cert_pem, &key_pem)
         && is_certificate_usable(&existing, now_ms)
     {
@@ -193,7 +197,7 @@ pub fn resolve_persisted_h3_port(store_root: &Path, requested_port: Option<u16>)
         return p;
     }
     let path = resolve_h3_pairing_store_dir(store_root).join(LISTENER_CONFIG_FILE_NAME);
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Ok(raw) = read_regular_file_bounded(&path, MAX_LISTENER_CONFIG_BYTES) else {
         return 0;
     };
     let Ok(cfg) = serde_json::from_str::<H3ListenerConfig>(&raw) else {

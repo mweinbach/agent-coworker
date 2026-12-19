@@ -55,14 +55,14 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
     COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED,
-    COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
-    CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
-    ICoreWebView2, ICoreWebView2_4, ICoreWebView2_11, ICoreWebView2_13,
-    ICoreWebView2CompositionController, ICoreWebView2Controller, ICoreWebView2Controller2,
-    ICoreWebView2ControllerOptions3, ICoreWebView2Environment, ICoreWebView2Environment3,
-    ICoreWebView2Environment5, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
-    ICoreWebView2Settings8,
+    COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, CreateCoreWebView2EnvironmentWithOptions,
+    GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_4, ICoreWebView2_11,
+    ICoreWebView2_13, ICoreWebView2CompositionController, ICoreWebView2Controller,
+    ICoreWebView2Controller2, ICoreWebView2ControllerOptions3, ICoreWebView2Environment,
+    ICoreWebView2Environment3, ICoreWebView2Environment5, ICoreWebView2Environment10,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2Settings3, ICoreWebView2Settings4,
+    ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2Settings8,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BrowserProcessExitedEventHandler,
@@ -134,6 +134,8 @@ const WRAPPER_PATH_PREFIX: &str = "/__cowork-html-wrapper/";
 const WRAPPER_RESPONSE_HEADERS: PCWSTR = w!("Content-Type: text/html; charset=utf-8\r\n\
      Cache-Control: no-store\r\n\
      Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'self' about: data: blob:;\r\n");
+const BLOCKED_RESPONSE_HEADERS: PCWSTR =
+    w!("Content-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n");
 
 struct DCompHost {
     device: IDCompositionDevice,
@@ -221,7 +223,6 @@ struct State {
     pending_grow: Option<PendingGrow>,
     counted_visible: bool,
     last_visible: Option<bool>,
-    resource_filter_origin: String,
     wrapper_url: String,
     wrapper_html: String,
     wrapper_served: bool,
@@ -356,7 +357,6 @@ impl PlatformWebView {
                 pending_grow: None,
                 counted_visible: false,
                 last_visible: None,
-                resource_filter_origin: String::new(),
                 wrapper_url: String::new(),
                 wrapper_html: String::new(),
                 wrapper_served: false,
@@ -1671,7 +1671,14 @@ fn install_webview_handlers(
         }
     }
 
-    // 3. Deliver the single-use same-origin wrapper document without hitting the server.
+    // 3. Deliver the single-use same-origin wrapper document without hitting the server, and
+    // block file://, embedded userinfo, and private/loopback/reserved subresource URLs (excluding
+    // the active iframe render document itself).
+    enum ResourceAction {
+        ServeWrapper(ICoreWebView2Environment, String),
+        Block(ICoreWebView2Environment),
+        Allow,
+    }
     let weak = Rc::downgrade(inner);
     let web_res = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -1679,11 +1686,8 @@ fn install_webview_handlers(
                 return;
             };
             let mut ctx = Default::default();
-            if unsafe { args.ResourceContext(&mut ctx) }.is_err()
-                || ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
-            {
-                return;
-            }
+            let is_doc = unsafe { args.ResourceContext(&mut ctx) }.is_ok()
+                && ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
             let Ok(req) = (unsafe { args.Request() }) else {
                 return;
             };
@@ -1692,36 +1696,82 @@ fn install_webview_handlers(
                 return;
             }
             let uri = take_pwstr(raw_uri);
-            let payload = {
+            let action = {
                 let mut st = view.state.borrow_mut();
-                if st.destroyed || st.wrapper_served || st.wrapper_url != uri {
-                    None
-                } else {
+                if st.destroyed {
+                    ResourceAction::Allow
+                } else if is_doc && !st.wrapper_served && st.wrapper_url == uri {
                     st.wrapper_served = true;
-                    st.env.clone().map(|env| (env, st.wrapper_html.clone()))
+                    match st.env.clone() {
+                        Some(env) => ResourceAction::ServeWrapper(env, st.wrapper_html.clone()),
+                        None => ResourceAction::Allow,
+                    }
+                } else if is_doc
+                    && is_allowed_subframe_url(
+                        &uri,
+                        &st.allowed_frame_origin,
+                        &st.allowed_frame_path,
+                    )
+                {
+                    ResourceAction::Allow
+                } else if is_blocked_subresource_url(&uri) {
+                    match st.env.clone() {
+                        Some(env) => ResourceAction::Block(env),
+                        None => ResourceAction::Allow,
+                    }
+                } else {
+                    ResourceAction::Allow
                 }
             };
-            let Some((env, html)) = payload else {
-                return;
-            };
-            let bytes = html.as_bytes();
-            // SAFETY: `SHCreateMemStream` copies `bytes` into an owned COM `IStream`.
-            let Some(stream) = (unsafe { SHCreateMemStream(Some(bytes)) }) else {
-                return;
-            };
-            // SAFETY: `env` and `stream` are valid COM objects on this UI thread.
-            if let Ok(resp) = unsafe {
-                env.CreateWebResourceResponse(&stream, 200, w!("OK"), WRAPPER_RESPONSE_HEADERS)
-            } {
-                unsafe {
-                    let _ = args.SetResponse(&resp);
+            match action {
+                ResourceAction::ServeWrapper(env, html) => {
+                    let bytes = html.as_bytes();
+                    // SAFETY: `SHCreateMemStream` copies `bytes` into an owned COM `IStream`.
+                    let Some(stream) = (unsafe { SHCreateMemStream(Some(bytes)) }) else {
+                        return;
+                    };
+                    // SAFETY: `env` and `stream` are valid COM objects on this UI thread.
+                    if let Ok(resp) = unsafe {
+                        env.CreateWebResourceResponse(
+                            &stream,
+                            200,
+                            w!("OK"),
+                            WRAPPER_RESPONSE_HEADERS,
+                        )
+                    } {
+                        unsafe {
+                            let _ = args.SetResponse(&resp);
+                        }
+                    }
                 }
+                ResourceAction::Block(env) => {
+                    // SAFETY: `SHCreateMemStream` allocates an empty owned COM `IStream`.
+                    let Some(stream) = (unsafe { SHCreateMemStream(Some(b"".as_slice())) }) else {
+                        return;
+                    };
+                    // SAFETY: `env` and `stream` are valid COM objects on this UI thread.
+                    if let Ok(resp) = unsafe {
+                        env.CreateWebResourceResponse(
+                            &stream,
+                            403,
+                            w!("Forbidden"),
+                            BLOCKED_RESPONSE_HEADERS,
+                        )
+                    } {
+                        unsafe {
+                            let _ = args.SetResponse(&resp);
+                        }
+                    }
+                }
+                ResourceAction::Allow => {}
             }
         }));
         Ok(())
     }));
     unsafe {
         let _ = webview.add_WebResourceRequested(&web_res, &mut token);
+        let _ =
+            webview.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
     }
 
     // 4. Main-frame navigation gate: only allow the pending wrapper URL (or about:blank).
@@ -2067,8 +2117,6 @@ fn load_wrapper(inner: &Rc<Inner>) {
             inner.contain_scroll,
             inner.corner_radius,
         );
-        let old_filter = (st.resource_filter_origin != base_origin)
-            .then(|| std::mem::replace(&mut st.resource_filter_origin, base_origin.clone()));
         st.allowed_frame_origin = frame_origin;
         st.allowed_frame_path = frame_path;
         st.wrapper_url = wrapper_url.clone();
@@ -2083,8 +2131,6 @@ fn load_wrapper(inner: &Rc<Inner>) {
         });
         (
             webview,
-            base_origin,
-            old_filter,
             wrapper_url,
             st.host_hwnd,
             had_pending_grow,
@@ -2092,8 +2138,7 @@ fn load_wrapper(inner: &Rc<Inner>) {
         )
     };
 
-    let (webview, base_origin, old_filter, wrapper_url, host_hwnd, had_pending_grow, reconcile) =
-        prep;
+    let (webview, wrapper_url, host_hwnd, had_pending_grow, reconcile) = prep;
     if (had_pending_grow || reconcile.is_some()) && is_live_hwnd(host_hwnd) {
         unsafe {
             let _ = KillTimer(Some(host_hwnd), TIMER_PENDING_GROW);
@@ -2102,26 +2147,6 @@ fn load_wrapper(inner: &Rc<Inner>) {
     }
     if let Some((controller, bounds)) = reconcile {
         apply_controller_bounds(inner, controller.as_ref(), bounds);
-    }
-    if let Some(prev_origin) = old_filter {
-        if !prev_origin.is_empty() {
-            let old_pat = to_wide(&format!("{prev_origin}{WRAPPER_PATH_PREFIX}*"));
-            // SAFETY: removes the previous origin filter on this UI thread.
-            unsafe {
-                let _ = webview.RemoveWebResourceRequestedFilter(
-                    PCWSTR(old_pat.as_ptr()),
-                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
-                );
-            }
-        }
-        let new_pat = to_wide(&format!("{base_origin}{WRAPPER_PATH_PREFIX}*"));
-        // SAFETY: restricts interception strictly to our synthetic wrapper prefix for documents.
-        unsafe {
-            let _ = webview.AddWebResourceRequestedFilter(
-                PCWSTR(new_pat.as_ptr()),
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
-            );
-        }
     }
 
     let url_wide = to_wide(&wrapper_url);
@@ -3409,8 +3434,94 @@ fn parse_webview2_color(bg: &str) -> COREWEBVIEW2_COLOR {
     }
 }
 
+fn raw_url_has_userinfo(raw: &str, parsed: &url::Url) -> bool {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return true;
+    }
+    if let Some((_, rest)) = raw.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_publicly_routable_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    if v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+    {
+        return false;
+    }
+    let [a, b, c, _] = v4.octets();
+    !(a == 0
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 240)
+}
+
+fn is_publicly_routable_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    // Mirrors `crates/cowork-server/native/html_preview_macos.m`: block reserved 0000::/16 (::,
+    // ::1, IPv4-compatible, IPv4-mapped, IPv4-translated), discard-only 0100::/64, NAT64
+    // 64:ff9b::/32, Teredo/benchmarking/documentation 2001:{0,2,db8}::/32, 6to4 2002::/16,
+    // ULA fc00::/7, link-local fe80::/10, deprecated site-local fec0::/10, and multicast ff00::/8.
+    !(segs[0] == 0
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b)
+        || (segs[0] == 0x2001 && matches!(segs[1], 0x0000 | 0x0002 | 0x0db8))
+        || segs[0] == 0x2002
+        || (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xffc0) == 0xfec0
+        || (segs[0] & 0xff00) == 0xff00)
+}
+
+fn is_allowed_public_host(parsed: &url::Url) -> bool {
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => is_publicly_routable_ipv4(v4),
+        Some(url::Host::Ipv6(v6)) => is_publicly_routable_ipv6(v6),
+        Some(url::Host::Domain(domain)) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            !normalized.is_empty()
+                && normalized != "localhost"
+                && !normalized.ends_with(".localhost")
+                && normalized != "local"
+                && !normalized.ends_with(".local")
+                && normalized != "internal"
+                && !normalized.ends_with(".internal")
+        }
+        None => false,
+    }
+}
+
+fn is_blocked_subresource_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return true;
+    };
+    match parsed.scheme() {
+        "about" | "data" | "blob" => false,
+        "http" | "https" | "ws" | "wss" => {
+            raw_url_has_userinfo(trimmed, &parsed) || !is_allowed_public_host(&parsed)
+        }
+        _ => true,
+    }
+}
+
 fn origin_of_url(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if raw_url_has_userinfo(trimmed, &parsed) {
+        return None;
+    }
     let origin = parsed.origin();
     origin.is_tuple().then(|| origin.ascii_serialization())
 }
@@ -3422,17 +3533,22 @@ fn path_of_url(raw: &str) -> Option<String> {
 }
 
 fn is_http_or_https_str(raw: &str) -> bool {
-    url::Url::parse(raw.trim()).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+    let trimmed = raw.trim();
+    url::Url::parse(trimmed)
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && !raw_url_has_userinfo(trimmed, &u))
 }
 
 fn is_allowed_subframe_url(uri: &str, allowed_origin: &str, allowed_path: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(uri.trim()) else {
+    let trimmed = uri.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
         return false;
     };
     if matches!(parsed.scheme(), "about" | "data" | "blob") {
         return true;
     }
-    !allowed_origin.is_empty()
+    !raw_url_has_userinfo(trimmed, &parsed)
+        && !allowed_origin.is_empty()
+        && !allowed_path.is_empty()
         && parsed.origin().is_tuple()
         && parsed.origin().ascii_serialization() == allowed_origin
         && parsed.path() == allowed_path
@@ -3606,6 +3722,81 @@ mod tests {
             "http://127.0.0.1:7337",
             "/cowork/html-render/abc",
         ));
+        assert!(!is_allowed_subframe_url(
+            "http://x@127.0.0.1:7337/cowork/html-render/abc",
+            "http://127.0.0.1:7337",
+            "/cowork/html-render/abc",
+        ));
+        assert!(!is_allowed_subframe_url(
+            "http://@127.0.0.1:7337/cowork/html-render/abc",
+            "http://127.0.0.1:7337",
+            "/cowork/html-render/abc",
+        ));
+        assert!(origin_of_url("http://x:y@127.0.0.1:7337/").is_none());
+        assert!(!is_http_or_https_str("https://user@example.com/"));
+        assert!(is_http_or_https_str("https://example.com/@user"));
+    }
+
+    #[test]
+    fn blocks_private_reserved_and_userinfo_subresources() {
+        for blocked in [
+            "file:///C:/Windows/win.ini",
+            "https://user:pass@example.com/",
+            "https://@example.com/",
+            "http://localhost:7337/",
+            "http://sub.localhost./",
+            "http://printer.local/",
+            "http://metadata.google.internal/",
+            "http://0.0.0.1/",
+            "http://10.0.0.1/",
+            "http://100.64.0.1/",
+            "http://100.127.255.254/",
+            "http://127.0.0.1:7337/",
+            "http://0x7f000001/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://172.16.0.1/",
+            "http://192.0.0.1/",
+            "http://192.88.99.1/",
+            "http://192.168.1.1/",
+            "http://198.18.0.1/",
+            "http://224.0.0.1/",
+            "http://240.0.0.1/",
+            "http://[::]/",
+            "http://[::1]:7337/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:1.1.1.1]/",
+            "http://[100::1]/",
+            "http://[64:ff9b::1]/",
+            "http://[2001::1]/",
+            "http://[2001:2::1]/",
+            "http://[2001:db8::1]/",
+            "http://[2002::1]/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+            "http://[fec0::1]/",
+            "http://[ff02::1]/",
+            "ws://127.0.0.1:7337/ws",
+            "ftp://example.com/file",
+        ] {
+            assert!(
+                is_blocked_subresource_url(blocked),
+                "should block {blocked}"
+            );
+        }
+        for allowed in [
+            "https://example.com/script.js",
+            "https://example.com/@user/avatar.png",
+            "https://1.1.1.1/",
+            "https://[2606:4700:4700::1111]/",
+            "about:blank",
+            "data:image/png;base64,AA==",
+            "blob:null/123",
+        ] {
+            assert!(
+                !is_blocked_subresource_url(allowed),
+                "should allow {allowed}"
+            );
+        }
     }
 
     #[test]

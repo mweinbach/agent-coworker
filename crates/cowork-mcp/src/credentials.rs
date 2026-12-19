@@ -285,6 +285,82 @@ pub fn credential_key_for_server(server_name: &str) -> String {
     server_name.trim().to_owned()
 }
 
+/// Upper bound on MCP credential store files read into memory (4 MiB).
+const MAX_CREDENTIALS_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Opens and reads `path` without following a final-component symlink (or Windows reparse point),
+/// requiring a regular file no larger than `max_bytes`.
+fn read_credentials_file_raw(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::Read as _;
+    use std::{fs, io};
+
+    let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "expected a regular file");
+    let symlink_err = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "refusing to follow a symbolic link for MCP credential store",
+        )
+    };
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("credential store exceeds {max_bytes}-byte limit"),
+        )
+    };
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        if fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(symlink_err());
+        }
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => return Err(symlink_err()),
+        Err(err) => return Err(err),
+    };
+
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || meta.file_type().is_symlink()
+        {
+            return Err(symlink_err());
+        }
+    }
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    if meta.len() > max_bytes {
+        return Err(too_large());
+    }
+    let mut buf = Vec::new();
+    std::io::Read::take(file, max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(too_large());
+    }
+    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
 /// Reads and decodes a credential store.
 ///
 /// A missing file is an empty store. Any other read failure, or a file that
@@ -292,7 +368,7 @@ pub fn credential_key_for_server(server_name: &str) -> String {
 /// callers which write the store back never clobber credentials they could
 /// not read.
 pub fn try_read_credentials_file(path: &Path) -> Result<McpCredentialsFile, String> {
-    let raw = match crate::read_config_file(path) {
+    let raw = match read_credentials_file_raw(path, MAX_CREDENTIALS_FILE_BYTES) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(McpCredentialsFile::default());
@@ -760,5 +836,33 @@ mod tests {
                 .servers
                 .contains_key("s")
         );
+    }
+
+    #[test]
+    fn read_credentials_file_raw_enforces_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-credentials.json");
+        fs::write(&path, "0123456789abcdef").unwrap();
+
+        assert_eq!(
+            read_credentials_file_raw(&path, 16).unwrap(),
+            "0123456789abcdef"
+        );
+        let err = read_credentials_file_raw(&path, 15).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds 15-byte limit"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_read_credentials_file_refuses_final_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.json");
+        let link = dir.path().join("mcp-credentials.json");
+        fs::write(&target, r#"{"version":1,"servers":{}}"#).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = try_read_credentials_file(&link).unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
     }
 }

@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::read_store_file_to_string;
 use crate::error::{ConfigError, Result};
 use crate::file_lock::{FileLockOptions, file_lock_root_for_cowork_home, with_file_lock};
 use crate::paths::{
@@ -164,7 +164,7 @@ fn parse_custom_model_store_json(raw: &str, file_path: &Path) -> Result<CustomMo
 
 pub fn read_custom_model_store_sync(paths: &AiCoworkerPaths) -> Result<CustomModelStore> {
     let file_path = custom_model_store_path(paths);
-    let raw = match fs::read_to_string(&file_path) {
+    let raw = match read_store_file_to_string(&file_path) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CustomModelStore::empty()),
         Err(source) => {
@@ -187,7 +187,7 @@ pub fn read_custom_model_store_sync(paths: &AiCoworkerPaths) -> Result<CustomMod
 /// unrecognized store versions instead of wiping the existing file.
 fn read_custom_model_store_for_update_sync(paths: &AiCoworkerPaths) -> Result<CustomModelStore> {
     let file_path = custom_model_store_path(paths);
-    let raw = match fs::read_to_string(&file_path) {
+    let raw = match read_store_file_to_string(&file_path) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CustomModelStore::empty()),
         Err(source) => {

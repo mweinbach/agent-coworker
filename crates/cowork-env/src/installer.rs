@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1752,6 +1753,153 @@ fn read_pack_id_from_tar_zst(archive_path: &Path) -> Result<RuntimePackId> {
     )))
 }
 
+const MAX_DOWNLOAD_REDIRECTS: usize = 10;
+
+/// Whether `url` targets a strictly loopback host (`127.0.0.1`, `::1`, or `localhost`).
+fn is_strict_loopback_host(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
+fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || a == 0
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 224
+}
+
+fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_non_public_ipv4(v4);
+    }
+    let seg = ip.segments();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || seg[..6] == [0; 6]
+        || (seg[..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0)
+        || seg[..4] == [0x0100, 0, 0, 0]
+        || (seg[0] & 0xfe00) == 0xfc00
+        || (seg[0] & 0xffc0) == 0xfe80
+        || (seg[0] & 0xffc0) == 0xfec0
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b)
+        || (seg[0] == 0x2001 && seg[1] == 0)
+        || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        || seg[0] == 0x2002
+}
+
+fn is_non_public_redirect_host(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => is_non_public_ipv4(v4),
+        Some(url::Host::Ipv6(v6)) => is_non_public_ipv6(v6),
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            lower.is_empty()
+                || matches!(
+                    lower.as_str(),
+                    "localhost"
+                        | "metadata"
+                        | "metadata.google.internal"
+                        | "metadata.goog"
+                        | "instance-data"
+                        | "broadcasthost"
+                )
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+                || lower.ends_with(".home.arpa")
+        }
+        None => true,
+    }
+}
+
+/// Validates a redirect hop for runtime release downloads. Cross-origin HTTPS redirects (such as
+/// `github.com` -> `objects.githubusercontent.com`) are permitted.
+fn check_download_redirect(
+    previous: &[reqwest::Url],
+    next: &reqwest::Url,
+    allow_network: bool,
+) -> std::result::Result<(), &'static str> {
+    if previous.len() > MAX_DOWNLOAD_REDIRECTS {
+        return Err("too many redirects");
+    }
+    let Some(initial) = previous.first() else {
+        return Err("missing initial URL for redirect");
+    };
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err("refused redirect to non-http(s) URL");
+    }
+    if previous.iter().any(|prev| prev.scheme() == "https") && next.scheme() != "https" {
+        return Err("refused redirect downgrading HTTPS to non-HTTPS");
+    }
+    if !next.username().is_empty() || next.password().is_some() {
+        return Err("refused redirect containing embedded credentials");
+    }
+    if next.host().is_none() {
+        return Err("redirect target missing host");
+    }
+    if !is_strict_loopback_host(initial) && is_non_public_redirect_host(next) {
+        return Err("refused redirect to loopback, private, or link-local host");
+    }
+    if !allow_network && !is_strict_loopback_host(next) {
+        return Err("refused redirect to non-loopback host while network is disabled");
+    }
+    Ok(())
+}
+
+/// Builds a `reqwest::Client` for runtime archive downloads with validated redirects and proxy
+/// bypass when `target_url` is strictly loopback (`127.0.0.1`, `::1`, `localhost`).
+fn build_download_http_client(
+    target_url: &str,
+    connect_timeout: Duration,
+    allow_network: bool,
+) -> Result<reqwest::Client> {
+    let parsed = reqwest::Url::parse(target_url).map_err(|e| {
+        EnvError::Archive(format!("Invalid runtime download URL {target_url}: {e}"))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(EnvError::Archive(format!(
+            "Unsupported runtime download URL scheme: {}",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(EnvError::Archive(
+            "Runtime download URL must not contain embedded credentials".to_owned(),
+        ));
+    }
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        match check_download_redirect(attempt.previous(), attempt.url(), allow_network) {
+            Ok(()) => attempt.follow(),
+            Err(msg) => attempt.error(msg),
+        }
+    });
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .redirect(policy);
+    if is_strict_loopback_host(&parsed) {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| EnvError::Archive(format!("Failed building HTTP client: {e}")))
+}
+
 async fn download_runtime_release_streaming(
     base_url: &str,
     repository: &str,
@@ -1779,11 +1927,8 @@ async fn download_runtime_release_streaming(
         ));
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .map_err(|e| EnvError::Archive(format!("Failed building HTTP client: {e}")))?;
+    // `ensure_cowork_runtime_ready` already gated on `allow_network` before calling here.
+    let client = build_download_http_client(&checksum_url, DOWNLOAD_CONNECT_TIMEOUT, true)?;
 
     let mut checksum_resp =
         tokio::time::timeout(DOWNLOAD_CONNECT_TIMEOUT, client.get(&checksum_url).send())
@@ -2838,4 +2983,135 @@ pub fn build_signed_v2_pack_tar_zst_fixture(
 
     let _ = std::fs::remove_dir_all(&tmp_pack);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(raw: &str) -> reqwest::Url {
+        reqwest::Url::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn strict_loopback_host_matches_only_canonical_loopback() {
+        for raw in [
+            "http://127.0.0.1:8080/a",
+            "https://127.0.0.1/a",
+            "http://[::1]:8080/a",
+            "http://localhost:8080/a",
+            "http://LOCALHOST/a",
+        ] {
+            assert!(is_strict_loopback_host(&url(raw)), "{raw} should match");
+        }
+        for raw in [
+            "http://127.0.0.2:8080/a",
+            "http://sub.localhost:8080/a",
+            "https://github.com/a",
+            "http://169.254.169.254/a",
+        ] {
+            assert!(
+                !is_strict_loopback_host(&url(raw)),
+                "{raw} should not match"
+            );
+        }
+    }
+
+    #[test]
+    fn download_redirect_policy_enforces_hops_schemes_userinfo_and_ssrf() {
+        let gh = url("https://github.com/org/repo/releases/download/v1/rt.zip");
+        let cdn = url("https://objects.githubusercontent.com/bucket/rt.zip");
+        let local = url("http://127.0.0.1:8080/rt.zip");
+        let local_next = url("http://localhost:8081/rt.zip");
+
+        // Cross-origin HTTPS redirect (GitHub -> release CDN) is allowed.
+        assert!(check_download_redirect(std::slice::from_ref(&gh), &cdn, true).is_ok());
+
+        // Up to MAX_DOWNLOAD_REDIRECTS hops allowed; the next hop is rejected.
+        let at_limit: [reqwest::Url; MAX_DOWNLOAD_REDIRECTS] = std::array::from_fn(|_| gh.clone());
+        let over_limit: [reqwest::Url; MAX_DOWNLOAD_REDIRECTS + 1] =
+            std::array::from_fn(|_| gh.clone());
+        assert!(check_download_redirect(&at_limit, &cdn, true).is_ok());
+        assert!(check_download_redirect(&over_limit, &cdn, true).is_err());
+        assert!(check_download_redirect(&[], &cdn, true).is_err());
+
+        // Reject non-http(s), HTTPS downgrade, and embedded credentials.
+        assert!(
+            check_download_redirect(std::slice::from_ref(&gh), &url("file:///etc/passwd"), true)
+                .is_err()
+        );
+        assert!(
+            check_download_redirect(
+                std::slice::from_ref(&gh),
+                &url("http://objects.githubusercontent.com/rt.zip"),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            check_download_redirect(
+                &[local.clone(), gh.clone()],
+                &url("http://127.0.0.1:8080/downgrade"),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            check_download_redirect(
+                std::slice::from_ref(&gh),
+                &url("https://user:pass@objects.githubusercontent.com/rt.zip"),
+                true
+            )
+            .is_err()
+        );
+
+        // Reject loopback/private/link-local/metadata redirects from a non-loopback initial URL.
+        for blocked in [
+            "https://127.0.0.1/secret",
+            "https://127.0.0.2/secret",
+            "https://[::1]/secret",
+            "https://localhost/secret",
+            "https://10.0.0.1/secret",
+            "https://172.16.0.1/secret",
+            "https://192.168.1.1/secret",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[fe80::1]/secret",
+            "https://[fc00::1]/secret",
+            "https://[::ffff:127.0.0.1]/secret",
+            "https://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            assert!(
+                check_download_redirect(std::slice::from_ref(&gh), &url(blocked), true).is_err(),
+                "expected redirect to {blocked} to be rejected"
+            );
+        }
+
+        // With `allow_network == false`, only strictly loopback targets are allowed.
+        assert!(check_download_redirect(std::slice::from_ref(&local), &local_next, false).is_ok());
+        assert!(check_download_redirect(std::slice::from_ref(&local), &cdn, false).is_err());
+        assert!(
+            check_download_redirect(&[local], &url("http://127.0.0.2:8080/rt.zip"), false).is_err()
+        );
+
+        // Client builder rejects non-http(s) and embedded userinfo, accepts valid URLs.
+        assert!(
+            build_download_http_client(
+                "http://127.0.0.1:8080/rt.zip",
+                Duration::from_secs(5),
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            build_download_http_client("file:///etc/passwd", Duration::from_secs(5), true).is_err()
+        );
+        assert!(
+            build_download_http_client(
+                "https://user:pass@github.com/rt.zip",
+                Duration::from_secs(5),
+                true
+            )
+            .is_err()
+        );
+    }
 }

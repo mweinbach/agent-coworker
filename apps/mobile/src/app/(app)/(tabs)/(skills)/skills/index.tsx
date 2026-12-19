@@ -7,6 +7,7 @@ import {
   minimumTouchTarget,
   useAccessibilityAnnouncement,
 } from "@/features/accessibility/mobile-accessibility";
+import { getOfflineCacheScope } from "@/features/cowork/offlineCacheStorage";
 import { useSkillsStore } from "@/features/cowork/skillsStore";
 import { useWorkspaceStore } from "@/features/cowork/workspaceStore";
 import { usePairingStore } from "@/features/pairing/pairingStore";
@@ -35,8 +36,16 @@ export default function SkillsScreen() {
   const checkInstallationUpdate = useSkillsStore((s) => s.checkInstallationUpdate);
   const mutationPending = useSkillsStore((s) => s.mutationPending);
   const isConnected = usePairingStore((s) => isWorkspaceConnectionReady(s.connectionState));
+  const connectedDesktopId = usePairingStore((s) => s.connectionState.connectedMacDeviceId);
+  const desktopId = connectedDesktopId ?? getOfflineCacheScope().desktopId;
   const activeWorkspaceCwd = useWorkspaceStore((s) => s.activeWorkspaceCwd);
   const workspaceLoading = useWorkspaceStore((s) => s.loading);
+  const scopeKey = JSON.stringify([desktopId ?? "", activeWorkspaceCwd ?? ""]);
+  const scopeRef = useRef({ key: scopeKey, version: 0 });
+  if (scopeRef.current.key !== scopeKey) {
+    scopeRef.current = { key: scopeKey, version: scopeRef.current.version + 1 };
+  }
+  const previousScopeKeyRef = useRef(scopeKey);
   const [sourceInput, setSourceInput] = useState("");
   // Paired devices may only add workspace skills; user (global) skills load into every
   // workspace, so the server refuses them from a phone (`userSkillConfigReadOnly`).
@@ -46,6 +55,16 @@ export default function SkillsScreen() {
   useAccessibilityAnnouncement(error);
 
   useEffect(() => {
+    if (previousScopeKeyRef.current === scopeKey) {
+      return;
+    }
+    previousScopeKeyRef.current = scopeKey;
+    installInFlight.current = false;
+    setSourceInput("");
+    setInstallFailed(false);
+  }, [scopeKey]);
+
+  useEffect(() => {
     if (isConnected && activeWorkspaceCwd) {
       void fetchSkills();
     }
@@ -53,17 +72,21 @@ export default function SkillsScreen() {
 
   const submitInstallation = async () => {
     if (!sourceInput.trim() || installInFlight.current) return;
+    const requestScope = scopeRef.current;
     installInFlight.current = true;
     setInstallFailed(false);
     const submittedSource = sourceInput;
     try {
       const installed = await installSkill(submittedSource.trim(), targetScope);
+      if (scopeRef.current !== requestScope) return;
       setInstallFailed(!installed);
       if (installed) {
         setSourceInput((current) => (current === submittedSource ? "" : current));
       }
     } finally {
-      installInFlight.current = false;
+      if (scopeRef.current === requestScope) {
+        installInFlight.current = false;
+      }
     }
   };
 

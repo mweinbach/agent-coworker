@@ -275,10 +275,13 @@ export class SecureTransportClient {
 
   async recoverForegroundSession(): Promise<SecureTransportSnapshot> {
     await this.loadTrustedState();
-    if (!this.activeSession || this.connectionStatus === "error") {
+    if (
+      !this.activeSession ||
+      this.connectionStatus === "error" ||
+      this.connectionStatus === "pairing"
+    ) {
       return this.snapshot();
     }
-    this.operationGeneration += 1;
     this.clearReconnectTimer();
     this.lastError = null;
     this.setConnectionStatus("reconnecting");

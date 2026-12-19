@@ -1312,6 +1312,10 @@ fn expanded_provider_body(
                                     .icon(&icons::SLIDERS_HORIZONTAL)
                                     .control_size(ControlSize::Small)
                                     .on_press(move |s: &mut AppState| {
+                                        s.settings_ui.manage_models_workspace_id = s
+                                            .resolve_management_workspace_id()
+                                            .filter(|id| s.is_workspace_ws_connected(id))
+                                            .map(str::to_owned);
                                         s.settings_ui.manage_models_provider_id =
                                             Some(pid_manage.clone());
                                         s.settings_ui.manage_models_context_menu = None;

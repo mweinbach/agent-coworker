@@ -1506,6 +1506,11 @@ fn build_effort_drag_bar(
     provider_id: String,
     disabled: bool,
 ) -> El {
+    let track_w = if track_w.is_finite() {
+        track_w.max(4.0)
+    } else {
+        4.0
+    };
     let motion = s.motion_tokens();
     let effort_vals: Vec<ReasoningEffortValue> = raw_efforts
         .iter()
@@ -4137,5 +4142,35 @@ mod tests {
             effort_rect[1] + effort_rect[3],
             card_rect[1]
         );
+    }
+
+    #[test]
+    fn effort_drag_bar_clamps_narrow_and_non_finite_track_widths() {
+        let s = AppState::default();
+        let (k, t) = crate::theme::build_kit(false, false, false);
+        for track_w in [
+            -100.0,
+            -1.0,
+            0.0,
+            3.9,
+            4.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let _ = build_effort_drag_bar(
+                &s,
+                &k,
+                &t,
+                "narrow-effort",
+                track_w,
+                &["low", "medium", "high"],
+                ReasoningEffortValue::Medium,
+                "k".into(),
+                None,
+                "openai".into(),
+                false,
+            );
+        }
     }
 }

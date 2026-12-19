@@ -2983,6 +2983,10 @@ fn manage_models_google_right_click_sets_compaction_and_other_providers_do_not()
     s.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
         SettingsPageId::Models,
     ))));
+    s.settings_ui.manage_models_workspace_id = s
+        .resolve_management_workspace_id()
+        .filter(|id| s.is_workspace_ws_connected(id))
+        .map(str::to_owned);
     s.settings_ui.manage_models_provider_id = Some("google".into());
 
     let mut rt = Runtime::new(s, render, (1100.0, 820.0), rune::Env::new(true, 1.0));
@@ -3068,6 +3072,11 @@ fn manage_models_google_right_click_sets_compaction_and_other_providers_do_not()
     );
 
     // Non-Google provider rows do not open a compaction menu on right-click.
+    rt.state.settings_ui.manage_models_workspace_id = rt
+        .state
+        .resolve_management_workspace_id()
+        .filter(|id| rt.state.is_workspace_ws_connected(id))
+        .map(str::to_owned);
     rt.state.settings_ui.manage_models_provider_id = Some("openai".into());
     rt.invalidate();
     rt.settle_all();
@@ -3217,6 +3226,10 @@ fn manage_models_row_click_toggles_anywhere_without_triggering_delete() {
     s.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
         SettingsPageId::Models,
     ))));
+    s.settings_ui.manage_models_workspace_id = s
+        .resolve_management_workspace_id()
+        .filter(|id| s.is_workspace_ws_connected(id))
+        .map(str::to_owned);
     s.settings_ui.manage_models_provider_id = Some("google".into());
 
     let mut rt = Runtime::new(s, render, (1100.0, 820.0), rune::Env::new(true, 1.0));

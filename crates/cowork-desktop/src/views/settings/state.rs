@@ -149,6 +149,7 @@ pub struct SettingsUiState {
     pub provider_logout_confirm_id: Option<String>,
     pub provider_new_dialog_open: bool,
     pub manage_models_provider_id: Option<String>,
+    pub manage_models_workspace_id: Option<String>,
     pub manage_models_for: Option<String>,
     pub manage_models_context_menu: Option<ManageModelContextMenu>,
     pub provider_search_edit: TextEdit,
@@ -240,7 +241,7 @@ pub struct SettingsUiState {
     pub developer_overflow_threshold_synced: Option<(String, String)>,
 
     // Slice 5 draft/confirm state (Behavior, Subagents, Profile & Memory)
-    pub workspace_share_confirm_open: bool,
+    pub workspace_share_confirm_workspace_id: Option<String>,
     pub workspace_remove_confirm_id: Option<String>,
     pub workspace_yolo_confirm: Option<(String, bool)>,
     pub workspace_advanced_open: bool,
@@ -383,6 +384,7 @@ impl Default for SettingsUiState {
             provider_logout_confirm_id: None,
             provider_new_dialog_open: false,
             manage_models_provider_id: None,
+            manage_models_workspace_id: None,
             manage_models_for: None,
             manage_models_context_menu: None,
             provider_search_edit: TextEdit::new(""),
@@ -462,7 +464,7 @@ impl Default for SettingsUiState {
             selected_plugin_id: None,
             selected_skill_id: None,
             developer_overflow_threshold_synced: None,
-            workspace_share_confirm_open: false,
+            workspace_share_confirm_workspace_id: None,
             workspace_remove_confirm_id: None,
             workspace_yolo_confirm: None,
             workspace_advanced_open: false,

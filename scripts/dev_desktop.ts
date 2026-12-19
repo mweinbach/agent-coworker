@@ -1219,22 +1219,25 @@ async function run(): Promise<number> {
   await handoff.start();
 
   let shuttingDown = false;
+  let cleanupPromise: Promise<void> | null = null;
   let activeDesktopChild: ChildProcess | null = null;
   let activeDesktopBuild: AsyncBuildHandle | null = null;
   let activeServerBuild: AsyncBuildHandle | null = null;
   let serverRebuildQueued = false;
   let sidecarPath: string | null = explicitSidecar ?? null;
 
-  const cleanup = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    await Promise.allSettled([
-      activeDesktopBuild?.cancel(),
-      activeServerBuild?.cancel(),
-      stopChildGracefully(activeDesktopChild),
-    ]);
-    handoff.close();
-    fs.rmSync(sessionDir, { recursive: true, force: true });
+  const cleanup = (): Promise<void> => {
+    cleanupPromise ??= (async () => {
+      shuttingDown = true;
+      await Promise.allSettled([
+        activeDesktopBuild?.cancel(),
+        activeServerBuild?.cancel(),
+        stopChildGracefully(activeDesktopChild),
+      ]);
+      handoff.close();
+      fs.rmSync(sessionDir, { recursive: true, force: true });
+    })();
+    return cleanupPromise;
   };
 
   const onSignal = (sig: NodeJS.Signals) => {

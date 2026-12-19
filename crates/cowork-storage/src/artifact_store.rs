@@ -23,6 +23,8 @@ use crate::safe_open::{open_no_follow, restore_blocking_mode};
 
 #[cfg(unix)]
 const PRIVATE_FILE_MODE: u32 = 0o600;
+/// Maximum raw byte size accepted when capturing an artifact file into memory (64 MiB).
+const MAX_ARTIFACT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredArtifactBlob {
@@ -180,7 +182,7 @@ impl ArtifactVersionStore {
     }
 
     pub fn capture_file_sync(&self, file_path: &Path) -> Result<StoredArtifactBlob> {
-        let bytes = fs::read(file_path)?;
+        let bytes = read_bounded_artifact_file(file_path, MAX_ARTIFACT_FILE_BYTES)?;
         self.put_bytes_sync(&bytes)
     }
 
@@ -360,6 +362,50 @@ impl ArtifactVersionStore {
     }
 }
 
+fn read_bounded_artifact_file(file_path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(file_path)?;
+    if meta.file_type().is_symlink() {
+        return Err(StorageError::Task(format!(
+            "Artifact cannot be a symbolic link: {}",
+            file_path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(StorageError::Task(format!(
+            "Artifact is not a file: {}",
+            file_path.display()
+        )));
+    }
+    let file = open_no_follow(file_path)?;
+    let opened_meta = file.metadata()?;
+    if opened_meta.file_type().is_symlink() || !opened_meta.is_file() {
+        return Err(StorageError::Task(format!(
+            "Artifact is not a regular file: {}",
+            file_path.display()
+        )));
+    }
+    if opened_meta.len() > max_bytes {
+        return Err(StorageError::Task(format!(
+            "Artifact exceeds the {max_bytes}-byte size limit: {}",
+            file_path.display()
+        )));
+    }
+    restore_blocking_mode(&file);
+    let cap = usize::try_from(opened_meta.len())
+        .unwrap_or(0)
+        .min(4 * 1024 * 1024);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(StorageError::Task(format!(
+            "Artifact exceeds the {max_bytes}-byte size limit: {}",
+            file_path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -497,5 +543,43 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["file.txt"]);
+    }
+
+    #[test]
+    fn capture_file_rejects_symlinks_directories_and_oversized_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = test_store(tmp.path());
+
+        let regular = tmp.path().join("ok.txt");
+        fs::write(&regular, b"abc").unwrap();
+        let captured = store.capture_file_sync(&regular).unwrap();
+        assert_eq!(captured.size_bytes, 3);
+        assert_eq!(read_bounded_artifact_file(&regular, 3).unwrap(), b"abc");
+        assert!(read_bounded_artifact_file(&regular, 2).is_err());
+
+        let dir = tmp.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        assert!(store.capture_file_sync(&dir).is_err());
+
+        let oversized = tmp.path().join("huge.bin");
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len(MAX_ARTIFACT_FILE_BYTES + 1)
+            .unwrap();
+        let err = store
+            .capture_file_sync(&oversized)
+            .expect_err("oversized artifact must be rejected");
+        assert!(err.to_string().contains("size limit"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.txt");
+            std::os::unix::fs::symlink(&regular, &link).unwrap();
+            assert!(store.capture_file_sync(&link).is_err());
+
+            let dangling = tmp.path().join("dangling.txt");
+            std::os::unix::fs::symlink(tmp.path().join("missing.txt"), &dangling).unwrap();
+            assert!(store.capture_file_sync(&dangling).is_err());
+        }
     }
 }

@@ -1993,54 +1993,179 @@ pub(crate) async fn read_body_limited(
     Ok(buf)
 }
 
+#[derive(Debug)]
+enum SseStreamError<E> {
+    Transport(E),
+    EventTooLarge(usize),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for SseStreamError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(err) => std::fmt::Display::fmt(err, f),
+            Self::EventTooLarge(limit) => write!(f, "SSE event exceeded {limit}-byte limit"),
+        }
+    }
+}
+
 type BoxedEventStream<E> = Pin<
     Box<
         dyn Stream<
-                Item = Result<eventsource_stream::Event, eventsource_stream::EventStreamError<E>>,
+                Item = Result<
+                    eventsource_stream::Event,
+                    eventsource_stream::EventStreamError<SseStreamError<E>>,
+                >,
             > + Send,
     >,
 >;
 
-/// Decodes a byte stream through a streaming lossy UTF-8 decoder and strips at most one leading
-/// UTF-8 BOM (`\u{feff}`) before handing chunks to `eventsource-stream` (`0.2.3` panics with
-/// `&string[1..]` if the first non-empty string starts with a 3-byte UTF-8 BOM, and stalls after
-/// invalid UTF-8).
+/// Tracks the byte length of the current in-flight SSE event across chunks, resetting whenever a
+/// blank line (`\n\n`, `\r\n\r\n`, `\r\r`, or mixed consecutive EOLs) terminates the event.
+struct SseEventSizeTracker {
+    bytes: usize,
+    at_line_start: bool,
+    pending_cr: bool,
+}
+
+impl SseEventSizeTracker {
+    fn new() -> Self {
+        Self {
+            bytes: 0,
+            at_line_start: true,
+            pending_cr: false,
+        }
+    }
+
+    fn push(&mut self, data: &[u8], max_bytes: usize) -> bool {
+        for &b in data {
+            match b {
+                b'\r' => {
+                    self.bytes = self.bytes.saturating_add(1);
+                    if self.bytes > max_bytes {
+                        return false;
+                    }
+                    if self.at_line_start {
+                        self.bytes = 0;
+                    } else {
+                        self.at_line_start = true;
+                    }
+                    self.pending_cr = true;
+                }
+                b'\n' => {
+                    if self.pending_cr {
+                        self.pending_cr = false;
+                        if self.bytes > 0 {
+                            self.bytes = self.bytes.saturating_add(1);
+                            if self.bytes > max_bytes {
+                                return false;
+                            }
+                        }
+                    } else {
+                        self.bytes = self.bytes.saturating_add(1);
+                        if self.bytes > max_bytes {
+                            return false;
+                        }
+                        if self.at_line_start {
+                            self.bytes = 0;
+                        } else {
+                            self.at_line_start = true;
+                        }
+                    }
+                }
+                _ => {
+                    self.bytes = self.bytes.saturating_add(1);
+                    if self.bytes > max_bytes {
+                        return false;
+                    }
+                    self.pending_cr = false;
+                    self.at_line_start = false;
+                }
+            }
+        }
+        true
+    }
+}
+
+struct SseDecodeState<S> {
+    bytes: Pin<Box<S>>,
+    decoder: LossyUtf8Decoder,
+    tracker: SseEventSizeTracker,
+    max_event_bytes: usize,
+    seen_non_empty: bool,
+    done: bool,
+}
+
+/// Decodes a byte stream through a streaming lossy UTF-8 decoder, strips at most one leading
+/// UTF-8 BOM (`\u{feff}`), and bounds each buffered SSE event/line to [`MAX_HTTP_JSON_BODY_BYTES`]
+/// before handing chunks to `eventsource-stream` (`0.2.3` panics with `&string[1..]` if the first
+/// non-empty string starts with a 3-byte UTF-8 BOM, and stalls after invalid UTF-8).
 fn safe_eventsource_stream<S, B, E>(bytes: S) -> BoxedEventStream<E>
 where
     S: Stream<Item = Result<B, E>> + Send + 'static,
     B: AsRef<[u8]>,
     E: std::fmt::Display + Send + 'static,
 {
-    let decoded = futures_util::stream::unfold(
-        (Box::pin(bytes), LossyUtf8Decoder::default(), false, false),
-        |(mut bytes, mut decoder, mut seen_non_empty, done)| async move {
-            if done {
-                return None;
-            }
-            match bytes.next().await {
-                Some(Ok(chunk)) => {
-                    let mut text = decoder.decode(chunk.as_ref());
-                    if !seen_non_empty && !text.is_empty() {
-                        seen_non_empty = true;
-                        if let Some(stripped) = text.strip_prefix('\u{feff}') {
-                            // Emit a harmless leading empty line so `eventsource-stream` transitions
-                            // out of its initial state even if another BOM immediately follows.
-                            let mut safe = String::with_capacity(stripped.len() + 1);
-                            safe.push('\n');
-                            safe.push_str(stripped);
-                            text = safe;
-                        }
+    safe_eventsource_stream_with_limit(bytes, MAX_HTTP_JSON_BODY_BYTES)
+}
+
+fn safe_eventsource_stream_with_limit<S, B, E>(
+    bytes: S,
+    max_event_bytes: usize,
+) -> BoxedEventStream<E>
+where
+    S: Stream<Item = Result<B, E>> + Send + 'static,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display + Send + 'static,
+{
+    let initial = SseDecodeState {
+        bytes: Box::pin(bytes),
+        decoder: LossyUtf8Decoder::default(),
+        tracker: SseEventSizeTracker::new(),
+        max_event_bytes,
+        seen_non_empty: false,
+        done: false,
+    };
+    let decoded = futures_util::stream::unfold(initial, |mut state| async move {
+        if state.done {
+            return None;
+        }
+        match state.bytes.next().await {
+            Some(Ok(chunk)) => {
+                let mut text = state.decoder.decode(chunk.as_ref());
+                if !state.seen_non_empty && !text.is_empty() {
+                    state.seen_non_empty = true;
+                    if let Some(stripped) = text.strip_prefix('\u{feff}') {
+                        // Emit a harmless leading empty line so `eventsource-stream` transitions
+                        // out of its initial state even if another BOM immediately follows.
+                        let mut safe = String::with_capacity(stripped.len() + 1);
+                        safe.push('\n');
+                        safe.push_str(stripped);
+                        text = safe;
                     }
-                    Some((Ok(text), (bytes, decoder, seen_non_empty, false)))
                 }
-                Some(Err(err)) => Some((Err(err), (bytes, decoder, seen_non_empty, false))),
-                None => {
-                    let tail = decoder.finish();
-                    Some((Ok(tail), (bytes, decoder, seen_non_empty, true)))
+                if !state.tracker.push(text.as_bytes(), state.max_event_bytes) {
+                    state.done = true;
+                    return Some((
+                        Err(SseStreamError::EventTooLarge(state.max_event_bytes)),
+                        state,
+                    ));
                 }
+                Some((Ok(text), state))
             }
-        },
-    );
+            Some(Err(err)) => Some((Err(SseStreamError::Transport(err)), state)),
+            None => {
+                let tail = state.decoder.finish();
+                state.done = true;
+                if !state.tracker.push(tail.as_bytes(), state.max_event_bytes) {
+                    return Some((
+                        Err(SseStreamError::EventTooLarge(state.max_event_bytes)),
+                        state,
+                    ));
+                }
+                Some((Ok(tail), state))
+            }
+        }
+    });
     Box::pin(decoded.eventsource())
 }
 
@@ -2333,6 +2458,59 @@ mod sse_and_body_limit_tests {
         assert_eq!(events[0].id, "7");
         assert_eq!(events[0].event, "endpoint");
         assert_eq!(events[0].data, "/msg");
+    }
+
+    #[tokio::test]
+    async fn safe_eventsource_stream_enforces_max_event_size_across_boundaries() {
+        let run = |chunks: Vec<&'static [u8]>, limit: usize| async move {
+            let bytes = futures_util::stream::iter(chunks.into_iter().map(Ok::<_, Infallible>));
+            safe_eventsource_stream_with_limit(bytes, limit)
+                .collect::<Vec<_>>()
+                .await
+        };
+
+        // Exact limit succeeds; 1 byte over fails.
+        let ok = run(vec![b"data: 01234567\n\n"], 16).await;
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].as_ref().unwrap().data, "01234567");
+
+        let over = run(vec![b"data: 012345678\n\n"], 16).await;
+        assert_eq!(over.len(), 1);
+        assert!(
+            matches!(
+                over[0],
+                Err(eventsource_stream::EventStreamError::Transport(
+                    SseStreamError::EventTooLarge(16)
+                ))
+            ),
+            "expected EventTooLarge, got {:?}",
+            over[0]
+        );
+
+        // Blank-line boundaries (`\n\n`, split `\r\n\r` + `\n`, split `\r` + `\r`) reset the
+        // counter so multiple events exceeding the single-event cap in total succeed.
+        for chunks in [
+            vec![&b"data: 012345\n"[..], &b"\ndata: 6789ab\n\n"[..]],
+            vec![&b"data: 0123\r\n\r"[..], &b"\ndata: 4567\r\n\r\n"[..]],
+            vec![&b"data: 012345\r"[..], &b"\rdata: 6789ab\n\n"[..]],
+        ] {
+            let items = run(chunks, 16).await;
+            assert_eq!(items.len(), 2, "got {items:?}");
+            assert!(items.iter().all(Result::is_ok), "got {items:?}");
+        }
+
+        // A single split CRLF (`\r` then `\n`) is NOT a blank line, so bytes stay accumulated.
+        let single_crlf = run(vec![b"data: 0123\r", b"\ndata: 4567\r\n\r\n"], 16).await;
+        assert_eq!(single_crlf.len(), 1);
+        assert!(
+            single_crlf[0]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("exceeded 16-byte limit"),
+            "got {:?}",
+            single_crlf[0]
+        );
     }
 
     #[tokio::test]

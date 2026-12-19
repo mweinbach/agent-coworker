@@ -16,6 +16,9 @@ const MAX_XML: usize = 8 * 1024 * 1024;
 const MAX_TEXT: usize = 512 * 1024;
 const MAX_MEDIA: usize = 8 * 1024 * 1024;
 const MAX_IMAGES: usize = 20;
+const MAX_ANCHOR_DEPTH: usize = 64;
+const MAX_ANCHORS_PER_PARAGRAPH: usize = 32;
+const MAX_TOTAL_ANCHORS: usize = 256;
 
 fn read_part(archive: &mut Package, name: &str, limit: usize) -> Result<Vec<u8>> {
     let file = archive
@@ -295,6 +298,56 @@ fn append_section(
     false
 }
 
+fn collect_paragraph_anchors(
+    body: Node<'_, '_>,
+    main: &HashMap<String, String>,
+) -> HashMap<String, Vec<String>> {
+    let body_ns = body.tag_name().namespace();
+    let mut anchors: HashMap<String, Vec<String>> = HashMap::new();
+    let mut p_stack: Vec<usize> = Vec::new();
+    let mut next_p_idx: usize = 0;
+    let mut total_anchors: usize = 0;
+    let mut stack: Vec<(Node<'_, '_>, usize, bool)> = vec![(body, 0, false)];
+
+    while let Some((node, depth, entered)) = stack.pop() {
+        let is_para = node.has_tag_name("p") && node.tag_name().namespace() == body_ns;
+        if entered {
+            if is_para {
+                p_stack.pop();
+            }
+            continue;
+        }
+        if total_anchors >= MAX_TOTAL_ANCHORS {
+            break;
+        }
+        if is_para {
+            let idx = next_p_idx;
+            next_p_idx += 1;
+            p_stack.push(idx);
+            stack.push((node, depth, true));
+        }
+        if let Some(&enclosing_idx) = p_stack.last()
+            && let Some(id) = attr(node, "embed")
+            && let Some(target) = main.get(id).filter(|t| t.starts_with("word/media/"))
+        {
+            let list = anchors.entry(format!("w0-{enclosing_idx}")).or_default();
+            if list.len() < MAX_ANCHORS_PER_PARAGRAPH {
+                list.push(target.clone());
+                total_anchors += 1;
+            }
+        }
+        if depth >= MAX_ANCHOR_DEPTH {
+            continue;
+        }
+        let start = stack.len();
+        for child in node.children().filter(Node::is_element) {
+            stack.push((child, depth + 1, false));
+        }
+        stack[start..].reverse();
+    }
+    anchors
+}
+
 pub(crate) fn decode_docx(bytes: Vec<u8>) -> Result<(String, WordImages, bool)> {
     let mut package = ZipArchive::new(Cursor::new(bytes)).context("Invalid Word archive.")?;
     ensure!(package.len() <= 4096, "Too many parts in this archive.");
@@ -324,21 +377,7 @@ pub(crate) fn decode_docx(bytes: Vec<u8>) -> Result<(String, WordImages, bool)> 
     append_section(&mut package, header.as_deref(), &mut content, &mut embedded);
     // IDs follow the source paragraph order used by the Office editing RPC.
     // Keep only keys into the already bounded and decoded preview image cache.
-    let mut anchors = HashMap::new();
-    for (i, p) in body
-        .descendants()
-        .filter(|n| n.has_tag_name("p") && n.tag_name().namespace() == body.tag_name().namespace())
-        .enumerate()
-    {
-        let targets: Vec<_> = p
-            .descendants()
-            .filter_map(|n| attr(n, "embed"))
-            .filter_map(|id| main.get(id).cloned())
-            .collect();
-        if !targets.is_empty() {
-            anchors.insert(format!("w0-{i}"), targets);
-        }
-    }
+    let mut anchors = collect_paragraph_anchors(body, &main);
     embedded.targets = main;
     let truncated = append_blocks(body, &mut content, &mut embedded)
         || append_section(&mut package, footer.as_deref(), &mut content, &mut embedded);
@@ -372,4 +411,90 @@ pub(crate) fn decode_docx(bytes: Vec<u8>) -> Result<(String, WordImages, bool)> 
         }
     }
     Ok((content, WordImages::new(pictures, anchors), truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn media_map() -> HashMap<String, String> {
+        HashMap::from([
+            ("rImg".to_string(), "word/media/pic.png".to_string()),
+            ("rHdr".to_string(), "word/header1.xml".to_string()),
+        ])
+    }
+
+    #[test]
+    fn collect_paragraph_anchors_uses_nearest_paragraph_and_ignores_non_media() {
+        let raw = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+            <w:body>
+                <w:p>
+                    <w:p>
+                        <w:r><w:drawing><w:blip r:embed="rImg"/><w:blip r:embed="rHdr"/></w:drawing></w:r>
+                    </w:p>
+                </w:p>
+                <w:p><w:r><w:blip r:embed="rImg"/></w:r></w:p>
+            </w:body>
+        </w:document>"#;
+        let doc = xml(raw.as_bytes()).unwrap();
+        let body = doc
+            .root_element()
+            .children()
+            .find(|n| n.has_tag_name("body"))
+            .unwrap();
+        let anchors = collect_paragraph_anchors(body, &media_map());
+        assert!(!anchors.contains_key("w0-0"));
+        assert_eq!(
+            anchors.get("w0-1").map(Vec::as_slice),
+            Some(&["word/media/pic.png".to_string()][..])
+        );
+        assert_eq!(
+            anchors.get("w0-2").map(Vec::as_slice),
+            Some(&["word/media/pic.png".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn collect_paragraph_anchors_caps_depth_per_paragraph_and_total() {
+        let main = media_map();
+
+        let depth = MAX_ANCHOR_DEPTH + 10;
+        let mut deep = String::from(
+            r#"<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+        );
+        for _ in 0..depth {
+            deep.push_str("<w:p>");
+        }
+        deep.push_str(r#"<w:blip r:embed="rImg"/>"#);
+        for _ in 0..depth {
+            deep.push_str("</w:p>");
+        }
+        deep.push_str("</w:body>");
+        let deep_doc = xml(deep.as_bytes()).unwrap();
+        assert!(collect_paragraph_anchors(deep_doc.root_element(), &main).is_empty());
+
+        let mut wide = String::from(
+            r#"<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+        );
+        for _ in 0..20 {
+            wide.push_str("<w:p>");
+            for _ in 0..(MAX_ANCHORS_PER_PARAGRAPH + 8) {
+                wide.push_str(r#"<w:blip r:embed="rImg"/>"#);
+            }
+            wide.push_str("</w:p>");
+        }
+        wide.push_str("</w:body>");
+        let wide_doc = xml(wide.as_bytes()).unwrap();
+        let wide_anchors = collect_paragraph_anchors(wide_doc.root_element(), &main);
+        let total: usize = wide_anchors.values().map(Vec::len).sum();
+        assert!(
+            wide_anchors
+                .values()
+                .all(|v| v.len() <= MAX_ANCHORS_PER_PARAGRAPH)
+        );
+        assert_eq!(total, MAX_TOTAL_ANCHORS);
+    }
 }

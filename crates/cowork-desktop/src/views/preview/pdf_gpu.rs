@@ -747,6 +747,7 @@ impl rune::Compositor<AppState> for PdfCompositor {
     fn release_gpu(&mut self) {
         self.eng = None;
         self.key = None;
+        self.pending = None;
         self.losses += 1;
         if self.losses >= 2 {
             tracing::warn!("PDF GPU device lost repeatedly; disabling GPU PDF rendering");
@@ -802,8 +803,10 @@ impl rune::Compositor<AppState> for PdfCompositor {
             match rx.try_recv() {
                 Ok(built) => {
                     self.pending = None;
-                    let gpu = make_gpu(f);
-                    self.install(gpu, built, f.rt.state.preview_ui.pdf.gpu.as_ref());
+                    if self.key == Some(f.device_key()) {
+                        let gpu = make_gpu(f);
+                        self.install(gpu, built, f.rt.state.preview_ui.pdf.gpu.as_ref());
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.pending = None;
@@ -997,5 +1000,24 @@ impl rune::Compositor<AppState> for PdfCompositor {
                 presenter.draw(device, pass, site.format, n);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::Compositor as _;
+
+    use super::*;
+
+    #[test]
+    fn release_gpu_clears_pending_pipeline_build() {
+        let mut comp = PdfCompositor::new();
+        let (_tx, rx) = mpsc::channel();
+        comp.pending = Some(rx);
+        comp.release_gpu();
+        assert!(comp.pending.is_none());
+        assert!(comp.key.is_none());
+        assert!(comp.eng.is_none());
+        assert_eq!(comp.losses, 1);
     }
 }

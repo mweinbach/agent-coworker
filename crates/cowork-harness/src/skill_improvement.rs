@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -32,6 +32,8 @@ use cowork_providers::{
     resolve_provider_connection,
 };
 use cowork_storage::process_alive;
+use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode};
+use cowork_tools::fs_tools::opened_file_real_path;
 use cowork_tools::{
     BuiltinTool, DiscoveredSkill, SkillScope, ToolExecutionContext, WebSearchTool,
     discover_skills_for_config, parse_and_validate_skill_md,
@@ -54,6 +56,10 @@ pub const RUN_HISTORY_LIMIT: usize = 50;
 pub const MAX_SKILL_IMPROVER_FILE_BYTES: usize = 96 * 1024;
 pub const MAX_SKILL_IMPROVER_FILE_LIST_ENTRIES: usize = 250;
 pub const MAX_SKILL_IMPROVER_STEPS: usize = 20;
+const MAX_SKILL_IMPROVER_PROMPT_BYTES: usize = 1024 * 1024;
+const MAX_SKILL_IMPROVEMENT_STATE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SKILL_IMPROVEMENT_SIDECAR_BYTES: usize = 1024 * 1024;
+const MAX_SKILL_IMPROVEMENT_LOCK_BYTES: usize = 64 * 1024;
 
 const EMBEDDED_SKILL_IMPROVER_PROMPT: &str = include_str!("../../../prompts/skill-improver.md");
 
@@ -369,17 +375,20 @@ impl ConfinedSkillDirectoryEditor {
 
     pub fn read_file(&self, rel_path: &str) -> Result<String, String> {
         let target = self.resolve_inside(rel_path)?;
-        let meta = fs::metadata(&target).map_err(|e| format!("Failed stating file: {e}"))?;
-        if !meta.is_file() {
+        let file = open_no_follow(&target).map_err(|e| format!("Failed opening file: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("Failed stating file: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("Path is not a file.".to_owned());
         }
-        if meta.len() as usize > MAX_SKILL_IMPROVER_FILE_BYTES {
-            return Err(format!(
-                "File is too large ({} bytes, max {MAX_SKILL_IMPROVER_FILE_BYTES}).",
-                meta.len()
-            ));
+        let real = opened_file_real_path(&file, &target)
+            .map_err(|e| format!("Failed verifying opened file path: {e}"))?;
+        if real != self.real_root && !is_inside(&self.real_root, &real) {
+            return Err("Path escapes the target skill directory.".to_owned());
         }
-        fs::read_to_string(&target).map_err(|e| format!("Failed reading file: {e}"))
+        read_opened_bounded_utf8(file, &meta, MAX_SKILL_IMPROVER_FILE_BYTES)
+            .map_err(|e| format!("Failed reading file: {e}"))
     }
 
     pub fn write_file(&self, rel_path: &str, content: &str) -> Result<PathBuf, String> {
@@ -390,13 +399,63 @@ impl ConfinedSkillDirectoryEditor {
             ));
         }
         let target = self.resolve_inside(rel_path)?;
-        if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        let existing_meta = match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("Path escapes the target skill directory.".to_owned());
+                }
+                if !meta.is_file() {
+                    return Err("Path is not a file.".to_owned());
+                }
+                Some(meta)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("Failed stating file: {err}")),
+        };
+        let parent = target
+            .parent()
+            .ok_or_else(|| "Path escapes the target skill directory.".to_owned())?;
+        let file_name = target
+            .file_name()
+            .ok_or_else(|| "Path escapes the target skill directory.".to_owned())?;
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating parent dir: {e}"))?;
+        let real_parent =
+            fs::canonicalize(parent).map_err(|e| format!("Failed resolving parent dir: {e}"))?;
+        #[cfg(windows)]
+        let real_parent = real_parent
+            .to_str()
+            .and_then(cowork_config::strip_windows_verbatim_prefix)
+            .map(PathBuf::from)
+            .unwrap_or(real_parent);
+        if real_parent != self.real_root && !is_inside(&self.real_root, &real_parent) {
             return Err("Path escapes the target skill directory.".to_owned());
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Failed creating parent dir: {e}"))?;
+        let real_target = real_parent.join(file_name);
+        match fs::symlink_metadata(&real_target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err("Path escapes the target skill directory.".to_owned());
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err("Path is not a file.".to_owned());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("Failed stating file: {err}")),
         }
-        fs::write(&target, content).map_err(|e| format!("Failed writing file: {e}"))?;
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            existing_meta
+                .as_ref()
+                .map(|m| m.permissions().mode() & 0o777)
+        };
+        #[cfg(not(unix))]
+        let mode = {
+            let _ = existing_meta;
+            None
+        };
+        write_text_file_atomic(&real_target, content, mode)
+            .map_err(|e| format!("Failed writing file: {e}"))?;
         Ok(target)
     }
 
@@ -424,23 +483,52 @@ impl ConfinedSkillDirectoryEditor {
     }
 }
 
+fn read_opened_bounded_utf8(
+    file: fs::File,
+    meta: &fs::Metadata,
+    max_bytes: usize,
+) -> std::io::Result<String> {
+    let limit = max_bytes as u64;
+    if meta.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("File exceeds the {max_bytes}-byte size limit."),
+        ));
+    }
+    restore_blocking_mode(&file);
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(1024 * 1024);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("File exceeds the {max_bytes}-byte size limit."),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn read_bounded_utf8_no_follow_io(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let file = open_no_follow(path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Path is not a regular file.",
+        ));
+    }
+    read_opened_bounded_utf8(file, &meta, max_bytes)
+}
+
 /// Validates that `SKILL.md` parses and keeps its original `name` frontmatter after an improvement run.
 pub fn validate_improved_skill_frontmatter(
     skill_path: &Path,
     expected_name: &str,
 ) -> Result<(), String> {
-    let meta = fs::metadata(skill_path)
-        .map_err(|e| format!("Failed stating SKILL.md after improvement: {e}"))?;
-    if !meta.is_file() {
-        return Err("SKILL.md is not a regular file.".to_owned());
-    }
-    if meta.len() as usize > MAX_SKILL_IMPROVER_FILE_BYTES {
-        return Err(format!(
-            "SKILL.md exceeds {MAX_SKILL_IMPROVER_FILE_BYTES} bytes ({} bytes).",
-            meta.len()
-        ));
-    }
-    let raw = fs::read_to_string(skill_path)
+    let raw = read_bounded_utf8_no_follow_io(skill_path, MAX_SKILL_IMPROVER_FILE_BYTES)
         .map_err(|e| format!("Failed reading SKILL.md after improvement: {e}"))?;
     let dir_path = skill_path
         .parent()
@@ -485,7 +573,7 @@ impl ModelBackedSkillImprover {
 
 fn load_skill_improver_prompt(cfg: &AgentConfig) -> String {
     let prompt_path = cfg.built_in_dir.join("prompts").join("skill-improver.md");
-    let raw = fs::read_to_string(&prompt_path)
+    let raw = read_bounded_utf8_no_follow_io(&prompt_path, MAX_SKILL_IMPROVER_PROMPT_BYTES)
         .unwrap_or_else(|_| EMBEDDED_SKILL_IMPROVER_PROMPT.to_owned());
     raw.replace("\r\n", "\n").trim().to_owned()
 }
@@ -818,38 +906,10 @@ impl SkillImproverRunner for ModelBackedSkillImprover {
         };
 
         let initial_name = {
-            let meta = match fs::metadata(&input.skill_path) {
-                Ok(m) if m.is_file() && (m.len() as usize) <= MAX_SKILL_IMPROVER_FILE_BYTES => m,
-                Ok(m) if !m.is_file() => {
-                    return SkillImproverRunResult {
-                        ok: false,
-                        changed: false,
-                        message: "Skill frontmatter is invalid before improvement.".to_owned(),
-                        error: Some("SKILL.md is not a regular file.".to_owned()),
-                    };
-                }
-                Ok(m) => {
-                    return SkillImproverRunResult {
-                        ok: false,
-                        changed: false,
-                        message: "Skill frontmatter is invalid before improvement.".to_owned(),
-                        error: Some(format!(
-                            "SKILL.md exceeds {MAX_SKILL_IMPROVER_FILE_BYTES} bytes ({} bytes).",
-                            m.len()
-                        )),
-                    };
-                }
-                Err(err) => {
-                    return SkillImproverRunResult {
-                        ok: false,
-                        changed: false,
-                        message: "Skill frontmatter is invalid before improvement.".to_owned(),
-                        error: Some(format!("Failed stating SKILL.md: {err}")),
-                    };
-                }
-            };
-            let _ = meta;
-            let raw = match fs::read_to_string(&input.skill_path) {
+            let raw = match read_bounded_utf8_no_follow_io(
+                &input.skill_path,
+                MAX_SKILL_IMPROVER_FILE_BYTES,
+            ) {
                 Ok(s) => s,
                 Err(err) => {
                     return SkillImproverRunResult {
@@ -1211,18 +1271,22 @@ impl SkillImprovementJobStore {
     }
 
     pub fn read(&self) -> SkillImprovementState {
-        if !self.state_path.exists() {
-            // TS returns an empty state here. A plain read after corruption recovery parks
-            // `state.json` without persisting the rebuilt registry, so rebuild backups from
-            // the sidecars here too; sidecars exist only for live backups (they are removed
-            // together with their record), so a fresh install still reads as empty.
-            return SkillImprovementState {
-                backups: self.read_backup_sidecars(),
-                ..SkillImprovementState::default()
-            };
-        }
-        let Ok(raw) = fs::read_to_string(&self.state_path) else {
-            return self.recover_corrupt_state();
+        let raw = match read_bounded_utf8_no_follow_io(
+            &self.state_path,
+            MAX_SKILL_IMPROVEMENT_STATE_BYTES,
+        ) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // TS returns an empty state here. A plain read after corruption recovery parks
+                // `state.json` without persisting the rebuilt registry, so rebuild backups from
+                // the sidecars here too; sidecars exist only for live backups (they are removed
+                // together with their record), so a fresh install still reads as empty.
+                return SkillImprovementState {
+                    backups: self.read_backup_sidecars(),
+                    ..SkillImprovementState::default()
+                };
+            }
+            Err(_) => return self.recover_corrupt_state(),
         };
         let Ok(mut parsed) = serde_json::from_str::<SkillImprovementState>(&raw) else {
             return self.recover_corrupt_state();
@@ -1235,7 +1299,7 @@ impl SkillImprovementJobStore {
     }
 
     fn recover_corrupt_state(&self) -> SkillImprovementState {
-        if self.state_path.exists() {
+        if fs::symlink_metadata(&self.state_path).is_ok() {
             let corrupt_name =
                 format!("state.corrupt.{}.json", Utc::now().format("%Y%m%dT%H%M%SZ"));
             let _ = fs::rename(&self.state_path, self.root_dir.join(corrupt_name));
@@ -1265,7 +1329,9 @@ impl SkillImprovementJobStore {
             .collect();
         paths.sort();
         for path in paths {
-            let Ok(raw) = fs::read_to_string(&path) else {
+            let Ok(raw) =
+                read_bounded_utf8_no_follow_io(&path, MAX_SKILL_IMPROVEMENT_SIDECAR_BYTES)
+            else {
                 continue;
             };
             let Ok(record) = serde_json::from_str::<SkillImprovementBackupRecord>(&raw) else {
@@ -2546,7 +2612,7 @@ impl SkillImprovementService {
     fn is_process_lock_stale(&self, lock_path: &Path) -> bool {
         let mut started_ms: Option<i64> = None;
         let mut pid: Option<u32> = None;
-        if let Ok(raw) = fs::read_to_string(lock_path)
+        if let Ok(raw) = read_bounded_utf8_no_follow_io(lock_path, MAX_SKILL_IMPROVEMENT_LOCK_BYTES)
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
         {
             started_ms = val
@@ -2579,5 +2645,145 @@ impl SkillImprovementService {
         {
             bcast(evt);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confined_editor_enforces_bounds_atomic_writes_and_no_follow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill_dir = tmp.path().join("demo");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let valid_md = "---\nname: demo\ndescription: Demo skill\n---\nHello.\n";
+        fs::write(skill_dir.join("SKILL.md"), valid_md).unwrap();
+
+        let editor = ConfinedSkillDirectoryEditor::open(&skill_dir).unwrap();
+        assert_eq!(editor.read_file("SKILL.md").unwrap(), valid_md);
+        assert!(editor.read_file(".").is_err());
+        assert!(editor.write_file(".", "nope").is_err());
+
+        let exact = skill_dir.join("exact.txt");
+        fs::write(&exact, "abc").unwrap();
+        assert_eq!(read_bounded_utf8_no_follow_io(&exact, 3).unwrap(), "abc");
+        let err = read_bounded_utf8_no_follow_io(&exact, 2).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let oversized = skill_dir.join("big.txt");
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len((MAX_SKILL_IMPROVER_FILE_BYTES + 1) as u64)
+            .unwrap();
+        assert!(editor.read_file("big.txt").is_err());
+        assert!(validate_improved_skill_frontmatter(&oversized, "demo").is_err());
+        assert!(validate_improved_skill_frontmatter(&skill_dir.join("SKILL.md"), "demo").is_ok());
+
+        let script = skill_dir.join("script.sh");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        let old_ino = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::symlink_metadata(&script).unwrap().ino()
+        };
+        editor
+            .write_file("script.sh", "#!/bin/sh\necho ok\n")
+            .unwrap();
+        assert_eq!(fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho ok\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = fs::symlink_metadata(&script).unwrap();
+            assert_ne!(meta.ino(), old_ino);
+            assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        }
+        assert!(
+            !fs::read_dir(&skill_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.txt");
+            fs::write(&outside, "secret").unwrap();
+            let link_out = skill_dir.join("link-out.txt");
+            std::os::unix::fs::symlink(&outside, &link_out).unwrap();
+            assert!(editor.read_file("link-out.txt").is_err());
+            assert!(editor.write_file("link-out.txt", "clobber").is_err());
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+
+            let link_in = skill_dir.join("link-in.md");
+            std::os::unix::fs::symlink(skill_dir.join("SKILL.md"), &link_in).unwrap();
+            assert!(editor.read_file("link-in.md").is_err());
+            assert!(validate_improved_skill_frontmatter(&link_in, "demo").is_err());
+
+            let missing = tmp.path().join("missing.txt");
+            let dangling = skill_dir.join("dangling.txt");
+            std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+            assert!(editor.write_file("dangling.txt", "clobber").is_err());
+            assert!(!missing.exists());
+
+            // Symlinked skill root directory itself remains readable and writable.
+            let root_link = tmp.path().join("demo-link");
+            std::os::unix::fs::symlink(&skill_dir, &root_link).unwrap();
+            let linked_editor = ConfinedSkillDirectoryEditor::open(&root_link).unwrap();
+            assert_eq!(linked_editor.read_file("SKILL.md").unwrap(), valid_md);
+            let written = linked_editor.write_file("nested/note.md", "hi").unwrap();
+            assert_eq!(written, root_link.join("nested/note.md"));
+            assert_eq!(
+                fs::read_to_string(skill_dir.join("nested/note.md")).unwrap(),
+                "hi"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn job_store_does_not_follow_symlinked_state_or_sidecar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SkillImprovementJobStore::new(tmp.path());
+        let originals = store.root_dir.join("originals");
+        fs::create_dir_all(&originals).unwrap();
+
+        let outside_state = tmp.path().join("outside-state.json");
+        let state_payload = serde_json::json!({
+            "version": 1,
+            "pendingJobs": {},
+            "runHistory": [{
+                "id": "r1",
+                "skillName": "demo",
+                "status": "completed",
+                "startedAt": "2026-01-01T00:00:00.000Z",
+                "finishedAt": "2026-01-01T00:00:00.000Z",
+                "message": "leaked",
+                "usageCount": 1
+            }],
+            "backups": {}
+        });
+        fs::write(&outside_state, state_payload.to_string()).unwrap();
+        std::os::unix::fs::symlink(&outside_state, &store.state_path).unwrap();
+
+        let outside_sidecar = tmp.path().join("outside.meta.json");
+        let sidecar_payload = serde_json::json!({
+            "key": "demo-1234",
+            "skillName": "demo",
+            "sourceRootDir": "/tmp/demo",
+            "backupRootDir": "/tmp/backup",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "restoreMode": "copy-back"
+        });
+        fs::write(&outside_sidecar, sidecar_payload.to_string()).unwrap();
+        std::os::unix::fs::symlink(&outside_sidecar, originals.join("demo-1234.meta.json"))
+            .unwrap();
+
+        let loaded = store.read();
+        assert!(loaded.run_history.is_empty());
+        assert!(loaded.backups.is_empty());
+        assert!(outside_state.exists());
+        assert!(outside_sidecar.exists());
     }
 }

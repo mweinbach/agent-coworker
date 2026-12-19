@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, LazyLock};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 use axum::Router;
@@ -128,17 +128,54 @@ pub(crate) fn is_loopback_host(host: &url::Host<&str>) -> bool {
     }
 }
 
+/// Constant-time byte comparison for fixed-format OAuth `state` tokens.
+fn ct_eq(left: &str, right: &str) -> bool {
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn build_oauth_http_client_with_proxy(no_proxy: bool) -> Result<reqwest::Client, String> {
+    build_oauth_http_client_pinned(None, None, no_proxy)
+}
+
+fn build_oauth_http_client_pinned(
+    host: Option<&str>,
+    pinned_addrs: Option<&[SocketAddr]>,
+    no_proxy: bool,
+) -> Result<reqwest::Client, String> {
     // Disable redirects on OAuth discovery/token/registration requests so a 307/308 response
     // cannot downgrade a POST carrying authorization codes, PKCE verifiers, refresh tokens, or
     // client secrets to plaintext `http://` or pivot to an internal SSRF target.
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none());
-    if no_proxy {
+    if let (Some(domain), Some(addrs)) = (host, pinned_addrs) {
+        // Pin validated addresses and disable proxies so reqwest (or an HTTP proxy) cannot
+        // re-resolve the hostname to a private or loopback IP.
+        builder = builder.resolve_to_addrs(domain, addrs).no_proxy();
+    } else if no_proxy {
         builder = builder.no_proxy();
     }
     builder.build().map_err(|e| e.to_string())
+}
+
+fn build_oauth_http_client_for_url(
+    url: &Url,
+    pinned_addrs: Option<&[SocketAddr]>,
+) -> Result<reqwest::Client, String> {
+    if let (Some(url::Host::Domain(domain)), Some(addrs)) = (url.host(), pinned_addrs) {
+        build_oauth_http_client_pinned(Some(domain), Some(addrs), true)
+    } else {
+        build_oauth_http_client_with_proxy(url.host().as_ref().is_some_and(is_loopback_host))
+    }
 }
 
 struct OAuthHttpClients {
@@ -162,10 +199,15 @@ impl OAuthHttpClients {
         }
     }
 
-    fn for_url_str(&self, raw: &str) -> &reqwest::Client {
-        match Url::parse(raw) {
-            Ok(url) => self.for_url(&url),
-            Err(_) => &self.default,
+    fn client_for(
+        &self,
+        url: &Url,
+        pinned_addrs: Option<&[SocketAddr]>,
+    ) -> Result<reqwest::Client, String> {
+        if let (Some(url::Host::Domain(domain)), Some(addrs)) = (url.host(), pinned_addrs) {
+            build_oauth_http_client_pinned(Some(domain), Some(addrs), true)
+        } else {
+            Ok(self.for_url(url).clone())
         }
     }
 }
@@ -252,11 +294,15 @@ fn is_blocked_internal_hostname(domain: &str, allow_loopback: bool) -> bool {
 /// - Rejects embedded credentials (`user:pass@host`);
 /// - Blocks private, link-local/cloud-metadata (`169.254.169.254`), ULA, multicast, and internal
 ///   hostnames (and loopback targets whenever the configured MCP server is non-loopback).
+///
+/// Returns the validated URL along with the resolved socket addresses (when DNS lookup ran and
+/// succeeded for a domain host) so callers can pin them on `reqwest::Client` and prevent DNS
+/// rebinding between validation and connection.
 async fn validate_oauth_discovery_url(
     kind: &str,
     raw: &str,
     server_url: &Url,
-) -> Result<Url, String> {
+) -> Result<(Url, Option<Vec<SocketAddr>>), String> {
     validate_oauth_discovery_url_with(kind, raw, server_url, |domain, port| async move {
         // Keep DNS lookup failures open so offline callers/tests passing RFC 2606 synthetic
         // domains (e.g. `https://idp.example/authorize`) continue to succeed.
@@ -273,7 +319,7 @@ async fn validate_oauth_discovery_url_with<F, Fut>(
     raw: &str,
     server_url: &Url,
     lookup: F,
-) -> Result<Url, String>
+) -> Result<(Url, Option<Vec<SocketAddr>>), String>
 where
     F: FnOnce(String, u16) -> Fut,
     Fut: Future<Output = Option<Vec<IpAddr>>>,
@@ -283,13 +329,14 @@ where
         return Err(format!("OAuth {kind} must not contain credentials: {raw}"));
     }
     let server_is_loopback = server_url.host().as_ref().is_some_and(is_loopback_host);
-    match url.host() {
+    let pinned = match url.host() {
         Some(url::Host::Ipv4(v4)) => {
             if is_blocked_ssrf_ip(IpAddr::V4(v4), server_is_loopback) {
                 return Err(format!(
                     "OAuth {kind} targets a blocked/private IP address: {raw}"
                 ));
             }
+            None
         }
         Some(url::Host::Ipv6(v6)) => {
             if is_blocked_ssrf_ip(IpAddr::V6(v6), server_is_loopback) {
@@ -297,6 +344,7 @@ where
                     "OAuth {kind} targets a blocked/private IP address: {raw}"
                 ));
             }
+            None
         }
         Some(url::Host::Domain(domain)) => {
             if is_blocked_internal_hostname(domain, server_is_loopback) {
@@ -307,20 +355,28 @@ where
             if let Some(port) = url.port_or_known_default()
                 && let Some(ips) = lookup(domain.to_owned(), port).await
             {
+                let mut addrs = Vec::with_capacity(ips.len());
                 for ip in ips {
                     if is_blocked_ssrf_ip(ip, server_is_loopback) {
                         return Err(format!(
                             "OAuth {kind} resolves to a blocked/private IP address: {raw}"
                         ));
                     }
+                    addrs.push(SocketAddr::new(ip, port));
                 }
+                if addrs.is_empty() {
+                    return Err(format!("OAuth {kind} resolved to no IP addresses: {raw}"));
+                }
+                Some(addrs)
+            } else {
+                None
             }
         }
         None => {
             return Err(format!("OAuth {kind} is missing a host: {raw}"));
         }
-    }
-    Ok(url)
+    };
+    Ok((url, pinned))
 }
 
 /// Validates an OAuth endpoint taken from (untrusted) server metadata or a stored pending flow:
@@ -377,6 +433,42 @@ fn shutdown_callback_listener(map_key: &str) {
     }
 }
 
+fn remove_callback_listener_if_state(map_key: &str, expected_state: &str) {
+    if let Some((_, mut listener)) =
+        CALLBACK_LISTENERS.remove_if(map_key, |_, l| ct_eq(&l.state, expected_state))
+        && let Some(tx) = listener.shutdown_tx.take()
+    {
+        let _ = tx.send(());
+    }
+}
+
+/// Removes and shuts down a newly registered loopback listener unless disarmed before drop.
+struct PendingCallbackListenerGuard {
+    map_key: Option<String>,
+    state: String,
+}
+
+impl PendingCallbackListenerGuard {
+    fn new(map_key: String, state: String) -> Self {
+        Self {
+            map_key: Some(map_key),
+            state,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.map_key = None;
+    }
+}
+
+impl Drop for PendingCallbackListenerGuard {
+    fn drop(&mut self) {
+        if let Some(map_key) = self.map_key.take() {
+            remove_callback_listener_if_state(&map_key, &self.state);
+        }
+    }
+}
+
 fn clear_pending_oauth_flow(
     config: &AgentConfig,
     scope: crate::types::McpAuthScope,
@@ -392,7 +484,7 @@ fn clear_pending_oauth_flow(
             && oauth
                 .pending
                 .as_ref()
-                .is_some_and(|pending| pending.state == expected_state)
+                .is_some_and(|pending| ct_eq(&pending.state, expected_state))
         {
             oauth.pending = None;
             oauth.updated_at = now_epoch_ms();
@@ -403,15 +495,45 @@ fn clear_pending_oauth_flow(
 static CALLBACK_LISTENERS: LazyLock<DashMap<String, ActiveCallbackListener>> =
     LazyLock::new(DashMap::new);
 
-static OAUTH_EXCHANGE_LOCKS: LazyLock<DashMap<String, Arc<tokio::sync::Mutex<()>>>> =
+static OAUTH_EXCHANGE_LOCKS: LazyLock<DashMap<String, Weak<tokio::sync::Mutex<()>>>> =
     LazyLock::new(DashMap::new);
 
-fn exchange_lock_for_key(map_key: &str) -> Arc<tokio::sync::Mutex<()>> {
-    OAUTH_EXCHANGE_LOCKS
-        .entry(map_key.to_owned())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .value()
-        .clone()
+struct ExchangeLockCleanup {
+    map_key: String,
+}
+
+impl Drop for ExchangeLockCleanup {
+    fn drop(&mut self) {
+        OAUTH_EXCHANGE_LOCKS.remove_if(&self.map_key, |_, weak| weak.strong_count() == 0);
+    }
+}
+
+struct ScopedExchangeLockGuard {
+    // Dropped before `_cleanup` (declaration order) so the `Arc` count reaches 0 before pruning.
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _cleanup: ExchangeLockCleanup,
+}
+
+async fn acquire_exchange_lock(map_key: &str) -> ScopedExchangeLockGuard {
+    // Declared before `lock` so cancellation while awaiting `lock_owned` drops `lock` first.
+    let cleanup = ExchangeLockCleanup {
+        map_key: map_key.to_owned(),
+    };
+    let lock = {
+        let mut entry = OAUTH_EXCHANGE_LOCKS.entry(map_key.to_owned()).or_default();
+        if let Some(existing) = entry.value().upgrade() {
+            existing
+        } else {
+            let fresh = Arc::new(tokio::sync::Mutex::new(()));
+            *entry.value_mut() = Arc::downgrade(&fresh);
+            fresh
+        }
+    };
+    let guard = lock.lock_owned().await;
+    ScopedExchangeLockGuard {
+        _guard: guard,
+        _cleanup: cleanup,
+    }
 }
 
 fn listener_map_key(scope_path: &std::path::Path, server_name: &str) -> String {
@@ -658,22 +780,30 @@ async fn discover_oauth_endpoints(
     }
 
     // RFC 9728 Protected Resource Metadata candidate URLs
-    let mut prm_candidates = Vec::new();
+    let mut prm_candidates: Vec<(Url, Option<Vec<SocketAddr>>)> = Vec::new();
     if let Some(u) = header_resource_metadata_url
-        && let Ok(valid) = validate_oauth_discovery_url("resource_metadata", &u, &server_url).await
+        && let Ok((valid, pinned)) =
+            validate_oauth_discovery_url("resource_metadata", &u, &server_url).await
     {
-        prm_candidates.push(valid.to_string());
+        prm_candidates.push((valid, pinned));
     }
-    if !path.is_empty() {
-        prm_candidates.push(format!(
+    if !path.is_empty()
+        && let Ok(u) = Url::parse(&format!(
             "{origin}/.well-known/oauth-protected-resource{path}"
-        ));
+        ))
+    {
+        prm_candidates.push((u, None));
     }
-    prm_candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
+    if let Ok(u) = Url::parse(&format!("{origin}/.well-known/oauth-protected-resource")) {
+        prm_candidates.push((u, None));
+    }
 
     let mut prm: Option<ProtectedResourceMetadata> = None;
-    for url in prm_candidates {
-        if let Ok(resp) = clients.for_url_str(&url).get(&url).send().await
+    for (url, pinned) in prm_candidates {
+        let Ok(client) = clients.client_for(&url, pinned.as_deref()) else {
+            continue;
+        };
+        if let Ok(resp) = client.get(url).send().await
             && resp.status().is_success()
             && let Ok(meta) = read_oauth_json::<ProtectedResourceMetadata>(resp).await
         {
@@ -709,7 +839,7 @@ async fn discover_oauth_endpoints(
         .cloned()
         .unwrap_or_else(|| origin.clone());
 
-    let issuer_url =
+    let (issuer_url, issuer_pinned) =
         validate_oauth_discovery_url("authorization_server", &issuer_str, &server_url).await?;
     let issuer_origin = format!(
         "{}://{}{}",
@@ -742,7 +872,13 @@ async fn discover_oauth_endpoints(
 
     let expected_issuer = issuer_url.as_str().trim_end_matches('/');
     for url in as_candidates {
-        if let Ok(resp) = clients.for_url_str(&url).get(&url).send().await
+        let Ok(parsed_url) = Url::parse(&url) else {
+            continue;
+        };
+        let Ok(client) = clients.client_for(&parsed_url, issuer_pinned.as_deref()) else {
+            continue;
+        };
+        if let Ok(resp) = client.get(parsed_url).send().await
             && resp.status().is_success()
             && let Ok(meta) = read_oauth_json::<AuthServerMetadata>(resp).await
             && let (Some(auth_ep), Some(tok_ep)) =
@@ -810,17 +946,18 @@ fn pkce_s256_challenge(verifier: &str) -> String {
     data_encoding::BASE64URL_NOPAD.encode(&digest)
 }
 
+type SpawnedCallbackServer = (
+    u16,
+    Arc<Mutex<Option<LoopbackCallbackOutcome>>>,
+    Arc<tokio::sync::Notify>,
+    Option<oneshot::Sender<()>>,
+);
+
 async fn spawn_loopback_callback_server(
     expected_state: String,
-) -> Result<
-    (
-        u16,
-        Arc<Mutex<Option<LoopbackCallbackOutcome>>>,
-        Arc<tokio::sync::Notify>,
-        oneshot::Sender<()>,
-    ),
-    String,
-> {
+    registration: Option<(String, u64)>,
+    ttl: Duration,
+) -> Result<SpawnedCallbackServer, String> {
     let v4_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("Failed to bind OAuth loopback listener: {e}"))?;
@@ -833,14 +970,15 @@ async fn spawn_loopback_callback_server(
 
     let captured_for_route = Arc::clone(&captured_outcome);
     let notify_for_route = Arc::clone(&notify);
+    let state_for_route = expected_state.clone();
     let app = Router::new().route(
         "/oauth/callback",
         get(move |Query(params): Query<HashMap<String, String>>| {
             let captured = Arc::clone(&captured_for_route);
             let notify_cb = Arc::clone(&notify_for_route);
-            let exp_state = expected_state.clone();
+            let exp_state = state_for_route.clone();
             async move {
-                if params.get("state").map(String::as_str) != Some(exp_state.as_str()) {
+                if !params.get("state").is_some_and(|s| ct_eq(s, &exp_state)) {
                     return (
                         StatusCode::BAD_REQUEST,
                         Html("<html><body><h2>Invalid OAuth state.</h2></body></html>".to_owned()),
@@ -883,6 +1021,23 @@ async fn spawn_loopback_callback_server(
             }
         }),
     );
+    // Register before spawning so a fast server exit can always remove its matching entry.
+    let (cleanup_key, returned_shutdown_tx) = if let Some((map_key, expires_at)) = registration {
+        CALLBACK_LISTENERS.insert(
+            map_key.clone(),
+            ActiveCallbackListener {
+                state: expected_state.clone(),
+                captured_outcome: Arc::clone(&captured_outcome),
+                notify: Arc::clone(&notify),
+                shutdown_tx: Some(shutdown_tx),
+                expires_at,
+            },
+        );
+        (Some(map_key), None)
+    } else {
+        (None, Some(shutdown_tx))
+    };
+
     let app_v6 = app.clone();
     tokio::spawn(async move {
         let v4_fut = axum::serve(v4_listener, app);
@@ -892,18 +1047,21 @@ async fn spawn_loopback_callback_server(
                 _ = v4_fut => {},
                 _ = v6_fut => {},
                 _ = &mut shutdown_rx => {},
-                _ = tokio::time::sleep(Duration::from_millis(PENDING_OAUTH_TTL_MS)) => {},
+                _ = tokio::time::sleep(ttl) => {},
             }
         } else {
             tokio::select! {
                 _ = v4_fut => {},
                 _ = &mut shutdown_rx => {},
-                _ = tokio::time::sleep(Duration::from_millis(PENDING_OAUTH_TTL_MS)) => {},
+                _ = tokio::time::sleep(ttl) => {},
             }
+        }
+        if let Some(map_key) = cleanup_key {
+            remove_callback_listener_if_state(&map_key, &expected_state);
         }
     });
 
-    Ok((port, captured_outcome, notify, shutdown_tx))
+    Ok((port, captured_outcome, notify, returned_shutdown_tx))
 }
 
 /// Starts an RFC 9728 / RFC 8414 / RFC 7591 OAuth 2.1 PKCE S256 authorization flow, opening the
@@ -984,7 +1142,7 @@ pub async fn start_mcp_oauth_authorization_with_opener(
     let endpoints =
         discover_oauth_endpoints(&http_clients, &remote_url, configured_resource.as_deref())
             .await?;
-    let mut auth_url = validate_oauth_discovery_url(
+    let (mut auth_url, _) = validate_oauth_discovery_url(
         "authorization_endpoint",
         &endpoints.authorization_endpoint,
         &server_url,
@@ -1001,27 +1159,19 @@ pub async fn start_mcp_oauth_authorization_with_opener(
     let map_key = listener_map_key(&cred_path, &resolved.config.name);
 
     // Tear down any previous pending listener for this server
-    if let Some((_, mut prev)) = CALLBACK_LISTENERS.remove(&map_key)
-        && let Some(tx) = prev.shutdown_tx.take()
-    {
-        let _ = tx.send(());
-    }
+    shutdown_callback_listener(&map_key);
 
+    let mut listener_guard: Option<PendingCallbackListenerGuard> = None;
     let redirect_uri = if oauth_mode == "code" {
         "urn:ietf:wg:oauth:2.0:oob".to_owned()
     } else {
-        let (port, captured, notify, shutdown_tx) =
-            spawn_loopback_callback_server(state.clone()).await?;
-        CALLBACK_LISTENERS.insert(
-            map_key,
-            ActiveCallbackListener {
-                state: state.clone(),
-                captured_outcome: captured,
-                notify,
-                shutdown_tx: Some(shutdown_tx),
-                expires_at,
-            },
-        );
+        let (port, _, _, _) = spawn_loopback_callback_server(
+            state.clone(),
+            Some((map_key.clone(), expires_at)),
+            Duration::from_millis(PENDING_OAUTH_TTL_MS),
+        )
+        .await?;
+        listener_guard = Some(PendingCallbackListenerGuard::new(map_key, state.clone()));
         format!("http://127.0.0.1:{port}/oauth/callback")
     };
 
@@ -1042,10 +1192,10 @@ pub async fn start_mcp_oauth_authorization_with_opener(
     let client_info = if let Some(reused) = existing_client {
         reused
     } else if let Some(reg_ep) = endpoints.registration_endpoint.as_ref() {
-        let reg_ep =
+        let (reg_ep, reg_pinned) =
             validate_oauth_discovery_url("registration_endpoint", reg_ep, &server_url).await?;
-        let reg_resp = http_clients
-            .for_url(&reg_ep)
+        let reg_client = http_clients.client_for(&reg_ep, reg_pinned.as_deref())?;
+        let reg_resp = reg_client
             .post(reg_ep)
             .json(&json!({
                 "client_name": "Cowork",
@@ -1150,6 +1300,10 @@ pub async fn start_mcp_oauth_authorization_with_opener(
         "Open the OAuth URL in a browser, then paste the OAuth code manually.".to_owned()
     };
 
+    if let Some(mut guard) = listener_guard {
+        guard.disarm();
+    }
+
     Ok(McpOAuthChallengeResult {
         name: resolved.config.name,
         source: resolved.source,
@@ -1198,7 +1352,7 @@ pub async fn wait_and_complete_auto_mcp_oauth(
         }
         let still_current = CALLBACK_LISTENERS
             .get(&map_key)
-            .is_some_and(|l| l.state == expected_state);
+            .is_some_and(|l| ct_eq(&l.state, &expected_state));
         if !still_current {
             return Ok(None);
         }
@@ -1211,8 +1365,7 @@ pub async fn wait_and_complete_auto_mcp_oauth(
         }
     }
 
-    let lock = exchange_lock_for_key(&map_key);
-    let _guard = lock.lock().await;
+    let _guard = acquire_exchange_lock(&map_key).await;
     let Some(outcome) = captured_arc.lock().take() else {
         return Ok(None);
     };
@@ -1225,7 +1378,10 @@ pub async fn wait_and_complete_auto_mcp_oauth(
         .and_then(|s| s.oauth.as_ref())
         .and_then(|o| o.pending.as_ref())
         .map(|p| p.state.clone());
-    if current_state.as_deref() != Some(expected_state.as_str()) {
+    if !current_state
+        .as_deref()
+        .is_some_and(|s| ct_eq(s, &expected_state))
+    {
         return Ok(None);
     }
 
@@ -1272,8 +1428,7 @@ pub async fn complete_mcp_oauth_callback(
     let cred_key = credential_key_for_server(&resolved.config.name);
     let map_key = listener_map_key(&cred_path, &resolved.config.name);
 
-    let lock = exchange_lock_for_key(&map_key);
-    let _guard = lock.lock().await;
+    let _guard = acquire_exchange_lock(&map_key).await;
 
     complete_mcp_oauth_callback_locked(
         config,
@@ -1344,7 +1499,7 @@ async fn complete_mcp_oauth_callback_locked(
                 let Some(listener) = CALLBACK_LISTENERS.get(map_key) else {
                     break;
                 };
-                if listener.expires_at < now_epoch_ms() {
+                if listener.expires_at < now_epoch_ms() || !ct_eq(&listener.state, &pending.state) {
                     break;
                 }
                 listener.captured_outcome.lock().take()
@@ -1389,13 +1544,11 @@ async fn complete_mcp_oauth_callback_locked(
 
     // The pending flow is read back from disk (a workspace-scoped store is repository-controlled),
     // so re-check its token endpoint before sending the code and verifier to it.
-    let token_endpoint =
+    let (token_endpoint, token_pinned) =
         validate_oauth_discovery_url("token_endpoint", &pending.token_endpoint, &server_url)
             .await?;
 
-    let http_client = build_oauth_http_client_with_proxy(
-        token_endpoint.host().as_ref().is_some_and(is_loopback_host),
-    )?;
+    let http_client = build_oauth_http_client_for_url(&token_endpoint, token_pinned.as_deref())?;
 
     let mut form = vec![
         ("grant_type".to_owned(), "authorization_code".to_owned()),
@@ -1491,7 +1644,7 @@ fn manual_authorization_code(raw_input: &str, expected_state: &str) -> Result<St
     }
     let cb_url = Url::parse(raw_input).map_err(|e| format!("Invalid OAuth callback URL: {e}"))?;
     let qp: HashMap<String, String> = cb_url.query_pairs().into_owned().collect();
-    if qp.get("state").map(String::as_str) != Some(expected_state) {
+    if !qp.get("state").is_some_and(|s| ct_eq(s, expected_state)) {
         return Err("OAuth callback state mismatch.".to_owned());
     }
     if let Some(error) = qp
@@ -1540,8 +1693,7 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
     let pre_lock = read_entry().and_then(|o| o.tokens.map(|t| (t.access_token, o.updated_at)));
 
     let map_key = listener_map_key(&ctx.credentials_path, &cred_key);
-    let lock = exchange_lock_for_key(&map_key);
-    let _guard = lock.lock().await;
+    let _guard = acquire_exchange_lock(&map_key).await;
 
     let oauth_entry = read_entry()
         .ok_or_else(|| format!("No stored OAuth state for \"{}\".", ctx.server_name))?;
@@ -1588,11 +1740,12 @@ pub async fn refresh_oauth_access_token(ctx: &McpOAuthRuntimeContext) -> Result<
     // protected-resource discovery, then the server URL), so the refreshed token keeps its audience.
     form.push(("resource".to_owned(), endpoints.resource.clone()));
 
-    let token_endpoint =
+    let (token_endpoint, token_pinned) =
         validate_oauth_discovery_url("token_endpoint", &endpoints.token_endpoint, &server_url)
             .await?;
+    let token_client = http_clients.client_for(&token_endpoint, token_pinned.as_deref())?;
     let resp = send_token_request(
-        http_clients.for_url(&token_endpoint),
+        &token_client,
         token_endpoint.as_str(),
         form,
         &client_info,
@@ -1792,10 +1945,13 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_callback_captures_oauth_error_and_description() {
-        let (port, captured, notify, shutdown_tx) =
-            spawn_loopback_callback_server("state-xyz".to_owned())
-                .await
-                .expect("spawn loopback server");
+        let (port, captured, notify, shutdown_tx) = spawn_loopback_callback_server(
+            "state-xyz".to_owned(),
+            None,
+            Duration::from_millis(PENDING_OAUTH_TTL_MS),
+        )
+        .await
+        .expect("spawn loopback server");
 
         let client = reqwest::Client::new();
         let notify_waiter = Arc::clone(&notify);
@@ -1830,7 +1986,9 @@ mod tests {
             LoopbackCallbackOutcome::format_error("access_denied", Some("User denied consent")),
             "OAuth authorization failed (access_denied): User denied consent"
         );
-        let _ = shutdown_tx.send(());
+        if let Some(tx) = shutdown_tx {
+            let _ = tx.send(());
+        }
     }
 
     #[test]
@@ -2311,5 +2469,168 @@ mod tests {
             }
             server.abort();
         }
+    }
+
+    #[test]
+    fn ct_eq_matches_exact_strings_only() {
+        assert!(ct_eq("", ""));
+        assert!(ct_eq("state-abc-123", "state-abc-123"));
+        assert!(!ct_eq("state-abc-123", "state-abc-124"));
+        assert!(!ct_eq("state-abc", "state-abcd"));
+        assert!(!ct_eq("a", ""));
+    }
+
+    #[tokio::test]
+    async fn discovery_validation_returns_pinned_addrs_and_client_uses_them() {
+        let remote_server = Url::parse("https://mcp.example.com/rpc").unwrap();
+        let loopback_server = Url::parse("http://127.0.0.1:9000/mcp").unwrap();
+
+        let (url, pinned) = validate_oauth_discovery_url_with(
+            "token_endpoint",
+            "https://idp.example/token",
+            &remote_server,
+            |_, _| async { Some(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(url.as_str(), "https://idp.example/token");
+        assert_eq!(
+            pinned,
+            Some(vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                443,
+            )])
+        );
+
+        let (_, unresolved) = validate_oauth_discovery_url_with(
+            "token_endpoint",
+            "https://idp.example/token",
+            &remote_server,
+            |_, _| async { None },
+        )
+        .await
+        .unwrap();
+        assert_eq!(unresolved, None);
+
+        let (_, literal) = validate_oauth_discovery_url_with(
+            "token_endpoint",
+            "http://127.0.0.1:9000/token",
+            &loopback_server,
+            |_, _| async { Some(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(literal, None);
+
+        let err = validate_oauth_discovery_url_with(
+            "token_endpoint",
+            "https://idp.example/token",
+            &remote_server,
+            |_, _| async { Some(Vec::new()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("no IP addresses"), "{err}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/ok", get(|| async { "pinned" }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let pinned_url =
+            Url::parse(&format!("http://oauth-pin-test.invalid:{}/ok", addr.port())).unwrap();
+        let client = build_oauth_http_client_for_url(&pinned_url, Some(&[addr])).unwrap();
+        let body = client
+            .get(pinned_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "pinned");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn callback_listener_guard_and_ttl_cleanup_remove_only_matching_state() {
+        let key_guard = format!("test-guard-{}", uuid::Uuid::new_v4());
+        let (_, _, _, _) = spawn_loopback_callback_server(
+            "state-1".to_owned(),
+            Some((key_guard.clone(), now_epoch_ms() + 60_000)),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let guard = PendingCallbackListenerGuard::new(key_guard.clone(), "state-1".to_owned());
+        assert!(CALLBACK_LISTENERS.contains_key(&key_guard));
+        drop(guard);
+        assert!(!CALLBACK_LISTENERS.contains_key(&key_guard));
+
+        // Disarmed guard leaves the listener registered.
+        let (_, _, _, _) = spawn_loopback_callback_server(
+            "state-2".to_owned(),
+            Some((key_guard.clone(), now_epoch_ms() + 60_000)),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let mut guard = PendingCallbackListenerGuard::new(key_guard.clone(), "state-2".to_owned());
+        guard.disarm();
+        drop(guard);
+        assert!(CALLBACK_LISTENERS.contains_key(&key_guard));
+        // A stale guard for an older state must not remove the newer entry.
+        drop(PendingCallbackListenerGuard::new(
+            key_guard.clone(),
+            "state-1".to_owned(),
+        ));
+        assert!(CALLBACK_LISTENERS.contains_key(&key_guard));
+        shutdown_callback_listener(&key_guard);
+        assert!(!CALLBACK_LISTENERS.contains_key(&key_guard));
+
+        // Short TTL expiry removes the entry from `CALLBACK_LISTENERS`.
+        let key_ttl = format!("test-ttl-{}", uuid::Uuid::new_v4());
+        let (_, _, _, _) = spawn_loopback_callback_server(
+            "state-ttl".to_owned(),
+            Some((key_ttl.clone(), now_epoch_ms() + 40)),
+            Duration::from_millis(40),
+        )
+        .await
+        .unwrap();
+        assert!(CALLBACK_LISTENERS.contains_key(&key_ttl));
+        for _ in 0..40 {
+            if !CALLBACK_LISTENERS.contains_key(&key_ttl) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !CALLBACK_LISTENERS.contains_key(&key_ttl),
+            "expired listener entry must be removed from CALLBACK_LISTENERS"
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_locks_prune_after_release_and_cancelled_waiter() {
+        let key = format!("test-lock-{}", uuid::Uuid::new_v4());
+        {
+            let _g1 = acquire_exchange_lock(&key).await;
+            assert!(OAUTH_EXCHANGE_LOCKS.contains_key(&key));
+
+            // Spawn a waiter that is cancelled while blocked on `_g1`.
+            let key_waiter = key.clone();
+            let waiter = tokio::spawn(async move {
+                let _g2 = acquire_exchange_lock(&key_waiter).await;
+            });
+            tokio::task::yield_now().await;
+            waiter.abort();
+            let _ = waiter.await;
+            assert!(OAUTH_EXCHANGE_LOCKS.contains_key(&key));
+        }
+        assert!(
+            !OAUTH_EXCHANGE_LOCKS.contains_key(&key),
+            "unused OAUTH_EXCHANGE_LOCKS entry must be pruned after release"
+        );
     }
 }

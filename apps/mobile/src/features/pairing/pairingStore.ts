@@ -115,7 +115,6 @@ export const usePairingStore = create<PairingStoreState>((set, get) => ({
     const operation = ++pairingOperation;
     await flushThreadOfflineCache();
     await clearLegacyOfflineCache(macDeviceId);
-    if (operation !== pairingOperation) return;
     const connectionState = await defaultSecureTransportClient.forgetTrustedDesktop(macDeviceId);
     await forgetDesktopOfflineCache(macDeviceId);
     if (operation !== pairingOperation) return;

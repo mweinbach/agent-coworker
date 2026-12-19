@@ -52,12 +52,27 @@ pub use types::{
     McpValidationResult,
 };
 
+/// Upper bound on MCP configuration files read into memory (10 MiB).
+const MAX_CONFIG_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
 /// Configuration discovery runs before workspace MCP trust is evaluated. Reject special files
-/// without consuming a device stream or waiting for a writer on a repository-controlled FIFO.
+/// without consuming a device stream or waiting for a writer on a repository-controlled FIFO,
+/// and cap reads at [`MAX_CONFIG_FILE_BYTES`].
 fn read_config_file(path: &std::path::Path) -> std::io::Result<String> {
+    read_config_file_with_limit(path, MAX_CONFIG_FILE_BYTES)
+}
+
+fn read_config_file_with_limit(path: &std::path::Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::Read as _;
     use std::{fs, io};
 
     let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "expected a regular file");
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("config file exceeds {max_bytes}-byte limit"),
+        )
+    };
     if !fs::metadata(path)?.is_file() {
         return Err(not_regular());
     }
@@ -70,10 +85,19 @@ fn read_config_file(path: &std::path::Path) -> std::io::Result<String> {
     }
     let file = options.open(path)?;
     // Recheck the open handle in case the path changed after the initial metadata lookup.
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(not_regular());
     }
-    io::read_to_string(file)
+    if meta.len() > max_bytes {
+        return Err(too_large());
+    }
+    let mut buf = Vec::new();
+    std::io::Read::take(file, max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(too_large());
+    }
+    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 /// Whether `path` itself is a symbolic link (or, on Windows, any reparse point such as a
@@ -163,5 +187,20 @@ mod tests {
             serde_json::to_string(&McpTransportKind::Http).unwrap(),
             "\"http\""
         );
+    }
+
+    #[test]
+    fn read_config_file_enforces_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        std::fs::write(&path, "0123456789abcdef").unwrap();
+
+        assert_eq!(
+            read_config_file_with_limit(&path, 16).unwrap(),
+            "0123456789abcdef"
+        );
+        let err = read_config_file_with_limit(&path, 15).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds 15-byte limit"), "{err}");
     }
 }

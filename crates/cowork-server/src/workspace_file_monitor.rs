@@ -30,7 +30,7 @@ use std::ffi::OsStr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -56,6 +56,12 @@ pub const WORKSPACE_FILE_CHANGED_METHOD: &str = "cowork/workspace/fileChanged";
 
 /// Per-path quiet period before a change is published (`debounceMs ?? 25` in the TS monitor).
 pub const DEFAULT_WORKSPACE_FILE_CHANGE_DEBOUNCE: Duration = Duration::from_millis(25);
+
+/// Maximum buffered raw `notify` messages between the OS watcher callback and the worker thread.
+const MAX_MONITOR_CHANNEL_CAPACITY: usize = 4096;
+
+/// Maximum distinct pending paths retained in the debounce map at once.
+const MAX_PENDING_MONITOR_PATHS: usize = 4096;
 
 /// Top-level workspace entries whose subtrees never produce events.
 pub const IGNORED_WORKSPACE_DIRECTORIES: [&str; 4] =
@@ -235,7 +241,7 @@ impl MonitorShared {
 pub struct WorkspaceFileChangeMonitor {
     cwd: PathBuf,
     shared: Arc<MonitorShared>,
-    control: mpsc::Sender<MonitorMessage>,
+    control: mpsc::SyncSender<MonitorMessage>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -252,7 +258,7 @@ impl WorkspaceFileChangeMonitor {
         F: Fn(WorkspaceFileChangeEvent) + Send + 'static,
     {
         let cwd = canonicalize_sync(cwd);
-        let (tx, rx) = mpsc::channel::<MonitorMessage>();
+        let (tx, rx) = mpsc::sync_channel::<MonitorMessage>(MAX_MONITOR_CHANNEL_CAPACITY);
         let event_tx = tx.clone();
 
         let shared = Arc::new(MonitorShared {
@@ -267,6 +273,7 @@ impl WorkspaceFileChangeMonitor {
             on_change,
             shared: Arc::clone(&shared),
             pending: HashMap::new(),
+            pending_overflow_warned: false,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             watch_limit_reached: false,
         };
@@ -321,7 +328,11 @@ impl WorkspaceFileChangeMonitor {
         // shutdown wait on the same slow platform call that `start` avoids, so let it go.
         let was_armed = *self.shared.ready.lock();
         self.shared.stop_watching();
-        let _ = self.control.send(MonitorMessage::Stop);
+        // `stop_watching` already set `stopped` with `SeqCst`. Use `try_send` so stopping from
+        // inside `on_change` or while the worker is still arming cannot deadlock on a full
+        // bounded channel; if the channel is full the worker cannot stay parked in `recv` and
+        // will observe `stopped`.
+        let _ = self.control.try_send(MonitorMessage::Stop);
         let handle = self.worker.lock().take();
         if let Some(handle) = handle
             && was_armed
@@ -350,6 +361,7 @@ struct MonitorWorker<F> {
     shared: Arc<MonitorShared>,
     /// Path -> publish deadline. A new raw event for a pending path pushes its deadline back.
     pending: HashMap<PathBuf, Instant>,
+    pending_overflow_warned: bool,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     watch_limit_reached: bool,
 }
@@ -360,14 +372,25 @@ where
 {
     /// Creates the OS watcher and arms the root watch. Returns `false`, with the monitor stopped,
     /// when the watch could not be armed or the monitor was stopped in the meantime.
-    fn arm(&self, event_tx: mpsc::Sender<MonitorMessage>) -> bool {
+    fn arm(&self, event_tx: mpsc::SyncSender<MonitorMessage>) -> bool {
+        let cwd_for_log = self.cwd.clone();
+        let overflow_warned = AtomicBool::new(false);
         let armed = notify::recommended_watcher(move |res: notify::Result<Event>| {
             if let Ok(event) = &res
                 && is_pure_access(&event.kind)
             {
                 return;
             }
-            let _ = event_tx.send(MonitorMessage::Event(res));
+            if matches!(
+                event_tx.try_send(MonitorMessage::Event(res)),
+                Err(TrySendError::Full(_))
+            ) && !overflow_warned.swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    "[workspace-files] monitor event queue full for {}; dropping excess events",
+                    cwd_for_log.display()
+                );
+            }
         })
         .and_then(|mut watcher| {
             watcher.watch(&self.cwd, ROOT_RECURSIVE_MODE)?;
@@ -404,6 +427,9 @@ where
         self.shared.mark_ready();
 
         loop {
+            if self.shared.is_stopped() {
+                break;
+            }
             let received = match self.pending.values().min().copied() {
                 Some(deadline) => {
                     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -411,6 +437,7 @@ where
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match received {
+                Ok(MonitorMessage::Event(_)) if self.shared.is_stopped() => break,
                 Ok(MonitorMessage::Event(Ok(event))) => self.handle_event(event),
                 Ok(MonitorMessage::Event(Err(err))) => {
                     // `watcher.on("error", () => this.stop())`.
@@ -455,8 +482,36 @@ where
             {
                 self.watch_directory_tree(&path);
             }
-            self.pending.insert(path, Instant::now() + self.debounce);
+            self.record_pending_path(path, Instant::now() + self.debounce);
         }
+    }
+
+    fn record_pending_path(&mut self, path: PathBuf, deadline: Instant) {
+        if let Some(existing) = self.pending.get_mut(&path) {
+            *existing = deadline;
+            return;
+        }
+        if self.pending.len() >= MAX_PENDING_MONITOR_PATHS {
+            if let Some(parent) = path.parent()
+                && parent != path
+                && self.should_monitor(parent)
+                && let Some(existing) = self.pending.get_mut(parent)
+            {
+                *existing = deadline;
+                return;
+            }
+            if !self.pending_overflow_warned {
+                self.pending_overflow_warned = true;
+                tracing::warn!(
+                    "[workspace-files] pending debounce queue reached {} paths under {}; \
+                     dropping excess events",
+                    MAX_PENDING_MONITOR_PATHS,
+                    self.cwd.display()
+                );
+            }
+            return;
+        }
+        self.pending.insert(path, deadline);
     }
 
     fn publish_due(&mut self) {
@@ -640,5 +695,89 @@ mod tests {
         assert!(!is_pure_access(&EventKind::Modify(
             notify::event::ModifyKind::Any
         )));
+    }
+
+    #[test]
+    fn pending_paths_are_capped_and_refresh_existing_or_parent() {
+        let cwd = PathBuf::from("/ws");
+        let shared = Arc::new(MonitorShared {
+            stopped: AtomicBool::new(false),
+            watcher: Mutex::new(None),
+            ready: Mutex::new(false),
+            ready_changed: Condvar::new(),
+        });
+        let mut worker = MonitorWorker {
+            cwd: cwd.clone(),
+            debounce: Duration::from_millis(25),
+            on_change: |_| {},
+            shared,
+            pending: HashMap::new(),
+            pending_overflow_warned: false,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            watch_limit_reached: false,
+        };
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let dir = cwd.join("dir");
+        worker.record_pending_path(dir.clone(), t0);
+        for i in 1..MAX_PENDING_MONITOR_PATHS {
+            worker.record_pending_path(cwd.join(format!("file-{i}")), t0);
+        }
+        assert_eq!(worker.pending.len(), MAX_PENDING_MONITOR_PATHS);
+
+        let existing = cwd.join("file-1");
+        worker.record_pending_path(existing.clone(), t1);
+        assert_eq!(worker.pending.len(), MAX_PENDING_MONITOR_PATHS);
+        assert_eq!(worker.pending.get(&existing), Some(&t1));
+
+        let child = dir.join("nested.txt");
+        worker.record_pending_path(child.clone(), t1);
+        assert_eq!(worker.pending.len(), MAX_PENDING_MONITOR_PATHS);
+        assert!(!worker.pending.contains_key(&child));
+        assert_eq!(worker.pending.get(&dir), Some(&t1));
+
+        let overflow = cwd.join("other/extra.txt");
+        worker.record_pending_path(overflow.clone(), t1);
+        assert_eq!(worker.pending.len(), MAX_PENDING_MONITOR_PATHS);
+        assert!(!worker.pending.contains_key(&overflow));
+        assert!(worker.pending_overflow_warned);
+    }
+
+    #[test]
+    fn worker_exits_when_stopped_with_full_bounded_channel() {
+        let (tx, rx) = mpsc::sync_channel::<MonitorMessage>(2);
+        for _ in 0..2 {
+            tx.try_send(MonitorMessage::Event(Err(notify::Error::io(
+                std::io::Error::other("fill"),
+            ))))
+            .unwrap();
+        }
+        let shared = Arc::new(MonitorShared {
+            stopped: AtomicBool::new(false),
+            watcher: Mutex::new(None),
+            ready: Mutex::new(false),
+            ready_changed: Condvar::new(),
+        });
+        shared.stop_watching();
+        assert!(matches!(
+            tx.try_send(MonitorMessage::Stop),
+            Err(TrySendError::Full(_))
+        ));
+        let worker = MonitorWorker {
+            cwd: PathBuf::from("/ws"),
+            debounce: Duration::from_millis(25),
+            on_change: |_| {},
+            shared: Arc::clone(&shared),
+            pending: HashMap::new(),
+            pending_overflow_warned: false,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            watch_limit_reached: false,
+        };
+        worker.run(rx);
+        assert!(shared.is_stopped());
+        assert!(matches!(
+            tx.try_send(MonitorMessage::Stop),
+            Err(TrySendError::Disconnected(_))
+        ));
     }
 }

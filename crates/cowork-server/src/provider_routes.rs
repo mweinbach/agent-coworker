@@ -58,10 +58,44 @@ pub(crate) struct PendingCodexLogin {
     pub notif_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<CodexNotification>>,
 }
 
+fn validate_external_auth_url(raw: &str) -> Result<(), String> {
+    let reject = || {
+        "Refused to open an invalid authentication URL (must use https:// or loopback http:// without userinfo or control characters)."
+            .to_owned()
+    };
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.starts_with('-')
+        || raw.chars().any(char::is_control)
+    {
+        return Err(reject());
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| reject())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(reject());
+    }
+    let allowed = match parsed.scheme() {
+        "https" => parsed.has_host(),
+        "http" => match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+            Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            None => false,
+        },
+        _ => false,
+    };
+    if !allowed {
+        return Err(reject());
+    }
+    Ok(())
+}
+
 async fn open_external_url_for_auth(
     url: &str,
     env: &HashMap<String, String>,
 ) -> Result<(), String> {
+    validate_external_auth_url(url)?;
+
     if env
         .get("COWORK_DISABLE_BROWSER_OPEN")
         .map(|v| v.trim())
@@ -80,7 +114,7 @@ async fn open_external_url_for_auth(
         c
     } else if cfg!(target_os = "macos") {
         let mut c = tokio::process::Command::new("open");
-        c.arg(url);
+        c.arg("--").arg(url);
         c
     } else if cfg!(target_os = "windows") {
         let mut c = tokio::process::Command::new("rundll32.exe");
@@ -88,7 +122,7 @@ async fn open_external_url_for_auth(
         c
     } else {
         let mut c = tokio::process::Command::new("xdg-open");
-        c.arg(url);
+        c.arg("--").arg(url);
         c
     };
 
@@ -2184,7 +2218,62 @@ impl ServerRuntimeState {
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_loopback_lmstudio_url;
+    use super::{
+        is_valid_loopback_lmstudio_url, open_external_url_for_auth, validate_external_auth_url,
+    };
+
+    #[tokio::test]
+    async fn external_auth_url_validation() {
+        let disabled_env = std::collections::HashMap::from([(
+            "COWORK_DISABLE_BROWSER_OPEN".to_owned(),
+            "1".to_owned(),
+        )]);
+        for valid in [
+            "https://auth.openai.com/authorize?state=abc",
+            "https://127.0.0.1:8443/callback",
+            "http://127.0.0.1:9/codex-chatgpt-login?state=42",
+            "http://localhost:8080/callback",
+            "http://LOCALHOST/callback",
+            "http://[::1]:8080/callback",
+        ] {
+            assert!(validate_external_auth_url(valid).is_ok(), "{valid}");
+            assert!(
+                open_external_url_for_auth(valid, &disabled_env)
+                    .await
+                    .is_ok(),
+                "{valid}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "-a",
+            "--args=calc",
+            " https://auth.openai.com/authorize",
+            "https://auth.openai.com/authorize\n",
+            "https://auth.openai.com/a\nb",
+            "https://auth.openai.com/a\0b",
+            "https://auth.openai.com/a\tb",
+            "http://auth.openai.com/authorize",
+            "http://127.0.0.2/callback",
+            "http://169.254.169.254/latest/meta-data",
+            "http://localhost.evil.example/callback",
+            "https://user:supersecret@auth.openai.com/authorize",
+            "https://user@auth.openai.com/authorize",
+            "https://:pass@auth.openai.com/authorize",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "not-a-url",
+        ] {
+            let err = open_external_url_for_auth(invalid, &disabled_env)
+                .await
+                .expect_err(invalid);
+            assert!(
+                !err.contains("supersecret"),
+                "error must not echo credentials: {err}"
+            );
+        }
+    }
 
     #[test]
     fn loopback_lmstudio_status_url_validation() {

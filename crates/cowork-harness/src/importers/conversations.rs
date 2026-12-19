@@ -37,6 +37,7 @@ const MAX_RECENT_VISIBLE_MESSAGES: usize = 40;
 const MAX_TOOL_SUMMARY_CHARS: usize = 20_000;
 const MAX_SUMMARY_CHARS: usize = 20_000;
 const MAX_IMPORT_JSONL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CLAUDE_CONFIG_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ConversationImportSource {
@@ -1870,7 +1871,7 @@ fn read_known_claude_project_paths(projects_root: &Path) -> HashMap<String, Opti
         return map;
     };
     let config_path = home_parent.join(".claude.json");
-    let Ok(raw) = fs::read_to_string(config_path) else {
+    let Ok(raw) = read_bounded_utf8_file(&config_path, MAX_CLAUDE_CONFIG_JSON_BYTES) else {
         return map;
     };
     let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
@@ -3390,6 +3391,40 @@ mod codex_rollout_security_tests {
             let link = dir.path().join("link.jsonl");
             std::os::unix::fs::symlink(&file, &link).unwrap();
             assert!(read_bounded_utf8_file(&link, 1024).is_err());
+        }
+    }
+
+    #[test]
+    fn read_known_claude_project_paths_enforces_size_limit_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects_root = dir.path().join(".claude").join("projects");
+        fs::create_dir_all(&projects_root).unwrap();
+        let config = dir.path().join(".claude.json");
+
+        fs::write(&config, r#"{"projects":{"/Users/alice/my-app":{}}}"#).unwrap();
+        let known = read_known_claude_project_paths(&projects_root);
+        assert_eq!(
+            known.get("-Users-alice-my-app"),
+            Some(&Some("/Users/alice/my-app".to_owned()))
+        );
+
+        let prefix = r#"{"projects":{"/Users/alice/my-app":{}},"pad":""#;
+        let suffix = r#""}"#;
+        let pad_len = MAX_CLAUDE_CONFIG_JSON_BYTES + 1 - prefix.len() - suffix.len();
+        let mut oversized = String::with_capacity(MAX_CLAUDE_CONFIG_JSON_BYTES + 1);
+        oversized.push_str(prefix);
+        oversized.extend(std::iter::repeat_n('a', pad_len));
+        oversized.push_str(suffix);
+        fs::write(&config, oversized).unwrap();
+        assert!(read_known_claude_project_paths(&projects_root).is_empty());
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside-claude.json");
+            fs::write(&outside, r#"{"projects":{"/Users/alice/secret":{}}}"#).unwrap();
+            fs::remove_file(&config).unwrap();
+            std::os::unix::fs::symlink(&outside, &config).unwrap();
+            assert!(read_known_claude_project_paths(&projects_root).is_empty());
         }
     }
 }

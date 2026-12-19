@@ -498,6 +498,7 @@ impl ProviderTransport for GoogleInteractionsTransport {
             .unwrap_or_else(|| {
                 crate::default_inference_base_url(cowork_config::ProviderName::Google)
             })
+            .trim()
             .trim_end_matches('/');
         let endpoint = if base_url.ends_with("/v1beta") || base_url.ends_with("/v1alpha") {
             format!("{base_url}/interactions")
@@ -4172,11 +4173,18 @@ impl GoogleStreamState {
                 Some(GoogleSlotState::NativeTool {
                     role: ProviderNativeToolRole::Call,
                     arguments,
+                    arg_buffer,
                     ..
                 }),
                 _,
-            )
-            | (
+            ) => {
+                if arg_buffer.is_empty() {
+                    arguments.clone()
+                } else {
+                    parse_partial_json_object(arg_buffer)
+                }
+            }
+            (
                 _,
                 Some(ContentBlock::ProviderNativeTool {
                     role: ProviderNativeToolRole::Call,
@@ -4489,12 +4497,10 @@ impl GoogleStreamState {
                             id,
                             name,
                             role,
-                            arguments,
                             arg_buffer,
                             ..
                         }) => {
                             arg_buffer.push_str(chunk);
-                            *arguments = parse_partial_json_object(arg_buffer);
                             if *role == ProviderNativeToolRole::Call {
                                 emit(StreamEvent::ToolCallDelta {
                                     turn_id: self.turn_id.clone(),
@@ -6112,6 +6118,55 @@ mod interactions_wire_tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn native_tool_arguments_delta_defers_parsing_until_read_or_finalize() {
+        let mut state = GoogleStreamState::new("turn_native".into(), "gemini-2.5-pro".into());
+        let mut events = Vec::new();
+        for raw in [
+            json!({ "event_type": "interaction.start", "interaction": { "id": "inter_n" } }),
+            json!({
+                "event_type": "step.start",
+                "index": 0,
+                "step": { "type": "google_search_call", "id": "gs_1" }
+            }),
+            json!({
+                "event_type": "step.delta",
+                "index": 0,
+                "delta": { "type": "arguments_delta", "arguments": "{\"queries\":[\"a\"" }
+            }),
+            json!({
+                "event_type": "step.delta",
+                "index": 0,
+                "delta": { "type": "arguments_delta", "arguments": ",\"b\"]}" }
+            }),
+        ] {
+            let ev: GoogleSseEvent = serde_json::from_value(raw).unwrap();
+            state.handle_event(ev, &mut |e| events.push(e)).unwrap();
+        }
+        assert!(matches!(
+            state.slots.get(&0),
+            Some(GoogleSlotState::NativeTool { arguments, .. }) if arguments.is_empty()
+        ));
+        assert_eq!(
+            state.native_call_arguments("gs_1").get("queries"),
+            Some(&json!(["a", "b"]))
+        );
+
+        let stop_ev: GoogleSseEvent =
+            serde_json::from_value(json!({ "event_type": "step.stop", "index": 0 })).unwrap();
+        state
+            .handle_event(stop_ev, &mut |e| events.push(e))
+            .unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::ToolCallEnd {
+                key,
+                arguments: Some(args),
+                ..
+            } if key == "gs_1" && args.get("queries") == Some(&json!(["a", "b"]))
+        )));
     }
 
     #[test]

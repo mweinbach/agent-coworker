@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::read_store_file_to_string;
 use crate::error::{ConfigError, Result};
 use crate::paths::{
     AiCoworkerPaths, ensure_private_dir_sync, harden_private_file_sync, write_text_file_atomic,
@@ -376,7 +377,7 @@ pub fn read_model_discovery_cache_sync(
     scope: Option<&str>,
 ) -> Option<ModelDiscoveryCacheFile> {
     let file_path = model_discovery_cache_path(paths, provider, scope);
-    let raw = fs::read_to_string(file_path).ok()?;
+    let raw = read_store_file_to_string(&file_path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
     let obj = val.as_object()?;
     if obj.get("version").and_then(Value::as_u64) != Some(MODEL_DISCOVERY_CACHE_VERSION) {

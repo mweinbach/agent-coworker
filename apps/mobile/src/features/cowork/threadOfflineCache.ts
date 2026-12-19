@@ -299,7 +299,10 @@ export async function loadThreadOfflineCache(
     snapshots: cached?.snapshots ?? {},
   };
   await saveThreadOfflineCache(recovered, desktopId);
-  await markLegacyDraftsRecovered();
-  if (unpaired) await clearUnpairedThreadCache();
+  if (unpaired) {
+    await clearUnpairedThreadCache();
+  } else {
+    await markLegacyDraftsRecovered();
+  }
   return recovered;
 }

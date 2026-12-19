@@ -180,9 +180,29 @@ pub fn toggle_sources_tab(
     }
 }
 
+fn active_preview_workspace_id(s: &AppState) -> Option<&str> {
+    s.active_workspace_id.as_deref().or_else(|| {
+        s.active_file_preview
+            .as_ref()
+            .map(|p| p.workspace_id.as_str())
+    })
+}
+
+/// Returns the cached inline preview for `path` scoped to the active workspace.
+pub(crate) fn open_file_preview<'a>(
+    s: &'a AppState,
+    path: &str,
+) -> Option<&'a crate::state::FilePreviewState> {
+    let ws_id = active_preview_workspace_id(s)?;
+    s.shell_ui
+        .open_file_previews
+        .get(&(ws_id.to_string(), path.to_string()))
+}
+
 /// Closes a single tab in the right side rail, clearing its backing state and collapsing the rail
 /// if no tabs remain.
 pub fn close_side_tab(s: &mut AppState, target: &SideTab) {
+    let active_ws = active_preview_workspace_id(s).map(str::to_string);
     let (mut tabs, current_active) = effective_side_tabs(s);
     let Some(pos) = tabs.iter().position(|tab| tab == target) else {
         return;
@@ -194,29 +214,55 @@ pub fn close_side_tab(s: &mut AppState, target: &SideTab) {
             s.chat_ui.active_sources_drawer = None;
         }
         SideTab::File { path, .. } => {
-            s.shell_ui.open_file_previews.remove(path);
+            if let Some(ws_id) = active_ws.as_deref() {
+                s.shell_ui
+                    .open_file_previews
+                    .remove(&(ws_id.to_string(), path.clone()));
+            }
             s.shell_ui.preview_maximized = false;
-            if s.active_file_preview
-                .as_ref()
-                .is_some_and(|p| p.path == *path)
-            {
+            if s.active_file_preview.as_ref().is_some_and(|p| {
+                p.path == *path && active_ws.as_deref() == Some(p.workspace_id.as_str())
+            }) {
                 s.dispatch(Action::Shell(ShellAction::CloseFilePreview));
             }
         }
         SideTab::Files | SideTab::Context => {}
     }
 
-    s.shell_ui.side_tabs = tabs;
+    let other_ws_tabs: Vec<SideTab> = s
+        .shell_ui
+        .side_tabs
+        .iter()
+        .filter(|tab| match tab {
+            SideTab::File { path, .. } => {
+                !tabs.contains(tab)
+                    && s.shell_ui
+                        .open_file_previews
+                        .keys()
+                        .any(|(ws, p)| p == path && active_ws.as_deref() != Some(ws.as_str()))
+            }
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    let mut persisted_tabs = tabs.clone();
+    persisted_tabs.extend(other_ws_tabs);
+    s.shell_ui.side_tabs = persisted_tabs;
     s.shell_ui.side_tab_add_open = false;
     if current_active.as_ref() == Some(target) {
-        let next = if s.shell_ui.side_tabs.is_empty() {
+        let next = if tabs.is_empty() {
             None
         } else {
-            let next_idx = pos.min(s.shell_ui.side_tabs.len() - 1);
-            Some(s.shell_ui.side_tabs[next_idx].clone())
+            let next_idx = pos.min(tabs.len() - 1);
+            Some(tabs[next_idx].clone())
         };
         if let Some(SideTab::File { path, .. }) = &next
-            && let Some(cached) = s.shell_ui.open_file_previews.get(path).cloned()
+            && let Some(ws_id) = active_ws.as_deref()
+            && let Some(cached) = s
+                .shell_ui
+                .open_file_previews
+                .get(&(ws_id.to_string(), path.clone()))
+                .cloned()
         {
             s.active_file_preview = Some(cached);
             s.sync_preview_ui();
@@ -224,7 +270,7 @@ pub fn close_side_tab(s: &mut AppState, target: &SideTab) {
         s.shell_ui.active_side_tab = next;
     }
 
-    if s.shell_ui.side_tabs.is_empty() {
+    if tabs.is_empty() {
         s.shell_ui.right_overlay_open = false;
         s.context_sidebar.set_open(false);
     }
@@ -233,6 +279,7 @@ pub fn close_side_tab(s: &mut AppState, target: &SideTab) {
 /// Computes the consistent list of open tabs and the active tab by combining explicit tab state
 /// with live backing state (`active_sources_drawer`, `active_file_preview`). Defaults to `Files`.
 pub fn effective_side_tabs(s: &AppState) -> (Vec<SideTab>, Option<SideTab>) {
+    let active_ws = active_preview_workspace_id(s);
     let mut tabs: Vec<SideTab> = s
         .shell_ui
         .side_tabs
@@ -241,10 +288,10 @@ pub fn effective_side_tabs(s: &AppState) -> (Vec<SideTab>, Option<SideTab>) {
             SideTab::Files | SideTab::Context => true,
             SideTab::Sources => s.chat_ui.active_sources_drawer.is_some(),
             SideTab::File { path, .. } => {
-                s.shell_ui.open_file_previews.contains_key(path)
-                    || s.active_file_preview
-                        .as_ref()
-                        .is_some_and(|p| p.path == *path)
+                open_file_preview(s, path).is_some()
+                    || s.active_file_preview.as_ref().is_some_and(|p| {
+                        p.path == *path && active_ws == Some(p.workspace_id.as_str())
+                    })
             }
         })
         .cloned()
@@ -255,6 +302,7 @@ pub fn effective_side_tabs(s: &AppState) -> (Vec<SideTab>, Option<SideTab>) {
     }
 
     if let Some(preview) = s.active_file_preview.as_ref()
+        && active_ws == Some(preview.workspace_id.as_str())
         && !super::state::has_active_canvas_target(s)
         && s.shell_ui
             .side_tabs
@@ -346,7 +394,7 @@ pub fn build_side_tabs_panel(
                     .on_press(move |s: &mut AppState| {
                         s.shell_ui.side_tab_add_open = false;
                         if let SideTab::File { path, .. } = &tab_for_select
-                            && let Some(cached) = s.shell_ui.open_file_previews.get(path).cloned()
+                            && let Some(cached) = open_file_preview(s, path).cloned()
                         {
                             s.active_file_preview = Some(cached);
                             s.sync_preview_ui();
@@ -508,11 +556,12 @@ pub fn build_side_tabs_panel(
         SideTab::Sources => crate::views::chat::sources_drawer::build_sources_drawer_body(s, k, t)
             .unwrap_or_else(|| context_sidebar::build_files_tab_body(s, k, t, layer)),
         SideTab::File { path, .. } => {
+            let active_ws = active_preview_workspace_id(s);
             let preview = s
                 .active_file_preview
                 .as_ref()
-                .filter(|p| p.path == *path)
-                .or_else(|| s.shell_ui.open_file_previews.get(path));
+                .filter(|p| p.path == *path && active_ws == Some(p.workspace_id.as_str()))
+                .or_else(|| open_file_preview(s, path));
             if let Some(preview) = preview {
                 banners::build_inline_file_preview(s, preview, k, t, true)
             } else {
@@ -627,6 +676,7 @@ mod tests {
         assert_eq!(s.shell_ui.side_tabs.len(), 3);
         assert_eq!(s.shell_ui.active_side_tab, Some(SideTab::Sources));
 
+        s.active_workspace_id = Some("ws-1".into());
         s.active_file_preview = Some(FilePreviewState {
             workspace_id: "ws-1".into(),
             path: "/tmp/demo.png".into(),
@@ -634,7 +684,7 @@ mod tests {
             ..Default::default()
         });
         s.shell_ui.open_file_previews.insert(
-            "/tmp/demo.png".into(),
+            ("ws-1".into(), "/tmp/demo.png".into()),
             s.active_file_preview.clone().unwrap(),
         );
         open_file_tab(&mut s, "/tmp/demo.png".into(), "demo.png".into());
@@ -644,9 +694,10 @@ mod tests {
             title: "report.pdf".into(),
             ..Default::default()
         };
-        s.shell_ui
-            .open_file_previews
-            .insert("/tmp/report.pdf".into(), pdf_preview.clone());
+        s.shell_ui.open_file_previews.insert(
+            ("ws-1".into(), "/tmp/report.pdf".into()),
+            pdf_preview.clone(),
+        );
         s.active_file_preview = Some(pdf_preview);
         open_file_tab(&mut s, "/tmp/report.pdf".into(), "report.pdf".into());
         let (tabs, active) = effective_side_tabs(&s);
@@ -765,7 +816,10 @@ mod tests {
 
     #[test]
     fn effective_side_tabs_deduplicates_file_tab_by_path_when_title_changes() {
-        let mut s = AppState::default();
+        let mut s = AppState {
+            active_workspace_id: Some("ws-1".into()),
+            ..Default::default()
+        };
         s.shell_ui.side_tabs = vec![SideTab::File {
             path: "/tmp/report.pdf".into(),
             title: "report.pdf".into(),
@@ -783,5 +837,70 @@ mod tests {
             .filter(|t| matches!(t, SideTab::File { path, .. } if path == "/tmp/report.pdf"))
             .count();
         assert_eq!(matching, 1);
+    }
+
+    #[test]
+    fn open_file_previews_and_active_preview_are_scoped_per_workspace() {
+        let mut s = AppState::default();
+        let path = "/shared/README.md".to_string();
+        let tab = SideTab::File {
+            path: path.clone(),
+            title: "README.md".into(),
+        };
+        let preview_a = FilePreviewState {
+            workspace_id: "ws-a".into(),
+            path: path.clone(),
+            title: "README.md".into(),
+            content: Some("from-a".into()),
+            ..Default::default()
+        };
+        let preview_b = FilePreviewState {
+            workspace_id: "ws-b".into(),
+            path: path.clone(),
+            title: "README.md".into(),
+            content: Some("from-b".into()),
+            ..Default::default()
+        };
+        s.shell_ui
+            .open_file_previews
+            .insert(("ws-a".into(), path.clone()), preview_a.clone());
+        s.shell_ui
+            .open_file_previews
+            .insert(("ws-b".into(), path.clone()), preview_b);
+        s.active_workspace_id = Some("ws-a".into());
+        s.active_file_preview = Some(preview_a);
+        open_file_tab(&mut s, path.clone(), "README.md".into());
+
+        assert_eq!(
+            open_file_preview(&s, &path).and_then(|p| p.content.as_deref()),
+            Some("from-a")
+        );
+        s.active_workspace_id = Some("ws-b".into());
+        assert_eq!(
+            open_file_preview(&s, &path).and_then(|p| p.content.as_deref()),
+            Some("from-b")
+        );
+
+        // Switching to a workspace without that file hides the tab even if active_file_preview is stale.
+        s.active_workspace_id = Some("ws-c".into());
+        let (tabs_c, _) = effective_side_tabs(&s);
+        assert!(!tabs_c.contains(&tab));
+
+        // Closing the tab in ws-a leaves ws-b's preview and tab intact.
+        s.active_workspace_id = Some("ws-a".into());
+        close_side_tab(&mut s, &tab);
+        assert!(
+            !s.shell_ui
+                .open_file_previews
+                .contains_key(&("ws-a".into(), path.clone()))
+        );
+        assert!(
+            s.shell_ui
+                .open_file_previews
+                .contains_key(&("ws-b".into(), path.clone()))
+        );
+        s.active_workspace_id = Some("ws-b".into());
+        let (tabs_b, _) = effective_side_tabs(&s);
+        assert!(tabs_b.contains(&tab));
     }
 }

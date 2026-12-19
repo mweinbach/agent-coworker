@@ -17,7 +17,7 @@ use crate::context::{
     BuiltinTool, DnsOverrideFn, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput,
     ToolResult, assert_write_path_allowed, normalize_and_validate_args,
 };
-use crate::mutation::with_file_mutation;
+use crate::mutation::{ExistingRead, StagedContent, with_file_mutation_staged};
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_FETCH_BYTES: usize = 5 * 1024 * 1024;
@@ -615,17 +615,22 @@ async fn download_response_to_workspace(
         let slot_for_write = Arc::clone(&bytes_slot);
         let raced = Arc::new(AtomicBool::new(false));
         let raced_flag = Arc::clone(&raced);
-        let write_res = with_file_mutation(&candidate, ctx, "webFetch", move |existing| {
-            if existing.exists {
-                raced_flag.store(true, Ordering::SeqCst);
-                return Err(ToolError::Execution("download target exists".to_owned()));
-            }
-            let payload = slot_for_write
-                .lock()
-                .take()
-                .ok_or_else(|| ToolError::Execution("download buffer unavailable".to_owned()))?;
-            Ok((payload, ()))
-        })
+        let write_res = with_file_mutation_staged(
+            &candidate,
+            ctx,
+            "webFetch",
+            ExistingRead::Prefix(0),
+            move |existing| {
+                if existing.exists {
+                    raced_flag.store(true, Ordering::SeqCst);
+                    return Err(ToolError::Execution("download target exists".to_owned()));
+                }
+                let payload = slot_for_write.lock().take().ok_or_else(|| {
+                    ToolError::Execution("download buffer unavailable".to_owned())
+                })?;
+                Ok((StagedContent::Replace(payload), ()))
+            },
+        )
         .await;
         match write_res {
             Ok(()) => {
@@ -851,6 +856,78 @@ impl BuiltinTool for WebFetchTool {
 
 const WEB_FETCH_ABORTED: &str = "webFetch aborted.";
 const WEB_SEARCH_ABORTED: &str = "webSearch aborted.";
+
+fn is_loopback_url_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn validate_web_search_endpoint(label: &str, raw: &str) -> ToolResult<Url> {
+    let url = Url::parse(raw.trim()).map_err(|e| {
+        ToolError::Execution(format!("Invalid {label} search endpoint URL '{raw}': {e}"))
+    })?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ToolError::Execution(format!(
+            "Blocked {label} search endpoint URL containing embedded credentials."
+        )));
+    }
+    let allowed = match url.scheme() {
+        "https" => url.host().is_some(),
+        "http" => is_loopback_url_host(&url),
+        _ => false,
+    };
+    if !allowed {
+        return Err(ToolError::Execution(format!(
+            "Blocked {label} search endpoint URL: must use https:// (or http:// on a loopback host)."
+        )));
+    }
+    Ok(url)
+}
+
+fn build_web_search_client(endpoint: &Url) -> ToolResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(RedirectPolicy::none())
+        .timeout(Duration::from_secs(20));
+    if is_loopback_url_host(endpoint) {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| ToolError::Execution(format!("HTTP client error: {e}")))
+}
+
+async fn read_json_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> ToolResult<Value> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(ToolError::Execution(format!(
+            "{label} search response exceeded {max_bytes}-byte limit"
+        )));
+    }
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res
+            .map_err(|e| ToolError::Execution(format!("{label} search body read error: {e}")))?;
+        if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+            return Err(ToolError::Execution(format!(
+                "{label} search response exceeded {max_bytes}-byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf)
+        .map_err(|e| ToolError::Execution(format!("Invalid {label} JSON: {e}")))
+}
 
 pub struct WebSearchTool;
 
@@ -1159,75 +1236,47 @@ impl BuiltinTool for WebSearchTool {
             .clamp(1, 20);
 
         let (provider_name, api_key) = Self::resolve_provider_and_key(ctx)?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|e| ToolError::Execution(format!("HTTP client error: {e}")))?;
-
-        if provider_name == "exa" {
+        let (endpoint_raw, payload, label) = if provider_name == "exa" {
             let endpoint = ctx
                 .env
                 .get("COWORK_EXA_SEARCH_URL")
                 .cloned()
                 .unwrap_or_else(|| "https://api.exa.ai/search".to_owned());
-            let payload = build_exa_search_payload(&query, max_results, &args);
-            let request = client
-                .post(&endpoint)
-                .header("x-api-key", api_key)
-                .json(&payload)
-                .send();
-            let data: Value = race_with_cancel(ctx, WEB_SEARCH_ABORTED, async {
-                let resp = request
-                    .await
-                    .map_err(|e| ToolError::Execution(format!("Exa search request failed: {e}")))?;
-                if !resp.status().is_success() {
-                    return Err(ToolError::Execution(format!(
-                        "Exa search failed with HTTP {}",
-                        resp.status().as_u16()
-                    )));
-                }
-                resp.json()
-                    .await
-                    .map_err(|e| ToolError::Execution(format!("Invalid Exa JSON: {e}")))
-            })
-            .await?;
-            let results = data
-                .get("results")
-                .and_then(Value::as_array)
+            (
+                endpoint,
+                build_exa_search_payload(&query, max_results, &args),
+                "Exa",
+            )
+        } else {
+            let endpoint = ctx
+                .env
+                .get("COWORK_PARALLEL_SEARCH_URL")
                 .cloned()
-                .unwrap_or_default();
-            return Ok(ToolOutput::Json(json!({
-                "provider": "exa",
-                "query": query,
-                "count": results.len(),
-                "results": results,
-            })));
-        }
-
-        let endpoint = ctx
-            .env
-            .get("COWORK_PARALLEL_SEARCH_URL")
-            .cloned()
-            .unwrap_or_else(|| "https://api.parallel.ai/v1beta/search".to_owned());
-        let payload = build_parallel_search_payload(&query, max_results);
+                .unwrap_or_else(|| "https://api.parallel.ai/v1beta/search".to_owned());
+            (
+                endpoint,
+                build_parallel_search_payload(&query, max_results),
+                "Parallel",
+            )
+        };
+        let endpoint = validate_web_search_endpoint(label, &endpoint_raw)?;
+        let client = build_web_search_client(&endpoint)?;
         let request = client
-            .post(&endpoint)
+            .post(endpoint)
             .header("x-api-key", api_key)
             .json(&payload)
             .send();
         let data: Value = race_with_cancel(ctx, WEB_SEARCH_ABORTED, async {
-            let resp = request.await.map_err(|e| {
-                ToolError::Execution(format!("Parallel search request failed: {e}"))
-            })?;
+            let resp = request
+                .await
+                .map_err(|e| ToolError::Execution(format!("{label} search request failed: {e}")))?;
             if !resp.status().is_success() {
                 return Err(ToolError::Execution(format!(
-                    "Parallel search failed with HTTP {}",
+                    "{label} search failed with HTTP {}",
                     resp.status().as_u16()
                 )));
             }
-            resp.json()
-                .await
-                .map_err(|e| ToolError::Execution(format!("Invalid Parallel JSON: {e}")))
+            read_json_bounded(resp, MAX_FETCH_BYTES, label).await
         })
         .await?;
         let results = data
@@ -1236,7 +1285,7 @@ impl BuiltinTool for WebSearchTool {
             .cloned()
             .unwrap_or_default();
         Ok(ToolOutput::Json(json!({
-            "provider": "parallel",
+            "provider": provider_name,
             "query": query,
             "count": results.len(),
             "results": results,
@@ -1283,5 +1332,106 @@ mod tests {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(!is_blocked_ip(ip), "{allowed} should not be blocked");
         }
+    }
+
+    #[test]
+    fn validate_web_search_endpoint_requires_https_or_loopback_http_without_userinfo() {
+        for ok in [
+            "https://api.exa.ai/search",
+            "https://api.parallel.ai/v1beta/search",
+            "http://127.0.0.1:8080/search",
+            "http://[::1]:8080/search",
+            "http://localhost:8080/search",
+        ] {
+            assert!(
+                validate_web_search_endpoint("Exa", ok).is_ok(),
+                "{ok} should be accepted"
+            );
+        }
+        for bad in [
+            "http://api.exa.ai/search",
+            "http://10.0.0.1/search",
+            "file:///etc/passwd",
+            "https://user:pass@api.exa.ai/search",
+            "http://user@127.0.0.1:8080/search",
+        ] {
+            assert!(
+                validate_web_search_endpoint("Exa", bad).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn web_search_client_disables_redirects_and_read_json_bounded_caps_size() {
+        use std::convert::Infallible;
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::StatusCode;
+        use axum::response::Response;
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&target_hits);
+        let app = Router::new()
+            .route("/ok", get(|| async { r#"{"ok":1}"# }))
+            .route("/over", get(|| async { r#"{"ok":12}"# }))
+            .route(
+                "/chunked",
+                get(|| async {
+                    let stream = futures_util::stream::iter([
+                        Ok::<_, Infallible>(axum::body::Bytes::from_static(br#"{"ok":"#)),
+                        Ok(axum::body::Bytes::from_static(br#"123456}"#)),
+                    ]);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/redir",
+                get(|| async { (StatusCode::FOUND, [("location", "/target")], "") }),
+            )
+            .route(
+                "/target",
+                get(move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "ok"
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_web_search_client(&Url::parse(&base).unwrap()).unwrap();
+
+        let resp = client.get(format!("{base}/ok")).send().await.unwrap();
+        assert_eq!(
+            read_json_bounded(resp, 8, "Exa").await.unwrap(),
+            json!({ "ok": 1 })
+        );
+
+        let resp = client.get(format!("{base}/over")).send().await.unwrap();
+        let err = read_json_bounded(resp, 8, "Exa").await.unwrap_err();
+        assert!(err.to_string().contains("exceeded 8-byte limit"), "{err}");
+
+        let resp = client.get(format!("{base}/chunked")).send().await.unwrap();
+        let err = read_json_bounded(resp, 8, "Exa").await.unwrap_err();
+        assert!(err.to_string().contains("exceeded 8-byte limit"), "{err}");
+
+        let redir = client.get(format!("{base}/redir")).send().await.unwrap();
+        assert_eq!(redir.status(), StatusCode::FOUND);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        server.abort();
     }
 }

@@ -32,13 +32,12 @@ use uuid::Uuid;
 
 use crate::credential_proxy::merge_loopback_no_proxy;
 use crate::managed_runtime::{
-    ChecksumAlgorithm, DEFAULT_MAX_METADATA_BYTES, DEFAULT_METADATA_TIMEOUT,
-    InstalledManagedBinary, ManagedRuntimeInstallStatus, ManagedRuntimeTarget,
-    atomic_promote_managed_runtime, build_install_http_client,
-    build_install_http_client_with_redirect, build_isolated_runtime_env, download_and_verify,
-    extract_executable_from_tar_gz, fetch_bounded_bytes, in_flight_install_lock,
-    managed_current_path, managed_executable_path, managed_runtime_root,
-    promote_existing_managed_runtime, resolve_installed_managed_command,
+    ChecksumAlgorithm, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_METADATA_BYTES,
+    DEFAULT_METADATA_TIMEOUT, InstalledManagedBinary, ManagedRuntimeInstallStatus,
+    ManagedRuntimeTarget, atomic_promote_managed_runtime, build_install_http_client_with_redirect,
+    build_isolated_runtime_env, download_and_verify, extract_executable_from_tar_gz,
+    fetch_bounded_bytes, in_flight_install_lock, managed_current_path, managed_executable_path,
+    managed_runtime_root, promote_existing_managed_runtime, resolve_installed_managed_command,
     resolve_managed_runtime_status, validate_download_limits,
 };
 
@@ -131,8 +130,73 @@ impl AntigravityAcpInstallOptions {
     }
 
     fn allows_insecure_http(&self) -> bool {
-        self.manifest_base_url.trim().starts_with("http://")
+        validate_antigravity_url(&self.manifest_base_url, true)
+            .is_some_and(|parsed| parsed.scheme() == "http")
     }
+}
+
+fn is_strict_loopback_url(parsed: &url::Url) -> bool {
+    parsed.username().is_empty()
+        && parsed.password().is_none()
+        && match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+            Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            None => false,
+        }
+}
+
+fn validate_antigravity_url(raw: &str, allow_loopback_http: bool) -> Option<url::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    match parsed.scheme() {
+        "https" if parsed.has_host() => Some(parsed),
+        "http" if allow_loopback_http && is_strict_loopback_url(&parsed) => Some(parsed),
+        _ => None,
+    }
+}
+
+fn build_custom_antigravity_http_client(
+    allow_loopback_http: bool,
+    bypass_proxy: bool,
+) -> Result<reqwest::Client, String> {
+    let allow_redirect = move |next: &url::Url| {
+        validate_antigravity_url(next.as_str(), allow_loopback_http).is_some()
+    };
+    if !bypass_proxy {
+        return build_install_http_client_with_redirect(ANTIGRAVITY_DISPLAY_NAME, allow_redirect);
+    }
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > 10 {
+            return attempt.error("too many redirects");
+        }
+        if attempt
+            .previous()
+            .iter()
+            .any(|prev| prev.scheme() == "https")
+            && attempt.url().scheme() != "https"
+        {
+            return attempt.error("refused redirect downgrading HTTPS to non-HTTPS");
+        }
+        if !allow_redirect(attempt.url()) {
+            return attempt.error("refused redirect to disallowed URL");
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .redirect(policy)
+        .no_proxy()
+        .build()
+        .map_err(|e| {
+            format!("Failed to build HTTP client for {ANTIGRAVITY_DISPLAY_NAME} install: {e}")
+        })
 }
 
 pub fn antigravity_platform_key(target: &ManagedRuntimeTarget) -> Result<&'static str, String> {
@@ -357,6 +421,7 @@ fn read_cached_release(
     platform_key: &str,
     opts: &AntigravityAcpInstallOptions,
 ) -> Option<AntigravityAcpRelease> {
+    validate_antigravity_url(&opts.manifest_base_url, true)?;
     let raw = fs::read_to_string(manifest_cache_path(cowork_home, platform_key)).ok()?;
     let release: AntigravityAcpRelease = serde_json::from_str(&raw).ok()?;
     validate_release_for_source(
@@ -427,9 +492,7 @@ fn validate_release(
             "Antigravity ACP manifest returned an invalid version: '{version}'."
         ));
     }
-    let https = release.url.starts_with("https://");
-    let allowed_http = allow_insecure_http && release.url.starts_with("http://");
-    if !(https || allowed_http) {
+    if validate_antigravity_url(&release.url, allow_insecure_http).is_none() {
         return Err("Antigravity ACP manifest returned an invalid download URL.".to_owned());
     }
     let sha = release.sha512.trim();
@@ -511,17 +574,26 @@ async fn fetch_antigravity_release(
     opts: &AntigravityAcpInstallOptions,
     platform_key: &str,
 ) -> Result<AntigravityAcpRelease, String> {
+    let manifest_base = validate_antigravity_url(&opts.manifest_base_url, true).ok_or_else(
+        || {
+            "Antigravity ACP manifest base URL must use https:// (or loopback http://) without userinfo."
+                .to_owned()
+        },
+    )?;
     let client = if opts.uses_official_source() {
         build_install_http_client_with_redirect(
             ANTIGRAVITY_DISPLAY_NAME,
             antigravity_manifest_redirect_is_allowlisted,
         )?
     } else {
-        build_install_http_client(ANTIGRAVITY_DISPLAY_NAME)?
+        build_custom_antigravity_http_client(
+            opts.allows_insecure_http(),
+            is_strict_loopback_url(&manifest_base),
+        )?
     };
     let manifest_url = format!(
         "{}/manifests/{platform_key}.json",
-        opts.manifest_base_url.trim().trim_end_matches('/')
+        manifest_base.as_str().trim_end_matches('/')
     );
     let bytes = fetch_bounded_bytes(
         &client,
@@ -1040,18 +1112,21 @@ async fn install_antigravity_acp_release(
             }
         },
     };
-    validate_release_for_source(
-        &release,
-        opts.uses_official_source(),
-        opts.allows_insecure_http(),
-    )?;
+    validate_antigravity_url(&opts.manifest_base_url, true).ok_or_else(|| {
+        "Antigravity ACP manifest base URL must use https:// (or loopback http://) without userinfo."
+            .to_owned()
+    })?;
+    let allow_loopback_http = opts.allows_insecure_http();
+    validate_release_for_source(&release, opts.uses_official_source(), allow_loopback_http)?;
 
     let client = if opts.uses_official_source() {
         build_install_http_client_with_redirect(ANTIGRAVITY_DISPLAY_NAME, |next| {
             antigravity_download_url_is_allowlisted(next.as_str())
         })?
     } else {
-        build_install_http_client(ANTIGRAVITY_DISPLAY_NAME)?
+        let release_is_loopback = validate_antigravity_url(&release.url, allow_loopback_http)
+            .is_some_and(|parsed| is_strict_loopback_url(&parsed));
+        build_custom_antigravity_http_client(allow_loopback_http, release_is_loopback)?
     };
     let staging_root = managed_runtime_root(cowork_home, ANTIGRAVITY_RUNTIME_DIR).join(".staging");
     fs::create_dir_all(&staging_root)
@@ -1454,5 +1529,136 @@ mod tests {
         let settings = fs::read_to_string(dir.join("antigravity-cli/settings.json")).unwrap();
         let parsed: Value = serde_json::from_str(&settings).unwrap();
         assert!(parsed.get("modelProvider").is_none());
+    }
+
+    #[test]
+    fn custom_source_url_validation_restricts_http_to_loopback_and_rejects_userinfo() {
+        let opts_for = |base: &str| AntigravityAcpInstallOptions {
+            manifest_base_url: base.to_owned(),
+            target: None,
+            download_timeout: None,
+            max_download_bytes: None,
+        };
+        let release_for = |url: &str| AntigravityAcpRelease {
+            version: "1.5.32".to_owned(),
+            url: url.to_owned(),
+            sha512: "a".repeat(128),
+            fetched_at: Some(now_epoch_secs()),
+        };
+
+        // HTTPS manifest allows HTTPS release URLs only (never plain HTTP or userinfo).
+        let https_opts = opts_for("https://mirror.example");
+        assert!(validate_antigravity_url(&https_opts.manifest_base_url, true).is_some());
+        assert!(!https_opts.allows_insecure_http());
+        assert!(
+            validate_release_for_source(
+                &release_for("https://mirror.example/agy.tar.gz"),
+                false,
+                https_opts.allows_insecure_http()
+            )
+            .is_ok()
+        );
+        for rejected in [
+            "http://127.0.0.1:8080/agy.tar.gz",
+            "http://localhost:8080/agy.tar.gz",
+            "http://mirror.example/agy.tar.gz",
+            "https://user:pass@mirror.example/agy.tar.gz",
+            "https://user@mirror.example/agy.tar.gz",
+            "ftp://mirror.example/agy.tar.gz",
+        ] {
+            assert!(
+                validate_release_for_source(
+                    &release_for(rejected),
+                    false,
+                    https_opts.allows_insecure_http()
+                )
+                .is_err(),
+                "{rejected} must be rejected for HTTPS manifest"
+            );
+        }
+
+        // Strict loopback HTTP manifest permits strict loopback HTTP (and HTTPS) release URLs,
+        // never non-loopback HTTP or userinfo.
+        for base in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://LOCALHOST:8080",
+            "http://[::1]:8080",
+        ] {
+            let opts = opts_for(base);
+            assert!(validate_antigravity_url(base, true).is_some(), "{base}");
+            assert!(opts.allows_insecure_http(), "{base}");
+            for allowed in [
+                "http://127.0.0.1:9000/agy.tar.gz",
+                "http://localhost:9000/agy.tar.gz",
+                "http://[::1]:9000/agy.tar.gz",
+                "https://mirror.example/agy.tar.gz",
+            ] {
+                assert!(
+                    validate_release_for_source(
+                        &release_for(allowed),
+                        false,
+                        opts.allows_insecure_http()
+                    )
+                    .is_ok(),
+                    "{allowed} must be allowed for {base}"
+                );
+            }
+            for rejected in [
+                "http://mirror.example/agy.tar.gz",
+                "http://127.0.0.2:9000/agy.tar.gz",
+                "http://169.254.169.254/agy.tar.gz",
+                "http://user@127.0.0.1:9000/agy.tar.gz",
+                "http://user:pass@localhost:9000/agy.tar.gz",
+                "ftp://127.0.0.1:9000/agy.tar.gz",
+            ] {
+                assert!(
+                    validate_release_for_source(
+                        &release_for(rejected),
+                        false,
+                        opts.allows_insecure_http()
+                    )
+                    .is_err(),
+                    "{rejected} must be rejected for {base}"
+                );
+            }
+        }
+
+        // Non-loopback HTTP, userinfo, and invalid manifest base URLs are rejected.
+        for bad_base in [
+            "http://mirror.example",
+            "http://127.0.0.2:8080",
+            "http://localhost.evil.example:8080",
+            "http://user@127.0.0.1:8080",
+            "https://user:pass@mirror.example",
+            "ftp://mirror.example",
+            "not-a-url",
+        ] {
+            let opts = opts_for(bad_base);
+            assert!(
+                validate_antigravity_url(bad_base, true).is_none(),
+                "{bad_base} must be rejected"
+            );
+            assert!(!opts.allows_insecure_http(), "{bad_base}");
+        }
+
+        // Invalid manifest base URLs do not read stale cached releases either.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cowork_home = tmp.path().join(".cowork");
+        write_cached_release(
+            &cowork_home,
+            "linux_amd64",
+            &release_for("https://mirror.example/agy.tar.gz"),
+        )
+        .unwrap();
+        assert!(read_cached_release(&cowork_home, "linux_amd64", &https_opts).is_some());
+        assert!(
+            read_cached_release(
+                &cowork_home,
+                "linux_amd64",
+                &opts_for("http://mirror.example")
+            )
+            .is_none()
+        );
     }
 }

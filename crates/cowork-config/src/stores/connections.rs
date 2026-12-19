@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::read_store_file_to_string;
 use crate::error::{ConfigError, Result};
 use crate::file_lock::{FileLockOptions, file_lock_root_for_cowork_home, with_file_lock};
 use crate::paths::{
@@ -234,7 +234,7 @@ pub fn read_connection_store_sync(paths: &AiCoworkerPaths) -> Result<ConnectionS
 /// every credential it still holds.
 pub fn read_connection_store_for_update_sync(paths: &AiCoworkerPaths) -> Result<ConnectionStore> {
     ensure_ai_coworker_home(paths)?;
-    let raw = match fs::read_to_string(&paths.connections_file) {
+    let raw = match read_store_file_to_string(&paths.connections_file) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ConnectionStore::empty()),
         Err(source) => {
@@ -322,7 +322,7 @@ pub fn get_saved_provider_api_key(
 ) -> Result<Option<String>> {
     let empty_env = HashMap::new();
     let paths = get_ai_coworker_paths(Some(homedir), &empty_env);
-    let raw = match fs::read_to_string(&paths.connections_file) {
+    let raw = match read_store_file_to_string(&paths.connections_file) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
@@ -344,6 +344,8 @@ pub fn get_saved_provider_api_key(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn temp_paths() -> (tempfile::TempDir, AiCoworkerPaths) {

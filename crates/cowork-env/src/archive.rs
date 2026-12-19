@@ -14,6 +14,8 @@ pub const MAX_ARCHIVE_ENTRY_COUNT: usize = 200_000;
 pub const MAX_ARCHIVE_UNPACKED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 const MAX_SYMLINK_DEPTH: usize = 40;
+/// Maximum symlink target length accepted when extracting v1 ZIP runtime archives (8 KiB).
+const MAX_SYMLINK_TARGET_BYTES: u64 = 8_192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {
@@ -432,12 +434,20 @@ pub fn extract_v1_zip_archive(archive_path: &Path, dest_dir: &Path) -> Result<()
 
         if is_symlink {
             let mut link_bytes = Vec::new();
-            copy_capped(
-                &mut entry,
-                &mut link_bytes,
-                &mut total_unpacked_bytes,
-                &rel_path,
-            )?;
+            (&mut entry)
+                .take(MAX_SYMLINK_TARGET_BYTES + 1)
+                .read_to_end(&mut link_bytes)?;
+            if link_bytes.len() as u64 > MAX_SYMLINK_TARGET_BYTES {
+                return Err(EnvError::Archive(format!(
+                    "Runtime zip symlink target at {rel_path} exceeds maximum length ({MAX_SYMLINK_TARGET_BYTES} bytes)"
+                )));
+            }
+            total_unpacked_bytes = total_unpacked_bytes.saturating_add(link_bytes.len() as u64);
+            if total_unpacked_bytes > MAX_ARCHIVE_UNPACKED_BYTES {
+                return Err(EnvError::Archive(format!(
+                    "Runtime archive exceeds maximum unpacked size ({MAX_ARCHIVE_UNPACKED_BYTES} bytes) while reading {rel_path}"
+                )));
+            }
             let target = String::from_utf8(link_bytes).map_err(|_| {
                 EnvError::Archive(format!("Non-UTF-8 symlink target at {rel_path}"))
             })?;
@@ -586,4 +596,43 @@ pub fn extract_v2_tar_zst_archive(archive_path: &Path, dest_dir: &Path) -> Resul
 
     create_deferred_symlinks(dest_dir, &deferred_symlinks)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_symlink_zip(path: &Path, target: &str) {
+        let file = File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        zw.add_symlink("link", target, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn extract_v1_zip_archive_rejects_oversized_symlink_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+
+        let oversized_zip = dir.path().join("oversized.zip");
+        let oversized_target = "a".repeat(MAX_SYMLINK_TARGET_BYTES as usize + 1);
+        write_symlink_zip(&oversized_zip, &oversized_target);
+        let err = extract_v1_zip_archive(&oversized_zip, &dest).unwrap_err();
+        assert!(
+            matches!(err, EnvError::Archive(ref msg) if msg.contains("exceeds maximum length")),
+            "expected oversized symlink error, got {err:?}"
+        );
+
+        // Exact limit passes the length check and proceeds to target safety validation.
+        let exact_zip = dir.path().join("exact.zip");
+        let exact_target = format!("/{}", "a".repeat(MAX_SYMLINK_TARGET_BYTES as usize - 1));
+        assert_eq!(exact_target.len() as u64, MAX_SYMLINK_TARGET_BYTES);
+        write_symlink_zip(&exact_zip, &exact_target);
+        let err = extract_v1_zip_archive(&exact_zip, &dest).unwrap_err();
+        assert!(
+            matches!(err, EnvError::Archive(ref msg) if msg.contains("Absolute runtime symlink target")),
+            "expected target validation after exact-limit read, got {err:?}"
+        );
+    }
 }

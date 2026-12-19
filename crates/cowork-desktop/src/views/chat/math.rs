@@ -1479,13 +1479,24 @@ fn global_math_cache() -> &'static MathRasterCache {
                 while let Ok(first_job) = rx.recv() {
                     let mut wakers: Vec<Arc<dyn Fn() + Send + Sync>> = Vec::new();
                     let mut run_job = |job: RasterJob| {
-                        let entry = rasterize_layout_to_entry(
-                            &job.layout,
-                            job.px_per_em,
-                            job.color,
-                            job.render_scale,
-                            Some(job.pixels),
-                        );
+                        let entry =
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                rasterize_layout_to_entry(
+                                    &job.layout,
+                                    job.px_per_em,
+                                    job.color,
+                                    job.render_scale,
+                                    Some(job.pixels),
+                                )
+                            })) {
+                                Ok(entry) => entry,
+                                Err(_) => {
+                                    tracing::warn!(
+                                        "math raster worker panicked while rasterizing formula"
+                                    );
+                                    CachedMathEntry::Failed
+                                }
+                            };
                         if let Some(cache) = CACHE.get() {
                             let raster_gen = RASTER_GENERATION.load(Ordering::Relaxed);
                             let _ = cache.insert_entry(job.key, entry, raster_gen);
@@ -1508,7 +1519,11 @@ fn global_math_cache() -> &'static MathRasterCache {
                     }
                     RASTER_GENERATION.fetch_add(1, Ordering::Release);
                     for wake in wakers {
-                        (wake)();
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (wake)()))
+                            .is_err()
+                        {
+                            tracing::warn!("math raster worker waker panicked");
+                        }
                     }
                 }
             });
@@ -1530,6 +1545,22 @@ impl MathRasterCache {
             return false;
         };
         guard.insert(key, entry, current_gen)
+    }
+
+    fn enqueue_pending_job(
+        &self,
+        pending: CachedMathEntry,
+        job: RasterJob,
+        current_gen: u64,
+    ) -> bool {
+        if !self.insert_entry(job.key.clone(), pending, current_gen) {
+            return false;
+        }
+        if let Err(err) = self.worker_tx.send(job) {
+            let _ = self.insert_entry(err.0.key, CachedMathEntry::Failed, current_gen);
+            return false;
+        }
+        true
     }
 
     fn resolve_layout(&self, tex: &str, display: bool) -> Option<Arc<KatexLayout>> {
@@ -1668,18 +1699,6 @@ pub fn resolve_math_formula(
         let width_pt = ((layout.width as f32 * em_pt) + 2.0).max(4.0);
         let height_pt = (((layout.height + layout.depth) as f32 * em_pt) + 2.0).max(em_pt);
         let baseline_pt = ((layout.height as f32 * em_pt) + 1.0).clamp(0.0, height_pt);
-        if !cache.insert_entry(
-            key.clone(),
-            CachedMathEntry::Pending {
-                pixels: pixels.clone(),
-                width_pt,
-                height_pt,
-                baseline_pt,
-            },
-            current_gen,
-        ) {
-            return MathRenderOutcome::Failed;
-        }
         let job = RasterJob {
             key,
             layout,
@@ -1689,7 +1708,16 @@ pub fn resolve_math_formula(
             pixels: pixels.clone(),
             waker: Arc::clone(wake),
         };
-        if cache.worker_tx.send(job).is_err() {
+        if !cache.enqueue_pending_job(
+            CachedMathEntry::Pending {
+                pixels: pixels.clone(),
+                width_pt,
+                height_pt,
+                baseline_pt,
+            },
+            job,
+            current_gen,
+        ) {
             return MathRenderOutcome::Failed;
         }
         return MathRenderOutcome::Pending {
@@ -2625,5 +2653,56 @@ Result is **$$E = mc^2$$** in `foo_bar` ([spec](cit://1)), price \\$5.
                 MathInlineSpan::Math("x^2".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn enqueue_pending_job_marks_failed_when_worker_channel_is_closed() {
+        let (tx, rx) = mpsc::channel::<RasterJob>();
+        drop(rx);
+        let cache = MathRasterCache {
+            ctx: KatexContext::default(),
+            layouts: Mutex::new(LruMap::new(4)),
+            entries: Mutex::new(MathEntryCache::new(4, 8)),
+            worker_tx: tx,
+        };
+        let layout = cache.resolve_layout("x^2", false).expect("valid TeX");
+        let key = MathCacheKey {
+            tex: "x^2".to_string(),
+            display: false,
+            rgba32: 0x0000_00ff,
+            px_per_em_bits: 30.0_f32.to_bits(),
+            render_scale_q: 200,
+        };
+        let pixels = Pixels::new();
+        let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let enqueued = cache.enqueue_pending_job(
+            CachedMathEntry::Pending {
+                pixels: pixels.clone(),
+                width_pt: 10.0,
+                height_pt: 10.0,
+                baseline_pt: 8.0,
+            },
+            RasterJob {
+                key: key.clone(),
+                layout,
+                px_per_em: 30.0,
+                color: KatexColor {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                },
+                render_scale: 2.0,
+                pixels,
+                waker,
+            },
+            1,
+        );
+        assert!(!enqueued);
+        let mut entries = cache.entries.lock().expect("entries lock");
+        assert!(matches!(
+            entries.get(&key, 1),
+            Some(CachedMathEntry::Failed)
+        ));
     }
 }

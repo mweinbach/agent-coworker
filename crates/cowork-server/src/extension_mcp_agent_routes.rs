@@ -1816,7 +1816,7 @@ impl ServerRuntimeState {
                     plugin_scope.as_deref(),
                 )
                 .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, m))?;
-                if source == McpConfigSource::User || plugin_scope.as_deref() == Some("user") {
+                if mcp_set_enabled_invalidates_all(source, plugin_scope.as_deref()) {
                     self.mcp_tool_cache.invalidate_all().await;
                 } else {
                     self.mcp_tool_cache
@@ -2787,6 +2787,11 @@ fn plugin_mutation_invalidates_all_mcp(scope: Option<&str>) -> bool {
     scope != Some("workspace")
 }
 
+fn mcp_set_enabled_invalidates_all(source: McpConfigSource, plugin_scope: Option<&str>) -> bool {
+    source == McpConfigSource::User
+        || (source == McpConfigSource::Plugin && plugin_mutation_invalidates_all_mcp(plugin_scope))
+}
+
 fn opt_plugin_scope(
     method: &str,
     map: &Map<String, Value>,
@@ -2961,5 +2966,38 @@ mod tests {
         assert!(plugin_mutation_invalidates_all_mcp(Some("user")));
         assert!(plugin_mutation_invalidates_all_mcp(None));
         assert!(!plugin_mutation_invalidates_all_mcp(Some("workspace")));
+    }
+
+    #[test]
+    fn mcp_set_enabled_invalidates_all_for_user_and_non_workspace_plugins() {
+        assert!(mcp_set_enabled_invalidates_all(McpConfigSource::User, None));
+        assert!(mcp_set_enabled_invalidates_all(
+            McpConfigSource::User,
+            Some("workspace")
+        ));
+        assert!(mcp_set_enabled_invalidates_all(
+            McpConfigSource::Plugin,
+            Some("user")
+        ));
+        assert!(mcp_set_enabled_invalidates_all(
+            McpConfigSource::Plugin,
+            None
+        ));
+        assert!(!mcp_set_enabled_invalidates_all(
+            McpConfigSource::Plugin,
+            Some("workspace")
+        ));
+        assert!(!mcp_set_enabled_invalidates_all(
+            McpConfigSource::Workspace,
+            None
+        ));
+        assert!(!mcp_set_enabled_invalidates_all(
+            McpConfigSource::Workspace,
+            Some("user")
+        ));
+        assert!(!mcp_set_enabled_invalidates_all(
+            McpConfigSource::System,
+            None
+        ));
     }
 }

@@ -8,6 +8,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { parseArgs as parseNodeArgs } from "node:util";
 
+import { redactCredentialText } from "../../../src/diagnostics/sensitiveText";
 import { binaryName, resolveSpawn, which } from "../../../src/platform/exec";
 import { coworkHome, home } from "../../../src/platform/paths";
 import type {
@@ -1154,7 +1155,7 @@ export async function executeRawLoopRun(
         runId: run.id,
         attempt,
         ok: outcome.ok,
-        ...(outcome.error === undefined ? {} : { error: outcome.error }),
+        ...(outcome.error === undefined ? {} : { error: redactCredentialText(outcome.error) }),
       }),
     );
     if (outcome.ok) break;
@@ -1172,16 +1173,16 @@ export async function executeRawLoopRun(
     serializeRawLoopTrace(buildAttemptTrace(traceBase, final, finishedAt)),
     "utf-8",
   );
-  await fs.writeFile(path.join(runDir, "attempts.json"), safeJsonStringify(attempts), "utf-8");
+  await fs.writeFile(path.join(runDir, "attempts.json"), serializeRawLoopTrace(attempts), "utf-8");
   await fs.writeFile(
     path.join(runDir, "tool-log.txt"),
-    `${final.toolLogLines.join("\n")}\n`,
+    redactCredentialText(`${final.toolLogLines.join("\n")}\n`),
     "utf-8",
   );
-  await fs.writeFile(path.join(runDir, "final.txt"), final.text, "utf-8");
+  await fs.writeFile(path.join(runDir, "final.txt"), redactCredentialText(final.text), "utf-8");
   await fs.writeFile(
     path.join(runDir, "run_meta.json"),
-    safeJsonStringify({
+    serializeRawLoopTrace({
       runId: run.id,
       provider: run.provider,
       model: run.model,

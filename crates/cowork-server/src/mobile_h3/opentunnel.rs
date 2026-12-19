@@ -24,9 +24,11 @@ use crate::mobile_h3::cert::{
     CERT_RENEWAL_BUFFER_MS, EphemeralQuicCertificate, certificate_from_pem,
     resolve_h3_pairing_store_dir,
 };
+use crate::mobile_h3::pairing_store::read_regular_file_bounded;
 
 pub const DEFAULT_OPENTUNNEL_API_URL: &str = "https://opentunnel.xyz";
 const OPENTUNNEL_IDENTITY_FILE_NAME: &str = "opentunnel-identity.json";
+const MAX_OPENTUNNEL_IDENTITY_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_CERT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub const DEFAULT_CERT_POLL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -162,7 +164,11 @@ fn read_persisted_identity(
     store_root: &Path,
     expected_api_url: &str,
 ) -> Option<OpenTunnelCertificateBundle> {
-    let raw = std::fs::read_to_string(resolve_identity_path(store_root)).ok()?;
+    let raw = read_regular_file_bounded(
+        &resolve_identity_path(store_root),
+        MAX_OPENTUNNEL_IDENTITY_BYTES,
+    )
+    .ok()?;
     let identity: PersistedOpenTunnelIdentity = serde_json::from_str(&raw).ok()?;
     if identity.version != 1
         || identity.api_url != expected_api_url
@@ -199,7 +205,7 @@ async fn clear_persisted_identity(
     http: &reqwest::Client,
 ) {
     let path = resolve_identity_path(store_root);
-    if let Ok(raw) = std::fs::read_to_string(&path)
+    if let Ok(raw) = read_regular_file_bounded(&path, MAX_OPENTUNNEL_IDENTITY_BYTES)
         && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
     {
         let id = parsed
@@ -392,6 +398,20 @@ struct AbortOnDrop(JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// Drains, resets, and aborts all active multiplexed connections when dropped so cancelling
+/// `run_single_bridge_session` (for example via `supervisor_task.abort()`) never leaks mux tasks.
+struct ActiveConnsAbortGuard(Arc<Mutex<HashMap<u32, ActiveMuxConn>>>);
+
+impl Drop for ActiveConnsAbortGuard {
+    fn drop(&mut self) {
+        let drained: Vec<ActiveMuxConn> = self.0.lock().drain().map(|(_, v)| v).collect();
+        for entry in drained {
+            let _ = entry.cmd_tx.try_send(MuxWriteCmd::Reset);
+            entry.task.abort();
+        }
     }
 }
 
@@ -656,14 +676,14 @@ async fn run_single_bridge_session(
     let (mut ws_sink, mut ws_rx) = ws_stream.split();
     let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<WsMessage>(OPEN_TUNNEL_WS_OUT_CAPACITY);
 
-    let mut writer_task = tokio::spawn(async move {
+    let mut writer_task = AbortOnDrop(tokio::spawn(async move {
         while let Some(msg) = ws_out_rx.recv().await {
             if ws_sink.send(msg).await.is_err() {
                 break;
             }
         }
         let _ = ws_sink.close().await;
-    });
+    }));
 
     let _ = ws_out_tx
         .send(WsMessage::Text(
@@ -683,9 +703,10 @@ async fn run_single_bridge_session(
 
     let active_conns: Arc<Mutex<HashMap<u32, ActiveMuxConn>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let active_conns_guard = ActiveConnsAbortGuard(Arc::clone(&active_conns));
     let mut next_conn_token: u64 = 1;
     let mut attached = false;
-    let mut heartbeat_task: Option<JoinHandle<()>> = None;
+    let mut heartbeat_task: Option<AbortOnDrop> = None;
     let attach_deadline = tokio::time::Instant::now() + options.attach_timeout;
 
     loop {
@@ -703,7 +724,6 @@ async fn run_single_bridge_session(
                     if let Some(tx) = initial_attach_tx.take() {
                         let _ = tx.send(Err(anyhow::anyhow!("{err}")));
                     }
-                    writer_task.abort();
                     return Err(err);
                 }
                 m = ws_rx.next() => m,
@@ -772,10 +792,10 @@ async fn run_single_bridge_session(
                         attached = true;
 
                         if let Some(old_hb) = heartbeat_task.take() {
-                            old_hb.abort();
+                            old_hb.0.abort();
                         }
                         let hb_tx = ws_out_tx.clone();
-                        heartbeat_task = Some(tokio::spawn(async move {
+                        heartbeat_task = Some(AbortOnDrop(tokio::spawn(async move {
                             let mut ticker = tokio::time::interval(Duration::from_millis(hb_ms));
                             ticker.tick().await;
                             loop {
@@ -789,7 +809,7 @@ async fn run_single_bridge_session(
                                     break;
                                 }
                             }
-                        }));
+                        })));
 
                         if let Some(tx) = initial_attach_tx.take() {
                             let _ = tx.send(Ok(()));
@@ -817,8 +837,40 @@ async fn run_single_bridge_session(
                         // The relay must not open more than the advertised `max_conns`; refuse
                         // the excess instead of spawning another local TCP connection. A
                         // re-`open` of a live id replaces that connection, so it never counts.
-                        let exceeds_cap = open_exceeds_conn_cap(&active_conns.lock(), conn_id);
-                        if exceeds_cap {
+                        // Insert the spawned task while still holding `active_conns` so an
+                        // immediate `TcpStream::connect` failure cannot race ahead of the insert
+                        // and leave a dead slot behind.
+                        let open_result = {
+                            let mut map = active_conns.lock();
+                            if open_exceeds_conn_cap(&map, conn_id) {
+                                None
+                            } else {
+                                let token = next_conn_token;
+                                next_conn_token += 1;
+                                let (cmd_tx, cmd_rx) =
+                                    mpsc::channel(OPEN_TUNNEL_CMD_QUEUE_CAPACITY);
+                                let prev = map.remove(&conn_id);
+                                let task = spawn_local_tcp_mux_conn(
+                                    conn_id,
+                                    token,
+                                    options.local_host.clone(),
+                                    options.local_port,
+                                    ws_out_tx.clone(),
+                                    Arc::clone(&active_conns),
+                                    cmd_rx,
+                                );
+                                map.insert(
+                                    conn_id,
+                                    ActiveMuxConn {
+                                        token,
+                                        cmd_tx,
+                                        task,
+                                    },
+                                );
+                                Some(prev)
+                            }
+                        };
+                        let Some(prev) = open_result else {
                             if !enqueue_ws_control_frame(
                                 &ws_out_tx,
                                 encode_reset_frame(conn_id, OPEN_TUNNEL_CONN_LIMIT_CODE),
@@ -831,31 +883,11 @@ async fn run_single_bridge_session(
                                 break;
                             }
                             continue;
-                        }
-                        let token = next_conn_token;
-                        next_conn_token += 1;
-                        let (cmd_tx, cmd_rx) = mpsc::channel(OPEN_TUNNEL_CMD_QUEUE_CAPACITY);
-                        if let Some(prev) = active_conns.lock().remove(&conn_id) {
+                        };
+                        if let Some(prev) = prev {
                             let _ = prev.cmd_tx.try_send(MuxWriteCmd::Reset);
                             prev.task.abort();
                         }
-                        let task = spawn_local_tcp_mux_conn(
-                            conn_id,
-                            token,
-                            options.local_host.clone(),
-                            options.local_port,
-                            ws_out_tx.clone(),
-                            Arc::clone(&active_conns),
-                            cmd_rx,
-                        );
-                        active_conns.lock().insert(
-                            conn_id,
-                            ActiveMuxConn {
-                                token,
-                                cmd_tx,
-                                task,
-                            },
-                        );
                     }
                     Some("end") => {
                         if let Some(conn_u64) = ctrl.get("conn").and_then(Value::as_u64)
@@ -919,17 +951,10 @@ async fn run_single_bridge_session(
         }
     }
 
-    if let Some(hb) = heartbeat_task.take() {
-        hb.abort();
-    }
-    let drained: Vec<ActiveMuxConn> = active_conns.lock().drain().map(|(_, v)| v).collect();
-    for entry in drained {
-        let _ = entry.cmd_tx.try_send(MuxWriteCmd::Reset);
-        entry.task.abort();
-    }
+    drop(heartbeat_task);
+    drop(active_conns_guard);
     drop(ws_out_tx);
-    let _ = tokio::time::timeout(Duration::from_millis(500), &mut writer_task).await;
-    writer_task.abort();
+    let _ = tokio::time::timeout(Duration::from_millis(500), &mut writer_task.0).await;
     Ok(())
 }
 
@@ -1233,5 +1258,34 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(200), &mut stop_fut)
             .await
             .expect("enabled Notified future must not miss a concurrent notify_waiters");
+    }
+
+    #[tokio::test]
+    async fn active_conns_abort_guard_drains_and_aborts_tasks_on_drop() {
+        let active_conns = Arc::new(Mutex::new(HashMap::new()));
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _guard = done_tx;
+            std::future::pending::<()>().await;
+        });
+        active_conns.lock().insert(
+            9,
+            ActiveMuxConn {
+                token: 1,
+                cmd_tx,
+                task,
+            },
+        );
+
+        let guard = ActiveConnsAbortGuard(Arc::clone(&active_conns));
+        drop(guard);
+
+        assert!(active_conns.lock().is_empty());
+        assert!(matches!(cmd_rx.try_recv(), Ok(MuxWriteCmd::Reset)));
+        tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .expect("mux task should abort when bridge guard drops")
+            .unwrap_err();
     }
 }

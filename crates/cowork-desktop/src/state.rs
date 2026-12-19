@@ -60,6 +60,9 @@ pub const WINDOW_THREAD: &str = "thread-window";
 /// Hidden synthetic prompt used when retrying failed tool calls via `TurnRetrySpec`.
 pub const HIDDEN_RETRY_TURN_PROMPT: &str = "Continue from where the previous turn stopped. Retry the failed step only if it is still necessary, then finish the user's request.";
 
+const MAX_CACHED_IMAGE_ENTRIES: usize = 64;
+const MAX_CACHED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Active window surface mode (Electron multi-window equivalent).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2532,6 +2535,8 @@ pub struct AppState {
     pub commands_by_workspace: HashMap<String, Vec<CommandInfo>>,
     pub attachment_previews_by_key: HashMap<String, Vec<AttachmentPreviewMeta>>,
     pub image_bytes_by_request: HashMap<String, (Option<String>, Vec<u8>)>,
+    pub(crate) image_bytes_order: VecDeque<String>,
+    pub(crate) image_bytes_total: usize,
     pub remote_access: RemoteAccessState,
     pub updater: UpdaterState,
     pub pending_rpc_meta: HashMap<u64, PendingRpcMeta>,
@@ -2609,6 +2614,7 @@ pub struct AppState {
     pub(crate) pending_task_create_rpc: Option<(u64, String)>,
     pub(crate) pending_agent_profile_upsert_rpc: Option<(u64, String)>,
     pub(crate) pending_mcp_upsert_rpc: Option<(u64, String)>,
+    pub(crate) pending_lmstudio_start_rpc: Option<(u64, String)>,
     pub(crate) pending_section_create_by_rpc_id: HashMap<u64, PendingThreadSectionCreate>,
     pub(crate) pending_project_move_by_rpc_id: HashMap<u64, PendingThreadProjectMove>,
     pub(crate) pending_memory_upsert_rpc: Option<PendingMemoryEditorSave>,
@@ -2750,6 +2756,8 @@ impl Default for AppState {
             commands_by_workspace: HashMap::new(),
             attachment_previews_by_key: HashMap::new(),
             image_bytes_by_request: HashMap::new(),
+            image_bytes_order: VecDeque::new(),
+            image_bytes_total: 0,
             remote_access: RemoteAccessState::default(),
             updater: UpdaterState::default(),
             pending_rpc_meta: HashMap::new(),
@@ -2807,6 +2815,7 @@ impl Default for AppState {
             pending_task_create_rpc: None,
             pending_agent_profile_upsert_rpc: None,
             pending_mcp_upsert_rpc: None,
+            pending_lmstudio_start_rpc: None,
             pending_section_create_by_rpc_id: HashMap::new(),
             pending_project_move_by_rpc_id: HashMap::new(),
             pending_memory_upsert_rpc: None,
@@ -6234,6 +6243,31 @@ impl AppState {
         changed
     }
 
+    fn cache_image_bytes(&mut self, request_id: String, mime_type: Option<String>, bytes: Vec<u8>) {
+        let len = bytes.len();
+        if len > MAX_CACHED_IMAGE_BYTES {
+            return;
+        }
+        if let Some((_, prev)) = self.image_bytes_by_request.remove(&request_id) {
+            self.image_bytes_total = self.image_bytes_total.saturating_sub(prev.len());
+            self.image_bytes_order.retain(|key| key != &request_id);
+        }
+        while self.image_bytes_by_request.len() >= MAX_CACHED_IMAGE_ENTRIES
+            || self.image_bytes_total.saturating_add(len) > MAX_CACHED_IMAGE_BYTES
+        {
+            let Some(oldest) = self.image_bytes_order.pop_front() else {
+                break;
+            };
+            if let Some((_, evicted)) = self.image_bytes_by_request.remove(&oldest) {
+                self.image_bytes_total = self.image_bytes_total.saturating_sub(evicted.len());
+            }
+        }
+        self.image_bytes_total = self.image_bytes_total.saturating_add(len);
+        self.image_bytes_order.push_back(request_id.clone());
+        self.image_bytes_by_request
+            .insert(request_id, (mime_type, bytes));
+    }
+
     /// Applies an asynchronous `StoreEvent` onto `AppState`.
     pub fn apply_store_event(&mut self, event: StoreEvent) {
         if self.apply_store_event_tracked(event) {
@@ -6669,9 +6703,10 @@ impl AppState {
                             crate::views::preview::pdf::remember_pose(self, &tab_path, old_id);
                         }
                         if !is_wide && !crate::views::shell::state::has_active_canvas_target(self) {
-                            self.shell_ui
-                                .open_file_previews
-                                .insert(tab_path.clone(), preview.clone());
+                            self.shell_ui.open_file_previews.insert(
+                                (preview.workspace_id.clone(), tab_path.clone()),
+                                preview.clone(),
+                            );
                             self.active_file_preview = Some(preview);
                             crate::views::shell::side_tabs::open_file_tab(
                                 self, tab_path, tab_title,
@@ -6712,8 +6747,7 @@ impl AppState {
                 result,
             } => {
                 if let Ok(bytes) = result {
-                    self.image_bytes_by_request
-                        .insert(request_id, (mime_type, bytes));
+                    self.cache_image_bytes(request_id, mime_type, bytes);
                 }
             }
             StoreEvent::ServerStarting {
@@ -6721,6 +6755,9 @@ impl AppState {
                 stage,
                 message,
             } => {
+                if !self.workspaces.iter().any(|w| w.id == workspace_id) {
+                    return false;
+                }
                 let rt = self
                     .workspace_runtime_by_id
                     .entry(workspace_id)
@@ -6773,6 +6810,9 @@ impl AppState {
                 message,
             } => {
                 self.pending_workspace_server_starts.remove(&workspace_id);
+                if !self.workspaces.iter().any(|w| w.id == workspace_id) {
+                    return false;
+                }
                 self.fail_pending_memory_generation(
                     &workspace_id,
                     "The workspace server stopped. Reconnect and try again.",
@@ -6794,6 +6834,9 @@ impl AppState {
                 epoch,
                 state,
             } => {
+                if !self.workspaces.iter().any(|w| w.id == workspace_id) {
+                    return false;
+                }
                 let current_epoch = self
                     .workspace_ws_epoch_by_id
                     .get(&workspace_id)
@@ -6881,6 +6924,22 @@ impl AppState {
                             "Connection dropped while saving connector; please retry.".to_string(),
                         );
                     }
+                    if self
+                        .pending_lmstudio_start_rpc
+                        .as_ref()
+                        .is_some_and(|(_, ws_id)| ws_id == &workspace_id)
+                    {
+                        self.pending_lmstudio_start_rpc = None;
+                        if let Some(modal) = self.lmstudio_start_modal.as_mut()
+                            && modal.workspace_id == workspace_id
+                        {
+                            modal.starting = false;
+                            modal.error = Some(
+                                "Connection dropped while starting LM Studio; please retry."
+                                    .to_string(),
+                            );
+                        }
+                    }
                     self.pending_task_questions_rpcs
                         .retain(|_, pending| pending.workspace_id != workspace_id);
                     self.pending_workspace_list_rpcs
@@ -6932,16 +6991,22 @@ impl AppState {
                 method,
                 params,
             } => {
+                if !self.workspaces.iter().any(|w| w.id == workspace_id) {
+                    return false;
+                }
                 let suppress_bg_repaint = self.should_suppress_bg_delta_repaint(&method, &params);
                 self.apply_ws_notification(&workspace_id, &method, params);
                 return !suppress_bg_repaint;
             }
             StoreEvent::WsDeltaBatch {
-                workspace_id: _,
+                workspace_id,
                 method,
                 params,
                 chunks,
             } => {
+                if !self.workspaces.iter().any(|w| w.id == workspace_id) {
+                    return false;
+                }
                 let suppress_bg_repaint = self.should_suppress_bg_delta_repaint(&method, &params);
                 let applied = self.apply_ws_delta_batch(&method, params, chunks);
                 return applied && !suppress_bg_repaint;
@@ -6952,6 +7017,9 @@ impl AppState {
                 method,
                 params,
             } => {
+                if !self.workspaces.iter().any(|w| w.id == workspace_id) {
+                    return false;
+                }
                 self.apply_ws_server_request(&workspace_id, id, &method, params);
             }
             StoreEvent::WsResponse {
@@ -6960,6 +7028,10 @@ impl AppState {
                 method,
                 result,
             } => {
+                if !self.workspaces.iter().any(|w| w.id == workspace_id) {
+                    self.pending_rpc_meta.remove(&request_id);
+                    return false;
+                }
                 if matches!(
                     method.as_str(),
                     conversation_import::LIST_SOURCES
@@ -6976,13 +7048,25 @@ impl AppState {
                 return self.apply_ws_response(&workspace_id, request_id, &method, result);
             }
             StoreEvent::WsServerResponseResult {
-                workspace_id: _,
+                workspace_id,
                 request_id,
                 ok,
                 error,
             } => {
                 let req_key = request_id_key(&request_id);
-                for rt in self.thread_runtime_by_id.values_mut() {
+                let matching_thread_ids: Vec<String> = self
+                    .thread_runtime_by_id
+                    .keys()
+                    .filter(|tid| {
+                        self.workspace_for_thread(tid).as_deref() == Some(workspace_id.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                let mut matched_any = false;
+                for tid in matching_thread_ids {
+                    let Some(rt) = self.thread_runtime_by_id.get_mut(&tid) else {
+                        continue;
+                    };
                     let matched_item_id = rt.pending_interactions.iter().find_map(|item| {
                         (interaction_request_id(item) == &request_id)
                             .then(|| interaction_item_id(item).to_string())
@@ -6991,6 +7075,7 @@ impl AppState {
                     if matched_item_id.is_none() && !had_error {
                         continue;
                     }
+                    matched_any = true;
                     if ok {
                         rt.pending_interactions
                             .retain(|item| interaction_request_id(item) != &request_id);
@@ -7005,7 +7090,7 @@ impl AppState {
                         rt.interaction_errors.insert(req_key.clone(), msg);
                     }
                 }
-                if ok {
+                if ok && matched_any {
                     self.chat_ui.clear_ask_request_by_key(&req_key);
                 }
             }
@@ -7013,6 +7098,9 @@ impl AppState {
                 workspace_id,
                 message,
             } => {
+                if !self.workspaces.iter().any(|w| w.id == workspace_id) {
+                    return false;
+                }
                 let rt = self
                     .workspace_runtime_by_id
                     .entry(workspace_id)
@@ -7940,35 +8028,65 @@ impl AppState {
                     .is_some_and(|p| p.spreadsheet.is_some() || p.presentation.is_some());
                 if !is_wide_preview && !crate::views::shell::state::has_active_canvas_target(self) {
                     if let Some(preview) = self.active_file_preview.as_ref() {
-                        self.shell_ui
-                            .open_file_previews
-                            .insert(tab_path.clone(), preview.clone());
+                        self.shell_ui.open_file_previews.insert(
+                            (preview.workspace_id.clone(), tab_path.clone()),
+                            preview.clone(),
+                        );
                     }
                     crate::views::shell::side_tabs::open_file_tab(self, tab_path, tab_title);
                 }
                 self.sync_preview_ui();
             }
             ShellAction::CloseFilePreview => {
-                let closed_path = self.active_file_preview.as_ref().map(|p| p.path.clone());
+                let closed = self
+                    .active_file_preview
+                    .as_ref()
+                    .map(|p| (p.workspace_id.clone(), p.path.clone()));
                 self.pending_presentation_rpcs.clear();
                 self.active_file_preview_request_id = None;
                 self.active_file_preview = None;
                 self.shell_ui.preview_maximized = false;
-                if let Some(path) = closed_path {
-                    self.shell_ui.open_file_previews.remove(&path);
-                    self.shell_ui.side_tabs.retain(|tab| {
-                        !matches!(tab, crate::views::shell::side_tabs::SideTab::File { path: p, .. } if p == &path)
-                    });
+                if let Some((closed_ws, path)) = closed {
+                    self.shell_ui
+                        .open_file_previews
+                        .remove(&(closed_ws.clone(), path.clone()));
+                    let other_ws_has_same_path = self
+                        .shell_ui
+                        .open_file_previews
+                        .keys()
+                        .any(|(_, p)| p == &path);
+                    if !other_ws_has_same_path {
+                        self.shell_ui.side_tabs.retain(|tab| {
+                            !matches!(tab, crate::views::shell::side_tabs::SideTab::File { path: p, .. } if p == &path)
+                        });
+                    }
                     if matches!(&self.shell_ui.active_side_tab, Some(crate::views::shell::side_tabs::SideTab::File { path: p, .. }) if p == &path)
                     {
-                        self.shell_ui.active_side_tab = self.shell_ui.side_tabs.last().cloned();
+                        self.shell_ui.active_side_tab = self
+                            .shell_ui
+                            .side_tabs
+                            .iter()
+                            .rev()
+                            .find(|tab| match tab {
+                                crate::views::shell::side_tabs::SideTab::File {
+                                    path: p, ..
+                                } => self
+                                    .shell_ui
+                                    .open_file_previews
+                                    .contains_key(&(closed_ws.clone(), p.clone())),
+                                _ => true,
+                            })
+                            .cloned();
                         if let Some(crate::views::shell::side_tabs::SideTab::File {
                             path: next_path,
                             ..
                         }) = &self.shell_ui.active_side_tab
                         {
-                            self.active_file_preview =
-                                self.shell_ui.open_file_previews.get(next_path).cloned();
+                            self.active_file_preview = self
+                                .shell_ui
+                                .open_file_previews
+                                .get(&(closed_ws, next_path.clone()))
+                                .cloned();
                         }
                     }
                 }
@@ -8015,9 +8133,11 @@ impl AppState {
             }
             ShellAction::OpenLmStudioStartModal(modal) => {
                 self.lmstudio_start_modal = Some(modal);
+                self.pending_lmstudio_start_rpc = None;
             }
             ShellAction::DismissLmStudioStartModal => {
                 self.lmstudio_start_modal = None;
+                self.pending_lmstudio_start_rpc = None;
             }
             ShellAction::RequestConfirmDialog(req) => {
                 self.pending_confirm_dialog = Some(req);
@@ -8078,6 +8198,7 @@ impl AppState {
                                     false,
                                 );
                             } else {
+                                self.pending_lmstudio_start_rpc = None;
                                 self.lmstudio_start_modal = Some(LmStudioStartModalState {
                                     workspace_id: ws,
                                     thread_id: self.nav.current().active_thread_id.clone(),
@@ -9603,12 +9724,14 @@ impl AppState {
                     base_url,
                     timeout_ms: None,
                 };
-                let _ = self.send_ws_typed(
-                    &workspace_id,
-                    "cowork/provider/lmstudio/local/start",
-                    &params,
-                    false,
-                );
+                self.pending_lmstudio_start_rpc = self
+                    .send_ws_typed(
+                        &workspace_id,
+                        "cowork/provider/lmstudio/local/start",
+                        &params,
+                        false,
+                    )
+                    .map(|req_id| (req_id, workspace_id));
             }
             ChatAction::OpenCanvasDocument { workspace_id, path } => {
                 self.open_canvas_document(workspace_id, path);
@@ -12985,6 +13108,57 @@ impl AppState {
                     self.settings_ui.mcp_editor_error = None;
                 }
                 if self
+                    .pending_lmstudio_start_rpc
+                    .as_ref()
+                    .is_some_and(|(_, ws_id)| ws_id == &workspace_id)
+                {
+                    self.pending_lmstudio_start_rpc = None;
+                }
+                if self
+                    .lmstudio_start_modal
+                    .as_ref()
+                    .is_some_and(|m| m.workspace_id == workspace_id)
+                {
+                    self.lmstudio_start_modal = None;
+                }
+                let previews_before = self.shell_ui.open_file_previews.len();
+                self.shell_ui
+                    .open_file_previews
+                    .retain(|(ws_id, _), _| ws_id != &workspace_id);
+                let mut removed_preview = self.shell_ui.open_file_previews.len() < previews_before;
+                if self
+                    .active_file_preview
+                    .as_ref()
+                    .is_some_and(|p| p.workspace_id == workspace_id)
+                {
+                    self.active_file_preview = None;
+                    self.active_file_preview_request_id = None;
+                    self.shell_ui.preview_maximized = false;
+                    removed_preview = true;
+                }
+                if removed_preview {
+                    self.shell_ui.side_tabs.retain(|tab| match tab {
+                        crate::views::shell::side_tabs::SideTab::File { path, .. } => {
+                            self.shell_ui
+                                .open_file_previews
+                                .keys()
+                                .any(|(_, p)| p == path)
+                                || self
+                                    .active_file_preview
+                                    .as_ref()
+                                    .is_some_and(|p| &p.path == path)
+                        }
+                        _ => true,
+                    });
+                    if self.shell_ui.active_side_tab.as_ref().is_some_and(|tab| {
+                        matches!(tab, crate::views::shell::side_tabs::SideTab::File { .. })
+                            && !self.shell_ui.side_tabs.contains(tab)
+                    }) {
+                        self.shell_ui.active_side_tab = None;
+                    }
+                    self.sync_preview_ui();
+                }
+                if self
                     .settings_ui
                     .developer_overflow_threshold_workspace
                     .as_deref()
@@ -15441,24 +15615,31 @@ impl AppState {
             }
             "cowork/provider/lmstudio/local/start" => {
                 self.apply_lmstudio_local_status(workspace_id, &payload);
-                let status_obj = payload.get("status").unwrap_or(&payload);
-                let ok = status_obj
-                    .get("ok")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                if ok {
-                    if let Some(modal) = self.lmstudio_start_modal.take()
-                        && let Some(thread_id) = modal.thread_id
-                    {
-                        self.dispatch(Action::Chat(ChatAction::RetryFailedTurn { thread_id }));
+                if self
+                    .pending_lmstudio_start_rpc
+                    .as_ref()
+                    .is_some_and(|(id, ws)| *id == request_id && ws == workspace_id)
+                {
+                    self.pending_lmstudio_start_rpc = None;
+                    let status_obj = payload.get("status").unwrap_or(&payload);
+                    let ok = status_obj
+                        .get("ok")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    if ok {
+                        if let Some(modal) = self.lmstudio_start_modal.take()
+                            && let Some(thread_id) = modal.thread_id
+                        {
+                            self.dispatch(Action::Chat(ChatAction::RetryFailedTurn { thread_id }));
+                        }
+                    } else if let Some(modal) = self.lmstudio_start_modal.as_mut() {
+                        modal.starting = false;
+                        modal.error = status_obj
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .or_else(|| Some("Failed to start LM Studio server.".to_string()));
                     }
-                } else if let Some(modal) = self.lmstudio_start_modal.as_mut() {
-                    modal.starting = false;
-                    modal.error = status_obj
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .or_else(|| Some("Failed to start LM Studio server.".to_string()));
                 }
             }
             "cowork/mcp/list"
@@ -16357,11 +16538,20 @@ impl AppState {
                 }),
             );
             if method == "cowork/provider/lmstudio/local/start"
-                && let Some(modal) = self.lmstudio_start_modal.as_mut()
+                && self
+                    .pending_lmstudio_start_rpc
+                    .as_ref()
+                    .is_some_and(|(id, ws)| *id == request_id && ws == workspace_id)
             {
-                modal.starting = false;
-                modal.error = Some(err.message.clone());
+                self.pending_lmstudio_start_rpc = None;
+                if let Some(modal) = self.lmstudio_start_modal.as_mut() {
+                    modal.starting = false;
+                    modal.error = Some(err.message.clone());
+                }
             }
+        }
+        if !self.workspaces.iter().any(|w| w.id == workspace_id) {
+            return;
         }
         let rt = self
             .workspace_runtime_by_id
@@ -23619,6 +23809,9 @@ mod tests {
     #[test]
     fn provider_errors_survive_unrelated_success_and_clear_on_retry() {
         let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws", "Demo", "/tmp/demo", 1));
         let save = "cowork/provider/auth/setApiKey";
         let load = "cowork/provider/catalog/read";
         let disconnected = || {
@@ -23963,6 +24156,9 @@ mod tests {
     #[test]
     fn approval_routing_and_draft_persistence_exclusion() {
         let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
         state.threads.push(ThreadRecord {
             id: "draft-1".to_string(),
             workspace_id: "ws-1".to_string(),
@@ -24264,6 +24460,9 @@ mod tests {
     #[test]
     fn usage_turn_vs_session_by_model_and_updater_byte_progress() {
         let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
         state.apply_store_event(StoreEvent::WsNotification {
             workspace_id: "ws-1".to_string(),
             method: "cowork/session/turnUsage".to_string(),
@@ -24874,6 +25073,9 @@ mod tests {
     #[test]
     fn request_user_input_preserves_canonical_question_and_options() {
         let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
         state.apply_store_event(StoreEvent::WsServerRequest {
             workspace_id: "ws-1".to_string(),
             id: JsonRpcLiteId::Number(77),
@@ -25518,6 +25720,14 @@ mod tests {
     #[test]
     fn resolve_server_request_retains_pending_on_failure_and_populates_interaction_errors() {
         let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            ..Default::default()
+        });
         state.apply_store_event(StoreEvent::WsServerRequest {
             workspace_id: "ws-1".to_string(),
             id: JsonRpcLiteId::Number(77),
@@ -26392,6 +26602,14 @@ mod tests {
     #[test]
     fn ws_server_response_result_clears_ask_buffers_only_on_ok() {
         let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+        state.threads.push(ThreadRecord {
+            id: "th-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            ..Default::default()
+        });
         let req_id = JsonRpcLiteId::String("ask-req-1".to_string());
         state.thread_runtime_by_id.insert(
             "th-1".to_string(),
@@ -30475,6 +30693,9 @@ mod tests {
     #[test]
     fn live_tool_completion_reads_canonical_state_field_for_error_and_denied() {
         let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
         let start_error = json!({
             "threadId": "th-1",
             "item": {
@@ -30542,6 +30763,9 @@ mod tests {
     #[test]
     fn assistant_message_reconciliation_preserves_url_citation_annotations() {
         let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
         state.apply_store_event(StoreEvent::WsNotification {
             workspace_id: "ws-1".to_string(),
             method: "item/started".to_string(),
@@ -32852,6 +33076,9 @@ mod tests {
         let mut state = AppState::default();
         let ws_id = "ws-1";
         let parent_id = "th-parent";
+        state
+            .workspaces
+            .push(WorkspaceRecord::new(ws_id, "Demo", "/tmp/demo", 1));
 
         let spawned_summary = json!({
             "agentId": "child-1",
@@ -34996,6 +35223,9 @@ mod tests {
     #[test]
     fn live_tool_items_reconcile_canonical_args_across_start_and_completion() {
         let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
 
         // 1. Initial `item/started` with canonical `args` empty/partial while streaming.
         state.apply_store_event(StoreEvent::WsNotification {
@@ -41883,5 +42113,395 @@ mod tests {
         assert!(state.services.emitted_ws_commands.is_empty());
         state.request_canvas_save_as("copy.md".into(), Some("doc-1".into()), Some(3));
         assert_eq!(state.services.emitted_ws_commands.len(), 1);
+    }
+
+    #[test]
+    fn ws_server_response_result_is_scoped_to_workspace_threads() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-a", "A", "/tmp/a", 1));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-b", "B", "/tmp/b", 2));
+        state.active_workspace_id = Some("ws-b".into());
+        state.threads.push(ThreadRecord {
+            id: "th-a".into(),
+            workspace_id: "ws-a".into(),
+            ..Default::default()
+        });
+        state.threads.push(ThreadRecord {
+            id: "th-b".into(),
+            workspace_id: "ws-b".into(),
+            ..Default::default()
+        });
+        let make_ask = |n: i64, item_id: &str| ChatInteraction::UserInput {
+            request_id: JsonRpcLiteId::Number(n),
+            item_id: item_id.into(),
+            questions: json!([]),
+        };
+        state.thread_runtime_by_id.insert(
+            "th-a".into(),
+            ThreadRuntime {
+                pending_interactions: vec![make_ask(2, "item-a-2")],
+                ..Default::default()
+            },
+        );
+        state.thread_runtime_by_id.insert(
+            "th-b".into(),
+            ThreadRuntime {
+                pending_interactions: vec![make_ask(1, "item-b-1"), make_ask(2, "item-b-2")],
+                ..Default::default()
+            },
+        );
+        state.chat_ui.ask_active_question_idx.insert("1".into(), 0);
+        state
+            .chat_ui
+            .ask_text_edits
+            .insert("1:q1".into(), TextEdit::new("keep"));
+
+        // Workspace A completing request_id=1 (no matching thread in A) must not touch B or its ask UI.
+        state.apply_store_event(StoreEvent::WsServerResponseResult {
+            workspace_id: "ws-a".into(),
+            request_id: JsonRpcLiteId::Number(1),
+            ok: true,
+            error: None,
+        });
+        assert_eq!(
+            state.thread_runtime_by_id["th-b"]
+                .pending_interactions
+                .len(),
+            2
+        );
+        assert!(state.chat_ui.ask_active_question_idx.contains_key("1"));
+        assert!(state.chat_ui.ask_text_edits.contains_key("1:q1"));
+
+        // Workspace A completing request_id=2 clears only A's thread.
+        state.apply_store_event(StoreEvent::WsServerResponseResult {
+            workspace_id: "ws-a".into(),
+            request_id: JsonRpcLiteId::Number(2),
+            ok: true,
+            error: None,
+        });
+        assert!(
+            state.thread_runtime_by_id["th-a"]
+                .pending_interactions
+                .is_empty()
+        );
+        assert_eq!(
+            state.thread_runtime_by_id["th-b"]
+                .pending_interactions
+                .len(),
+            2
+        );
+
+        // Workspace B completing request_id=1 removes it from B and clears the ask UI buffer.
+        state.apply_store_event(StoreEvent::WsServerResponseResult {
+            workspace_id: "ws-b".into(),
+            request_id: JsonRpcLiteId::Number(1),
+            ok: true,
+            error: None,
+        });
+        assert_eq!(
+            state.thread_runtime_by_id["th-b"]
+                .pending_interactions
+                .len(),
+            1
+        );
+        assert!(!state.chat_ui.ask_active_question_idx.contains_key("1"));
+        assert!(!state.chat_ui.ask_text_edits.contains_key("1:q1"));
+    }
+
+    #[test]
+    fn removed_workspace_events_and_responses_are_ignored() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "One", "/tmp/one", 1));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-2", "Two", "/tmp/two", 2));
+        state.active_workspace_id = Some("ws-1".into());
+        let p1 = FilePreviewState {
+            workspace_id: "ws-1".into(),
+            path: "/shared/a.txt".into(),
+            title: "a.txt".into(),
+            ..Default::default()
+        };
+        let p2 = FilePreviewState {
+            workspace_id: "ws-2".into(),
+            path: "/shared/a.txt".into(),
+            title: "a.txt".into(),
+            ..Default::default()
+        };
+        state
+            .shell_ui
+            .open_file_previews
+            .insert(("ws-1".into(), "/shared/a.txt".into()), p1.clone());
+        state
+            .shell_ui
+            .open_file_previews
+            .insert(("ws-2".into(), "/shared/a.txt".into()), p2);
+        state.active_file_preview = Some(p1);
+
+        state.dispatch(Action::Native(NativeAction::RemoveWorkspace("ws-1".into())));
+        assert!(
+            !state
+                .shell_ui
+                .open_file_previews
+                .contains_key(&("ws-1".into(), "/shared/a.txt".into()))
+        );
+        assert!(
+            state
+                .shell_ui
+                .open_file_previews
+                .contains_key(&("ws-2".into(), "/shared/a.txt".into()))
+        );
+        assert!(state.active_file_preview.is_none());
+
+        state.pending_rpc_meta.insert(
+            88,
+            PendingRpcMeta {
+                workspace_id: "ws-1".into(),
+                method: "cowork/settings/save".into(),
+            },
+        );
+        assert!(
+            !state.apply_store_event_tracked(StoreEvent::ServerStarting {
+                workspace_id: "ws-1".into(),
+                stage: "boot".into(),
+                message: "starting".into(),
+            })
+        );
+        assert!(!state.apply_store_event_tracked(StoreEvent::ServerExited {
+            workspace_id: "ws-1".into(),
+            code: Some(1),
+            message: Some("boom".into()),
+        }));
+        assert!(
+            !state.apply_store_event_tracked(StoreEvent::WsStateChanged {
+                workspace_id: "ws-1".into(),
+                epoch: 1,
+                state: WsConnectionState::Connected,
+            })
+        );
+        assert!(
+            !state.apply_store_event_tracked(StoreEvent::WsNotification {
+                workspace_id: "ws-1".into(),
+                method: "item/agentMessage/delta".into(),
+                params: json!({ "threadId": "th-ghost", "seq": 1, "delta": "x" }),
+            })
+        );
+        assert!(!state.apply_store_event_tracked(StoreEvent::WsDeltaBatch {
+            workspace_id: "ws-1".into(),
+            method: "item/agentMessage/delta".into(),
+            params: json!({ "threadId": "th-ghost", "itemId": "m-1" }),
+            chunks: vec![CoalescedDeltaChunk {
+                seq: Some(2),
+                delta: "y".into(),
+            }],
+        }));
+        assert!(
+            !state.apply_store_event_tracked(StoreEvent::WsServerRequest {
+                workspace_id: "ws-1".into(),
+                id: JsonRpcLiteId::Number(9),
+                method: "item/commandExecution/requestApproval".into(),
+                params: json!({ "threadId": "th-ghost", "itemId": "c-1", "command": "ls" }),
+            })
+        );
+        assert!(
+            !state.apply_store_event_tracked(StoreEvent::WsInvalidMessage {
+                workspace_id: "ws-1".into(),
+                message: "bad json".into(),
+            })
+        );
+        assert!(!state.apply_store_event_tracked(StoreEvent::WsResponse {
+            workspace_id: "ws-1".into(),
+            request_id: 88,
+            method: "cowork/settings/save".into(),
+            result: Err(WsRpcError {
+                code: WsRpcError::DISCONNECTED,
+                message: "disconnected".into(),
+                data: None,
+            }),
+        }));
+        state.apply_ws_response(
+            "ws-1",
+            89,
+            "cowork/settings/save",
+            Err(WsRpcError {
+                code: WsRpcError::DISCONNECTED,
+                message: "disconnected".into(),
+                data: None,
+            }),
+        );
+        assert!(!state.workspace_runtime_by_id.contains_key("ws-1"));
+        assert!(!state.workspace_socket_by_id.contains_key("ws-1"));
+        assert!(!state.thread_runtime_by_id.contains_key("th-ghost"));
+        assert!(!state.pending_rpc_meta.contains_key(&88));
+        assert!(state.settings_mutation_error.is_none());
+    }
+
+    #[test]
+    fn lmstudio_start_modal_correlates_pending_rpc_and_clears_on_lifecycle() {
+        let mut state = AppState::default();
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-1", "One", "/tmp/one", 1));
+        state
+            .workspaces
+            .push(WorkspaceRecord::new("ws-2", "Two", "/tmp/two", 2));
+        let open_modal = |s: &mut AppState| {
+            s.dispatch(Action::Shell(ShellAction::OpenLmStudioStartModal(
+                LmStudioStartModalState {
+                    workspace_id: "ws-1".into(),
+                    thread_id: Some("th-1".into()),
+                    ..Default::default()
+                },
+            )));
+        };
+
+        open_modal(&mut state);
+        state.dispatch(Action::Chat(ChatAction::StartLmStudioAndRetry {
+            workspace_id: "ws-1".into(),
+            thread_id: "th-1".into(),
+        }));
+        let (req_id, ws_id) = state
+            .pending_lmstudio_start_rpc
+            .clone()
+            .expect("pending lmstudio start rpc recorded");
+        assert_eq!(ws_id, "ws-1");
+
+        // Wrong workspace or wrong request id must not resolve or mutate the modal.
+        state.apply_ws_response(
+            "ws-2",
+            req_id,
+            "cowork/provider/lmstudio/local/start",
+            Ok(json!({ "status": { "ok": true, "running": true } })),
+        );
+        state.apply_ws_response(
+            "ws-1",
+            req_id + 1,
+            "cowork/provider/lmstudio/local/start",
+            Err(WsRpcError {
+                code: -32000,
+                message: "stale failure".into(),
+                data: None,
+            }),
+        );
+        let modal = state.lmstudio_start_modal.as_ref().expect("modal kept");
+        assert!(modal.starting);
+        assert!(modal.error.is_none());
+
+        // Matching error clears pending RPC and records error on modal.
+        state.apply_ws_response(
+            "ws-1",
+            req_id,
+            "cowork/provider/lmstudio/local/start",
+            Err(WsRpcError {
+                code: -32000,
+                message: "launch failed".into(),
+                data: None,
+            }),
+        );
+        assert!(state.pending_lmstudio_start_rpc.is_none());
+        let modal = state.lmstudio_start_modal.as_ref().expect("modal kept");
+        assert!(!modal.starting);
+        assert_eq!(modal.error.as_deref(), Some("launch failed"));
+
+        // Matching success closes modal and clears pending RPC.
+        state.dispatch(Action::Chat(ChatAction::StartLmStudioAndRetry {
+            workspace_id: "ws-1".into(),
+            thread_id: "th-1".into(),
+        }));
+        let (ok_req_id, _) = state.pending_lmstudio_start_rpc.clone().unwrap();
+        state.apply_ws_response(
+            "ws-1",
+            ok_req_id,
+            "cowork/provider/lmstudio/local/start",
+            Ok(json!({ "status": { "ok": true, "running": true } })),
+        );
+        assert!(state.pending_lmstudio_start_rpc.is_none());
+        assert!(state.lmstudio_start_modal.is_none());
+
+        // Disconnect clears pending RPC and resets modal starting state.
+        open_modal(&mut state);
+        state.dispatch(Action::Chat(ChatAction::StartLmStudioAndRetry {
+            workspace_id: "ws-1".into(),
+            thread_id: "th-1".into(),
+        }));
+        state.apply_store_event(StoreEvent::WsStateChanged {
+            workspace_id: "ws-1".into(),
+            epoch: 1,
+            state: WsConnectionState::Disconnected,
+        });
+        assert!(state.pending_lmstudio_start_rpc.is_none());
+        let modal = state.lmstudio_start_modal.as_ref().unwrap();
+        assert!(!modal.starting);
+        assert!(modal.error.is_some());
+
+        // Dismiss and RemoveWorkspace both clear pending RPC and modal.
+        state.dispatch(Action::Chat(ChatAction::StartLmStudioAndRetry {
+            workspace_id: "ws-1".into(),
+            thread_id: "th-1".into(),
+        }));
+        state.dispatch(Action::Shell(ShellAction::DismissLmStudioStartModal));
+        assert!(state.pending_lmstudio_start_rpc.is_none());
+        assert!(state.lmstudio_start_modal.is_none());
+
+        open_modal(&mut state);
+        state.dispatch(Action::Chat(ChatAction::StartLmStudioAndRetry {
+            workspace_id: "ws-1".into(),
+            thread_id: "th-1".into(),
+        }));
+        state.dispatch(Action::Native(NativeAction::RemoveWorkspace("ws-1".into())));
+        assert!(state.pending_lmstudio_start_rpc.is_none());
+        assert!(state.lmstudio_start_modal.is_none());
+    }
+
+    #[test]
+    fn image_bytes_cache_enforces_entry_and_byte_caps_and_updates_replacements() {
+        let mut state = AppState::default();
+        let load = |s: &mut AppState, key: &str, bytes: Vec<u8>| {
+            s.apply_store_event(StoreEvent::ImageBytesLoaded {
+                request_id: key.to_string(),
+                mime_type: Some("image/png".to_string()),
+                result: Ok(bytes),
+            });
+        };
+
+        load(&mut state, "too-big", vec![0u8; MAX_CACHED_IMAGE_BYTES + 1]);
+        assert!(state.image_bytes_by_request.is_empty());
+        assert_eq!(state.image_bytes_total, 0);
+
+        load(&mut state, "dup", vec![1u8; 10]);
+        load(&mut state, "dup", vec![2u8; 4]);
+        assert_eq!(state.image_bytes_by_request.len(), 1);
+        assert_eq!(state.image_bytes_order.len(), 1);
+        assert_eq!(state.image_bytes_total, 4);
+
+        for i in 0..(MAX_CACHED_IMAGE_ENTRIES + 5) {
+            load(&mut state, &format!("img-{i}"), vec![1u8; 1]);
+        }
+        assert_eq!(state.image_bytes_by_request.len(), MAX_CACHED_IMAGE_ENTRIES);
+        assert_eq!(state.image_bytes_order.len(), MAX_CACHED_IMAGE_ENTRIES);
+        assert_eq!(state.image_bytes_total, MAX_CACHED_IMAGE_ENTRIES);
+        assert!(!state.image_bytes_by_request.contains_key("dup"));
+        assert!(!state.image_bytes_by_request.contains_key("img-0"));
+        assert!(
+            state
+                .image_bytes_by_request
+                .contains_key(&format!("img-{}", MAX_CACHED_IMAGE_ENTRIES + 4))
+        );
+
+        let six_mib = 6 * 1024 * 1024;
+        load(&mut state, "big-0", vec![0u8; six_mib]);
+        load(&mut state, "big-1", vec![0u8; six_mib]);
+        load(&mut state, "big-2", vec![0u8; six_mib]);
+        assert!(state.image_bytes_total <= MAX_CACHED_IMAGE_BYTES);
+        assert_eq!(state.image_bytes_total, 2 * six_mib);
+        assert!(!state.image_bytes_by_request.contains_key("big-0"));
+        assert!(state.image_bytes_by_request.contains_key("big-1"));
+        assert!(state.image_bytes_by_request.contains_key("big-2"));
     }
 }

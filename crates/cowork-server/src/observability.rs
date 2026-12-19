@@ -673,9 +673,31 @@ fn clean_env(env: &HashMap<String, String>, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn is_strict_loopback_url(parsed: &Url) -> bool {
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
+fn is_allowed_telemetry_url(parsed: &Url) -> bool {
+    match parsed.scheme() {
+        "https" => parsed.has_host(),
+        "http" => is_strict_loopback_url(parsed),
+        _ => false,
+    }
+}
+
 fn normalize_http_url(raw: &str) -> Option<String> {
     let parsed = Url::parse(raw.trim()).ok()?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+    if !is_allowed_telemetry_url(&parsed)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
         return None;
     }
     Some(parsed.as_str().trim_end_matches('/').to_owned())
@@ -683,7 +705,7 @@ fn normalize_http_url(raw: &str) -> Option<String> {
 
 pub fn parse_sentry_dsn(raw: &str) -> Option<(String, String)> {
     let parsed = Url::parse(raw.trim()).ok()?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+    if !is_allowed_telemetry_url(&parsed) {
         return None;
     }
     let public_key = parsed.username().trim();
@@ -2534,5 +2556,100 @@ mod tests {
             !target_hits.load(Ordering::SeqCst),
             "telemetry client must not follow redirects"
         );
+    }
+
+    #[test]
+    fn telemetry_urls_require_https_outside_loopback_and_reject_unsafe_parts() {
+        for (raw, expected) in [
+            ("https://cloud.langfuse.com", "https://cloud.langfuse.com"),
+            (
+                "  https://us.i.posthog.com/sub/  ",
+                "https://us.i.posthog.com/sub",
+            ),
+            ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+            ("http://localhost:3000", "http://localhost:3000"),
+            ("http://LOCALHOST:3000/v1/", "http://localhost:3000/v1"),
+            ("http://[::1]:8080/", "http://[::1]:8080"),
+        ] {
+            assert_eq!(normalize_http_url(raw).as_deref(), Some(expected), "{raw}");
+        }
+
+        for bad in [
+            "http://cloud.langfuse.com",
+            "http://192.168.1.10:3000",
+            "http://127.0.0.2:3000",
+            "http://[::ffff:127.0.0.1]:3000",
+            "http://0.0.0.0:3000",
+            "http://localhost.evil.example",
+            "ftp://127.0.0.1:8080",
+            "https://user@cloud.langfuse.com",
+            "https://:pass@cloud.langfuse.com",
+            "https://user:pass@cloud.langfuse.com",
+            "https://cloud.langfuse.com?a=1",
+            "https://cloud.langfuse.com#frag",
+            "http://127.0.0.1:3000?a=1",
+        ] {
+            assert!(
+                normalize_http_url(bad).is_none(),
+                "{bad:?} must be rejected"
+            );
+        }
+
+        for good_dsn in [
+            "https://pub@sentry.example/42",
+            "http://pub@127.0.0.1:9000/42",
+            "http://pub@localhost:9000/42",
+            "http://pub@[::1]:9000/42",
+        ] {
+            assert!(
+                parse_sentry_dsn(good_dsn).is_some(),
+                "{good_dsn:?} must be accepted"
+            );
+        }
+
+        for bad_dsn in [
+            "http://pub@sentry.example/42",
+            "http://pub@10.0.0.5:9000/42",
+            "http://pub@127.0.0.2:9000/42",
+            "http://pub@[::ffff:127.0.0.1]:9000/42",
+        ] {
+            assert!(
+                parse_sentry_dsn(bad_dsn).is_none(),
+                "{bad_dsn:?} must be rejected"
+            );
+        }
+
+        let env = HashMap::from([
+            ("COWORK_TELEMETRY_MODE".to_owned(), "local-dev".to_owned()),
+            ("AGENT_OBSERVABILITY_ENABLED".to_owned(), "1".to_owned()),
+            ("LANGFUSE_PUBLIC_KEY".to_owned(), "pk".to_owned()),
+            ("LANGFUSE_SECRET_KEY".to_owned(), "sk".to_owned()),
+            (
+                "LANGFUSE_BASE_URL".to_owned(),
+                "http://langfuse.example".to_owned(),
+            ),
+            ("COWORK_CRASH_REPORTS_ENABLED".to_owned(), "1".to_owned()),
+            (
+                "SENTRY_DSN".to_owned(),
+                "http://pub@sentry.example/1".to_owned(),
+            ),
+            (
+                "COWORK_PRODUCT_ANALYTICS_ENABLED".to_owned(),
+                "1".to_owned(),
+            ),
+            ("COWORK_POSTHOG_KEY".to_owned(), "phc_test".to_owned()),
+            (
+                "COWORK_PRODUCT_ANALYTICS_INSTALLATION_ID".to_owned(),
+                "anon_0123456789abcdef0123456789abcdef".to_owned(),
+            ),
+            (
+                "COWORK_POSTHOG_HOST".to_owned(),
+                "http://posthog.example".to_owned(),
+            ),
+        ]);
+        let resolved = resolve_server_telemetry_exporters(&env, None);
+        assert!(resolved.langfuse.is_none());
+        assert!(resolved.sentry.is_none());
+        assert!(resolved.posthog.is_none());
     }
 }

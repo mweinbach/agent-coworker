@@ -207,6 +207,12 @@ export default function ThreadDetailScreen() {
   const forceFollowNextRowsRef: { current: boolean } = useRef<boolean>(false);
   const previousFeedMutationRevisionRef = useRef<number | null>(null);
   const scrollThreadIdRef = useRef(threadId);
+  const threadScopeRef = useRef({ threadId, version: 0 });
+  if (threadScopeRef.current.threadId !== threadId) {
+    threadScopeRef.current = { threadId, version: threadScopeRef.current.version + 1 };
+  }
+  const promotedThreadRef = useRef<{ from: string; to: string } | null>(null);
+  const mountedRef: { current: boolean } = useRef<boolean>(true);
   const loadRequestIdRef = useRef(0);
   const submissionAttemptRef = useRef(0);
   const respondingRequestFingerprintRef = useRef<string | null>(null);
@@ -265,9 +271,21 @@ export default function ThreadDetailScreen() {
   );
 
   useEffect(() => {
-    if (scrollThreadIdRef.current === threadId) {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const previousThreadId = scrollThreadIdRef.current;
+    if (previousThreadId === threadId) {
       return;
     }
+    const isDraftPromotion =
+      promotedThreadRef.current?.from === previousThreadId &&
+      promotedThreadRef.current.to === threadId;
+    promotedThreadRef.current = null;
     const initialState = initialThreadScrollState();
     scrollThreadIdRef.current = threadId;
     scrollStateRef.current = initialState;
@@ -282,6 +300,14 @@ export default function ThreadDetailScreen() {
     forceFollowNextRowsRef.current = false;
     previousFeedMutationRevisionRef.current = null;
     setScrollState(initialState);
+    if (!isDraftPromotion) {
+      setAskDraft("");
+      setActionError(null);
+      stoppingRef.current = false;
+      setIsStopping(false);
+      respondingRequestFingerprintRef.current = null;
+      setRespondingRequestFingerprint(null);
+    }
   }, [threadId]);
 
   const loadThreadFeed = useCallback(async () => {
@@ -618,13 +644,24 @@ export default function ThreadDetailScreen() {
   async function interruptCurrentThread() {
     if (cancelPendingComposerSubmission()) return;
     if (stoppingRef.current) return;
+    const targetThreadId = activeThread.id;
+    const requestScope = threadScopeRef.current;
     stoppingRef.current = true;
     setIsStopping(true);
     setActionError((current) => (current?.kind === "interrupt" ? null : current));
     if (runtimeClient && !isDraftThread) {
+      const client = runtimeClient;
+      const sessionGen = client.transportSessionGeneration;
+      const isCurrent = () =>
+        mountedRef.current &&
+        threadScopeRef.current === requestScope &&
+        threadScopeRef.current.threadId === targetThreadId &&
+        getActiveCoworkJsonRpcClient() === client &&
+        client.transportSessionGeneration === sessionGen;
       try {
-        await runtimeClient.interruptTurn(activeThread.id);
+        await client.interruptTurn(targetThreadId);
       } catch (error) {
+        if (!isCurrent()) return;
         stoppingRef.current = false;
         setIsStopping(false);
         setActionError({
@@ -633,13 +670,16 @@ export default function ThreadDetailScreen() {
         });
         return;
       }
+      if (!isCurrent()) return;
       try {
-        const reread = await runtimeClient.readThread(activeThread.id, { includeTurns: true });
+        const reread = await client.readThread(targetThreadId, { includeTurns: true });
+        if (!isCurrent()) return;
         if (reread.coworkSnapshot) {
           useThreadStore.getState().hydrate(reread.coworkSnapshot);
         }
-        reconcileActiveTurn(activeThread.id, reread.thread.turns);
+        reconcileActiveTurn(targetThreadId, reread.thread.turns);
       } catch (error) {
+        if (!isCurrent()) return;
         stoppingRef.current = false;
         setIsStopping(false);
         setActionError({
@@ -649,7 +689,7 @@ export default function ThreadDetailScreen() {
       }
       return;
     }
-    interruptThread(activeThread.id);
+    interruptThread(targetThreadId);
     stoppingRef.current = false;
     setIsStopping(false);
   }
@@ -662,20 +702,33 @@ export default function ThreadDetailScreen() {
     if (respondingRequestFingerprintRef.current === identity.requestFingerprint) {
       return true;
     }
+    const targetThreadId = activeThread.id;
+    const requestScope = threadScopeRef.current;
+    const sessionGen = client.transportSessionGeneration;
+    const isCurrent = () =>
+      mountedRef.current &&
+      threadScopeRef.current === requestScope &&
+      threadScopeRef.current.threadId === targetThreadId &&
+      getActiveCoworkJsonRpcClient() === client &&
+      client.transportSessionGeneration === sessionGen;
     respondingRequestFingerprintRef.current = identity.requestFingerprint;
     setRespondingRequestFingerprint(identity.requestFingerprint);
     setActionError((current) => (current?.kind === "respond" ? null : current));
     try {
       await client.respondServerRequest(identity.requestId, result);
-      return true;
+      return isCurrent();
     } catch (error) {
-      respondingRequestFingerprintRef.current = null;
-      setRespondingRequestFingerprint(null);
-      setActionError({
-        kind: "respond",
-        message: describeError(error, "Failed to send your response."),
-        response: { identity, result },
-      });
+      if (isCurrent()) {
+        if (respondingRequestFingerprintRef.current === identity.requestFingerprint) {
+          respondingRequestFingerprintRef.current = null;
+          setRespondingRequestFingerprint(null);
+        }
+        setActionError({
+          kind: "respond",
+          message: describeError(error, "Failed to send your response."),
+          response: { identity, result },
+        });
+      }
       return false;
     }
   }
@@ -745,6 +798,7 @@ export default function ThreadDetailScreen() {
       if (attempt !== submissionAttemptRef.current) return;
       promoteDraftThread(draftThreadId, started.thread);
       const pendingSend = sendComposerSubmission(submission, started.thread.id, attempt);
+      promotedThreadRef.current = { from: draftThreadId, to: started.thread.id };
       router.replace(`/thread/${started.thread.id}` as const);
       await pendingSend;
     } catch (error) {

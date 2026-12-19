@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, TextInput, View } from "react-native";
 
 import { AppButton } from "@/components/ui/app-button";
@@ -10,6 +10,7 @@ import {
   minimumTouchTarget,
   useAccessibilityAnnouncement,
 } from "@/features/accessibility/mobile-accessibility";
+import { getOfflineCacheScope } from "@/features/cowork/offlineCacheStorage";
 import { useProviderStore } from "@/features/cowork/providerStore";
 import { useWorkspaceStore } from "@/features/cowork/workspaceStore";
 import { usePairingStore } from "@/features/pairing/pairingStore";
@@ -128,12 +129,32 @@ export default function ProvidersScreen() {
   const activeWorkspaceCwd = useWorkspaceStore((s) => s.activeWorkspaceCwd);
   const controlSnapshot = useWorkspaceStore((s) => s.controlSnapshot);
   const isConnected = usePairingStore((s) => isWorkspaceConnectionReady(s.connectionState));
+  const connectedDesktopId = usePairingStore((s) => s.connectionState.connectedMacDeviceId);
+  const desktopId = connectedDesktopId ?? getOfflineCacheScope().desktopId;
+  const scopeKey = JSON.stringify([desktopId ?? "", activeWorkspaceCwd ?? ""]);
+  const scopeRef = useRef({ key: scopeKey, version: 0 });
+  if (scopeRef.current.key !== scopeKey) {
+    scopeRef.current = { key: scopeKey, version: scopeRef.current.version + 1 };
+  }
+  const previousScopeKeyRef = useRef(scopeKey);
   const [expandedProvider, setExpandedProvider] = useState<string | null>(null);
   const [apiKeyDrafts, setApiKeyDrafts] = useState<Record<string, string>>({});
   const [configFieldDrafts, setConfigFieldDrafts] = useState<Record<string, string>>({});
   const [oauthCodeDrafts, setOauthCodeDrafts] = useState<Record<string, string>>({});
   const [authRequestsInFlight, setAuthRequestsInFlight] = useState<Record<string, boolean>>({});
   useAccessibilityAnnouncement(error ?? lastAuthResult?.message ?? null);
+
+  useEffect(() => {
+    if (previousScopeKeyRef.current === scopeKey) {
+      return;
+    }
+    previousScopeKeyRef.current = scopeKey;
+    setApiKeyDrafts({});
+    setConfigFieldDrafts({});
+    setOauthCodeDrafts({});
+    setAuthRequestsInFlight({});
+    setExpandedProvider(null);
+  }, [scopeKey]);
 
   useEffect(() => {
     if (isConnected && activeWorkspaceCwd) {
@@ -388,9 +409,11 @@ export default function ProvidersScreen() {
                         onPress={() => {
                           const nextValue = apiKeyDrafts[draftKey]?.trim();
                           if (!nextValue || savingKey) return;
+                          const requestScope = scopeRef.current;
                           setAuthRequestsInFlight((state) => ({ ...state, [draftKey]: true }));
                           void setApiKey(provider.id, method.id, nextValue)
                             .then((saved) => {
+                              if (scopeRef.current !== requestScope) return;
                               if (saved) {
                                 setApiKeyDrafts((state) =>
                                   state[draftKey]?.trim() === nextValue
@@ -400,7 +423,12 @@ export default function ProvidersScreen() {
                               }
                             })
                             .finally(() => {
-                              setAuthRequestsInFlight((state) => ({ ...state, [draftKey]: false }));
+                              if (scopeRef.current === requestScope) {
+                                setAuthRequestsInFlight((state) => ({
+                                  ...state,
+                                  [draftKey]: false,
+                                }));
+                              }
                             });
                         }}
                         style={({ pressed }) => ({
@@ -485,15 +513,37 @@ export default function ProvidersScreen() {
                         disabled={savingCfg || missingRequired}
                         onPress={() => {
                           if (savingCfg || missingRequired) return;
+                          const requestScope = scopeRef.current;
                           const values: Record<string, string> = {};
                           for (const field of fields) {
                             const raw = configFieldDrafts[`${methodKey}:${field.id}`]?.trim();
                             if (raw) values[field.id] = raw;
                           }
                           setAuthRequestsInFlight((state) => ({ ...state, [methodKey]: true }));
-                          void setConfig(provider.id, method.id, values).finally(() => {
-                            setAuthRequestsInFlight((state) => ({ ...state, [methodKey]: false }));
-                          });
+                          void setConfig(provider.id, method.id, values)
+                            .then((saved) => {
+                              if (scopeRef.current !== requestScope || !saved) return;
+                              setConfigFieldDrafts((state) => {
+                                let changed = false;
+                                const next = { ...state };
+                                for (const [fieldId, submittedValue] of Object.entries(values)) {
+                                  const fk = `${methodKey}:${fieldId}`;
+                                  if (state[fk]?.trim() === submittedValue) {
+                                    next[fk] = "";
+                                    changed = true;
+                                  }
+                                }
+                                return changed ? next : state;
+                              });
+                            })
+                            .finally(() => {
+                              if (scopeRef.current === requestScope) {
+                                setAuthRequestsInFlight((state) => ({
+                                  ...state,
+                                  [methodKey]: false,
+                                }));
+                              }
+                            });
                         }}
                         style={({ pressed }) => ({
                           minHeight: minimumTouchTarget(),
@@ -640,11 +690,13 @@ export default function ProvidersScreen() {
                             disabled={completingSignIn}
                             onPress={() => {
                               if (completingSignIn) return;
+                              const requestScope = scopeRef.current;
                               const submittedCode =
                                 method.oauthMode === "auto" ? undefined : oauthCodeDrafts[codeKey];
                               setAuthRequestsInFlight((state) => ({ ...state, [codeKey]: true }));
                               void callback(provider.id, method.id, submittedCode)
                                 .then((completed) => {
+                                  if (scopeRef.current !== requestScope) return;
                                   if (completed) {
                                     setOauthCodeDrafts((state) =>
                                       state[codeKey] === submittedCode
@@ -654,10 +706,12 @@ export default function ProvidersScreen() {
                                   }
                                 })
                                 .finally(() => {
-                                  setAuthRequestsInFlight((state) => ({
-                                    ...state,
-                                    [codeKey]: false,
-                                  }));
+                                  if (scopeRef.current === requestScope) {
+                                    setAuthRequestsInFlight((state) => ({
+                                      ...state,
+                                      [codeKey]: false,
+                                    }));
+                                  }
                                 });
                             }}
                             style={({ pressed }) => ({

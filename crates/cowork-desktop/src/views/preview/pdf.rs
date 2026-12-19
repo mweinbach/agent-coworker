@@ -39,8 +39,8 @@ use crate::actions::{Action, NativeCommand, ShellAction};
 use crate::state::{AppState, PreviewImage};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
-    FilledInput, ToolbarButton, composer_shadows, ghost_button, hairline, icons as base_icons,
-    primary_button, secondary_button,
+    FilledInput, ToolbarButton, composer_shadows, danger_button, ghost_button, hairline,
+    icons as base_icons, primary_button, secondary_button,
 };
 use crate::views::chat::icons as chat_icons;
 use crate::views::shell::icons as shell_icons;
@@ -618,9 +618,9 @@ impl<J: Send + 'static> Drop for LatestWorker<J> {
             slot.pending = None;
         }
         self.shared.1.notify_one();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        // Detach rather than joining so closing a PDF while a background job is running never
+        // blocks the UI thread.
+        drop(self.handle.take());
     }
 }
 
@@ -949,6 +949,7 @@ pub(crate) struct PdfDocView {
     pending_external_version: Option<Option<FileChangeVersion>>,
     save_error: Option<String>,
     save_conflict: bool,
+    pending_leave: Option<Action>,
 }
 
 impl PdfDocView {
@@ -1015,6 +1016,7 @@ impl PdfDocView {
             pending_external_version: None,
             save_error: None,
             save_conflict: false,
+            pending_leave: None,
         }
     }
 
@@ -1792,7 +1794,7 @@ fn active_pdf_with_path(s: &AppState) -> Option<(String, PdfPreview)> {
     }
     if let Some(crate::views::shell::side_tabs::SideTab::File { path, .. }) =
         &s.shell_ui.active_side_tab
-        && let Some(preview) = s.shell_ui.open_file_previews.get(path)
+        && let Some(preview) = crate::views::shell::side_tabs::open_file_preview(s, path)
         && let Some(PreviewImage::Pdf(pdf)) = preview.image.as_ref()
     {
         return Some((preview.path.clone(), pdf.clone()));
@@ -1898,35 +1900,83 @@ pub(crate) fn apply_saved(
     path: String,
     result: Result<FileChangeVersion, String>,
 ) {
-    let Some(view) = s.preview_ui.pdf.docs.get_mut(&doc_id) else {
-        return;
-    };
-    if view.pending_save_req.as_deref() != Some(request_id.as_str()) {
-        return;
-    }
-    view.pending_save_req = None;
-    let saved_mark = view.pending_save_mark.take();
-    let pending_external = view.pending_external_version.take();
-    view.saving = false;
-    match result {
-        Ok(version) => {
-            if let Some(mark) = saved_mark {
-                view.saved_mark = mark;
+    let mut next_leave = None;
+    {
+        let Some(view) = s.preview_ui.pdf.docs.get_mut(&doc_id) else {
+            return;
+        };
+        if view.pending_save_req.as_deref() != Some(request_id.as_str()) {
+            return;
+        }
+        view.pending_save_req = None;
+        let saved_mark = view.pending_save_mark.take();
+        let pending_external = view.pending_external_version.take();
+        view.saving = false;
+        match result {
+            Ok(version) => {
+                if let Some(mark) = saved_mark {
+                    view.saved_mark = mark;
+                }
+                view.file_version = Some(version.clone());
+                view.stale = match pending_external {
+                    None => false,
+                    Some(Some(ref v)) if v == &version => false,
+                    Some(_) => true,
+                };
+                view.save_error = None;
+                view.save_conflict = false;
+                if !view.dirty() {
+                    next_leave = view.pending_leave.take();
+                }
+                s.preview_ui.pdf.last_saved_version = Some((path, version));
             }
-            view.file_version = Some(version.clone());
-            view.stale = match pending_external {
-                None => false,
-                Some(Some(ref v)) if v == &version => false,
-                Some(_) => true,
-            };
-            view.save_error = None;
-            view.save_conflict = false;
-            s.preview_ui.pdf.last_saved_version = Some((path, version));
+            Err(err) => {
+                view.pending_leave = None;
+                view.save_conflict = err.starts_with("conflict:");
+                view.save_error = Some(err.strip_prefix("conflict:").unwrap_or(&err).trim().into());
+            }
         }
-        Err(err) => {
-            view.save_conflict = err.starts_with("conflict:");
-            view.save_error = Some(err.strip_prefix("conflict:").unwrap_or(&err).trim().into());
+    }
+    if let Some(action) = next_leave {
+        s.dispatch(action);
+    }
+}
+
+impl AppState {
+    pub(crate) fn defer_pdf_navigation(&mut self, action: &Action) -> bool {
+        let Some(preview) = active_pdf_preview(self) else {
+            return false;
+        };
+        let Some(view) = self.preview_ui.pdf.docs.get_mut(&preview.doc_id()) else {
+            return false;
+        };
+        if view.dirty() || view.saving {
+            view.pending_leave = Some(action.clone());
+            return true;
         }
+        view.pending_leave = None;
+        false
+    }
+}
+
+fn discard_pdf_edits_and_leave(s: &mut AppState, doc_id: u64) {
+    let next = if let Some(view) = s.preview_ui.pdf.docs.get_mut(&doc_id) {
+        if view.saving {
+            return;
+        }
+        view.edit = None;
+        view.display_doc = view.base_doc.clone();
+        view.selected_annot = None;
+        view.stale = false;
+        view.pending_external_version = None;
+        view.save_error = None;
+        view.save_conflict = false;
+        view.pending_leave.take()
+    } else {
+        None
+    };
+    if let Some(action) = next {
+        s.dispatch(action);
     }
 }
 
@@ -2593,6 +2643,7 @@ fn reload_pdf_discarding_edits(s: &mut AppState, doc_id: u64) {
         view.pending_external_version = None;
         view.edit = None;
         view.selected_annot = None;
+        view.pending_leave = None;
     }
     s.refresh_editor_preview(&workspace_id, &path);
 }
@@ -3007,6 +3058,7 @@ fn paint_shown(el: El, shown: &ShownTile) -> El {
 pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens) -> El {
     let doc_id = pdf.doc_id();
     let view = s.preview_ui.pdf.docs.get(&doc_id);
+    let has_pending_leave = view.is_some_and(|v| v.pending_leave.is_some());
     let (
         display_doc,
         count,
@@ -3815,6 +3867,60 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
         root = root.child(edit_bar).child(hairline(t));
     }
 
+    if has_pending_leave && (dirty || saving) {
+        let label = if saving {
+            "Waiting for PDF save to finish…"
+        } else {
+            "Save your PDF edits before leaving?"
+        };
+        let leave_banner = col()
+            .key("pdf-leave-notice")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(8.0)
+            .gap(6.0)
+            .fill(t.fill_soft)
+            .child(text(label).font(t.label).color(t.text_base).wrap())
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(6.0)
+                    .child(
+                        secondary_button("Keep editing")
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut AppState| {
+                                if let Some(view) = s.preview_ui.pdf.docs.get_mut(&doc_id) {
+                                    view.pending_leave = None;
+                                }
+                            })
+                            .build(k)
+                            .key("pdf-leave-stay"),
+                    )
+                    .child(
+                        danger_button("Discard")
+                            .control_size(ControlSize::Small)
+                            .disabled(saving)
+                            .on_press(move |s: &mut AppState| {
+                                discard_pdf_edits_and_leave(s, doc_id);
+                            })
+                            .build(k)
+                            .key("pdf-leave-discard"),
+                    )
+                    .child(
+                        primary_button("Save changes")
+                            .control_size(ControlSize::Small)
+                            .disabled(!dirty || saving)
+                            .on_press(move |s: &mut AppState| save_pdf(s, doc_id, false))
+                            .build(k)
+                            .key("pdf-leave-save"),
+                    ),
+            );
+        root = root.child(leave_banner).child(hairline(t));
+    }
+
     if stale || save_error.is_some() {
         let mut notice = row()
             .key("pdf-edit-notice")
@@ -4216,7 +4322,7 @@ pub(super) mod tests {
         state
             .shell_ui
             .open_file_previews
-            .insert(path.clone(), preview);
+            .insert((preview.workspace_id.clone(), path.clone()), preview);
         crate::views::shell::side_tabs::open_file_tab(&mut state, path, title);
         state.sync_preview_ui();
 
@@ -4615,5 +4721,94 @@ pub(super) mod tests {
         assert_eq!(id1, 1);
         assert_eq!(id_last, 3);
         assert_eq!(tid1, tid_last);
+    }
+
+    #[test]
+    fn latest_worker_drop_detaches_without_blocking_on_in_flight_job() {
+        struct Job {
+            id: usize,
+            gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+            started: Option<mpsc::Sender<()>>,
+            done: mpsc::Sender<usize>,
+        }
+        fn run(job: Job) {
+            if let Some(tx) = job.started {
+                let _ = tx.send(());
+            }
+            if let Some(gate) = job.gate {
+                let (lock, cv) = &*gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+            }
+            let _ = job.done.send(job.id);
+        }
+
+        let mut worker = LatestWorker::new("cowork-pdf-drop-test");
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        worker.submit(
+            Job {
+                id: 1,
+                gate: Some(Arc::clone(&gate)),
+                started: Some(started_tx),
+                done: done_tx.clone(),
+            },
+            run,
+        );
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.submit(
+            Job {
+                id: 2,
+                gate: None,
+                started: None,
+                done: done_tx,
+            },
+            run,
+        );
+
+        let started_drop = Instant::now();
+        drop(worker);
+        assert!(started_drop.elapsed() < Duration::from_secs(1));
+
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn dirty_pdf_defers_navigation_until_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dirty.pdf");
+        fs::write(&path, build_text_and_link_pdf()).unwrap();
+        let roots = vec![dir.path().to_owned()];
+        let preview =
+            load_file_preview_state(&roots, "ws", &path, DEFAULT_PREVIEW_MAX_BYTES).unwrap();
+        let mut rt = runtime(preview);
+        let doc_id = pdf_handle(&rt).doc_id();
+
+        assert!(
+            !rt.state
+                .defer_pdf_navigation(&Action::Shell(ShellAction::CloseFilePreview))
+        );
+
+        rt.update(|s, tx| rotate_current_page(s, doc_id, tx));
+        assert!(doc_view(&rt).dirty());
+
+        rt.state
+            .dispatch(Action::Shell(ShellAction::CloseFilePreview));
+        assert!(rt.state.active_file_preview.is_some());
+        assert!(doc_view(&rt).pending_leave.is_some());
+
+        discard_pdf_edits_and_leave(&mut rt.state, doc_id);
+        assert!(rt.state.active_file_preview.is_none());
     }
 }

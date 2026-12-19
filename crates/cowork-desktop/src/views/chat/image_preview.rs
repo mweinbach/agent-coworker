@@ -143,21 +143,8 @@ impl ImageViewer {
     }
 }
 
-/// A zoom cursor and a focusable control keep labels at the edges of charts unobstructed.
+/// A zoom cursor and a focusable control keep labels at the edges of figures unobstructed.
 pub(super) fn expandable(surface: El, image: &Image, label: &str) -> El {
-    expandable_with_backing(surface, image, label, None)
-}
-
-/// Keep transparent chart regions on the same paper color at every zoom level.
-pub(super) fn expandable_with_backing(
-    mut surface: El,
-    image: &Image,
-    label: &str,
-    backing: Option<Color>,
-) -> El {
-    if let Some(color) = backing {
-        surface = surface.fill(color);
-    }
     let image = image.clone();
     let label = label.to_owned();
     surface
@@ -175,7 +162,7 @@ pub(super) fn expandable_with_backing(
                 image: image.clone(),
                 label: label.clone(),
                 thread,
-                backing,
+                backing: None,
             });
             tx.focus(image_zoom::KEY, false);
         })
@@ -293,18 +280,10 @@ mod tests {
     }
 
     #[test]
-    fn zoomed_transparent_chart_retains_its_white_backing() {
-        use sha2::{Digest, Sha256};
-
+    fn image_preview_keeps_its_proportions_across_resize_and_drops_on_navigation() {
         let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("chart.png");
-        rune::render::write_png(&source, 80, 40, &[0; 80 * 40 * 4]).unwrap();
-        let id = hex::encode(Sha256::digest(std::fs::read(&source).unwrap()));
-        let file = dir
-            .path()
-            .join(cowork_protocol::visualization_path(&id).unwrap());
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::rename(source, file).unwrap();
+        let file = dir.path().join("wide.png");
+        rune::render::write_png(&file, 400, 200, &vec![200; 400 * 200 * 4]).unwrap();
         let mut rt = mount(
             |state| {
                 crate::scene_insights(state);
@@ -314,9 +293,9 @@ mod tests {
                     .get_mut("release-check")
                     .unwrap()
                     .replace_feed(vec![crate::demo_text(
-                        "transparent",
+                        "wide",
                         crate::state::FeedMessageRole::Assistant,
-                        &format!("[## visualization {id}]"),
+                        "```ui\n{\"type\":\"image\",\"src\":\"wide.png\",\"alt\":\"visualization\"}\n```",
                         1,
                     )]);
             },
@@ -324,22 +303,11 @@ mod tests {
         );
         let origin = figure(&rt);
         click(&mut rt, origin);
-        let picture = rt.state.chat_ui.image_viewer.picture.as_ref().unwrap();
-        assert_eq!(picture.backing, Some(Color::WHITE));
-    }
-
-    #[test]
-    fn chart_preview_keeps_its_proportions_across_resize_and_drops_on_navigation() {
-        let mut rt = mount(crate::scene_insights, true);
-        let origin = figure(&rt);
-        click(&mut rt, origin);
-        let picture = rt.state.chat_ui.image_viewer.picture.as_ref().unwrap();
-        assert!(picture.backing.is_none(), "the report PNG is fully opaque");
         rt.set_viewport((360.0, 420.0), 1.5);
         settle(&mut rt);
         let [x, y, w, h] = rt.presented("chat-preview-image").unwrap().0;
         assert!(x >= 0.0 && y >= 40.0 && x + w <= 360.0 && y + h <= 380.0);
-        assert!((w - h * 1536.0 / 528.0).abs() < 1.0, "{w} x {h}");
+        assert!((w - h * 2.0).abs() < 1.0, "{w} x {h}");
         rt.state.dispatch(Action::Navigate(NavAction::OpenNewChat {
             workspace_id: None,
         }));

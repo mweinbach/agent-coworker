@@ -1283,27 +1283,11 @@ pub fn assert_write_path_allowed(path: &Path, ctx: &ToolExecutionContext) -> Too
     assert_write_path_allowed_with(path, ctx, &canonicalize_with_missing_tail)
 }
 
-/// Authorizes writes for the `visualize` tool. Matches [`assert_write_path_allowed`], except
-/// that in a Quick chat whose working directory is a direct child of `<cowork_home>/chats/`,
-/// the session's own `visualizations/` directory is allowed while every other path under
-/// `cowork_home` (credentials, config, DBs, sibling chats) stays blocked.
-pub(crate) fn assert_visualization_write_path_allowed(
-    path: &Path,
-    ctx: &ToolExecutionContext,
-) -> ToolResult<PathBuf> {
-    assert_write_path_allowed_impl(path, ctx, &canonicalize_with_missing_tail, false, true)
-}
-
 fn current_one_off_chat_workspace(ctx: &ToolExecutionContext) -> Option<PathBuf> {
     let chats_root = canonicalize_with_missing_tail(&ctx.cowork_home.join("chats"));
     let ws = canonicalize_with_missing_tail(&ctx.working_directory);
     let parent = ws.parent()?;
     (parent == chats_root && ws != chats_root).then_some(ws)
-}
-
-fn is_in_current_one_off_chat_visualizations(resolved: &Path, ctx: &ToolExecutionContext) -> bool {
-    current_one_off_chat_workspace(ctx)
-        .is_some_and(|ws| is_within(resolved, &ws.join("visualizations")))
 }
 
 fn is_in_current_one_off_chat_scratchpad(resolved: &Path, ctx: &ToolExecutionContext) -> bool {
@@ -1337,7 +1321,7 @@ pub fn assert_spill_path_allowed(path: &Path, ctx: &ToolExecutionContext) -> Too
         )));
     }
     let resolved =
-        assert_write_path_allowed_impl(path, ctx, &canonicalize_with_missing_tail, true, false)?;
+        assert_write_path_allowed_impl(path, ctx, &canonicalize_with_missing_tail, true)?;
     assert_read_path_allowed(path, ctx)?;
     Ok(resolved)
 }
@@ -1349,7 +1333,7 @@ fn assert_write_path_allowed_with(
     ctx: &ToolExecutionContext,
     canonicalize: &dyn Fn(&Path) -> PathBuf,
 ) -> ToolResult<PathBuf> {
-    assert_write_path_allowed_impl(path, ctx, canonicalize, false, false)
+    assert_write_path_allowed_impl(path, ctx, canonicalize, false)
 }
 
 fn assert_write_path_allowed_impl(
@@ -1357,7 +1341,6 @@ fn assert_write_path_allowed_impl(
     ctx: &ToolExecutionContext,
     canonicalize: &dyn Fn(&Path) -> PathBuf,
     allow_harness_scratchpad: bool,
-    allow_one_off_visualization: bool,
 ) -> ToolResult<PathBuf> {
     // 1. Purely lexical checks (no filesystem access for the target).
     let lexical = normalize_lexical_path(path);
@@ -1432,12 +1415,7 @@ fn assert_write_path_allowed_impl(
     }
     let in_one_off_scratchpad =
         allow_harness_scratchpad && is_in_current_one_off_chat_scratchpad(&resolved, ctx);
-    let in_one_off_visualizations =
-        allow_one_off_visualization && is_in_current_one_off_chat_visualizations(&resolved, ctx);
-    if is_within(&resolved, &ctx.cowork_home)
-        && !in_one_off_visualizations
-        && !in_one_off_scratchpad
-    {
+    if is_within(&resolved, &ctx.cowork_home) && !in_one_off_scratchpad {
         return Err(ToolError::PathDenied(format!(
             "Write access to protected Cowork state directory is blocked: {}",
             resolved.display()

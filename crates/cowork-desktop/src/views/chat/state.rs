@@ -5,6 +5,7 @@
 //! coupling core store reducers to widget-level details.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use rune::TextEdit;
 use rune_kit::ComboboxState;
@@ -256,6 +257,10 @@ impl CanvasUiState {
 pub struct ChatUiState {
     pub(crate) comparison: Option<super::comparison::ComparisonView>,
     pub(crate) charts: super::interactive_chart::Charts,
+    pub(crate) genui: super::genui::GenUiHost,
+    pub(crate) genui_inputs: HashMap<String, TextEdit>,
+    pub(crate) genui_inputs_snapshot: Rc<HashMap<String, TextEdit>>,
+    pub(crate) genui_inputs_dirty: bool,
     pub(crate) html_renders: super::html_render::HtmlRenders,
     pub(crate) working_orbs: super::working::WorkingOrbs,
     pub(crate) image_viewer: super::image_preview::ImageViewer,
@@ -351,6 +356,10 @@ impl Default for ChatUiState {
             comparison: None,
             image_viewer: Default::default(),
             charts: Default::default(),
+            genui: Default::default(),
+            genui_inputs: HashMap::new(),
+            genui_inputs_snapshot: Rc::new(HashMap::new()),
+            genui_inputs_dirty: false,
             html_renders: Default::default(),
             working_orbs: Default::default(),
             expanded_activity_groups: HashMap::new(),
@@ -414,6 +423,17 @@ impl std::fmt::Debug for ChatUiState {
 }
 
 impl ChatUiState {
+    /// Refreshes the immutable `Rc` snapshot of interactive GenUI text inputs when edited.
+    pub(crate) fn sync_genui_inputs_snapshot(&mut self) -> bool {
+        if !self.genui_inputs_dirty {
+            return false;
+        }
+        self.genui_inputs_dirty = false;
+        self.genui_inputs_snapshot = Rc::new(self.genui_inputs.clone());
+        self.genui.bump();
+        true
+    }
+
     /// Returns true while a copy badge for `key` should show confirmation feedback.
     pub fn is_copied(&self, key: &str, now_secs: f64) -> bool {
         matches!(

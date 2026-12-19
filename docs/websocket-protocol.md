@@ -3589,29 +3589,11 @@ Message history response to `get_messages`.
 | `offset`    | `number`     | Start index of this slice               |
 | `limit`     | `number`     | Requested limit                         |
 
-**Inline HTML renders and legacy visualization references.** New turns use the built-in `html_preview` and `html_render` tools. `html_render` persists bootstrapped, self-contained HTML under `~/.cowork/html-renders/<attachmentId>.html` (served over `GET /cowork/html-render/<attachmentId>` with `Content-Security-Policy: sandbox ...` and an optional per-render `renderToken` query parameter) and returns `{ htmlRender: { attachmentId, title, height, heights? }, message }` in the tool output; clients embed the render directly from that tool result without a prose marker. Legacy `[## visualization <id>]` markers (and the optional `visualization` field on desktop `handoff` UI blocks) remain readable for existing transcripts: the ID is the 64-character lowercase SHA-256 digest of the saved workspace-local file under `visualizations/<id>.{png,html,json}` and must be verified strictly inside the message's execution workspace before rendering.
+**Inline Generative UI (`ui` fences) and HTML renders.** For structured layouts, interactive controls, native charts, and theme-adaptive diagrams, assistant messages emit fenced code blocks tagged `ui` directly inside Markdown:
 
-- The `html` input accepts a self-contained SVG and saves a static `visualizations/<id>.png`. Its preview is the saved file.
-- The `chart` input accepts a title, `bar` or `line` kind, category labels, named numeric series, and an optional unit and target. It saves a portable `visualizations/<id>.html` with a separate PNG preview for the model. Native clients read and validate the JSON payload in the `cowork-chart` data element and draw their own interactive controls.
-- The `javascript` input saves a JSON object containing `title` and `javascript` in `visualizations/<id>.json`. Cowork runs the function body in a fresh QuickJS context on a worker thread. The model sees a PNG of the initial frame. The script receives `width` (720), `height` (360), `dark`, a mutable JSON object named `state` and an `event` object. Return a string of inner SVG elements or `{svg, caption, animate}`. The renderer owns the outer SVG and validates every frame. Set `animate` to true to offer native Play and Pause controls.
-
-  The first event is `init`. Pointer events are `move` and `click` with logical `x` and `y`, plus `leave`. A `key` event supplies an arrow key name such as `ArrowRight` or `Enter`. Playback supplies `tick` events with `dt` in seconds. Only `state` survives between events. Reset and reopening the application start a fresh session. Generated code has no DOM, filesystem, network, imports or tool bindings. The runtime allows 32 KiB of source, 16 KiB of JSON state, a 12 MiB JavaScript heap and a 100 ms JavaScript deadline per event. The VM runs inside the host process and provides no OS-level isolation.
-
-  This example moves a dot to the clicked position. It also responds to the left and right arrow keys after the drawing receives focus.
-
-  ```js
-  state.x ??= width / 2
-  if (event.type === "click") state.x = event.x
-  if (event.type === "key" && event.key === "ArrowLeft") state.x -= 10
-  if (event.type === "key" && event.key === "ArrowRight") state.x += 10
-  state.x = Math.max(16, Math.min(width - 16, state.x))
-  return {
-    svg: `<circle cx="${state.x}" cy="${height / 2}" r="16" fill="#0d9488"/>`,
-    caption: `Click or use the arrow keys to move the dot. X = ${Math.round(state.x)}`
-  }
-  ```
-
-Treat the ID as opaque. Never run scripts from HTML or SVG, follow URLs, or substitute an arbitrary path. Clients without the workspace or format support can keep the surrounding text and show the figure as unavailable.
+- **Composable JSX/TSX** (default): evaluated off the UI thread inside a sandboxed QuickJS runtime (`cowork-visualization`) with zero ambient capabilities (no DOM, filesystem, network, timers, imports, or `eval`/`Function`; 32 KiB source, 16 KiB JSON state, 12 MiB JS heap, 512 KiB stack, 100 ms deadline per eval, 192 KiB output cap; runs in-process without OS-level isolation). Supports bare JSX, interleaved top-level state declarations and JSX without semicolons, React hooks (`useState`, `useReducer`, `useMemo`, `useCallback`, `useRef`, `useId`), theme tokens via `theme`, native interactive `<Chart>`, and sanitized inline `<svg>` rasterized via `resvg`. Open blocks auto-close while streaming and preserve in-memory hook state across deltas and light/dark theme switches; state resets when reopening the application.
+- **Declarative JSON** (body starting with `{`): backward-compatible specs for `card`, `stats`, `callout`, `chart`, `image`, `gallery`, and `handoff`, with progressive partial-JSON rendering while streaming. `handoff` blocks accept optional workspace-relative `image` (`{ src, alt?, caption? }`) or inline `chart` previews.
+- **HTML escape hatch (`html_preview` and `html_render`):** Reserved for bespoke HTML/CSS/Canvas/WebGL/Web Audio visuals that go beyond native `ui` primitives. `html_render` persists bootstrapped, self-contained HTML under `~/.cowork/html-renders/<attachmentId>.html` (served over `GET /cowork/html-render/<attachmentId>` with `Content-Security-Policy: sandbox ...` and an optional per-render `renderToken` query parameter) and returns `{ htmlRender: { attachmentId, title, height, heights? }, message }` in the tool output; clients embed the render directly from that tool result without a prose marker.
 
 ---
 

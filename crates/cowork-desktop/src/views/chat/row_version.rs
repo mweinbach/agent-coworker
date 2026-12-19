@@ -236,9 +236,7 @@ pub fn item_has_images(item: &FeedItem) -> bool {
 }
 
 fn markdown_has_images(content: &str) -> bool {
-    content.contains("![")
-        || content.contains(super::visualization::MARKER)
-        || super::genui::may_have_ui_fence(content)
+    content.contains("![") || super::genui::may_have_ui_fence(content)
 }
 
 /// Whether a tool step's opened detail may show a decoded image: images in its output, or the

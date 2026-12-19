@@ -1,0 +1,1656 @@
+//! Native Rune renderer for platform-neutral [`UiNode`] trees produced by the sandboxed GenUI
+//! runtime. Every surface, border, ink, and control routes through [`ThemeTokens`], [`Kit`], and
+//! [`crate::views::base`] so generated UI looks indistinguishable from hand-built Cowork views
+//! with zero props required.
+
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+
+use cowork_protocol::chart::Chart;
+use cowork_protocol::genui::{UiNode, UiTheme, canonical_tag};
+use cowork_visualization::svg_markup_hash;
+use rune::{Color, El, ImageCache, TextEdit, TextStyle, col, el, icon, row, text};
+use rune_kit::{Checkbox, ControlSize, Kit, Progress, SegmentedControl, Slider, TextInput};
+use serde_json::{Map, Value, json};
+
+use crate::state::AppState;
+use crate::theme::{ThemeTokens, layout, linear_to_srgb_channel};
+use crate::views::base::{self, Tone};
+use crate::views::chat::{icons, interactive_chart};
+
+use super::host::SvgSlot;
+use super::{handoff, image_cell, title_icon, tone_for, tone_icon, ui_note};
+
+/// Shared rendering context for a single reactive GenUI block.
+pub(super) struct RenderCtx<'a> {
+    pub k: &'a Kit,
+    pub t: &'a ThemeTokens,
+    pub block_key: &'a str,
+    pub workspace_id: Option<&'a str>,
+    pub workspace_path: Option<&'a str>,
+    pub cache: Option<&'a ImageCache>,
+    pub charts: &'a interactive_chart::Charts,
+    pub svgs: &'a HashMap<String, SvgSlot>,
+    pub inputs: &'a HashMap<String, TextEdit>,
+    pub render_md: &'a dyn Fn(&str, &str) -> El,
+}
+
+/// Converts the active [`ThemeTokens`] palette into opaque sRGB hex strings exposed to GenUI JS
+/// as `theme` (for inline `<svg>` diagrams and semantic styling).
+pub(super) fn ui_theme_from_tokens(k: &Kit, t: &ThemeTokens) -> UiTheme {
+    let bg = t.app_bg;
+    let hex = |c: Color| color_over_hex(c, bg);
+    let _ = k;
+    UiTheme {
+        dark: t.dark,
+        bg: hex(t.app_bg),
+        surface: hex(t.panel_bg),
+        well: hex(t.fill_soft),
+        border: hex(t.border_muted),
+        text: hex(t.text_base),
+        muted: hex(t.text_muted),
+        faint: hex(t.text_faint),
+        accent: hex(t.accent),
+        accent_soft: hex(t.accent_soft),
+        success: hex(t.success),
+        warning: hex(t.warning),
+        danger: hex(t.danger),
+        info: hex(t.info),
+        chart: std::array::from_fn(|j| hex(interactive_chart::series_color(t.dark, j))),
+    }
+}
+
+fn color_over_hex(fg: Color, bg: Color) -> String {
+    let a = fg.a.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    let to_u8 = |v: f32| {
+        (linear_to_srgb_channel(v) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    let r = to_u8(fg.r * a + bg.r * inv);
+    let g = to_u8(fg.g * a + bg.g * inv);
+    let b = to_u8(fg.b * a + bg.b * inv);
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// Renders the root of a validated [`UiNode`] tree into a native Rune element.
+pub(super) fn render_tree(ctx: &RenderCtx<'_>, node: &UiNode, streaming: bool) -> El {
+    let mut inner = render_node(ctx, node, 0).unwrap_or_else(|| col().w_full().min_w(0.0));
+    if streaming {
+        inner = col()
+            .w_full()
+            .min_w(0.0)
+            .gap(layout::SPACE_SM)
+            .child(inner)
+            .child(
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        icon(&icons::SPARKLES, 12.0)
+                            .color(ctx.t.accent)
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text("Updating preview…")
+                            .font(ctx.t.caption)
+                            .color(ctx.t.text_muted),
+                    ),
+            );
+    }
+    inner.key(format!("{}:ui-jsx", ctx.block_key))
+}
+
+fn render_node(ctx: &RenderCtx<'_>, node: &UiNode, depth: usize) -> Option<El> {
+    if depth > 28 {
+        return None;
+    }
+    match node {
+        UiNode::Text { text: s } => {
+            if s.is_empty() {
+                return None;
+            }
+            Some(
+                text(s.clone())
+                    .font(ctx.t.body)
+                    .color(ctx.t.text_base)
+                    .wrap(),
+            )
+        }
+        UiNode::Fragment { children } => {
+            let built: Vec<El> = children
+                .iter()
+                .filter_map(|c| render_node(ctx, c, depth + 1))
+                .collect();
+            if built.is_empty() {
+                None
+            } else if built.len() == 1 {
+                built.into_iter().next()
+            } else {
+                Some(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(layout::SPACE_MD)
+                        .children(built),
+                )
+            }
+        }
+        UiNode::Element {
+            tag,
+            key,
+            props,
+            handlers,
+            children,
+        } => {
+            let el_key = format!("{}:n:{key}", ctx.block_key);
+            let canonical = canonical_tag(tag);
+            let built = match canonical {
+                "Stack" => render_stack(ctx, &el_key, props, children, depth),
+                "Row" => render_row(ctx, &el_key, props, children, depth),
+                "Grid" => render_grid(ctx, &el_key, props, children, depth),
+                "Card" => render_card(ctx, &el_key, props, children, depth),
+                "Well" => render_well(ctx, &el_key, props, children, depth),
+                "Divider" => render_divider(ctx, props),
+                "Spacer" => render_spacer(props),
+                "Heading" => render_heading(ctx, tag, props, children),
+                "Text" => render_text(ctx, tag, props, children),
+                "Markdown" => render_markdown(ctx, &el_key, props, children),
+                "Badge" => render_badge(ctx, props, children),
+                "Stat" => render_stat(ctx, props),
+                "Callout" => render_callout(ctx, &el_key, props, children, depth),
+                "KeyValue" => render_key_value(ctx, props, children, depth),
+                "Progress" => render_progress(ctx, props),
+                "Diff" => render_diff(ctx, props),
+                "Chart" => render_chart(ctx, &el_key, props),
+                "Svg" => render_svg(ctx, &el_key, props),
+                "Image" => render_image(ctx, props),
+                "Button" => render_button(ctx, &el_key, props, handlers, children),
+                "Checkbox" => render_checkbox(ctx, props, handlers),
+                "Switch" => render_switch(ctx, props, handlers),
+                "Slider" => render_slider(ctx, &el_key, props, handlers),
+                "Segmented" => render_segmented(ctx, &el_key, props, handlers),
+                "Stepper" => render_stepper(ctx, &el_key, props, handlers),
+                "Input" => render_input(ctx, &el_key, props, handlers),
+                "Disclosure" => render_disclosure(ctx, &el_key, props, handlers, children, depth),
+                "FileRow" => render_file_row(ctx, props),
+                "Handoff" => render_handoff(ctx, &el_key, props),
+                _ => {
+                    let built_children: Vec<El> = children
+                        .iter()
+                        .filter_map(|c| render_node(ctx, c, depth + 1))
+                        .collect();
+                    if built_children.is_empty() {
+                        ui_note(ctx.t, &el_key, "This element isn’t supported.")
+                    } else {
+                        col()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(layout::SPACE_SM)
+                            .children(built_children)
+                    }
+                }
+            };
+            Some(apply_flex_child(built, props).key(el_key))
+        }
+    }
+}
+
+fn prop_str<'a>(props: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    props.get(key).and_then(Value::as_str).map(str::trim)
+}
+
+fn prop_nonempty<'a>(props: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    prop_str(props, key).filter(|s| !s.is_empty())
+}
+
+fn prop_bool(props: &Map<String, Value>, key: &str) -> Option<bool> {
+    props.get(key).and_then(Value::as_bool)
+}
+
+fn prop_f64(props: &Map<String, Value>, key: &str) -> Option<f64> {
+    match props.get(key)? {
+        Value::Number(n) => n.as_f64().filter(|v| v.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+fn prop_display(props: &Map<String, Value>, key: &str) -> Option<String> {
+    match props.get(key)? {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn prop_space(props: &Map<String, Value>, key: &str, default: f32) -> f32 {
+    match props.get(key) {
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "0" => 0.0,
+            "xs" => layout::SPACE_XS,
+            "sm" => layout::SPACE_SM,
+            "md" => layout::SPACE_MD,
+            "lg" => layout::SPACE_LG,
+            "xl" => layout::SPACE_XL,
+            _ => default,
+        },
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .map_or(default, |v| (v as f32).clamp(0.0, 48.0)),
+        _ => default,
+    }
+}
+
+fn apply_flex_child(mut node: El, props: &Map<String, Value>) -> El {
+    match props.get("grow") {
+        Some(Value::Bool(true)) => node = node.grow(1.0).min_w(0.0),
+        Some(Value::Number(n)) if n.as_f64().is_some_and(|v| v > 0.0) => {
+            node = node
+                .grow((n.as_f64().unwrap() as f32).clamp(0.1, 4.0))
+                .min_w(0.0);
+        }
+        _ => {}
+    }
+    if let Some(w) = prop_f64(props, "minWidth") {
+        node = node.min_w((w as f32).clamp(0.0, layout::TRANSCRIPT_MAX_WIDTH));
+    }
+    if let Some(w) = prop_f64(props, "maxWidth") {
+        node = node.max_w((w as f32).clamp(40.0, layout::TRANSCRIPT_MAX_WIDTH));
+    }
+    node
+}
+
+fn apply_align(mut node: El, props: &Map<String, Value>) -> El {
+    match prop_str(props, "align")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("start" | "left" | "top") => node = node.items_start(),
+        Some("center") => node = node.items_center(),
+        Some("end" | "right" | "bottom") => node = node.items_end(),
+        Some("stretch") => node = node.items_stretch(),
+        Some("baseline") => node = node.items_baseline(),
+        _ => {}
+    }
+    match prop_str(props, "justify")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("start" | "left") => node = node.justify_start(),
+        Some("center") => node = node.justify_center(),
+        Some("end" | "right") => node = node.justify_end(),
+        Some("between" | "space-between") => node = node.justify_between(),
+        Some("around" | "space-around") => node = node.justify_around(),
+        Some("evenly" | "space-evenly") => node = node.justify_evenly(),
+        _ => {}
+    }
+    node
+}
+
+fn collect_inline_text(children: &[UiNode]) -> String {
+    let mut out = String::new();
+    for child in children {
+        match child {
+            UiNode::Text { text: s } => out.push_str(s),
+            UiNode::Fragment { children } => out.push_str(&collect_inline_text(children)),
+            UiNode::Element { children, .. } => out.push_str(&collect_inline_text(children)),
+        }
+    }
+    out
+}
+
+fn all_text_children(children: &[UiNode]) -> bool {
+    !children.is_empty()
+        && children.iter().all(|c| match c {
+            UiNode::Text { .. } => true,
+            UiNode::Fragment { children } => all_text_children(children),
+            _ => false,
+        })
+}
+
+fn render_children(ctx: &RenderCtx<'_>, children: &[UiNode], depth: usize) -> Vec<El> {
+    let mut out = Vec::with_capacity(children.len());
+    let mut pending_text = String::new();
+    let flush_text = |buf: &mut String, out: &mut Vec<El>| {
+        if !buf.trim().is_empty() {
+            out.push(
+                text(std::mem::take(buf))
+                    .font(ctx.t.body)
+                    .color(ctx.t.text_base)
+                    .wrap(),
+            );
+        } else {
+            buf.clear();
+        }
+    };
+    for child in children {
+        if let UiNode::Text { text: s } = child {
+            pending_text.push_str(s);
+            continue;
+        }
+        flush_text(&mut pending_text, &mut out);
+        if let Some(el) = render_node(ctx, child, depth + 1) {
+            out.push(el);
+        }
+    }
+    flush_text(&mut pending_text, &mut out);
+    out
+}
+
+fn render_stack(
+    ctx: &RenderCtx<'_>,
+    el_key: &str,
+    props: &Map<String, Value>,
+    children: &[UiNode],
+    depth: usize,
+) -> El {
+    let gap = prop_space(props, "gap", layout::SPACE_MD);
+    let pad = prop_space(props, "padding", 0.0);
+    let mut c = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(gap)
+        .children(render_children(ctx, children, depth));
+    if pad > 0.0 {
+        c = c.padding(pad);
+    }
+    c = apply_align(c, props);
+    match prop_str(props, "surface")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("card") => base::content_card(
+            ctx.t,
+            c.padding(if pad > 0.0 { pad } else { layout::SPACE_LG }),
+        ),
+        Some("well") => base::soft_well(
+            ctx.t,
+            c.padding(if pad > 0.0 { pad } else { layout::SPACE_MD }),
+        ),
+        _ => {
+            let _ = el_key;
+            c
+        }
+    }
+}
+
+fn render_row(
+    ctx: &RenderCtx<'_>,
+    _el_key: &str,
+    props: &Map<String, Value>,
+    children: &[UiNode],
+    depth: usize,
+) -> El {
+    let gap = prop_space(props, "gap", layout::SPACE_SM);
+    let pad = prop_space(props, "padding", 0.0);
+    let wrap = prop_bool(props, "wrap").unwrap_or(true);
+    let mut r = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .gap(gap)
+        .children(render_children(ctx, children, depth));
+    if wrap {
+        r = r.flex_wrap();
+    }
+    if pad > 0.0 {
+        r = r.padding(pad);
+    }
+    apply_align(r, props)
+}
+
+fn render_grid(
+    ctx: &RenderCtx<'_>,
+    _el_key: &str,
+    props: &Map<String, Value>,
+    children: &[UiNode],
+    depth: usize,
+) -> El {
+    let gap = prop_space(props, "gap", layout::SPACE_MD);
+    let cols = prop_f64(props, "cols")
+        .or_else(|| prop_f64(props, "columns"))
+        .map(|n| (n.round() as usize).clamp(1, 6));
+    let min_col_w = prop_f64(props, "minColWidth")
+        .map(|w| (w as f32).clamp(80.0, 480.0))
+        .unwrap_or_else(|| match cols {
+            Some(1) => 480.0,
+            Some(2) => 260.0,
+            Some(3) => 196.0,
+            Some(4) => 150.0,
+            Some(_) => 104.0,
+            None => 190.0,
+        });
+    el().w_full()
+        .min_w(0.0)
+        .auto_fit_columns(min_col_w)
+        .gap(gap)
+        .children(render_children(ctx, children, depth))
+}
+
+fn render_card(
+    ctx: &RenderCtx<'_>,
+    el_key: &str,
+    props: &Map<String, Value>,
+    children: &[UiNode],
+    depth: usize,
+) -> El {
+    let title = prop_nonempty(props, "title");
+    let subtitle = prop_nonempty(props, "subtitle");
+    let badge = prop_nonempty(props, "badge");
+    let body_prop = prop_nonempty(props, "body");
+    let accent = prop_nonempty(props, "accent").or_else(|| prop_nonempty(props, "tone"));
+    let gap = prop_space(props, "gap", layout::SPACE_MD);
+    let pad = prop_space(props, "padding", layout::SPACE_LG);
+    let built_children = render_children(ctx, children, depth);
+    let has_body = body_prop.is_some() || !built_children.is_empty();
+
+    let mut content = col().w_full().min_w(0.0);
+    if title.is_some() || subtitle.is_some() || badge.is_some() {
+        let mut header = row()
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .gap(layout::SPACE_MD)
+            .px(layout::SPACE_LG)
+            .py(layout::SPACE_MD);
+        if accent.is_some() {
+            let tone = tone_for(accent);
+            header = header.child(title_icon(ctx.k, ctx.t, tone, tone_icon(tone)));
+        }
+        let labels = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .children(title.map(|s| {
+                text(s.to_owned())
+                    .role("heading")
+                    .font(ctx.t.title_sm)
+                    .color(ctx.t.text_base)
+                    .wrap_anywhere()
+            }))
+            .children(subtitle.map(|s| {
+                text(s.to_owned())
+                    .font(ctx.t.ui_small)
+                    .color(ctx.t.text_muted)
+                    .wrap_anywhere()
+            }));
+        header = header.child(labels);
+        if let Some(badge_text) = badge {
+            let tone = accent.map_or(Tone::Neutral, |a| tone_for(Some(a)));
+            header = header.child(base::status_badge(ctx.k, ctx.t, badge_text, tone));
+        }
+        content = content.child(header);
+        if has_body {
+            content = content.child(base::hairline(ctx.t));
+        }
+    }
+    if has_body {
+        let mut body_col = col().w_full().min_w(0.0).padding(pad).gap(gap);
+        if let Some(md) = body_prop {
+            body_col = body_col.child((ctx.render_md)(md, &format!("{el_key}:md")));
+        }
+        body_col = body_col.children(built_children);
+        content = content.child(body_col);
+    }
+    base::content_card(ctx.t, content)
+}
+
+fn render_well(
+    ctx: &RenderCtx<'_>,
+    _el_key: &str,
+    props: &Map<String, Value>,
+    children: &[UiNode],
+    depth: usize,
+) -> El {
+    let gap = prop_space(props, "gap", layout::SPACE_SM);
+    let pad = prop_space(props, "padding", layout::SPACE_MD);
+    let tone = prop_nonempty(props, "tone");
+    let inner = apply_align(
+        col()
+            .w_full()
+            .min_w(0.0)
+            .padding(pad)
+            .gap(gap)
+            .children(render_children(ctx, children, depth)),
+        props,
+    );
+    if let Some(tone_name) = tone {
+        let resolved = tone_for_opt(Some(tone_name));
+        inner
+            .radius(layout::RADIUS_MD)
+            .fill(resolved.fill(ctx.k, ctx.t))
+    } else {
+        base::soft_well(ctx.t, inner)
+    }
+}
+
+fn render_divider(ctx: &RenderCtx<'_>, props: &Map<String, Value>) -> El {
+    if prop_bool(props, "vertical").unwrap_or(false) {
+        base::vertical_hairline(ctx.t)
+    } else {
+        base::hairline(ctx.t)
+    }
+}
+
+fn render_spacer(props: &Map<String, Value>) -> El {
+    if props.contains_key("size") {
+        let sz = prop_space(props, "size", layout::SPACE_MD);
+        el().size(sz, sz).shrink()
+    } else {
+        el().grow(1.0).min_w(0.0).min_h(0.0)
+    }
+}
+
+fn render_heading(
+    ctx: &RenderCtx<'_>,
+    raw_tag: &str,
+    props: &Map<String, Value>,
+    children: &[UiNode],
+) -> El {
+    let default_level = match raw_tag {
+        "h1" => 1,
+        "h3" => 3,
+        "h4" | "h5" | "h6" => 4,
+        _ => 2,
+    };
+    let level = prop_f64(props, "level")
+        .map(|n| (n.round() as u8).clamp(1, 4))
+        .unwrap_or(default_level);
+    let font = match level {
+        1 => ctx.t.display,
+        2 => ctx.t.title,
+        3 => ctx.t.title_sm,
+        _ => ctx.t.label,
+    };
+    let content = prop_display(props, "value").unwrap_or_else(|| collect_inline_text(children));
+    text(content)
+        .role("heading")
+        .level(u32::from(level))
+        .font(font)
+        .color(ctx.t.text_base)
+        .wrap()
+}
+
+fn render_text(
+    ctx: &RenderCtx<'_>,
+    raw_tag: &str,
+    props: &Map<String, Value>,
+    children: &[UiNode],
+) -> El {
+    let content = prop_display(props, "value").unwrap_or_else(|| collect_inline_text(children));
+    let mut font = match prop_str(props, "size")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("xs") => ctx.t.caption,
+        Some("sm") => ctx.t.ui_small,
+        Some("lg") => ctx.t.body_lg,
+        Some("xl") => TextStyle::new(22.0, 600.0).lh(28.0),
+        Some("2xl") => TextStyle::new(28.0, 600.0).lh(34.0),
+        _ if raw_tag == "small" => ctx.t.ui_small,
+        _ => ctx.t.body,
+    };
+    if prop_bool(props, "mono").unwrap_or(raw_tag == "code") {
+        font = TextStyle {
+            size: font.size,
+            line_height: font.line_height,
+            ..ctx.t.code
+        };
+    }
+    let weight = prop_str(props, "weight").map(str::to_ascii_lowercase);
+    font.weight = match weight.as_deref() {
+        Some("normal" | "regular") => 400.0,
+        Some("medium") => 500.0,
+        Some("semibold") => 600.0,
+        Some("bold") => 700.0,
+        _ if matches!(raw_tag, "strong" | "b") => 650.0,
+        _ => font.weight,
+    };
+    if prop_bool(props, "tabular").unwrap_or(false) {
+        font = TextStyle {
+            features: "'tnum' 1",
+            ..font
+        };
+    }
+    let color = if let Some(tone) = prop_nonempty(props, "tone") {
+        tone_for_opt(Some(tone)).ink(ctx.t)
+    } else if prop_bool(props, "muted").unwrap_or(false) {
+        ctx.t.text_muted
+    } else if prop_bool(props, "faint").unwrap_or(false) {
+        ctx.t.text_faint
+    } else {
+        ctx.t.text_base
+    };
+    let len = content.len();
+    let mut node = text(content).font(font).color(color);
+    if prop_bool(props, "wrap").unwrap_or(true) {
+        node = node.wrap();
+    } else {
+        node = node.truncate();
+    }
+    if prop_bool(props, "strike").unwrap_or(false) && len > 0 {
+        node = node.strike(0, len, None);
+    }
+    node
+}
+
+fn render_markdown(
+    ctx: &RenderCtx<'_>,
+    el_key: &str,
+    props: &Map<String, Value>,
+    children: &[UiNode],
+) -> El {
+    let md = prop_nonempty(props, "content")
+        .or_else(|| prop_nonempty(props, "body"))
+        .or_else(|| prop_nonempty(props, "value"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| collect_inline_text(children));
+    if md.trim().is_empty() {
+        return col().w_full().min_w(0.0);
+    }
+    (ctx.render_md)(&md, &format!("{el_key}:md"))
+}
+
+fn tone_for_opt(name: Option<&str>) -> Tone {
+    match name.unwrap_or_default().to_ascii_lowercase().as_str() {
+        "neutral" | "muted" | "default" | "gray" => Tone::Neutral,
+        "danger" | "error" | "red" | "negative" => Tone::Danger,
+        "success" | "green" | "positive" => Tone::Success,
+        "warning" | "warn" | "yellow" | "amber" => Tone::Warning,
+        "info" | "blue" => Tone::Info,
+        "accent" | "primary" | "tip" => Tone::Accent,
+        _ => Tone::Neutral,
+    }
+}
+
+fn render_badge(ctx: &RenderCtx<'_>, props: &Map<String, Value>, children: &[UiNode]) -> El {
+    let label = prop_display(props, "label")
+        .or_else(|| prop_display(props, "value"))
+        .unwrap_or_else(|| collect_inline_text(children));
+    let tone =
+        tone_for_opt(prop_nonempty(props, "tone").or_else(|| prop_nonempty(props, "variant")));
+    if tone == Tone::Neutral {
+        base::soft_badge(ctx.k, ctx.t, label)
+    } else {
+        base::status_badge(ctx.k, ctx.t, label, tone)
+    }
+}
+
+fn render_stat(ctx: &RenderCtx<'_>, props: &Map<String, Value>) -> El {
+    let label = prop_nonempty(props, "label");
+    let value = prop_display(props, "value").unwrap_or_else(|| "—".to_owned());
+    let hint = prop_nonempty(props, "hint").or_else(|| prop_nonempty(props, "delta"));
+    let hint_tone = prop_nonempty(props, "tone").map(|t| tone_for_opt(Some(t)));
+    let number_style = if value.chars().count() > 12 {
+        TextStyle {
+            features: "'tnum' 1",
+            ..ctx.t.title
+        }
+    } else {
+        TextStyle {
+            features: "'tnum' 1",
+            ..TextStyle::new(24.0, 550.0).lh(30.0)
+        }
+    };
+    col()
+        .w_full()
+        .min_w(120.0)
+        .gap(3.0)
+        .px(layout::SPACE_LG)
+        .py(layout::SPACE_MD)
+        .radius(layout::RADIUS_LG)
+        .fill(ctx.t.fill_soft)
+        .children(label.map(|s| {
+            text(s.to_owned())
+                .font(ctx.t.label)
+                .color(ctx.t.text_muted)
+                .wrap_anywhere()
+        }))
+        .child(
+            text(value)
+                .font(number_style)
+                .color(ctx.t.text_base)
+                .wrap_anywhere(),
+        )
+        .children(hint.map(|s| {
+            text(s.to_owned())
+                .font(ctx.t.caption)
+                .color(hint_tone.map_or(ctx.t.text_muted, |tone| tone.ink(ctx.t)))
+                .wrap_anywhere()
+        }))
+}
+
+fn render_callout(
+    ctx: &RenderCtx<'_>,
+    el_key: &str,
+    props: &Map<String, Value>,
+    children: &[UiNode],
+    depth: usize,
+) -> El {
+    let kind = prop_nonempty(props, "kind")
+        .or_else(|| prop_nonempty(props, "tone"))
+        .unwrap_or("info");
+    let tone = tone_for(Some(kind));
+    let glyph = if kind.eq_ignore_ascii_case("tip") || kind.eq_ignore_ascii_case("idea") {
+        &icons::LIGHTBULB
+    } else {
+        tone_icon(tone)
+    };
+    let title = prop_nonempty(props, "title");
+    let body_prop = prop_nonempty(props, "body");
+    let mut labels = col()
+        .min_w(0.0)
+        .grow(1.0)
+        .gap(layout::SPACE_XS)
+        .children(title.map(|s| {
+            text(s.to_owned())
+                .role("heading")
+                .font(ctx.t.title_sm)
+                .color(ctx.t.text_base)
+                .wrap_anywhere()
+        }))
+        .children(body_prop.map(|md| (ctx.render_md)(md, &format!("{el_key}:body"))));
+    if all_text_children(children) {
+        let md = collect_inline_text(children);
+        if !md.trim().is_empty() {
+            labels = labels.child((ctx.render_md)(&md, &format!("{el_key}:md")));
+        }
+    } else {
+        labels = labels.children(render_children(ctx, children, depth));
+    }
+    row()
+        .w_full()
+        .items_start()
+        .gap(layout::ROW_GAP)
+        .px(layout::SPACE_LG)
+        .py(layout::SPACE_MD)
+        .radius(layout::RADIUS_LG)
+        .fill(
+            ctx.k
+                .alpha(tone.ink(ctx.t), if ctx.t.dark { 0.115 } else { 0.075 }),
+        )
+        .border(1.0, ctx.k.alpha(tone.ink(ctx.t), 0.18))
+        .child(
+            icon(glyph, layout::ROW_ICON)
+                .color(tone.ink(ctx.t))
+                .mt(1.0)
+                .a11y_hidden(),
+        )
+        .child(labels)
+}
+
+fn render_key_value(
+    ctx: &RenderCtx<'_>,
+    props: &Map<String, Value>,
+    children: &[UiNode],
+    depth: usize,
+) -> El {
+    let label = prop_nonempty(props, "label").unwrap_or("");
+    let hint = prop_nonempty(props, "hint");
+    let value = prop_display(props, "value");
+    let val_style = TextStyle {
+        weight: 550.0,
+        features: "'tnum' 1",
+        ..ctx.t.body
+    };
+    let value_color = prop_nonempty(props, "tone")
+        .map(|t| tone_for_opt(Some(t)).ink(ctx.t))
+        .unwrap_or(ctx.t.text_base);
+    let left = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(label.to_owned())
+                .font(ctx.t.body)
+                .color(ctx.t.text_muted)
+                .wrap(),
+        )
+        .children(hint.map(|h| {
+            text(h.to_owned())
+                .font(ctx.t.caption)
+                .color(ctx.t.text_faint)
+                .wrap()
+        }));
+    let mut r = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .justify_between()
+        .gap(layout::SPACE_MD)
+        .py(layout::SPACE_XS)
+        .child(left);
+    if let Some(v) = value {
+        r = r.child(text(v).font(val_style).color(value_color).shrink());
+    } else {
+        r = r.children(render_children(ctx, children, depth));
+    }
+    r
+}
+
+fn render_progress(ctx: &RenderCtx<'_>, props: &Map<String, Value>) -> El {
+    let max = prop_f64(props, "max").unwrap_or(100.0).max(0.0001);
+    let raw = prop_f64(props, "value");
+    let frac = raw.map(|v| ((v / max) as f32).clamp(0.0, 1.0));
+    let mut p = Progress::new(frac);
+    if let Some(label) = prop_nonempty(props, "label") {
+        p = p.label(label);
+    }
+    if let Some(vt) = prop_nonempty(props, "valueText") {
+        p = p.show_value().value_text(vt);
+    } else if prop_bool(props, "showValue").unwrap_or(false) {
+        p = p.show_value();
+    }
+    if let Some(tone) = prop_nonempty(props, "tone") {
+        p = p.color(tone_for_opt(Some(tone)).ink(ctx.t));
+    }
+    p.build(ctx.k)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffOp {
+    Equal,
+    Remove,
+    Add,
+}
+
+fn bounded_lcs<'a>(a: &[&'a str], b: &[&'a str]) -> Option<Vec<(DiffOp, &'a str)>> {
+    const MAX_TOKENS: usize = 320;
+    if a.len() > MAX_TOKENS || b.len() > MAX_TOKENS {
+        return None;
+    }
+    let m = a.len();
+    let n = b.len();
+    let mut dp = vec![0u16; (m + 1) * (n + 1)];
+    let stride = n + 1;
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i * stride + j] = if a[i] == b[j] {
+                dp[(i + 1) * stride + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+            };
+        }
+    }
+    let mut ops = Vec::with_capacity(m + n);
+    let (mut i, mut j) = (0, 0);
+    while i < m && j < n {
+        if a[i] == b[j] {
+            ops.push((DiffOp::Equal, a[i]));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+            ops.push((DiffOp::Remove, a[i]));
+            i += 1;
+        } else {
+            ops.push((DiffOp::Add, b[j]));
+            j += 1;
+        }
+    }
+    while i < m {
+        ops.push((DiffOp::Remove, a[i]));
+        i += 1;
+    }
+    while j < n {
+        ops.push((DiffOp::Add, b[j]));
+        j += 1;
+    }
+    Some(ops)
+}
+
+fn render_diff(ctx: &RenderCtx<'_>, props: &Map<String, Value>) -> El {
+    let before = prop_str(props, "before")
+        .or_else(|| prop_str(props, "original"))
+        .unwrap_or("");
+    let after = prop_str(props, "after")
+        .or_else(|| prop_str(props, "revised"))
+        .unwrap_or("");
+    let mode = prop_str(props, "mode").unwrap_or("auto");
+    let use_lines =
+        mode.eq_ignore_ascii_case("lines") || before.contains('\n') || after.contains('\n');
+    let add_bg = ctx
+        .k
+        .alpha(ctx.t.success, if ctx.t.dark { 0.18 } else { 0.14 });
+    let rem_bg = ctx
+        .k
+        .alpha(ctx.t.danger, if ctx.t.dark { 0.18 } else { 0.14 });
+
+    if use_lines {
+        let a: Vec<&str> = before.lines().collect();
+        let b: Vec<&str> = after.lines().collect();
+        let ops = bounded_lcs(&a, &b).unwrap_or_else(|| {
+            a.iter()
+                .map(|&l| (DiffOp::Remove, l))
+                .chain(b.iter().map(|&l| (DiffOp::Add, l)))
+                .collect()
+        });
+        let rows = ops.into_iter().map(|(op, line)| {
+            let (prefix, bg, ink) = match op {
+                DiffOp::Equal => (" ", Color::TRANSPARENT, ctx.t.text_base),
+                DiffOp::Remove => ("−", rem_bg, ctx.t.danger),
+                DiffOp::Add => ("+", add_bg, ctx.t.success),
+            };
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_start()
+                .gap(8.0)
+                .px(layout::SPACE_SM)
+                .py(2.0)
+                .radius(layout::RADIUS_XS)
+                .fill(bg)
+                .child(text(prefix).font(ctx.t.code).color(ink).shrink())
+                .child(
+                    text(line.to_owned())
+                        .font(ctx.t.code)
+                        .color(ctx.t.text_base)
+                        .wrap_anywhere()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+        });
+        return base::soft_well(
+            ctx.t,
+            col()
+                .w_full()
+                .min_w(0.0)
+                .padding(layout::SPACE_SM)
+                .gap(2.0)
+                .children(rows),
+        );
+    }
+
+    let a: Vec<&str> = before.split_whitespace().collect();
+    let b: Vec<&str> = after.split_whitespace().collect();
+    let ops = bounded_lcs(&a, &b).unwrap_or_else(|| {
+        a.iter()
+            .map(|&w| (DiffOp::Remove, w))
+            .chain(b.iter().map(|&w| (DiffOp::Add, w)))
+            .collect()
+    });
+    let mut runs: Vec<(DiffOp, String)> = Vec::new();
+    for (op, word) in ops {
+        if let Some((prev_op, prev_text)) = runs.last_mut()
+            && std::mem::discriminant(prev_op) == std::mem::discriminant(&op)
+        {
+            prev_text.push(' ');
+            prev_text.push_str(word);
+        } else {
+            runs.push((op, word.to_owned()));
+        }
+    }
+    let tokens = runs.into_iter().map(|(op, chunk)| match op {
+        DiffOp::Equal => text(chunk)
+            .font(ctx.t.body)
+            .color(ctx.t.text_base)
+            .wrap()
+            .min_w(0.0),
+        DiffOp::Remove => {
+            let len = chunk.len();
+            el().px(5.0)
+                .py(1.0)
+                .min_w(0.0)
+                .radius(layout::RADIUS_XS)
+                .fill(rem_bg)
+                .child(
+                    text(chunk)
+                        .font(ctx.t.body)
+                        .color(ctx.t.danger)
+                        .strike(0, len, None)
+                        .wrap()
+                        .min_w(0.0),
+                )
+        }
+        DiffOp::Add => el()
+            .px(5.0)
+            .py(1.0)
+            .min_w(0.0)
+            .radius(layout::RADIUS_XS)
+            .fill(add_bg)
+            .child(
+                text(chunk)
+                    .font(ctx.t.body)
+                    .color(ctx.t.success)
+                    .wrap()
+                    .min_w(0.0),
+            ),
+    });
+    let body = row()
+        .w_full()
+        .min_w(0.0)
+        .flex_wrap()
+        .items_center()
+        .gap(5.0)
+        .children(tokens);
+    base::soft_well(
+        ctx.t,
+        col()
+            .w_full()
+            .min_w(0.0)
+            .padding(layout::SPACE_MD)
+            .child(body),
+    )
+}
+
+fn render_chart(ctx: &RenderCtx<'_>, el_key: &str, props: &Map<String, Value>) -> El {
+    let mut obj = Map::new();
+    for field in ["title", "kind", "unit", "labels", "series", "target"] {
+        if let Some(v) = props.get(field) {
+            obj.insert(field.to_owned(), v.clone());
+        }
+    }
+    if !obj.contains_key("title") {
+        obj.insert("title".to_owned(), json!("Chart"));
+    }
+    match serde_json::from_value::<Chart>(Value::Object(obj)) {
+        Ok(chart) if chart.validate().is_ok() => {
+            interactive_chart::view(ctx.t, Rc::new(chart), el_key, ctx.charts, None)
+        }
+        Ok(chart) => {
+            let msg = chart.validate().unwrap_err();
+            ui_note(ctx.t, el_key, "Couldn’t display this chart.").help(msg)
+        }
+        Err(err) => ui_note(ctx.t, el_key, "Couldn’t display this chart.").help(err.to_string()),
+    }
+}
+
+fn render_svg(ctx: &RenderCtx<'_>, el_key: &str, props: &Map<String, Value>) -> El {
+    let Some(markup) = prop_nonempty(props, "markup") else {
+        return ui_note(ctx.t, el_key, "Diagram markup is missing.");
+    };
+    let hash = svg_markup_hash(markup);
+    let caption = prop_nonempty(props, "caption");
+    let alt = prop_nonempty(props, "alt").or(caption).unwrap_or("Diagram");
+    let logical_w = prop_f64(props, "width")
+        .map(|v| v as f32)
+        .filter(|v| *v > 0.0);
+    let logical_h = prop_f64(props, "height")
+        .map(|v| v as f32)
+        .filter(|v| *v > 0.0);
+    let frame = match ctx.svgs.get(&hash) {
+        Some(SvgSlot::Ready {
+            pixels,
+            width,
+            height,
+        }) => {
+            let w = logical_w.unwrap_or((*width as f32).min(layout::TRANSCRIPT_MAX_WIDTH));
+            let h = logical_h.unwrap_or_else(|| {
+                if *width > 0 {
+                    w * (*height as f32 / *width as f32)
+                } else {
+                    180.0
+                }
+            });
+            let ratio = (w / h.max(1.0)).clamp(0.2, 10.0);
+            col()
+                .w_full()
+                .min_w(0.0)
+                .max_w(w.min(layout::TRANSCRIPT_MAX_WIDTH))
+                .aspect_ratio(ratio)
+                .radius(layout::RADIUS_MD)
+                .clip_rounded(layout::RADIUS_MD)
+                .child(
+                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .role("image")
+                        .label(alt.to_owned())
+                        .pixels(pixels),
+                )
+        }
+        Some(SvgSlot::Error(err)) => {
+            ui_note(ctx.t, el_key, "Couldn’t render this diagram.").help(err.clone())
+        }
+        None => {
+            let w = logical_w.unwrap_or(480.0).min(layout::TRANSCRIPT_MAX_WIDTH);
+            let h = logical_h.unwrap_or(200.0).max(40.0);
+            col()
+                .w_full()
+                .min_w(0.0)
+                .max_w(w)
+                .aspect_ratio((w / h).clamp(0.2, 10.0))
+                .radius(layout::RADIUS_MD)
+                .fill(ctx.t.fill_soft)
+                .role("image")
+                .label("Rendering diagram…")
+        }
+    };
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(frame)
+        .children(caption.map(|c| {
+            text(c.to_owned())
+                .font(ctx.t.ui_small)
+                .color(ctx.t.text_muted)
+                .wrap()
+        }))
+}
+
+fn render_image(ctx: &RenderCtx<'_>, props: &Map<String, Value>) -> El {
+    let entry = Value::Object(props.clone());
+    let max_h = prop_f64(props, "maxHeight")
+        .map(|h| (h as f32).clamp(80.0, 640.0))
+        .unwrap_or(420.0);
+    image_cell(ctx.t, &entry, ctx.workspace_path, ctx.cache, max_h)
+}
+
+fn render_button(
+    ctx: &RenderCtx<'_>,
+    _el_key: &str,
+    props: &Map<String, Value>,
+    handlers: &BTreeMap<String, String>,
+    children: &[UiNode],
+) -> El {
+    let label = prop_display(props, "label").unwrap_or_else(|| {
+        let t = collect_inline_text(children);
+        if t.trim().is_empty() {
+            "Button".to_owned()
+        } else {
+            t.trim().to_owned()
+        }
+    });
+    let active = prop_bool(props, "active").unwrap_or(false);
+    let mut btn = match prop_str(props, "variant")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("primary" | "submit" | "accent") => base::primary_button(label),
+        Some("ghost") => base::ghost_button(label),
+        Some("quiet") => base::quiet_button(label),
+        Some("danger" | "destructive") => base::danger_button(label),
+        _ if active => base::primary_button(label),
+        _ => base::secondary_button(label),
+    };
+    if matches!(
+        prop_str(props, "size")
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("sm" | "small")
+    ) {
+        btn = btn.control_size(ControlSize::Small);
+    }
+    let disabled = prop_bool(props, "disabled").unwrap_or(false);
+    if disabled {
+        btn = btn.disabled(true);
+    }
+    if let Some(handler) = handlers
+        .get("onClick")
+        .or_else(|| handlers.get("onPress"))
+        .cloned()
+    {
+        let block_key = ctx.block_key.to_owned();
+        btn = btn.on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
+            s.chat_ui.genui.dispatch(&block_key, &handler, Value::Null);
+        });
+    }
+    btn.build(ctx.k)
+}
+
+fn render_checkbox(
+    ctx: &RenderCtx<'_>,
+    props: &Map<String, Value>,
+    handlers: &BTreeMap<String, String>,
+) -> El {
+    let checked = prop_bool(props, "checked").unwrap_or(false);
+    let label = prop_nonempty(props, "label").unwrap_or("Option");
+    let disabled = prop_bool(props, "disabled").unwrap_or(false);
+    let mut cb = Checkbox::new(checked)
+        .label(label)
+        .wrap()
+        .disabled(disabled);
+    if let Some(desc) = prop_nonempty(props, "description") {
+        cb = cb.description(desc);
+    }
+    if let Some(handler) = handlers
+        .get("onChange")
+        .or_else(|| handlers.get("onToggle"))
+        .cloned()
+    {
+        let block_key = ctx.block_key.to_owned();
+        let next = !checked;
+        cb = cb.on_toggle(move |s: &mut AppState| {
+            s.chat_ui.genui.dispatch(&block_key, &handler, json!(next));
+        });
+    }
+    cb.build(ctx.k)
+}
+
+fn render_switch(
+    ctx: &RenderCtx<'_>,
+    props: &Map<String, Value>,
+    handlers: &BTreeMap<String, String>,
+) -> El {
+    let checked = prop_bool(props, "checked").unwrap_or(false);
+    let label = prop_nonempty(props, "label").unwrap_or("Toggle");
+    let disabled = prop_bool(props, "disabled").unwrap_or(false);
+    let mut sw = base::settings_switch(checked, label).disabled(disabled);
+    if let Some(handler) = handlers
+        .get("onChange")
+        .or_else(|| handlers.get("onToggle"))
+        .cloned()
+    {
+        let block_key = ctx.block_key.to_owned();
+        let next = !checked;
+        sw = sw.on_toggle(move |s: &mut AppState| {
+            s.chat_ui.genui.dispatch(&block_key, &handler, json!(next));
+        });
+    }
+    row()
+        .items_center()
+        .gap(layout::SPACE_SM)
+        .child(sw.build(ctx.k))
+        .child(
+            text(label.to_owned())
+                .font(ctx.t.body)
+                .color(if disabled {
+                    ctx.t.text_muted
+                } else {
+                    ctx.t.text_base
+                })
+                .wrap()
+                .a11y_hidden(),
+        )
+}
+
+fn render_slider(
+    ctx: &RenderCtx<'_>,
+    el_key: &str,
+    props: &Map<String, Value>,
+    handlers: &BTreeMap<String, String>,
+) -> El {
+    let min = prop_f64(props, "min").unwrap_or(0.0);
+    let max = prop_f64(props, "max").unwrap_or(100.0).max(min + 0.0001);
+    let step = prop_f64(props, "step").unwrap_or(1.0).max(0.0);
+    let value = prop_f64(props, "value").unwrap_or(min).clamp(min, max);
+    let label = prop_nonempty(props, "label");
+    let value_text = prop_nonempty(props, "valueText")
+        .map(str::to_owned)
+        .unwrap_or_else(|| format_number(value));
+    let show_value = prop_bool(props, "showValue").unwrap_or(label.is_some());
+    let disabled = prop_bool(props, "disabled").unwrap_or(false);
+
+    let mut slider = Slider::new(format!("{el_key}:slider"), value as f32)
+        .range(min as f32..=max as f32)
+        .fill()
+        .disabled(disabled)
+        .value_text(value_text.clone());
+    if let Some(l) = label {
+        slider = slider.label(l).hide_label();
+    }
+    if step > 0.0 {
+        slider = slider.step(step as f32);
+    }
+    if let Some(handler) = handlers.get("onChange").cloned() {
+        let block_key = ctx.block_key.to_owned();
+        slider = slider.on_change(move |s: &mut AppState, val, _done| {
+            let rounded = round_to_step(f64::from(val), min, max, step);
+            s.chat_ui
+                .genui
+                .dispatch(&block_key, &handler, json!(rounded));
+        });
+    }
+    let mut stack = col().w_full().min_w(0.0).gap(4.0);
+    if label.is_some() || show_value {
+        let mut header = row()
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .justify_between()
+            .gap(8.0);
+        if let Some(l) = label {
+            header = header.child(
+                text(l.to_owned())
+                    .font(ctx.t.ui_small)
+                    .color(ctx.t.text_muted)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            );
+        }
+        if show_value {
+            header = header.child(
+                text(value_text)
+                    .font(TextStyle {
+                        weight: 550.0,
+                        features: "'tnum' 1",
+                        ..ctx.t.ui_small
+                    })
+                    .color(ctx.t.text_base)
+                    .shrink(),
+            );
+        }
+        stack = stack.child(header);
+    }
+    stack.child(slider.build(ctx.k))
+}
+
+fn render_segmented(
+    ctx: &RenderCtx<'_>,
+    el_key: &str,
+    props: &Map<String, Value>,
+    handlers: &BTreeMap<String, String>,
+) -> El {
+    let mut labels = Vec::new();
+    let mut values = Vec::new();
+    if let Some(opts) = props.get("options").and_then(Value::as_array) {
+        for opt in opts.iter().take(12) {
+            match opt {
+                Value::String(s) => {
+                    labels.push(s.clone());
+                    values.push(Value::String(s.clone()));
+                }
+                Value::Number(n) => {
+                    labels.push(n.to_string());
+                    values.push(Value::Number(n.clone()));
+                }
+                Value::Object(map) => {
+                    let lbl = map
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .or_else(|| map.get("value").and_then(Value::as_str))
+                        .unwrap_or("Option");
+                    let val = map
+                        .get("value")
+                        .cloned()
+                        .unwrap_or_else(|| Value::String(lbl.to_owned()));
+                    labels.push(lbl.to_owned());
+                    values.push(val);
+                }
+                _ => {}
+            }
+        }
+    }
+    if labels.is_empty() {
+        return row();
+    }
+    let current = props.get("value");
+    let selected = current
+        .and_then(|cur| {
+            values.iter().position(|v| v == cur).or_else(|| {
+                let cs = cur
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| cur.as_i64().map(|n| n.to_string()))?;
+                values.iter().position(|v| {
+                    v.as_str() == Some(cs.as_str())
+                        || v.as_i64().is_some_and(|n| n.to_string() == cs)
+                })
+            })
+        })
+        .or(Some(0));
+    let mut seg = SegmentedControl::new(&labels, selected)
+        .key(format!("{el_key}:seg"))
+        .fit();
+    if let Some(l) = prop_nonempty(props, "label") {
+        seg = seg.label(l);
+    }
+    if prop_bool(props, "tabs").unwrap_or(false) {
+        seg = seg.as_tabs();
+    }
+    if let Some(handler) = handlers
+        .get("onChange")
+        .or_else(|| handlers.get("onSelect"))
+        .cloned()
+    {
+        let block_key = ctx.block_key.to_owned();
+        seg = seg.on_pick(move |s: &mut AppState, idx, _tx| {
+            if let Some(val) = values.get(idx).cloned() {
+                s.chat_ui.genui.dispatch(&block_key, &handler, val);
+            }
+        });
+    }
+    base::segmented_control(seg, ctx.k)
+}
+
+fn render_stepper(
+    ctx: &RenderCtx<'_>,
+    el_key: &str,
+    props: &Map<String, Value>,
+    handlers: &BTreeMap<String, String>,
+) -> El {
+    let min = prop_f64(props, "min").unwrap_or(f64::NEG_INFINITY);
+    let max = prop_f64(props, "max").unwrap_or(f64::INFINITY);
+    let step = prop_f64(props, "step").unwrap_or(1.0).max(0.0001);
+    let value = prop_f64(props, "value").unwrap_or(0.0).clamp(min, max);
+    let label = prop_nonempty(props, "label");
+    let unit = prop_nonempty(props, "unit");
+    let disabled = prop_bool(props, "disabled").unwrap_or(false);
+    let handler = handlers
+        .get("onChange")
+        .or_else(|| handlers.get("onStep"))
+        .cloned();
+
+    let dec_val = round_to_step((value - step).clamp(min, max), min, max, step);
+    let inc_val = round_to_step((value + step).clamp(min, max), min, max, step);
+    let can_dec = !disabled && value > min + 1e-9;
+    let can_inc = !disabled && value < max - 1e-9;
+
+    let mut dec_btn = base::secondary_button("−")
+        .control_size(ControlSize::Small)
+        .disabled(!can_dec);
+    let mut inc_btn = base::secondary_button("+")
+        .control_size(ControlSize::Small)
+        .disabled(!can_inc);
+    if let Some(h) = handler {
+        let bk1 = ctx.block_key.to_owned();
+        let h1 = h.clone();
+        dec_btn = dec_btn.on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
+            s.chat_ui.genui.dispatch(&bk1, &h1, json!(dec_val));
+        });
+        let bk2 = ctx.block_key.to_owned();
+        inc_btn = inc_btn.on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
+            s.chat_ui.genui.dispatch(&bk2, &h, json!(inc_val));
+        });
+    }
+    let display = match unit {
+        Some(u) => format!("{} {u}", format_number(value)),
+        None => format_number(value),
+    };
+    let controls = row()
+        .items_center()
+        .gap(layout::SPACE_SM)
+        .shrink()
+        .child(dec_btn.build(ctx.k).key(format!("{el_key}:dec")))
+        .child(
+            el().min_w(36.0)
+                .items_center()
+                .justify_center()
+                .shrink()
+                .child(
+                    text(display)
+                        .font(TextStyle {
+                            weight: 600.0,
+                            features: "'tnum' 1",
+                            ..ctx.t.body
+                        })
+                        .color(ctx.t.text_base),
+                ),
+        )
+        .child(inc_btn.build(ctx.k).key(format!("{el_key}:inc")));
+    if let Some(l) = label {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .justify_between()
+            .gap(layout::SPACE_MD)
+            .child(
+                text(l.to_owned())
+                    .font(ctx.t.body)
+                    .color(ctx.t.text_base)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(controls)
+    } else {
+        controls
+    }
+}
+
+fn render_input(
+    ctx: &RenderCtx<'_>,
+    el_key: &str,
+    props: &Map<String, Value>,
+    handlers: &BTreeMap<String, String>,
+) -> El {
+    let field_key = format!("{el_key}:field");
+    let prop_value = prop_display(props, "value").unwrap_or_default();
+    let placeholder = prop_str(props, "placeholder").unwrap_or("").to_owned();
+    let label = prop_nonempty(props, "label").map(str::to_owned);
+    let disabled = prop_bool(props, "disabled").unwrap_or(false);
+
+    let mut display_edit = ctx.inputs.get(&field_key).cloned().unwrap_or_default();
+    if !display_edit.focused && display_edit.text != prop_value {
+        display_edit.replace_text(&prop_value);
+    }
+
+    let fk_edit = field_key.clone();
+    let seed_val = prop_value.clone();
+    let mut input = TextInput::new(&display_edit)
+        .label(label.clone().unwrap_or_else(|| {
+            if placeholder.is_empty() {
+                "Input".to_owned()
+            } else {
+                placeholder.clone()
+            }
+        }))
+        .placeholder(placeholder)
+        .on_edit(move |s: &mut AppState| {
+            s.chat_ui.genui_inputs_dirty = true;
+            s.chat_ui
+                .genui_inputs
+                .entry(fk_edit.clone())
+                .or_insert_with(|| {
+                    let mut e = TextEdit::default();
+                    e.replace_text(&seed_val);
+                    e
+                })
+        });
+
+    if let Some(handler) = handlers.get("onChange").cloned() {
+        let bk = ctx.block_key.to_owned();
+        let fk = field_key.clone();
+        input = input.on_change(move |s: &mut AppState, _tx: &mut rune::Tx| {
+            let txt = s
+                .chat_ui
+                .genui_inputs
+                .get(&fk)
+                .map(|e| e.text.clone())
+                .unwrap_or_default();
+            s.chat_ui.sync_genui_inputs_snapshot();
+            s.chat_ui.genui.dispatch(&bk, &handler, json!(txt));
+        });
+    } else {
+        input = input.on_change(move |s: &mut AppState, _tx: &mut rune::Tx| {
+            s.chat_ui.sync_genui_inputs_snapshot();
+        });
+    }
+    if let Some(handler) = handlers.get("onSubmit").cloned() {
+        let bk = ctx.block_key.to_owned();
+        let fk = field_key.clone();
+        input = input.on_submit(move |s: &mut AppState, _tx: &mut rune::Tx| {
+            let txt = s
+                .chat_ui
+                .genui_inputs
+                .get(&fk)
+                .map(|e| e.text.clone())
+                .unwrap_or_default();
+            s.chat_ui.genui.dispatch(&bk, &handler, json!(txt));
+        });
+    }
+
+    let field = base::FilledInput::new(input, &display_edit)
+        .disabled(disabled)
+        .build(ctx.k, ctx.t);
+    if let Some(l) = label {
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .child(text(l).font(ctx.t.ui_small).color(ctx.t.text_muted).wrap())
+            .child(field)
+    } else {
+        field
+    }
+}
+
+fn render_disclosure(
+    ctx: &RenderCtx<'_>,
+    el_key: &str,
+    props: &Map<String, Value>,
+    handlers: &BTreeMap<String, String>,
+    children: &[UiNode],
+    depth: usize,
+) -> El {
+    let open = prop_bool(props, "open").unwrap_or(false);
+    let title = prop_nonempty(props, "title")
+        .or_else(|| prop_nonempty(props, "label"))
+        .unwrap_or("Details");
+    let quiet = prop_bool(props, "quiet").unwrap_or(true);
+    let mut trigger = base::disclosure_button(title, open, quiet, ctx.k);
+    if let Some(handler) = handlers
+        .get("onToggle")
+        .or_else(|| handlers.get("onChange"))
+        .cloned()
+    {
+        let bk = ctx.block_key.to_owned();
+        let next = !open;
+        trigger = trigger.on_press(move |s: &mut AppState, _tx: &mut rune::Tx| {
+            s.chat_ui.genui.dispatch(&bk, &handler, json!(next));
+        });
+    }
+    let mut out = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(layout::SPACE_SM)
+        .items_start()
+        .child(trigger.build(ctx.k).key(format!("{el_key}:toggle")));
+    if open {
+        out = out.child(base::soft_well(
+            ctx.t,
+            col()
+                .w_full()
+                .min_w(0.0)
+                .padding(layout::SPACE_MD)
+                .gap(layout::SPACE_SM)
+                .children(render_children(ctx, children, depth)),
+        ));
+    }
+    out
+}
+
+fn render_file_row(ctx: &RenderCtx<'_>, props: &Map<String, Value>) -> El {
+    let val = Value::Object(props.clone());
+    handoff::file_row(ctx.k, ctx.t, &val, ctx.workspace_id)
+}
+
+fn render_handoff(ctx: &RenderCtx<'_>, el_key: &str, props: &Map<String, Value>) -> El {
+    let val = Value::Object(props.clone());
+    handoff::render(ctx.k, ctx.t, &val, el_key, ctx.workspace_id)
+}
+
+fn round_to_step(val: f64, min: f64, max: f64, step: f64) -> f64 {
+    let clamped = val.clamp(min, max);
+    if !step.is_finite() || step <= 0.0 || !min.is_finite() {
+        return (clamped * 1_000_000.0).round() / 1_000_000.0;
+    }
+    let steps = ((clamped - min) / step).round();
+    let snapped = (min + steps * step).clamp(min, max);
+    (snapped * 1_000_000.0).round() / 1_000_000.0
+}
+
+fn format_number(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".to_owned();
+    }
+    if (v - v.round()).abs() < 1e-6 {
+        return format!("{}", v.round() as i64);
+    }
+    let s = format!("{v:.4}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}

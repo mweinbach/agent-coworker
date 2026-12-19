@@ -946,9 +946,6 @@ pub(super) fn tool_subject(tool_name: &str, input: &Value) -> String {
         "waitforagent" | "wait_for_agent" => json_str(input, &["agentId", "id", "target"])
             .map(str::to_string)
             .unwrap_or_default(),
-        "visualize" => json_str(input, &["title"])
-            .map(str::to_string)
-            .unwrap_or_default(),
         _ if cowork_protocol::html_render::is_html_render_tool_name(tool_name)
             || cowork_protocol::html_render::is_html_preview_tool_name(tool_name) =>
         {
@@ -1017,7 +1014,7 @@ pub fn step_kind(tool_name: &str) -> StepKind {
         "todowrite" | "todo_write" | "update_plan" | "updateplan" => StepKind::Plan,
         "spawnagent" | "spawn_agent" => StepKind::Subagent,
         "waitforagent" | "wait_for_agent" => StepKind::WaitAgent,
-        "toolsearch" | "tool_search" | "codemode" | "code_mode" | "visualize" | "html_render"
+        "toolsearch" | "tool_search" | "codemode" | "code_mode" | "html_render"
         | "html_preview" => StepKind::Other,
         _ if cowork_protocol::html_render::is_html_render_tool_name(tool_name)
             || cowork_protocol::html_render::is_html_preview_tool_name(tool_name) =>
@@ -1392,7 +1389,7 @@ pub fn command_script(input: &Value) -> Option<&str> {
     json_str(input, &["code", "source"])
 }
 
-/// Formatted source code extracted from a `codeMode` or `visualize` tool call.
+/// Formatted source code extracted from a `codeMode` or `html_render` tool call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCodePreview<'a> {
     pub label: &'static str,
@@ -1400,7 +1397,7 @@ pub struct ToolCodePreview<'a> {
     pub code: Cow<'a, str>,
 }
 
-/// Extracts unescaped code/markup from `codeMode` or `visualize` inputs for bounded preview.
+/// Extracts unescaped code/markup from `codeMode` or `html_render` inputs for bounded preview.
 pub fn tool_code_preview<'a>(tool_name: &str, input: &'a Value) -> Option<ToolCodePreview<'a>> {
     let lower = tool_name.to_ascii_lowercase();
     match lower.as_str() {
@@ -1421,35 +1418,6 @@ pub fn tool_code_preview<'a>(tool_name: &str, input: &'a Value) -> Option<ToolCo
                 lang: "html",
                 code: Cow::Borrowed(html),
             })
-        }
-        "visualize" => {
-            if let Some(js) = json_str(input, &["javascript"]) {
-                return Some(ToolCodePreview {
-                    label: "JavaScript",
-                    lang: "javascript",
-                    code: Cow::Borrowed(js),
-                });
-            }
-            if let Some(html) = json_str(input, &["html"]) {
-                let is_svg = html.trim_start().starts_with("<svg")
-                    || html.contains("<svg ")
-                    || html.contains("<svg>");
-                return Some(ToolCodePreview {
-                    label: if is_svg { "SVG" } else { "HTML" },
-                    lang: if is_svg { "xml" } else { "html" },
-                    code: Cow::Borrowed(html),
-                });
-            }
-            if let Some(chart) = input.get("chart").filter(|v| !v.is_null())
-                && let Ok(pretty) = serde_json::to_string_pretty(chart)
-            {
-                return Some(ToolCodePreview {
-                    label: "Chart",
-                    lang: "json",
-                    code: Cow::Owned(pretty),
-                });
-            }
-            None
         }
         _ => None,
     }
@@ -2994,14 +2962,11 @@ pub fn classify_tool_source(tool_name: &str, input: &Value) -> ToolSourceKind {
             server: humanize_mcp_server_name(server),
         };
     }
-    if lower == "visualize"
-        || cowork_protocol::html_render::is_html_render_tool_name(tool_name)
+    if cowork_protocol::html_render::is_html_render_tool_name(tool_name)
         || cowork_protocol::html_render::is_html_preview_tool_name(tool_name)
         || (matches!(lower.as_str(), "codemode" | "code_mode")
             && json_str(input, &["code"]).is_some_and(|code| {
-                code.contains("tools.visualize(")
-                    || code.contains("tools.html_render(")
-                    || code.contains("tools.html_preview(")
+                code.contains("tools.html_render(") || code.contains("tools.html_preview(")
             }))
     {
         return ToolSourceKind::Visualize;
@@ -3757,7 +3722,7 @@ mod tests {
         use ToolRunStatus::Completed as Done;
         assert_eq!(step_kind("toolSearch"), Other);
         assert_eq!(step_kind("codeMode"), Other);
-        assert_eq!(step_kind("visualize"), Other);
+        assert_eq!(step_kind("html_render"), Other);
 
         let tool_search_and_web = [
             fact(step_kind("codeMode"), Done, Some("Code Mode")),
@@ -3783,33 +3748,21 @@ mod tests {
     }
 
     #[test]
-    fn tool_code_preview_extracts_code_mode_and_visualize_sources() {
+    fn tool_code_preview_extracts_code_mode_and_html_render_sources() {
         let cm_input = json!({ "code": "const x = 1;\nreturn x;" });
         let cm = tool_code_preview("codeMode", &cm_input).expect("codeMode preview");
         assert_eq!(cm.label, "JavaScript");
         assert_eq!(cm.lang, "javascript");
         assert_eq!(cm.code, "const x = 1;\nreturn x;");
 
-        let vis_svg_input = json!({ "title": "Arch", "html": "<svg viewBox=\"0 0 10 10\"></svg>" });
-        let vis_svg =
-            tool_code_preview("visualize", &vis_svg_input).expect("visualize svg preview");
-        assert_eq!(vis_svg.label, "SVG");
-        assert_eq!(vis_svg.lang, "xml");
+        let html_input = json!({ "title": "Arch", "html": "<!doctype html><svg></svg>" });
+        let html = tool_code_preview("html_render", &html_input).expect("html_render preview");
+        assert_eq!(html.label, "HTML");
+        assert_eq!(html.lang, "html");
         assert_eq!(
-            step_object(StepKind::Other, "visualize", &json!({ "title": "Arch" })),
+            step_object(StepKind::Other, "html_render", &json!({ "title": "Arch" })),
             "Arch"
         );
-
-        let vis_js_input = json!({ "javascript": "return '<circle/>';" });
-        let vis_js = tool_code_preview("visualize", &vis_js_input).expect("visualize js preview");
-        assert_eq!(vis_js.label, "JavaScript");
-        assert_eq!(vis_js.lang, "javascript");
-
-        let vis_html_input = json!({ "html": "<figure>hi</figure>" });
-        let vis_html =
-            tool_code_preview("visualize", &vis_html_input).expect("visualize html preview");
-        assert_eq!(vis_html.label, "HTML");
-        assert_eq!(vis_html.lang, "html");
     }
 
     #[test]

@@ -38,7 +38,6 @@ const NON_PROGRAMMATIC_TOOL_NAMES: &[&str] = &[
     "toolCall",
     "mcpCall",
     "codeMode",
-    "visualize",
     "html_render",
     "html_preview",
 ];

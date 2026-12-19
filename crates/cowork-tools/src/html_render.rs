@@ -619,7 +619,7 @@ pub(crate) struct HtmlRenderTool;
 
 static HTML_RENDER_DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "Render a self-contained HTML page (HTML, CSS, SVG, Canvas, JS) inline above your reply for charts, diagrams, mockups, interactive calculators, tables, and visual answers. \
+        "Escape hatch for bespoke self-contained HTML pages (HTML, CSS, SVG, Canvas, WebGL, Web Audio, JS) rendered inline above your reply when native inline `ui` JSX blocks (cards, stats, controls, diffs, native `<Chart>`, and `<svg>`) are not enough. \
 Pass exactly one of html or path, plus title and height. Shown automatically — do not write a reference marker in your reply. \
 {HTML_RENDER_LAYOUT_GUIDE} {HTML_RENDER_THEME_GUIDE}"
     )

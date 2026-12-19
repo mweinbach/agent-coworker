@@ -6,14 +6,15 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
-use cowork_protocol::{
-    VISUALIZATION_MAX_PIXELS, VISUALIZATION_MAX_PNG_BYTES, VISUALIZATION_MAX_SIDE,
-};
 use resvg::usvg::roxmltree::{Document, Node, ParsingOptions};
 use resvg::{tiny_skia, usvg};
 use svgtypes::{
     NumberListParser, PathParser, PathSegment, TransformListParser, TransformListToken,
 };
+
+pub const VISUALIZATION_MAX_SIDE: u32 = 1600;
+pub const VISUALIZATION_MAX_PIXELS: u32 = 1_200_000;
+pub const VISUALIZATION_MAX_PNG_BYTES: usize = 700 * 1024;
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const FONT: &str = "Noto Sans";
@@ -223,6 +224,23 @@ pub(crate) fn rasterize(html: &str) -> Result<tiny_skia::Pixmap, String> {
 
 pub fn render(html: &str) -> Result<Vec<u8>, String> {
     encode(&rasterize(html)?)
+}
+
+/// Validates and rasterizes an SVG document into straight-alpha sRGB RGBA pixels.
+/// `resvg` produces premultiplied pixels; Rune expects straight alpha.
+pub fn rasterize_rgba(html: &str) -> Result<(u32, u32, Vec<u8>), String> {
+    let pixmap = rasterize(html)?;
+    let (w, h) = (pixmap.width(), pixmap.height());
+    let mut pixels = pixmap.take();
+    for px in pixels.as_chunks_mut::<4>().0 {
+        let a = u16::from(px[3]);
+        if a != 0 && a != 255 {
+            for c in &mut px[..3] {
+                *c = ((u16::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    Ok((w, h, pixels))
 }
 
 pub(crate) fn encode(pixmap: &tiny_skia::Pixmap) -> Result<Vec<u8>, String> {
@@ -804,7 +822,7 @@ fn unwrap_html_document(
 
         if tag == "script" {
             return Err(
-                "HTML <script> elements are not supported in visualize's html parameter. For static diagrams, pass pure <svg> without scripts; for interactive graphics, use the javascript parameter."
+                "HTML <script> elements are not supported in inline SVG markup. Pass pure <svg> without scripts."
                     .into(),
             );
         }
@@ -832,7 +850,7 @@ fn unwrap_html_document(
                 | "foreignobject"
         ) {
             return Err(format!(
-                "HTML <{tag}> elements are not supported in visualize's html parameter; external resources, active elements, and arbitrary HTML pages are blocked. Pass pure <svg> markup instead."
+                "HTML <{tag}> elements are not supported in inline SVG markup; external resources, active elements, and arbitrary HTML pages are blocked. Pass pure <svg> markup instead."
             ));
         }
         if !matches!(
@@ -861,7 +879,7 @@ fn unwrap_html_document(
                 | "span"
         ) {
             return Err(format!(
-                "Unsupported HTML element <{tag}> in visualize's html parameter. Pass pure <svg> markup (or an HTML wrapper containing only layout tags, optional <style>, and a single <svg>)."
+                "Unsupported HTML element <{tag}> in inline SVG markup. Pass pure <svg> markup (or a wrapper containing only layout tags, optional <style>, and a single <svg>)."
             ));
         }
 
@@ -900,7 +918,7 @@ fn unwrap_html_document(
 
     let Some((svg_start, svg_end)) = svg_range else {
         return Err(
-            "The HTML document does not contain an <svg> element. visualize's html parameter expects an <svg> element, not an arbitrary HTML page. Pass a single <svg> element (or use javascript for interactive graphics, or chart for line/bar charts)."
+            "The document does not contain an <svg> element. Pass a single <svg> element (or use <Chart> for line/bar charts)."
                 .into(),
         );
     };
@@ -1005,11 +1023,11 @@ fn has_forbidden_html_value(lower_val: &str) -> bool {
 fn filter_outer_html_css(raw: &str) -> Result<String, String> {
     let stripped = strip_css_comments(raw)?;
     if stripped.contains('\\') {
-        return Err("CSS escape sequences are not supported in visualize stylesheets.".into());
+        return Err("CSS escape sequences are not supported in SVG stylesheets.".into());
     }
     if stripped.contains('@') {
         return Err(
-            "CSS at-rules such as @import and @font-face are not supported in visualize stylesheets."
+            "CSS at-rules such as @import and @font-face are not supported in SVG stylesheets."
                 .into(),
         );
     }
@@ -1027,19 +1045,24 @@ fn filter_outer_html_css(raw: &str) -> Result<String, String> {
     .any(|needle| lower.contains(needle))
     {
         return Err(
-            "External URLs or active expressions are not supported in visualize stylesheets."
-                .into(),
+            "External URLs or active expressions are not supported in SVG stylesheets.".into(),
         );
     }
     let mut scan = stripped.as_str();
     while let Some(pos) = scan.to_ascii_lowercase().find("url(") {
         let after = &scan[pos + 3..];
         let Some(close) = after.find(')') else {
-            return Err("External or non-local url() references are not supported in visualize stylesheets.".into());
+            return Err(
+                "External or non-local url() references are not supported in SVG stylesheets."
+                    .into(),
+            );
         };
         let candidate = format!("url{}", &after[..=close]);
         if local_url(&candidate).is_none() {
-            return Err("External or non-local url() references are not supported in visualize stylesheets.".into());
+            return Err(
+                "External or non-local url() references are not supported in SVG stylesheets."
+                    .into(),
+            );
         }
         scan = &after[close + 1..];
     }
@@ -1483,8 +1506,8 @@ mod tests {
         let missing_svg =
             render("<!DOCTYPE html><html><body><div>Hello world</div></body></html>").unwrap_err();
         assert!(missing_svg.contains("<svg>"), "{missing_svg}");
-        assert!(missing_svg.contains("html parameter"), "{missing_svg}");
-        assert!(missing_svg.contains("javascript"), "{missing_svg}");
+        assert!(missing_svg.contains("does not contain"), "{missing_svg}");
+        assert!(missing_svg.contains("<Chart>"), "{missing_svg}");
 
         let script_err = render(
             "<!DOCTYPE html><html><body><svg width='20' height='20'/><script>alert(1)</script></body></html>",

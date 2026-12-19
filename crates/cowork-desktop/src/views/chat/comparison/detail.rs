@@ -11,7 +11,7 @@ use super::ComparisonView;
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{self, trace::BACK_CHEVRON};
 use crate::views::chat::genui::{handoff, spec_str};
-use crate::views::chat::{icons, visualization};
+use crate::views::chat::{icons, interactive_chart};
 
 pub(crate) fn view(
     k: &Kit,
@@ -50,14 +50,25 @@ pub(crate) fn view(
         .max_w(layout::TRANSCRIPT_MAX_WIDTH)
         .gap(layout::SPACE_XL)
         .child(intro);
-    if let Some(id) = spec_str(spec, "visualization") {
-        report = report.child(visualization::embed(
+    if let Some(chart_val) = spec.get("chart").filter(|v| v.is_object())
+        && let Ok(chart) =
+            serde_json::from_value::<cowork_protocol::chart::Chart>(chart_val.clone())
+        && chart.validate().is_ok()
+    {
+        report = report.child(interactive_chart::view(
             t,
-            id,
+            std::rc::Rc::new(chart),
+            &format!("{}:handoff-chart", detail.thread_id),
+            charts,
+            None,
+        ));
+    } else if let Some(image_val) = spec.get("image").filter(|v| v.is_object()) {
+        report = report.child(crate::views::chat::genui::image_cell(
+            t,
+            image_val,
             detail.workspace_path.as_deref(),
             cache,
-            charts,
-            &detail.thread_id,
+            480.0,
         ));
     }
     report = report.child(criteria(k, t, detail));

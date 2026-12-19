@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -9,8 +10,8 @@ use std::sync::Arc;
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rune::{
-    Color, Cursor, El, Family, ImageCache, LinkPaint, Span, TextStyle, Tx, col, icon, memo, row,
-    text,
+    Color, Cursor, El, Family, ImageCache, LinkPaint, Span, TextEdit, TextStyle, Tx, Waker, col,
+    icon, memo, row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, Markdown, MarkdownStyle, ScrollBar, ScrollBarStyle,
@@ -25,7 +26,7 @@ use super::attachments::{
     decode_image_from_uri, fitted_image, image_decode_generation, resolve_lexical_local_path,
     resolve_safe_local_path,
 };
-use super::genui::{self, UiSegment};
+use super::genui::{self, GenUiHost, UiSegment};
 use super::icons;
 use super::math::{
     MathBlockSegment, MathChunk, MathParagraphKind, markdown_ends_with_list_item,
@@ -35,7 +36,6 @@ use super::math::{
 };
 use super::model::{display_domain, format_source_display};
 use super::state::CitationSource;
-use super::visualization::{self, Segment};
 
 const CITATION_SCHEME: &str = "cowork-citation:";
 const WORKSPACE_FILE_SCHEME: &str = "cowork-file:";
@@ -49,6 +49,10 @@ type CitationClickRef<'a> = &'a dyn Fn(&mut AppState, usize, &mut Tx);
 #[derive(Clone, Default)]
 pub struct MarkdownHooks {
     pub(crate) charts: super::interactive_chart::Charts,
+    pub(crate) genui: GenUiHost,
+    pub(crate) genui_inputs: Rc<HashMap<String, TextEdit>>,
+    pub(crate) genui_waker: Option<Waker>,
+    pub(crate) genui_sync_eval: bool,
     /// Returns true when the given block copy key (`"{msg_key}:code:{idx}"`) recently copied.
     pub is_copied: Option<CopyStateCheck>,
     /// Currently active copied key, if any, used to scope block-level streaming memo invalidation.
@@ -878,14 +882,7 @@ fn desktop_markdown_with_depth(
                         hooks.clone(),
                         genui::MAX_GENUI_RECURSION_DEPTH,
                     ),
-                    UiSegment::Block {
-                        complete: false, ..
-                    } => genui::render_ui_pending(t, &seg_key),
-                    UiSegment::Block { body, .. } => {
-                        let spec = match serde_json::from_str(body.trim()) {
-                            Ok(spec) => spec,
-                            Err(err) => return genui::render_ui_invalid(t, &seg_key, &err),
-                        };
+                    UiSegment::Block { body, complete } => {
                         let render_md = |md: &str, key: &str| {
                             desktop_markdown_with_depth(
                                 k,
@@ -903,11 +900,13 @@ fn desktop_markdown_with_depth(
                                 genui_depth + 1,
                             )
                         };
-                        genui::render_ui_spec(
+                        genui::render_ui_block(
                             k,
                             t,
-                            &spec,
+                            body,
+                            complete,
                             &seg_key,
+                            &hooks,
                             workspace_id,
                             workspace_path,
                             external_cache.as_deref(),
@@ -920,6 +919,9 @@ fn desktop_markdown_with_depth(
                         .active_copied_key
                         .as_deref()
                         .filter(|key| key.starts_with(&seg_key));
+                    let genui_rev = matches!(seg, UiSegment::Block { .. })
+                        .then_some(hooks.genui.revision)
+                        .unwrap_or(0);
                     let version = (
                         ctx,
                         genui_depth,
@@ -928,6 +930,7 @@ fn desktop_markdown_with_depth(
                         image_decode_generation(),
                         raster_generation(),
                         hooks.charts.revision,
+                        genui_rev,
                     );
                     // Give memo its own wrapper. Card and image keys belong to controls
                     // inside it, including the target that regains focus after zoom.
@@ -942,54 +945,23 @@ fn desktop_markdown_with_depth(
             return stack;
         }
     }
-    let render_body = |md: &str, key: &str, live: bool, cache| {
-        desktop_markdown_body(
-            k,
-            t,
-            md,
-            key,
-            compact,
-            live,
-            reduce_motion,
-            workspace_id,
-            workspace_path,
-            citations,
-            cache,
-            &hooks,
-        )
-    };
-    if let Some(segments) = visualization::split(src, streaming) {
-        let mut stack = col().key(format!("{key_prefix}:visualizations")).w_full();
-        let count = segments.len();
-        for (idx, segment) in segments.into_iter().enumerate() {
-            let key = format!("{key_prefix}:viz:{idx}");
-            stack = stack.child(match segment {
-                Segment::Markdown(md) => render_body(
-                    md,
-                    &key,
-                    streaming && idx + 1 == count,
-                    external_cache.clone(),
-                )
-                .mt(segment_gap(idx, Some(md), compact)),
-                Segment::Reference(id) => visualization::embed(
-                    t,
-                    id,
-                    workspace_path,
-                    external_cache.as_deref(),
-                    &hooks.charts,
-                    &key,
-                )
-                .key(key)
-                .mt(segment_gap(idx, None, compact)),
-            });
-        }
-        return stack;
-    }
-    render_body(src, key_prefix, streaming, external_cache)
+    desktop_markdown_body(
+        k,
+        t,
+        src,
+        key_prefix,
+        compact,
+        streaming,
+        reduce_motion,
+        workspace_id,
+        workspace_path,
+        citations,
+        external_cache,
+        &hooks,
+    )
 }
 
-/// Space above segment `idx` of a Markdown answer split around GenUI blocks or visualization
-/// embeds. Each Markdown segment renders as its own document, which drops a leading heading's top
+/// Space above segment `idx` of a Markdown answer split around GenUI blocks. Each Markdown segment renders as its own document, which drops a leading heading's top
 /// margin; without restoring it, a heading after a card sits as close to the card as to its own
 /// content. Values match rune-kit's default heading margins (28 / 24 / 20 above H1 / H2 / H3+).
 fn segment_gap(idx: usize, md: Option<&str>, compact: bool) -> f32 {

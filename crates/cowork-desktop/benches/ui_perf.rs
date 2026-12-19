@@ -1302,15 +1302,6 @@ fn measure_streaming(items: usize, gpu: bool, with_report: bool) -> Report {
     let mut body = build_long_streaming_markdown();
     if with_report {
         let report = include_str!("../examples/release-check/Report.md");
-        let id = report
-            .lines()
-            .find_map(|line| line.strip_prefix("[## visualization ")?.strip_suffix(']'))
-            .expect("report should contain a visualization");
-        let relative = cowork_protocol::visualization_path(id).expect("report visualization id");
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/release-check");
-        let output = temp_dir.path().join(&relative);
-        std::fs::create_dir_all(output.parent().unwrap()).expect("create visualization directory");
-        std::fs::copy(source.join(relative), output).expect("copy report figure");
         body = format!("{report}\n\n{body}");
     }
     let mut h = Harness::new(state, temp_dir, gpu);

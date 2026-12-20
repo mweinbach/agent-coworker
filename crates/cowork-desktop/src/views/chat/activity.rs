@@ -73,9 +73,8 @@ pub(super) struct ActivityCardContext<'a> {
     pub external_cache: Option<Arc<ImageCache>>,
     pub copied_key: Option<&'a str>,
     pub shared_version: u64,
-    /// When the outer live `TurnWork` header was omitted for a single-group live turn, carries
-    /// that turn's start timestamp so the inner header displays the turn elapsed time while no
-    /// tool is running. `None` when the outer `TurnWork` header is already visible.
+    /// Carries the trailing live turn's opening user-message timestamp so the live group header
+    /// displays turn elapsed time while no tool is running.
     pub inline_turn_started_at_ms: Option<i64>,
 }
 
@@ -154,6 +153,8 @@ pub(super) fn build_activity_group_card(
     let group_user_opened =
         s.chat_ui.expanded_activity_groups.get(&group.id).copied() == Some(true);
     let keep_reasoning_open = group.is_live && group_user_opened;
+    let single_reasoning_group = group.indices.len() == 1
+        && matches!(ctx.feed[group.indices[0]], FeedItem::Reasoning { .. });
     let open_diff = |item: &FeedItem| s.chat_ui.has_open_diff(item, ctx.pending_interactions);
     let interactive = group.is_live
         || (expanded
@@ -267,9 +268,15 @@ pub(super) fn build_activity_group_card(
                 let cell_key = format!("{}:node:{pos}", group.id);
                 let build_cell = || {
                     let cell = match item {
-                        FeedItem::Reasoning { .. } => {
-                            build_reasoning_cell(s, k, t, item, ctx, keep_reasoning_open)
-                        }
+                        FeedItem::Reasoning { .. } => build_reasoning_cell(
+                            s,
+                            k,
+                            t,
+                            item,
+                            ctx,
+                            keep_reasoning_open,
+                            single_reasoning_group,
+                        ),
                         _ => build_step_cell(s, k, t, item, ctx),
                     };
                     cell.key(cell_key.as_str())
@@ -363,9 +370,9 @@ pub(super) fn build_activity_group_card(
 }
 
 /// The group's one-line summary: the live phrase while it runs (showing the active tool's own
-/// duration, or the turn's elapsed time when the outer `TurnWork` header was omitted for a
-/// single-group live turn); a lone step's own line ("Read  default.png"); otherwise the summary
-/// sentence. All end with the group's `+N −N` and a chevron; a failed turn adds Retry.
+/// duration, or the turn's elapsed time when no tool is running); a lone step's own line
+/// ("Read  default.png"); a reasoning-only group's first line; otherwise the summary sentence.
+/// All end with the group's `+N −N` and a chevron; a failed turn adds Retry.
 fn build_group_summary(
     s: &AppState,
     k: &Kit,
@@ -382,8 +389,9 @@ fn build_group_summary(
         .iter()
         .copied()
         .filter(|&i| matches!(ctx.feed[i], FeedItem::Tool { .. }));
-    let only_step = tools
-        .next()
+    let first_tool = tools.next();
+    let has_tools = first_tool.is_some();
+    let only_step = first_tool
         .filter(|_| tools.next().is_none())
         .map(|i| (i, &ctx.feed[i]));
 
@@ -397,9 +405,8 @@ fn build_group_summary(
             s.app_elapsed_secs,
         );
         let mut live = TraceSummary::new(phrase).working(indicator);
-        // Active tools time only their own duration. When no tool is running and the outer
-        // TurnWork header was omitted for a single-group live turn, show that turn's elapsed
-        // time here; otherwise TurnWork already shows it so keep the inner line un-timed.
+        // Active tools time only their own duration. While thinking with no running tool on the
+        // trailing live group, show the turn's elapsed time.
         let now_ms = (s.live_clock_secs() * 1000.0) as i64;
         if let Some(FeedItem::Tool { timestamp_ms, .. }) = group.active_tool(ctx.feed)
             && *timestamp_ms > 0
@@ -420,6 +427,11 @@ fn build_group_summary(
             live = live.help(active_agents.join(", "));
         }
         live
+    } else if !has_tools {
+        TraceSummary::new(
+            reasoning_group_summary(ctx.feed, &group.indices)
+                .unwrap_or_else(|| "Thought".to_string()),
+        )
     } else if let Some((
         only_idx,
         FeedItem::Tool {
@@ -470,10 +482,7 @@ fn build_group_summary(
                 "Couldn't finish".to_string()
             });
         } else if started_at_ms > 0 && duration_ms >= 1000 {
-            summary = summary.help(format!(
-                "Worked for {}",
-                format_duration_compact(duration_ms)
-            ));
+            summary = summary.help(format_duration_compact(duration_ms));
         }
     }
     if group.is_retryable && !ctx.is_agent_viewer {
@@ -557,6 +566,17 @@ fn reasoning_first_line(content: &str) -> String {
         .replace("__", "")
 }
 
+/// First non-empty reasoning line in a reasoning-only group, used as its quiet summary line.
+fn reasoning_group_summary(feed: &[FeedItem], indices: &[usize]) -> Option<String> {
+    indices.iter().find_map(|&i| match &feed[i] {
+        FeedItem::Reasoning { content, .. } => {
+            let line = reasoning_first_line(content);
+            (!line.is_empty()).then_some(line)
+        }
+        _ => None,
+    })
+}
+
 fn build_reasoning_cell(
     s: &AppState,
     k: &Kit,
@@ -564,6 +584,7 @@ fn build_reasoning_cell(
     item: &FeedItem,
     ctx: &ActivityCardContext<'_>,
     keep_open: bool,
+    direct: bool,
 ) -> El {
     let FeedItem::Reasoning {
         id,
@@ -578,8 +599,29 @@ fn build_reasoning_cell(
         return TraceNote::new(text("Thinking").font(trace_font(t)).color(t.text_muted))
             .build(k, t);
     }
-    let default_open = *streaming || keep_open || content.chars().count() <= REASONING_OPEN_CHARS;
-    let open = s.chat_ui.is_reasoning_open(id, default_open);
+    let is_short = content.chars().count() <= REASONING_OPEN_CHARS;
+    // Show reasoning prose directly without a redundant "Thinking" header or chevron when:
+    // - the outer summary line already represents this single reasoning item (`direct`), or
+    // - the note is a short inline thought inside a multi-step card.
+    if direct || is_short || *streaming || keep_open {
+        let quiet = muted_tokens(t);
+        let body = desktop_markdown(
+            k,
+            &quiet,
+            content,
+            &format!("reason:{id}"),
+            false,
+            *streaming,
+            s.effective_reduce_motion(),
+            ctx.workspace_id,
+            ctx.workspace_path,
+            &[],
+            ctx.external_cache.clone(),
+            activity_markdown_hooks(s, row_copied_key(ctx.copied_key, item)),
+        );
+        return TraceNote::new(col().key(format!("reason:{id}")).w_full().child(body)).build(k, t);
+    }
+    let open = s.chat_ui.is_reasoning_open(id, false);
     let body = if open {
         let quiet = muted_tokens(t);
         desktop_markdown(

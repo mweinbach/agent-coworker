@@ -735,8 +735,7 @@ fn code_mode_trace_shows_each_native_command_once_and_preserves_denial() {
     s.chat_ui.toggle_tool("d", false);
     let mut rt = Runtime::new(s, test_chat_root, SNAP_VIEWPORT, Env::new(false, 2.));
     rt.frame(0.);
-    // Open the finished turn's folded work above the answer.
-    click_key(&mut rt, "trace-summary");
+    // The group containing the denied command opens by default above the answer.
     let tree = rt.accessibility_json().to_string();
     assert!(tree.contains("Ran 3 commands, 1 denied"));
     assert!(tree.contains("Attempted aside exec"));

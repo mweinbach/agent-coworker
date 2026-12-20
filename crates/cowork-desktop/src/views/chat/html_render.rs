@@ -1455,8 +1455,7 @@ mod tests {
     use super::*;
     use crate::state::{FeedItem, FeedMessageRole, ToolRunStatus};
     use crate::views::chat::model::{
-        ChatRenderItem, build_chat_render_items, fold_turn_work, html_render_ref,
-        select_feed_window,
+        ChatRenderItem, build_chat_render_items, html_render_ref, select_feed_window,
     };
 
     const ID: &str = "hr-0123456789abcdef0123456789abcdef-html";
@@ -1562,8 +1561,7 @@ mod tests {
         assert!(html_render_ref(&feed[1]).is_none());
         let (visible, _) = select_feed_window(&feed, false, 20);
         let raw = build_chat_render_items(&feed, &visible, false);
-        let folded = fold_turn_work(&feed, raw, false, |_, default_open| default_open);
-        let row_indices: Vec<usize> = folded
+        let row_indices: Vec<usize> = raw
             .iter()
             .filter_map(|item| match item {
                 ChatRenderItem::Row(i) => Some(*i),
@@ -1571,7 +1569,7 @@ mod tests {
             })
             .collect();
         // User (0), completed html_render (2), and final assistant reply (3) stay visible, with
-        // html_render placed directly above the reply while html_preview stays folded.
+        // html_render placed directly above the reply while html_preview stays in its activity group.
         assert_eq!(row_indices, vec![0, 2, 3]);
     }
 

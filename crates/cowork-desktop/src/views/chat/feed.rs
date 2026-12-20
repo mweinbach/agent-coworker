@@ -14,7 +14,6 @@ use rune_kit::{ControlSize, Kit, scroll_bar};
 
 use crate::state::{AppState, ChatInteraction, FeedItem, FeedMessageRole, ThreadAgentSummary};
 use crate::theme::{ThemeTokens, layout};
-use crate::views::base::{TraceSummary, hairline};
 
 use super::activity::{ActivityCardContext, build_activity_group_card};
 use super::components::{
@@ -24,8 +23,8 @@ use super::components::{
 use super::feed_row::{FeedRowContext, build_feed_row};
 use super::interaction::{build_interaction_card, interaction_card_key};
 use super::model::{
-    ActivityGroup, ChatRenderItem, MentionCatalog, TurnWork, build_chat_render_items,
-    cached_mention_catalog_for_state, day_bucket_key, fold_turn_work, format_day_separator,
+    ActivityGroup, ChatRenderItem, MentionCatalog, build_chat_render_items,
+    cached_mention_catalog_for_state, day_bucket_key, format_day_separator, is_user_message,
     item_id, item_is_streaming, item_timestamp_ms, local_day_bucket, select_feed_window,
     should_show_working_placeholder,
 };
@@ -164,21 +163,18 @@ enum RowSpec {
     Group {
         key: String,
         group: ActivityGroup,
-        /// Start timestamp of the outer live `TurnWork` header when it was omitted for a single
-        /// trailing live group so the group header shows the turn timer while no tool is active.
+        /// Start timestamp of the trailing live turn's opening user message so the group header
+        /// shows elapsed time while thinking with no active tool.
         inline_turn_started_at_ms: Option<i64>,
     },
-    /// The hairline between a turn's folded work and its final answer.
-    WorkDivider { key: String },
 }
 
 impl RowSpec {
     fn key(&self) -> &str {
         match self {
-            RowSpec::Ready { key, .. }
-            | RowSpec::Item { key, .. }
-            | RowSpec::Group { key, .. }
-            | RowSpec::WorkDivider { key } => key,
+            RowSpec::Ready { key, .. } | RowSpec::Item { key, .. } | RowSpec::Group { key, .. } => {
+                key
+            }
         }
     }
 }
@@ -208,7 +204,6 @@ impl FeedRows {
         let (k, t) = (&self.kit, &self.tokens);
         match spec {
             RowSpec::Ready { el, .. } => el.as_ref().clone(),
-            RowSpec::WorkDivider { key } => work_divider_row(t).key(key.as_str()),
             RowSpec::Item { key, id, index } => {
                 let refs = FeedRefs::resolve(s, &self.thread_id, self.is_agent_viewer);
                 let resolved = refs
@@ -232,10 +227,7 @@ impl FeedRows {
                         role: FeedMessageRole::Assistant,
                         ..
                     }
-                ) && matches!(
-                    self.rows.get(i + 1),
-                    Some(RowSpec::Group { .. } | RowSpec::WorkDivider { .. })
-                );
+                ) && matches!(self.rows.get(i + 1), Some(RowSpec::Group { .. }));
                 let turn_tools = if matches!(
                     item,
                     FeedItem::Message {
@@ -523,8 +515,6 @@ fn estimate_virtual_row_height(
                     36.0
                 }
             }
-            ChatRenderItem::WorkHeader(_) => 26.0,
-            ChatRenderItem::WorkDivider(_) => 1.0,
         };
         sum += est;
     }
@@ -569,12 +559,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
         ));
     }
 
-    let render_items = fold_turn_work(
-        refs.feed,
-        build_chat_render_items(refs.feed, &visible, props.thread_busy),
-        props.thread_busy,
-        |id, default_open| s.chat_ui.is_activity_expanded(id, default_open),
-    );
+    let render_items = build_chat_render_items(refs.feed, &visible, props.thread_busy);
     let (catalog, catalog_sig) = cached_mention_catalog_for_state(s);
     let copied_key = s
         .chat_ui
@@ -650,7 +635,6 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
             }))
         });
 
-    let mut pending_inline_turn_started_at_ms: Option<i64> = None;
     let render_items_len = render_items.len();
     for (node_idx, node) in render_items.into_iter().enumerate() {
         let ts = match &node {
@@ -658,8 +642,6 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
             ChatRenderItem::ActivityGroup(group) => {
                 Some(item_timestamp_ms(&refs.feed[group.indices[0]]))
             }
-            // A turn's header and divider sit inside the day its user message opened.
-            ChatRenderItem::WorkHeader(_) | ChatRenderItem::WorkDivider(_) => None,
         };
         if let Some((ts, bucket)) = ts.and_then(|ts| Some((ts, day_bucket_key(ts)?))) {
             if prev_bucket.is_some() && prev_bucket != Some(bucket) {
@@ -686,37 +668,21 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
                 });
             }
             ChatRenderItem::ActivityGroup(group) => {
-                let inline_turn_started_at_ms = pending_inline_turn_started_at_ms
-                    .take()
-                    .filter(|_| group.is_live && node_idx + 1 == render_items_len);
+                let inline_turn_started_at_ms = (group.is_live && node_idx + 1 == render_items_len)
+                    .then(|| {
+                        let first = group.indices[0];
+                        refs.feed[..first]
+                            .iter()
+                            .rposition(is_user_message)
+                            .map_or_else(
+                                || item_timestamp_ms(&refs.feed[first]),
+                                |i| item_timestamp_ms(&refs.feed[i]),
+                            )
+                    });
                 rows.push(RowSpec::Group {
                     key: format!("group:{}", group.id),
                     group,
                     inline_turn_started_at_ms,
-                });
-            }
-            ChatRenderItem::WorkHeader(work) => {
-                // Avoid stacking "Working for Xs" directly above a single live ActivityGroup's
-                // own disclosure header; multi-step live turns, folded live turns, and completed
-                // turns keep their outer TurnWork header.
-                let redundant_live_single =
-                    work.is_live() && node_idx + 2 == render_items_len && last_is_live_group;
-                if redundant_live_single {
-                    pending_inline_turn_started_at_ms = Some(work.started_at_ms);
-                    continue;
-                }
-                let now_ms = (s.live_clock_secs() * 1000.0) as i64;
-                let open = s
-                    .chat_ui
-                    .is_activity_expanded(&work.id, work.default_open());
-                rows.push(RowSpec::Ready {
-                    key: format!("work:{}", work.id),
-                    el: Box::new(work_header_row(k, t, &work, open, now_ms)),
-                });
-            }
-            ChatRenderItem::WorkDivider(id) => {
-                rows.push(RowSpec::WorkDivider {
-                    key: format!("work-divider:{id}"),
                 });
             }
         }
@@ -918,21 +884,6 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
     }
 
     frame
-}
-
-/// "Worked for 1m 14s ›": pressing it opens or folds the turn's work above its answer.
-fn work_header_row(k: &Kit, t: &ThemeTokens, work: &TurnWork, open: bool, now_ms: i64) -> El {
-    let toggle_id = work.id.clone();
-    let line = TraceSummary::new(work.label(now_ms))
-        .open(open)
-        .on_toggle(move |s: &mut AppState| s.chat_ui.toggle_activity(&toggle_id, open))
-        .build(k, t);
-    row().w_full().max_w(768.0).min_w(0.0).child(line)
-}
-
-/// The hairline between a finished turn's work line and its answer.
-fn work_divider_row(t: &ThemeTokens) -> El {
-    col().w_full().max_w(768.0).child(hairline(t))
 }
 
 fn next_day_separator_key(
@@ -1374,20 +1325,28 @@ mod tests {
         let mut rt_multi = live_demo_runtime(multi_live, true);
         rt_multi.update(|s, _| s.now_secs = 1_700_000_014.0);
         rt_multi.frame(1.0 / 60.0);
-        assert!(rt_multi.presented("work:work-u1").is_some());
+        assert!(rt_multi.presented("work:work-u1").is_none());
         let multi_a11y = rt_multi.accessibility_json().to_string();
         assert!(
-            multi_a11y.contains("Working for 14s"),
-            "multi-step live turn must keep outer Working for 14s header: {multi_a11y}"
+            !multi_a11y.contains("Working for 14s") && !multi_a11y.contains("Worked for"),
+            "multi-step live turn must not render a Worked/Working for wrapper header: {multi_a11y}"
         );
         assert!(
-            !multi_a11y.contains("Thinking 14s") && !multi_a11y.contains("Thinking 11s"),
-            "multi-step live turn must not show a duplicate timer on inner Thinking: {multi_a11y}"
+            multi_a11y.contains("First thought"),
+            "settled reasoning group should show its first line: {multi_a11y}"
+        );
+        assert!(
+            multi_a11y.contains("Thinking 14s"),
+            "trailing live reasoning group should show turn elapsed time: {multi_a11y}"
         );
 
         let completed = vec![
             crate::demo_text("u1", FeedMessageRole::User, "Go", 1_700_000_000_000),
-            crate::demo_reasoning("r1", "Thought", 1_700_000_001_000),
+            crate::demo_reasoning(
+                "r1",
+                "Investigating Thunderbolt networking capabilities",
+                1_700_000_001_000,
+            ),
             crate::demo_text(
                 "a-final",
                 FeedMessageRole::Assistant,
@@ -1396,7 +1355,17 @@ mod tests {
             ),
         ];
         let rt_done = live_demo_runtime(completed, false);
-        assert!(rt_done.presented("work:work-u1").is_some());
+        assert!(rt_done.presented("work:work-u1").is_none());
+        assert!(rt_done.presented("group-hdr:activity-r1").is_some());
+        let done_a11y = rt_done.accessibility_json().to_string();
+        assert!(
+            !done_a11y.contains("Worked for"),
+            "completed turn must not render Worked for header: {done_a11y}"
+        );
+        assert!(
+            done_a11y.contains("Investigating Thunderbolt networking capabilities"),
+            "completed reasoning-only group should show its first line: {done_a11y}"
+        );
     }
 
     #[test]

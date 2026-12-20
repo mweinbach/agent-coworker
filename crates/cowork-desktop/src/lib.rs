@@ -4285,9 +4285,6 @@ mod motion_and_theme_runtime_tests {
             s.thread_runtime_by_id.insert("th-anim".into(), rt_state);
             s.chat_ui
                 .expanded_activity_groups
-                .insert("work-r-anim".into(), true);
-            s.chat_ui
-                .expanded_activity_groups
                 .insert("activity-r-anim".into(), true);
             s.chat_ui.toggle_reasoning("r-anim", false);
             let rt = Runtime::new(s, root_view, (1100.0, 820.0), Env::new(true, 1.0));

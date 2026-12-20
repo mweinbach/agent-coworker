@@ -289,7 +289,7 @@ impl TraceSummary {
         self
     }
 
-    /// Tooltip text, also read as the line's description ("Worked for 8s").
+    /// Tooltip text, also read as the line's description ("8s").
     pub fn help(mut self, help: impl Into<String>) -> Self {
         self.help = Some(help.into());
         self

@@ -2,33 +2,58 @@
 
 use cowork_config::ModelCompactionMode;
 use rune::{El, ScrollSpec, col, el, row, text};
-use rune_kit::{Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Kit};
+use rune_kit::{
+    Checkbox, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, ScrollBar, ScrollBarStyle,
+};
 
 use crate::actions::{Action, SettingsAction};
 use crate::state::{AppState, ProviderModelSummary, ProviderSummary};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
-    FilledField, MenuRow, Tone, ghost_button, menu_section_label, push_context_menu_at,
+    FilledField, MenuRow, Tone, menu_section_label, primary_button, push_context_menu_at,
     search_field, secondary_button, status_badge,
 };
 use crate::views::settings::icons;
 use crate::views::settings::primitives::contains_ascii_ci;
-use crate::views::settings::providers_utils::model_display_name;
+use crate::views::settings::providers_utils::{compare_models_for_display, model_display_name};
 use crate::views::settings::state::ManageModelContextMenu;
 
-/// Filters a provider's model list by case-insensitive ID or display name query.
+/// Filters a provider's model list by case-insensitive ID or display name query and sorts
+/// deterministically (independent of `enabled` state).
 pub fn filter_provider_models<'a>(
     models: &'a [ProviderModelSummary],
     query: &str,
 ) -> Vec<&'a ProviderModelSummary> {
     let needle = query.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return models.iter().collect();
+    let mut filtered: Vec<&'a ProviderModelSummary> = if needle.is_empty() {
+        models.iter().collect()
+    } else {
+        models
+            .iter()
+            .filter(|m| contains_ascii_ci(&m.id, &needle) || contains_ascii_ci(&m.name, &needle))
+            .collect()
+    };
+    filtered.sort_by(|a, b| compare_models_for_display(a, b));
+    filtered
+}
+
+/// Builds a provider-appropriate placeholder example for the custom model ID input.
+pub fn custom_model_placeholder(provider_id: &str, models: &[ProviderModelSummary]) -> String {
+    let mut sorted: Vec<&ProviderModelSummary> = models.iter().collect();
+    sorted.sort_by(|a, b| compare_models_for_display(a, b));
+    let example = sorted
+        .first()
+        .map(|m| m.id.as_str())
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| {
+            cowork_config::ProviderName::parse(provider_id)
+                .map(|p| p.spec().default_model.as_str())
+                .filter(|id| !id.trim().is_empty())
+        });
+    match example {
+        Some(id) => format!("Add custom model ID (e.g. {id})"),
+        None => "Add custom model ID".to_string(),
     }
-    models
-        .iter()
-        .filter(|m| contains_ascii_ci(&m.id, &needle) || contains_ascii_ci(&m.name, &needle))
-        .collect()
 }
 
 /// Returns whether a provider supports manually adding custom model identifiers.
@@ -112,7 +137,7 @@ pub fn push_overlay(
 
     let mut search_bar = row().w_full().items_center().flex_wrap().gap(8.0).child(
         el().grow(1.0).min_w(140.0).child(
-            search_field(&s.settings_ui.models_search_edit, "Search models...")
+            search_field(&s.settings_ui.models_search_edit, "Search models…")
                 .label(format!("Search {provider_label} models"))
                 .on_edit(|s: &mut AppState| &mut s.settings_ui.models_search_edit)
                 .on_clear(|s: &mut AppState, _tx| {
@@ -176,13 +201,14 @@ pub fn push_overlay(
                         }));
                     }
                 })
-                .build(k),
+                .build(k)
+                .key("manage-models-disable-all-btn"),
         );
 
         let ws_reset = ws_id.to_string();
         let prov_reset = provider_id.to_string();
         search_bar = search_bar.child(
-            ghost_button("Reset defaults")
+            secondary_button("Reset defaults")
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut AppState| {
                     if !ensure_pinned_target(s, &ws_reset, &prov_reset) {
@@ -196,36 +222,50 @@ pub fn push_overlay(
                         },
                     ));
                 })
-                .build(k),
+                .build(k)
+                .key("manage-models-reset-defaults-btn"),
         );
 
-        let refreshing = s.is_provider_catalog_refreshing(ws_id);
+        let refreshing = s.is_provider_catalog_refreshing_for(ws_id, provider_id);
         let ws_refresh = ws_id.to_string();
         let prov_refresh = provider_id.to_string();
+        let refresh_btn = secondary_button(if refreshing {
+            "Refreshing…"
+        } else {
+            "Refresh"
+        })
+        .control_size(ControlSize::Small)
+        .aria_disabled(refreshing)
+        .on_press(move |s: &mut AppState| {
+            if s.is_provider_catalog_refreshing_for(&ws_refresh, &prov_refresh)
+                || !ensure_pinned_target(s, &ws_refresh, &prov_refresh)
+            {
+                return;
+            }
+            s.settings_ui.manage_models_context_menu = None;
+            s.dispatch(Action::Settings(SettingsAction::RefreshProviderModels {
+                workspace_id: ws_refresh.clone(),
+                provider: prov_refresh.clone(),
+            }));
+        });
+        let refresh_btn = if refreshing {
+            refresh_btn.leading_with(|color| {
+                rune::icon(&icons::REFRESH_CCW, 12.0)
+                    .color(color)
+                    .looping(rune::LoopSpec::rotation(0.9))
+            })
+        } else {
+            refresh_btn.icon(&icons::REFRESH_CCW)
+        };
         search_bar = search_bar.child(
-            secondary_button(if refreshing {
-                "Refreshing…"
-            } else {
-                "Refresh"
-            })
-            .control_size(ControlSize::Small)
-            .icon(&icons::REFRESH_CCW)
-            .disabled(refreshing)
-            .on_press(move |s: &mut AppState| {
-                if !ensure_pinned_target(s, &ws_refresh, &prov_refresh) {
-                    return;
-                }
-                s.settings_ui.manage_models_context_menu = None;
-                s.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
-                    workspace_id: ws_refresh.clone(),
-                }));
-            })
-            .build(k)
-            .key("manage-models-refresh-btn"),
+            refresh_btn
+                .build(k)
+                .min_w(108.0)
+                .key("manage-models-refresh-btn"),
         );
     }
 
-    let mut list_col = col().w_full().gap(4.0);
+    let mut list_col = col().w_full().gap(4.0).pr(8.0).instant_changes();
     if visible_models.is_empty() {
         let empty_msg = if all_models.is_empty() {
             if can_add_custom_model(provider_id) {
@@ -294,7 +334,7 @@ pub fn push_overlay(
             if supports_compaction && model.compaction == ModelCompactionMode::Auto {
                 toggle_area = toggle_area.child(status_badge(k, t, "Compaction: Auto", Tone::Info));
             }
-            if model.supports_reasoning {
+            if model.supports_reasoning || model.built_in_reasoning {
                 toggle_area = toggle_area.child(status_badge(k, t, "Reasoning", Tone::Neutral));
             }
             if model.custom {
@@ -362,16 +402,17 @@ pub fn push_overlay(
         }
     }
 
-    let scroll_list = k.scroll_bar(
-        col()
-            .w_full()
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .scroll_edge_fade(12.0)
-            .child(list_col),
-    );
+    let scroll_list = col()
+        .key(format!("manage-models-scroll-{provider_id}"))
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(20.0)
+        .child(list_col)
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(k).always_visible().inside());
 
     let compaction_hint = if supports_compaction {
         " Right-click a model to set context compaction."
@@ -395,8 +436,9 @@ pub fn push_overlay(
         .child(header_summary)
         .child(search_bar)
         .child(
-            el().w_full()
-                .h(280.0)
+            el().key("manage-models-list-frame")
+                .w_full()
+                .h(296.0)
                 .radius(layout::RADIUS_LG)
                 .fill(t.panel_bg)
                 .border(1.0, t.border_muted)
@@ -430,23 +472,26 @@ pub fn push_overlay(
                 .flex_wrap()
                 .gap(8.0)
                 .child(
-                    FilledField::new(custom_edit)
-                        .label("Custom model ID")
-                        .placeholder("Add custom model ID (e.g. gpt-4.1-mini)")
-                        .width(300.0)
-                        .on_edit(move |s: &mut AppState| {
-                            if s.settings_ui.manage_models_for.as_deref()
-                                != Some(prov_edit.as_str())
-                            {
-                                if s.settings_ui.manage_models_for.is_some() {
-                                    s.settings_ui.custom_model_id_edit = rune::TextEdit::new("");
-                                    s.settings_ui.custom_model_name_edit = rune::TextEdit::new("");
+                    el().grow(1.0).min_w(200.0).shrink().child(
+                        FilledField::new(custom_edit)
+                            .label("Custom model ID")
+                            .placeholder(custom_model_placeholder(provider_id, all_models))
+                            .on_edit(move |s: &mut AppState| {
+                                if s.settings_ui.manage_models_for.as_deref()
+                                    != Some(prov_edit.as_str())
+                                {
+                                    if s.settings_ui.manage_models_for.is_some() {
+                                        s.settings_ui.custom_model_id_edit =
+                                            rune::TextEdit::new("");
+                                        s.settings_ui.custom_model_name_edit =
+                                            rune::TextEdit::new("");
+                                    }
+                                    s.settings_ui.manage_models_for = Some(prov_edit.clone());
                                 }
-                                s.settings_ui.manage_models_for = Some(prov_edit.clone());
-                            }
-                            &mut s.settings_ui.custom_model_id_edit
-                        })
-                        .build(k, t),
+                                &mut s.settings_ui.custom_model_id_edit
+                            })
+                            .build(k, t),
+                    ),
                 )
                 .child(
                     secondary_button("Add model")
@@ -490,7 +535,7 @@ pub fn push_overlay(
         row()
             .w_full()
             .justify_end()
-            .child(ghost_button("Done").on_press(close_dialog).build(k)),
+            .child(primary_button("Done").on_press(close_dialog).build(k)),
     );
 
     Dialog::new(

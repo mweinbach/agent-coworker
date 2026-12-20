@@ -874,9 +874,11 @@ fn cached_agy_version(path: &Path) -> Option<String> {
         return version.clone();
     }
     let version = probe_agy_version(path);
-    cache
-        .lock()
-        .insert(path.to_owned(), (mtime, version.clone()));
+    if version.is_some() {
+        cache
+            .lock()
+            .insert(path.to_owned(), (mtime, version.clone()));
+    }
     version
 }
 

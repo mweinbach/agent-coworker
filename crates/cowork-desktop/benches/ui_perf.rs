@@ -529,6 +529,7 @@ fn build_provider_catalog() -> (Vec<ProviderSummary>, Vec<ProviderStatusSummary>
                 enabled: true,
                 custom: false,
                 supports_reasoning: reasoning,
+                built_in_reasoning: false,
                 reasoning_efforts: if reasoning {
                     vec!["low".to_string(), "medium".to_string(), "high".to_string()]
                 } else {

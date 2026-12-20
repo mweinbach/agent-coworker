@@ -133,6 +133,7 @@ fn build_populated_thread_state(dark: bool) -> AppState {
             enabled: true,
             custom: false,
             supports_reasoning: true,
+            built_in_reasoning: false,
             reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
             default_reasoning_effort: None,
             compaction: Default::default(),

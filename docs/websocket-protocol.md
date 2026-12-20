@@ -1108,7 +1108,7 @@ The remainder of this document describes the JSON-RPC method and notification pa
 Changes in `7.51`:
 
 - `cowork/workspace/office/open` and `cowork/workspace/office/save` add versioned DOCX and PPTX editing and non-overwriting Save As.
-- `antigravity-acp` follows the latest release from the official update manifest (no repo-pinned release version), restricting official downloads to HTTPS on Google's release hosts and SHA-512 verifying archives before extraction. `cowork/provider/catalog/read` with `refresh: true` (or an expired 24-hour cache) also queries the installed `agy` runtime over ACP for its current models, reasoning levels, and image-input capability.
+- `antigravity-acp` follows the latest release from the official update manifest (no repo-pinned release version), restricting official downloads to HTTPS on Google's release hosts and SHA-512 verifying archives before extraction. `cowork/provider/catalog/read` with `refresh: true` (or an expired 24-hour cache) also queries the installed `agy` runtime over ACP for its current models, reasoning levels, and image-input capability, and accepts an optional `provider` ID to limit live discovery and native-login probes to that single provider (returning cached or static entries for others).
 
 Changes in `7.50`:
 

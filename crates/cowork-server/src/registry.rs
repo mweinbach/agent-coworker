@@ -5060,6 +5060,8 @@ impl ServerRuntimeState {
 
         let provider_label = provider_entry
             .and_then(|e| e["name"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or(provider_str);
 
         if let Some(entry) = provider_entry
@@ -5072,10 +5074,16 @@ impl ServerRuntimeState {
                 repair_action: None,
             });
         } else {
+            let detail = provider_entry
+                .and_then(|e| e["message"].as_str())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{provider_label} is unavailable."));
             checks.push(CreationReadinessCheck {
                 id: "provider_connected".to_owned(),
                 status: "blocked".to_owned(),
-                message: format!("Provider {provider_str} is unavailable."),
+                message: detail,
                 repair_action: Some(CreationRepairAction::OpenProviderSettings {
                     provider: provider_str.to_owned(),
                 }),

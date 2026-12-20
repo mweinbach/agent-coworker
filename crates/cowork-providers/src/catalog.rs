@@ -554,6 +554,21 @@ fn static_reasoning_for_supported(
     })
 }
 
+fn stamp_google_built_in_reasoning(
+    runtime_options: &mut Option<Map<String, Value>>,
+    model_id: &str,
+    reasoning: &Option<ProviderCatalogReasoning>,
+) {
+    if reasoning.is_none()
+        && cowork_config::models_dev::model_capabilities(ProviderName::Google, model_id)
+            .is_some_and(|c| c.supports_reasoning)
+    {
+        runtime_options
+            .get_or_insert_with(Map::new)
+            .insert("reasoningSupported".to_string(), Value::Bool(true));
+    }
+}
+
 fn static_catalog_entry(
     provider: ProviderName,
     all: &[SupportedModel],
@@ -581,6 +596,7 @@ fn static_catalog_entry(
             let reasoning = if provider == ProviderName::Google {
                 let resolved = resolve_google_model_reasoning(paths, google_base_url, &m.id, None);
                 apply_google_reasoning_metadata(&mut runtime_options, &resolved, None);
+                stamp_google_built_in_reasoning(&mut runtime_options, &m.id, &resolved.reasoning);
                 resolved.reasoning
             } else {
                 static_reasoning_for_supported(m, paths, google_base_url)
@@ -1315,6 +1331,11 @@ fn catalog_entry_from_discovery(
                 api_hint.as_ref(),
             );
             apply_google_reasoning_metadata(&mut runtime_options, &resolved, api_hint.as_ref());
+            stamp_google_built_in_reasoning(
+                &mut runtime_options,
+                &resolved_id,
+                &resolved.reasoning,
+            );
             resolved.reasoning
         } else {
             dm.reasoning
@@ -1383,6 +1404,19 @@ fn catalog_entry_from_discovery(
                 (&b.id, &b.display_name, b.description.as_deref()),
                 &supported_by_id,
             )
+        });
+    } else if !matches!(
+        provider,
+        ProviderName::Bedrock | ProviderName::CodexCli | ProviderName::AntigravityAcp
+    ) {
+        let default_id = discovered_default.as_deref().or(static_default.as_deref());
+        models.sort_by(|a, b| {
+            let a_is_default = default_id == Some(a.id.as_str());
+            let b_is_default = default_id == Some(b.id.as_str());
+            (!a_is_default)
+                .cmp(&!b_is_default)
+                .then_with(|| locale_compare_ids(&a.display_name, &b.display_name))
+                .then_with(|| locale_compare_ids(&a.id, &b.id))
         });
     }
 
@@ -1490,6 +1524,7 @@ fn merge_custom_models_and_preferences(
             {
                 let resolved = resolve_google_model_reasoning(paths, google_base_url, &cm.id, None);
                 apply_google_reasoning_metadata(&mut runtime_options, &resolved, None);
+                stamp_google_built_in_reasoning(&mut runtime_options, &cm.id, &resolved.reasoning);
                 resolved.reasoning
             } else {
                 None
@@ -1634,8 +1669,12 @@ async fn client_logins(
     store: &ConnectionStore,
     workspace_roots: &[PathBuf],
     refresh: bool,
+    only_provider: Option<ProviderName>,
 ) -> HashMap<ProviderName, crate::native_login::Client> {
     let check = |provider| async move {
+        if only_provider.is_some_and(|target| target != provider) {
+            return None;
+        }
         if resolve_provider_api_key(provider, Some(store), &opts.env).is_some() {
             return None;
         }
@@ -1673,13 +1712,28 @@ pub async fn build_provider_catalog_for_workspaces(
     opts: &CatalogBuildOptions,
     workspace_roots: &[PathBuf],
 ) -> ProviderCatalogPayload {
+    build_provider_catalog_for_workspaces_scoped(opts, workspace_roots, None).await
+}
+
+pub async fn build_provider_catalog_for_workspaces_scoped(
+    opts: &CatalogBuildOptions,
+    workspace_roots: &[PathBuf],
+    only_provider: Option<ProviderName>,
+) -> ProviderCatalogPayload {
     let built_in_dir = opts.built_in_dir.as_path();
     let paths: AiCoworkerPaths = get_ai_coworker_paths(Some(&opts.homedir), &opts.env);
     let store = read_connection_store(&paths)
         .await
         .unwrap_or_else(|_| ConnectionStore::empty());
     let (logins, custom_store, prefs_store) = tokio::join!(
-        client_logins(opts, &paths, &store, workspace_roots, opts.refresh),
+        client_logins(
+            opts,
+            &paths,
+            &store,
+            workspace_roots,
+            opts.refresh,
+            only_provider
+        ),
         async {
             read_custom_model_store(&paths)
                 .await
@@ -1711,7 +1765,118 @@ pub async fn build_provider_catalog_for_workspaces(
 
     let provider_results = join_all(ProviderName::ALL.into_iter().map(|provider| async move {
         let builtin_models = load_builtin_models_for(built_in_dir, provider);
-        let (raw_entry, is_connected) = match provider {
+        let (raw_entry, is_connected) = if only_provider.is_some_and(|target| target != provider) {
+            let has_saved = store.services.get(&provider).is_some_and(|e| {
+                matches!(e.mode, ConnectionMode::ApiKey | ConnectionMode::Oauth)
+            });
+            match provider {
+                ProviderName::Lmstudio => {
+                    let lm_opts = lmstudio_catalog_endpoint(opts, store);
+                    let cached =
+                        read_model_discovery_cache(paths, provider, Some(&lm_opts.cache_scope()))
+                            .await;
+                    let entry = match cached {
+                        Some(c) => catalog_entry_from_discovery(
+                            &builtin_models,
+                            provider,
+                            &cache_to_discovery(&c),
+                            None,
+                            None,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                        None => static_catalog_entry(
+                            provider,
+                            &builtin_models,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                    };
+                    let is_conn = lm_opts.api_key.is_some() || !entry.models.is_empty();
+                    (entry, is_conn)
+                }
+                ProviderName::Bedrock => (
+                    static_catalog_entry(provider, &builtin_models, Some(paths), google_base_url),
+                    has_saved,
+                ),
+                ProviderName::CodexCli => {
+                    let cached = read_model_discovery_cache(paths, provider, None).await;
+                    let entry = match cached {
+                        Some(c) => catalog_entry_from_discovery(
+                            &builtin_models,
+                            provider,
+                            &cache_to_discovery(&c),
+                            None,
+                            None,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                        None => static_catalog_entry(
+                            provider,
+                            &builtin_models,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                    };
+                    let is_conn = paths.codex_auth_dir.join("auth.json").is_file()
+                        || has_saved
+                        || crate::native_login::cached(provider, &paths.root_dir, &opts.env);
+                    (entry, is_conn)
+                }
+                ProviderName::AntigravityAcp => {
+                    let api_key = resolve_provider_api_key(provider, Some(store), &opts.env);
+                    let adc = api_key.is_none() && antigravity_adc_requested(&opts.env);
+                    let cached = read_model_discovery_cache(paths, provider, None).await;
+                    let entry = match cached {
+                        Some(c) => catalog_entry_from_discovery(
+                            &builtin_models,
+                            provider,
+                            &cache_to_discovery(&c),
+                            None,
+                            None,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                        None => static_catalog_entry(
+                            provider,
+                            &builtin_models,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                    };
+                    let is_conn = api_key.is_some()
+                        || adc
+                        || has_saved
+                        || crate::native_login::cached(provider, &paths.root_dir, &opts.env);
+                    (entry, is_conn)
+                }
+                _ => {
+                    let cached = read_model_discovery_cache(paths, provider, None).await;
+                    let entry = match cached {
+                        Some(c) => catalog_entry_from_discovery(
+                            &builtin_models,
+                            provider,
+                            &cache_to_discovery(&c),
+                            None,
+                            None,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                        None => static_catalog_entry(
+                            provider,
+                            &builtin_models,
+                            Some(paths),
+                            google_base_url,
+                        ),
+                    };
+                    let is_conn = has_configured_credentials(provider, store, &opts.env)
+                        || (provider == ProviderName::ClaudeSdk
+                            && crate::native_login::cached(provider, &paths.root_dir, &opts.env));
+                    (entry, is_conn)
+                }
+            }
+        } else {
+            match provider {
             ProviderName::Lmstudio => {
                 let lm_opts = lmstudio_catalog_endpoint(opts, store);
                 let scope = lm_opts.cache_scope();
@@ -2506,6 +2671,7 @@ pub async fn build_provider_catalog_for_workspaces(
                 };
                 (entry, has_creds)
             }
+        }
         };
 
         let finalized = merge_custom_models_and_preferences(
@@ -2787,7 +2953,7 @@ pub async fn build_provider_statuses_for_workspaces(
     let store = read_connection_store(&paths)
         .await
         .unwrap_or_else(|_| ConnectionStore::empty());
-    let logins = client_logins(opts, &paths, &store, workspace_roots, true).await;
+    let logins = client_logins(opts, &paths, &store, workspace_roots, true, None).await;
     let checked_at = Utc::now().to_rfc3339();
     let client = build_http_client().expect("rustls HTTP client");
     let timeout = Duration::from_millis(

@@ -7,7 +7,12 @@
 //! 4. `defaults`    — Default provider, default model, MCP servers, and backups toggles
 //! 5. `firstThread` — Starter prompts or blank thread launch
 
-use rune::{El, Icon, ScrollSpec, TextEdit, TextStyle, col, el, icon, row, spacer, text};
+use std::collections::HashMap;
+
+use rune::{
+    Align, El, Icon, ScrollSpec, Side, TextEdit, TextStyle, Transition, col, el, icon, row, spacer,
+    text,
+};
 use rune_kit::{ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Select, TextInput};
 use serde_json::{Value, json};
 
@@ -19,38 +24,34 @@ use crate::state::{
 };
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
-    FilledField, FilledInput, SettingRow, TileCard, Tone, content_card, filled_select,
-    ghost_button, hairline, primary_button, quiet_button, secondary_button, setting_group,
-    settings_switch, status_badge,
+    FilledField, FilledInput, MenuRow, SelectTrigger, SettingRow, TileCard, Tone, content_card,
+    filled_select, ghost_button, hairline, menu_card, primary_button, quiet_button,
+    secondary_button, setting_group, settings_switch, status_badge,
 };
 use crate::views::settings::icons as settings_icons;
+use crate::views::settings::manage_models_dialog;
 use crate::views::settings::primitives::{EntityIconSize, entity_icon};
 use crate::views::settings::providers::{
-    client_sign_in_row, fallback_providers, is_provider_connected, provider_notice,
-    resolved_auth_methods,
+    client_sign_in_row, fallback_providers, is_provider_connected, open_manage_models,
+    provider_notice, resolved_auth_methods,
 };
 use crate::views::settings::providers_utils::{
-    provider_priority_rank, sort_and_filter_providers, uses_client_login,
+    compare_models_for_display, model_display_name, sort_and_filter_providers, uses_client_login,
 };
 
 use super::icons;
 
 const ONBOARDING_STEP_COUNT: usize = 5;
+const ONBOARDING_CARD_HEIGHT: f32 = 648.0;
+const ONBOARDING_SELECT_WIDTH: f32 = 196.0;
 
-const STARTER_PROMPTS: &[(&str, &str)] = &[
-    (
-        "Summarize this repo",
-        "Give me a high-level summary of this repository — what it does, the key technologies, and how it's structured.",
-    ),
-    (
-        "Find setup risks",
-        "Look through the repo for any setup issues, missing configs, or common gotchas a new contributor might hit.",
-    ),
-    (
-        "Plan first tasks",
-        "Based on the current state of this repo, suggest 3-5 actionable first tasks I could work on.",
-    ),
-];
+fn set_onboarding_step(s: &mut AppState, step: usize) {
+    s.shell_ui.onboarding_step = step;
+    s.shell_ui.onboarding_open_select = None;
+    s.shell_ui.onboarding_confirm_discard = false;
+    s.shell_ui.onboarding_expanded_provider = None;
+    s.shell_ui.onboarding_provider_order.clear();
+}
 
 /// True when the guided onboarding modal should be displayed over the main workspace shell.
 pub(crate) fn is_onboarding_visible(s: &AppState) -> bool {
@@ -156,6 +157,7 @@ pub(crate) fn request_dismiss_onboarding(s: &mut AppState) {
     let has_ws = active_ws.is_some();
     let has_provider = connected_provider_count(s, &providers, active_ws) > 0;
     s.shell_ui.onboarding_open_select = None;
+    s.shell_ui.onboarding_provider_order.clear();
     if !has_ws || !has_provider {
         s.shell_ui.onboarding_confirm_discard = true;
     } else {
@@ -255,32 +257,54 @@ pub(crate) fn push_onboarding_overlays(
     };
 
     let motion = s.motion_tokens();
-    let card = col()
+    let has_open_select = s.shell_ui.onboarding_open_select.is_some();
+    let mut card = col()
         .key("desktop-onboarding-card")
         .role("dialog")
         .label("Welcome to Cowork")
         .w_full()
         .max_w(520.0)
+        .h(ONBOARDING_CARD_HEIGHT)
+        .shrink()
         .padding(layout::SPACE_XL)
         .gap(20.0)
         .radius(layout::RADIUS_XL)
         .continuous_corners()
         .fill(t.popover_bg)
-        .token_motion(k.motion.overlay)
         .child(top_bar)
         .child(
-            // Keep the step dots and footer buttons visible on short windows; only the body
-            // scrolls once the card runs out of height (840x560 minimum, or zoomed in).
-            el().w_full()
-                .shrink()
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_edge_fade(12.0)
-                .child(step_body.transition(rune::Transition::none())),
+            // Keep the card height and footer buttons steady across steps and visible on short
+            // windows; only the body scrolls if the window shrinks below `ONBOARDING_CARD_HEIGHT`.
+            k.scroll_bar(
+                col()
+                    .key("onboarding-step-host")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .scroll_edge_fade(12.0)
+                    .instant_changes()
+                    .child(
+                        step_body
+                            .key(format!("onboarding-step-body-{step_idx}"))
+                            .transition(Transition::none()),
+                    ),
+            ),
         )
-        .child(footer);
+        .child(
+            footer
+                .key(format!("onboarding-step-footer-{step_idx}"))
+                .instant_changes()
+                .transition(Transition::none()),
+        );
+    if has_open_select {
+        card = card.on_press(|s: &mut AppState| {
+            s.shell_ui.onboarding_open_select = None;
+        });
+    }
 
     let elevated_card = k.elevate(card, &k.elevation.overlay);
 
@@ -302,20 +326,23 @@ pub(crate) fn push_onboarding_overlays(
             .padding(24.0)
             .transition(motion.dialog_layer_transition())
             .motion_intent(motion.overshoot_intent())
-            .child(elevated_card.modal(false, |_: &mut AppState| {})),
+            .child(elevated_card.modal(false, |s: &mut AppState| {
+                s.shell_ui.onboarding_open_select = None;
+            })),
     );
 
     layer.extend(select_overlays);
+
+    if s.settings_ui.manage_models_provider_id.is_some() {
+        let candidates = onboarding_workspaces(s);
+        let active_ws_id = active_onboarding_workspace(s, &candidates).map(|w| w.id.as_str());
+        let catalog = catalog_or_fallback(s);
+        manage_models_dialog::push_overlay(s, active_ws_id, &catalog, k, t, layer);
+    }
 }
 
 fn build_top_bar(s: &AppState, step_idx: usize, k: &Kit, t: &ThemeTokens) -> El {
-    let step_labels = [
-        "Welcome",
-        "Workspace",
-        "Provider",
-        "Defaults",
-        "First thread",
-    ];
+    let step_labels = ["Welcome", "Workspace", "Provider", "Defaults", "First chat"];
 
     let dots = row()
         .key("onboarding-step-indicators")
@@ -345,9 +372,7 @@ fn build_top_bar(s: &AppState, step_idx: usize, k: &Kit, t: &ThemeTokens) -> El 
 
             if reachable && !active {
                 dot.on_press(move |s: &mut AppState| {
-                    s.shell_ui.onboarding_step = i;
-                    s.shell_ui.onboarding_open_select = None;
-                    s.shell_ui.onboarding_confirm_discard = false;
+                    set_onboarding_step(s, i);
                 })
             } else {
                 dot
@@ -426,12 +451,11 @@ fn step_footer(leading: El, primary: El) -> El {
 fn back_button(to: usize, k: &Kit) -> El {
     quiet_button("Back")
         .on_press(move |s: &mut AppState| {
-            s.shell_ui.onboarding_step = to;
-            s.shell_ui.onboarding_open_select = None;
-            s.shell_ui.onboarding_confirm_discard = false;
+            set_onboarding_step(s, to);
         })
         .build(k)
         .key("onboarding-back")
+        .transition(Transition::none())
 }
 
 fn tinted_icon_badge(glyph: &'static Icon, size: f32, icon_px: f32, t: &ThemeTokens) -> El {
@@ -515,17 +539,18 @@ fn build_welcome_step(k: &Kit, t: &ThemeTokens) -> (El, El) {
                 request_dismiss_onboarding(s);
             })
             .build(k)
-            .key("onboarding-not-now"),
+            .key("onboarding-not-now")
+            .transition(Transition::none()),
         primary_button("Get started")
             .on_press(|s: &mut AppState| {
-                s.shell_ui.onboarding_step = 1;
-                s.shell_ui.onboarding_confirm_discard = false;
+                set_onboarding_step(s, 1);
                 s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
                     "step-1".to_owned(),
                 )));
             })
             .build(k)
-            .key("onboarding-get-started"),
+            .key("onboarding-get-started")
+            .transition(Transition::none()),
     );
 
     (body, footer)
@@ -757,9 +782,7 @@ fn build_workspace_step(
         primary_button("Continue")
             .disabled(!can_continue)
             .on_press(move |s: &mut AppState| {
-                s.shell_ui.onboarding_step = 2;
-                s.shell_ui.onboarding_open_select = None;
-                s.shell_ui.onboarding_confirm_discard = false;
+                set_onboarding_step(s, 2);
                 s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
                     "step-2".to_owned(),
                 )));
@@ -770,7 +793,8 @@ fn build_workspace_step(
                 }
             })
             .build(k)
-            .key("onboarding-continue"),
+            .key("onboarding-continue")
+            .transition(Transition::none()),
     );
 
     (body, footer)
@@ -807,19 +831,36 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
     let active_ws_id = active_ws.map(|w| w.id.as_str());
     let providers = catalog_or_fallback(s);
     let statuses = provider_statuses(s, active_ws);
-    // Keep row ordering stable while a card is expanded so saving or background refreshes
-    // do not jump the active card out from under the user.
-    let sorted: Vec<&ProviderSummary> = if s.shell_ui.onboarding_expanded_provider.is_some() {
-        let mut stable: Vec<&ProviderSummary> = providers.iter().collect();
-        stable.sort_by(|a, b| {
-            provider_priority_rank(&a.id)
-                .cmp(&provider_priority_rank(&b.id))
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        stable
+    // Keep the previously rendered row order frozen while a card is expanded so saving or
+    // background refreshes never jump the active card out from under the user.
+    let default_sorted = sort_and_filter_providers(&providers, statuses, "");
+    let sorted: Vec<&ProviderSummary> = if s.shell_ui.onboarding_expanded_provider.is_some()
+        && !s.shell_ui.onboarding_provider_order.is_empty()
+    {
+        let mut by_id: HashMap<&str, &ProviderSummary> = default_sorted
+            .iter()
+            .copied()
+            .map(|p| (p.id.as_str(), p))
+            .collect();
+        let mut ordered = Vec::with_capacity(default_sorted.len());
+        for id in &s.shell_ui.onboarding_provider_order {
+            if let Some(p) = by_id.remove(id.as_str()) {
+                ordered.push(p);
+            }
+        }
+        if !by_id.is_empty() {
+            for p in default_sorted {
+                if by_id.contains_key(p.id.as_str()) {
+                    ordered.push(p);
+                }
+            }
+        }
+        ordered
     } else {
-        sort_and_filter_providers(&providers, statuses, "")
+        default_sorted
     };
+    let current_order: Vec<String> = sorted.iter().map(|p| p.id.clone()).collect();
+    let motion = s.motion_tokens();
     let connected_count = connected_provider_count(s, &providers, active_ws);
     let refreshing = active_ws_id.is_some_and(|id| s.is_provider_catalog_refreshing(id));
     let any_saving = active_ws_id.is_some_and(|id| {
@@ -837,11 +878,18 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
     } else {
         ("None connected".to_owned(), Tone::Neutral)
     };
-    let count_badge =
-        el().key("onboarding-provider-badge")
-            .child(status_badge(k, t, count_label, count_tone));
+    let count_badge = el()
+        .key("onboarding-provider-badge")
+        .transition(Transition::none())
+        .child(status_badge(k, t, count_label, count_tone));
 
-    let mut list_col = col().w_full().gap(layout::SPACE_SM).pr(2.0).pb(2.0);
+    let mut list_col = col()
+        .key("onboarding-provider-list")
+        .w_full()
+        .gap(layout::SPACE_SM)
+        .pr(2.0)
+        .pb(2.0)
+        .growth(motion.fold_growth_spec());
     if let Some(notice) = active_ws_id.and_then(|id| provider_notice(s, id, k, t)) {
         list_col = list_col.child(notice);
     }
@@ -869,6 +917,8 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
             } else {
                 ("Offline", Tone::Warning)
             }
+        } else if prov.catalog_state() == Some("unreachable") {
+            ("Unreachable", Tone::Warning)
         } else if uses_client_login(status) {
             ("Signed in", Tone::Success)
         } else if connected {
@@ -906,56 +956,69 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
                     )
                     .child(status_badge(k, t, badge_label, badge_tone))
                     .child(
-                        icon(
-                            if expanded {
-                                k.glyph.chevron_up
-                            } else {
-                                k.glyph.chevron_down
-                            },
+                        crate::views::disclosure_chevron(
+                            &settings_icons::CHEVRON_RIGHT,
+                            expanded,
                             layout::ICON_SM,
+                            k.motion.disclosure,
                         )
                         .color(t.text_muted)
                         .a11y_hidden(),
                     ),
             )
-            .on_press(move |s: &mut AppState| {
-                let already =
-                    s.shell_ui.onboarding_expanded_provider.as_deref() == Some(pid_toggle.as_str());
-                if already {
-                    s.shell_ui.onboarding_expanded_provider = None;
-                } else {
-                    s.shell_ui.onboarding_expanded_provider = Some(pid_toggle.clone());
+            .on_press({
+                let order_snapshot = current_order.clone();
+                move |s: &mut AppState| {
+                    let already = s.shell_ui.onboarding_expanded_provider.as_deref()
+                        == Some(pid_toggle.as_str());
+                    if already {
+                        s.shell_ui.onboarding_expanded_provider = None;
+                        s.shell_ui.onboarding_provider_order.clear();
+                    } else {
+                        if s.shell_ui.onboarding_provider_order.is_empty() {
+                            s.shell_ui.onboarding_provider_order = order_snapshot.clone();
+                        }
+                        s.shell_ui.onboarding_expanded_provider = Some(pid_toggle.clone());
+                    }
+                    s.shell_ui.onboarding_api_key_edit = TextEdit::new("");
+                    s.shell_ui.onboarding_api_key_revealed = false;
+                    s.shell_ui.onboarding_oauth_code_edit = TextEdit::new("");
                 }
-                s.shell_ui.onboarding_api_key_edit = TextEdit::new("");
-                s.shell_ui.onboarding_api_key_revealed = false;
-                s.shell_ui.onboarding_oauth_code_edit = TextEdit::new("");
             });
 
         // Open/closed reads from the chevron and the revealed controls; no accent outline.
         let mut prov_card = col().w_full().child(trigger);
 
         if expanded {
-            prov_card = prov_card.child(build_expanded_provider_controls(
-                s,
-                prov,
-                display_name,
-                status,
-                active_ws,
-                active_ws_id,
-                k,
-                t,
-            ));
+            prov_card = prov_card.child(
+                build_expanded_provider_controls(
+                    s,
+                    prov,
+                    display_name,
+                    status,
+                    active_ws,
+                    active_ws_id,
+                    k,
+                    t,
+                )
+                .key(format!("ob-prov-body-{}", prov.id))
+                .transition(motion.fold_body_transition()),
+            );
         }
 
-        list_col =
-            list_col.child(content_card(t, prov_card).key(format!("ob-prov-card-{}", prov.id)));
+        list_col = list_col.child(
+            content_card(t, prov_card)
+                .key(format!("ob-prov-card-{}", prov.id))
+                .fold_glide(motion.fold_spring())
+                .fold_feather(14.0),
+        );
     }
 
     let scroll_list = k.scroll_bar(
         col()
             .key("onboarding-provider-scroll")
             .w_full()
-            .max_h(312.0)
+            .max_h(416.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
@@ -986,15 +1049,14 @@ fn build_provider_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
             .disabled(!can_continue)
             .on_press(|s: &mut AppState| {
                 sync_connected_workspace_defaults(s);
-                s.shell_ui.onboarding_step = 3;
-                s.shell_ui.onboarding_open_select = None;
-                s.shell_ui.onboarding_confirm_discard = false;
+                set_onboarding_step(s, 3);
                 s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
                     "step-3".to_owned(),
                 )));
             })
             .build(k)
-            .key("onboarding-continue"),
+            .key("onboarding-continue")
+            .transition(Transition::none()),
     );
 
     (body, footer)
@@ -1150,7 +1212,8 @@ fn build_expanded_provider_controls(
 
         let input = el()
             .key("onboarding-provider-api-key")
-            .w(316.0)
+            .grow(1.0)
+            .min_w(180.0)
             .shrink()
             .child(
                 FilledInput::new(
@@ -1216,7 +1279,8 @@ fn build_expanded_provider_controls(
                     .child(input)
                     .child(reveal_btn)
                     .child(
-                        secondary_button(if saving { "Saving…" } else { "Save" })
+                        primary_button(if saving { "Saving…" } else { "Save key" })
+                            .icon(&settings_icons::KEY)
                             .disabled(!connected || key_empty || saving)
                             .on_press(move |s: &mut AppState| {
                                 if s.is_provider_api_key_saving(&ws_save, &prov_save)
@@ -1401,17 +1465,7 @@ fn build_defaults_step(
         })
         .unwrap_or_else(|| "Anthropic".to_owned());
 
-    let prov_labels: Vec<String> = selectable_providers
-        .iter()
-        .map(|p| {
-            if p.name.trim().is_empty() {
-                p.id.clone()
-            } else {
-                p.name.clone()
-            }
-        })
-        .collect();
-    let prov_label_refs: Vec<&str> = prov_labels.iter().map(String::as_str).collect();
+    let motion = s.motion_tokens();
     let prov_pairs: Vec<(String, String, Option<String>)> = selectable_providers
         .iter()
         .map(|p| {
@@ -1420,11 +1474,12 @@ fn build_defaults_step(
             } else {
                 p.name.clone()
             };
-            let first_m = p
-                .models
+            let mut models_sorted: Vec<_> = p.models.iter().collect();
+            models_sorted.sort_by(|a, b| compare_models_for_display(a, b));
+            let first_m = models_sorted
                 .iter()
                 .find(|m| m.enabled)
-                .or_else(|| p.models.first())
+                .or_else(|| models_sorted.first())
                 .map(|m| m.id.clone());
             (lbl, p.id.clone(), first_m)
         })
@@ -1433,78 +1488,126 @@ fn build_defaults_step(
     let prov_open =
         s.shell_ui.onboarding_open_select.as_deref() == Some("onboarding-default-provider");
     let ws_for_prov = active_ws.map(|w| w.id.clone());
-    let prov_select = filled_select(
-        s,
-        Select::new("onboarding-default-provider", &prov_label_refs)
-            .label("Default provider")
-            .width(196.0)
-            .current(Some(effective_prov_name.as_str()))
-            .disabled(ws_for_prov.is_none() || prov_label_refs.is_empty())
-            .open(prov_open)
-            .on_toggle(|s: &mut AppState| {
-                let open = s.shell_ui.onboarding_open_select.as_deref()
-                    == Some("onboarding-default-provider");
-                s.shell_ui.onboarding_open_select = if open {
-                    None
-                } else {
-                    Some("onboarding-default-provider".to_owned())
-                };
-            })
-            .on_close(|s: &mut AppState| {
-                if s.shell_ui.onboarding_open_select.as_deref()
-                    == Some("onboarding-default-provider")
-                {
-                    s.shell_ui.onboarding_open_select = None;
-                }
-            })
-            .on_choose(move |s: &mut AppState, chosen, _tx| {
-                s.shell_ui.onboarding_open_select = None;
-                let Some(ws_id) = &ws_for_prov else {
-                    return;
-                };
-                if let Some((_, pid, first_m)) = prov_pairs.iter().find(|(lbl, _, _)| lbl == chosen)
-                {
-                    let next_model = s
-                        .default_model_by_provider
-                        .get(pid)
-                        .cloned()
-                        .filter(|m| !m.trim().is_empty())
-                        .or_else(|| first_m.clone())
-                        .unwrap_or_default();
-                    let mut patch = serde_json::Map::new();
-                    patch.insert("defaultProvider".to_owned(), Value::String(pid.clone()));
-                    if !next_model.is_empty() {
-                        patch.insert("defaultModel".to_owned(), Value::String(next_model.clone()));
+    let mut prov_select = SelectTrigger::new(Some(effective_prov_name.as_str()))
+        .label("Default provider")
+        .width(ONBOARDING_SELECT_WIDTH)
+        .disabled(ws_for_prov.is_none() || prov_pairs.is_empty())
+        .open(prov_open)
+        .on_click(|s: &mut AppState| {
+            let open =
+                s.shell_ui.onboarding_open_select.as_deref() == Some("onboarding-default-provider");
+            s.shell_ui.onboarding_open_select = if open {
+                None
+            } else {
+                Some("onboarding-default-provider".to_owned())
+            };
+        })
+        .build(k, t)
+        .key("onboarding-default-provider");
+    if prov_open {
+        prov_select = prov_select.outline(
+            layout::FOCUS_RING_WIDTH,
+            -layout::FOCUS_RING_WIDTH,
+            t.focus_ring,
+        );
+        let rows: Vec<El> = prov_pairs
+            .iter()
+            .map(|(lbl, pid, first_m)| {
+                let ws_pick = ws_for_prov.clone();
+                let pid_pick = pid.clone();
+                let first_pick = first_m.clone();
+                let is_selected = pid == &effective_prov_id;
+                MenuRow::new(lbl.clone())
+                    .selected(is_selected)
+                    .on_click(move |s: &mut AppState| {
+                        s.shell_ui.onboarding_open_select = None;
+                        let Some(ws_id) = &ws_pick else {
+                            return;
+                        };
+                        let next_model = s
+                            .default_model_by_provider
+                            .get(&pid_pick)
+                            .cloned()
+                            .filter(|m| !m.trim().is_empty())
+                            .or_else(|| first_pick.clone())
+                            .unwrap_or_default();
+                        let mut patch = serde_json::Map::new();
                         patch.insert(
-                            "defaultPreferredChildModel".to_owned(),
-                            Value::String(next_model.clone()),
+                            "defaultProvider".to_owned(),
+                            Value::String(pid_pick.clone()),
                         );
-                        patch.insert(
-                            "defaultPreferredChildModelRef".to_owned(),
-                            Value::String(format!("{pid}:{next_model}")),
-                        );
-                    }
-                    s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                        workspace_id: ws_id.clone(),
-                        defaults: Value::Object(patch),
-                    }));
-                }
-            }),
-        k,
-        t,
-        select_overlays,
-    );
+                        if !next_model.is_empty() {
+                            patch.insert(
+                                "defaultModel".to_owned(),
+                                Value::String(next_model.clone()),
+                            );
+                            patch.insert(
+                                "defaultPreferredChildModel".to_owned(),
+                                Value::String(next_model.clone()),
+                            );
+                            patch.insert(
+                                "defaultPreferredChildModelRef".to_owned(),
+                                Value::String(format!("{pid_pick}:{next_model}")),
+                            );
+                        }
+                        s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                            workspace_id: ws_id.clone(),
+                            defaults: Value::Object(patch),
+                        }));
+                    })
+                    .build(k, t)
+                    .key(format!("onboarding-provider-opt-{pid}"))
+            })
+            .collect();
+        let menu_content = if rows.len() > 8 {
+            vec![
+                k.scroll_bar(
+                    col()
+                        .w_full()
+                        .max_h(260.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .children(rows),
+                ),
+            ]
+        } else {
+            rows
+        };
+        select_overlays.push(
+            menu_card(k, t, menu_content)
+                .key("onboarding-default-provider-menu")
+                .min_w(ONBOARDING_SELECT_WIDTH)
+                .max_w(280.0)
+                .focus_group()
+                .anchored_fit(
+                    "onboarding-default-provider",
+                    Side::Bottom,
+                    Align::Start,
+                    4.0,
+                )
+                .transition(Transition::none()),
+        );
+        motion.polish_pushed_popover(select_overlays, false);
+    }
 
-    let mut model_opts: Vec<String> = effective_provider
+    let total_model_count = effective_provider.map_or(0, |p| p.models.len());
+    let enabled_model_count =
+        effective_provider.map_or(0, |p| p.models.iter().filter(|m| m.enabled).count());
+    let mut model_opts: Vec<(String, String)> = effective_provider
         .map(|p| {
-            let enabled: Vec<String> = p
-                .models
+            let mut sorted_models: Vec<_> = p.models.iter().collect();
+            sorted_models.sort_by(|a, b| compare_models_for_display(a, b));
+            let enabled: Vec<(String, String)> = sorted_models
                 .iter()
                 .filter(|m| m.enabled)
-                .map(|m| m.id.clone())
+                .map(|m| (m.id.clone(), model_display_name(m).to_owned()))
                 .collect();
             if enabled.is_empty() {
-                p.models.iter().map(|m| m.id.clone()).collect()
+                sorted_models
+                    .iter()
+                    .map(|m| (m.id.clone(), model_display_name(m).to_owned()))
+                    .collect()
             } else {
                 enabled
             }
@@ -1515,58 +1618,129 @@ fn build_defaults_step(
         .and_then(|w| w.default_model.clone())
         .filter(|m| !m.trim().is_empty())
         .or_else(|| s.default_model_by_provider.get(&effective_prov_id).cloned())
-        .or_else(|| model_opts.first().cloned())
+        .or_else(|| model_opts.first().map(|(id, _)| id.clone()))
         .unwrap_or_default();
 
-    if !saved_model.is_empty() && !model_opts.iter().any(|m| m == &saved_model) {
-        model_opts.insert(0, saved_model.clone());
+    if !saved_model.is_empty() && !model_opts.iter().any(|(id, _)| id == &saved_model) {
+        let label = effective_provider
+            .and_then(|p| p.models.iter().find(|m| m.id == saved_model))
+            .map(|m| model_display_name(m).to_owned())
+            .unwrap_or_else(|| saved_model.clone());
+        model_opts.insert(0, (saved_model.clone(), label));
     }
-    let model_refs: Vec<&str> = model_opts.iter().map(String::as_str).collect();
+    let saved_model_label = if saved_model.is_empty() {
+        None
+    } else {
+        Some(
+            model_opts
+                .iter()
+                .find(|(id, _)| id == &saved_model)
+                .map(|(_, lbl)| lbl.as_str())
+                .unwrap_or(saved_model.as_str()),
+        )
+    };
     let mod_open = s.shell_ui.onboarding_open_select.as_deref() == Some("onboarding-default-model");
     let ws_for_mod = active_ws.map(|w| w.id.clone());
     let pid_for_mod = effective_prov_id.clone();
 
-    let model_select = filled_select(
-        s,
-        Select::new("onboarding-default-model", &model_refs)
-            .label("Default model")
-            .width(196.0)
-            .current((!saved_model.is_empty()).then_some(saved_model.as_str()))
-            .disabled(ws_for_mod.is_none() || model_refs.is_empty())
-            .open(mod_open)
-            .on_toggle(|s: &mut AppState| {
-                let open = s.shell_ui.onboarding_open_select.as_deref()
-                    == Some("onboarding-default-model");
-                s.shell_ui.onboarding_open_select = if open {
-                    None
-                } else {
-                    Some("onboarding-default-model".to_owned())
-                };
+    let mut model_select = SelectTrigger::new(saved_model_label)
+        .label("Default model")
+        .width(ONBOARDING_SELECT_WIDTH)
+        .disabled(ws_for_mod.is_none() || model_opts.is_empty())
+        .open(mod_open)
+        .on_click(|s: &mut AppState| {
+            let open =
+                s.shell_ui.onboarding_open_select.as_deref() == Some("onboarding-default-model");
+            s.shell_ui.onboarding_open_select = if open {
+                None
+            } else {
+                Some("onboarding-default-model".to_owned())
+            };
+        })
+        .build(k, t)
+        .key("onboarding-default-model");
+    if mod_open {
+        model_select = model_select.outline(
+            layout::FOCUS_RING_WIDTH,
+            -layout::FOCUS_RING_WIDTH,
+            t.focus_ring,
+        );
+        let rows: Vec<El> = model_opts
+            .iter()
+            .map(|(mid, lbl)| {
+                let ws_pick = ws_for_mod.clone();
+                let pid_pick = pid_for_mod.clone();
+                let mid_pick = mid.clone();
+                let is_selected = mid == &saved_model;
+                MenuRow::new(lbl.clone())
+                    .selected(is_selected)
+                    .on_click(move |s: &mut AppState| {
+                        s.shell_ui.onboarding_open_select = None;
+                        let Some(ws_id) = &ws_pick else {
+                            return;
+                        };
+                        s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
+                            workspace_id: ws_id.clone(),
+                            defaults: json!({
+                                "defaultModel": mid_pick,
+                                "defaultPreferredChildModel": mid_pick,
+                                "defaultPreferredChildModelRef": format!("{pid_pick}:{mid_pick}"),
+                            }),
+                        }));
+                    })
+                    .build(k, t)
+                    .key(format!("onboarding-model-opt-{mid}"))
             })
-            .on_close(|s: &mut AppState| {
-                if s.shell_ui.onboarding_open_select.as_deref() == Some("onboarding-default-model")
-                {
+            .collect();
+        let menu_content = if rows.len() > 8 {
+            vec![
+                k.scroll_bar(
+                    col()
+                        .w_full()
+                        .max_h(260.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .children(rows),
+                ),
+            ]
+        } else {
+            rows
+        };
+        select_overlays.push(
+            menu_card(k, t, menu_content)
+                .key("onboarding-default-model-menu")
+                .min_w(ONBOARDING_SELECT_WIDTH)
+                .max_w(280.0)
+                .focus_group()
+                .anchored_fit("onboarding-default-model", Side::Bottom, Align::Start, 4.0)
+                .transition(Transition::none()),
+        );
+        motion.polish_pushed_popover(select_overlays, false);
+    }
+
+    let model_description = if total_model_count > enabled_model_count {
+        format!(
+            "Can be switched per chat in the chat bar. Showing {enabled_model_count} of {total_model_count} enabled models."
+        )
+    } else {
+        "Can be switched per chat in the chat bar.".to_owned()
+    };
+    let model_control = if total_model_count > enabled_model_count && ws_for_mod.is_some() {
+        let pid_manage = effective_prov_id.clone();
+        col().items_end().gap(4.0).child(model_select).child(
+            ghost_button("Manage models")
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
                     s.shell_ui.onboarding_open_select = None;
-                }
-            })
-            .on_choose(move |s: &mut AppState, chosen, _tx| {
-                s.shell_ui.onboarding_open_select = None;
-                let Some(ws_id) = &ws_for_mod else {
-                    return;
-                };
-                s.dispatch(Action::Settings(SettingsAction::UpdateWorkspaceDefaults {
-                    workspace_id: ws_id.clone(),
-                    defaults: json!({
-                        "defaultModel": chosen,
-                        "defaultPreferredChildModel": chosen,
-                        "defaultPreferredChildModelRef": format!("{pid_for_mod}:{chosen}"),
-                    }),
-                }));
-            }),
-        k,
-        t,
-        select_overlays,
-    );
+                    open_manage_models(s, &pid_manage);
+                })
+                .build(k)
+                .key("onboarding-manage-models"),
+        )
+    } else {
+        model_select
+    };
 
     let enable_mcp = active_ws.map(|w| w.default_enable_mcp).unwrap_or(true);
     let enable_backups = active_ws
@@ -1608,8 +1782,8 @@ fn build_defaults_step(
                     .control(prov_select)
                     .build(k, t),
                 SettingRow::new("Default model")
-                    .description("Can be switched per thread in the chat bar.")
-                    .control(model_select)
+                    .description(model_description)
+                    .control(model_control)
                     .build(k, t),
                 SettingRow::new("MCP servers")
                     .description("Allow external tool servers configured for this workspace.")
@@ -1622,7 +1796,8 @@ fn build_defaults_step(
             ],
         )),
     )
-    .key("onboarding-defaults-card");
+    .key("onboarding-defaults-card")
+    .transition(Transition::none());
 
     let body = col()
         .w_full()
@@ -1640,15 +1815,14 @@ fn build_defaults_step(
         primary_button("Continue")
             .on_press(|s: &mut AppState| {
                 sync_connected_workspace_defaults(s);
-                s.shell_ui.onboarding_step = 4;
-                s.shell_ui.onboarding_open_select = None;
-                s.shell_ui.onboarding_confirm_discard = false;
+                set_onboarding_step(s, 4);
                 s.dispatch(Action::Shell(ShellAction::CompleteOnboardingStep(
                     "step-4".to_owned(),
                 )));
             })
             .build(k)
-            .key("onboarding-continue"),
+            .key("onboarding-continue")
+            .transition(Transition::none()),
     );
 
     (body, footer)
@@ -1659,14 +1833,20 @@ fn build_first_thread_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
     let active_ws = active_onboarding_workspace(s, &candidates);
     let active_ws_id = active_ws.map(|w| w.id.clone());
 
+    let root_entries = active_ws
+        .and_then(|ws| s.explorer_entries(&ws.id, "."))
+        .unwrap_or_default();
     let mut prompts_col = col().w_full().gap(layout::SPACE_SM);
-    for (idx, (label, prompt)) in STARTER_PROMPTS.iter().copied().enumerate() {
-        let prompt_msg = prompt.to_owned();
+    for (idx, starter) in crate::views::chat::model::landing_starter_prompts(&[], root_entries)
+        .take(3)
+        .enumerate()
+    {
+        let prompt_msg = starter.prompt.to_owned();
         let ws_target = active_ws_id.clone();
 
-        let prompt_card = TileCard::new(label)
+        let prompt_card = TileCard::new(starter.label)
             .icon(&icons::MESSAGE)
-            .subtitle(prompt)
+            .subtitle(starter.detail)
             .trailing(
                 icon(&icons::ARROW_RIGHT, layout::ICON_SM)
                     .color(t.text_faint)
@@ -1692,13 +1872,14 @@ fn build_first_thread_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
                 }));
             })
             .build(k, t)
-            .key(format!("onboarding-starter-{idx}"));
+            .key(format!("onboarding-starter-{idx}"))
+            .transition(Transition::none());
 
         prompts_col = prompts_col.child(prompt_card);
     }
 
     let mut body = col().w_full().gap(16.0).child(step_header(
-        "Start your first thread",
+        "Start your first chat",
         "Pick a starter prompt or open a blank chat.",
         None,
         t,
@@ -1719,7 +1900,7 @@ fn build_first_thread_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
 
     let ws_blank = active_ws_id.clone();
     let finish_label = if ws_blank.is_some() {
-        "Start blank thread"
+        "Start blank chat"
     } else {
         "Finish setup"
     };
@@ -1742,7 +1923,8 @@ fn build_first_thread_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
                 }
             })
             .build(k)
-            .key("onboarding-finish-setup"),
+            .key("onboarding-finish-setup")
+            .transition(Transition::none()),
     );
 
     (body, footer)
@@ -2335,5 +2517,178 @@ mod tests {
                 maybe_save_snap(&format!("06_skip_confirm_{suffix}"), &rgba, 2.0);
             }
         }
+    }
+
+    #[test]
+    fn onboarding_preserves_order_steady_height_and_one_click_defaults_menus() {
+        let mut s = AppState::default();
+        let mut ws = WorkspaceRecord::new("ws-rep", "Reports", "/tmp/reports", 1);
+        ws.default_provider = Some("google".into());
+        ws.default_model = Some("gemini-4-neon".into());
+        s.workspaces.push(ws);
+        s.active_workspace_id = Some("ws-rep".into());
+        s.workspace_socket_by_id
+            .insert("ws-rep".into(), crate::ws::WsConnectionState::Connected);
+        s.workspace_runtime_by_id.insert(
+            "ws-rep".into(),
+            WorkspaceRuntime {
+                server_state: ServerLifecycleState::Running {
+                    port: 4100,
+                    ws_url: "ws://127.0.0.1:4100".into(),
+                },
+                provider_statuses: vec![
+                    ProviderStatusSummary {
+                        provider: "google".into(),
+                        connected: true,
+                        healthy: true,
+                        ..Default::default()
+                    },
+                    ProviderStatusSummary {
+                        provider: "opencode-go".into(),
+                        connected: true,
+                        healthy: true,
+                        ..Default::default()
+                    },
+                    ProviderStatusSummary {
+                        provider: "codex-cli".into(),
+                        connected: true,
+                        healthy: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        s.provider_catalog = vec![
+            ProviderSummary {
+                id: "anthropic".into(),
+                name: "Anthropic".into(),
+                configured: false,
+                ..Default::default()
+            },
+            ProviderSummary {
+                id: "together".into(),
+                name: "Together AI".into(),
+                configured: false,
+                ..Default::default()
+            },
+            ProviderSummary {
+                id: "google".into(),
+                name: "Google".into(),
+                configured: true,
+                models: vec![
+                    ProviderModelSummary {
+                        id: "gemini-4-neon".into(),
+                        name: "Gemini 4 Neon".into(),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    ProviderModelSummary {
+                        id: "gemini-2.5-pro".into(),
+                        name: "Gemini 2.5 Pro".into(),
+                        enabled: false,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            ProviderSummary {
+                id: "opencode-go".into(),
+                name: "OpenCode Go".into(),
+                configured: true,
+                ..Default::default()
+            },
+            ProviderSummary {
+                id: "codex-cli".into(),
+                name: "Codex".into(),
+                configured: true,
+                ..Default::default()
+            },
+        ];
+        s.shell_ui.onboarding_step = 2;
+
+        let mut rt = Runtime::new(s, test_shell_root, SNAP_VIEWPORT, Env::new(false, 1.0));
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let y_of = |rt: &Runtime<AppState>, id: &str| {
+            rt.presented(&format!("ob-prov-trigger-{id}"))
+                .unwrap_or_else(|| panic!("missing trigger {id}"))
+                .0[1]
+        };
+        assert!(y_of(&rt, "google") < y_of(&rt, "together"));
+        assert!(y_of(&rt, "opencode-go") < y_of(&rt, "together"));
+        assert!(y_of(&rt, "codex-cli") < y_of(&rt, "together"));
+        let h_step2 = rt.presented("desktop-onboarding-card").unwrap().0[3];
+
+        // Expanding Together AI must freeze the existing order instead of re-sorting by priority.
+        click_key(&mut rt, "ob-prov-trigger-together");
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(y_of(&rt, "google") < y_of(&rt, "together"));
+        assert!(y_of(&rt, "opencode-go") < y_of(&rt, "together"));
+        assert!(y_of(&rt, "codex-cli") < y_of(&rt, "together"));
+
+        // Advance to Step 3 (Defaults): steady height, display name, enabled count, Manage models.
+        click_key(&mut rt, "onboarding-continue");
+        rt.settle_all();
+        rt.frame(0.0);
+        let h_step3 = rt.presented("desktop-onboarding-card").unwrap().0[3];
+        assert!(
+            (h_step2 - h_step3).abs() < 1.0,
+            "card height jumped between step 2 ({h_step2}) and step 3 ({h_step3})"
+        );
+        let step3_tree = rt.a11y_json();
+        assert!(step3_tree.contains("Gemini 4 Neon"));
+        assert!(!step3_tree.contains("\"gemini-4-neon\""));
+        assert!(step3_tree.contains("Showing 1 of 2 enabled models."));
+        assert!(rt.find("onboarding-manage-models").is_some());
+
+        // Open Default model menu: left-aligned, >= trigger width, separated by gap.
+        click_key(&mut rt, "onboarding-default-model");
+        let trig_rect = rt.presented("onboarding-default-model").unwrap().0;
+        let menu_rect = rt.presented("onboarding-default-model-menu").unwrap().0;
+        assert!(
+            (menu_rect[0] - trig_rect[0]).abs() < 1.0,
+            "menu not left-aligned: trig={trig_rect:?} menu={menu_rect:?}"
+        );
+        assert!(
+            menu_rect[2] + 0.5 >= trig_rect[2],
+            "menu narrower than trigger: trig={trig_rect:?} menu={menu_rect:?}"
+        );
+        assert!(
+            menu_rect[1] >= trig_rect[1] + trig_rect[3] + 3.0,
+            "menu touches trigger: trig={trig_rect:?} menu={menu_rect:?}"
+        );
+
+        // Switching to Default provider takes 1 click.
+        click_key(&mut rt, "onboarding-default-provider");
+        assert_eq!(
+            rt.state.shell_ui.onboarding_open_select.as_deref(),
+            Some("onboarding-default-provider")
+        );
+        assert!(rt.presented("onboarding-default-provider-menu").is_some());
+
+        // Clicking blank area of the onboarding card dismisses the open menu.
+        let card_rect = rt.presented("desktop-onboarding-card").unwrap().0;
+        rt.pointer_move(card_rect[0] + 6.0, card_rect[1] + 6.0);
+        rt.pointer_down(card_rect[0] + 6.0, card_rect[1] + 6.0);
+        rt.pointer_up(card_rect[0] + 6.0, card_rect[1] + 6.0);
+        rt.frame(0.0);
+        assert!(rt.state.shell_ui.onboarding_open_select.is_none());
+
+        // Advance to Step 4 (First chat): steady height, generic prompts, consistent "chat" copy.
+        click_key(&mut rt, "onboarding-continue");
+        rt.settle_all();
+        rt.frame(0.0);
+        let h_step4 = rt.presented("desktop-onboarding-card").unwrap().0[3];
+        assert!(
+            (h_step3 - h_step4).abs() < 1.0,
+            "card height jumped between step 3 ({h_step3}) and step 4 ({h_step4})"
+        );
+        let step4_tree = rt.a11y_json();
+        assert!(step4_tree.contains("Start your first chat"));
+        assert!(step4_tree.contains("Start blank chat"));
+        assert!(!step4_tree.contains("Summarize this repo"));
     }
 }

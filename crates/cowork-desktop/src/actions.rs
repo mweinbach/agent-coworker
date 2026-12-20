@@ -301,6 +301,10 @@ pub enum SettingsAction {
     RefreshProviderCatalog {
         workspace_id: String,
     },
+    RefreshProviderModels {
+        workspace_id: String,
+        provider: String,
+    },
     SetProviderApiKey {
         workspace_id: String,
         provider: String,

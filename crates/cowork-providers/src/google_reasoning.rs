@@ -754,6 +754,16 @@ pub fn resolve_google_model_reasoning(
         };
     }
 
+    // 5b. Non-thinking Gemini media families (e.g. Omni video-generation models) should not be
+    // treated as reasoning models by the generic `*flash*` heuristic fallback unless an explicit
+    // API hint or probe above opted them in.
+    if lower_id.starts_with("gemini-omni") {
+        return ResolvedGoogleReasoning {
+            reasoning: None,
+            source: GoogleReasoningSource::KnownTable,
+        };
+    }
+
     // 6. Heuristic fallback for unlisted Gemini 3+/4+/5+/EAP/custom models.
     let levels = subtract_rejected(
         canonicalize_levels(fallback_google_thinking_levels(&lower_id)),

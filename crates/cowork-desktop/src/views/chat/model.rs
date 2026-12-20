@@ -146,7 +146,7 @@ fn looks_like_meeting_notes(path: &str) -> bool {
 }
 
 /// Suggestions only use explicit selections and already-cached root names, never a scan.
-pub(super) fn landing_starter_prompts(
+pub(crate) fn landing_starter_prompts(
     files: &[String],
     root: &[crate::state::WorkspaceFileEntry],
 ) -> impl Iterator<Item = &'static StarterPrompt> {

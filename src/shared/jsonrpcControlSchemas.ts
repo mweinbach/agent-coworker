@@ -1563,6 +1563,7 @@ const providerCatalogReadRequestSchema = z
   .object({
     cwd: optionalNonEmptyTrimmedStringSchema,
     refresh: z.boolean().optional(),
+    provider: providerNameSchema.optional(),
   })
   .strict();
 

@@ -8,7 +8,8 @@ use super::desktop::{
 use super::developer::{parse_libreoffice_status, resolve_workspace_overflow_config};
 use super::experiments::{KNOWN_FEATURE_FLAGS, is_flag_enabled, resolve_flag_enabled};
 use super::manage_models_dialog::{
-    can_add_custom_model, can_configure_compaction, filter_provider_models,
+    can_add_custom_model, can_configure_compaction, custom_model_placeholder,
+    filter_provider_models,
 };
 use super::mcp_server_draft::{
     McpDraftInput, build_mcp_server_config, draft_from_summary, parse_args_line, parse_env_lines,
@@ -23,7 +24,8 @@ use super::providers::{
     provider_model_preview,
 };
 use super::providers_utils::{
-    extract_rate_limit_hint, provider_status_badge, sort_and_filter_providers,
+    compare_models_for_display, extract_rate_limit_hint, provider_status_badge,
+    sort_and_filter_providers,
 };
 use super::remote_access::{parse_phone_permissions, update_phone_permission_string};
 use super::shell::{page_key, resolve_active_page, settings_groups};
@@ -760,7 +762,7 @@ fn providers_utils_sorting_filtering_and_status_badges() {
     );
     assert_eq!(
         provider_status_badge(&openai, None),
-        ("Not configured", Tone::Neutral)
+        ("Not connected", Tone::Neutral)
     );
 
     let hint = extract_rate_limit_hint(Some(&serde_json::json!({
@@ -1646,108 +1648,146 @@ fn updates_page_renders_disabled_status_and_disables_check_button() {
         was_focusable
     }
 
-    // 1) Dev mode with status == "disabled" -> "Not available in dev mode" + disabled check action.
-    let mut dev_state = AppState {
-        scene_mode: true,
-        is_packaged: false,
-        updater: UpdaterState {
-            status: "disabled".to_string(),
-            current_version: "1.2.3".to_string(),
-            ..UpdaterState::default()
-        },
-        ..Default::default()
-    };
-    dev_state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
-        SettingsPageId::Updates,
-    ))));
-    let mut rt_dev = rune::Runtime::new(
-        dev_state,
-        render_root,
-        (1100.0, 900.0),
-        rune::Env::new(true, 1.0),
-    );
-    rt_dev.frame(0.0);
-    assert!(has_text(&rt_dev, "Not available in dev mode"));
-    assert!(has_text(
-        &rt_dev,
-        "This is a development build, so in-app update checks are disabled."
-    ));
-    assert!(!click_check_btn(&mut rt_dev));
-    assert!(
-        rt_dev.state.services.emitted_native_commands.is_empty(),
-        "disabled Check for updates button must not emit CheckForUpdates in dev mode"
-    );
+    #[inline(never)]
+    fn assert_updates_case(
+        is_packaged: bool,
+        updater: Option<UpdaterState>,
+        present: &[&str],
+        absent: &[&str],
+        click_expect: Option<(bool, bool)>,
+    ) {
+        let mut state = AppState {
+            scene_mode: true,
+            is_packaged,
+            updater: updater.unwrap_or_default(),
+            ..Default::default()
+        };
+        state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+            SettingsPageId::Updates,
+        ))));
+        let mut rt = rune::Runtime::new(
+            state,
+            render_root,
+            (1100.0, 900.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        for needle in present {
+            assert!(has_text(&rt, needle), "expected text `{needle}`");
+        }
+        for needle in absent {
+            assert!(!has_text(&rt, needle), "unexpected text `{needle}`");
+        }
+        if let Some((expect_focusable, expect_check_cmd)) = click_expect {
+            assert_eq!(click_check_btn(&mut rt), expect_focusable);
+            if expect_check_cmd {
+                assert!(
+                    rt.state
+                        .services
+                        .emitted_native_commands
+                        .iter()
+                        .any(|cmd| matches!(cmd, NativeCommand::CheckForUpdates)),
+                    "interactive Check for updates button must emit NativeCommand::CheckForUpdates"
+                );
+            } else {
+                assert!(
+                    rt.state.services.emitted_native_commands.is_empty(),
+                    "disabled Check for updates button must not emit CheckForUpdates"
+                );
+            }
+        }
+    }
 
-    // 2) Packaged mode (.deb / missing pubkey) with status == "disabled" -> "Unavailable" + disabled check action.
-    let mut pkg_disabled_state = AppState {
-        scene_mode: true,
-        is_packaged: true,
-        updater: UpdaterState {
-            status: "disabled".to_string(),
-            packaged: true,
-            current_version: "1.2.3".to_string(),
-            ..UpdaterState::default()
-        },
-        ..Default::default()
-    };
-    pkg_disabled_state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
-        SettingsPageId::Updates,
-    ))));
-    let mut rt_pkg_disabled = rune::Runtime::new(
-        pkg_disabled_state,
-        render_root,
-        (1100.0, 900.0),
-        rune::Env::new(true, 1.0),
-    );
-    rt_pkg_disabled.frame(0.0);
-    assert!(has_text(&rt_pkg_disabled, "Unavailable"));
-    assert!(!has_text(&rt_pkg_disabled, "Not available in dev mode"));
-    assert!(has_text(
-        &rt_pkg_disabled,
-        "Automatic in-app updates are unavailable for this build."
-    ));
-    assert!(!click_check_btn(&mut rt_pkg_disabled));
-    assert!(
-        rt_pkg_disabled
-            .state
-            .services
-            .emitted_native_commands
-            .is_empty(),
-        "disabled Check for updates button must not emit CheckForUpdates in packaged disabled mode"
-    );
-
-    // 3) Packaged mode with status == "idle" keeps Check for updates interactive.
-    let mut pkg_idle_state = AppState {
-        scene_mode: true,
-        is_packaged: true,
-        updater: UpdaterState {
-            status: "idle".to_string(),
-            packaged: true,
-            current_version: "1.2.3".to_string(),
-            ..UpdaterState::default()
-        },
-        ..Default::default()
-    };
-    pkg_idle_state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
-        SettingsPageId::Updates,
-    ))));
-    let mut rt_pkg_idle = rune::Runtime::new(
-        pkg_idle_state,
-        render_root,
-        (1100.0, 900.0),
-        rune::Env::new(true, 1.0),
-    );
-    rt_pkg_idle.frame(0.0);
-    assert!(has_text(&rt_pkg_idle, "Idle"));
-    assert!(click_check_btn(&mut rt_pkg_idle));
-    assert!(
-        rt_pkg_idle
+    #[inline(never)]
+    fn assert_dev_summary(expected_version: &str) {
+        let mut state = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+            SettingsPageId::Developer,
+        ))));
+        let mut rt = rune::Runtime::new(
+            state,
+            render_root,
+            (1100.0, 900.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let copy_btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "button" && e.label.as_deref() == Some("Copy Diagnostic Summary"))
+            .expect("Copy Diagnostic Summary button must render on Settings -> Developer");
+        let [dx, dy] = [
+            copy_btn.rect[0] + copy_btn.rect[2] * 0.5,
+            copy_btn.rect[1] + copy_btn.rect[3] * 0.5,
+        ];
+        rt.pointer_move(dx, dy);
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+        let copied = rt
             .state
             .services
             .emitted_native_commands
             .iter()
-            .any(|cmd| matches!(cmd, NativeCommand::CheckForUpdates)),
-        "interactive Check for updates button must emit NativeCommand::CheckForUpdates"
+            .find_map(|cmd| match cmd {
+                NativeCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("clicking Copy Diagnostic Summary must emit NativeCommand::CopyText");
+        assert!(
+            copied.starts_with(expected_version),
+            "Diagnostic summary `{copied}` must start with {expected_version}"
+        );
+    }
+
+    // 1) Dev mode with status == "disabled" -> "Not available in dev mode" + disabled check action.
+    assert_updates_case(
+        false,
+        Some(UpdaterState {
+            status: "disabled".to_string(),
+            current_version: "1.2.3".to_string(),
+            ..UpdaterState::default()
+        }),
+        &[
+            "Not available in dev mode",
+            "This is a development build, so in-app update checks are disabled.",
+        ],
+        &[],
+        Some((false, false)),
+    );
+
+    // 2) Packaged mode (.deb / missing pubkey) with status == "disabled" -> "Unavailable" + disabled check action.
+    assert_updates_case(
+        true,
+        Some(UpdaterState {
+            status: "disabled".to_string(),
+            packaged: true,
+            current_version: "1.2.3".to_string(),
+            ..UpdaterState::default()
+        }),
+        &[
+            "Unavailable",
+            "Automatic in-app updates are unavailable for this build.",
+        ],
+        &["Not available in dev mode"],
+        Some((false, false)),
+    );
+
+    // 3) Packaged mode with status == "idle" keeps Check for updates interactive.
+    assert_updates_case(
+        true,
+        Some(UpdaterState {
+            status: "idle".to_string(),
+            packaged: true,
+            current_version: "1.2.3".to_string(),
+            ..UpdaterState::default()
+        }),
+        &["Idle"],
+        &[],
+        Some((true, true)),
     );
 
     // 4) Empty current_version on Updates and Developer summary fall back to resolve_desktop_app_version().
@@ -1755,67 +1795,8 @@ fn updates_page_renders_disabled_status_and_disables_check_button() {
         "Cowork Desktop v{}",
         crate::native::resolve_desktop_app_version()
     );
-    let mut updates_fallback_state = AppState {
-        scene_mode: true,
-        is_packaged: true,
-        ..Default::default()
-    };
-    updates_fallback_state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
-        SettingsPageId::Updates,
-    ))));
-    let mut rt_updates_fallback = rune::Runtime::new(
-        updates_fallback_state,
-        render_root,
-        (1100.0, 900.0),
-        rune::Env::new(true, 1.0),
-    );
-    rt_updates_fallback.frame(0.0);
-    assert!(
-        has_text(&rt_updates_fallback, &expected_version),
-        "Settings -> Updates empty current_version must fall back to {expected_version}"
-    );
-
-    let mut dev_summary_state = AppState {
-        scene_mode: true,
-        ..Default::default()
-    };
-    dev_summary_state.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
-        SettingsPageId::Developer,
-    ))));
-    let mut rt_dev_summary = rune::Runtime::new(
-        dev_summary_state,
-        render_root,
-        (1100.0, 900.0),
-        rune::Env::new(true, 1.0),
-    );
-    rt_dev_summary.frame(0.0);
-    let copy_btn = rt_dev_summary
-        .elements()
-        .into_iter()
-        .find(|e| e.role == "button" && e.label.as_deref() == Some("Copy Diagnostic Summary"))
-        .expect("Copy Diagnostic Summary button must render on Settings -> Developer");
-    let [dx, dy] = [
-        copy_btn.rect[0] + copy_btn.rect[2] * 0.5,
-        copy_btn.rect[1] + copy_btn.rect[3] * 0.5,
-    ];
-    rt_dev_summary.pointer_move(dx, dy);
-    rt_dev_summary.pointer_down(dx, dy);
-    rt_dev_summary.pointer_up(dx, dy);
-    rt_dev_summary.frame(0.0);
-    let copied = rt_dev_summary
-        .state
-        .services
-        .emitted_native_commands
-        .iter()
-        .find_map(|cmd| match cmd {
-            NativeCommand::CopyText(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .expect("clicking Copy Diagnostic Summary must emit NativeCommand::CopyText");
-    assert!(
-        copied.starts_with(&expected_version),
-        "Diagnostic summary `{copied}` must start with {expected_version}"
-    );
+    assert_updates_case(true, None, &[&expected_version], &[], None);
+    assert_dev_summary(&expected_version);
 }
 
 #[test]
@@ -3538,4 +3519,212 @@ fn client_login_hides_api_key_form_in_settings() {
             "{id} should show API key input when not signed in via oauth_client"
         );
     }
+}
+
+#[test]
+fn provider_preview_sort_unreachable_badge_and_placeholder() {
+    let mk = |id: &str, name: &str, enabled: bool, custom: bool| ProviderModelSummary {
+        id: id.into(),
+        name: name.into(),
+        enabled,
+        custom,
+        ..Default::default()
+    };
+    let mut models = vec![
+        mk("gemini-2.5-pro", "Gemini 2.5 Pro", false, false),
+        mk("gemini-4-carbon-eap", "Gemini 4 Carbon EAP", false, false),
+        mk("gemini-3.8-flash", "Gemini 3.8 Flash", false, false),
+        mk("gemini-3.10-flash", "Gemini 3.10 Flash", false, false),
+        mk("gemini-4-neon", "Gemini 4 Neon", false, false),
+        mk("gemini-4-argon", "Gemini 4 Argon", false, false),
+        mk("gemini-flash-latest", "Gemini Flash Latest", false, false),
+        mk("my-custom", "My Custom", false, true),
+    ];
+
+    // All disabled -> empty preview (no fallback to disabled chips).
+    let (preview, hidden) = provider_model_preview(&models);
+    assert!(preview.is_empty());
+    assert_eq!(hidden, 0);
+
+    // Deterministic version-descending sort, EAP & custom last, invariant to enabled flag.
+    models.sort_by(compare_models_for_display);
+    let ids_before: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+    assert_eq!(
+        ids_before,
+        vec![
+            "gemini-4-argon",
+            "gemini-4-neon",
+            "gemini-3.10-flash",
+            "gemini-3.8-flash",
+            "gemini-2.5-pro",
+            "gemini-flash-latest",
+            "gemini-4-carbon-eap",
+            "my-custom",
+        ]
+    );
+    models[0].enabled = true;
+    models[4].enabled = true;
+    let ids_after: Vec<String> = filter_provider_models(&models, "")
+        .into_iter()
+        .map(|m| m.id.clone())
+        .collect();
+    assert_eq!(ids_before, ids_after);
+
+    // Placeholder uses a model from the target provider (never hardcoded gpt-4.1-mini).
+    assert_eq!(
+        custom_model_placeholder("google", &models),
+        "Add custom model ID (e.g. gemini-4-argon)"
+    );
+    assert!(
+        custom_model_placeholder("google", &[]).contains("gemini-"),
+        "empty google catalog should fall back to google default model"
+    );
+
+    // Unreachable catalog state overrides Connected in provider_status_badge.
+    let unreachable = ProviderSummary {
+        id: "google".into(),
+        name: "Google".into(),
+        configured: true,
+        config: serde_json::json!({ "state": "unreachable", "message": "offline" }),
+        ..Default::default()
+    };
+    let connected_status = ProviderStatusSummary {
+        provider: "google".into(),
+        connected: true,
+        healthy: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        provider_status_badge(&unreachable, Some(&connected_status)),
+        ("Unreachable", Tone::Warning)
+    );
+}
+
+#[test]
+fn manage_models_refresh_preserves_width_focus_and_google_settings_hides_search_tabs() {
+    use crate::ws::WsConnectionState;
+    use rune::{El, Runtime};
+
+    fn render(s: &AppState, cx: &mut rune::Cx<AppState>) -> El {
+        let (kit, _) = crate::theme::build_kit_with_accent(
+            false,
+            false,
+            false,
+            s.desktop_settings.accent_palette,
+        );
+        let out = crate::views::settings::view(s, cx, &kit);
+        rune::el()
+            .w_full()
+            .h_full()
+            .child(rune_kit::root(out.content, out.overlays))
+    }
+
+    let mut s = AppState {
+        scene_mode: true,
+        active_workspace_id: Some("ws-1".into()),
+        ..Default::default()
+    };
+    s.workspaces
+        .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
+    s.workspace_socket_by_id
+        .insert("ws-1".into(), WsConnectionState::Connected);
+    s.provider_catalog = vec![ProviderSummary {
+        id: "google".into(),
+        name: "Google".into(),
+        configured: true,
+        models: (1..=8)
+            .map(|i| ProviderModelSummary {
+                id: format!("gemini-{i}.0-flash"),
+                name: format!("Gemini {i}.0 Flash"),
+                enabled: false,
+                built_in_reasoning: i == 2,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }];
+    s.settings_ui.expanded_provider_id = Some("google".into());
+    s.dispatch(Action::Navigate(NavAction::OpenSettings(Some(
+        SettingsPageId::Models,
+    ))));
+
+    let mut rt = Runtime::new(s, render, (1100.0, 820.0), rune::Env::new(false, 1.0));
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // Search bar renders above Connected providers; Google hides Exa/Parallel/Perplexity tabs
+    // and shows the Manage search keys link + empty-enabled hint.
+    let tree = rt.a11y_json();
+    assert!(!tree.contains("Exa API key"));
+    assert!(rt.find("provider-manage-search-keys-google").is_some());
+    assert!(tree.contains("No models enabled."));
+    let search_y = rt.presented("providers-search-bar").unwrap().0[1];
+    let connected_y = rt
+        .elements()
+        .iter()
+        .find(|e| e.text.as_deref() == Some("Connected providers"))
+        .expect("missing Connected providers heading")
+        .rect[1];
+    assert!(
+        search_y < connected_y,
+        "search_y={search_y} >= connected_y={connected_y}"
+    );
+
+    // Open Manage Google models dialog.
+    rt.state.settings_ui.manage_models_workspace_id = Some("ws-1".into());
+    rt.state.settings_ui.manage_models_provider_id = Some("google".into());
+    rt.invalidate();
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // 5 full two-line rows fit cleanly without slicing the 5th row.
+    let frame = rt.presented("manage-models-list-frame").unwrap().0;
+    let row5 = rt.presented("manage-model-row-gemini-4.0-flash").unwrap().0;
+    assert!(
+        row5[1] + row5[3] <= frame[1] + frame[3] - 4.0,
+        "5th row sliced: row5={row5:?} frame={frame:?}"
+    );
+    let reasoning_badges = rt
+        .elements()
+        .iter()
+        .filter(|e| e.text.as_deref() == Some("Reasoning"))
+        .count();
+    assert_eq!(
+        reasoning_badges, 1,
+        "built_in_reasoning badge should show for gemini-2.0-flash only"
+    );
+
+    // Clicking Refresh sends provider-scoped request, keeps constant width, and keeps focus off search.
+    let refresh_before = rt.presented("manage-models-refresh-btn").unwrap().0;
+    let enable_before = rt.presented("manage-models-enable-all-btn").unwrap().0;
+    let (rx, ry) = rt.find("manage-models-refresh-btn").unwrap();
+    rt.pointer_move(rx, ry);
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.0);
+    let (_, params) = import_request(&rt.state, "cowork/provider/catalog/read")
+        .expect("expected catalog/read RPC");
+    assert_eq!(params["provider"], "google");
+    assert!(
+        rt.state
+            .is_provider_catalog_refreshing_for("ws-1", "google")
+    );
+    assert!(
+        !rt.state
+            .is_provider_catalog_refreshing_for("ws-1", "openai")
+    );
+    let refresh_after = rt.presented("manage-models-refresh-btn").unwrap().0;
+    let enable_after = rt.presented("manage-models-enable-all-btn").unwrap().0;
+    assert!(
+        (refresh_before[2] - refresh_after[2]).abs() < 1.0,
+        "refresh button width changed: {refresh_before:?} -> {refresh_after:?}"
+    );
+    assert!(
+        (enable_before[0] - enable_after[0]).abs() < 1.0,
+        "toolbar shifted on refresh: {enable_before:?} -> {enable_after:?}"
+    );
+    assert!(
+        !rt.state.settings_ui.models_search_edit.focused,
+        "focus must not jump into search input when Refresh starts"
+    );
 }

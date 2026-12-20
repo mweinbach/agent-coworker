@@ -42,6 +42,9 @@ pub fn provider_status_badge(
     summary: &ProviderSummary,
     status: Option<&ProviderStatusSummary>,
 ) -> (&'static str, Tone) {
+    if summary.catalog_state() == Some("unreachable") {
+        return ("Unreachable", Tone::Warning);
+    }
     if uses_client_login(status) {
         return ("Signed in", Tone::Success);
     }
@@ -56,8 +59,18 @@ pub fn provider_status_badge(
     if summary.configured {
         ("Configured", Tone::Neutral)
     } else {
-        ("Not configured", Tone::Neutral)
+        ("Not connected", Tone::Neutral)
     }
+}
+
+/// Optional third-party web-search tool keys hosted under Google's auth methods for
+/// protocol compatibility, configured in Settings → Tool Access → Search instead of
+/// Google's provider authentication method switcher.
+pub(crate) fn is_optional_search_tool_key(method_id: &str) -> bool {
+    matches!(
+        method_id.trim(),
+        "exa_api_key" | "parallel_api_key" | "perplexity_api_key"
+    )
 }
 
 /// Human-friendly label for a provider auth method identifier.
@@ -164,4 +177,116 @@ pub fn model_display_name(model: &ProviderModelSummary) -> &str {
     } else {
         model.name.as_str()
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ModelSortToken {
+    Version(Vec<u64>),
+    Text(String),
+}
+
+fn tokenize_model_label(label: &str) -> Vec<ModelSortToken> {
+    let bytes = label.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch.is_ascii_digit() {
+            let mut parts = Vec::new();
+            loop {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let val = label[start..i].parse::<u64>().unwrap_or(u64::MAX);
+                parts.push(val);
+                if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            tokens.push(ModelSortToken::Version(parts));
+        } else if ch.is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            tokens.push(ModelSortToken::Text(label[start..i].to_ascii_lowercase()));
+        } else {
+            i += 1;
+        }
+    }
+    tokens
+}
+
+fn compare_version_desc(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+    let max_len = a.len().max(b.len());
+    for idx in 0..max_len {
+        let av = a.get(idx).copied().unwrap_or(0);
+        let bv = b.get(idx).copied().unwrap_or(0);
+        match bv.cmp(&av) {
+            std::cmp::Ordering::Equal => {}
+            ord => return ord,
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn compare_model_tokens(a: &[ModelSortToken], b: &[ModelSortToken]) -> std::cmp::Ordering {
+    for (ta, tb) in a.iter().zip(b.iter()) {
+        let ord = match (ta, tb) {
+            (ModelSortToken::Version(_), ModelSortToken::Text(_)) => std::cmp::Ordering::Less,
+            (ModelSortToken::Text(_), ModelSortToken::Version(_)) => std::cmp::Ordering::Greater,
+            (ModelSortToken::Version(va), ModelSortToken::Version(vb)) => {
+                compare_version_desc(va, vb)
+            }
+            (ModelSortToken::Text(sa), ModelSortToken::Text(sb)) => sa.cmp(sb),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn has_eap_or_confidential_tag(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("[confidential]") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| matches!(part, "eap" | "confidential"))
+}
+
+/// Deterministic display comparator for model lists (Manage Models dialog, Settings preview chips,
+/// and onboarding default-model menu). Never sorts by `enabled` so toggling a model cannot jump
+/// rows in place.
+///
+/// Order: built-in before custom, non-EAP before EAP/confidential, numeric version tokens before
+/// text tokens with versions descending (`4` > `3.10` > `3.8` > `2.5`) and text ascending, with
+/// lowercase ID then raw ID as a total tie-breaker.
+pub fn compare_models_for_display(
+    a: &ProviderModelSummary,
+    b: &ProviderModelSummary,
+) -> std::cmp::Ordering {
+    let a_label = model_display_name(a);
+    let b_label = model_display_name(b);
+    let a_eap = has_eap_or_confidential_tag(&a.id) || has_eap_or_confidential_tag(a_label);
+    let b_eap = has_eap_or_confidential_tag(&b.id) || has_eap_or_confidential_tag(b_label);
+    a.custom
+        .cmp(&b.custom)
+        .then_with(|| a_eap.cmp(&b_eap))
+        .then_with(|| {
+            compare_model_tokens(
+                &tokenize_model_label(a_label),
+                &tokenize_model_label(b_label),
+            )
+        })
+        .then_with(|| {
+            a.id.to_ascii_lowercase()
+                .cmp(&b.id.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        })
 }

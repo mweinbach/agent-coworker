@@ -174,12 +174,17 @@ pub struct ShellUiState {
     pub onboarding_step: usize,
     pub onboarding_confirm_discard: bool,
     pub onboarding_expanded_provider: Option<String>,
+    /// Frozen provider ID order captured when an onboarding card expands so background refreshes
+    /// or saving credentials never jump rows out from under the cursor.
+    pub onboarding_provider_order: Vec<String>,
     pub onboarding_api_key_edit: TextEdit,
     pub onboarding_api_key_revealed: bool,
     pub onboarding_oauth_code_edit: TextEdit,
     pub onboarding_lmstudio_url_edit: TextEdit,
     pub onboarding_open_select: Option<String>,
     pub onboarding_completion_error: Option<String>,
+    /// Signature (`ws:check:status:detail`) of a creation readiness banner dismissed by the user.
+    pub dismissed_readiness_signature: Option<String>,
     pub selected_workflow_run_id: Option<String>,
     pub task_create_open: bool,
     pub task_create_submitting: bool,
@@ -236,6 +241,7 @@ impl ShellUiState {
         self.onboarding_step = 0;
         self.onboarding_confirm_discard = false;
         self.onboarding_expanded_provider = None;
+        self.onboarding_provider_order.clear();
         self.onboarding_api_key_edit = TextEdit::new("");
         self.onboarding_api_key_revealed = false;
         self.onboarding_oauth_code_edit = TextEdit::new("");
@@ -373,12 +379,14 @@ impl Default for ShellUiState {
             onboarding_step: 0,
             onboarding_confirm_discard: false,
             onboarding_expanded_provider: None,
+            onboarding_provider_order: Vec::new(),
             onboarding_api_key_edit: TextEdit::new(""),
             onboarding_api_key_revealed: false,
             onboarding_oauth_code_edit: TextEdit::new(""),
             onboarding_lmstudio_url_edit: TextEdit::new(""),
             onboarding_open_select: None,
             onboarding_completion_error: None,
+            dismissed_readiness_signature: None,
             selected_workflow_run_id: None,
             task_create_open: false,
             task_create_submitting: false,

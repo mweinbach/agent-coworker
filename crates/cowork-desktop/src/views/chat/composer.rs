@@ -13,18 +13,21 @@ use rune::{
 };
 use rune_kit::{
     Button, ButtonVariant, ComboboxEvent, ComboboxOption, ControlSize, IconButton,
-    IconButtonVariant, Kit, Placement, PopupItem, PopupList, TextInput, scrim,
+    IconButtonVariant, Kit, Placement, PopupItem, PopupList, ScrollBar, ScrollBarStyle, TextInput,
+    scrim,
 };
 
 use crate::actions::{Action, ChatAction, NativeAction, NavAction};
 use crate::router::SettingsPageId;
 use crate::state::{
-    AppState, ComposerDraft, ComposerSubmissionStatus, ProviderModelSummary, ProviderSummary,
-    ReasoningEffortValue, ThreadBusyPolicy, ThreadRecord, ThreadRuntime, WorkspaceRecord,
-    draft_attachment_preview,
+    AppState, ComposerDraft, ComposerSubmissionStatus, ProviderModelSummary, ProviderStatusSummary,
+    ProviderSummary, ReasoningEffortValue, ThreadBusyPolicy, ThreadRecord, ThreadRuntime,
+    WorkspaceRecord, draft_attachment_preview,
 };
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{self, EmptyState, Tone, ToolbarButton};
+use crate::views::settings::primitives::{EntityIconSize, entity_icon};
+use crate::views::settings::providers::{is_provider_connected, open_manage_models};
 use crate::ws::WsConnectionState;
 
 use super::attachments::{
@@ -1025,13 +1028,20 @@ struct ProviderModelGroup<'a> {
 
 fn configured_provider_groups<'a>(
     providers: &'a [ProviderSummary],
+    statuses: &[ProviderStatusSummary],
     ws: Option<&WorkspaceRecord>,
     hidden_lmstudio_models: &[String],
 ) -> Vec<ProviderModelGroup<'a>> {
     providers
         .iter()
         .filter(|p| {
-            AppState::is_provider_enabled_for_workspace(p, ws)
+            let status = statuses.iter().find(|st| st.provider == p.id);
+            let connected = if p.id == "lmstudio" && status.is_none() {
+                AppState::is_provider_enabled_for_workspace(p, ws)
+            } else {
+                is_provider_connected(p, status, ws)
+            };
+            connected
                 && cowork_config::ProviderName::parse(&p.id)
                     .map(|prov| prov.is_user_facing())
                     .unwrap_or(true)
@@ -1070,69 +1080,6 @@ fn model_display_label(model: &ProviderModelSummary) -> &str {
     }
 }
 
-fn provider_monogram(provider_id: &str, provider_name: &str) -> String {
-    match provider_id.trim().to_ascii_lowercase().as_str() {
-        "anthropic" => "A".to_string(),
-        "claude-sdk" | "claude-code" => "CC".to_string(),
-        "openai" => "O".to_string(),
-        "codex-cli" => "CX".to_string(),
-        "antigravity-acp" => "AG".to_string(),
-        "google" => "G".to_string(),
-        "bedrock" => "B".to_string(),
-        "lmstudio" => "LM".to_string(),
-        "together" => "T".to_string(),
-        "fireworks" | "firepass" => "F".to_string(),
-        "nvidia" => "N".to_string(),
-        "minimax" => "M".to_string(),
-        "opencode-go" | "opencode-zen" => "Z".to_string(),
-        _ => provider_name
-            .chars()
-            .find(|c| c.is_alphanumeric())
-            .or_else(|| provider_id.chars().find(|c| c.is_alphanumeric()))
-            .map(|c| c.to_ascii_uppercase().to_string())
-            .unwrap_or_else(|| "?".to_string()),
-    }
-}
-
-fn provider_badge_tile(k: &Kit, t: &ThemeTokens, provider_id: &str, provider_name: &str) -> El {
-    let mono = provider_monogram(provider_id, provider_name);
-    let font = if mono.len() > 1 {
-        rune::TextStyle::new(9.5, 600.0).lh(12.0)
-    } else {
-        rune::TextStyle::new(11.0, 600.0).lh(14.0)
-    };
-    let (bg, fg) = match provider_id.trim().to_ascii_lowercase().as_str() {
-        "google" => (Tone::Info.fill(k, t), Tone::Info.ink(t)),
-        "codex-cli" | "openai" | "nvidia" => (Tone::Success.fill(k, t), Tone::Success.ink(t)),
-        "claude-sdk" | "claude-code" | "anthropic" => {
-            (Tone::Accent.fill(k, t), Tone::Accent.ink(t))
-        }
-        "minimax" | "bedrock" | "fireworks" | "firepass" => {
-            (Tone::Warning.fill(k, t), Tone::Warning.ink(t))
-        }
-        "antigravity-acp" | "together" => {
-            let violet = if t.dark {
-                Color::srgb_u8(0xa5, 0xa4, 0xf3)
-            } else {
-                Color::srgb_u8(0x43, 0x38, 0xca)
-            };
-            (k.alpha(violet, if t.dark { 0.20 } else { 0.12 }), violet)
-        }
-        "lmstudio" | "opencode-go" | "opencode-zen" => {
-            let teal = if t.dark {
-                Color::srgb_u8(0x5e, 0xd4, 0xcb)
-            } else {
-                Color::srgb_u8(0x0f, 0x76, 0x6e)
-            };
-            (k.alpha(teal, if t.dark { 0.20 } else { 0.12 }), teal)
-        }
-        _ => (t.fill_soft, t.text_muted),
-    };
-    base::monogram_tile(t, layout::ROW_ICON, text(mono).font(font).color(fg))
-        .radius(5.0)
-        .fill(bg)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_provider_rail_row(
     k: &Kit,
@@ -1142,10 +1089,11 @@ fn build_provider_rail_row(
     count: usize,
     compact: bool,
     selected: bool,
+    warning_help: Option<String>,
     on_click: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let label_style = rune::TextStyle {
-        weight: if selected { 500.0 } else { 400.0 },
+        weight: if selected { 600.0 } else { 400.0 },
         ..t.body
     };
     let count_style = t.caption.features("'tnum' 1");
@@ -1175,31 +1123,29 @@ fn build_provider_rail_row(
             .truncate()
             .a11y_hidden(),
     );
+    if let Some(help) = warning_help {
+        r = r.child(
+            icon(&crate::views::shell::icons::ALERT_TRIANGLE, 12.0)
+                .key("warning")
+                .color(t.warning)
+                .shrink()
+                .help(help),
+        );
+    }
     if !compact {
         r = r.child(
             text(count.to_string())
                 .key("detail")
                 .font(count_style)
-                .color(if selected { t.text_muted } else { t.text_faint })
+                .color(if selected { t.text_base } else { t.text_faint })
                 .shrink()
                 .a11y_hidden(),
         );
     }
     if selected {
         r = r
-            .fill(if t.dark {
-                k.alpha(Color::WHITE, 0.09)
-            } else {
-                t.popover_bg
-            })
-            .border(
-                1.0,
-                if t.dark {
-                    k.alpha(Color::WHITE, 0.06)
-                } else {
-                    k.alpha(t.text_base, 0.07)
-                },
-            );
+            .fill(k.alpha(t.text_base, if t.dark { 0.12 } else { 0.08 }))
+            .border(1.0, t.border);
     }
     let r = if selected {
         k.interactive_with(
@@ -1739,7 +1685,12 @@ fn build_effort_drag_bar(
     }
 
     let use_short = raw_efforts.len() >= 5;
-    let mut labels_row = row().w(track_w).h(18.0).items_center().justify_between();
+    let mut labels_row = el().w(track_w).h(18.0);
+    let slot_w = if count > 1 {
+        (usable / (count - 1) as f32).max(1.0)
+    } else {
+        track_w
+    };
     for (idx, &raw) in raw_efforts.iter().enumerate() {
         let label = if use_short {
             format_effort_short_label(raw)
@@ -1749,6 +1700,7 @@ fn build_effort_drag_bar(
         let selected = idx == active_idx;
         let mut lbl_el = row()
             .key(format!("{key_prefix}-stop-{idx}"))
+            .center_y()
             .px(3.0)
             .py(1.0)
             .radius(layout::RADIUS_XS)
@@ -1776,7 +1728,19 @@ fn build_effort_drag_bar(
             lbl_el = motion.apply_tactile_press(lbl_el);
         }
 
-        labels_row = labels_row.child(lbl_el);
+        let positioned = if count <= 1 || idx == count - 1 {
+            lbl_el.pin(None, Some(0.0), Some(0.0), Some(0.0))
+        } else if idx == 0 {
+            lbl_el.pin(Some(0.0), Some(0.0), None, Some(0.0))
+        } else {
+            let left = (stop_cx(idx) - slot_w * 0.5).clamp(0.0, (track_w - slot_w).max(0.0));
+            row()
+                .w(slot_w)
+                .center()
+                .pin(Some(left), Some(0.0), None, Some(0.0))
+                .child(lbl_el)
+        };
+        labels_row = labels_row.child(positioned);
     }
 
     let mut container = col().w(track_w).gap(2.0).child(track).child(labels_row);
@@ -1954,8 +1918,13 @@ fn build_model_selector(
         (window_h - chrome_h - 2.0 * layout::SPACE_MD - 168.0).clamp(64.0, MODEL_LIST_HEIGHT);
     let compact = picker_w < 460.0;
     let settings_ws = s.resolve_provider_settings_workspace(ctx.ws);
+    let provider_statuses: &[ProviderStatusSummary] = settings_ws
+        .and_then(|ws| s.workspace_runtime_by_id.get(&ws.id))
+        .map(|rt| rt.provider_statuses.as_slice())
+        .unwrap_or(&[]);
     let groups = configured_provider_groups(
         &s.provider_catalog,
+        provider_statuses,
         settings_ws,
         &s.desktop_settings.lmstudio_hidden_models,
     );
@@ -2196,6 +2165,7 @@ fn build_model_selector(
             total_models,
             compact,
             all_selected,
+            None,
             |s: &mut AppState| {
                 s.chat_ui.model_provider_filter = None;
                 s.chat_ui.model_picker_search.clear();
@@ -2207,8 +2177,14 @@ fn build_model_selector(
     for g in &groups {
         let pid = g.provider.id.clone();
         let pname = provider_display_name(g.provider).to_string();
-        let badge = provider_badge_tile(k, t, &pid, &pname);
+        let badge = entity_icon(s, None, &pname, EntityIconSize::Xs, k, t);
         let selected = active_filter == Some(pid.as_str());
+        let warning_help = (g.provider.catalog_state() == Some("unreachable")).then(|| {
+            g.provider
+                .catalog_message()
+                .unwrap_or("Provider is currently unreachable.")
+                .to_string()
+        });
         let pid_click = pid.clone();
 
         rail_items = rail_items.child(
@@ -2220,6 +2196,7 @@ fn build_model_selector(
                 g.models.len(),
                 compact,
                 selected,
+                warning_help,
                 move |s: &mut AppState| {
                     s.chat_ui.model_provider_filter = Some(pid_click.clone());
                     s.chat_ui.model_picker_search.clear();
@@ -2228,6 +2205,15 @@ fn build_model_selector(
             .key(format!("model-rail:{pid}")),
         );
     }
+
+    let manage_btn = base::quiet_button("Manage…")
+        .icon(&crate::views::shell::icons::SETTINGS)
+        .control_size(ControlSize::Small)
+        .on_press(manage)
+        .build(k)
+        .w_full()
+        .justify_start()
+        .key("composer-model-manage");
 
     let rail_fill = k.alpha(t.text_base, if t.dark { 0.03 } else { 0.024 });
     let rail_pane = col()
@@ -2241,18 +2227,34 @@ fn build_model_selector(
         .shrink()
         .fill(rail_fill)
         .border_sides([0.0, 1.0, 0.0, 0.0], t.border_muted)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .scroll_edge_fade(16.0)
-        .child(rail_items);
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(16.0)
+                .child(rail_items),
+        )
+        .child(
+            el().w_full()
+                .shrink()
+                .padding(MODEL_PANE_PAD)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
+                .child(manage_btn),
+        );
 
     // Right models list: quiet provider section labels over compact option rows; the current
     // model uses medium weight + trailing check, and the keyboard highlight holds the pressed wash.
     let show_group_headers = !query.trim().is_empty() || active_filter.is_none();
     let mut models_list = col()
         .w_full()
-        .padding(MODEL_PANE_PAD)
+        .pt(MODEL_PANE_PAD)
+        .pb(MODEL_PANE_PAD)
+        .pl(MODEL_PANE_PAD)
+        .pr(MODEL_PANE_PAD + 6.0)
         .gap(1.0)
         .instant_changes();
     if visible_groups.is_empty() {
@@ -2275,16 +2277,19 @@ fn build_model_selector(
                 let opt_id = encode_model_option_id(&provider.id, &model.id);
                 let is_selected = current_id.as_deref() == Some(opt_id.as_str());
                 let is_highlighted = highlighted_id.as_deref() == Some(opt_id.as_str());
-                let supports_think =
-                    model.supports_reasoning || !model.reasoning_efforts.is_empty();
+                let supports_think = model.supports_reasoning
+                    || model.built_in_reasoning
+                    || !model.reasoning_efforts.is_empty();
                 let reasoning_help = supports_think.then(|| {
-                    if model.reasoning_efforts.is_empty() {
-                        "Supports configurable reasoning effort".to_string()
-                    } else {
+                    if !model.reasoning_efforts.is_empty() {
                         format!(
                             "Supports reasoning effort ({})",
                             model.reasoning_efforts.join(", ")
                         )
+                    } else if model.built_in_reasoning && !model.supports_reasoning {
+                        "Built-in reasoning".to_string()
+                    } else {
+                        "Supports configurable reasoning effort".to_string()
                     }
                 });
                 let pid_pick = provider.id.clone();
@@ -2317,29 +2322,88 @@ fn build_model_selector(
         }
     }
 
-    let models_pane = k.scroll_bar(
-        col()
-            .key("composer-model-list")
-            .grow(1.0)
-            .min_w(0.0)
-            .h(list_h)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
+    if query.trim().is_empty()
+        && let Some(filter_id) = active_filter
+        && let Some(group) = groups.iter().find(|g| g.provider.id == filter_id)
+    {
+        let disabled_count = group
+            .provider
+            .models
+            .iter()
+            .filter(|m| {
+                !m.enabled
+                    && !is_hidden_lmstudio_model(
+                        &group.provider.id,
+                        m,
+                        &s.desktop_settings.lmstudio_hidden_models,
+                    )
             })
-            .scroll_edge_fade(16.0)
-            .child(models_list),
-    );
+            .count();
+        if disabled_count > 0 {
+            let pid_manage = group.provider.id.clone();
+            let note_text = format!(
+                "{disabled_count} other model{} disabled",
+                if disabled_count == 1 { "" } else { "s" }
+            );
+            models_list = models_list.child(
+                row()
+                    .key("composer-model-disabled-hint")
+                    .w_full()
+                    .px(MODEL_ROW_PX)
+                    .pt(8.0)
+                    .pb(4.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(note_text)
+                            .font(t.caption)
+                            .color(t.text_muted)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        base::quiet_button("Manage…")
+                            .control_size(ControlSize::Mini)
+                            .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                                close_model_picker(s);
+                                if s.window_mode == crate::state::WindowMode::Main {
+                                    s.dispatch_tx(
+                                        Action::Navigate(NavAction::OpenSettings(Some(
+                                            SettingsPageId::Models,
+                                        ))),
+                                        tx,
+                                    );
+                                } else {
+                                    s.send_window(crate::state::WindowCommand::OpenMainSettings(
+                                        SettingsPageId::Models,
+                                    ));
+                                }
+                                open_manage_models(s, &pid_manage);
+                            })
+                            .build(k)
+                            .key("composer-model-disabled-manage"),
+                    ),
+            );
+        }
+    }
+
+    let models_pane = col()
+        .key("composer-model-list")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h(list_h)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(20.0)
+        .child(models_list)
+        .scroll_bar_styled(ScrollBarStyle::scroll_view(k).always_visible().inside());
 
     let split_body = row().w_full().h(list_h).child(rail_pane).child(models_pane);
 
-    // Footer: reasoning effort slider (or a quiet vertically centered note) and Manage… action.
-    let manage_btn = base::quiet_button("Manage…")
-        .icon(&crate::views::shell::icons::SETTINGS)
-        .control_size(ControlSize::Small)
-        .on_press(manage)
-        .build(k)
-        .key("composer-model-manage");
-
+    // Footer: reasoning effort slider (or a quiet vertically centered note).
     let footer_fill = k.alpha(t.text_base, if t.dark { 0.02 } else { 0.018 });
     let footer_px = 14.0;
     let footer_band = || {
@@ -2353,7 +2417,7 @@ fn build_model_selector(
             .fill(footer_fill)
             .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted)
     };
-    let footer_note = |note: &'static str, manage: El| {
+    let footer_note = |note: &'static str| {
         row()
             .key("composer-model-footer")
             .w_full()
@@ -2377,7 +2441,6 @@ fn build_model_selector(
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .child(manage)
     };
 
     let effort_footer = if let Some(active_model) = resolved {
@@ -2410,13 +2473,13 @@ fn build_model_selector(
                 tid_choose,
                 active_model.provider_id.clone(),
                 reasoning_disabled,
-                Some(manage_btn),
+                None,
             ))
         } else {
-            footer_note("Reasoning not configurable for this model", manage_btn)
+            footer_note("Reasoning not configurable for this model")
         }
     } else {
-        footer_note("Choose a model to configure reasoning", manage_btn)
+        footer_note("Choose a model to configure reasoning")
     };
 
     let inner = col()
@@ -3417,6 +3480,7 @@ mod tests {
                     enabled: true,
                     custom: false,
                     supports_reasoning: true,
+                    built_in_reasoning: false,
                     reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
                     default_reasoning_effort: None,
                     compaction: Default::default(),
@@ -3427,6 +3491,7 @@ mod tests {
                     enabled: false,
                     custom: false,
                     supports_reasoning: false,
+                    built_in_reasoning: false,
                     reasoning_efforts: vec![],
                     default_reasoning_effort: None,
                     compaction: Default::default(),
@@ -3798,7 +3863,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let groups = configured_provider_groups(&providers, None, &[]);
+        let groups = configured_provider_groups(&providers, &[], None, &[]);
         assert_eq!(groups.len(), 2);
 
         let only_anthropic = filter_provider_groups(&groups, Some("anthropic"), "");
@@ -3831,13 +3896,13 @@ mod tests {
 
         let mut ws_disabled = WorkspaceRecord::new("ws-1", "Alpha", "/tmp/a", 1);
         ws_disabled.defaults = serde_json::json!({ "lmStudioEnabled": false });
-        let disabled_groups = configured_provider_groups(&providers, Some(&ws_disabled), &[]);
+        let disabled_groups = configured_provider_groups(&providers, &[], Some(&ws_disabled), &[]);
         assert_eq!(disabled_groups.len(), 1);
         assert_eq!(disabled_groups[0].provider.id, "openai");
 
         let mut ws_enabled = WorkspaceRecord::new("ws-1", "Alpha", "/tmp/a", 1);
         ws_enabled.defaults = serde_json::json!({ "lmStudioEnabled": true });
-        let enabled_groups = configured_provider_groups(&providers, Some(&ws_enabled), &[]);
+        let enabled_groups = configured_provider_groups(&providers, &[], Some(&ws_enabled), &[]);
         assert_eq!(enabled_groups.len(), 2);
         assert!(enabled_groups.iter().any(|g| g.provider.id == "lmstudio"));
     }
@@ -3870,14 +3935,14 @@ mod tests {
         // The list only applies to LM Studio, so an equal id elsewhere is unaffected.
         let hidden = vec!["llama-3.2-vision".to_string(), "gpt-5".to_string()];
 
-        let groups = configured_provider_groups(&providers, None, &hidden);
+        let groups = configured_provider_groups(&providers, &[], None, &hidden);
         assert_eq!(lm_ids(&groups), vec!["qwen2.5-coder".to_string()]);
         assert!(groups.iter().any(|g| g.provider.id == "openai"));
         let opts = build_model_options(&providers, &hidden);
         let ids: Vec<&str> = opts.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, vec!["openai\x1fgpt-5", "lmstudio\x1fqwen2.5-coder"]);
 
-        let groups = configured_provider_groups(&providers, None, &[]);
+        let groups = configured_provider_groups(&providers, &[], None, &[]);
         assert_eq!(
             lm_ids(&groups),
             vec!["qwen2.5-coder".to_string(), "llama-3.2-vision".to_string()]
@@ -3924,23 +3989,19 @@ mod tests {
 
     #[test]
     fn provider_monograms_distinguish_codex_claude_and_antigravity() {
-        assert_eq!(provider_monogram("codex-cli", "Codex"), "CX");
-        assert_eq!(provider_monogram("claude-sdk", "Claude SDK"), "CC");
-        assert_eq!(
-            provider_monogram("antigravity-acp", "Antigravity ACP"),
-            "AG"
-        );
-        assert_eq!(provider_monogram("anthropic", "Anthropic"), "A");
-        assert_eq!(provider_monogram("google", "Google"), "G");
-        assert_eq!(provider_monogram("openai", "OpenAI"), "O");
-        assert_ne!(
-            provider_monogram("codex-cli", "Codex"),
-            provider_monogram("claude-sdk", "Claude SDK")
-        );
-        assert_ne!(
-            provider_monogram("antigravity-acp", "Antigravity ACP"),
-            provider_monogram("anthropic", "Anthropic")
-        );
+        use crate::views::settings::primitives::name_initials;
+
+        assert_eq!(name_initials("Codex"), "C");
+        assert_eq!(name_initials("Claude SDK"), "CS");
+        assert_eq!(name_initials("Antigravity ACP"), "AA");
+        assert_eq!(name_initials("Anthropic"), "A");
+        assert_eq!(name_initials("Google"), "G");
+        assert_eq!(name_initials("OpenAI"), "O");
+        assert_eq!(name_initials("OpenCode Go"), "OG");
+        assert_eq!(name_initials("OpenCode Zen"), "OZ");
+        assert_ne!(name_initials("Codex"), name_initials("Claude SDK"));
+        assert_ne!(name_initials("Antigravity ACP"), name_initials("Anthropic"));
+        assert_ne!(name_initials("OpenCode Go"), name_initials("OpenCode Zen"));
     }
 
     #[test]
@@ -4003,20 +4064,30 @@ mod tests {
                     .0
             })
             .collect();
-        let gaps: Vec<f32> = rects
-            .windows(2)
-            .map(|w| w[1][0] - (w[0][0] + w[0][2]))
-            .collect();
-        for g in &gaps {
-            assert!(
-                (*g - gaps[0]).abs() < 1.5,
-                "tick label gaps must be uniform across stops: {gaps:?} (rects={rects:?})"
-            );
+        let track_w = 248.0_f32;
+        let pad = 7.0_f32;
+        let usable = track_w - 2.0 * pad;
+        let stop_cx = |idx: usize| pad + usable * (idx as f32 / 3.0);
+        for (idx, rect) in rects.iter().enumerate() {
+            if idx == 0 {
+                assert!(
+                    rect[0].abs() < 1.0,
+                    "first tick label should align flush-left: {rects:?}"
+                );
+            } else if idx == 3 {
+                assert!(
+                    (rect[0] + rect[2] - track_w).abs() < 1.0,
+                    "last tick label should align flush-right: {rects:?}"
+                );
+            } else {
+                let center = rect[0] + rect[2] * 0.5;
+                assert!(
+                    (center - stop_cx(idx)).abs() < 1.0,
+                    "interior tick label {idx} center {center} must match stop_cx {} (rects={rects:?})",
+                    stop_cx(idx)
+                );
+            }
         }
-        assert!(
-            rects[0][0].abs() < 1.0 && (rects[3][0] + rects[3][2] - 248.0).abs() < 1.0,
-            "outer tick labels should align flush with track edges: {rects:?}"
-        );
     }
 
     #[test]
@@ -4172,5 +4243,32 @@ mod tests {
                 false,
             );
         }
+    }
+
+    #[test]
+    fn configured_provider_groups_includes_provider_connected_via_status() {
+        let providers = vec![ProviderSummary {
+            id: "antigravity-acp".into(),
+            name: "Antigravity ACP".into(),
+            configured: false,
+            models: vec![ProviderModelSummary {
+                id: "gemini-4".into(),
+                name: "Gemini 4".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let statuses = vec![ProviderStatusSummary {
+            provider: "antigravity-acp".into(),
+            connected: true,
+            healthy: true,
+            auth_method: Some("oauth_client".into()),
+            ..Default::default()
+        }];
+        assert!(configured_provider_groups(&providers, &[], None, &[]).is_empty());
+        let groups = configured_provider_groups(&providers, &statuses, None, &[]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].provider.id, "antigravity-acp");
     }
 }

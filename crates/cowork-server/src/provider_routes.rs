@@ -326,13 +326,24 @@ impl ServerRuntimeState {
     }
 
     pub async fn read_provider_catalog(&self, cwd: &Path, refresh: bool) -> Value {
+        self.read_provider_catalog_for_provider(cwd, refresh, None)
+            .await
+    }
+
+    pub async fn read_provider_catalog_for_provider(
+        &self,
+        cwd: &Path,
+        refresh: bool,
+        provider: Option<ProviderName>,
+    ) -> Value {
         if refresh {
             self.invalidate_prompt_provider_catalog_cache();
         }
         let opts = self.catalog_build_options(cwd, refresh);
-        let payload = cowork_providers::catalog::build_provider_catalog_for_workspaces(
+        let payload = cowork_providers::catalog::build_provider_catalog_for_workspaces_scoped(
             &opts,
             &self.provider_workspace_roots(cwd),
+            provider,
         )
         .await;
         let mut defaults: Map<String, Value> = payload
@@ -556,16 +567,24 @@ impl ServerRuntimeState {
             .resolve_workspace_path(params.cwd.as_deref(), "cowork/provider/catalog/read")
             .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
         let refresh = params.refresh.unwrap_or(false);
-        let event = self.read_provider_catalog(&cwd, refresh).await;
-        if let Some(google_models) = event
-            .get("all")
-            .and_then(Value::as_array)
-            .and_then(|all| {
-                all.iter()
-                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some("google"))
-            })
-            .and_then(|entry| entry.get("models"))
-            .and_then(Value::as_array)
+        let target_provider = params
+            .provider
+            .as_deref()
+            .map(parse_provider_param)
+            .transpose()?;
+        let event = self
+            .read_provider_catalog_for_provider(&cwd, refresh, target_provider)
+            .await;
+        if target_provider.is_none_or(|p| p == ProviderName::Google)
+            && let Some(google_models) = event
+                .get("all")
+                .and_then(Value::as_array)
+                .and_then(|all| {
+                    all.iter()
+                        .find(|entry| entry.get("id").and_then(Value::as_str) == Some("google"))
+                })
+                .and_then(|entry| entry.get("models"))
+                .and_then(Value::as_array)
         {
             let to_probe: Vec<String> = google_models
                 .iter()

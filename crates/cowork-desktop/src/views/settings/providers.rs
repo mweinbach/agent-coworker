@@ -5,13 +5,14 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
-use rune::{El, ScrollSpec, col, el, memo, row, text};
+use rune::{El, ScrollSpec, col, el, memo, row, spacer, text};
 use rune_kit::{
     ControlSize, Dialog, IconButton, IconButtonVariant, Kit, SegmentedControl, TextInput,
 };
 use serde_json::Value;
 
-use crate::actions::{Action, SettingsAction, ShellAction};
+use crate::actions::{Action, NavAction, SettingsAction, ShellAction};
+use crate::router::SettingsPageId;
 use crate::state::{
     AppState, ProviderModelSummary, ProviderStatusSummary, ProviderSummary, ServerLifecycleState,
     WorkspaceRecord,
@@ -29,7 +30,8 @@ use crate::views::settings::primitives::{
     theme_memo_sig,
 };
 use crate::views::settings::providers_utils::{
-    extract_rate_limit_hint, format_auth_method_label, model_display_name, provider_status_badge,
+    compare_models_for_display, extract_rate_limit_hint, format_auth_method_label,
+    is_optional_search_tool_key, model_display_name, provider_status_badge,
     sort_and_filter_provider_refs, uses_client_login,
 };
 use crate::views::settings::shell::PageContent;
@@ -142,18 +144,16 @@ pub(crate) fn client_sign_in_row(
     )
 }
 
-/// Computes preview labels and overflow count for a provider's model badges.
+/// Computes preview labels and overflow count for a provider's enabled model badges.
 pub fn provider_model_preview(models: &[ProviderModelSummary]) -> (Vec<&str>, usize) {
-    let mut visible: Vec<&str> = models
-        .iter()
-        .filter(|m| m.enabled)
+    let mut enabled: Vec<&ProviderModelSummary> = models.iter().filter(|m| m.enabled).collect();
+    enabled.sort_by(|a, b| compare_models_for_display(a, b));
+    let total = enabled.len();
+    let preview: Vec<&str> = enabled
+        .into_iter()
+        .take(8)
         .map(model_display_name)
         .collect();
-    if visible.is_empty() {
-        visible = models.iter().map(model_display_name).collect();
-    }
-    let total = visible.len();
-    let preview: Vec<&str> = visible.into_iter().take(8).collect();
     let hidden = total.saturating_sub(preview.len());
     (preview, hidden)
 }
@@ -242,6 +242,12 @@ fn provider_subtitle(
     status: Option<&ProviderStatusSummary>,
     connected: bool,
 ) -> String {
+    if summary.catalog_state() == Some("unreachable") {
+        return summary
+            .catalog_message()
+            .unwrap_or("Provider is currently unreachable.")
+            .to_string();
+    }
     if let Some(st) = status {
         if let Some(detail) = st.detail.as_deref().filter(|d| !d.trim().is_empty()) {
             return detail.trim().to_string();
@@ -846,11 +852,16 @@ fn expanded_provider_body(
     let can_mutate = active_ws_id.is_some_and(|id| s.is_workspace_ws_connected(id));
     let auth_methods = resolved_auth_methods(s, &summary.id);
     let client_managed = uses_client_login(status);
+    let optional_search_methods: Vec<&cowork_config::ProviderAuthMethod> = auth_methods
+        .iter()
+        .filter(|m| !client_managed && m.method_type == "api" && is_optional_search_tool_key(&m.id))
+        .collect();
     let plain_api_methods: Vec<&cowork_config::ProviderAuthMethod> = auth_methods
         .iter()
         .filter(|m| {
             !client_managed
                 && m.method_type == "api"
+                && !is_optional_search_tool_key(&m.id)
                 && m.fields.as_deref().is_none_or(<[_]>::is_empty)
         })
         .collect();
@@ -877,6 +888,7 @@ fn expanded_provider_body(
 
     let merge_client_row = client_managed && has_managed_runtime(&summary.id);
     let mut has_body_section = !plain_api_methods.is_empty()
+        || !optional_search_methods.is_empty()
         || !structured_methods.is_empty()
         || !oauth_methods.is_empty();
     if !merge_client_row
@@ -926,10 +938,11 @@ fn expanded_provider_body(
                 let active_idx = plain_api_methods
                     .iter()
                     .position(|m| m.id == active_method.id);
-                let method_row = segmented_control(
+                let method_row = el().w_full().min_w(0.0).child(segmented_control(
                     SegmentedControl::new(&labels, active_idx)
                         .label("Authentication method")
                         .fit()
+                        .scrolls(true)
                         .on_pick(move |s: &mut AppState, idx, _tx| {
                             if let Some(mid) = ids.get(idx) {
                                 s.settings_ui.selected_auth_method_id = Some(mid.clone());
@@ -937,48 +950,63 @@ fn expanded_provider_body(
                             }
                         }),
                     k,
-                );
+                ));
                 key_col = key_col.child(method_row);
             }
 
-            let mut label_row = row().w_full().justify_between().items_center().child(
-                text(active_method.label.as_str())
-                    .font(t.ui_small)
-                    .color(t.text_muted),
-            );
-            if let Some(mask) = saved_mask {
-                label_row =
-                    label_row.child(status_badge(k, t, format!("Saved ({mask})"), Tone::Success));
+            if plain_api_methods.len() == 1 {
+                let mut label_row = row().w_full().justify_between().items_center().child(
+                    text(active_method.label.as_str())
+                        .font(t.ui_small)
+                        .color(t.text_muted),
+                );
+                if let Some(mask) = saved_mask {
+                    label_row = label_row.child(status_badge(
+                        k,
+                        t,
+                        format!("Saved ({mask})"),
+                        Tone::Success,
+                    ));
+                }
+                key_col = key_col.child(label_row);
+            } else if let Some(mask) = saved_mask {
+                key_col = key_col.child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .child(spacer())
+                        .child(status_badge(k, t, format!("Saved ({mask})"), Tone::Success)),
+                );
             }
-            key_col = key_col.child(label_row);
 
-            let key_input = FilledInput::new(
-                TextInput::new(&s.settings_ui.api_key_edit)
-                    .label(format!(
-                        "{} {}",
-                        provider_display_title(summary),
-                        active_method.label
-                    ))
-                    .placeholder(if saved_mask.is_some() {
-                        "Enter replacement API key..."
-                    } else {
-                        "Paste your API key..."
-                    })
-                    .secure()
-                    .revealed(s.settings_ui.api_key_revealed)
-                    .on_edit(|s: &mut AppState| &mut s.settings_ui.api_key_edit),
-                &s.settings_ui.api_key_edit,
-            )
-            .width(320.0)
-            .build(k, t)
-            .key(format!("provider-api-key-{}", summary.id));
+            let key_input = el().grow(1.0).min_w(200.0).max_w(360.0).shrink().child(
+                FilledInput::new(
+                    TextInput::new(&s.settings_ui.api_key_edit)
+                        .label(format!(
+                            "{} {}",
+                            provider_display_title(summary),
+                            active_method.label
+                        ))
+                        .placeholder(if saved_mask.is_some() {
+                            "Enter replacement API key…"
+                        } else {
+                            "Paste your API key…"
+                        })
+                        .secure()
+                        .revealed(s.settings_ui.api_key_revealed)
+                        .on_edit(|s: &mut AppState| &mut s.settings_ui.api_key_edit),
+                    &s.settings_ui.api_key_edit,
+                )
+                .build(k, t)
+                .key(format!("provider-api-key-{}", summary.id)),
+            );
 
             let reveal_btn = IconButton::new(if s.settings_ui.api_key_revealed {
                 &icons::EYE_OFF
             } else {
                 &icons::EYE
             })
-            .variant(IconButtonVariant::Ghost)
+            .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Regular)
             .label(if s.settings_ui.api_key_revealed {
                 "Hide API key"
@@ -1037,6 +1065,75 @@ fn expanded_provider_body(
             body = body.child(key_col);
         }
 
+        if !optional_search_methods.is_empty() {
+            let saved_count = status.map_or(0, |st| {
+                optional_search_methods
+                    .iter()
+                    .filter(|m| {
+                        st.saved_api_key_masks
+                            .get(&m.id)
+                            .is_some_and(|mask| !mask.trim().is_empty())
+                    })
+                    .count()
+            });
+            let mut trailing = row().shrink().items_center().gap(8.0);
+            if saved_count > 0 {
+                trailing = trailing.child(status_badge(
+                    k,
+                    t,
+                    format!("{saved_count} saved"),
+                    Tone::Success,
+                ));
+            }
+            trailing = trailing.child(
+                secondary_button("Manage search keys")
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                        s.dispatch_tx(
+                            Action::Navigate(NavAction::OpenSettingsIntent {
+                                page: SettingsPageId::ToolAccess,
+                                tab: Some("search".to_owned()),
+                                section: None,
+                                new_provider: false,
+                            }),
+                            tx,
+                        );
+                    })
+                    .build(k)
+                    .key(format!("provider-manage-search-keys-{}", summary.id)),
+            );
+            let mut search_keys_row = row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("Web search tool keys")
+                                .font(t.body)
+                                .color(t.text_base),
+                        )
+                        .child(
+                            text("Configure optional Exa, Parallel, and Perplexity keys in Tool Access → Search.")
+                                .font(t.caption)
+                                .color(t.text_muted)
+                                .wrap(),
+                        ),
+                )
+                .child(trailing);
+            if !plain_api_methods.is_empty() {
+                search_keys_row = search_keys_row
+                    .pt(10.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], t.border_muted);
+            }
+            body = body.child(search_keys_row);
+        }
+
         // 2. Structured credential methods (e.g. Amazon Bedrock `aws_default`, `aws_profile`, `aws_keys`, `api_key`)
         if !structured_methods.is_empty() {
             let active_method = s
@@ -1060,17 +1157,18 @@ fn expanded_provider_body(
             let active_idx = structured_methods
                 .iter()
                 .position(|m| m.id == active_method.id);
-            let method_row = segmented_control(
+            let method_row = el().w_full().min_w(0.0).child(segmented_control(
                 SegmentedControl::new(&labels, active_idx)
                     .label("Credential method")
                     .fit()
+                    .scrolls(true)
                     .on_pick(move |s: &mut AppState, idx, _tx| {
                         if let Some(mid) = ids.get(idx) {
                             s.settings_ui.selected_auth_method_id = Some(mid.clone());
                         }
                     }),
                 k,
-            );
+            ));
             cfg_col = cfg_col.child(method_row);
 
             let empty_edit = rune::TextEdit::new("");
@@ -1333,6 +1431,13 @@ fn expanded_provider_body(
                 ));
             }
             models_block = models_block.child(pills);
+        } else if !summary.models.is_empty() {
+            models_block = models_block.child(
+                text("No models enabled. Choose Manage models to enable models for chat.")
+                    .font(t.caption)
+                    .color(t.text_muted)
+                    .wrap(),
+            );
         }
         body = body.child(models_block);
     }
@@ -1400,7 +1505,7 @@ fn collapse_provider(s: &mut AppState) {
     s.settings_ui.provider_config_field_edits.clear();
 }
 
-fn open_manage_models(s: &mut AppState, provider_id: &str) {
+pub(crate) fn open_manage_models(s: &mut AppState, provider_id: &str) {
     let prev_ws = s.settings_ui.manage_models_workspace_id.clone();
     let next_ws = s
         .resolve_management_workspace_id()
@@ -1491,6 +1596,7 @@ fn provider_card(
         k.interactive_with(header, t.hover, t.pressed)
     };
 
+    let motion = s.motion_tokens();
     if !expanded {
         let mut h = DefaultHasher::new();
         (
@@ -1505,7 +1611,9 @@ fn provider_card(
         let key = format!("provider-card-{}", summary.id);
         return memo(key.as_str(), h.finish(), || {
             col().w_full().child(build_header_row())
-        });
+        })
+        .fold_glide(motion.fold_spring())
+        .fold_feather(14.0);
     }
 
     col()
@@ -1514,10 +1622,11 @@ fn provider_card(
         .child(build_header_row())
         .child(
             expanded_provider_body(s, summary, status, active_ws, k, t)
-                .clip_rounded(0.0)
-                .transition(s.motion_tokens().disclosure_body_transition())
-                .motion_intent(rune::MotionIntent::NONE),
+                .key(format!("provider-body-{}", summary.id))
+                .transition(motion.fold_body_transition()),
         )
+        .fold_glide(motion.fold_spring())
+        .fold_feather(14.0)
 }
 
 /// Shared by onboarding and Models. The socket, not a previous RPC error, owns availability.
@@ -1686,12 +1795,13 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     }
 
     let search_bar = row()
+        .key("providers-search-bar")
         .w_full()
         .items_center()
         .justify_between()
         .flex_wrap()
         .gap(10.0)
-        .py(12.0)
+        .py(0.0)
         .child(
             el().grow(1.0).min_w(184.0).max_w(320.0).child(
                 search_field(&s.settings_ui.provider_search_edit, "Provider or model ID")
@@ -1716,54 +1826,63 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                 Tone::Success
             },
         ));
+    blocks.push(search_bar);
 
-    let mut connected_section = Section::new()
-        .title("Connected providers")
-        .description("Accounts and API keys active for chat and agent turns.")
-        .child(search_bar);
-
+    let fold_growth = s.motion_tokens().fold_growth_spec();
+    let query_empty = s.settings_ui.provider_search_edit.text.trim().is_empty();
     let theme_sig = theme_memo_sig(s, t);
-    if connected_list.is_empty() {
-        let query_empty = s.settings_ui.provider_search_edit.text.trim().is_empty();
-        let mut empty = EmptyState::new(if query_empty {
-            "No providers connected yet"
-        } else {
-            "No matching connected providers"
-        })
-        .icon(&icons::BOT)
-        .subtitle(if query_empty {
-            "Connect a provider below or choose New provider to configure credentials."
-        } else {
-            "Try another provider or model search query."
-        });
-        if query_empty && !disconnected_all.is_empty() {
-            empty = empty.action(
-                secondary_button("New provider")
-                    .icon(&icons::PLUS)
-                    .on_press(|s: &mut AppState| {
-                        s.settings_ui.provider_new_dialog_open = true;
-                    })
-                    .build(k),
-            );
-        }
-        connected_section = connected_section.child(empty.build(k, t));
+    if !query_empty && connected_list.is_empty() && available_list.is_empty() {
+        blocks.push(
+            EmptyState::new("No matching providers")
+                .icon(&icons::BOT)
+                .subtitle("Try another provider or model search query.")
+                .build(k, t),
+        );
     } else {
-        for (entry, status) in connected_list {
-            connected_section = connected_section
-                .child(provider_card(s, entry, status, active_ws, theme_sig, k, t));
+        if query_empty || !connected_list.is_empty() {
+            let mut connected_section = Section::new()
+                .title("Connected providers")
+                .description("Accounts and API keys active for chat and agent turns.")
+                .growth(fold_growth);
+            if connected_list.is_empty() {
+                let mut empty = EmptyState::new("No providers connected yet")
+                    .icon(&icons::BOT)
+                    .subtitle(
+                        "Connect a provider below or choose New provider to configure credentials.",
+                    );
+                if !disconnected_all.is_empty() {
+                    empty = empty.action(
+                        secondary_button("New provider")
+                            .icon(&icons::PLUS)
+                            .on_press(|s: &mut AppState| {
+                                s.settings_ui.provider_new_dialog_open = true;
+                            })
+                            .build(k),
+                    );
+                }
+                connected_section = connected_section.child(empty.build(k, t));
+            } else {
+                for (entry, status) in connected_list {
+                    connected_section = connected_section
+                        .child(provider_card(s, entry, status, active_ws, theme_sig, k, t));
+                }
+            }
+            blocks.push(connected_section.build(k, t));
         }
-    }
-    blocks.push(connected_section.build(k, t));
 
-    if !available_list.is_empty() {
-        let mut available_section = Section::new()
-            .title("Available providers")
-            .description("Expand any provider to enter an API key, OAuth flow, or local runtime.");
-        for (entry, status) in available_list {
-            available_section = available_section
-                .child(provider_card(s, entry, status, active_ws, theme_sig, k, t));
+        if !available_list.is_empty() {
+            let mut available_section = Section::new()
+                .title("Available providers")
+                .description(
+                    "Expand any provider to enter an API key, OAuth flow, or local runtime.",
+                )
+                .growth(fold_growth);
+            for (entry, status) in available_list {
+                available_section = available_section
+                    .child(provider_card(s, entry, status, active_ws, theme_sig, k, t));
+            }
+            blocks.push(available_section.build(k, t));
         }
-        blocks.push(available_section.build(k, t));
     }
 
     let mut overlays = Vec::new();

@@ -1501,6 +1501,10 @@ pub struct ProviderModelSummary {
     pub enabled: bool,
     pub custom: bool,
     pub supports_reasoning: bool,
+    /// `true` when the model supports built-in reasoning (e.g. legacy Gemini 2.5 thinking)
+    /// without exposing discrete `reasoning_efforts` levels for the composer slider.
+    #[serde(default)]
+    pub built_in_reasoning: bool,
     #[serde(default)]
     pub reasoning_efforts: Vec<String>,
     #[serde(default)]
@@ -1520,6 +1524,24 @@ pub struct ProviderSummary {
     pub config: Value,
     #[serde(default)]
     pub capabilities: Value,
+}
+
+impl ProviderSummary {
+    pub fn catalog_state(&self) -> Option<&str> {
+        self.config
+            .get("state")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn catalog_message(&self) -> Option<&str> {
+        self.config
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2604,10 +2626,14 @@ pub struct AppState {
     pub(crate) pending_task_artifact_rpcs: HashMap<u64, PendingTaskArtifactRpc>,
     pub(crate) pending_task_questions_rpcs: HashMap<u64, PendingTaskQuestionsRpc>,
     pub(crate) pending_workspace_list_rpcs: HashMap<u64, (String, u64)>,
-    pub(crate) pending_provider_catalog_refresh_rpcs: HashMap<u64, String>,
+    pub(crate) pending_provider_catalog_refresh_rpcs: HashMap<u64, (String, Option<String>)>,
+    pub(crate) pending_provider_catalog_read_rpcs: HashMap<u64, (String, Option<String>)>,
     pub(crate) pending_provider_api_key_rpcs: HashMap<u64, (String, String)>,
     pub(crate) queued_provider_catalog_refresh: HashSet<String>,
     pub(crate) pending_model_pref_updates: HashMap<u64, PendingModelPrefUpdate>,
+    /// Confirmed `setEnabled` toggles kept while an older `catalog/read` is still in flight
+    /// so its stale snapshot cannot revert a toggle that already succeeded.
+    pub(crate) recently_confirmed_model_prefs: HashMap<(String, String), (bool, u64)>,
     pub(crate) pending_provider_runtime_status_rpcs: HashMap<u64, (String, String)>,
     pub(crate) workspace_list_refresh_queued: HashSet<String>,
     pub(crate) workspace_mutation_seq: u64,
@@ -2630,6 +2656,7 @@ pub struct AppState {
     pub(crate) pending_delete_threads_by_rpc_id: HashMap<u64, String>,
     pub(crate) pending_local_transcript_request_by_thread: HashMap<String, String>,
     pub(crate) last_applied_provider_catalog_rpc_id: u64,
+    pub(crate) last_applied_provider_catalog_by_provider: HashMap<String, u64>,
     pub(crate) last_applied_openai_connectors_rpc_id: u64,
     pub(crate) last_applied_marketplaces_rpc_id: u64,
     pub(crate) pending_workspace_server_starts: HashSet<String>,
@@ -2806,9 +2833,11 @@ impl Default for AppState {
             pending_task_questions_rpcs: HashMap::new(),
             pending_workspace_list_rpcs: HashMap::new(),
             pending_provider_catalog_refresh_rpcs: HashMap::new(),
+            pending_provider_catalog_read_rpcs: HashMap::new(),
             pending_provider_api_key_rpcs: HashMap::new(),
             queued_provider_catalog_refresh: HashSet::new(),
             pending_model_pref_updates: HashMap::new(),
+            recently_confirmed_model_prefs: HashMap::new(),
             pending_provider_runtime_status_rpcs: HashMap::new(),
             workspace_list_refresh_queued: HashSet::new(),
             workspace_mutation_seq: 0,
@@ -2829,6 +2858,7 @@ impl Default for AppState {
             pending_delete_threads_by_rpc_id: HashMap::new(),
             pending_local_transcript_request_by_thread: HashMap::new(),
             last_applied_provider_catalog_rpc_id: 0,
+            last_applied_provider_catalog_by_provider: HashMap::new(),
             last_applied_openai_connectors_rpc_id: 0,
             last_applied_marketplaces_rpc_id: 0,
             pending_workspace_server_starts: HashSet::new(),
@@ -6972,12 +7002,15 @@ impl AppState {
                     self.pending_workspace_list_rpcs
                         .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                     self.pending_provider_catalog_refresh_rpcs
-                        .retain(|_, ws_id| ws_id != &workspace_id);
+                        .retain(|_, (ws_id, _)| ws_id != &workspace_id);
+                    self.pending_provider_catalog_read_rpcs
+                        .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                     self.pending_provider_api_key_rpcs
                         .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                     self.queued_provider_catalog_refresh.remove(&workspace_id);
                     self.pending_model_pref_updates
                         .retain(|_, (ws_id, _, _)| ws_id != &workspace_id);
+                    self.prune_recently_confirmed_model_prefs();
                     self.pending_provider_runtime_status_rpcs
                         .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                     self.workspace_list_refresh_queued.remove(&workspace_id);
@@ -10963,12 +10996,28 @@ impl AppState {
         ids
     }
 
-    /// Returns `true` while a live `cowork/provider/catalog/read` (`refresh: true`) is in flight
+    /// Returns `true` while any live `cowork/provider/catalog/read` (`refresh: true`) is in flight
     /// for `workspace_id`.
     pub fn is_provider_catalog_refreshing(&self, workspace_id: &str) -> bool {
         self.pending_provider_catalog_refresh_rpcs
             .values()
-            .any(|ws_id| ws_id == workspace_id)
+            .any(|(ws_id, _)| ws_id == workspace_id)
+    }
+
+    fn is_full_provider_catalog_refreshing(&self, workspace_id: &str) -> bool {
+        self.pending_provider_catalog_refresh_rpcs
+            .values()
+            .any(|(ws_id, provider)| ws_id == workspace_id && provider.is_none())
+    }
+
+    /// Returns `true` while a full or `provider`-scoped live catalog refresh is in flight
+    /// for `workspace_id`.
+    pub fn is_provider_catalog_refreshing_for(&self, workspace_id: &str, provider: &str) -> bool {
+        self.pending_provider_catalog_refresh_rpcs
+            .values()
+            .any(|(ws_id, scope)| {
+                ws_id == workspace_id && scope.as_deref().is_none_or(|p| p == provider)
+            })
     }
 
     /// Returns `true` while a `cowork/provider/auth/setApiKey` request is in flight for `provider`.
@@ -10990,16 +11039,20 @@ impl AppState {
         let catalog_params = ProviderCatalogReadParams {
             cwd: cwd.clone(),
             refresh: Some(refresh),
+            provider: None,
         };
         if let Some(req_id) = self.send_ws_typed(
             workspace_id,
             "cowork/provider/catalog/read",
             &catalog_params,
             true,
-        ) && refresh
-        {
-            self.pending_provider_catalog_refresh_rpcs
-                .insert(req_id, workspace_id.to_owned());
+        ) {
+            self.pending_provider_catalog_read_rpcs
+                .insert(req_id, (workspace_id.to_owned(), None));
+            if refresh {
+                self.pending_provider_catalog_refresh_rpcs
+                    .insert(req_id, (workspace_id.to_owned(), None));
+            }
         }
         let status_params = ProviderStatusRefreshParams {
             cwd: cwd.clone(),
@@ -11022,7 +11075,7 @@ impl AppState {
 
     fn request_provider_catalog_refresh(&mut self, workspace_id: &str, force_after_mutation: bool) {
         if self.is_workspace_ws_connected(workspace_id) {
-            if self.is_provider_catalog_refreshing(workspace_id) {
+            if self.is_full_provider_catalog_refreshing(workspace_id) {
                 if force_after_mutation {
                     self.queued_provider_catalog_refresh
                         .insert(workspace_id.to_owned());
@@ -11043,12 +11096,59 @@ impl AppState {
         }
     }
 
+    fn request_provider_models_refresh(&mut self, workspace_id: &str, provider: &str) {
+        if self.is_workspace_ws_connected(workspace_id) {
+            if self.is_provider_catalog_refreshing_for(workspace_id, provider) {
+                return;
+            }
+            let cwd = self.workspace_path(workspace_id);
+            let catalog_params = ProviderCatalogReadParams {
+                cwd,
+                refresh: Some(true),
+                provider: Some(provider.to_owned()),
+            };
+            if let Some(req_id) = self.send_ws_typed(
+                workspace_id,
+                "cowork/provider/catalog/read",
+                &catalog_params,
+                true,
+            ) {
+                let entry = (workspace_id.to_owned(), Some(provider.to_owned()));
+                self.pending_provider_catalog_read_rpcs
+                    .insert(req_id, entry.clone());
+                self.pending_provider_catalog_refresh_rpcs
+                    .insert(req_id, entry);
+            }
+        } else if self
+            .workspaces
+            .iter()
+            .any(|ws| ws.id == workspace_id && !ws.archived)
+        {
+            self.workspace_runtime_by_id
+                .entry(workspace_id.to_owned())
+                .or_default()
+                .refresh_providers_on_connect = true;
+            self.ensure_workspace_server_started(workspace_id);
+        }
+    }
+
+    fn prune_recently_confirmed_model_prefs(&mut self) {
+        if let Some(&min_pending) = self.pending_provider_catalog_read_rpcs.keys().min() {
+            self.recently_confirmed_model_prefs
+                .retain(|_, (_, rpc_id)| *rpc_id > min_pending);
+        } else {
+            self.recently_confirmed_model_prefs.clear();
+        }
+    }
+
     fn finish_provider_catalog_refresh_rpc(&mut self, workspace_id: &str, request_id: u64) {
+        self.pending_provider_catalog_read_rpcs.remove(&request_id);
         let removed = self
             .pending_provider_catalog_refresh_rpcs
             .remove(&request_id);
+        self.prune_recently_confirmed_model_prefs();
         if removed.is_some()
-            && !self.is_provider_catalog_refreshing(workspace_id)
+            && !self.is_full_provider_catalog_refreshing(workspace_id)
             && self.queued_provider_catalog_refresh.remove(workspace_id)
             && self.is_workspace_ws_connected(workspace_id)
         {
@@ -11184,6 +11284,12 @@ impl AppState {
             }
             SettingsAction::RefreshProviderCatalog { workspace_id } => {
                 self.request_provider_catalog_refresh(&workspace_id, false);
+            }
+            SettingsAction::RefreshProviderModels {
+                workspace_id,
+                provider,
+            } => {
+                self.request_provider_models_refresh(&workspace_id, &provider);
             }
             SettingsAction::SetProviderApiKey {
                 workspace_id,
@@ -12923,12 +13029,15 @@ impl AppState {
                 self.pending_workspace_list_rpcs
                     .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                 self.pending_provider_catalog_refresh_rpcs
-                    .retain(|_, ws_id| ws_id != &workspace_id);
+                    .retain(|_, (ws_id, _)| ws_id != &workspace_id);
+                self.pending_provider_catalog_read_rpcs
+                    .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                 self.pending_provider_api_key_rpcs
                     .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                 self.queued_provider_catalog_refresh.remove(&workspace_id);
                 self.pending_model_pref_updates
                     .retain(|_, (ws_id, _, _)| ws_id != &workspace_id);
+                self.prune_recently_confirmed_model_prefs();
                 self.pending_provider_runtime_status_rpcs
                     .retain(|_, (ws_id, _)| ws_id != &workspace_id);
                 self.workspace_list_refresh_queued.remove(&workspace_id);
@@ -13448,12 +13557,15 @@ impl AppState {
         self.pending_workspace_list_rpcs
             .retain(|_, (ws_id, _)| ws_id != workspace_id);
         self.pending_provider_catalog_refresh_rpcs
-            .retain(|_, ws_id| ws_id != workspace_id);
+            .retain(|_, (ws_id, _)| ws_id != workspace_id);
+        self.pending_provider_catalog_read_rpcs
+            .retain(|_, (ws_id, _)| ws_id != workspace_id);
         self.pending_provider_api_key_rpcs
             .retain(|_, (ws_id, _)| ws_id != workspace_id);
         self.queued_provider_catalog_refresh.remove(workspace_id);
         self.pending_model_pref_updates
             .retain(|_, (ws_id, _, _)| ws_id != workspace_id);
+        self.prune_recently_confirmed_model_prefs();
         self.pending_provider_runtime_status_rpcs
             .retain(|_, (ws_id, _)| ws_id != workspace_id);
         self.workspace_list_refresh_queued.remove(workspace_id);
@@ -15545,6 +15657,14 @@ impl AppState {
                     && let Ok(preflight) =
                         serde_json::from_value::<CreationPreflightResult>(payload.clone())
                 {
+                    if preflight.ready
+                        && preflight
+                            .checks
+                            .iter()
+                            .all(|c| c.status == "ready" || c.status == "ok")
+                    {
+                        self.shell_ui.dismissed_readiness_signature = None;
+                    }
                     self.workspace_creation_preflight = Some(preflight);
                 }
             }
@@ -15606,23 +15726,73 @@ impl AppState {
                 let target = payload.get("event").unwrap_or(&payload);
                 self.apply_session_usage_event(target);
             }
-            "cowork/provider/catalog/read"
-            | "cowork/provider/customModel/add"
-            | "cowork/provider/customModel/delete"
-            | "cowork/provider/model/setEnabled"
-            | "cowork/provider/model/resetEnabled"
-            | "cowork/provider/model/setCompaction" => {
-                if method == "cowork/provider/model/setEnabled" {
-                    self.pending_model_pref_updates.remove(&request_id);
-                }
-                if request_id == 0 || request_id >= self.last_applied_provider_catalog_rpc_id {
+            "cowork/provider/catalog/read" => {
+                let scope = self
+                    .pending_provider_catalog_read_rpcs
+                    .remove(&request_id)
+                    .and_then(|(_, provider)| provider);
+                if let Some(provider_id) = scope {
+                    let prev_for_provider = self
+                        .last_applied_provider_catalog_by_provider
+                        .get(&provider_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if request_id == 0
+                        || (request_id >= self.last_applied_provider_catalog_rpc_id
+                            && request_id >= prev_for_provider)
+                    {
+                        if request_id > 0 {
+                            self.last_applied_provider_catalog_by_provider
+                                .insert(provider_id.clone(), request_id);
+                        }
+                        self.apply_provider_catalog_event_scoped(
+                            &payload,
+                            Some(&provider_id),
+                            request_id,
+                            false,
+                        );
+                    }
+                } else if request_id == 0 || request_id >= self.last_applied_provider_catalog_rpc_id
+                {
                     self.last_applied_provider_catalog_rpc_id =
                         self.last_applied_provider_catalog_rpc_id.max(request_id);
-                    self.apply_provider_catalog_event(&payload);
+                    self.apply_provider_catalog_event_scoped(&payload, None, request_id, false);
                 }
-                if method == "cowork/provider/catalog/read" {
-                    self.finish_provider_catalog_refresh_rpc(workspace_id, request_id);
+                self.finish_provider_catalog_refresh_rpc(workspace_id, request_id);
+            }
+            "cowork/provider/model/setEnabled" => {
+                // Do not advance `last_applied_provider_catalog_rpc_id` — an in-flight
+                // `catalog/read` issued earlier must still land when it finishes.
+                if let Some((_, provider_id, entries)) =
+                    self.pending_model_pref_updates.remove(&request_id)
+                {
+                    if request_id > 0 && !self.pending_provider_catalog_read_rpcs.is_empty() {
+                        for (model_id, _, requested_enabled) in entries {
+                            let key = (provider_id.clone(), model_id);
+                            let keep = self
+                                .recently_confirmed_model_prefs
+                                .get(&key)
+                                .is_none_or(|&(_, prev_id)| request_id >= prev_id);
+                            if keep {
+                                self.recently_confirmed_model_prefs
+                                    .insert(key, (requested_enabled, request_id));
+                            }
+                        }
+                    }
+                    if !self.apply_model_set_enabled_response(&provider_id, &payload) {
+                        self.apply_provider_catalog_event_scoped(&payload, None, 0, true);
+                    }
+                } else {
+                    self.apply_provider_catalog_event_scoped(&payload, None, 0, true);
                 }
+            }
+            "cowork/provider/customModel/add"
+            | "cowork/provider/customModel/delete"
+            | "cowork/provider/model/resetEnabled"
+            | "cowork/provider/model/setCompaction" => {
+                // Snapshot responses preserve previously fetched reachability state and never
+                // discard an in-flight `catalog/read`.
+                self.apply_provider_catalog_event_scoped(&payload, None, 0, true);
             }
             "cowork/provider/authMethods/read" => {
                 self.apply_provider_auth_methods_event(&payload);
@@ -18961,6 +19131,121 @@ impl AppState {
     }
 
     fn apply_provider_catalog_event(&mut self, evt: &Value) {
+        self.apply_provider_catalog_event_scoped(evt, None, 0, true);
+    }
+
+    fn apply_model_set_enabled_response(&mut self, provider_id: &str, evt: &Value) -> bool {
+        let Some(prov) = self
+            .provider_catalog
+            .iter_mut()
+            .find(|p| p.id == provider_id)
+        else {
+            return false;
+        };
+        let target = evt.get("event").unwrap_or(evt);
+        let mut updated_default = target
+            .get("default")
+            .and_then(|d| d.get(provider_id))
+            .and_then(Value::as_str)
+            .filter(|m| !m.trim().is_empty())
+            .map(str::to_string);
+        if let Some(arr) = target
+            .get("all")
+            .or_else(|| target.get("providers"))
+            .or_else(|| target.get("catalog"))
+            .and_then(Value::as_array)
+            && let Some(entry) = arr
+                .iter()
+                .find(|v| v.get("id").and_then(Value::as_str) == Some(provider_id))
+        {
+            if updated_default.is_none() {
+                updated_default = entry
+                    .get("defaultModel")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.trim().is_empty())
+                    .map(str::to_string);
+            }
+            if let Some(models) = entry.get("models").and_then(Value::as_array) {
+                let enabled_by_id: HashMap<&str, bool> = models
+                    .iter()
+                    .filter_map(|m| {
+                        let id = m.get("id").and_then(Value::as_str)?;
+                        let enabled = m.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                        Some((id, enabled))
+                    })
+                    .collect();
+                for m in &mut prov.models {
+                    if let Some(&enabled) = enabled_by_id.get(m.id.as_str()) {
+                        m.enabled = enabled;
+                    }
+                }
+            }
+        }
+        if let Some(def) = updated_default {
+            self.default_model_by_provider
+                .insert(provider_id.to_string(), def);
+        }
+        self.reoverlay_pending_model_prefs();
+        self.reconcile_reasoning_efforts_with_catalog();
+        self.bump_provider_catalog_rev();
+        self.refresh_creation_preflight();
+        true
+    }
+
+    fn preserve_snapshot_provider_fields(
+        &self,
+        next: &mut ProviderSummary,
+        prev_by_id: &HashMap<String, ProviderSummary>,
+    ) {
+        if next.catalog_state().is_none()
+            && let Some(prev) = prev_by_id.get(&next.id)
+            && prev.catalog_state().is_some()
+            && let Some(obj) = next.config.as_object_mut()
+        {
+            if let Some(st) = prev.config.get("state") {
+                obj.insert("state".to_string(), st.clone());
+            }
+            if let Some(msg) = prev.config.get("message") {
+                obj.insert("message".to_string(), msg.clone());
+            }
+        }
+        if !next.configured
+            && self.workspace_runtime_by_id.values().any(|rt| {
+                rt.provider_statuses
+                    .iter()
+                    .any(|st| st.provider == next.id && (st.connected || st.healthy))
+            })
+        {
+            next.configured = true;
+        }
+    }
+
+    fn reoverlay_recently_confirmed_model_prefs(&mut self, catalog_rpc_id: u64) {
+        if catalog_rpc_id == 0 || self.recently_confirmed_model_prefs.is_empty() {
+            return;
+        }
+        for ((provider_id, model_id), &(enabled, pref_rpc_id)) in
+            &self.recently_confirmed_model_prefs
+        {
+            if pref_rpc_id > catalog_rpc_id
+                && let Some(prov) = self
+                    .provider_catalog
+                    .iter_mut()
+                    .find(|p| p.id == *provider_id)
+                && let Some(m) = prov.models.iter_mut().find(|m| m.id == *model_id)
+            {
+                m.enabled = enabled;
+            }
+        }
+    }
+
+    fn apply_provider_catalog_event_scoped(
+        &mut self,
+        evt: &Value,
+        scope_provider: Option<&str>,
+        catalog_rpc_id: u64,
+        preserve_snapshot_state: bool,
+    ) {
         let target = evt.get("event").unwrap_or(evt);
         let connected: HashSet<&str> = target
             .get("connected")
@@ -18969,6 +19254,20 @@ impl AppState {
             .unwrap_or_default();
         if let Some(defaults) = target.get("default").and_then(Value::as_object) {
             for (prov, model_val) in defaults {
+                if scope_provider.is_some_and(|scope| scope != prov) {
+                    continue;
+                }
+                if scope_provider.is_none()
+                    && catalog_rpc_id > 0
+                    && self
+                        .last_applied_provider_catalog_by_provider
+                        .get(prov)
+                        .copied()
+                        .unwrap_or(0)
+                        > catalog_rpc_id
+                {
+                    continue;
+                }
                 if let Some(model) = model_val.as_str().filter(|m| !m.trim().is_empty()) {
                     self.default_model_by_provider
                         .insert(prov.clone(), model.to_string());
@@ -18981,22 +19280,76 @@ impl AppState {
             .or_else(|| target.get("catalog"))
             .and_then(Value::as_array)
         {
-            for v in arr {
-                if let (Some(id), Some(def)) = (
-                    v.get("id").and_then(Value::as_str),
-                    v.get("defaultModel")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty()),
-                ) {
-                    self.default_model_by_provider
-                        .entry(id.to_string())
-                        .or_insert_with(|| def.to_string());
-                }
-            }
-            self.provider_catalog = arr
+            let prev_by_id: HashMap<String, ProviderSummary> = self
+                .provider_catalog
                 .iter()
-                .filter_map(|v| parse_provider_summary(v, &connected))
+                .cloned()
+                .map(|p| (p.id.clone(), p))
                 .collect();
+            if let Some(target_id) = scope_provider {
+                if let Some(v) = arr
+                    .iter()
+                    .find(|v| v.get("id").and_then(Value::as_str) == Some(target_id))
+                    && let Some(mut next) = parse_provider_summary(v, &connected)
+                {
+                    if let Some(def) = v
+                        .get("defaultModel")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        self.default_model_by_provider
+                            .entry(target_id.to_string())
+                            .or_insert_with(|| def.to_string());
+                    }
+                    if preserve_snapshot_state {
+                        self.preserve_snapshot_provider_fields(&mut next, &prev_by_id);
+                    }
+                    if let Some(existing) =
+                        self.provider_catalog.iter_mut().find(|p| p.id == target_id)
+                    {
+                        *existing = next;
+                    } else {
+                        self.provider_catalog.push(next);
+                    }
+                }
+            } else {
+                for v in arr {
+                    if let (Some(id), Some(def)) = (
+                        v.get("id").and_then(Value::as_str),
+                        v.get("defaultModel")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty()),
+                    ) {
+                        self.default_model_by_provider
+                            .entry(id.to_string())
+                            .or_insert_with(|| def.to_string());
+                    }
+                }
+                let mut next_catalog = Vec::with_capacity(arr.len());
+                for v in arr {
+                    let Some(mut next) = parse_provider_summary(v, &connected) else {
+                        continue;
+                    };
+                    if catalog_rpc_id > 0
+                        && self
+                            .last_applied_provider_catalog_by_provider
+                            .get(&next.id)
+                            .copied()
+                            .unwrap_or(0)
+                            > catalog_rpc_id
+                        && let Some(prev) = prev_by_id.get(&next.id)
+                    {
+                        next_catalog.push(prev.clone());
+                        continue;
+                    }
+                    if preserve_snapshot_state {
+                        self.preserve_snapshot_provider_fields(&mut next, &prev_by_id);
+                    }
+                    next_catalog.push(next);
+                }
+                self.provider_catalog = next_catalog;
+            }
+            self.reoverlay_recently_confirmed_model_prefs(catalog_rpc_id);
             self.reoverlay_pending_model_prefs();
             self.reconcile_reasoning_efforts_with_catalog();
         }
@@ -22597,7 +22950,14 @@ fn parse_provider_model_summary(v: &Value) -> Option<ProviderModelSummary> {
     let supports_reasoning = v
         .get("supportsReasoning")
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| v.get("reasoning").is_some() || !reasoning_efforts.is_empty());
+        .unwrap_or_else(|| {
+            v.get("reasoning").is_some_and(|r| !r.is_null()) || !reasoning_efforts.is_empty()
+        });
+    let built_in_reasoning = v
+        .get("builtInReasoning")
+        .or_else(|| v.pointer("/runtimeOptions/reasoningSupported"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let compaction = v
         .pointer("/runtimeOptions/compaction")
         .or_else(|| v.get("compaction"))
@@ -22610,6 +22970,7 @@ fn parse_provider_model_summary(v: &Value) -> Option<ProviderModelSummary> {
         enabled,
         custom,
         supports_reasoning,
+        built_in_reasoning,
         reasoning_efforts,
         default_reasoning_effort,
         compaction,
@@ -28428,6 +28789,7 @@ mod tests {
                 enabled: true,
                 custom: false,
                 supports_reasoning: true,
+                built_in_reasoning: false,
                 reasoning_efforts: vec![],
                 default_reasoning_effort: None,
                 compaction: Default::default(),
@@ -28526,6 +28888,7 @@ mod tests {
                 enabled: true,
                 custom: false,
                 supports_reasoning: true,
+                built_in_reasoning: false,
                 reasoning_efforts: vec![],
                 default_reasoning_effort: None,
                 compaction: Default::default(),
@@ -28859,6 +29222,7 @@ mod tests {
                 enabled: true,
                 custom: false,
                 supports_reasoning: true,
+                built_in_reasoning: false,
                 reasoning_efforts: vec![],
                 default_reasoning_effort: None,
                 compaction: Default::default(),
@@ -32919,6 +33283,7 @@ mod tests {
                         enabled: true,
                         custom: false,
                         supports_reasoning: true,
+                        built_in_reasoning: false,
                         reasoning_efforts: vec![
                             "low".to_string(),
                             "medium".to_string(),
@@ -32934,6 +33299,7 @@ mod tests {
                         enabled: true,
                         custom: false,
                         supports_reasoning: true,
+                        built_in_reasoning: false,
                         reasoning_efforts: vec![
                             "low".to_string(),
                             "medium".to_string(),
@@ -32948,6 +33314,7 @@ mod tests {
                         enabled: true,
                         custom: false,
                         supports_reasoning: false,
+                        built_in_reasoning: false,
                         reasoning_efforts: Vec::new(),
                         default_reasoning_effort: None,
                         compaction: Default::default(),
@@ -32965,6 +33332,7 @@ mod tests {
                     enabled: true,
                     custom: false,
                     supports_reasoning: true,
+                    built_in_reasoning: false,
                     reasoning_efforts: vec![
                         "low".to_string(),
                         "medium".to_string(),
@@ -43137,5 +43505,258 @@ mod tests {
             assert_eq!(draft.attachments.len(), 1);
             assert!(draft.submission_error.is_some());
         }
+    }
+
+    #[test]
+    fn set_enabled_does_not_discard_inflight_catalog_read_and_preserves_toggle() {
+        let mut state = AppState::default();
+        let ws = WorkspaceRecord::new("ws-1", "Reports", "/tmp/reports", 1);
+        state.workspaces.push(ws);
+        state.active_workspace_id = Some("ws-1".into());
+        state
+            .workspace_socket_by_id
+            .insert("ws-1".into(), WsConnectionState::Connected);
+        state.provider_catalog = vec![
+            ProviderSummary {
+                id: "google".into(),
+                name: "Google".into(),
+                configured: true,
+                config: json!({ "state": "unreachable", "message": "Google offline" }),
+                models: vec![
+                    ProviderModelSummary {
+                        id: "gemini-4-neon".into(),
+                        name: "Gemini 4 Neon".into(),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    ProviderModelSummary {
+                        id: "gemini-4-argon".into(),
+                        name: "Gemini 4 Argon".into(),
+                        enabled: false,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            ProviderSummary {
+                id: "antigravity-acp".into(),
+                name: "Antigravity ACP".into(),
+                configured: true,
+                models: Vec::new(),
+                ..Default::default()
+            },
+        ];
+
+        // 1. Start a full catalog refresh (older RPC).
+        state.dispatch(Action::Settings(SettingsAction::RefreshProviderCatalog {
+            workspace_id: "ws-1".into(),
+        }));
+        let read_req_id = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "cowork/provider/catalog/read" => Some(*request_id),
+                _ => None,
+            })
+            .expect("expected catalog/read request");
+
+        // 2. While catalog/read is in flight, disable gemini-4-neon (newer RPC).
+        state.dispatch(Action::Settings(SettingsAction::SetModelEnabled {
+            workspace_id: "ws-1".into(),
+            provider: "google".into(),
+            model: "gemini-4-neon".into(),
+            enabled: false,
+        }));
+        let toggle_req_id = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest {
+                    request_id, method, ..
+                } if method == "cowork/provider/model/setEnabled" => Some(*request_id),
+                _ => None,
+            })
+            .expect("expected setEnabled request");
+        assert!(toggle_req_id > read_req_id);
+
+        // 3. setEnabled resolves FIRST with reordered models, no state, and without antigravity-acp.
+        state.apply_ws_response(
+            "ws-1",
+            toggle_req_id,
+            "cowork/provider/model/setEnabled",
+            Ok(json!({
+                "event": {
+                    "type": "provider_catalog",
+                    "all": [{
+                        "id": "google",
+                        "name": "Google",
+                        "models": [
+                            { "id": "gemini-4-argon", "displayName": "Gemini 4 Argon", "enabled": false },
+                            { "id": "gemini-4-neon", "displayName": "Gemini 4 Neon", "enabled": false }
+                        ]
+                    }],
+                    "default": { "google": "gemini-4-neon" },
+                    "connected": ["google"]
+                }
+            })),
+        );
+        let google = state
+            .provider_catalog
+            .iter()
+            .find(|p| p.id == "google")
+            .unwrap();
+        assert_eq!(
+            google
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gemini-4-neon", "gemini-4-argon"],
+            "setEnabled must not reorder models in place"
+        );
+        assert_eq!(google.catalog_state(), Some("unreachable"));
+        assert!(!google.models[0].enabled);
+        assert!(
+            state
+                .provider_catalog
+                .iter()
+                .any(|p| p.id == "antigravity-acp"),
+            "setEnabled must not drop unrelated providers"
+        );
+
+        // 4. Older catalog/read resolves later with a new model and stale enabled: true on neon.
+        state.apply_ws_response(
+            "ws-1",
+            read_req_id,
+            "cowork/provider/catalog/read",
+            Ok(json!({
+                "event": {
+                    "type": "provider_catalog",
+                    "all": [
+                        {
+                            "id": "google",
+                            "name": "Google",
+                            "state": "ready",
+                            "models": [
+                                { "id": "gemini-4-neon", "displayName": "Gemini 4 Neon" },
+                                { "id": "gemini-4-carbon", "displayName": "Gemini 4 Carbon" },
+                                {
+                                    "id": "gemini-2.5-pro",
+                                    "displayName": "Gemini 2.5 Pro",
+                                    "reasoning": null,
+                                    "runtimeOptions": { "reasoningSupported": true }
+                                }
+                            ]
+                        },
+                        {
+                            "id": "antigravity-acp",
+                            "name": "Antigravity ACP",
+                            "state": "ready",
+                            "models": []
+                        }
+                    ],
+                    "default": { "google": "gemini-4-neon" },
+                    "connected": ["google", "antigravity-acp"]
+                }
+            })),
+        );
+        let google = state
+            .provider_catalog
+            .iter()
+            .find(|p| p.id == "google")
+            .unwrap();
+        assert_eq!(google.catalog_state(), Some("ready"));
+        assert!(google.models.iter().any(|m| m.id == "gemini-4-carbon"));
+        assert!(
+            !google
+                .models
+                .iter()
+                .find(|m| m.id == "gemini-4-neon")
+                .unwrap()
+                .enabled,
+            "confirmed toggle must survive older in-flight catalog/read"
+        );
+        let g25 = google
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-2.5-pro")
+            .unwrap();
+        assert!(
+            !g25.supports_reasoning,
+            "reasoning: null must not enable effort slider"
+        );
+        assert!(
+            g25.built_in_reasoning,
+            "reasoningSupported must set built_in_reasoning"
+        );
+        assert!(state.recently_confirmed_model_prefs.is_empty());
+
+        // 5. Scoped provider refresh sends only catalog/read with `provider` and merges that entry.
+        state.services.emitted_ws_commands.clear();
+        state.dispatch(Action::Settings(SettingsAction::RefreshProviderModels {
+            workspace_id: "ws-1".into(),
+            provider: "google".into(),
+        }));
+        let sent_methods: Vec<(&str, &Value)> = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .filter_map(|c| match c {
+                WsCommand::SendRequest { method, params, .. } => Some((method.as_str(), params)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent_methods.len(), 1);
+        assert_eq!(sent_methods[0].0, "cowork/provider/catalog/read");
+        assert_eq!(sent_methods[0].1["provider"], "google");
+        assert!(state.is_provider_catalog_refreshing_for("ws-1", "google"));
+        assert!(!state.is_provider_catalog_refreshing_for("ws-1", "openai"));
+        let scoped_id = match state.services.emitted_ws_commands.last().unwrap() {
+            WsCommand::SendRequest { request_id, .. } => *request_id,
+            _ => unreachable!(),
+        };
+        state.apply_ws_response(
+            "ws-1",
+            scoped_id,
+            "cowork/provider/catalog/read",
+            Ok(json!({
+                "event": {
+                    "type": "provider_catalog",
+                    "all": [{ "id": "google", "name": "Google", "state": "ready", "models": [] }],
+                    "default": {},
+                    "connected": ["google"]
+                }
+            })),
+        );
+        assert!(
+            state
+                .provider_catalog
+                .iter()
+                .any(|p| p.id == "antigravity-acp"),
+            "scoped refresh must leave other providers untouched"
+        );
+
+        // 6. Ready preflight clears dismissed readiness banner signature.
+        state.shell_ui.dismissed_readiness_signature = Some("ws-1:provider:blocked:old".into());
+        let preflight_id = state.latest_creation_preflight_rpc_id.unwrap_or(999);
+        state.apply_ws_response(
+            "ws-1",
+            preflight_id,
+            "cowork/creation/preflight",
+            Ok(json!({ "ready": true, "checks": [{ "id": "provider", "status": "ready", "message": "ok" }] })),
+        );
+        assert!(
+            state
+                .workspace_creation_preflight
+                .as_ref()
+                .is_some_and(|p| p.ready)
+        );
+        assert!(state.shell_ui.dismissed_readiness_signature.is_none());
     }
 }

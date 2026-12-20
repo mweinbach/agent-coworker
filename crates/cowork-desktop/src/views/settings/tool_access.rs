@@ -16,7 +16,10 @@ use rune::{El, TextEdit, col, el, row, text};
 use rune_kit::{ControlSize, Dialog, Kit, Select, TextInput};
 use serde_json::{Value, json};
 
-use crate::actions::{Action, NavAction, SettingsAction};
+#[cfg(test)]
+use crate::actions::NavAction;
+use crate::actions::{Action, SettingsAction};
+#[cfg(test)]
 use crate::router::SettingsPageId;
 use crate::state::{AppState, PluginSummary, ProviderStatusSummary, SkillSummary, WorkspaceRecord};
 use crate::theme::{ThemeTokens, layout};
@@ -2521,18 +2524,7 @@ fn search_tab_view(
 fn tool_providers_section(s: &AppState, ws: &WorkspaceRecord, k: &Kit, t: &ThemeTokens) -> El {
     let mut section = Section::new()
         .title("Tool providers")
-        .description("API keys powering local web search tools for models without native search.")
-        .action(
-            secondary_button("Configure in Models")
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                    s.dispatch_tx(
-                        Action::Navigate(NavAction::OpenSettings(Some(SettingsPageId::Models))),
-                        tx,
-                    );
-                })
-                .build(k),
-        );
+        .description("API keys powering local web search tools for models without native search.");
 
     let statuses = workspace_provider_statuses(s, Some(ws.id.as_str()));
     let google_status = statuses.iter().find(|st| st.provider == "google");

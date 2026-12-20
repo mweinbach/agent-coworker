@@ -590,6 +590,8 @@ pub struct CreationPreflightResult {
 pub struct ProviderCatalogReadParams {
     pub cwd: Option<String>,
     pub refresh: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

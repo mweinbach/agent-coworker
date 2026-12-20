@@ -100,6 +100,7 @@ pub struct Section {
     description: Option<String>,
     action: Option<El>,
     rows: Vec<El>,
+    fold_growth: Option<rune::GrowthSpec>,
 }
 
 impl Default for Section {
@@ -116,7 +117,14 @@ impl Section {
             description: None,
             action: None,
             rows: Vec::new(),
+            fold_growth: None,
         }
+    }
+
+    /// Configures height growth animation on the section's row group (for foldable cards).
+    pub fn growth(mut self, spec: rune::GrowthSpec) -> Self {
+        self.fold_growth = Some(spec);
+        self
     }
 
     /// Sets the section heading.
@@ -152,6 +160,15 @@ impl Section {
     /// Builds the header and the hairline-separated row group.
     pub fn build(self, k: &Kit, t: &ThemeTokens) -> El {
         let mut out = col().w_full().min_w(0.0).gap(layout::SPACE_XS);
+        let group_key = self
+            .fold_growth
+            .is_some()
+            .then(|| {
+                self.title
+                    .as_deref()
+                    .map(|title| format!("section-group-{title}"))
+            })
+            .flatten();
         if let Some(title) = self.title {
             let mut header = SectionHeader::new(title);
             if let Some(desc) = self.description {
@@ -183,7 +200,14 @@ impl Section {
             }
             out = out.child(header);
         }
-        out.child(setting_group(t, self.rows))
+        let mut group = setting_group(t, self.rows);
+        if let Some(spec) = self.fold_growth {
+            if let Some(key) = group_key {
+                group = group.key(key);
+            }
+            group = group.growth(spec);
+        }
+        out.child(group)
     }
 }
 
@@ -241,6 +265,7 @@ pub fn operation_banner(s: &AppState, op_key: &str, k: &Kit, t: &ThemeTokens) ->
 /// Size preset for `entity_icon`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntityIconSize {
+    Xs,
     Sm,
     Md,
     Lg,
@@ -249,6 +274,7 @@ pub enum EntityIconSize {
 impl EntityIconSize {
     const fn points(self) -> f32 {
         match self {
+            EntityIconSize::Xs => layout::ROW_ICON,
             EntityIconSize::Sm => 24.0,
             EntityIconSize::Md => layout::LIST_TILE,
             EntityIconSize::Lg => 40.0,
@@ -498,6 +524,11 @@ pub fn entity_icon(
     t: &ThemeTokens,
 ) -> El {
     let dim = size.points();
+    let radius = if size == EntityIconSize::Xs {
+        5.0
+    } else {
+        layout::RADIUS_MD
+    };
     let trimmed = src.map(str::trim).unwrap_or("");
     if trimmed
         .get(..11)
@@ -506,8 +537,8 @@ pub fn entity_icon(
     {
         return el()
             .size(dim, dim)
-            .radius(layout::RADIUS_MD)
-            .clip_rounded(layout::RADIUS_MD)
+            .radius(radius)
+            .clip_rounded(radius)
             .fill(t.panel_bg)
             .border(1.0, t.border_muted)
             .pixels(&px)
@@ -523,8 +554,8 @@ pub fn entity_icon(
     {
         return el()
             .size(dim, dim)
-            .radius(layout::RADIUS_MD)
-            .clip_rounded(layout::RADIUS_MD)
+            .radius(radius)
+            .clip_rounded(radius)
             .fill(t.panel_bg)
             .border(1.0, t.border_muted)
             .pixels(&px)
@@ -554,12 +585,24 @@ pub fn entity_icon(
         3 => (k.alpha(t.warning, 0.12), t.warning),
         _ => (k.alpha(t.search_badges[0], 0.12), t.search_badges[0]),
     };
+    let initials = name_initials(name);
     let font = match size {
+        EntityIconSize::Xs => {
+            if initials.chars().count() > 1 {
+                rune::TextStyle::new(9.5, 600.0).lh(12.0)
+            } else {
+                rune::TextStyle::new(11.0, 600.0).lh(14.0)
+            }
+        }
         EntityIconSize::Lg => k.ty.ui_medium,
         _ => t.ui_small,
     };
 
-    monogram_tile(t, dim, text(name_initials(name)).font(font).color(fg)).fill(bg)
+    let mut tile = monogram_tile(t, dim, text(initials).font(font).color(fg)).fill(bg);
+    if size == EntityIconSize::Xs {
+        tile = tile.radius(radius);
+    }
+    tile
 }
 
 /// Normalized workspace management target with `one_off_chat` folders collapsed

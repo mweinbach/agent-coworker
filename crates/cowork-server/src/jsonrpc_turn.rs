@@ -2991,6 +2991,7 @@ impl ServerRuntimeState {
                 task_bridge,
                 cost_tracker_bridge: None,
                 on_workflow_progress: Some(on_workflow_progress),
+                on_code_mode_call: None,
                 in_task_context,
                 stop_after_step: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 before_tool_invocation: Some(before_tool_hook),

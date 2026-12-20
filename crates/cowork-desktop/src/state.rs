@@ -9697,14 +9697,26 @@ impl AppState {
                             )
                         });
                         let tail_start = last_user_idx.map(|i| i + 1).unwrap_or(0);
-                        let failed_tool_ids: Vec<String> = rt.feed[tail_start..]
+                        let tail = &rt.feed[tail_start..];
+                        let tail_tool_ids: std::collections::HashSet<&str> = tail
+                            .iter()
+                            .filter_map(|item| match item {
+                                FeedItem::Tool { id, .. } => Some(id.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        let failed_tool_ids: Vec<String> = tail
                             .iter()
                             .filter_map(|item| match item {
                                 FeedItem::Tool {
                                     id,
                                     status: ToolRunStatus::Failed,
                                     ..
-                                } => Some(id.clone()),
+                                } if !cowork_protocol::code_mode::code_mode_parent_item_id(id)
+                                    .is_some_and(|parent| tail_tool_ids.contains(parent)) =>
+                                {
+                                    Some(id.clone())
+                                }
                                 _ => None,
                             })
                             .collect();
@@ -25884,6 +25896,89 @@ mod tests {
             .expect("expected tool-retry turn/start");
         assert_eq!(retry_tool["input"], HIDDEN_RETRY_TURN_PROMPT);
         assert_eq!(retry_tool["retry"]["toolItemIds"], json!(["tool-fail-1"]));
+
+        // Nested Code Mode child failures are skipped when their parent `codeMode` is present
+        // (both when the parent caught the error and succeeded, and when the parent itself failed).
+        let feed = &mut state.thread_runtime_by_id.get_mut("th-1").unwrap().feed;
+        feed.push(FeedItem::Tool {
+            id: "toolCall:t1:cm-ok".to_string(),
+            tool_name: "codeMode".to_string(),
+            title: None,
+            call_id: None,
+            status: ToolRunStatus::Completed,
+            input: json!({ "code": "try { await tools.read('x'); } catch {}" }),
+            output: Some(json!({ "ok": true })),
+            error: None,
+            diff: None,
+            streaming: false,
+            timestamp_ms: 5,
+            completed_at_ms: Some(6),
+            output_truncated: false,
+        });
+        feed.push(FeedItem::Tool {
+            id: "toolCall:t1:cm-ok:codeMode:child-1".to_string(),
+            tool_name: "read".to_string(),
+            title: None,
+            call_id: None,
+            status: ToolRunStatus::Failed,
+            input: json!({ "filePath": "x" }),
+            output: None,
+            error: Some("ENOENT".to_string()),
+            diff: None,
+            streaming: false,
+            timestamp_ms: 5,
+            completed_at_ms: Some(6),
+            output_truncated: false,
+        });
+        feed.push(FeedItem::Tool {
+            id: "toolCall:t1:cm-fail".to_string(),
+            tool_name: "codeMode".to_string(),
+            title: None,
+            call_id: None,
+            status: ToolRunStatus::Failed,
+            input: json!({ "code": "await tools.read('y');" }),
+            output: None,
+            error: Some("ENOENT".to_string()),
+            diff: None,
+            streaming: false,
+            timestamp_ms: 7,
+            completed_at_ms: Some(8),
+            output_truncated: false,
+        });
+        feed.push(FeedItem::Tool {
+            id: "toolCall:t1:cm-fail:codeMode:child-2".to_string(),
+            tool_name: "read".to_string(),
+            title: None,
+            call_id: None,
+            status: ToolRunStatus::Failed,
+            input: json!({ "filePath": "y" }),
+            output: None,
+            error: Some("ENOENT".to_string()),
+            diff: None,
+            streaming: false,
+            timestamp_ms: 7,
+            completed_at_ms: Some(8),
+            output_truncated: false,
+        });
+        state.dispatch(Action::Chat(ChatAction::RetryFailedTurn {
+            thread_id: "th-1".to_string(),
+        }));
+        let retry_nested = state
+            .services
+            .emitted_ws_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WsCommand::SendRequest { method, params, .. } if method == "turn/start" => {
+                    Some(params.clone())
+                }
+                _ => None,
+            })
+            .expect("expected nested tool-retry turn/start");
+        assert_eq!(
+            retry_nested["retry"]["toolItemIds"],
+            json!(["tool-fail-1", "toolCall:t1:cm-fail"])
+        );
     }
 
     #[test]

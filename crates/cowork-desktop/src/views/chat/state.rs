@@ -508,9 +508,28 @@ impl ChatUiState {
     }
 
     pub(super) fn has_open_diff(&self, item: &FeedItem, pending: &[ChatInteraction]) -> bool {
-        matches!(item, FeedItem::Tool { id, status, .. }
-            if self.tool_diff_states.contains_key(id)
-                && self.is_tool_expanded(id, awaiting_tool_approval(pending, id) || *status == ToolRunStatus::Failed))
+        let FeedItem::Tool {
+            id,
+            tool_name,
+            status,
+            ..
+        } = item
+        else {
+            return false;
+        };
+        let default_open = awaiting_tool_approval(pending, id) || *status == ToolRunStatus::Failed;
+        if self.tool_diff_states.contains_key(id) && self.is_tool_expanded(id, default_open) {
+            return true;
+        }
+        if cowork_protocol::code_mode::is_code_mode_tool_name(tool_name)
+            && !self.tool_diff_states.is_empty()
+        {
+            return self.tool_diff_states.keys().any(|k| {
+                super::model::parse_code_mode_step_id(k).is_some_and(|(parent, _)| parent == id)
+                    && self.is_tool_expanded(k, default_open)
+            });
+        }
+        false
     }
 
     /// Toggles an individual tool detail card relative to its current state.

@@ -208,6 +208,8 @@ pub trait TaskToolBridge: Send + Sync {
 pub type DnsOverrideFn =
     Arc<dyn Fn(&str, u16) -> Result<(Vec<IpAddr>, Option<SocketAddr>), String> + Send + Sync>;
 
+pub use cowork_js_vm::{CodeModeCallEvent, CodeModeCallEventSink};
+
 pub type TodosUpdatedCallback = Arc<dyn Fn(Vec<Value>) + Send + Sync>;
 
 pub type WorkflowProgressCallback = Arc<dyn Fn(Value) + Send + Sync>;
@@ -268,6 +270,8 @@ pub struct ToolExecutionContext {
     pub advanced_memory_store: Option<Arc<AdvancedMemoryStore>>,
     pub on_todos_updated: Option<TodosUpdatedCallback>,
     pub on_workflow_progress: Option<WorkflowProgressCallback>,
+    /// Optional lifecycle observer for nested tool calls executed inside harness `codeMode`.
+    pub on_code_mode_call: Option<CodeModeCallEventSink>,
     pub cost_tracker_bridge: Option<Arc<dyn CostTrackerBridge>>,
     pub cancel_rx: Option<watch::Receiver<bool>>,
     pub dns_override_for_tests: Option<DnsOverrideFn>,
@@ -431,6 +435,7 @@ impl ToolExecutionContext {
             advanced_memory_store: None,
             on_todos_updated: None,
             on_workflow_progress: None,
+            on_code_mode_call: None,
             cost_tracker_bridge: None,
             cancel_rx: None,
             dns_override_for_tests: None,

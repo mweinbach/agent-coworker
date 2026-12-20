@@ -64,19 +64,26 @@ fn collect_turn_tools(feed: &[FeedItem], msg_idx: usize) -> Vec<super::state::To
             break;
         }
     }
-    feed[start..msg_idx]
-        .iter()
-        .filter_map(|item| match item {
-            FeedItem::Tool {
-                id,
-                tool_name,
-                title,
-                status,
-                input,
-                output,
-                error,
-                ..
-            } => Some(super::state::ToolSourceEntry {
+    let mut out = Vec::new();
+    for (offset, item) in feed[start..msg_idx].iter().enumerate() {
+        let index = start + offset;
+        let FeedItem::Tool {
+            id,
+            tool_name,
+            title,
+            status,
+            input,
+            output,
+            error,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        let has_children = super::model::has_runtime_code_mode_children(feed, index, id);
+        let parsed = super::model::legacy_code_mode_calls(tool_name, input, has_children, false);
+        if parsed.is_empty() {
+            out.push(super::state::ToolSourceEntry {
                 id: id.clone(),
                 tool_name: tool_name.clone(),
                 title: title.clone(),
@@ -84,10 +91,23 @@ fn collect_turn_tools(feed: &[FeedItem], msg_idx: usize) -> Vec<super::state::To
                 input: input.clone(),
                 output: output.clone(),
                 error: error.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
+            });
+        } else {
+            let total = parsed.len();
+            for (sub, call) in parsed.into_iter().enumerate() {
+                out.push(super::state::ToolSourceEntry {
+                    id: super::model::code_mode_step_id(id, sub, total),
+                    tool_name: call.tool_name,
+                    title: None,
+                    status: *status,
+                    input: call.input,
+                    output: (total == 1).then(|| output.clone()).flatten(),
+                    error: (total == 1).then(|| error.clone()).flatten(),
+                });
+            }
+        }
+    }
+    out
 }
 
 impl<'s> FeedRefs<'s> {

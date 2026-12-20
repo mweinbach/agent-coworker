@@ -13,6 +13,10 @@ use std::rc::Rc;
 
 use base64::Engine;
 use chrono::{DateTime, Datelike, Local, TimeZone};
+use cowork_protocol::code_mode::{
+    ParsedCodeModeCall, code_mode_parent_item_id, code_mode_root_item_id, extract_code_mode_calls,
+    is_code_mode_tool_name, is_code_mode_wait_tool_name,
+};
 use cowork_protocol::{TurnAttachmentInputPart, TurnReference};
 use rune_kit::diff::{self, FileDiff};
 use serde_json::Value;
@@ -230,18 +234,160 @@ fn repeats_native_command(previous: &FeedItem, code: &str) -> bool {
         || serde_json::to_string(&cmd).is_ok_and(|quoted| code.contains(&quoted))
 }
 
+/// Synthetic step ID for one statically parsed call inside a legacy/streaming `codeMode` item.
+/// Single-call scripts reuse `parent_id` so existing disclosure and diff keys stay unchanged.
+pub(super) fn code_mode_step_id(parent_id: &str, index: usize, total: usize) -> String {
+    if total == 1 {
+        parent_id.to_owned()
+    } else {
+        format!("{parent_id}:step:{index}")
+    }
+}
+
+/// Splits a multi-call synthetic `codeMode` step ID (`<parent>:step:<index>`).
+pub(super) fn parse_code_mode_step_id(step_id: &str) -> Option<(&str, usize)> {
+    let (parent, idx) = step_id.rsplit_once(":step:")?;
+    (!parent.is_empty()).then_some((parent, idx.parse().ok()?))
+}
+
+/// Returns `true` when `feed[index + 1..]` (before the next user message) contains at least one
+/// runtime-emitted nested tool item belonging to the `codeMode` item `id`.
+pub(super) fn has_runtime_code_mode_children(feed: &[FeedItem], index: usize, id: &str) -> bool {
+    for item in &feed[index.saturating_add(1)..] {
+        if is_user_message(item) {
+            break;
+        }
+        if let FeedItem::Tool { id: child_id, .. } = item
+            && code_mode_parent_item_id(child_id) == Some(id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Statically parsed `tools.*(...)` calls for a `codeMode` item that has no runtime-emitted child
+/// tool items (historical transcripts or scripts still streaming their arguments).
+pub(super) fn legacy_code_mode_calls(
+    tool_name: &str,
+    input: &Value,
+    has_runtime_children: bool,
+    developer_mode: bool,
+) -> Vec<ParsedCodeModeCall> {
+    if developer_mode || has_runtime_children || !is_code_mode_tool_name(tool_name) {
+        return Vec::new();
+    }
+    command_script(input)
+        .map(extract_code_mode_calls)
+        .unwrap_or_default()
+}
+
+/// Compact label summarizing distinct tool names parsed from a failed multi-call legacy script.
+pub(super) fn format_parsed_code_mode_summary_name(calls: &[ParsedCodeModeCall]) -> String {
+    let mut names = Vec::new();
+    for call in calls {
+        if !names
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&call.tool_name))
+        {
+            names.push(call.tool_name.clone());
+        }
+    }
+    match names.as_slice() {
+        [] => "Code Mode".to_string(),
+        [one] => humanize_tool_name(one),
+        [first, second] => format!(
+            "{} + {}",
+            humanize_tool_name(first),
+            humanize_tool_name(second)
+        ),
+        [first, rest @ ..] => format!("{} + {} more", humanize_tool_name(first), rest.len()),
+    }
+}
+
+fn is_code_mode_wait_hidden(
+    feed: &[FeedItem],
+    index: usize,
+    input: &Value,
+    output: Option<&Value>,
+    status: ToolRunStatus,
+) -> bool {
+    if matches!(status, ToolRunStatus::Failed | ToolRunStatus::Declined) {
+        return false;
+    }
+    if input.get("terminate") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    let out_status = output.and_then(|o| o.get("status")).and_then(Value::as_str);
+    if out_status == Some("cancelled") {
+        return false;
+    }
+    if status == ToolRunStatus::Completed && out_status == Some("running") {
+        return true;
+    }
+    let Some(cell_id) = json_str(input, &["cellId", "cell_id"]) else {
+        return false;
+    };
+    for (cm_index, item) in feed[..index].iter().enumerate().rev() {
+        if is_user_message(item) {
+            break;
+        }
+        if let FeedItem::Tool {
+            id: cm_id,
+            tool_name,
+            output: cm_output,
+            ..
+        } = item
+            && is_code_mode_tool_name(tool_name)
+            && cm_output
+                .as_ref()
+                .and_then(|o| json_str(o, &["cellId", "cell_id"]))
+                == Some(cell_id)
+        {
+            return has_runtime_code_mode_children(feed, cm_index, cm_id);
+        }
+    }
+    false
+}
+
 /// Newest first, so checking the displayed page need not walk earlier history.
 pub(super) fn displayable_indices(
     feed: &[FeedItem],
     developer_mode: bool,
 ) -> impl Iterator<Item = usize> + Clone {
+    // Children always appear after their parent `codeMode` item, so walking newest-first sees
+    // every emitted child before reaching its parent without an upfront scan of the full feed.
+    let mut code_mode_parents_with_children: HashSet<&str> = HashSet::new();
     feed.iter()
         .enumerate()
         .rev()
         .filter_map(move |(index, item)| {
+            if let FeedItem::Tool { id, .. } = item
+                && let Some(parent_id) = code_mode_parent_item_id(id)
+            {
+                code_mode_parents_with_children.insert(parent_id);
+            }
             let visible = match item {
                 FeedItem::Todos { .. } => false,
                 FeedItem::Log { .. } | FeedItem::System { .. } => developer_mode,
+                FeedItem::Tool {
+                    id,
+                    tool_name,
+                    status,
+                    ..
+                } if !developer_mode && is_code_mode_tool_name(tool_name) => {
+                    matches!(status, ToolRunStatus::Failed | ToolRunStatus::Declined)
+                        || !code_mode_parents_with_children.contains(id.as_str())
+                }
+                FeedItem::Tool {
+                    tool_name,
+                    input,
+                    output,
+                    status,
+                    ..
+                } if !developer_mode && is_code_mode_wait_tool_name(tool_name) => {
+                    !is_code_mode_wait_hidden(feed, index, input, output.as_ref(), *status)
+                }
                 FeedItem::Tool {
                     tool_name,
                     input,
@@ -506,34 +652,93 @@ impl ActivityGroup {
         })
     }
 
+    #[cfg(test)]
     pub fn current_action(&self, feed: &[FeedItem]) -> String {
-        match self.active_tool(feed) {
-            Some(FeedItem::Tool { tool_name, .. }) => live_phrase(step_kind(tool_name), tool_name),
+        self.current_action_for_mode(feed, false)
+    }
+
+    pub(super) fn current_action_for_mode(
+        &self,
+        feed: &[FeedItem],
+        developer_mode: bool,
+    ) -> String {
+        let active = self.indices.iter().rev().copied().find(|&i| {
+            matches!(
+                feed[i],
+                FeedItem::Tool {
+                    status: ToolRunStatus::Pending | ToolRunStatus::Running,
+                    ..
+                }
+            )
+        });
+        match active.map(|i| (i, &feed[i])) {
+            Some((
+                index,
+                FeedItem::Tool {
+                    id,
+                    tool_name,
+                    input,
+                    ..
+                },
+            )) => {
+                let has_children = has_runtime_code_mode_children(feed, index, id);
+                let parsed = legacy_code_mode_calls(tool_name, input, has_children, developer_mode);
+                if let Some(last) = parsed.last() {
+                    live_phrase(step_kind(&last.tool_name), &last.tool_name)
+                } else {
+                    live_phrase(step_kind(tool_name), tool_name)
+                }
+            }
             _ => "Thinking".to_string(),
         }
     }
 
+    #[cfg(test)]
     pub fn summary_label(&self, feed: &[FeedItem]) -> String {
-        let steps: Vec<_> = self
-            .items(feed)
-            .filter_map(|item| {
-                let FeedItem::Tool {
-                    tool_name,
-                    input,
-                    status,
-                    ..
-                } = item
-                else {
-                    return None;
-                };
+        self.summary_label_for_mode(feed, false)
+    }
+
+    pub(super) fn summary_label_for_mode(&self, feed: &[FeedItem], developer_mode: bool) -> String {
+        let mut steps = Vec::new();
+        for &index in &self.indices {
+            let FeedItem::Tool {
+                id,
+                tool_name,
+                input,
+                status,
+                ..
+            } = &feed[index]
+            else {
+                continue;
+            };
+            let has_children = has_runtime_code_mode_children(feed, index, id);
+            let parsed = legacy_code_mode_calls(tool_name, input, has_children, developer_mode);
+            if parsed.is_empty() {
                 let kind = step_kind(tool_name);
-                Some(StepFact {
+                steps.push(StepFact {
                     kind,
                     status: *status,
                     name: step_name(kind, tool_name, input),
-                })
-            })
-            .collect();
+                });
+            } else if parsed.len() > 1
+                && matches!(status, ToolRunStatus::Failed | ToolRunStatus::Declined)
+            {
+                steps.push(StepFact {
+                    kind: StepKind::Other,
+                    status: *status,
+                    name: Some(format_parsed_code_mode_summary_name(&parsed)),
+                });
+            } else {
+                for call in parsed {
+                    let kind = step_kind(&call.tool_name);
+                    steps.push(StepFact {
+                        kind,
+                        status: *status,
+                        name: step_name(kind, &call.tool_name, &call.input),
+                    });
+                }
+            }
+        }
         if steps.is_empty() {
             "Thought".to_string()
         } else {
@@ -596,7 +801,10 @@ fn chat_runs<'a>(
 }
 
 fn activity_disclosure(feed: &[FeedItem], indices: &[usize]) -> (String, bool) {
-    let id = format!("activity-{}", item_id(&feed[indices[0]]));
+    let id = format!(
+        "activity-{}",
+        code_mode_root_item_id(item_id(&feed[indices[0]]))
+    );
     let failed = indices.iter().any(|&i| {
         matches!(
             feed[i],
@@ -1306,21 +1514,46 @@ pub fn tool_line_stats(
 }
 
 /// Sums [`tool_line_stats`] over a group's tools: the `+N −N` at the end of its summary.
-pub(super) fn group_line_stats<'a>(items: impl Iterator<Item = &'a FeedItem>) -> (usize, usize) {
+pub(super) fn group_line_stats(
+    feed: &[FeedItem],
+    indices: &[usize],
+    developer_mode: bool,
+) -> (usize, usize) {
     let mut total = (0, 0);
-    for item in items {
-        if let FeedItem::Tool {
+    for &index in indices {
+        let FeedItem::Tool {
+            id,
             tool_name,
             input,
             output,
             diff,
             ..
-        } = item
-            && let Some((added, removed)) =
+        } = &feed[index]
+        else {
+            continue;
+        };
+        let parsed = legacy_code_mode_calls(
+            tool_name,
+            input,
+            has_runtime_code_mode_children(feed, index, id),
+            developer_mode,
+        );
+        if parsed.is_empty() {
+            if let Some((added, removed)) =
                 tool_line_stats(tool_name, input, output.as_ref(), diff.as_deref())
-        {
-            total.0 += added;
-            total.1 += removed;
+            {
+                total.0 += added;
+                total.1 += removed;
+            }
+        } else {
+            for call in parsed {
+                if let Some((added, removed)) =
+                    tool_line_stats(&call.tool_name, &call.input, None, None)
+                {
+                    total.0 += added;
+                    total.1 += removed;
+                }
+            }
         }
     }
     total
@@ -3789,5 +4022,164 @@ mod tests {
         let active = group.active_tool(&feed).expect("active tool");
         assert_eq!(item_timestamp_ms(active), 18_000);
         assert_eq!(group.current_action(&feed), "Running Code Mode");
+    }
+
+    #[test]
+    fn code_mode_runtime_children_fold_wrappers_and_preserve_group_id() {
+        use crate::demo_tool;
+        use ToolRunStatus::{Completed, Failed, Running};
+
+        let mut feed = vec![demo_tool(
+            "toolCall:t1:cm1",
+            "codeMode",
+            Running,
+            json!({ "code": "await tools.read({ filePath: 'src/lib.rs' });", "yieldMs": 0 }),
+            None,
+            1_000,
+        )];
+        let (vis_before, _) = select_feed_window(&feed, false, 20);
+        assert_eq!(vis_before, vec![0]);
+        let groups_before = build_chat_render_items(&feed, &vis_before, true);
+        let [ChatRenderItem::ActivityGroup(g_before)] = groups_before.as_slice() else {
+            panic!("expected single group before child arrives");
+        };
+        assert_eq!(g_before.id, "activity-toolCall:t1:cm1");
+        assert_eq!(g_before.current_action(&feed), "Reading file");
+        assert_eq!(
+            g_before.current_action_for_mode(&feed, true),
+            "Running Code Mode"
+        );
+
+        // Parent yields a cell and a runtime nested `read` starts; `codeMode` hides behind it.
+        if let FeedItem::Tool { status, output, .. } = &mut feed[0] {
+            *status = Completed;
+            *output = Some(json!({ "status": "running", "cellId": "cell-7" }));
+        }
+        feed.push(demo_tool(
+            "toolCall:t1:cm1:codeMode:u1",
+            "read",
+            Running,
+            json!({ "filePath": "src/lib.rs" }),
+            None,
+            1_100,
+        ));
+        feed.push(demo_tool(
+            "toolCall:t1:wait1",
+            "codeModeWait",
+            Completed,
+            json!({ "cellId": "cell-7" }),
+            Some(json!({ "status": "running", "cellId": "cell-7" })),
+            1_200,
+        ));
+        feed.push(demo_tool(
+            "toolCall:t1:wait2",
+            "codeModeWait",
+            Completed,
+            json!({ "cellId": "cell-7" }),
+            Some(json!({ "ok": true })),
+            1_300,
+        ));
+
+        let (vis_after, _) = select_feed_window(&feed, false, 20);
+        assert_eq!(
+            vis_after,
+            vec![1],
+            "only the real nested read should be visible"
+        );
+        let groups_after = build_chat_render_items(&feed, &vis_after, true);
+        let [ChatRenderItem::ActivityGroup(g_after)] = groups_after.as_slice() else {
+            panic!("expected single group after child arrives");
+        };
+        assert_eq!(
+            g_after.id, "activity-toolCall:t1:cm1",
+            "group disclosure ID must stay stable when leading codeMode hides"
+        );
+        assert_eq!(g_after.current_action(&feed), "Reading file");
+
+        // Developer mode reveals the wrapper and polling calls again.
+        let (vis_dev, _) = select_feed_window(&feed, true, 20);
+        assert_eq!(vis_dev, vec![0, 1, 2, 3]);
+
+        // A failed `codeMode` wrapper stays visible even when it has runtime children.
+        feed.push(demo_tool(
+            "toolCall:t1:cm-fail",
+            "codeMode",
+            Failed,
+            json!({ "code": "await tools.read('a.rs'); throw new Error('boom');" }),
+            None,
+            2_000,
+        ));
+        feed.push(demo_tool(
+            "toolCall:t1:cm-fail:codeMode:u2",
+            "read",
+            Completed,
+            json!({ "filePath": "a.rs" }),
+            Some(json!("ok")),
+            2_100,
+        ));
+        let (vis_fail, _) = select_feed_window(&feed, false, 20);
+        assert_eq!(vis_fail, vec![1, 4, 5]);
+        assert!(has_runtime_code_mode_children(
+            &feed,
+            4,
+            "toolCall:t1:cm-fail"
+        ));
+    }
+
+    #[test]
+    fn legacy_code_mode_summaries_and_line_stats_use_parsed_calls() {
+        use crate::demo_tool;
+        use ToolRunStatus::{Completed, Failed};
+
+        let feed = [
+            demo_tool(
+                "cm-multi",
+                "codeMode",
+                Completed,
+                json!({
+                    "code": r#"
+                        await tools.webSearch({ query: "lutnick nvidia" });
+                        await tools.webFetch({ url: "https://example.com" });
+                        await tools.edit({ filePath: "notes.md", oldString: "a", newString: "a\nb\nc" });
+                    "#
+                }),
+                None,
+                100,
+            ),
+            demo_tool(
+                "cm-err",
+                "codeMode",
+                Failed,
+                json!({ "code": "await tools.webSearch('a'); await tools.webFetch('https://x');" }),
+                None,
+                200,
+            ),
+        ];
+        let g = ActivityGroup {
+            id: "activity-cm-multi".into(),
+            indices: vec![0],
+            is_live: false,
+            is_retryable: false,
+            default_open: false,
+        };
+        assert_eq!(
+            g.summary_label(&feed),
+            "Searched the web, fetched a page, edited a file"
+        );
+        assert_eq!(g.summary_label_for_mode(&feed, true), "Used Code Mode");
+        assert_eq!(group_line_stats(&feed, &[0], false), (2, 0));
+        assert_eq!(group_line_stats(&feed, &[0], true), (0, 0));
+
+        let g_err = ActivityGroup {
+            id: "activity-cm-err".into(),
+            indices: vec![1],
+            is_live: false,
+            is_retryable: true,
+            default_open: true,
+        };
+        assert_eq!(
+            g_err.summary_label(&feed),
+            "Using Web Search + Web Fetch, 1 failed"
+        );
     }
 }

@@ -44,11 +44,12 @@ pub use code_mode_tool::{
 };
 pub use context::{
     ASK_SKIP_TOKEN, AgentControlBridge, ApprovalDecisionRequest, ApprovalHandler,
-    BeforeToolInvocationHook, BuiltinTool, CostTrackerBridge, DnsOverrideFn, HtmlPreviewBridge,
-    HtmlPreviewConsoleMessage, HtmlPreviewRequest, HtmlPreviewResponse, McpSampler,
-    McpSamplingMessage, McpSamplingRequest, McpSamplingResponse, StructuredQuestionOption,
-    StructuredUserQuestion, TaskToolBridge, ThreadControlBridge, TodosUpdatedCallback, ToolError,
-    ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult, WorkflowProgressCallback,
+    BeforeToolInvocationHook, BuiltinTool, CodeModeCallEvent, CodeModeCallEventSink,
+    CostTrackerBridge, DnsOverrideFn, HtmlPreviewBridge, HtmlPreviewConsoleMessage,
+    HtmlPreviewRequest, HtmlPreviewResponse, McpSampler, McpSamplingMessage, McpSamplingRequest,
+    McpSamplingResponse, StructuredQuestionOption, StructuredUserQuestion, TaskToolBridge,
+    ThreadControlBridge, TodosUpdatedCallback, ToolError, ToolExecutionContext,
+    ToolExecutionPolicy, ToolOutput, ToolResult, WorkflowProgressCallback,
     assert_read_path_allowed, assert_write_path_allowed, canonicalize_with_missing_tail,
     cowork_home_read_roots, create_read_path_checker, lexical_tool_path,
     normalize_and_validate_args, normalize_lexical_path, protected_credential_roots,

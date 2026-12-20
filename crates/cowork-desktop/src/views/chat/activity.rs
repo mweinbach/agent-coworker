@@ -24,16 +24,19 @@ use crate::views::base::{
     secondary_button, trace_card, trace_detail_text, trace_output,
 };
 
+use cowork_protocol::code_mode::is_code_mode_tool_name;
+
 use super::attachments::{decode_image_from_uri, fitted_image, image_placeholder};
 use super::icons;
 use super::markdown::{MarkdownHooks, desktop_markdown};
 use super::model::{
     ActivityGroup, StepKind, active_child_agent_labels, ascii_contains_ignore_case,
-    awaiting_tool_approval, command_line, command_script, extract_tool_diff,
-    format_duration_compact, format_tool_card, group_line_stats, image_read_path,
-    item_is_streaming, item_timestamp_ms, middle_truncate_path, step_kind, step_object, step_verb,
-    tool_code_preview, tool_diff_fingerprint, tool_file_path, tool_line_stats, tool_text_output,
-    truncate_text,
+    awaiting_tool_approval, code_mode_step_id, command_line, command_script, extract_tool_diff,
+    format_duration_compact, format_parsed_code_mode_summary_name, format_tool_card,
+    group_line_stats, has_runtime_code_mode_children, image_read_path, item_is_streaming,
+    item_timestamp_ms, legacy_code_mode_calls, middle_truncate_path, parse_code_mode_step_id,
+    step_kind, step_object, step_verb, tool_code_preview, tool_diff_fingerprint, tool_file_path,
+    tool_line_stats, tool_text_output, truncate_text,
 };
 use super::row_version::{
     hash_activity_item_ui, hash_feed_item_or_rev, item_has_images, item_has_math, resolve_item_rev,
@@ -77,10 +80,20 @@ pub(super) struct ActivityCardContext<'a> {
 }
 
 impl ActivityCardContext<'_> {
+    fn developer_mode(&self, s: &AppState) -> bool {
+        s.desktop_settings.developer_mode && !self.is_agent_viewer
+    }
+
     /// A settled card and a settled step within a live card depend on the same item state.
     fn version(&self, s: &AppState, indices: &[usize], state: impl Hash) -> u64 {
         let mut h = DefaultHasher::new();
-        (self.shared_version, state, indices.len()).hash(&mut h);
+        (
+            self.shared_version,
+            self.developer_mode(s),
+            state,
+            indices.len(),
+        )
+            .hash(&mut h);
         let mut uses_agents = false;
         for &index in indices {
             let item = &self.feed[index];
@@ -91,6 +104,9 @@ impl ActivityCardContext<'_> {
             if let FeedItem::Tool { id, tool_name, .. } = item {
                 awaiting_tool_approval(self.pending_interactions, id).hash(&mut h);
                 uses_agents |= ascii_contains_ignore_case(tool_name, "agent");
+                if is_code_mode_tool_name(tool_name) {
+                    has_runtime_code_mode_children(self.feed, index, id).hash(&mut h);
+                }
             }
             if item_has_math(item) {
                 super::math::raster_generation().hash(&mut h);
@@ -106,9 +122,13 @@ impl ActivityCardContext<'_> {
     }
 }
 
-fn live_group_phrase(group: &ActivityGroup, ctx: &ActivityCardContext<'_>) -> String {
+fn live_group_phrase(
+    group: &ActivityGroup,
+    ctx: &ActivityCardContext<'_>,
+    developer_mode: bool,
+) -> String {
     let active_agents = active_child_agent_labels(ctx.agents);
-    let action = group.current_action(ctx.feed);
+    let action = group.current_action_for_mode(ctx.feed, developer_mode);
     match active_agents.len() {
         0 => action,
         _ if action != "Thinking" => action,
@@ -127,6 +147,7 @@ pub(super) fn build_activity_group_card(
     group: &ActivityGroup,
     ctx: &ActivityCardContext<'_>,
 ) -> El {
+    let developer_mode = ctx.developer_mode(s);
     let expanded = s
         .chat_ui
         .is_activity_expanded(&group.id, group.default_open);
@@ -153,6 +174,96 @@ pub(super) fn build_activity_group_card(
             let mut cells = Vec::with_capacity(group.indices.len() + usize::from(group.is_live));
             for (pos, &index) in group.indices.iter().enumerate() {
                 let item = &ctx.feed[index];
+                let can_memo = interactive && !item_is_streaming(item) && !open_diff(item);
+                if let FeedItem::Tool {
+                    id,
+                    tool_name,
+                    status,
+                    input,
+                    output,
+                    error,
+                    streaming,
+                    timestamp_ms,
+                    completed_at_ms,
+                    output_truncated,
+                    ..
+                } = item
+                {
+                    let has_children = has_runtime_code_mode_children(ctx.feed, index, id);
+                    let parsed =
+                        legacy_code_mode_calls(tool_name, input, has_children, developer_mode);
+                    let total = parsed.len();
+                    if total > 0
+                        && !(total > 1
+                            && matches!(status, ToolRunStatus::Failed | ToolRunStatus::Declined))
+                    {
+                        let script = command_script(input);
+                        for (sub, call) in parsed.into_iter().enumerate() {
+                            let cell_key = format!("{}:node:{pos}:{sub}", group.id);
+                            let build_sub = || {
+                                let synthetic = FeedItem::Tool {
+                                    id: code_mode_step_id(id, sub, total),
+                                    tool_name: call.tool_name,
+                                    title: None,
+                                    call_id: None,
+                                    status: *status,
+                                    input: call.input,
+                                    output: None,
+                                    error: (total == 1).then(|| error.clone()).flatten(),
+                                    diff: None,
+                                    streaming: *streaming,
+                                    timestamp_ms: *timestamp_ms,
+                                    completed_at_ms: *completed_at_ms,
+                                    output_truncated: *output_truncated,
+                                };
+                                let extra = ParsedCodeModeExtra {
+                                    script,
+                                    raw_input: input,
+                                    raw_output: output.as_ref(),
+                                    raw_error: error.as_deref(),
+                                    script_default_open: matches!(
+                                        status,
+                                        ToolRunStatus::Failed | ToolRunStatus::Declined
+                                    ),
+                                };
+                                build_step_cell_inner(s, k, t, &synthetic, ctx, None, Some(extra))
+                                    .key(cell_key.as_str())
+                                    .fold_glide(fold_spring)
+                                    .fold_feather(12.0)
+                            };
+                            cells.push(if can_memo {
+                                memo(
+                                    cell_key.as_str(),
+                                    ctx.version(s, &[index], (pos, sub, keep_reasoning_open)),
+                                    build_sub,
+                                )
+                            } else {
+                                build_sub()
+                            });
+                        }
+                        continue;
+                    }
+                    if total > 1 {
+                        let cell_key = format!("{}:node:{pos}", group.id);
+                        let summary_name = format_parsed_code_mode_summary_name(&parsed);
+                        let build_cell = || {
+                            build_step_cell_inner(s, k, t, item, ctx, Some(&summary_name), None)
+                                .key(cell_key.as_str())
+                                .fold_glide(fold_spring)
+                                .fold_feather(12.0)
+                        };
+                        cells.push(if can_memo {
+                            memo(
+                                cell_key.as_str(),
+                                ctx.version(s, &[index], (pos, keep_reasoning_open)),
+                                build_cell,
+                            )
+                        } else {
+                            build_cell()
+                        });
+                        continue;
+                    }
+                }
                 let cell_key = format!("{}:node:{pos}", group.id);
                 let build_cell = || {
                     let cell = match item {
@@ -165,7 +276,7 @@ pub(super) fn build_activity_group_card(
                         .fold_glide(fold_spring)
                         .fold_feather(12.0)
                 };
-                let cell = if interactive && !item_is_streaming(item) && !open_diff(item) {
+                let cell = if can_memo {
                     memo(
                         cell_key.as_str(),
                         ctx.version(s, &[index], (pos, keep_reasoning_open)),
@@ -177,7 +288,7 @@ pub(super) fn build_activity_group_card(
                 cells.push(cell);
             }
             if group.is_live {
-                let phrase = live_group_phrase(group, ctx);
+                let phrase = live_group_phrase(group, ctx, developer_mode);
                 let footer_label = if let Some(FeedItem::Tool { timestamp_ms, .. }) =
                     group.active_tool(ctx.feed)
                     && *timestamp_ms > 0
@@ -263,16 +374,22 @@ fn build_group_summary(
     expanded: bool,
     ctx: &ActivityCardContext<'_>,
 ) -> El {
-    let (added, removed) = group_line_stats(group.items(ctx.feed));
+    let developer_mode = ctx.developer_mode(s);
+    let (added, removed) = group_line_stats(ctx.feed, &group.indices, developer_mode);
     let started_at_ms = item_timestamp_ms(&ctx.feed[group.indices[0]]);
     let mut tools = group
-        .items(ctx.feed)
-        .filter(|item| matches!(item, FeedItem::Tool { .. }));
-    let only_step = tools.next().filter(|_| tools.next().is_none());
+        .indices
+        .iter()
+        .copied()
+        .filter(|&i| matches!(ctx.feed[i], FeedItem::Tool { .. }));
+    let only_step = tools
+        .next()
+        .filter(|_| tools.next().is_none())
+        .map(|i| (i, &ctx.feed[i]));
 
     let mut summary = if group.is_live {
         let active_agents = active_child_agent_labels(ctx.agents);
-        let phrase = live_group_phrase(group, ctx);
+        let phrase = live_group_phrase(group, ctx, developer_mode);
         let indicator = s.chat_ui.working_orbs.slot(ctx.is_agent_viewer).show(
             ctx.thread_id,
             t.accent,
@@ -303,24 +420,41 @@ fn build_group_summary(
             live = live.help(active_agents.join(", "));
         }
         live
-    } else if let Some(FeedItem::Tool {
-        tool_name,
-        input,
-        status,
-        title,
-        ..
-    }) = only_step
+    } else if let Some((
+        only_idx,
+        FeedItem::Tool {
+            id,
+            tool_name,
+            input,
+            status,
+            title,
+            ..
+        },
+    )) = only_step
     {
-        let kind = step_kind(tool_name);
-        let mut line = TraceSummary::new(step_verb(kind, tool_name, *status)).object(
-            step_display_object(kind, tool_name, input, title.as_deref()),
+        let parsed = legacy_code_mode_calls(
+            tool_name,
+            input,
+            has_runtime_code_mode_children(ctx.feed, only_idx, id),
+            developer_mode,
         );
-        if let Some((word, tone)) = step_status_word(*status, false) {
-            line = line.status(word, tone);
+        if parsed.len() > 1 {
+            TraceSummary::new(group.summary_label_for_mode(ctx.feed, developer_mode))
+        } else {
+            let (eff_name, eff_input, eff_title) = match parsed.first() {
+                Some(call) => (call.tool_name.as_str(), &call.input, None),
+                None => (tool_name.as_str(), input, title.as_deref()),
+            };
+            let kind = step_kind(eff_name);
+            let mut line = TraceSummary::new(step_verb(kind, eff_name, *status))
+                .object(step_display_object(kind, eff_name, eff_input, eff_title));
+            if let Some((word, tone)) = step_status_word(*status, false) {
+                line = line.status(word, tone);
+            }
+            line
         }
-        line
     } else {
-        TraceSummary::new(group.summary_label(ctx.feed))
+        TraceSummary::new(group.summary_label_for_mode(ctx.feed, developer_mode))
     };
 
     if !group.is_live {
@@ -513,12 +647,34 @@ fn step_display_object(
     }
 }
 
+/// Parent `codeMode` payload attached to a statically parsed legacy/streaming step cell so its
+/// disclosure still exposes the originating JavaScript script and raw JSON payload.
+struct ParsedCodeModeExtra<'a> {
+    script: Option<&'a str>,
+    raw_input: &'a Value,
+    raw_output: Option<&'a Value>,
+    raw_error: Option<&'a str>,
+    script_default_open: bool,
+}
+
 fn build_step_cell(
     s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
     item: &FeedItem,
     ctx: &ActivityCardContext<'_>,
+) -> El {
+    build_step_cell_inner(s, k, t, item, ctx, None, None)
+}
+
+fn build_step_cell_inner(
+    s: &AppState,
+    k: &Kit,
+    t: &ThemeTokens,
+    item: &FeedItem,
+    ctx: &ActivityCardContext<'_>,
+    verb_override: Option<&str>,
+    parsed_extra: Option<ParsedCodeModeExtra<'_>>,
 ) -> El {
     let FeedItem::Tool {
         id,
@@ -542,9 +698,15 @@ fn build_step_cell(
     let expanded = s.chat_ui.is_tool_expanded(id, default_open);
     let agent_ref = extract_child_agent_ref(tool_name, input, output.as_ref(), ctx.agents);
 
-    let mut object = step_display_object(kind, tool_name, input, title.as_deref());
+    let (verb, mut object) = if let Some(verb) = verb_override {
+        (std::borrow::Cow::Owned(verb.to_owned()), String::new())
+    } else {
+        let object = step_display_object(kind, tool_name, input, title.as_deref());
+        (step_verb(kind, tool_name, *status), object)
+    };
     // A subagent reads as its title when the thread knows it, else as its task.
-    if let Some((_, Some(agent_title))) = &agent_ref
+    if verb_override.is_none()
+        && let Some((_, Some(agent_title))) = &agent_ref
         && (object.is_empty() || kind == StepKind::Subagent)
     {
         object = agent_title.clone();
@@ -552,7 +714,7 @@ fn build_step_cell(
     let (added, removed) =
         tool_line_stats(tool_name, input, output.as_ref(), diff.as_deref()).unwrap_or_default();
 
-    let mut step = TraceStep::new(step_verb(kind, tool_name, *status))
+    let mut step = TraceStep::new(verb)
         .object(object)
         .diff_stat(added, removed);
     if let Some((word, tone)) = step_status_word(*status, awaiting_approval) {
@@ -583,18 +745,32 @@ fn build_step_cell(
         _ => {
             let toggle_id = id.clone();
             let toggle_thread_id = ctx.thread_id.to_string();
+            let is_agent_viewer = ctx.is_agent_viewer;
             step = step.open(expanded).on_toggle(move |s: &mut AppState| {
                 s.chat_ui.toggle_tool(&toggle_id, expanded);
                 if !expanded {
-                    ensure_tool_diff_state_loaded(s, &toggle_thread_id, &toggle_id);
+                    ensure_tool_diff_state_loaded(
+                        s,
+                        &toggle_thread_id,
+                        &toggle_id,
+                        is_agent_viewer,
+                    );
                 }
             });
             if expanded {
-                step.body(build_step_body(s, k, t, kind, item, ctx))
-                    .body_transition(
-                        s.motion_tokens().fold_body_transition(),
-                        rune::MotionIntent::NONE,
-                    )
+                step.body(build_step_body_inner(
+                    s,
+                    k,
+                    t,
+                    kind,
+                    item,
+                    ctx,
+                    parsed_extra,
+                ))
+                .body_transition(
+                    s.motion_tokens().fold_body_transition(),
+                    rune::MotionIntent::NONE,
+                )
             } else {
                 step
             }
@@ -621,13 +797,14 @@ fn format_tool_error_display(raw: &str) -> &str {
 /// What an opened step shows in its cell: its error, then by kind a command block and output, a
 /// read's path and image, an edit's diff, or the tool's formatted fields; then any images the
 /// tool returned, a truncation note, and the raw JSON disclosure.
-fn build_step_body(
+fn build_step_body_inner(
     s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
     kind: StepKind,
     item: &FeedItem,
     ctx: &ActivityCardContext<'_>,
+    parsed_extra: Option<ParsedCodeModeExtra<'_>>,
 ) -> El {
     let FeedItem::Tool {
         id,
@@ -809,16 +986,87 @@ fn build_step_body(
         body = body.child(build_diff_section_preview(k, t, id, current_fp, &files));
     }
 
+    let (raw_input, raw_output, raw_error) = match parsed_extra {
+        Some(extra) => {
+            if let Some(script) = extra.script {
+                body = body.child(build_script_disclosure_section(
+                    s,
+                    k,
+                    t,
+                    id,
+                    script,
+                    extra.script_default_open,
+                    copied_for_item,
+                ));
+            }
+            (extra.raw_input, extra.raw_output, extra.raw_error)
+        }
+        None => (input, output.as_ref(), error.as_deref()),
+    };
+
     body.child(build_raw_io_section(
         s,
         k,
         t,
         id,
-        input,
-        output.as_ref(),
-        error.as_deref(),
+        raw_input,
+        raw_output,
+        raw_error,
         copied_for_item,
     ))
+}
+
+fn build_script_disclosure_section(
+    s: &AppState,
+    k: &Kit,
+    t: &ThemeTokens,
+    tool_id: &str,
+    script: &str,
+    default_open: bool,
+    copied_key: Option<&str>,
+) -> El {
+    let script_key = format!("{tool_id}:script");
+    let preview_id = script_key.clone();
+    let open = default_open ^ s.chat_ui.expanded_raw_io.contains(&script_key);
+    let toggle_btn = quiet_button(if open { "Hide script" } else { "Show script" })
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut AppState| {
+            if !s.chat_ui.expanded_raw_io.remove(&script_key) {
+                s.chat_ui.expanded_raw_io.insert(script_key.clone());
+            }
+        })
+        .build(k)
+        .key(if open {
+            format!("script-hide:{tool_id}")
+        } else {
+            format!("script-toggle:{tool_id}")
+        });
+
+    let mut container = col()
+        .key(format!("script-disclosure:{tool_id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(
+            row()
+                .key(format!("script-toggle-row:{tool_id}"))
+                .w_full()
+                .items_center()
+                .transition(rune::Transition::none())
+                .child(toggle_btn),
+        );
+    if open {
+        container = container.child(build_code_preview_block(
+            k,
+            t,
+            &preview_id,
+            "JavaScript",
+            "javascript",
+            script,
+            copied_key,
+        ));
+    }
+    container
 }
 
 /// A decoded image in the trace: bordered, rounded, at most 420 pt wide.
@@ -922,29 +1170,65 @@ fn find_tool_item_in_state<'a>(
     s: &'a AppState,
     thread_id: &str,
     tool_id: &str,
-) -> Option<&'a FeedItem> {
-    s.thread_runtime_by_id
-        .get(thread_id)?
-        .feed
+) -> Option<(usize, &'a [FeedItem], &'a FeedItem)> {
+    let feed = s.thread_runtime_by_id.get(thread_id)?.feed.as_slice();
+    let idx = feed
         .iter()
-        .rev()
-        .find(|item| matches!(item, FeedItem::Tool { id, .. } if id == tool_id))
+        .rposition(|item| matches!(item, FeedItem::Tool { id, .. } if id == tool_id))?;
+    Some((idx, feed, &feed[idx]))
 }
 
-fn ensure_tool_diff_state_loaded(s: &mut AppState, thread_id: &str, tool_id: &str) {
-    let inspected = find_tool_item_in_state(s, thread_id, tool_id).and_then(|item| match item {
-        FeedItem::Tool {
-            tool_name,
-            input,
-            output,
-            diff,
-            ..
-        } => Some((
-            tool_diff_fingerprint(tool_name, input, output.as_ref(), diff.as_deref()),
-            extract_tool_diff(tool_name, input, output.as_ref(), diff.as_deref()),
-        )),
-        _ => None,
-    });
+fn ensure_tool_diff_state_loaded(
+    s: &mut AppState,
+    thread_id: &str,
+    tool_id: &str,
+    is_agent_viewer: bool,
+) {
+    let developer_mode = s.desktop_settings.developer_mode && !is_agent_viewer;
+    let (lookup_id, sub_index) = match parse_code_mode_step_id(tool_id) {
+        Some((parent, sub)) => (parent, Some(sub)),
+        None => (tool_id, None),
+    };
+    let inspected =
+        find_tool_item_in_state(s, thread_id, lookup_id).and_then(|(idx, feed, item)| {
+            let FeedItem::Tool {
+                id,
+                tool_name,
+                input,
+                output,
+                diff,
+                ..
+            } = item
+            else {
+                return None;
+            };
+            if is_code_mode_tool_name(tool_name) {
+                let parsed = legacy_code_mode_calls(
+                    tool_name,
+                    input,
+                    has_runtime_code_mode_children(feed, idx, id),
+                    developer_mode,
+                );
+                let target = match sub_index {
+                    Some(sub) => parsed.get(sub),
+                    None if parsed.len() == 1 => parsed.first(),
+                    None => None,
+                };
+                if let Some(call) = target {
+                    return Some((
+                        tool_diff_fingerprint(&call.tool_name, &call.input, None, None),
+                        extract_tool_diff(&call.tool_name, &call.input, None, None),
+                    ));
+                }
+                if sub_index.is_some() {
+                    return None;
+                }
+            }
+            Some((
+                tool_diff_fingerprint(tool_name, input, output.as_ref(), diff.as_deref()),
+                extract_tool_diff(tool_name, input, output.as_ref(), diff.as_deref()),
+            ))
+        });
     let Some((fp, extracted)) = inspected else {
         return;
     };
@@ -1529,13 +1813,13 @@ mod tests {
             output_truncated: false,
         });
 
-        ensure_tool_diff_state_loaded(&mut s, "th-1", "call-1");
+        ensure_tool_diff_state_loaded(&mut s, "th-1", "call-1", false);
         let rev_1 = s.chat_ui.tool_diff_rev.get("call-1").copied().unwrap_or(0);
         let fp_1 = s.chat_ui.tool_diff_fingerprints.get("call-1").copied();
         assert!(fp_1.is_some());
 
         // Calling again without changes must be a no-op (preserve rev).
-        ensure_tool_diff_state_loaded(&mut s, "th-1", "call-1");
+        ensure_tool_diff_state_loaded(&mut s, "th-1", "call-1", false);
         assert_eq!(s.chat_ui.tool_diff_rev.get("call-1").copied(), Some(rev_1));
 
         // Update tool diff live and verify DiffState refreshes with a new fingerprint and rev.
@@ -1549,7 +1833,7 @@ mod tests {
                     .into(),
             );
         }
-        ensure_tool_diff_state_loaded(&mut s, "th-1", "call-1");
+        ensure_tool_diff_state_loaded(&mut s, "th-1", "call-1", false);
         let rev_2 = s.chat_ui.tool_diff_rev.get("call-1").copied().unwrap_or(0);
         let fp_2 = s.chat_ui.tool_diff_fingerprints.get("call-1").copied();
         assert!(rev_2 > rev_1, "updated diff must bump tool_diff_rev");
@@ -1906,5 +2190,182 @@ mod tests {
                 .any(|tx| tx.contains("\"error\": \"Error: Document types are not supported\"")),
             "raw JSON payload must keep exact original error string: {texts:?}"
         );
+    }
+
+    #[test]
+    fn legacy_code_mode_renders_real_tool_steps_and_script_toggle() {
+        use rune::{Cx, Env, Runtime};
+
+        fn view(s: &AppState, _: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(false, false, false);
+            let rt = &s.thread_runtime_by_id["th-1"];
+            let group = ActivityGroup {
+                id: "activity-cm".into(),
+                indices: (0..rt.feed.len()).collect(),
+                is_live: false,
+                is_retryable: false,
+                default_open: true,
+            };
+            let ctx = ActivityCardContext {
+                thread_id: "th-1",
+                is_agent_viewer: false,
+                workspace_id: None,
+                workspace_path: None,
+                feed: &rt.feed,
+                item_revs: &rt.item_revs,
+                pending_interactions: &[],
+                agents: &[],
+                external_cache: None,
+                copied_key: None,
+                shared_version: 0,
+                inline_turn_started_at_ms: None,
+            };
+            build_activity_group_card(s, &k, &t, "group:activity-cm", &group, &ctx)
+        }
+
+        let screenshot_script = r#"const raw = await tools.read({ filePath: "C:\\Users\\maxw6\\Documents\\Reports\\.cowork\\.cowork-scratchpad\\codeMode-call_17396528638166435099.json", offset: 1, limit: 1000 });
+const cleaned = String(raw).split("\n").map(l => l.replace(/^\d+:\s?/, "")).join("\n");
+return JSON.parse(cleaned);"#;
+
+        let mut s = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        s.thread_runtime_by_id
+            .entry("th-1".into())
+            .or_default()
+            .replace_feed(vec![crate::demo_tool(
+                "cm-read",
+                "codeMode",
+                ToolRunStatus::Completed,
+                json!({ "code": screenshot_script }),
+                Some(json!({ "ok": true })),
+                1_000,
+            )]);
+        s.chat_ui.toggle_tool("cm-read", false);
+
+        let mut rt = Runtime::new(s, view, (760.0, 900.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let a11y = rt.accessibility_json().to_string();
+        assert!(
+            a11y.contains("Read codeMode-call_17396528638166435099.json"),
+            "expected parsed Read step instead of Code Mode: {a11y}"
+        );
+        assert!(
+            !a11y.contains("Code Mode"),
+            "parsed single-call script should not label itself Code Mode: {a11y}"
+        );
+        assert!(rt.find("script-toggle:cm-read").is_some());
+        assert!(rt.presented("code-preview:cm-read:script").is_none());
+
+        // Toggling Show script reveals the underlying JavaScript code preview.
+        rt.update(|s, _| {
+            s.chat_ui.expanded_raw_io.insert("cm-read:script".into());
+        });
+        rt.frame(0.0);
+        assert!(rt.presented("code-preview:cm-read:script").is_some());
+
+        // Developer mode reverts to the raw Code Mode step.
+        rt.update(|s, _| {
+            s.desktop_settings.developer_mode = true;
+        });
+        rt.frame(0.0);
+        assert!(rt.accessibility_json().to_string().contains("Code Mode"));
+
+        // Multi-call legacy script expands into separate real tool steps.
+        rt.update(|s, _| {
+            s.desktop_settings.developer_mode = false;
+            s.thread_runtime_by_id
+                .get_mut("th-1")
+                .unwrap()
+                .replace_feed(vec![crate::demo_tool(
+                    "cm-multi",
+                    "codeMode",
+                    ToolRunStatus::Completed,
+                    json!({
+                        "code": r#"
+                            await tools.webSearch({ query: "lutnick nvidia" });
+                            await tools.webFetch({ url: "https://example.com/report" });
+                        "#
+                    }),
+                    None,
+                    2_000,
+                )]);
+            s.chat_ui.toggle_tool("cm-multi:step:0", false);
+        });
+        rt.frame(0.0);
+        let multi_a11y = rt.accessibility_json().to_string();
+        assert!(
+            multi_a11y.contains("Searched the web, fetched a page"),
+            "{multi_a11y}"
+        );
+        assert!(multi_a11y.contains("lutnick nvidia"), "{multi_a11y}");
+        assert!(
+            multi_a11y.contains("https://example.com/report"),
+            "{multi_a11y}"
+        );
+        assert!(rt.find("script-toggle:cm-multi:step:0").is_some());
+        assert!(rt.find("script-toggle:cm-multi:step:1").is_none());
+
+        // Failed multi-call legacy script stays as one summarized step with the raw script visible.
+        rt.update(|s, _| {
+            s.thread_runtime_by_id
+                .get_mut("th-1")
+                .unwrap()
+                .replace_feed(vec![crate::demo_tool(
+                    "cm-fail-multi",
+                    "codeMode",
+                    ToolRunStatus::Failed,
+                    json!({
+                        "code": r#"
+                            await tools.webSearch({ query: "alpha" });
+                            await tools.webFetch({ url: "https://example.com/beta" });
+                        "#
+                    }),
+                    None,
+                    3_000,
+                )]);
+        });
+        rt.frame(0.0);
+        let fail_multi_a11y = rt.accessibility_json().to_string();
+        assert!(
+            fail_multi_a11y.contains("Web Search + Web Fetch"),
+            "{fail_multi_a11y}"
+        );
+        assert!(rt.find("script-toggle:cm-fail-multi:step:0").is_none());
+        assert!(rt.presented("code-preview:cm-fail-multi").is_some());
+
+        // Failed codeMode with a runtime child does not re-parse and duplicate the child call.
+        rt.update(|s, _| {
+            s.thread_runtime_by_id
+                .get_mut("th-1")
+                .unwrap()
+                .replace_feed(vec![
+                    crate::demo_tool(
+                        "toolCall:t1:cm-rt-fail",
+                        "codeMode",
+                        ToolRunStatus::Failed,
+                        json!({ "code": "await tools.read({ filePath: 'a.rs' }); throw new Error('boom');" }),
+                        None,
+                        4_000,
+                    ),
+                    crate::demo_tool(
+                        "toolCall:t1:cm-rt-fail:codeMode:u1",
+                        "read",
+                        ToolRunStatus::Completed,
+                        json!({ "filePath": "a.rs" }),
+                        Some(json!("ok")),
+                        4_100,
+                    ),
+                ]);
+        });
+        rt.frame(0.0);
+        let rt_fail_a11y = rt.accessibility_json().to_string();
+        assert_eq!(
+            rt_fail_a11y.matches("Read a.rs").count(),
+            1,
+            "runtime child should not be duplicated by static parsing: {rt_fail_a11y}"
+        );
+        assert!(rt_fail_a11y.contains("Code Mode"), "{rt_fail_a11y}");
     }
 }

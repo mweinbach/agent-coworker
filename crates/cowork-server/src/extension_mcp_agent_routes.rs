@@ -635,6 +635,7 @@ impl ChildTurnExecutor for ServerChildTurnExecutor {
             task_bridge: None,
             cost_tracker_bridge: None,
             on_workflow_progress: None,
+            on_code_mode_call: None,
             in_task_context: false,
             stop_after_step: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             before_tool_invocation: Some(child_before_tool),

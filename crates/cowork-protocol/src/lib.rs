@@ -14,6 +14,7 @@
 //!   `cowork-server __export-jsonrpc-schema`.
 
 pub mod chart;
+pub mod code_mode;
 pub mod envelope;
 pub mod file_change;
 pub mod genui;

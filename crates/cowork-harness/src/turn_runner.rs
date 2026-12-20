@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -22,12 +23,12 @@ use cowork_providers::{
 };
 use cowork_sandbox::{SandboxPolicy, policy_allows_network};
 use cowork_tools::{
-    ApprovalDecisionRequest, ApprovalHandler, CatalogToolSearchTool, CodeModeCells, CodeModeTool,
-    CostTrackerBridge, DeferredToolCatalog, StructuredQuestionOption, StructuredUserQuestion,
-    ToolBatchCall, ToolExecutionContext, ToolMap, ToolOutput, assert_write_path_allowed,
-    canonicalize_with_missing_tail, create_builtin_tools, execute_tool_batch,
-    maybe_spill_tool_output_with_inner, native_mcp_server_allowed, normalize_lexical_path,
-    protected_credential_roots,
+    ApprovalDecisionRequest, ApprovalHandler, CatalogToolSearchTool, CodeModeCallEvent,
+    CodeModeCallEventSink, CodeModeCells, CodeModeTool, CostTrackerBridge, DeferredToolCatalog,
+    StructuredQuestionOption, StructuredUserQuestion, ToolBatchCall, ToolExecutionContext, ToolMap,
+    ToolOutput, assert_write_path_allowed, canonicalize_with_missing_tail, create_builtin_tools,
+    execute_tool_batch, maybe_spill_tool_output_with_inner, native_mcp_server_allowed,
+    normalize_lexical_path, protected_credential_roots,
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -347,12 +348,14 @@ impl TurnStepRunner {
         } else {
             false
         };
+        let code_mode_events_open = Arc::new(AtomicBool::new(true));
         let teardown = TurnTeardownGuard {
             tool_ctx,
             installed_cost_bridge,
             codex_catalog: self.codex_catalog.clone(),
             steer: Arc::clone(steer),
             interactions: Arc::clone(interactions),
+            code_mode_events_open: Arc::clone(&code_mode_events_open),
             completed_normally: false,
         };
 
@@ -766,30 +769,46 @@ impl TurnStepRunner {
             )
         });
 
-        let mut projector = StreamEventProjector::new(
+        let projector = Arc::new(Mutex::new(StreamEventProjector::new(
             &self.cfg.thread_id,
             ProjectorCapabilities {
                 tool_retry_lineage: self.cfg.tool_retry_lineage,
             },
-        );
+        )));
 
-        let retry_tracker = ToolRetryAttemptTracker::new(self.tool_retry_targets.clone());
+        let retry_tracker = Arc::new(ToolRetryAttemptTracker::new(
+            self.tool_retry_targets.clone(),
+        ));
         let emit_stream_event = |proj: &mut StreamEventProjector, ev: &StreamEvent| {
-            let annotated = retry_tracker.observe(ev);
-            for notif in proj.project(annotated.as_ref().unwrap_or(ev)) {
-                sink.send_notification(&notif.method, notif.params);
-            }
+            project_and_send(proj, &retry_tracker, sink.as_ref(), ev);
+        };
+        let make_code_mode_sink = |call_id: &str| -> CodeModeCallEventSink {
+            let item_prefix = format!("toolCall:{}:", self.cfg.turn_id);
+            let parent_key = projector
+                .lock()
+                .current_tool_item_id(&self.cfg.turn_id, call_id)
+                .and_then(|id| id.strip_prefix(&item_prefix))
+                .unwrap_or(call_id)
+                .to_owned();
+            build_code_mode_call_sink(
+                self.cfg.turn_id.clone(),
+                parent_key,
+                Arc::clone(&projector),
+                Arc::clone(&retry_tracker),
+                Arc::clone(&sink),
+                Arc::clone(&code_mode_events_open),
+            )
         };
 
         emit_stream_event(
-            &mut projector,
+            &mut projector.lock(),
             &StreamEvent::TurnStarted {
                 turn_id: self.cfg.turn_id.clone(),
             },
         );
         if let Some((ref user_text, ref client_msg_id)) = self.cfg.initial_user_message {
             emit_stream_event(
-                &mut projector,
+                &mut projector.lock(),
                 &StreamEvent::UserMessage {
                     turn_id: self.cfg.turn_id.clone(),
                     text: user_text.clone(),
@@ -899,7 +918,7 @@ impl TurnStepRunner {
                     sink.send_notification(notif.method_name(), notif.to_json_value());
                 }
                 emit_stream_event(
-                    &mut projector,
+                    &mut projector.lock(),
                     &StreamEvent::Error {
                         turn_id: self.cfg.turn_id.clone(),
                         message: msg,
@@ -922,7 +941,7 @@ impl TurnStepRunner {
                         &self.cfg.turn_id,
                         entry,
                         &mut history,
-                        &mut projector,
+                        &mut projector.lock(),
                         &emit_stream_event,
                     );
                 }
@@ -983,7 +1002,7 @@ impl TurnStepRunner {
                 Ok(policy) => policy,
                 Err(message) => {
                     emit_stream_event(
-                        &mut projector,
+                        &mut projector.lock(),
                         &StreamEvent::Error {
                             turn_id: self.cfg.turn_id.clone(),
                             message,
@@ -1033,11 +1052,11 @@ impl TurnStepRunner {
             let max_attempts = policy.max_attempts.max(1);
             let mut delivered_steers = Vec::new();
             let step_result = {
-                // Native acknowledgements and provider tokens share one ordered projector.
-                let projection = Mutex::new(&mut projector);
+                // Native acknowledgements, provider tokens, and detached Code Mode cells share one
+                // ordered projector; never hold the mutex across an `.await`.
                 let mut sink_fn = |ev: StreamEvent| {
                     partial_output.lock().observe(&ev);
-                    emit_stream_event(&mut projection.lock(), &ev);
+                    emit_stream_event(&mut projector.lock(), &ev);
                 };
                 let step = async {
                     execute_step_with_sink(
@@ -1075,7 +1094,7 @@ impl TurnStepRunner {
                         entries = steer.next_native_delivery(), if self.cfg.provider == ProviderName::CodexCli => {
                             for entry in &entries {
                                 emit_steer_user_message_event(
-                                    &self.cfg.turn_id, entry, &mut projection.lock(), &emit_stream_event,
+                                    &self.cfg.turn_id, entry, &mut projector.lock(), &emit_stream_event,
                                 );
                             }
                             delivered_steers.extend(entries);
@@ -1110,7 +1129,7 @@ impl TurnStepRunner {
                     aborted: true,
                 });
                 // Close the old bubble before the steer, even when no TextEnd arrived.
-                for notif in projector.finish_partial_step(&self.cfg.turn_id) {
+                for notif in projector.lock().finish_partial_step(&self.cfg.turn_id) {
                     sink.send_notification(&notif.method, notif.params);
                 }
                 if let Some(partial) = partial_output.into_inner().into_message() {
@@ -1137,7 +1156,7 @@ impl TurnStepRunner {
                         emit_steer_user_message_event(
                             &self.cfg.turn_id,
                             &entry,
-                            &mut projector,
+                            &mut projector.lock(),
                             &emit_stream_event,
                         );
                         delivered_steers.push(entry);
@@ -1167,7 +1186,7 @@ impl TurnStepRunner {
                                 emit_steer_user_message_event(
                                     &self.cfg.turn_id,
                                     &entry,
-                                    &mut projector,
+                                    &mut projector.lock(),
                                     &emit_stream_event,
                                 );
                                 delivered_steers.push(entry);
@@ -1180,7 +1199,7 @@ impl TurnStepRunner {
                             unrecorded_native_steers.extend(settled_steers);
                         }
                         emit_stream_event(
-                            &mut projector,
+                            &mut projector.lock(),
                             &StreamEvent::Error {
                                 turn_id: self.cfg.turn_id.clone(),
                                 message: err.message,
@@ -1399,7 +1418,7 @@ impl TurnStepRunner {
                         ))),
                         teardown.tool_ctx,
                         None,
-                        &mut projector,
+                        &mut projector.lock(),
                         &emit_stream_event,
                     ));
                 }
@@ -1415,7 +1434,13 @@ impl TurnStepRunner {
                     if let Some(cells) = &mut cells
                         && cells.handles(call)
                     {
-                        let result = cells.dispatch(call, teardown.tool_ctx).await;
+                        let code_mode_ctx = (call.tool_name == "codeMode").then(|| {
+                            let mut ctx = teardown.tool_ctx.clone();
+                            ctx.on_code_mode_call = Some(make_code_mode_sink(&call.call_id));
+                            ctx
+                        });
+                        let dispatch_ctx = code_mode_ctx.as_ref().unwrap_or(teardown.tool_ctx);
+                        let result = cells.dispatch(call, dispatch_ctx).await;
                         result_slots[idx] = Some(finalize_tool_call_result(
                             &self.cfg.turn_id,
                             ToolCallIdent {
@@ -1431,7 +1456,7 @@ impl TurnStepRunner {
                             } else {
                                 self.cfg.overflow_threshold_chars
                             },
-                            &mut projector,
+                            &mut projector.lock(),
                             &emit_stream_event,
                         ));
                         if self.cancel_token.is_cancelled() || *self.cancel_rx.borrow() {
@@ -1485,7 +1510,7 @@ impl TurnStepRunner {
                             raw_res,
                             teardown.tool_ctx,
                             self.cfg.overflow_threshold_chars,
-                            &mut projector,
+                            &mut projector.lock(),
                             &emit_stream_event,
                         ));
                         if self.cancel_token.is_cancelled() || *self.cancel_rx.borrow() {
@@ -1497,21 +1522,36 @@ impl TurnStepRunner {
                     }
 
                     let batch_start = idx;
-                    while idx < tool_calls.len()
-                        && !cells.as_ref().is_some_and(|c| c.handles(&tool_calls[idx]))
-                        && !(use_harness_tool_search
-                            && matches!(
-                                tool_calls[idx].tool_name.as_str(),
-                                "toolSearch" | "toolCall"
-                            ))
-                    {
+                    if call.tool_name == "codeMode" {
+                        // Isolate each `codeMode` call so its nested observer binds to its own call ID.
                         idx += 1;
+                    } else {
+                        while idx < tool_calls.len()
+                            && !cells.as_ref().is_some_and(|c| c.handles(&tool_calls[idx]))
+                            && tool_calls[idx].tool_name != "codeMode"
+                            && !(use_harness_tool_search
+                                && matches!(
+                                    tool_calls[idx].tool_name.as_str(),
+                                    "toolSearch" | "toolCall"
+                                ))
+                        {
+                            idx += 1;
+                        }
                     }
 
+                    let code_mode_ctx = (idx - batch_start == 1
+                        && tool_calls[batch_start].tool_name == "codeMode")
+                        .then(|| {
+                            let mut ctx = teardown.tool_ctx.clone();
+                            ctx.on_code_mode_call =
+                                Some(make_code_mode_sink(&tool_calls[batch_start].call_id));
+                            ctx
+                        });
+                    let batch_ctx = code_mode_ctx.as_ref().unwrap_or(teardown.tool_ctx);
                     let batch_results = execute_tool_batch(
                         &tools_map,
                         &tool_calls[batch_start..idx],
-                        teardown.tool_ctx,
+                        batch_ctx,
                         None,
                     )
                     .await;
@@ -1563,7 +1603,7 @@ impl TurnStepRunner {
                                 b_res.output,
                                 teardown.tool_ctx,
                                 self.cfg.overflow_threshold_chars,
-                                &mut projector,
+                                &mut projector.lock(),
                                 &emit_stream_event,
                             ));
                         }
@@ -1596,7 +1636,7 @@ impl TurnStepRunner {
                         )),
                         teardown.tool_ctx,
                         None,
-                        &mut projector,
+                        &mut projector.lock(),
                         &emit_stream_event,
                     ));
                 }
@@ -1671,7 +1711,7 @@ impl TurnStepRunner {
                 &self.cfg.turn_id,
                 entry,
                 &mut history,
-                &mut projector,
+                &mut projector.lock(),
                 &emit_stream_event,
             ) {
                 rejected_steers.push(unrecorded);
@@ -1685,7 +1725,7 @@ impl TurnStepRunner {
                 &self.cfg.turn_id,
                 entry,
                 &mut history,
-                &mut projector,
+                &mut projector.lock(),
                 &emit_stream_event,
             ) {
                 rejected_steers.push(unrecorded);
@@ -1703,7 +1743,7 @@ impl TurnStepRunner {
         };
         for entry in rejected_steers {
             emit_stream_event(
-                &mut projector,
+                &mut projector.lock(),
                 &StreamEvent::Error {
                     turn_id: self.cfg.turn_id.clone(),
                     message: rejection_message.to_owned(),
@@ -1718,7 +1758,7 @@ impl TurnStepRunner {
         teardown.finish();
 
         emit_stream_event(
-            &mut projector,
+            &mut projector.lock(),
             &StreamEvent::TurnCompleted {
                 turn_id: self.cfg.turn_id.clone(),
                 status: status.clone(),
@@ -1808,11 +1848,13 @@ struct TurnTeardownGuard<'a> {
     codex_catalog: CodexBridgeCatalog,
     steer: Arc<SteerCoordinator>,
     interactions: Arc<InteractionManager>,
+    code_mode_events_open: Arc<AtomicBool>,
     completed_normally: bool,
 }
 
 impl TurnTeardownGuard<'_> {
     fn finish(mut self) {
+        self.code_mode_events_open.store(false, Ordering::Release);
         if self.installed_cost_bridge {
             self.tool_ctx.cost_tracker_bridge = None;
             self.codex_catalog.clear_cost_bridge();
@@ -1826,6 +1868,7 @@ impl Drop for TurnTeardownGuard<'_> {
         if self.completed_normally {
             return;
         }
+        self.code_mode_events_open.store(false, Ordering::Release);
         if self.installed_cost_bridge {
             self.tool_ctx.cost_tracker_bridge = None;
             self.codex_catalog.clear_cost_bridge();
@@ -1835,6 +1878,232 @@ impl Drop for TurnTeardownGuard<'_> {
         self.interactions
             .cancel_all_pending("Turn aborted unexpectedly.");
     }
+}
+
+/// Cap for projected nested `codeMode` tool payloads stored in the journal and sent over WS.
+/// The JS VM itself still receives the un-truncated value from the tool bridge.
+const MAX_NESTED_TOOL_ARGS_BYTES: usize = 128 * 1024;
+const MAX_NESTED_TOOL_RESULT_BYTES: usize = 64 * 1024;
+const NESTED_TOOL_STRING_LIMITS: [usize; 5] = [60_000, 16_000, 4_000, 1_000, 250];
+const NESTED_TOOL_ARRAY_LIMITS: [usize; 3] = [64, 16, 4];
+
+fn project_and_send(
+    proj: &mut StreamEventProjector,
+    retry_tracker: &ToolRetryAttemptTracker,
+    sink: &dyn HarnessEventSink,
+    ev: &StreamEvent,
+) {
+    let annotated = retry_tracker.observe(ev);
+    for notif in proj.project(annotated.as_ref().unwrap_or(ev)) {
+        sink.send_notification(&notif.method, notif.params);
+    }
+}
+
+fn build_code_mode_call_sink(
+    turn_id: String,
+    parent_key: String,
+    projector: Arc<Mutex<StreamEventProjector>>,
+    retry_tracker: Arc<ToolRetryAttemptTracker>,
+    sink: Arc<dyn HarnessEventSink>,
+    open: Arc<AtomicBool>,
+) -> CodeModeCallEventSink {
+    Arc::new(move |event| match event {
+        CodeModeCallEvent::Start {
+            call_id,
+            operation,
+            name,
+            input,
+            ..
+        } => {
+            let raw_args = if operation == "call" {
+                input.get("arguments").cloned().unwrap_or(Value::Null)
+            } else {
+                input
+            };
+            let bounded =
+                bound_nested_tool_value(&name, raw_args, MAX_NESTED_TOOL_ARGS_BYTES, false);
+            let args_map = match bounded {
+                Value::Object(map) => map,
+                Value::Null => Map::new(),
+                other => Map::from_iter([("input".to_owned(), other)]),
+            };
+            let key = cowork_protocol::code_mode::code_mode_child_call_key(&parent_key, &call_id);
+            let mut proj = projector.lock();
+            if !open.load(Ordering::Acquire) {
+                return;
+            }
+            project_and_send(
+                &mut proj,
+                &retry_tracker,
+                sink.as_ref(),
+                &StreamEvent::ToolCallStart {
+                    turn_id: turn_id.clone(),
+                    key: key.clone(),
+                    name: name.clone(),
+                    initial_args: (!args_map.is_empty()).then(|| args_map.clone()),
+                },
+            );
+            project_and_send(
+                &mut proj,
+                &retry_tracker,
+                sink.as_ref(),
+                &StreamEvent::ToolCallEnd {
+                    turn_id: turn_id.clone(),
+                    key,
+                    name,
+                    arguments: Some(args_map),
+                    retry_of: None,
+                    input_digest: None,
+                },
+            );
+        }
+        CodeModeCallEvent::End {
+            call_id,
+            name,
+            status,
+            output,
+            error,
+            ..
+        } => {
+            let denied = status == "denied";
+            let is_error = status != "succeeded";
+            let result = if !is_error {
+                bound_nested_tool_value(
+                    &name,
+                    output.unwrap_or(Value::Null),
+                    MAX_NESTED_TOOL_RESULT_BYTES,
+                    true,
+                )
+            } else {
+                let message = error.unwrap_or_else(|| {
+                    if status == "cancelled" {
+                        "Tool call cancelled.".to_owned()
+                    } else {
+                        "Tool call failed.".to_owned()
+                    }
+                });
+                json!({ "error": message })
+            };
+            let key = cowork_protocol::code_mode::code_mode_child_call_key(&parent_key, &call_id);
+            let mut proj = projector.lock();
+            if !open.load(Ordering::Acquire) {
+                return;
+            }
+            project_and_send(
+                &mut proj,
+                &retry_tracker,
+                sink.as_ref(),
+                &StreamEvent::ToolResult {
+                    turn_id: turn_id.clone(),
+                    key,
+                    name,
+                    result,
+                    is_error,
+                    denied,
+                },
+            );
+        }
+    })
+}
+
+fn json_byte_len(value: &Value) -> usize {
+    #[derive(Default)]
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter::default();
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        usize::MAX
+    }
+}
+
+fn shrink_json_for_projection(
+    value: &Value,
+    max_str_chars: usize,
+    max_array_items: Option<usize>,
+) -> Value {
+    match value {
+        Value::String(s) => {
+            let len = s.chars().count();
+            if len > max_str_chars {
+                let omitted = len - max_str_chars;
+                let prefix: String = s.chars().take(max_str_chars).collect();
+                Value::String(format!("{prefix}… [truncated {omitted} chars]"))
+            } else {
+                value.clone()
+            }
+        }
+        Value::Array(items) => {
+            let cap = max_array_items.unwrap_or(items.len());
+            let mut out = Vec::with_capacity(items.len().min(cap) + 1);
+            for item in items.iter().take(cap) {
+                out.push(shrink_json_for_projection(
+                    item,
+                    max_str_chars,
+                    max_array_items,
+                ));
+            }
+            if items.len() > cap {
+                out.push(Value::String(format!(
+                    "… [truncated {} items]",
+                    items.len() - cap
+                )));
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        shrink_json_for_projection(v, max_str_chars, max_array_items),
+                    )
+                })
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
+fn bound_nested_tool_value(
+    tool_name: &str,
+    value: Value,
+    max_bytes: usize,
+    is_result: bool,
+) -> Value {
+    // `html_render` / `html_preview` results carry small attachment metadata that the UI must keep
+    // intact to mount inline renders.
+    if is_result
+        && (cowork_protocol::html_render::is_html_render_tool_name(tool_name)
+            || cowork_protocol::html_render::is_html_preview_tool_name(tool_name))
+    {
+        return value;
+    }
+    if json_byte_len(&value) <= max_bytes {
+        return value;
+    }
+    for str_limit in NESTED_TOOL_STRING_LIMITS {
+        let candidate = shrink_json_for_projection(&value, str_limit, None);
+        if json_byte_len(&candidate) <= max_bytes {
+            return candidate;
+        }
+    }
+    for arr_limit in NESTED_TOOL_ARRAY_LIMITS {
+        let candidate = shrink_json_for_projection(&value, 250, Some(arr_limit));
+        if json_byte_len(&candidate) <= max_bytes {
+            return candidate;
+        }
+    }
+    shrink_json_for_projection(&value, 120, Some(1))
 }
 
 struct TurnSharedCostBridge {

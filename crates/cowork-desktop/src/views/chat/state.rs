@@ -337,6 +337,9 @@ pub struct ChatUiState {
     /// Number of tail feed items currently rendered per thread key.
     pub feed_visible_count_by_thread: HashMap<String, usize>,
     feed_scroll_by_thread: HashMap<String, FeedScroll>,
+    /// Live activity group ID whose one-shot `stick_bottom_stop_at` guard has already fired or
+    /// been explicitly scrolled past/jumped past, so toggling `stick_bottom` cannot re-arm it.
+    dismissed_stop_group_by_thread: HashMap<String, String>,
     /// Nested live activity timeline scroll at-bottom tracking, keyed by group ID.
     pub activity_at_bottom: HashMap<String, bool>,
     /// Transient `"Copied"` indicator `(target_key, expires_at_secs)`.
@@ -402,6 +405,7 @@ impl Default for ChatUiState {
             cancel_subagents_thread_id: None,
             feed_visible_count_by_thread: HashMap::new(),
             feed_scroll_by_thread: HashMap::new(),
+            dismissed_stop_group_by_thread: HashMap::new(),
             activity_at_bottom: HashMap::new(),
             copied_feedback: None,
             ask_text_edits: HashMap::new(),
@@ -489,6 +493,10 @@ impl ChatUiState {
     pub fn toggle_activity(&mut self, group_id: &str, currently_open: bool) {
         self.expanded_activity_groups
             .insert(group_id.to_string(), !currently_open);
+        if currently_open {
+            self.dismissed_stop_group_by_thread
+                .retain(|_, dismissed| dismissed != group_id);
+        }
     }
 
     /// Returns whether an individual tool detail card should be expanded.
@@ -593,6 +601,7 @@ impl ChatUiState {
     pub(crate) fn prune_for_removed_thread(&mut self, thread_id: &str) {
         self.feed_visible_count_by_thread.remove(thread_id);
         self.feed_scroll_by_thread.remove(thread_id);
+        self.dismissed_stop_group_by_thread.remove(thread_id);
         self.activity_at_bottom.remove(thread_id);
         self.cached_composer_edits.remove(thread_id);
     }
@@ -668,6 +677,23 @@ impl ChatUiState {
             .get(thread_key)
             .copied()
             .unwrap_or_default()
+    }
+
+    pub(super) fn dismissed_stop_group(&self, thread_key: &str) -> Option<&str> {
+        self.dismissed_stop_group_by_thread
+            .get(thread_key)
+            .map(String::as_str)
+    }
+
+    pub(super) fn dismiss_stop_group(&mut self, thread_key: &str, group_id: &str) {
+        if self
+            .dismissed_stop_group_by_thread
+            .get(thread_key)
+            .is_none_or(|existing| existing != group_id)
+        {
+            self.dismissed_stop_group_by_thread
+                .insert(thread_key.to_owned(), group_id.to_owned());
+        }
     }
 
     /// Clears transient `ask` form buffers and active step for `req_key` after WS confirmation.

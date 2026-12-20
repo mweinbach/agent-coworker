@@ -396,6 +396,7 @@ pub(super) fn compute_feed_surface_version(
     (
         visible_count,
         s.chat_ui.feed_scroll(props.thread_key),
+        s.chat_ui.dismissed_stop_group(props.thread_key),
         copied_key,
         catalog_sig,
         refs.last_event_seq,
@@ -741,7 +742,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
 
     // Rows are built by index at layout time, so a commit builds and hashes only the mounted
     // window (the viewport and its overscan) rather than every row in the loaded page.
-    let expanded_live_group_header = props.thread_busy.then_some(()).and_then(|()| {
+    let expanded_live_group_id = props.thread_busy.then_some(()).and_then(|()| {
         if let Some(RowSpec::Group { group, .. }) = rows
             .iter()
             .rev()
@@ -749,11 +750,24 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
             && group.is_live
             && s.chat_ui.expanded_activity_groups.get(&group.id).copied() == Some(true)
         {
-            Some(format!("group-hdr:{}", group.id))
+            Some(group.id.clone())
         } else {
             None
         }
     });
+    // Track one-shot dismissal in `ChatUiState` rather than relying solely on Rune's internal
+    // `StopState`: toggling `stick_bottom` to `false` while detached clears Rune's disarmed key,
+    // which otherwise re-arms the guard and snaps the viewport back to the group header every time
+    // the user scrolls down to the bottom.
+    let expanded_live_group_header = expanded_live_group_id
+        .as_deref()
+        .filter(|id| {
+            !scroll_state.is_detached()
+                && !live_detail_open
+                && s.chat_ui.dismissed_stop_group(props.thread_key) != Some(*id)
+        })
+        .map(|id| format!("group-hdr:{id}"));
+    let stop_group_at = expanded_live_group_id.clone();
     let row_count = rows.len();
     let feed_rows = Rc::new(FeedRows {
         rows,
@@ -811,8 +825,14 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
         })
         .scroll_edge_fade(FEED_SCROLL_EDGE_FADE)
         .on_at_bottom(move |s: &mut AppState, at| {
+            let was_detached = s.chat_ui.feed_scroll(&tk_at).is_detached();
             s.chat_ui
                 .update_scroll_state(&tk_at, Some(at), None, total_items);
+            if let Some(group_id) = &stop_group_at
+                && (!at || was_detached)
+            {
+                s.chat_ui.dismiss_stop_group(&tk_at, group_id);
+            }
         })
         .on_far_from_bottom_under(160.0, &frame_key_str, move |s: &mut AppState, far| {
             s.chat_ui
@@ -858,8 +878,12 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
             .springs(SpringPair::new(enter.springs.enter, Spring::NONE));
         let tk_jump = props.thread_key.to_string();
         let vp_jump = props.viewport_key.to_string();
+        let stop_group_jump = expanded_live_group_id.clone();
         let pill = scroll_to_latest_pill(k, t, unseen, move |s: &mut AppState, tx: &mut Tx| {
             s.chat_ui.mark_jumped_to_latest(&tk_jump, total_items);
+            if let Some(group_id) = &stop_group_jump {
+                s.chat_ui.dismiss_stop_group(&tk_jump, group_id);
+            }
             tx.scroll_to_bottom(&vp_jump);
         });
         frame = frame.child(
@@ -1353,5 +1377,221 @@ mod tests {
         ];
         let rt_done = live_demo_runtime(completed, false);
         assert!(rt_done.presented("work:work-u1").is_some());
+    }
+
+    #[test]
+    fn expanded_live_group_stop_fires_once_and_does_not_snap_back_on_scroll_down() {
+        let mut feed: Vec<FeedItem> = (0..18)
+            .map(|i| {
+                crate::demo_text(
+                    &format!("m{i}"),
+                    if i % 2 == 0 {
+                        FeedMessageRole::User
+                    } else {
+                        FeedMessageRole::Assistant
+                    },
+                    &"Long enough line to make the chat transcript scroll comfortably. ".repeat(5),
+                    1_700_000_000_000 + i * 1_000,
+                )
+            })
+            .collect();
+        feed.push(crate::demo_text(
+            "u-live",
+            FeedMessageRole::User,
+            "Explain more",
+            1_700_000_020_000,
+        ));
+        for k in 0..4 {
+            let mut r = crate::demo_reasoning(
+                &format!("r{k}"),
+                &format!(
+                    "**Step {k}**\n\n{}",
+                    "Detailed thinking paragraph explaining what we are checking and why it matters. "
+                        .repeat(8)
+                ),
+                1_700_000_021_000 + k * 2_000,
+            );
+            if let FeedItem::Reasoning { streaming, .. } = &mut r {
+                *streaming = k == 3;
+            }
+            feed.push(r);
+            if k < 3 {
+                feed.push(crate::demo_tool(
+                    &format!("t{k}"),
+                    "codeMode",
+                    ToolRunStatus::Completed,
+                    json!({ "code": "return 1;" }),
+                    Some(json!({ "ok": true })),
+                    1_700_000_022_000 + k * 2_000,
+                ));
+            }
+        }
+        let mut rt = live_demo_runtime(feed, true);
+
+        // Expanding a tall live group stops once at its header instead of burying the header.
+        rt.update(|s, _| s.chat_ui.toggle_activity("activity-r0", false));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, stopped_off) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+        let (_, stopped_max) = rt.scroll_max_f64("chat-feed-scroll").unwrap();
+        assert!(
+            stopped_off < stopped_max - 100.0,
+            "expected stop above bottom"
+        );
+        assert!(
+            rt.presented("group-hdr:activity-r0")
+                .is_some_and(|(r, _)| r[1] > 0.0 && r[1] < 80.0),
+            "expected group header anchored near viewport top"
+        );
+
+        // Scrolling down past the header to the bottom (and continuing into the bottom wall)
+        // must be strictly monotonic and stay pinned without snapping back to the header.
+        let (x, y) = rt.find("chat-feed-scroll").unwrap();
+        let mut prev_off = stopped_off;
+        for step in 0..20 {
+            rt.wheel(x, y, -120.0);
+            rt.frame(1.0 / 60.0);
+            let (_, off) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+            assert!(
+                off >= prev_off - 0.5,
+                "step {step}: downward scroll snapped back from {prev_off} to {off}"
+            );
+            prev_off = off;
+        }
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, off) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+        let (_, max) = rt.scroll_max_f64("chat-feed-scroll").unwrap();
+        assert!(
+            (off - max).abs() < 1.0,
+            "expected at bottom: off={off} max={max}"
+        );
+        assert_eq!(rt.scroll_pinned("chat-feed-scroll"), Some(true));
+
+        // Extra bottom-wall ticks (and phased trackpad momentum) must not snap back.
+        for dy in [-2.0, -40.0, -1.0] {
+            rt.wheel(x, y, dy);
+            rt.frame(1.0 / 60.0);
+            let (_, off_now) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+            let (_, max_now) = rt.scroll_max_f64("chat-feed-scroll").unwrap();
+            assert!(
+                (off_now - max_now).abs() < 1.0,
+                "wall tick dy={dy} snapped back: off={off_now} max={max_now}"
+            );
+        }
+
+        // Appending a new running tool keeps the pinned viewport at the bottom.
+        rt.update(|s, _| {
+            s.thread_runtime_by_id
+                .get_mut("th-demo")
+                .unwrap()
+                .push_feed_item(crate::demo_tool(
+                    "t3",
+                    "codeMode",
+                    ToolRunStatus::Running,
+                    json!({ "code": "return 2;" }),
+                    None,
+                    1_700_000_035_000,
+                ));
+        });
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, off_after) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+        let (_, max_after) = rt.scroll_max_f64("chat-feed-scroll").unwrap();
+        assert!(max_after > max);
+        assert!(
+            (off_after - max_after).abs() < 1.0,
+            "new tool detached pinned bottom: off={off_after} max={max_after}"
+        );
+        assert_eq!(rt.scroll_pinned("chat-feed-scroll"), Some(true));
+
+        // Opening and closing a tool detail while at bottom must not re-arm the snap-back.
+        rt.update(|s, _| s.chat_ui.toggle_tool("t2", false));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|s, _| s.chat_ui.toggle_tool("t2", true));
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.wheel(x, y, -20.0);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, off_tool) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+        let (_, max_tool) = rt.scroll_max_f64("chat-feed-scroll").unwrap();
+        assert!(
+            (off_tool - max_tool).abs() < 2.0,
+            "closing tool detail snapped back: off={off_tool} max={max_tool}"
+        );
+
+        // Scrolling up stays detached even across `tx.settle()` (e.g. toggling a toolbar popover).
+        rt.wheel(x, y, 400.0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, detached_off) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+        rt.update(|s, tx| {
+            s.shell_ui.toolbar_popover_open = true;
+            tx.settle();
+        });
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, settled_off) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+        assert!(
+            (settled_off - detached_off).abs() < 2.0,
+            "tx.settle() yanked detached viewport: before={detached_off} after={settled_off}"
+        );
+
+        // Clicking the jump pill after a new item arrives lands and stays at the bottom.
+        rt.update(|s, _| {
+            s.shell_ui.toolbar_popover_open = false;
+            s.thread_runtime_by_id
+                .get_mut("th-demo")
+                .unwrap()
+                .push_feed_item(crate::demo_reasoning(
+                    "r4",
+                    "More thought",
+                    1_700_000_040_000,
+                ));
+        });
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (px, py) = rt.find("jump-to-latest-pill").expect("jump pill");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.wheel(x, y, -20.0);
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, off_pill) = rt.scroll_offset_f64("chat-feed-scroll").unwrap();
+        let (_, max_pill) = rt.scroll_max_f64("chat-feed-scroll").unwrap();
+        assert!(
+            (off_pill - max_pill).abs() < 1.0,
+            "jump pill did not stay at bottom: off={off_pill} max={max_pill}"
+        );
+
+        // Collapsing and re-opening the live group re-arms the stop guard once.
+        rt.update(|s, _| s.chat_ui.toggle_activity("activity-r0", true));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|s, _| s.chat_ui.toggle_activity("activity-r0", false));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.presented("group-hdr:activity-r0")
+                .is_some_and(|(r, _)| r[1] > 0.0 && r[1] < 80.0),
+            "re-opened live group should stop once at header again"
+        );
     }
 }

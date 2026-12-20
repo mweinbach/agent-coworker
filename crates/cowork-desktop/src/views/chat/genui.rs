@@ -28,7 +28,9 @@ use serde_json::Value;
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{self, Tone};
 
-use super::attachments::{decode_image_from_uri, fitted_image, image_placeholder};
+use super::attachments::{
+    decode_image_from_uri, fitted_image, fitted_image_width, image_placeholder,
+};
 use super::icons;
 use super::interactive_chart::{self, Charts};
 use super::markdown::MarkdownHooks;
@@ -179,26 +181,40 @@ pub(crate) fn image_cell(
     let label = alt.or(caption);
     let image = spec_str(entry, "src").and_then(|src| decode_image_from_uri(src, root, cache));
     let frame = if let Some(img) = &image
-        && img.size().is_some()
+        && let Some(fitted_w) = fitted_image_width(img, layout::TRANSCRIPT_MAX_WIDTH, max_h)
     {
         let picture = fitted_image(
-            el().role("image").label(label.unwrap_or("Image")),
+            el().role("image")
+                .label(label.unwrap_or("Image"))
+                .radius(layout::RADIUS_LG)
+                .clip_rounded(layout::RADIUS_LG),
             img,
             layout::TRANSCRIPT_MAX_WIDTH,
             max_h,
         );
-        let surface = col()
-            .w_full()
-            .min_w(0.0)
-            .items_center()
-            .justify_center()
-            .fill(t.fill_soft)
-            .radius(layout::RADIUS_LG)
-            .clip_rounded(layout::RADIUS_LG)
-            .child(picture);
-        super::image_preview::expandable(surface, img, label.unwrap_or("image"))
+        let trigger = super::image_preview::expandable(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .max_w(fitted_w)
+                .radius(layout::RADIUS_LG)
+                .clip_rounded(layout::RADIUS_LG)
+                .child(picture),
+            img,
+            label.unwrap_or("image"),
+        );
+        col().w_full().min_w(0.0).items_center().child(trigger)
     } else {
-        image_placeholder(t, image, label)
+        let loading = image.as_ref().is_some_and(|img| !img.is_ready());
+        let placeholder = image_placeholder(t, image, label);
+        if loading {
+            placeholder
+                .min_h(max_h.clamp(80.0, 220.0))
+                .items_center()
+                .justify_center()
+        } else {
+            placeholder
+        }
     };
     col()
         .w_full()
@@ -1291,5 +1307,74 @@ mod tests {
             );
         }
         assert_eq!(rt.state.chat_ui.genui.revision, rev_before);
+    }
+
+    #[test]
+    fn image_cell_hugs_fitted_image_without_pillarbox_backdrop_or_side_hit_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chip.png");
+        rune::render::write_png(&file, 200, 200, &vec![24; 200 * 200 * 4]).unwrap();
+
+        let mut s = crate::state::AppState::default();
+        crate::scene_insights(&mut s);
+        s.onboarding.completed = true;
+        s.desktop_settings.reduce_motion = true;
+        s.workspaces[0].path = dir.path().to_string_lossy().into_owned();
+        s.thread_runtime_by_id
+            .get_mut("release-check")
+            .unwrap()
+            .replace_feed(vec![crate::state::FeedItem::Message {
+                id: "m-img".into(),
+                role: crate::state::FeedMessageRole::Assistant,
+                content: "```ui\n<Image src=\"chip.png\" alt=\"Die\" caption=\"Superchip\" maxHeight={200} />\n```\n".into(),
+                client_message_id: None,
+                attachments: Vec::new(),
+                references: Vec::new(),
+                citations: Vec::new(),
+                streaming: false,
+                timestamp_ms: 1,
+            }]);
+
+        let mut rt = Runtime::new(s, crate::root_view, (1160.0, 900.0), Env::new(false, 1.0));
+        rt.poll = Some(crate::poll_app);
+
+        let img_rect = wait_for_label(&mut rt, "Die");
+        let btn_rect = wait_for_label(&mut rt, "Enlarge Die");
+        assert!(
+            (img_rect[2] - 200.0).abs() <= 1.0 && (img_rect[3] - 200.0).abs() <= 1.0,
+            "unexpected image rect: {img_rect:?}"
+        );
+        assert!(
+            (btn_rect[0] - img_rect[0]).abs() <= 1.0
+                && (btn_rect[2] - img_rect[2]).abs() <= 1.0
+                && (btn_rect[3] - img_rect[3]).abs() <= 1.0,
+            "expandable hit target must hug the image: btn={btn_rect:?} img={img_rect:?}"
+        );
+        // No full-width filled pillarbox container matching the image band height.
+        let has_pillarbox = rt.elements().into_iter().any(|e| {
+            !e.exiting
+                && (e.rect[1] - img_rect[1]).abs() <= 2.0
+                && (e.rect[3] - img_rect[3]).abs() <= 2.0
+                && e.rect[2] > img_rect[2] + 40.0
+                && e.effective_fill.is_some_and(|c| c.a > 0.01)
+        });
+        assert!(!has_pillarbox, "unexpected pillarbox backdrop behind image");
+
+        // Hovering and clicking empty margin to the left of the image must not show ZoomIn or open preview.
+        let margin_x = img_rect[0] - 60.0;
+        let mid_y = img_rect[1] + img_rect[3] * 0.5;
+        rt.pointer_move(margin_x, mid_y);
+        rt.frame(1.0 / 60.0);
+        assert_ne!(rt.cursor(), rune::Cursor::ZoomIn);
+        click_rect(&mut rt, [margin_x - 2.0, mid_y - 2.0, 4.0, 4.0]);
+        assert!(!rt.state.chat_ui.image_viewer.is_open());
+
+        // Clicking inside the image itself shows ZoomIn and opens the preview.
+        let mid_x = img_rect[0] + img_rect[2] * 0.5;
+        rt.pointer_move(mid_x, mid_y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.cursor(), rune::Cursor::ZoomIn);
+        click_rect(&mut rt, img_rect);
+        assert!(rt.state.chat_ui.image_viewer.is_open());
     }
 }

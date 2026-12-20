@@ -418,16 +418,30 @@ pub(crate) fn expandable_document_image(frame: El, image: &Image, alt: &str) -> 
     super::image_preview::expandable(frame, image, label)
 }
 
+/// Fitted logical width for `image` when clamped to `(max_w, max_h)` while preserving aspect ratio.
+pub(super) fn fitted_image_width(image: &Image, max_w: f32, max_h: f32) -> Option<f32> {
+    let [w, h] = image.size()?;
+    if w == 0 || h == 0 || !max_w.is_finite() || !max_h.is_finite() || max_w <= 0.0 || max_h <= 0.0
+    {
+        return None;
+    }
+    let ratio = w as f32 / h as f32;
+    Some((w as f32).min(max_w).min(max_h * ratio))
+}
+
 /// Clamp both dimensions together. A height cap alone leaves a stretched or cropped
 /// portrait in a wide column, especially in the middle of a window resize.
 pub(super) fn fitted_image(frame: El, image: &Image, max_w: f32, max_h: f32) -> El {
     let Some([w, h]) = image.size() else {
         return frame;
     };
+    let Some(fitted_w) = fitted_image_width(image, max_w, max_h) else {
+        return frame;
+    };
     let ratio = w as f32 / h as f32;
     frame
         .w_full()
-        .max_w((w as f32).min(max_w).min(max_h * ratio))
+        .max_w(fitted_w)
         .aspect_ratio(ratio)
         .pixels_fit(image.pixels(), SurfaceFit::Fit)
 }

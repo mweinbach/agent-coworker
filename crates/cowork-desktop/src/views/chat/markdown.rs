@@ -23,8 +23,8 @@ use crate::state::AppState;
 use crate::theme::ThemeTokens;
 
 use super::attachments::{
-    decode_image_from_uri, fitted_image, image_decode_generation, resolve_lexical_local_path,
-    resolve_safe_local_path,
+    decode_image_from_uri, fitted_image, fitted_image_width, image_decode_generation,
+    resolve_lexical_local_path, resolve_safe_local_path,
 };
 use super::genui::{self, GenUiHost, UiSegment};
 use super::icons;
@@ -1836,10 +1836,23 @@ fn build_markdown_el(
                 } else {
                     frame.alt
                 };
-                return super::image_preview::expandable(
-                    col().w_full().items_center().child(styled),
+                let trigger = if let Some(fitted_w) = fitted_image_width(
                     frame.image,
-                    label,
+                    crate::theme::layout::TRANSCRIPT_MAX_WIDTH,
+                    420.0,
+                ) {
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .max_w(fitted_w)
+                        .radius(crate::theme::layout::RADIUS_MD)
+                        .clip_rounded(crate::theme::layout::RADIUS_MD)
+                        .child(styled)
+                } else {
+                    styled
+                };
+                return col().w_full().min_w(0.0).items_center().child(
+                    super::image_preview::expandable(trigger, frame.image, label),
                 );
             }
             let src_open = frame.src.to_string();

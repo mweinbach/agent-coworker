@@ -1301,6 +1301,17 @@ fn slice6_tool_access_mcp_connectors_and_search_helpers() {
     );
     let mode_patched = patch_codex_search_mode(Some(&fb_patched), "live");
     assert_eq!(workspace_codex_search_mode(Some(&mode_patched)), "live");
+    let pplx_patched = patch_search_provider(Some(&opts), "perplexity");
+    assert_eq!(workspace_search_provider(Some(&pplx_patched)), "perplexity");
+    assert_eq!(
+        pplx_patched.pointer("/google/nativeWebSearch"),
+        Some(&serde_json::json!(false))
+    );
+    let pplx_fb = patch_local_search_fallback(Some(&opts), "perplexity");
+    assert_eq!(
+        workspace_local_search_fallback(Some(&pplx_fb)),
+        "perplexity"
+    );
 
     assert_eq!(
         plugin_install_params(" owner/repo ", "workspace"),

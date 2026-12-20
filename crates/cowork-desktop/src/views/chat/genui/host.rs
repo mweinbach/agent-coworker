@@ -11,23 +11,90 @@
 //! - theme switches (light/dark/accent palette changes).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use cowork_config::{ensure_private_dir_sync, write_text_file_atomic};
+use cowork_protocol::genui::validate_state;
 use cowork_visualization::{
     CompiledUiProgram, EvaluatedUi, RenderedSvg, UiEvent, UiNode, UiStateSnapshot, UiTheme,
     compile, evaluate_with_svg_cache, has_visible_content,
 };
-use rune::{Pixels, Tx, Waker};
+use rune::{Image, Key, KeyEvent, Pixels, Tx, Waker};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const MAX_SESSIONS: usize = 24;
+const MAX_PERSISTED_STATES: usize = 256;
+const MAX_PERSISTED_FILE_BYTES: usize = 512 * 1024;
+const PERSIST_DEBOUNCE: Duration = Duration::from_millis(500);
+const PERSIST_SCHEMA_VERSION: u32 = 1;
+const PRIVATE_FILE_MODE: u32 = 0o600;
+const MAX_RETAINED_IMAGES_PER_SESSION: usize = 16;
+const MAX_EXPANDED_ERRORS: usize = 64;
 const MAX_PENDING_EVENTS: usize = 16;
 const WORKER_QUEUE_CAP: usize = 32;
 const MAX_COMPILED_CACHE: usize = 32;
+
+/// One selectable entry displayed inside an open GenUI `<Select>` popover overlay.
+#[derive(Clone, Debug)]
+pub(crate) struct GenUiSelectOption {
+    pub label: String,
+    pub value: Value,
+    pub description: Option<String>,
+    pub disabled: bool,
+}
+
+/// Active anchored `<Select>` dropdown overlay state owned by [`GenUiHost`].
+#[derive(Clone, Debug)]
+pub(crate) struct GenUiSelectPopover {
+    pub anchor_key: String,
+    pub block_key: String,
+    pub handler: Option<String>,
+    pub options: Vec<GenUiSelectOption>,
+    pub selected_index: Option<usize>,
+    pub highlighted_index: usize,
+    pub width: f32,
+}
+
+/// Active anchored `<DatePicker>` calendar overlay state owned by [`GenUiHost`].
+#[derive(Clone, Debug)]
+pub(crate) struct GenUiDatePopover {
+    pub anchor_key: String,
+    pub block_key: String,
+    pub value: Option<String>,
+    pub view_month: (i32, u32),
+    pub min: Option<String>,
+    pub max: Option<String>,
+    pub clearable: bool,
+    pub on_change: Option<String>,
+    pub on_navigate: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedEntry {
+    source_hash: String,
+    state: UiStateSnapshot,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedRecord {
+    key: String,
+    source_hash: String,
+    state: UiStateSnapshot,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedFile {
+    version: u32,
+    entries: Vec<PersistedRecord>,
+}
 
 /// Cached straight-alpha bitmap or local sanitization error for one inline SVG.
 #[derive(Clone)]
@@ -155,6 +222,7 @@ struct Session {
     state: UiStateSnapshot,
     tree: Option<Arc<UiNode>>,
     svgs: Rc<HashMap<String, SvgSlot>>,
+    retained_images: VecDeque<(String, Image)>,
     error: Option<String>,
     pending_events: VecDeque<UiEvent>,
     needs_eval: bool,
@@ -180,6 +248,7 @@ impl Session {
             state: UiStateSnapshot::new(),
             tree: None,
             svgs: Rc::new(HashMap::new()),
+            retained_images: VecDeque::new(),
             error: None,
             pending_events: VecDeque::new(),
             needs_eval: true,
@@ -239,9 +308,14 @@ impl Session {
     }
 
     fn enqueue_event(&mut self, event: UiEvent) {
-        // Coalesce continuous input changes (slider drags, rapid typing) for the same handler.
-        let coalescible = event.handler.ends_with(":onChange")
-            && matches!(event.payload, Value::Number(_) | Value::String(_));
+        // Coalesce continuous input changes (slider drags, range drags, rapid typing) for the same handler.
+        let is_range_pair = matches!(
+            &event.payload,
+            Value::Array(arr) if arr.len() == 2 && arr.iter().all(Value::is_number)
+        );
+        let coalescible = (event.handler.ends_with(":onChange")
+            || event.handler.ends_with(":onSearch"))
+            && (matches!(event.payload, Value::Number(_) | Value::String(_)) || is_range_pair);
         if coalescible
             && self
                 .pending_events
@@ -429,7 +503,123 @@ impl Session {
 #[derive(Default)]
 struct HostInner {
     sessions: VecDeque<(String, Session)>,
+    persisted_states: VecDeque<(String, PersistedEntry)>,
+    store_path: Option<PathBuf>,
+    state_dirty: bool,
+    dirty_since: Option<Instant>,
+    expanded_errors: HashSet<String>,
+    expanded_errors_order: VecDeque<String>,
+    active_select: Option<GenUiSelectPopover>,
+    active_date_picker: Option<GenUiDatePopover>,
     default_waker: Option<Waker>,
+}
+
+impl HostInner {
+    fn record_persisted_state(&mut self, key: &str, source_hash: &str, state: &UiStateSnapshot) {
+        let mut changed = false;
+        if state.is_empty() {
+            if let Some(pos) = self.persisted_states.iter().position(|(k, _)| k == key) {
+                self.persisted_states.remove(pos);
+                changed = true;
+            }
+        } else {
+            if let Some(pos) = self.persisted_states.iter().position(|(k, _)| k == key) {
+                let same = self.persisted_states[pos].1.source_hash == source_hash
+                    && self.persisted_states[pos].1.state == *state;
+                let entry = self
+                    .persisted_states
+                    .remove(pos)
+                    .expect("located persisted entry");
+                if same {
+                    self.persisted_states.push_front(entry);
+                    return;
+                }
+            }
+            self.persisted_states.push_front((
+                key.to_owned(),
+                PersistedEntry {
+                    source_hash: source_hash.to_owned(),
+                    state: state.clone(),
+                },
+            ));
+            self.persisted_states.truncate(MAX_PERSISTED_STATES);
+            changed = true;
+        }
+        if changed && self.store_path.is_some() {
+            self.state_dirty = true;
+            self.dirty_since = Some(Instant::now());
+        }
+    }
+
+    fn lookup_persisted_state(&mut self, key: &str, source_hash: &str) -> Option<UiStateSnapshot> {
+        let pos = self.persisted_states.iter().position(|(k, _)| k == key)?;
+        if self.persisted_states[pos].1.source_hash != source_hash {
+            return None;
+        }
+        let entry = self
+            .persisted_states
+            .remove(pos)
+            .expect("located persisted entry");
+        let snapshot = entry.1.state.clone();
+        self.persisted_states.push_front(entry);
+        Some(snapshot)
+    }
+
+    fn flush_persisted_state(&mut self) {
+        if !self.state_dirty {
+            return;
+        }
+        self.state_dirty = false;
+        self.dirty_since = None;
+        let Some(path) = self.store_path.as_ref() else {
+            return;
+        };
+        let mut records: Vec<PersistedRecord> = self
+            .persisted_states
+            .iter()
+            .map(|(key, entry)| PersistedRecord {
+                key: key.clone(),
+                source_hash: entry.source_hash.clone(),
+                state: entry.state.clone(),
+            })
+            .collect();
+        let payload = loop {
+            let file = PersistedFile {
+                version: PERSIST_SCHEMA_VERSION,
+                entries: std::mem::take(&mut records),
+            };
+            match serde_json::to_string(&file) {
+                Ok(json) if json.len() <= MAX_PERSISTED_FILE_BYTES || file.entries.is_empty() => {
+                    break json;
+                }
+                Ok(_) => {
+                    let mut trimmed = file.entries;
+                    let drop_count = (trimmed.len() / 8).max(1);
+                    trimmed.truncate(trimmed.len().saturating_sub(drop_count));
+                    records = trimmed;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to serialize GenUI persisted state");
+                    return;
+                }
+            }
+        };
+        if let Some(parent) = path.parent()
+            && let Err(err) = ensure_private_dir_sync(parent)
+        {
+            tracing::warn!(error = %err, "Failed to create directory for GenUI state");
+            return;
+        }
+        if let Err(err) = write_text_file_atomic(path, &payload, Some(PRIVATE_FILE_MODE)) {
+            tracing::warn!(error = %err, "Failed to persist GenUI state");
+        }
+    }
+}
+
+impl Drop for HostInner {
+    fn drop(&mut self) {
+        self.flush_persisted_state();
+    }
 }
 
 /// Cloneable handle owned by `ChatUiState` and passed down through `MarkdownHooks`.
@@ -440,6 +630,57 @@ pub(crate) struct GenUiHost {
 }
 
 impl GenUiHost {
+    /// Attaches a profile-scoped JSON file for persisting interactive GenUI hook state across
+    /// session eviction and app restarts, loading any valid saved entries immediately.
+    pub(crate) fn attach_store(&self, path: PathBuf) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.store_path.as_ref() == Some(&path) {
+            return;
+        }
+        inner.store_path = Some(path.clone());
+        match fs::read_to_string(&path) {
+            Ok(raw) if raw.len() <= MAX_PERSISTED_FILE_BYTES * 2 => {
+                if let Ok(parsed) = serde_json::from_str::<PersistedFile>(&raw)
+                    && parsed.version == PERSIST_SCHEMA_VERSION
+                {
+                    for rec in parsed.entries {
+                        if inner.persisted_states.len() >= MAX_PERSISTED_STATES {
+                            break;
+                        }
+                        if rec.key.is_empty()
+                            || rec.source_hash.is_empty()
+                            || rec.state.is_empty()
+                            || validate_state(&rec.state).is_err()
+                            || inner.persisted_states.iter().any(|(k, _)| k == &rec.key)
+                        {
+                            continue;
+                        }
+                        inner.persisted_states.push_back((
+                            rec.key,
+                            PersistedEntry {
+                                source_hash: rec.source_hash,
+                                state: rec.state,
+                            },
+                        ));
+                    }
+                }
+            }
+            Ok(_) => {
+                tracing::warn!(path = %path.display(), "Ignoring oversized GenUI state file");
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(error = %err, path = %path.display(), "Failed to read GenUI state file");
+            }
+        }
+    }
+
+    /// Writes any pending persisted hook-state changes to disk immediately.
+    #[cfg(test)]
+    pub(crate) fn flush_persisted_state(&self) {
+        self.inner.borrow_mut().flush_persisted_state();
+    }
+
     /// Registers the host waker and drains completed worker results. Returns `true` only when
     /// visible output changed so an idle window performs zero commits.
     pub(crate) fn poll(&mut self, waker: Option<&Waker>, tx: &mut Tx) -> bool {
@@ -451,13 +692,36 @@ impl GenUiHost {
         }
         let default_waker = inner.default_waker.clone();
         let mut changed = false;
-        for (_, session) in &mut inner.sessions {
+        let mut state_updates: Vec<(String, String, UiStateSnapshot)> = Vec::new();
+        for (key, session) in &mut inner.sessions {
             if session.wake.is_none()
                 && let Some(w) = &default_waker
             {
                 session.wake = Some(w.clone());
             }
+            let prev_state = session.response.as_ref().map(|_| session.state.clone());
             changed |= session.poll(tx);
+            if let Some(prev) = prev_state
+                && session.complete
+                && session.state != prev
+            {
+                state_updates.push((
+                    key.clone(),
+                    session.source_hash.clone(),
+                    session.state.clone(),
+                ));
+            }
+        }
+        for (key, hash, state) in state_updates {
+            inner.record_persisted_state(&key, &hash, &state);
+        }
+        if inner.state_dirty && inner.store_path.is_some() {
+            let elapsed = inner.dirty_since.map_or(PERSIST_DEBOUNCE, |t| t.elapsed());
+            if elapsed >= PERSIST_DEBOUNCE {
+                inner.flush_persisted_state();
+            } else {
+                tx.wake_after(PERSIST_DEBOUNCE - elapsed);
+            }
         }
         if changed {
             self.revision = self.revision.wrapping_add(1);
@@ -486,6 +750,13 @@ impl GenUiHost {
         let eval_inline = sync_eval && complete && effective_wake.is_none();
         let mut session = if let Some(pos) = inner.sessions.iter().position(|(k, _)| k == key) {
             let (_, mut s) = inner.sessions.remove(pos).expect("located session");
+            if complete
+                && s.state.is_empty()
+                && !s.complete
+                && let Some(saved) = inner.lookup_persisted_state(key, &source_hash)
+            {
+                s.state = saved;
+            }
             s.apply_sync(
                 source,
                 source_hash,
@@ -497,6 +768,11 @@ impl GenUiHost {
             );
             s
         } else {
+            let restored = if complete {
+                inner.lookup_persisted_state(key, &source_hash)
+            } else {
+                None
+            };
             let mut s = Session::new(
                 Arc::from(source),
                 source_hash,
@@ -505,6 +781,9 @@ impl GenUiHost {
                 bucket_w,
                 effective_wake.clone(),
             );
+            if let Some(saved) = restored {
+                s.state = saved;
+            }
             if !eval_inline {
                 s.submit();
             }
@@ -512,11 +791,272 @@ impl GenUiHost {
         };
         if eval_inline {
             session.eval_synchronously_for_snapshot();
+            if session.complete && !session.state.is_empty() {
+                let hash = session.source_hash.clone();
+                let st = session.state.clone();
+                inner.record_persisted_state(key, &hash, &st);
+            }
         }
         let snap = session.snapshot();
         inner.sessions.push_front((key.to_owned(), session));
         inner.sessions.truncate(MAX_SESSIONS);
         snap
+    }
+
+    /// Returns an already-retained strong `Image` handle for `block_key` and `cache_key` so
+    /// switching GenUI tabs hits `ImageCache` without re-decoding or losing weak handles.
+    pub(crate) fn retained_image(&self, block_key: &str, cache_key: &str) -> Option<Image> {
+        let inner = self.inner.borrow();
+        let (_, session) = inner.sessions.iter().find(|(k, _)| k == block_key)?;
+        session
+            .retained_images
+            .iter()
+            .find(|(k, _)| k == cache_key)
+            .map(|(_, img)| img.clone())
+    }
+
+    /// Ensures each `(cache_key, src)` in `items` has a retained strong `Image` handle on
+    /// `block_key`'s session (preloading hidden tab images and keeping decoded tabs warm).
+    pub(crate) fn retain_images(
+        &self,
+        block_key: &str,
+        items: &[(String, String)],
+        decode: impl Fn(&str) -> Option<Image>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.borrow_mut();
+        let Some((_, session)) = inner.sessions.iter_mut().find(|(k, _)| k == block_key) else {
+            return;
+        };
+        for (cache_key, src) in items.iter().take(MAX_RETAINED_IMAGES_PER_SESSION) {
+            if let Some(pos) = session
+                .retained_images
+                .iter()
+                .position(|(k, _)| k == cache_key)
+            {
+                let entry = session
+                    .retained_images
+                    .remove(pos)
+                    .expect("located retained image");
+                session.retained_images.push_front(entry);
+                continue;
+            }
+            if let Some(img) = decode(src) {
+                session.retained_images.push_front((cache_key.clone(), img));
+                session
+                    .retained_images
+                    .truncate(MAX_RETAINED_IMAGES_PER_SESSION);
+            }
+        }
+    }
+
+    /// Returns whether the error banner identified by `key` currently shows its detail text.
+    pub(crate) fn is_error_expanded(&self, key: &str) -> bool {
+        self.inner.borrow().expanded_errors.contains(key)
+    }
+
+    /// Toggles the expanded detail panel for a GenUI error banner and bumps host revision.
+    pub(crate) fn toggle_error_expanded(&mut self, key: &str) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.expanded_errors.remove(key) {
+                inner.expanded_errors_order.retain(|k| k != key);
+                while inner.expanded_errors.len() >= MAX_EXPANDED_ERRORS {
+                    let Some(oldest) = inner.expanded_errors_order.pop_front() else {
+                        break;
+                    };
+                    inner.expanded_errors.remove(&oldest);
+                }
+                inner.expanded_errors.insert(key.to_owned());
+                inner.expanded_errors_order.push_back(key.to_owned());
+            } else {
+                inner.expanded_errors_order.retain(|k| k != key);
+            }
+        }
+        self.bump();
+    }
+
+    /// Returns the currently open `<Select>` popover state, if any.
+    pub(crate) fn active_select(&self) -> Option<GenUiSelectPopover> {
+        self.inner.borrow().active_select.clone()
+    }
+
+    /// Returns the anchor key of the currently open `<Select>` popover, if any.
+    pub(crate) fn open_select_key(&self) -> Option<String> {
+        self.inner
+            .borrow()
+            .active_select
+            .as_ref()
+            .map(|p| p.anchor_key.clone())
+    }
+
+    /// Opens `popover`, or closes it if the same anchor is already open.
+    pub(crate) fn toggle_select(&mut self, popover: GenUiSelectPopover) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.active_date_picker = None;
+            if inner
+                .active_select
+                .as_ref()
+                .is_some_and(|p| p.anchor_key == popover.anchor_key)
+            {
+                inner.active_select = None;
+            } else {
+                inner.active_select = Some(popover);
+            }
+        }
+        self.bump();
+    }
+
+    /// Closes the open `<Select>` popover if present.
+    pub(crate) fn close_select(&mut self) -> bool {
+        let closed = self.inner.borrow_mut().active_select.take().is_some();
+        if closed {
+            self.bump();
+        }
+        closed
+    }
+
+    /// Handles keyboard navigation (`Up`, `Down`, `Home`, `End`, `Enter`, `Space`) while a GenUI
+    /// `<Select>` popover is open.
+    pub(crate) fn handle_select_key(&mut self, ev: &KeyEvent) -> bool {
+        if ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo {
+            return false;
+        }
+        let dispatch_target = {
+            let mut inner = self.inner.borrow_mut();
+            let Some(pop) = inner.active_select.as_mut() else {
+                return false;
+            };
+            let len = pop.options.len();
+            if len == 0 {
+                return false;
+            }
+            let step_enabled = |start: usize, delta: isize| -> Option<usize> {
+                for offset in 1..=len {
+                    let idx = (start as isize + delta * offset as isize).rem_euclid(len as isize)
+                        as usize;
+                    if !pop.options[idx].disabled {
+                        return Some(idx);
+                    }
+                }
+                None
+            };
+            match &ev.key {
+                Key::Down => {
+                    if let Some(next) = step_enabled(pop.highlighted_index.min(len - 1), 1) {
+                        pop.highlighted_index = next;
+                    }
+                    None
+                }
+                Key::Up => {
+                    if let Some(prev) = step_enabled(pop.highlighted_index.min(len - 1), -1) {
+                        pop.highlighted_index = prev;
+                    }
+                    None
+                }
+                Key::Home => {
+                    if let Some(first) = pop.options.iter().position(|o| !o.disabled) {
+                        pop.highlighted_index = first;
+                    }
+                    None
+                }
+                Key::End => {
+                    if let Some(last) = pop.options.iter().rposition(|o| !o.disabled) {
+                        pop.highlighted_index = last;
+                    }
+                    None
+                }
+                Key::Enter => {
+                    let idx = pop.highlighted_index.min(len - 1);
+                    if pop.options[idx].disabled {
+                        return true;
+                    }
+                    let chosen = pop.options[idx].value.clone();
+                    let bk = pop.block_key.clone();
+                    let handler = pop.handler.clone();
+                    inner.active_select = None;
+                    Some((bk, handler, chosen))
+                }
+                Key::Text(s) if s == " " => {
+                    let idx = pop.highlighted_index.min(len - 1);
+                    if pop.options[idx].disabled {
+                        return true;
+                    }
+                    let chosen = pop.options[idx].value.clone();
+                    let bk = pop.block_key.clone();
+                    let handler = pop.handler.clone();
+                    inner.active_select = None;
+                    Some((bk, handler, chosen))
+                }
+                _ => return false,
+            }
+        };
+        if let Some((bk, Some(h), val)) = dispatch_target {
+            self.dispatch(&bk, &h, val);
+        }
+        self.bump();
+        true
+    }
+
+    /// Returns the currently open `<DatePicker>` popover state, if any.
+    pub(crate) fn active_date_picker(&self) -> Option<GenUiDatePopover> {
+        self.inner.borrow().active_date_picker.clone()
+    }
+
+    /// Returns the anchor key of the currently open `<DatePicker>` popover, if any.
+    pub(crate) fn open_date_picker_key(&self) -> Option<String> {
+        self.inner
+            .borrow()
+            .active_date_picker
+            .as_ref()
+            .map(|p| p.anchor_key.clone())
+    }
+
+    /// Opens `popover`, or closes it if the same anchor is already open.
+    pub(crate) fn toggle_date_picker(&mut self, popover: GenUiDatePopover) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.active_select = None;
+            if inner
+                .active_date_picker
+                .as_ref()
+                .is_some_and(|p| p.anchor_key == popover.anchor_key)
+            {
+                inner.active_date_picker = None;
+            } else {
+                inner.active_date_picker = Some(popover);
+            }
+        }
+        self.bump();
+    }
+
+    /// Updates the displayed `(year, month)` inside an open `<DatePicker>` popover.
+    pub(crate) fn set_date_picker_month(&mut self, year: i32, month: u32) {
+        let mut updated = false;
+        if let Some(pop) = self.inner.borrow_mut().active_date_picker.as_mut() {
+            pop.view_month = (year, month);
+            updated = true;
+        }
+        if updated {
+            self.bump();
+        }
+    }
+
+    /// Closes any open GenUI `<Select>` or `<DatePicker>` popover.
+    pub(crate) fn close_popovers(&mut self) -> bool {
+        let closed = {
+            let mut inner = self.inner.borrow_mut();
+            let a = inner.active_select.take().is_some();
+            let b = inner.active_date_picker.take().is_some();
+            a || b
+        };
+        if closed {
+            self.bump();
+        }
+        closed
     }
 
     /// Queues an interactive event (click, toggle, slider drag, input change, tab pick) for `key`.
@@ -569,5 +1109,65 @@ mod tests {
         assert!(!changed);
         assert!(session.state.is_empty(), "{:?}", session.state);
         assert!(session.tree.is_none());
+    }
+
+    #[test]
+    fn persisted_hook_state_survives_session_eviction_and_disk_reload_with_hash_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("genui-state.json");
+        let src = "const [n, setN] = useState(1)\n<Text>{n}</Text>";
+        let hash = hex::encode(Sha256::digest(src.as_bytes()));
+        let mut saved = UiStateSnapshot::new();
+        saved.insert("0#0".into(), serde_json::json!(42));
+
+        let host = GenUiHost::default();
+        host.attach_store(store_path.clone());
+        {
+            let mut inner = host.inner.borrow_mut();
+            inner.record_persisted_state("msg:keep:ui:0", &hash, &saved);
+        }
+        host.flush_persisted_state();
+
+        // Populate more than MAX_SESSIONS distinct blocks in the same host so the active LRU turns over.
+        let theme = UiTheme::light_default();
+        let _ = host.sync_block("msg:keep:ui:0", src, true, &theme, 720.0, None, true);
+        for i in 0..=MAX_SESSIONS + 4 {
+            let k = format!("msg:other-{i}:ui:0");
+            let _ = host.sync_block(&k, "<Text>x</Text>", true, &theme, 720.0, None, true);
+        }
+        // Re-syncing the evicted block restores its persisted hook state (42, not 1).
+        match host.sync_block("msg:keep:ui:0", src, true, &theme, 720.0, None, true) {
+            BlockSnapshot::Ready { tree, .. } => {
+                assert!(format!("{tree:?}").contains("\"42\""), "{tree:?}");
+            }
+            _ => panic!("expected Ready"),
+        }
+
+        // Fresh host reloading from disk restores the exact matching source hash and ignores mismatched source.
+        let reloaded = GenUiHost::default();
+        reloaded.attach_store(store_path.clone());
+        match reloaded.sync_block("msg:keep:ui:0", src, true, &theme, 720.0, None, true) {
+            BlockSnapshot::Ready { tree, .. } => {
+                assert!(format!("{tree:?}").contains("\"42\""), "{tree:?}");
+            }
+            _ => panic!("expected Ready after reload"),
+        }
+        let reloaded_changed = GenUiHost::default();
+        reloaded_changed.attach_store(store_path);
+        let changed_src = "const [n, setN] = useState(7)\n<Text>{n}</Text>";
+        match reloaded_changed.sync_block(
+            "msg:keep:ui:0",
+            changed_src,
+            true,
+            &theme,
+            720.0,
+            None,
+            true,
+        ) {
+            BlockSnapshot::Ready { tree, .. } => {
+                assert!(format!("{tree:?}").contains("\"7\""), "{tree:?}");
+            }
+            _ => panic!("expected Ready for changed source"),
+        }
     }
 }

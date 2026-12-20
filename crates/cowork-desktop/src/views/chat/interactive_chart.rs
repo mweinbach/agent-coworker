@@ -180,6 +180,47 @@ fn button(t: &ThemeTokens, name: &str, active: bool) -> El {
         .cursor(Cursor::Pointer)
 }
 
+fn stacked_bounds(data: &Chart, hidden: u8) -> (f64, f64) {
+    let count = data.labels.len();
+    let mut pos = vec![0.0_f64; count];
+    let mut neg = vec![0.0_f64; count];
+    for (j, series) in data.series.iter().enumerate() {
+        let bit = series_hidden_bit(j);
+        if bit != 0 && hidden & bit != 0 {
+            continue;
+        }
+        for (i, &v) in series.values.iter().enumerate() {
+            if v >= 0.0 {
+                pos[i] += v;
+            } else {
+                neg[i] += v;
+            }
+        }
+    }
+    let mut lo = neg.into_iter().fold(0.0_f64, f64::min);
+    let mut hi = pos.into_iter().fold(0.0_f64, f64::max);
+    if let Some(target) = data.target {
+        lo = lo.min(target);
+        hi = hi.max(target);
+    }
+    if lo == hi {
+        return (0.0, 1.0);
+    }
+    let magnitude = 10f64.powf(((hi - lo) / 4.).log10().floor().max(-300.));
+    for factor in [
+        1., 1.25, 1.5, 2., 2.5, 3., 4., 5., 6., 7.5, 8., 10., 12.5, 15., 20.,
+    ] {
+        let step = magnitude * factor;
+        let below = (-lo / step).ceil();
+        let above = (hi / step).ceil();
+        if below + above <= 4. {
+            let split = if hi == 0. { 4. } else { below };
+            return (-split * step, (4. - split) * step);
+        }
+    }
+    (lo, hi)
+}
+
 fn draw(t: ThemeTokens, data: Rc<Chart>, sel: Selection, height: f32) -> El {
     let sel = sanitize_selection(sel, data.labels.len(), data.series.len());
     canvas_with(move |[w, h], _| {
@@ -188,7 +229,11 @@ fn draw(t: ThemeTokens, data: Rc<Chart>, sel: Selection, height: f32) -> El {
         if count == 0 {
             return shape;
         }
-        let (lo, hi) = data.bounds();
+        let (lo, hi) = if sel.kind.unwrap_or(data.kind) == Kind::Stacked {
+            stacked_bounds(&data, sel.hidden)
+        } else {
+            data.bounds()
+        };
         let y = |v: f64| 8. + (h - 16.) * ((hi - v) / (hi - lo)) as f32;
         let step = w / count as f32;
         let x = |i: usize| (i as f32 + 0.5) * step;
@@ -207,6 +252,9 @@ fn draw(t: ThemeTokens, data: Rc<Chart>, sel: Selection, height: f32) -> El {
         let hidden_count = sel.hidden.count_ones() as usize;
         let visible = data.series.len().saturating_sub(hidden_count).max(1);
         let bar = (step * 0.68 / visible as f32).min(68.);
+        let mut pos_stack = vec![0.0_f64; count];
+        let mut neg_stack = vec![0.0_f64; count];
+        let stacked_bar = (step * 0.68).min(68.);
         for (slot, (j, series)) in data
             .series
             .iter()
@@ -236,13 +284,53 @@ fn draw(t: ThemeTokens, data: Rc<Chart>, sel: Selection, height: f32) -> El {
                         );
                     }
                 }
-                Kind::Line => {
+                Kind::Stacked => {
+                    for (i, &v) in series.values.iter().enumerate() {
+                        let base = if v >= 0.0 { pos_stack[i] } else { neg_stack[i] };
+                        let next = base + v;
+                        if v >= 0.0 {
+                            pos_stack[i] = next;
+                        } else {
+                            neg_stack[i] = next;
+                        }
+                        let left = x(i) - stacked_bar / 2.0;
+                        let fill = if sel.index.is_some_and(|p| p != i) {
+                            ink.alpha(0.63)
+                        } else {
+                            ink
+                        };
+                        let y0 = y(base);
+                        let y1 = y(next);
+                        let seg_h = (y1 - y0).abs();
+                        if seg_h > 0.25 {
+                            shape = shape.rounded_rect(
+                                [left + 1.0, y0.min(y1), (stacked_bar - 2.0).max(1.0), seg_h],
+                                if slot + 1 == visible {
+                                    (stacked_bar / 6.).min(4.)
+                                } else {
+                                    0.0
+                                },
+                                fill,
+                            );
+                        }
+                    }
+                }
+                Kind::Line | Kind::Area => {
+                    let is_area = sel.kind.unwrap_or(data.kind) == Kind::Area;
                     let points: Vec<_> = series
                         .values
                         .iter()
                         .enumerate()
                         .map(|(i, &v)| [x(i), y(v)])
                         .collect();
+                    if is_area && points.len() > 1 {
+                        let base_y = y(0.0).clamp(8.0, h - 8.0);
+                        let mut poly = Vec::with_capacity(points.len() + 2);
+                        poly.push([points[0][0], base_y]);
+                        poly.extend_from_slice(&points);
+                        poly.push([points[points.len() - 1][0], base_y]);
+                        shape = shape.fill(poly, ink.alpha(if t.dark { 0.22 } else { 0.14 }));
+                    }
                     if points.len() > 1 {
                         shape = shape.stroke(points.clone(), 2.6, ink);
                     }
@@ -255,6 +343,7 @@ fn draw(t: ThemeTokens, data: Rc<Chart>, sel: Selection, height: f32) -> El {
                         shape = shape.rounded_rect([px - r, py - r, r * 2., r * 2.], r, ink);
                     }
                 }
+                Kind::HorizontalBar => {}
             }
         }
         if let Some(target) = data.target {
@@ -273,6 +362,160 @@ fn draw(t: ThemeTokens, data: Rc<Chart>, sel: Selection, height: f32) -> El {
     })
     .w_full()
     .h(height)
+}
+
+fn draw_horizontal(t: ThemeTokens, data: Rc<Chart>, sel: Selection, height: f32) -> El {
+    let sel = sanitize_selection(sel, data.labels.len(), data.series.len());
+    canvas_with(move |[w, h], _| {
+        let mut shape = Shape::new().view_box(w, h);
+        let count = data.labels.len();
+        if count == 0 || w <= 0.0 || h <= 0.0 {
+            return shape;
+        }
+        let (lo, hi) = data.bounds();
+        let x = |v: f64| 4. + (w - 8.) * ((v - lo) / (hi - lo)) as f32;
+        let step = h / count as f32;
+        let y = |i: usize| (i as f32 + 0.5) * step;
+        if let Some(i) = sel.index {
+            shape = shape.rounded_rect(
+                [0., step * i as f32 + 1., w, (step - 2.).max(1.)],
+                6.,
+                t.accent.alpha(if t.dark { 0.12 } else { 0.065 }),
+            );
+        }
+        for i in 0..=4 {
+            let px = 4. + (w - 8.) * i as f32 / 4.;
+            shape = shape.rect([px, 0., 1., h], t.border_muted);
+        }
+        shape = shape.rect([x(0.), 0., 1., h], t.border_strong);
+        let hidden_count = sel.hidden.count_ones() as usize;
+        let visible = data.series.len().saturating_sub(hidden_count).max(1);
+        let bar = (step * 0.68 / visible as f32).min(24.);
+        for (slot, (j, series)) in data
+            .series
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| sel.hidden & series_hidden_bit(*j) == 0)
+            .enumerate()
+        {
+            let ink = series_color(t.dark, j);
+            for (i, &v) in series.values.iter().enumerate() {
+                let top = y(i) - bar * visible as f32 / 2. + bar * slot as f32;
+                let fill = if sel.index.is_some_and(|p| p != i) {
+                    ink.alpha(0.63)
+                } else {
+                    ink
+                };
+                shape = shape.rounded_rect(
+                    [
+                        x(v).min(x(0.)),
+                        top + bar * 0.05,
+                        (x(v) - x(0.)).abs(),
+                        bar * 0.9,
+                    ],
+                    (bar / 5.).min(4.),
+                    fill,
+                );
+            }
+        }
+        if let Some(target) = data.target {
+            let px = x(target);
+            for top in (0..h as usize).step_by(9) {
+                shape = shape.line(
+                    [px, top as f32],
+                    [px, (top as f32 + 5.).min(h)],
+                    1.5,
+                    LineCap::Butt,
+                    t.text_muted,
+                );
+            }
+        }
+        shape
+    })
+    .w_full()
+    .h(height)
+}
+
+fn plot_horizontal(
+    t: &ThemeTokens,
+    data: Rc<Chart>,
+    sel: Selection,
+    key: &str,
+    height: f32,
+    expanded: bool,
+) -> El {
+    let count = data.labels.len();
+    let sel = sanitize_selection(sel, count, data.series.len());
+    let current = sel.index.unwrap_or_else(|| count.saturating_sub(1));
+    let point = move |y: f32, h: f32| {
+        if count == 0 || h <= 0.0 {
+            0
+        } else {
+            ((y / h * count as f32) as usize).min(count - 1)
+        }
+    };
+    let hover = key.to_owned();
+    let press = hover.clone();
+    let arrows = hover.clone();
+    let title_prefix = if data.title.trim().is_empty() {
+        "Chart"
+    } else {
+        data.title.as_str()
+    };
+    let current_label = data.labels.get(current).map_or("", String::as_str);
+    let label = format!("{title_prefix}, {current_label}");
+    let plot_key = if expanded {
+        "chart-preview-plot".into()
+    } else {
+        format!("{key}:plot")
+    };
+    draw_horizontal(*t, data, sel, height)
+        .key(plot_key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .on_pointer_move_local(move |s: &mut AppState, p, tx| {
+            if count == 0
+                || !s.chat_ui.charts.update(&hover, |v| {
+                    if !v.pinned {
+                        v.index = Some(point(p.y, p.h));
+                    }
+                })
+            {
+                tx.live_only();
+            }
+        })
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+            if count == 0 {
+                return;
+            }
+            let i = tx.press_point().map(|p| point(p.y, p.h)).unwrap_or(current);
+            s.chat_ui.charts.update(&press, |v| {
+                v.pinned = !v.pinned || v.index != Some(i);
+                v.index = Some(i);
+            });
+        })
+        .on_key(move |s: &mut AppState, e, _| {
+            if e.key == Key::Escape && !expanded {
+                return s.chat_ui.charts.update(&arrows, |v| {
+                    v.index = None;
+                    v.pinned = false;
+                });
+            }
+            if count == 0 {
+                return false;
+            }
+            let i = match e.key {
+                Key::Up | Key::Left => current.saturating_sub(1),
+                Key::Down | Key::Right => (current + 1).min(count - 1),
+                Key::Home => 0,
+                Key::End => count - 1,
+                _ => return false,
+            };
+            s.chat_ui.charts.update(&arrows, |v| v.index = Some(i));
+            true
+        })
 }
 
 fn plot(
@@ -309,7 +552,12 @@ fn plot(
         .collect::<Vec<_>>()
         .join(", ");
     let current_label = data.labels.get(current).map_or("", String::as_str);
-    let label = format!("{}, {}, {describe}", data.title, current_label);
+    let title_prefix = if data.title.trim().is_empty() {
+        "Chart"
+    } else {
+        data.title.as_str()
+    };
+    let label = format!("{title_prefix}, {current_label}, {describe}");
     let plot_key = if expanded {
         "chart-preview-plot".into()
     } else {
@@ -377,17 +625,38 @@ pub(super) fn view(
     let kind = sel.kind.unwrap_or(data.kind);
     let index = sel.index.unwrap_or_else(|| count.saturating_sub(1));
     let expanded = expanded_height.is_some();
-    let height = expanded_height.unwrap_or(200.);
-    let mut header = row().w_full().items_center().gap(3.).child(
-        text(data.title.clone())
-            .font(t.title_sm)
-            .color(t.text_base)
-            .grow(1.)
-            .min_w(0.)
-            .truncate()
-            .role("heading"),
-    );
-    for (name, option) in [("Bars", Kind::Bar), ("Line", Kind::Line)] {
+    let is_horizontal = kind == Kind::HorizontalBar;
+    let height = expanded_height.unwrap_or_else(|| {
+        if is_horizontal {
+            (count as f32 * 30.0).clamp(120.0, 420.0)
+        } else {
+            200.
+        }
+    });
+    let mut header = row().w_full().items_center().gap(3.);
+    if data.title.trim().is_empty() {
+        header = header.child(el().grow(1.).min_w(0.));
+    } else {
+        header = header.child(
+            text(data.title.clone())
+                .font(t.title_sm)
+                .color(t.text_base)
+                .grow(1.)
+                .min_w(0.)
+                .truncate()
+                .role("heading"),
+        );
+    }
+    let mut kind_options: Vec<(&'static str, Kind)> = vec![
+        ("Bars", Kind::Bar),
+        ("Horizontal", Kind::HorizontalBar),
+        ("Line", Kind::Line),
+        ("Area", Kind::Area),
+    ];
+    if n > 1 || data.kind == Kind::Stacked {
+        kind_options.insert(1, ("Stacked", Kind::Stacked));
+    }
+    for (name, option) in kind_options {
         let key = key.to_owned();
         header = header.child(
             button(t, name, kind == option)
@@ -459,45 +728,97 @@ pub(super) fn view(
         );
     }
     let unit = data.unit.clone();
-    let (lo, hi) = data.bounds();
-    let mut axis = col().w(54.).h(height).items_end().justify_between();
-    for i in (0..=4).rev() {
-        axis = axis.child(
-            text(tick(lo + (hi - lo) * i as f64 / 4.))
-                .font(t.caption)
-                .color(t.text_muted),
-        );
-    }
-    let stride = count.div_ceil(if expanded { 12 } else { 8 }).max(1);
-    let mut labels = row().w_full().items_center();
-    for start in (0..count).step_by(stride) {
-        let len = stride.min(count - start);
-        let i = start + (len - 1) / 2;
-        labels = labels.child(
-            el().w_frac(len as f32 / count as f32)
+    let (lo, hi) = if kind == Kind::Stacked {
+        stacked_bounds(&data, sel.hidden)
+    } else {
+        data.bounds()
+    };
+    let graph = if is_horizontal {
+        let max_chars = data
+            .labels
+            .iter()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(6);
+        let label_col_w = (max_chars as f32 * 6.5 + 12.0).clamp(64.0, 160.0);
+        let mut cat_axis = col().w(label_col_w).h(height).min_w(0.);
+        for (i, cat) in data.labels.iter().enumerate() {
+            cat_axis = cat_axis.child(
+                row()
+                    .w_full()
+                    .grow(1.)
+                    .min_h(0.)
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        text(cat.clone())
+                            .font(t.caption)
+                            .color(if i == index {
+                                t.text_base
+                            } else {
+                                t.text_muted
+                            })
+                            .truncate(),
+                    ),
+            );
+        }
+        let mut x_ticks = row().w_full().items_center().justify_between();
+        for i in 0..=4 {
+            x_ticks = x_ticks.child(
+                text(tick(lo + (hi - lo) * i as f64 / 4.))
+                    .font(t.caption)
+                    .color(t.text_muted),
+            );
+        }
+        row().w_full().items_start().gap(10.).child(cat_axis).child(
+            col()
+                .grow(1.)
                 .min_w(0.)
-                .center()
-                .child(
-                    text(data.labels[i].clone())
-                        .font(t.caption)
-                        .color(if i == index {
-                            t.text_base
-                        } else {
-                            t.text_muted
-                        })
-                        .truncate(),
-                ),
-        );
-    }
-    let graph = row().w_full().gap(10.).child(axis).child(
-        col()
-            .grow(1.)
-            .min_w(0.)
-            .w(0.)
-            .gap(4.)
-            .child(plot(t, data, sel, key, height, expanded))
-            .child(labels),
-    );
+                .w(0.)
+                .gap(4.)
+                .child(plot_horizontal(t, data, sel, key, height, expanded))
+                .child(x_ticks),
+        )
+    } else {
+        let mut axis = col().w(54.).h(height).items_end().justify_between();
+        for i in (0..=4).rev() {
+            axis = axis.child(
+                text(tick(lo + (hi - lo) * i as f64 / 4.))
+                    .font(t.caption)
+                    .color(t.text_muted),
+            );
+        }
+        let stride = count.div_ceil(if expanded { 12 } else { 8 }).max(1);
+        let mut labels = row().w_full().items_center();
+        for start in (0..count).step_by(stride) {
+            let len = stride.min(count - start);
+            let i = start + (len - 1) / 2;
+            labels = labels.child(
+                el().w_frac(len as f32 / count as f32)
+                    .min_w(0.)
+                    .center()
+                    .child(
+                        text(data.labels[i].clone())
+                            .font(t.caption)
+                            .color(if i == index {
+                                t.text_base
+                            } else {
+                                t.text_muted
+                            })
+                            .truncate(),
+                    ),
+            );
+        }
+        row().w_full().gap(10.).child(axis).child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .w(0.)
+                .gap(4.)
+                .child(plot(t, data, sel, key, height, expanded))
+                .child(labels),
+        )
+    };
     let footer = row()
         .w_full()
         .items_center()
@@ -513,6 +834,8 @@ pub(super) fn view(
         .child(
             text(if sel.pinned {
                 "Click again to unpin"
+            } else if is_horizontal {
+                "Hover or use ↑ ↓  ·  Click to pin"
             } else {
                 "Hover or use ← →  ·  Click to pin"
             })

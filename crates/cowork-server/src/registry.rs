@@ -5719,8 +5719,9 @@ const EDITABLE_REASONING_EFFORT_VALUES: [&str; 8] = [
 ];
 const EDITABLE_REASONING_SUMMARY_VALUES: [&str; 3] = ["auto", "concise", "detailed"];
 const EDITABLE_TEXT_VERBOSITY_VALUES: [&str; 3] = ["low", "medium", "high"];
-const EDITABLE_CODEX_WEB_SEARCH_BACKEND_VALUES: [&str; 3] = ["native", "exa", "parallel"];
-const EDITABLE_LOCAL_WEB_SEARCH_PROVIDER_VALUES: [&str; 2] = ["exa", "parallel"];
+const EDITABLE_CODEX_WEB_SEARCH_BACKEND_VALUES: [&str; 4] =
+    ["native", "exa", "parallel", "perplexity"];
+const EDITABLE_LOCAL_WEB_SEARCH_PROVIDER_VALUES: [&str; 3] = ["exa", "parallel", "perplexity"];
 const EDITABLE_CODEX_WEB_SEARCH_MODE_VALUES: [&str; 3] = ["disabled", "cached", "live"];
 const EDITABLE_CODEX_WEB_SEARCH_CONTEXT_SIZE_VALUES: [&str; 3] = ["low", "medium", "high"];
 /// `GOOGLE_THINKING_LEVEL_VALUES` (`src/shared/googleThinking.ts`): every level some Gemini model

@@ -7937,6 +7937,7 @@ impl AppState {
         {
             crate::views::chat::comparison::ComparisonView::close(self);
             self.chat_ui.image_viewer.close();
+            self.chat_ui.genui.close_popovers();
             self.settle_after_navigation = true;
         }
         if !already_persisted
@@ -18293,6 +18294,7 @@ impl AppState {
         self.settings_ui.api_key_revealed = false;
         self.settings_ui.tool_key_exa_edit = TextEdit::new("");
         self.settings_ui.tool_key_parallel_edit = TextEdit::new("");
+        self.settings_ui.tool_key_perplexity_edit = TextEdit::new("");
         self.settings_ui.skill_restore_confirm_name = None;
         let current_ws = self
             .resolve_management_workspace_id()
@@ -42072,6 +42074,7 @@ mod tests {
             .insert("th-1".into(), 120);
         state.settings_ui.tool_key_exa_edit = TextEdit::new("exa-secret");
         state.settings_ui.tool_key_parallel_edit = TextEdit::new("parallel-secret");
+        state.settings_ui.tool_key_perplexity_edit = TextEdit::new("perplexity-secret");
         state.settings_ui.developer_overflow_threshold_workspace = Some("ws-1".into());
         state.settings_ui.developer_overflow_threshold_edit = TextEdit::new("5000");
 
@@ -42104,6 +42107,7 @@ mod tests {
         );
         assert!(state.settings_ui.tool_key_exa_edit.text.is_empty());
         assert!(state.settings_ui.tool_key_parallel_edit.text.is_empty());
+        assert!(state.settings_ui.tool_key_perplexity_edit.text.is_empty());
         assert!(state.settings_ui.skill_restore_confirm_name.is_none());
         assert!(
             state

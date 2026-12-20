@@ -691,10 +691,10 @@ pub(crate) fn render_memory_specific_prompt(prompt: &str, enabled: bool, advance
 }
 
 fn local_web_search_provider_name(options: Option<&Map<String, Value>>) -> &'static str {
-    if local_web_search_provider(options) == "parallel" {
-        "Parallel"
-    } else {
-        "Exa"
+    match local_web_search_provider(options) {
+        "parallel" => "Parallel",
+        "perplexity" => "Perplexity",
+        _ => "Exa",
     }
 }
 
@@ -705,15 +705,18 @@ pub(crate) fn render_local_web_tool_provider_prompt(
     options: Option<&Map<String, Value>>,
 ) -> String {
     static EXA_GUIDANCE_RE: OnceLock<Regex> = OnceLock::new();
-    let parallel = local_web_search_provider(options) == "parallel";
-    let provider_name = if parallel { "Parallel" } else { "Exa" };
-    let api_key_env = if parallel {
-        "PARALLEL_API_KEY"
-    } else {
-        "EXA_API_KEY"
+    let provider = local_web_search_provider(options);
+    let (provider_name, api_key_env, extra) = match provider {
+        "parallel" => ("Parallel", "PARALLEL_API_KEY", ""),
+        "perplexity" => (
+            "Perplexity",
+            "PERPLEXITY_API_KEY",
+            " Perplexity also supports image search via `webSearch` with `searchType: \"image\"` (or `includeImages: true` alongside a web query).",
+        ),
+        _ => ("Exa", "EXA_API_KEY", ""),
     };
     let credential_guidance = format!(
-        "- For local webSearch, this workspace uses {provider_name}. If credentials are missing, ask the user to save a {provider_name} API key in Providers > Tool Providers or set `{api_key_env}`."
+        "- For local webSearch, this workspace uses {provider_name}. If credentials are missing, ask the user to save a {provider_name} API key in Providers > Tool Providers or set `{api_key_env}`.{extra}"
     );
     let re = EXA_GUIDANCE_RE.get_or_init(|| {
         Regex::new(concat!(
@@ -1274,6 +1277,15 @@ Fetch a URL and return Exa-extracted content.";
         }))
         .unwrap();
         assert_eq!(local_web_search_provider(Some(&exa_backend)), "exa");
+        let perplexity: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "codex-cli": { "webSearchBackend": "perplexity" }
+        }))
+        .unwrap();
+        let rendered_pplx = render_local_web_tool_provider_prompt(template, Some(&perplexity));
+        assert!(rendered_pplx.contains(
+            "Perplexity API key in Providers > Tool Providers or set `PERPLEXITY_API_KEY`"
+        ));
+        assert!(rendered_pplx.contains("searchType: \"image\""));
     }
 
     #[test]

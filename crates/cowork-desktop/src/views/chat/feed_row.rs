@@ -1065,6 +1065,8 @@ pub fn render_active_feed_popovers(s: &AppState, k: &Kit, t: &ThemeTokens, overl
             6.0,
         ));
     }
+
+    super::genui::render_active_genui_popovers(s, k, t, overlays);
 }
 
 #[cfg(test)]

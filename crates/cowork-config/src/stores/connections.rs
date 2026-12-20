@@ -67,6 +67,8 @@ pub struct ToolApiKeys {
     pub exa: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub perplexity: Option<String>,
 }
 
 impl fmt::Debug for ToolApiKeys {
@@ -74,6 +76,7 @@ impl fmt::Debug for ToolApiKeys {
         f.debug_struct("ToolApiKeys")
             .field("exa", &redacted_opt(&self.exa))
             .field("parallel", &redacted_opt(&self.parallel))
+            .field("perplexity", &redacted_opt(&self.perplexity))
             .finish()
     }
 }
@@ -478,6 +481,7 @@ mod tests {
         let keys = ToolApiKeys {
             exa: Some("exa-secret".into()),
             parallel: Some("parallel-secret".into()),
+            perplexity: Some("perplexity-secret".into()),
         };
         let rendered = format!("{conn:?} {keys:?}");
         for secret in [
@@ -485,6 +489,7 @@ mod tests {
             "aws-very-secret",
             "exa-secret",
             "parallel-secret",
+            "perplexity-secret",
         ] {
             assert!(!rendered.contains(secret), "leaked {secret} in {rendered}");
         }

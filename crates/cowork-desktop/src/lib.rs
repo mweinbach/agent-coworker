@@ -1305,6 +1305,9 @@ fn setup_app(state: &mut AppState, waker: Waker) {
     state.services.ws_tx = Some(ws_tx);
     state.services.native_tx = Some(native_tx);
     state.services.window_tx = Some(window_tx);
+    if let Some(path) = native::genui_state_path() {
+        state.chat_ui.genui.attach_store(path);
+    }
     state.shared_dirty = true;
     WINDOW_HUB.with(|cell| {
         let mut hub = cell.borrow_mut();

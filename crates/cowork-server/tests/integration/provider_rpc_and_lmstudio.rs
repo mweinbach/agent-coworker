@@ -475,7 +475,7 @@ async fn serves_all_17_provider_rpc_routes_and_3_openai_native_connector_routes(
         .as_object()
         .unwrap();
     assert_eq!(methods.len(), 16);
-    assert_eq!(methods["google"].as_array().unwrap().len(), 3);
+    assert_eq!(methods["google"].as_array().unwrap().len(), 4);
     assert_eq!(methods["bedrock"].as_array().unwrap().len(), 4);
     assert_eq!(methods["codex-cli"][0]["id"], "oauth_cli");
     assert_eq!(methods["claude-sdk"][0]["id"], "api_key");
@@ -518,6 +518,20 @@ async fn serves_all_17_provider_rpc_routes_and_3_openai_native_connector_routes(
     )
     .await;
     assert_eq!(set_exa["result"]["event"]["ok"], true);
+
+    let set_pplx = ws_rpc(
+        &mut ws,
+        "r3-pplx",
+        "cowork/provider/auth/setApiKey",
+        json!({
+            "cwd": cwd,
+            "provider": "google",
+            "methodId": "perplexity_api_key",
+            "apiKey": "pplx-secret-key-5678"
+        }),
+    )
+    .await;
+    assert_eq!(set_pplx["result"]["event"]["ok"], true);
 
     let empty_key = ws_rpc(
         &mut ws,
@@ -637,6 +651,10 @@ async fn serves_all_17_provider_rpc_routes_and_3_openai_native_connector_routes(
     assert_eq!(openai_st["savedApiKeyMasks"]["api_key"], "sk-p...9876");
     let google_st = statuses.iter().find(|s| s["provider"] == "google").unwrap();
     assert_eq!(google_st["savedApiKeyMasks"]["exa_api_key"], "****...34");
+    assert_eq!(
+        google_st["savedApiKeyMasks"]["perplexity_api_key"],
+        "pplx...5678"
+    );
 
     // 7. auth/logout
     let logout_res = ws_rpc(

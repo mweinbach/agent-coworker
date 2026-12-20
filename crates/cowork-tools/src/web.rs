@@ -888,16 +888,50 @@ fn validate_web_search_endpoint(label: &str, raw: &str) -> ToolResult<Url> {
     Ok(url)
 }
 
+#[cfg(test)]
 fn build_web_search_client(endpoint: &Url) -> ToolResult<reqwest::Client> {
+    build_web_search_client_with_timeout(endpoint, Duration::from_secs(20))
+}
+
+fn build_web_search_client_with_timeout(
+    endpoint: &Url,
+    timeout: Duration,
+) -> ToolResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .redirect(RedirectPolicy::none())
-        .timeout(Duration::from_secs(20));
+        .timeout(timeout);
     if is_loopback_url_host(endpoint) {
         builder = builder.no_proxy();
     }
     builder
         .build()
         .map_err(|e| ToolError::Execution(format!("HTTP client error: {e}")))
+}
+
+async fn post_search_json(
+    label: &str,
+    endpoint_raw: &str,
+    auth_header: &str,
+    auth_value: &str,
+    payload: &Value,
+    timeout: Duration,
+) -> ToolResult<Value> {
+    let endpoint = validate_web_search_endpoint(label, endpoint_raw)?;
+    let client = build_web_search_client_with_timeout(&endpoint, timeout)?;
+    let resp = client
+        .post(endpoint)
+        .header(auth_header, auth_value)
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| ToolError::Execution(format!("{label} search request failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(ToolError::Execution(format!(
+            "{label} search failed with HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    read_json_bounded(resp, MAX_FETCH_BYTES, label).await
 }
 
 async fn read_json_bounded(
@@ -955,6 +989,13 @@ const EXA_SEARCH_CATEGORY_INPUTS: [&str; 8] = [
 const DEFAULT_WEB_SEARCH_MAX_RESULTS: u64 = 10;
 const WEB_SEARCH_MAX_QUERY_CHARS: usize = 1000;
 const WEB_SEARCH_EXCERPT_CHARS: u64 = 2500;
+const PERPLEXITY_MAX_TOKENS_PER_PAGE: u64 = 1024;
+const DEFAULT_PERPLEXITY_SEARCH_URL: &str = "https://api.perplexity.ai/search";
+const DEFAULT_PERPLEXITY_AGENT_URL: &str = "https://api.perplexity.ai/v1/agent";
+const DEFAULT_PERPLEXITY_IMAGE_SEARCH_MODEL: &str = "openai/gpt-6-luna";
+const WEB_SEARCH_TYPES: [&str; 5] = ["web", "fast", "people", "image", "image_search"];
+const WEB_SEARCH_RECENCY: [&str; 5] = ["hour", "day", "week", "month", "year"];
+const PERPLEXITY_IMAGE_FORMATS: [&str; 6] = ["bmp", "gif", "jpeg", "png", "webp", "svg"];
 
 /// Mirrors `normalizeExaCategory` in `webSearch.ts`.
 fn normalize_exa_category(category: &str) -> &str {
@@ -1023,6 +1064,261 @@ fn build_parallel_search_payload(query: &str, max_results: u64) -> Value {
     })
 }
 
+fn trimmed_string_array(args: &Map<String, Value>, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Builds the Perplexity Search API (`POST /search`) request body.
+fn build_perplexity_search_payload(
+    query: &str,
+    max_results: u64,
+    search_type: &str,
+    args: &Map<String, Value>,
+) -> ToolResult<Value> {
+    let clamped_max = if search_type == "people" {
+        max_results.clamp(1, 30)
+    } else {
+        max_results.clamp(1, 20)
+    };
+    let mut payload = json!({
+        "query": query,
+        "max_results": clamped_max,
+        "max_tokens_per_page": PERPLEXITY_MAX_TOKENS_PER_PAGE,
+    });
+    if matches!(search_type, "fast" | "people") {
+        payload["search_type"] = json!(search_type);
+    }
+    let inc = trimmed_string_array(args, "includeDomains");
+    let exc = trimmed_string_array(args, "excludeDomains");
+    let mut domains: Vec<String> = Vec::with_capacity(inc.len() + exc.len());
+    for d in inc {
+        if domains.len() >= 200 {
+            break;
+        }
+        domains.push(d);
+    }
+    for d in exc {
+        if domains.len() >= 200 {
+            break;
+        }
+        domains.push(if d.starts_with('-') {
+            d
+        } else {
+            format!("-{d}")
+        });
+    }
+    if !domains.is_empty() {
+        payload["search_domain_filter"] = json!(domains);
+    }
+    if let Some(recency) = args.get("recency").and_then(Value::as_str) {
+        payload["search_recency_filter"] = json!(recency);
+    }
+    if let Some(raw_country) = args
+        .get("country")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if raw_country.len() != 2 || !raw_country.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err(ToolError::InvalidArguments(
+                "webSearch country must be a 2-letter ISO 3166-1 alpha-2 code (e.g. \"US\")."
+                    .to_owned(),
+            ));
+        }
+        payload["country"] = json!(raw_country.to_ascii_uppercase());
+    }
+    Ok(payload)
+}
+
+/// Builds the Perplexity Agent API (`POST /v1/agent`) request body for `image_search`.
+/// Perplexity's `POST /search` API does not return images directly; structured image search is
+/// exposed as the Agent API's `image_search` tool (`tool_choice: {"type": "image_search"}`).
+fn build_perplexity_image_search_payload(
+    query: &str,
+    max_results: u64,
+    model: &str,
+    args: &Map<String, Value>,
+) -> ToolResult<Value> {
+    let mut tool = json!({
+        "type": "image_search",
+        "max_results": max_results.clamp(1, 30),
+    });
+    let mut filters = Map::new();
+    let inc = trimmed_string_array(args, "includeDomains");
+    let exc = trimmed_string_array(args, "excludeDomains");
+    if !inc.is_empty() && !exc.is_empty() {
+        return Err(ToolError::InvalidArguments(
+            "Perplexity image search supports either includeDomains or excludeDomains, not both."
+                .to_owned(),
+        ));
+    }
+    if !inc.is_empty() {
+        filters.insert(
+            "domain_filter".to_owned(),
+            json!(inc.into_iter().take(10).collect::<Vec<_>>()),
+        );
+    } else if !exc.is_empty() {
+        filters.insert(
+            "domain_filter".to_owned(),
+            json!(
+                exc.into_iter()
+                    .take(10)
+                    .map(|d| if d.starts_with('-') {
+                        d
+                    } else {
+                        format!("-{d}")
+                    })
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    let formats = trimmed_string_array(args, "imageFormats");
+    if !formats.is_empty() {
+        let lower: Vec<String> = formats
+            .into_iter()
+            .take(10)
+            .map(|f| f.to_ascii_lowercase())
+            .collect();
+        filters.insert("format_filter".to_owned(), json!(lower));
+    }
+    if let Some(safe) = args.get("safeSearch").and_then(Value::as_bool) {
+        filters.insert("safe_search".to_owned(), json!(safe));
+    }
+    if !filters.is_empty() {
+        tool["filters"] = Value::Object(filters);
+    }
+    Ok(json!({
+        "model": model,
+        "instructions": "Call the image_search tool once for the exact query, then reply briefly with done.",
+        "input": query,
+        "max_steps": 3,
+        "max_output_tokens": 64,
+        "tools": [tool],
+        "tool_choice": { "type": "image_search" },
+    }))
+}
+
+fn is_http_or_https_url(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
+}
+
+/// Extracts typed `image_search_results` items from a Perplexity Agent API response into both
+/// normalized `images[]` (aligned with Gemini native image-search output) and uniform `results[]`.
+fn extract_perplexity_images(data: &Value) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let mut images = Vec::new();
+    let mut results = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut saw_error: Option<String> = None;
+
+    if let Some(output) = data.get("output").and_then(Value::as_array) {
+        for item in output {
+            if item.get("type").and_then(Value::as_str) != Some("image_search_results") {
+                continue;
+            }
+            if let Some(err) = item
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                saw_error.get_or_insert_with(|| err.to_owned());
+            }
+            let Some(entries) = item.get("results").and_then(Value::as_array) else {
+                continue;
+            };
+            for entry in entries {
+                let Some(image_url) = entry
+                    .get("image_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && is_http_or_https_url(s))
+                else {
+                    continue;
+                };
+                if !seen.insert(image_url.to_owned()) {
+                    continue;
+                }
+                let origin_url = entry
+                    .get("origin_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && is_http_or_https_url(s));
+                let title = entry
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let width = entry.get("width").and_then(Value::as_u64);
+                let height = entry.get("height").and_then(Value::as_u64);
+
+                let mut img_obj = Map::new();
+                img_obj.insert("type".to_owned(), json!("image"));
+                img_obj.insert("uri".to_owned(), json!(image_url));
+                img_obj.insert("imageUrl".to_owned(), json!(image_url));
+                if let Some(origin) = origin_url {
+                    img_obj.insert("sourceUrl".to_owned(), json!(origin));
+                    img_obj.insert("originUrl".to_owned(), json!(origin));
+                    img_obj.insert("url".to_owned(), json!(origin));
+                }
+                if let Some(t) = title {
+                    img_obj.insert("title".to_owned(), json!(t));
+                }
+                if let Some(w) = width {
+                    img_obj.insert("width".to_owned(), json!(w));
+                }
+                if let Some(h) = height {
+                    img_obj.insert("height".to_owned(), json!(h));
+                }
+                images.push(Value::Object(img_obj));
+
+                let mut res_obj = Map::new();
+                res_obj.insert("title".to_owned(), json!(title.unwrap_or("Image")));
+                res_obj.insert("url".to_owned(), json!(origin_url.unwrap_or(image_url)));
+                res_obj.insert("imageUrl".to_owned(), json!(image_url));
+                if let Some(origin) = origin_url {
+                    res_obj.insert("originUrl".to_owned(), json!(origin));
+                }
+                if let Some(w) = width {
+                    res_obj.insert("width".to_owned(), json!(w));
+                }
+                if let Some(h) = height {
+                    res_obj.insert("height".to_owned(), json!(h));
+                }
+                results.push(Value::Object(res_obj));
+            }
+        }
+    }
+
+    if images.is_empty()
+        && let Some(err) = saw_error
+    {
+        return Err(format!("Perplexity image search failed ({err})."));
+    }
+    Ok((images, results))
+}
+
+fn match_local_search_provider(raw: &str) -> Option<&'static str> {
+    if raw.eq_ignore_ascii_case("exa") {
+        Some("exa")
+    } else if raw.eq_ignore_ascii_case("parallel") {
+        Some("parallel")
+    } else if raw.eq_ignore_ascii_case("perplexity") {
+        Some("perplexity")
+    } else {
+        None
+    }
+}
+
 impl WebSearchTool {
     fn resolve_preferred_provider(ctx: &ToolExecutionContext) -> Option<&'static str> {
         if let Some(codex) = ctx
@@ -1035,42 +1331,29 @@ impl WebSearchTool {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("native");
-            if backend.eq_ignore_ascii_case("exa") {
-                return Some("exa");
-            }
-            if backend.eq_ignore_ascii_case("parallel") {
-                return Some("parallel");
+            if let Some(p) = match_local_search_provider(backend) {
+                return Some(p);
             }
             if let Some(fb) = codex
                 .get("webSearchFallbackBackend")
                 .and_then(Value::as_str)
                 .map(str::trim)
+                .and_then(match_local_search_provider)
             {
-                if fb.eq_ignore_ascii_case("exa") {
-                    return Some("exa");
-                }
-                if fb.eq_ignore_ascii_case("parallel") {
-                    return Some("parallel");
-                }
+                return Some(fb);
             }
         }
-        if let Some(legacy) = ctx
-            .provider_options
+        ctx.provider_options
             .get("webSearchProvider")
             .and_then(Value::as_str)
             .map(str::trim)
-        {
-            if legacy.eq_ignore_ascii_case("exa") {
-                return Some("exa");
-            }
-            if legacy.eq_ignore_ascii_case("parallel") {
-                return Some("parallel");
-            }
-        }
-        None
+            .and_then(match_local_search_provider)
     }
 
-    fn resolve_provider_and_key(ctx: &ToolExecutionContext) -> ToolResult<(&'static str, String)> {
+    fn resolve_provider_and_key(
+        ctx: &ToolExecutionContext,
+        image_only: bool,
+    ) -> ToolResult<(&'static str, String)> {
         let mut paths = cowork_config::get_ai_coworker_paths(Some(&ctx.homedir), &ctx.env);
         if !ctx.cowork_home.as_os_str().is_empty() && paths.root_dir != ctx.cowork_home {
             paths.root_dir = ctx.cowork_home.clone();
@@ -1081,43 +1364,67 @@ impl WebSearchTool {
             .ok()
             .and_then(|s| s.tool_api_keys);
 
-        let exa_key = stored_keys
-            .as_ref()
-            .and_then(|k| k.exa.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                ctx.env
-                    .get("EXA_API_KEY")
-                    .map(String::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            });
+        let pick_key = |stored: Option<&str>, env_var: &str| -> Option<String> {
+            stored
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    ctx.env
+                        .get(env_var)
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+        };
 
-        let parallel_key = stored_keys
-            .as_ref()
-            .and_then(|k| k.parallel.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                ctx.env
-                    .get("PARALLEL_API_KEY")
-                    .map(String::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            });
+        let exa_key = pick_key(
+            stored_keys.as_ref().and_then(|k| k.exa.as_deref()),
+            "EXA_API_KEY",
+        );
+        let parallel_key = pick_key(
+            stored_keys.as_ref().and_then(|k| k.parallel.as_deref()),
+            "PARALLEL_API_KEY",
+        );
+        let perplexity_key = pick_key(
+            stored_keys.as_ref().and_then(|k| k.perplexity.as_deref()),
+            "PERPLEXITY_API_KEY",
+        );
 
-        match Self::resolve_preferred_provider(ctx) {
+        let preferred = Self::resolve_preferred_provider(ctx);
+        if image_only {
+            return match preferred {
+                Some("exa") | Some("parallel") => Err(ToolError::InvalidArguments(
+                    "Image search in webSearch requires the Perplexity search provider (Exa and Parallel do not support image search)."
+                        .to_owned(),
+                )),
+                _ => match perplexity_key {
+                    Some(k) => Ok(("perplexity", k)),
+                    None => Err(ToolError::Execution(
+                        "Perplexity image search requested, but PERPLEXITY_API_KEY is not configured."
+                            .to_owned(),
+                    )),
+                },
+            };
+        }
+
+        match preferred {
             Some("parallel") => {
                 if let Some(k) = parallel_key {
                     return Ok(("parallel", k));
                 }
                 return Err(ToolError::Execution(
                     "Parallel webSearch requested, but PARALLEL_API_KEY is not configured."
+                        .to_owned(),
+                ));
+            }
+            Some("perplexity") => {
+                if let Some(k) = perplexity_key {
+                    return Ok(("perplexity", k));
+                }
+                return Err(ToolError::Execution(
+                    "Perplexity webSearch requested, but PERPLEXITY_API_KEY is not configured."
                         .to_owned(),
                 ));
             }
@@ -1138,8 +1445,11 @@ impl WebSearchTool {
         if let Some(k) = parallel_key {
             return Ok(("parallel", k));
         }
+        if let Some(k) = perplexity_key {
+            return Ok(("perplexity", k));
+        }
         Err(ToolError::Execution(
-            "webSearch requires EXA_API_KEY or PARALLEL_API_KEY in settings or environment."
+            "webSearch requires EXA_API_KEY, PARALLEL_API_KEY, or PERPLEXITY_API_KEY in settings or environment."
                 .to_owned(),
         ))
     }
@@ -1152,7 +1462,7 @@ impl BuiltinTool for WebSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the web via Exa or Parallel and return ranked titles, URLs, and snippets. Supports optional Exa search type/category controls (ignored by Parallel)."
+        "Search the web via Exa, Parallel, or Perplexity and return ranked titles, URLs, and snippets. Supports optional Exa search type/category controls (ignored by other providers), and Perplexity searchType (web/fast/people/image) plus includeImages for Agent API image search."
     }
 
     fn input_schema(&self) -> Value {
@@ -1162,6 +1472,33 @@ impl BuiltinTool for WebSearchTool {
                 "query": {
                     "type": "string",
                     "description": "Search query string."
+                },
+                "searchType": {
+                    "type": "string",
+                    "enum": WEB_SEARCH_TYPES,
+                    "description": "Optional search mode. Use \"image\" (or \"image_search\") for Perplexity image search; \"fast\" or \"people\" select Perplexity's lower-latency or people search index (default: \"web\")."
+                },
+                "includeImages": {
+                    "type": "boolean",
+                    "description": "When true with Perplexity web search, also runs image search and returns structured image results in `images` and `imageCount`."
+                },
+                "imageFormats": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": PERPLEXITY_IMAGE_FORMATS },
+                    "description": "Optional Perplexity image search format filter (e.g. [\"jpeg\", \"png\"], up to 10)."
+                },
+                "safeSearch": {
+                    "type": "boolean",
+                    "description": "Optional Perplexity image search safe-search filter (defaults to true)."
+                },
+                "recency": {
+                    "type": "string",
+                    "enum": WEB_SEARCH_RECENCY,
+                    "description": "Optional publication recency filter supported by Perplexity web search."
+                },
+                "country": {
+                    "type": "string",
+                    "description": "Optional 2-letter ISO 3166-1 alpha-2 country code (e.g. \"US\") for Perplexity web search."
                 },
                 "type": {
                     "type": "string",
@@ -1176,8 +1513,8 @@ impl BuiltinTool for WebSearchTool {
                 "maxResults": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 20,
-                    "description": "Maximum search results to return (default: 10)."
+                    "maximum": 30,
+                    "description": "Maximum search results to return (default: 10; clamped to 20 for web search and 30 for Perplexity image/people search)."
                 },
                 "includeDomains": {
                     "type": "array",
@@ -1222,6 +1559,16 @@ impl BuiltinTool for WebSearchTool {
         {
             raw_args.insert("maxResults".to_owned(), val);
         }
+        if !raw_args.contains_key("searchType")
+            && let Some(val) = raw_args.remove("search_type")
+        {
+            raw_args.insert("searchType".to_owned(), val);
+        }
+        if !raw_args.contains_key("includeImages")
+            && let Some(val) = raw_args.remove("include_images")
+        {
+            raw_args.insert("includeImages".to_owned(), val);
+        }
 
         let args = normalize_and_validate_args(&self.input_schema(), &raw_args)?;
         let query = sanitize_web_search_query(
@@ -1229,67 +1576,204 @@ impl BuiltinTool for WebSearchTool {
                 .and_then(Value::as_str)
                 .ok_or_else(|| ToolError::InvalidArguments("query is required".to_owned()))?,
         )?;
+        let search_type = args
+            .get("searchType")
+            .and_then(Value::as_str)
+            .unwrap_or("web");
+        let image_only = matches!(search_type, "image" | "image_search");
+        let include_images = args
+            .get("includeImages")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let max_results = args
             .get("maxResults")
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_WEB_SEARCH_MAX_RESULTS)
-            .clamp(1, 20);
+            .clamp(1, 30);
 
-        let (provider_name, api_key) = Self::resolve_provider_and_key(ctx)?;
-        let (endpoint_raw, payload, label) = if provider_name == "exa" {
-            let endpoint = ctx
-                .env
-                .get("COWORK_EXA_SEARCH_URL")
-                .cloned()
-                .unwrap_or_else(|| "https://api.exa.ai/search".to_owned());
-            (
-                endpoint,
-                build_exa_search_payload(&query, max_results, &args),
-                "Exa",
-            )
-        } else {
-            let endpoint = ctx
-                .env
-                .get("COWORK_PARALLEL_SEARCH_URL")
-                .cloned()
-                .unwrap_or_else(|| "https://api.parallel.ai/v1beta/search".to_owned());
-            (
-                endpoint,
-                build_parallel_search_payload(&query, max_results),
-                "Parallel",
-            )
+        let (provider_name, api_key) = Self::resolve_provider_and_key(ctx, image_only)?;
+        let perplexity_agent_url = || {
+            ctx.env
+                .get("COWORK_PERPLEXITY_AGENT_URL")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_PERPLEXITY_AGENT_URL)
+                .to_owned()
         };
-        let endpoint = validate_web_search_endpoint(label, &endpoint_raw)?;
-        let client = build_web_search_client(&endpoint)?;
-        let request = client
-            .post(endpoint)
-            .header("x-api-key", api_key)
-            .json(&payload)
-            .send();
-        let data: Value = race_with_cancel(ctx, WEB_SEARCH_ABORTED, async {
-            let resp = request
-                .await
-                .map_err(|e| ToolError::Execution(format!("{label} search request failed: {e}")))?;
-            if !resp.status().is_success() {
-                return Err(ToolError::Execution(format!(
-                    "{label} search failed with HTTP {}",
-                    resp.status().as_u16()
-                )));
+        let perplexity_image_model = || {
+            ctx.env
+                .get("COWORK_PERPLEXITY_IMAGE_SEARCH_MODEL")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_PERPLEXITY_IMAGE_SEARCH_MODEL)
+                .to_owned()
+        };
+
+        if image_only {
+            let endpoint_raw = perplexity_agent_url();
+            let model = perplexity_image_model();
+            let payload =
+                build_perplexity_image_search_payload(&query, max_results, &model, &args)?;
+            let auth_value = format!("Bearer {api_key}");
+            let data = race_with_cancel(
+                ctx,
+                WEB_SEARCH_ABORTED,
+                post_search_json(
+                    "Perplexity image",
+                    &endpoint_raw,
+                    "Authorization",
+                    &auth_value,
+                    &payload,
+                    Duration::from_secs(30),
+                ),
+            )
+            .await?;
+            let (images, results) =
+                extract_perplexity_images(&data).map_err(ToolError::Execution)?;
+            return Ok(ToolOutput::Json(json!({
+                "provider": "perplexity",
+                "searchType": "image_search",
+                "query": query,
+                "count": results.len(),
+                "imageCount": images.len(),
+                "images": images,
+                "results": results,
+            })));
+        }
+
+        let (endpoint_raw, payload, label, auth_header, auth_value) = match provider_name {
+            "exa" => {
+                let endpoint = ctx
+                    .env
+                    .get("COWORK_EXA_SEARCH_URL")
+                    .cloned()
+                    .unwrap_or_else(|| "https://api.exa.ai/search".to_owned());
+                (
+                    endpoint,
+                    build_exa_search_payload(&query, max_results.min(20), &args),
+                    "Exa",
+                    "x-api-key",
+                    api_key.clone(),
+                )
             }
-            read_json_bounded(resp, MAX_FETCH_BYTES, label).await
-        })
-        .await?;
+            "perplexity" => {
+                let endpoint = ctx
+                    .env
+                    .get("COWORK_PERPLEXITY_SEARCH_URL")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEFAULT_PERPLEXITY_SEARCH_URL)
+                    .to_owned();
+                (
+                    endpoint,
+                    build_perplexity_search_payload(&query, max_results, search_type, &args)?,
+                    "Perplexity",
+                    "Authorization",
+                    format!("Bearer {api_key}"),
+                )
+            }
+            _ => {
+                let endpoint = ctx
+                    .env
+                    .get("COWORK_PARALLEL_SEARCH_URL")
+                    .cloned()
+                    .unwrap_or_else(|| "https://api.parallel.ai/v1beta/search".to_owned());
+                (
+                    endpoint,
+                    build_parallel_search_payload(&query, max_results.min(20)),
+                    "Parallel",
+                    "x-api-key",
+                    api_key.clone(),
+                )
+            }
+        };
+
+        let (data, companion_images) = if provider_name == "perplexity" && include_images {
+            let img_endpoint = perplexity_agent_url();
+            let img_model = perplexity_image_model();
+            let img_payload = build_perplexity_image_search_payload(
+                &query,
+                max_results.min(10),
+                &img_model,
+                &args,
+            );
+            let web_fut = post_search_json(
+                label,
+                &endpoint_raw,
+                auth_header,
+                &auth_value,
+                &payload,
+                Duration::from_secs(20),
+            );
+            let img_fut = async {
+                let payload = img_payload?;
+                let raw = post_search_json(
+                    "Perplexity image",
+                    &img_endpoint,
+                    "Authorization",
+                    &auth_value,
+                    &payload,
+                    Duration::from_secs(30),
+                )
+                .await?;
+                extract_perplexity_images(&raw).map_err(ToolError::Execution)
+            };
+            let (web_res, img_res) = race_with_cancel(ctx, WEB_SEARCH_ABORTED, async {
+                Ok(tokio::join!(web_fut, img_fut))
+            })
+            .await?;
+            (web_res?, Some(img_res))
+        } else {
+            let web_res = race_with_cancel(
+                ctx,
+                WEB_SEARCH_ABORTED,
+                post_search_json(
+                    label,
+                    &endpoint_raw,
+                    auth_header,
+                    &auth_value,
+                    &payload,
+                    Duration::from_secs(20),
+                ),
+            )
+            .await?;
+            (web_res, None)
+        };
+
         let results = data
             .get("results")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        Ok(ToolOutput::Json(json!({
+        let mut out = json!({
             "provider": provider_name,
             "query": query,
             "count": results.len(),
             "results": results,
-        })))
+        });
+        if let Some(img_res) = companion_images {
+            match img_res {
+                Ok((images, _)) => {
+                    out["imageCount"] = json!(images.len());
+                    out["images"] = json!(images);
+                }
+                Err(err) => {
+                    out["imageCount"] = json!(0);
+                    out["images"] = json!([]);
+                    out["imageSearchError"] = json!(err.to_string());
+                }
+            }
+        } else if include_images {
+            out["imageCount"] = json!(0);
+            out["images"] = json!([]);
+            out["imageSearchNote"] = json!(
+                "Image search is only supported when the Perplexity search provider is selected."
+            );
+        }
+        Ok(ToolOutput::Json(out))
     }
 }
 
@@ -1339,6 +1823,8 @@ mod tests {
         for ok in [
             "https://api.exa.ai/search",
             "https://api.parallel.ai/v1beta/search",
+            "https://api.perplexity.ai/search",
+            "https://api.perplexity.ai/v1/agent",
             "http://127.0.0.1:8080/search",
             "http://[::1]:8080/search",
             "http://localhost:8080/search",

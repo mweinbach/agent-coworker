@@ -7,6 +7,22 @@ pub enum Kind {
     Line,
     #[default]
     Bar,
+    #[serde(
+        rename = "horizontal",
+        alias = "hbar",
+        alias = "horizontalBar",
+        alias = "horizontal_bar",
+        alias = "horizontal-bar"
+    )]
+    HorizontalBar,
+    Area,
+    #[serde(
+        rename = "stacked",
+        alias = "stackedBar",
+        alias = "stacked_bar",
+        alias = "stacked-bar"
+    )]
+    Stacked,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -19,6 +35,7 @@ pub struct Series {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Chart {
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub kind: Kind,
@@ -35,7 +52,9 @@ impl Chart {
         let label = |s: &str, n| {
             !s.trim().is_empty() && s.chars().count() <= n && !s.contains(char::is_control)
         };
-        if !label(&self.title, 100) || (!self.unit.is_empty() && !label(&self.unit, 16)) {
+        if (!self.title.is_empty() && !label(&self.title, 100))
+            || (!self.unit.is_empty() && !label(&self.unit, 16))
+        {
             return Err(
                 "Use a chart title of 1–100 characters and an optional unit of up to 16 characters"
                     .into(),
@@ -111,4 +130,48 @@ pub fn tick(v: f64) -> String {
         "{}{unit}",
         formatted.trim_end_matches('0').trim_end_matches('.')
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chart_allows_omitted_title_and_horizontal_bar_aliases() {
+        for alias in [
+            "horizontal",
+            "hbar",
+            "horizontalBar",
+            "horizontal_bar",
+            "horizontal-bar",
+        ] {
+            let raw = format!(
+                r#"{{"kind":"{alias}","labels":["A","B"],"series":[{{"name":"S","values":[1,2]}}]}}"#
+            );
+            let chart: Chart = serde_json::from_str(&raw).expect(alias);
+            assert_eq!(chart.title, "");
+            assert_eq!(chart.kind, Kind::HorizontalBar);
+            assert!(chart.validate().is_ok(), "{alias}: {:?}", chart.validate());
+        }
+        let whitespace_title: Chart = serde_json::from_str(
+            r#"{"title":"   ","labels":["A"],"series":[{"name":"S","values":[1]}]}"#,
+        )
+        .unwrap();
+        assert!(whitespace_title.validate().is_err());
+
+        for (raw_kind, expected) in [
+            ("area", Kind::Area),
+            ("stacked", Kind::Stacked),
+            ("stackedBar", Kind::Stacked),
+            ("stacked_bar", Kind::Stacked),
+            ("stacked-bar", Kind::Stacked),
+        ] {
+            let raw = format!(
+                r#"{{"kind":"{raw_kind}","labels":["A","B"],"series":[{{"name":"S","values":[1,2]}}]}}"#
+            );
+            let chart: Chart = serde_json::from_str(&raw).expect(raw_kind);
+            assert_eq!(chart.kind, expected);
+            assert!(chart.validate().is_ok());
+        }
+    }
 }

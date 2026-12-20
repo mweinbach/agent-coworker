@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use cowork_config::{
     AiCoworkerPaths, ConnectionMode, FileLockOptions, ModelCompactionMode, ModelPreferenceUpdate,
-    ProviderName, StoredConnection, ToolApiKeys, ToolCallingStrategy, clear_model_discovery_cache,
+    ProviderName, StoredConnection, ToolCallingStrategy, clear_model_discovery_cache,
     delete_custom_model, file_lock_root_for_cowork_home, get_ai_coworker_paths,
     purge_provider_config_refs, read_connection_store, read_connection_store_for_update_sync,
     remove_provider_connection, remove_provider_custom_models, reset_model_preferences,
@@ -1750,7 +1750,10 @@ impl ServerRuntimeState {
         let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
 
         if provider == ProviderName::Google
-            && (method_id == "exa_api_key" || method_id == "parallel_api_key")
+            && matches!(
+                method_id,
+                "exa_api_key" | "parallel_api_key" | "perplexity_api_key"
+            )
         {
             let lock_root = file_lock_root_for_cowork_home(&paths.root_dir);
             let paths_clone = paths.clone();
@@ -1761,14 +1764,12 @@ impl ServerRuntimeState {
                 || async move {
                     // Never rewrite (and so wipe) a store we could not read.
                     let mut store = read_connection_store_for_update_sync(&paths_clone)?;
-                    let mut tool_keys = store.tool_api_keys.unwrap_or(ToolApiKeys {
-                        exa: None,
-                        parallel: None,
-                    });
-                    if method_owned == "exa_api_key" {
-                        tool_keys.exa = Some(key_owned.clone());
-                    } else {
-                        tool_keys.parallel = Some(key_owned.clone());
+                    let mut tool_keys = store.tool_api_keys.unwrap_or_default();
+                    match method_owned.as_str() {
+                        "exa_api_key" => tool_keys.exa = Some(key_owned.clone()),
+                        "parallel_api_key" => tool_keys.parallel = Some(key_owned.clone()),
+                        "perplexity_api_key" => tool_keys.perplexity = Some(key_owned.clone()),
+                        _ => {}
                     }
                     store.tool_api_keys = Some(tool_keys);
                     store.updated_at =
@@ -1784,10 +1785,10 @@ impl ServerRuntimeState {
             .await
             .map_err(|e| JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
 
-            let msg = if method_id == "exa_api_key" {
-                "Exa API key saved for web search."
-            } else {
-                "Parallel API key saved for web search."
+            let msg = match method_id {
+                "exa_api_key" => "Exa API key saved for web search.",
+                "parallel_api_key" => "Parallel API key saved for web search.",
+                _ => "Perplexity API key saved for web and image search.",
             };
             return Ok(json!({
                 "event": {

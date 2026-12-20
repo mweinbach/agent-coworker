@@ -72,7 +72,7 @@ type OpenAiTextVerbosity = (typeof OPENAI_TEXT_VERBOSITY_VALUES)[number];
 export const CODEX_WEB_SEARCH_MODE_VALUES = ["disabled", "cached", "live"] as const;
 type CodexWebSearchMode = (typeof CODEX_WEB_SEARCH_MODE_VALUES)[number];
 
-export const LOCAL_WEB_SEARCH_PROVIDER_VALUES = ["exa", "parallel"] as const;
+export const LOCAL_WEB_SEARCH_PROVIDER_VALUES = ["exa", "parallel", "perplexity"] as const;
 export type LocalWebSearchProvider = (typeof LOCAL_WEB_SEARCH_PROVIDER_VALUES)[number];
 
 export const CODEX_WEB_SEARCH_BACKEND_VALUES = [
@@ -591,7 +591,7 @@ export function getLocalWebSearchProviderFromProviderOptions(
   if (!isPlainObject(providerOptions)) return fallback;
   const codex = pickCodexCliProviderOptionsSection(providerOptions["codex-cli"]);
   const backend = codex?.webSearchBackend ?? "native";
-  if (backend === "exa" || backend === "parallel") return backend;
+  if (backend === "exa" || backend === "parallel" || backend === "perplexity") return backend;
   return codex?.webSearchFallbackBackend ?? fallback;
 }
 

@@ -2737,6 +2737,14 @@ fn build_saved_api_key_masks(
         {
             out.insert("parallel_api_key".into(), mask_api_key(par));
         }
+        if let Some(pplx) = tools
+            .perplexity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert("perplexity_api_key".into(), mask_api_key(pplx));
+        }
     }
     (!out.is_empty()).then_some(out)
 }

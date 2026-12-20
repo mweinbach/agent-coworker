@@ -167,6 +167,18 @@ pub fn claim_profile_instance() -> bool {
     single_instance::claim_for_process(&user_data_dir)
 }
 
+const GENUI_STATE_FILE_NAME: &str = "genui-state.json";
+
+/// Returns the per-profile file used to persist reactive GenUI hook state, or `None` for
+/// headless scene/snapshot runs so they never touch the user's profile.
+pub(crate) fn genui_state_path() -> Option<PathBuf> {
+    if is_headless_invocation() {
+        return None;
+    }
+    let env = cowork_config::env_map_from_process();
+    Some(resolve_desktop_user_data_dir(is_packaged_build(), &env).join(GENUI_STATE_FILE_NAME))
+}
+
 fn shared_window_state_store() -> &'static WindowStateStore {
     WINDOW_STATE_STORE.get_or_init(|| {
         let env = cowork_config::env_map_from_process();

@@ -66,6 +66,7 @@ pub fn format_auth_method_label(method: &str) -> String {
         "api_key" | "apikey" => "API key".to_string(),
         "exa_api_key" => "Exa API key".to_string(),
         "parallel_api_key" => "Parallel API key".to_string(),
+        "perplexity_api_key" => "Perplexity API key".to_string(),
         "oauth_client" => "Client sign-in".to_string(),
         "oauth" | "oauth_cli" => "OAuth sign-in".to_string(),
         "oauth_callback" | "oauth-callback" => "OAuth callback".to_string(),

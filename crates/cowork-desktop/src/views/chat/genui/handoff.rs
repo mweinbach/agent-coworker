@@ -151,7 +151,7 @@ fn section(t: &ThemeTokens, name: &str) -> El {
 // model-supplied path as a URI, drive prefix, UNC path, or parent traversal on any host.
 // This is a view-time syntax check, not authorization: the native preview reader resolves
 // the workspace and checks containment and symlinks afresh when the user activates the row.
-fn relative_file(path: &str) -> Option<&str> {
+pub(super) fn relative_file(path: &str) -> Option<&str> {
     let path = path.trim_start_matches("./");
     let mut parts = path.split(std::path::is_separator);
     let filename = parts.next_back()?;

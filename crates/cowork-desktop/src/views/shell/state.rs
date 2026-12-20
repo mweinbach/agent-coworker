@@ -725,6 +725,9 @@ fn handle_thread_menu_shortcut(s: &mut AppState, ev: &KeyEvent) -> bool {
 }
 
 fn handle_key_inner(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key != Key::Escape && s.chat_ui.genui.handle_select_key(ev) {
+        return true;
+    }
     if ev.key != Key::Escape
         && !has_blocking_overlay_or_focused_input(s)
         && s.route().view != ViewId::Settings
@@ -1153,6 +1156,9 @@ pub fn handle_escape(s: &mut AppState) -> bool {
     }
     if s.chat_ui.active_mention_popover.is_some() {
         s.chat_ui.active_mention_popover = None;
+        return true;
+    }
+    if s.chat_ui.genui.close_popovers() {
         return true;
     }
     if s.chat_ui.image_viewer.is_open() {

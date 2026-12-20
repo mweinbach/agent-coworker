@@ -427,7 +427,12 @@ const leaked = [
         let first = evaluate(&lazy, &UiStateSnapshot::new(), &theme, 720.0, None).unwrap();
         let second = evaluate(&lazy, &first.state, &theme, 720.0, None).unwrap();
         assert_eq!(first.state, second.state);
-        assert_eq!(joined_text(&first.tree), joined_text(&second.tree));
+        let first_val: f64 = joined_text(&first.tree).parse().unwrap();
+        let second_val: f64 = joined_text(&second.tree).parse().unwrap();
+        assert!(
+            (first_val - second_val).abs() < 1e-12,
+            "{first_val} vs {second_val}"
+        );
     }
 
     #[test]

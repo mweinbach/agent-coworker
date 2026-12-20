@@ -15,7 +15,12 @@
       "authMethods": [
         { "id": "api_key", "type": "api", "label": "API key" },
         { "id": "exa_api_key", "type": "api", "label": "Exa API key (web search)" },
-        { "id": "parallel_api_key", "type": "api", "label": "Parallel API key (web search)" }
+        { "id": "parallel_api_key", "type": "api", "label": "Parallel API key (web search)" },
+        {
+          "id": "perplexity_api_key",
+          "type": "api",
+          "label": "Perplexity API key (web & image search)"
+        }
       ]
     },
     {

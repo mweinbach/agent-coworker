@@ -215,10 +215,16 @@ const __userFactory = (function(
   __h, __Frag, __isRenderable, Fragment, React,
   useState, useReducer, useMemo, useCallback, useRef, useId, useEffect, useLayoutEffect,
   Stack, VStack, Box, Row, HStack, Grid, Card, Well, Surface, Panel, Divider, Connector, Arrow, Spacer,
-  Heading, Text, Markdown, Badge, Tag, Pill, Stat, Metric, Callout, Alert, Banner,
-  KeyValue, KV, Progress, Diff, Chart, Mermaid, Diagram, Flow, Svg, Image,
-  Button, Checkbox, Switch, Toggle, Slider, Segmented, Stepper, Input, TextInput,
-  Disclosure, Details, Accordion, Tabs, Tab, FileRow, Handoff, List,
+  Heading, SectionHeader, SectionTitle, Text, Markdown, Formula, Equation, Latex, MathBlock,
+  Badge, Tag, Pill, StatusDot, Status, Icon, Kbd, Shortcut, Keybind, Avatar, AvatarGroup,
+  Stat, Metric, Callout, Alert, Banner, EmptyState, Empty,
+  KeyValue, KV, Progress, Meter, Gauge, Ring, ProgressRing, RadialProgress, Donut, Pie, Sparkline, MiniChart,
+  Diff, Table, DataTable, CodeBlock, Code, Pre, Terminal, Command, Shell, Timeline, Steps, StepIndicator, Wizard, Tree, FileTree, TreeView,
+  Chart, Mermaid, Diagram, Flow, Svg, Image, QrCode, QR, Link, ExternalLink, Spinner, Loader, Skeleton,
+  Button, Checkbox, Switch, Toggle, Slider, RangeSlider, Range, Segmented, RadioGroup, Radio, Radios,
+  Select, Dropdown, Chips, ChipGroup, FilterChips, TagGroup, Rating, Stars, DatePicker, DateInput, DateField, Calendar,
+  Stepper, Input, TextInput, TextArea, Textarea, MultilineInput,
+  Disclosure, Details, Accordion, AccordionItem, Tabs, Tab, FileRow, Handoff, List,
   globalThis, self, window, Function, Proxy
 ) {{
   "use strict";
@@ -229,11 +235,17 @@ __harden();
 const __rootFn = __userFactory(
   __h, __Frag, __isRenderable, __Frag, React,
   useState, useReducer, useMemo, useCallback, useRef, useId, useEffect, useLayoutEffect,
-  "Stack", "Stack", "Stack", "Row", "Row", "Grid", "Card", "Well", "Well", "Well", "Divider", "Connector", "Connector", "Spacer",
-  "Heading", "Text", "Markdown", "Badge", "Badge", "Badge", "Stat", "Stat", "Callout", "Callout", "Callout",
-  "KeyValue", "KeyValue", "Progress", "Diff", "Chart", "Mermaid", "Mermaid", Flow, "Svg", "Image",
-  "Button", "Checkbox", "Switch", "Switch", "Slider", "Segmented", "Stepper", "Input", "Input",
-  Disclosure, Disclosure, Disclosure, Tabs, Tab, "FileRow", "Handoff", List,
+  "Stack", "Stack", "Stack", "Row", "Row", "Grid", Card, "Well", "Well", "Well", "Divider", "Connector", "Connector", "Spacer",
+  "Heading", "SectionHeader", "SectionHeader", "Text", "Markdown", "Math", "Math", "Math", "Math",
+  "Badge", "Badge", "Badge", "StatusDot", "StatusDot", "Icon", "Kbd", "Kbd", "Kbd", "Avatar", "AvatarGroup",
+  "Stat", "Stat", "Callout", "Callout", "Callout", "EmptyState", "EmptyState",
+  "KeyValue", "KeyValue", "Progress", "Progress", "Gauge", "Gauge", "Gauge", "Gauge", "Donut", "Donut", "Sparkline", "Sparkline",
+  "Diff", Table, Table, "CodeBlock", "CodeBlock", "CodeBlock", "Terminal", "Terminal", "Terminal", "Timeline", Steps, Steps, Steps, Tree, Tree, Tree,
+  "Chart", "Mermaid", "Mermaid", Flow, "Svg", "Image", "QrCode", "QrCode", "Link", "Link", "Spinner", "Spinner", "Skeleton",
+  "Button", "Checkbox", "Switch", "Switch", "Slider", RangeSlider, RangeSlider, "Segmented", RadioGroup, RadioGroup, RadioGroup,
+  Select, Select, Chips, Chips, Chips, Chips, Rating, Rating, DatePicker, DatePicker, DatePicker, Calendar,
+  "Stepper", "Input", "Input", "TextArea", "TextArea", "TextArea",
+  Disclosure, Disclosure, Accordion, AccordionItem, Tabs, Tab, "FileRow", "Handoff", List,
   undefined, undefined, undefined, undefined, undefined
 );
 return __run(__rootFn, __input);
@@ -451,6 +463,34 @@ const React = __freeze({
 
 function Tab() { return null; }
 
+function __collectStaticImages(node, out, seen, depth) {
+  if (!node || depth > 12 || out.length >= 16) return;
+  if (__isArray(node)) {
+    for (let i = 0; i < node.length && out.length < 16; i++) {
+      __collectStaticImages(node[i], out, seen, depth + 1);
+    }
+    return;
+  }
+  if (node.$$typeof !== __EL) return;
+  if (node.type === "Image" || node.type === "img") {
+    const src = node.props && typeof node.props.src === "string" ? node.props.src.trim() : "";
+    if (src && src.length <= MAX_TEXT && !__own.call(seen, src)) {
+      seen[src] = true;
+      out.push(src);
+    }
+    return;
+  }
+  if (typeof node.type === "function") {
+    if (node.children && node.children.length) {
+      __collectStaticImages(node.children, out, seen, depth + 1);
+    }
+    return;
+  }
+  if (node.children && node.children.length) {
+    __collectStaticImages(node.children, out, seen, depth + 1);
+  }
+}
+
 function Tabs(props) {
   const raw = props && props.children !== undefined
     ? (__isArray(props.children) ? props.children : [props.children])
@@ -476,11 +516,23 @@ function Tabs(props) {
     if (!controlled) setInner(s);
     if (props && typeof props.onChange === "function") props.onChange(s);
   };
-  const chosen = tabEls.find((t, i) => options[i].value === active) || tabEls[0];
+  let chosenIdx = options.findIndex((o) => o.value === active);
+  if (chosenIdx < 0) chosenIdx = 0;
+  const chosen = tabEls[chosenIdx];
+  const preloadImages = [];
+  const seen = __create(null);
+  for (let i = 0; i < tabEls.length; i++) {
+    if (i !== chosenIdx) {
+      __collectStaticImages(tabEls[i].children, preloadImages, seen, 0);
+    }
+  }
+  const stackProps = { gap: props?.gap ?? "md" };
+  if (preloadImages.length > 0) stackProps.preloadImages = preloadImages;
+  const hasExplicitLabel = Boolean(props && typeof props.label === "string" && props.label.trim());
   return __h(
     "Stack",
-    { gap: props?.gap ?? "md" },
-    __h("Segmented", { options, value: active, onChange, label: props?.label ?? "Tabs", tabs: true }),
+    stackProps,
+    __h("Segmented", { options, value: active, onChange, label: hasExplicitLabel ? props.label : "Tabs", hideLabel: !hasExplicitLabel, tabs: true }),
     ...(chosen.children || [])
   );
 }
@@ -514,6 +566,453 @@ function List(props) {
   delete rest.children;
   if (rest.gap === undefined) rest.gap = "xs";
   return __h("Stack", rest, ...children);
+}
+
+function Select(props) {
+  const p = props || {};
+  const controlled = p.value !== undefined;
+  const fallback = p.defaultValue !== undefined ? p.defaultValue : null;
+  const [inner, setInner] = useState(fallback);
+  const value = controlled ? p.value : inner;
+  const onChange = (next) => {
+    if (!controlled) setInner(next);
+    if (typeof p.onChange === "function") p.onChange(next);
+    else if (typeof p.onSelect === "function") p.onSelect(next);
+    else if (typeof p.onPick === "function") p.onPick(next);
+  };
+  const rest = __assign({}, p);
+  delete rest.children;
+  delete rest.defaultValue;
+  rest.value = value;
+  rest.onChange = onChange;
+  return __h("Select", rest);
+}
+
+function Chips(props) {
+  const p = props || {};
+  const controlled = p.value !== undefined;
+  const seed = controlled ? p.value : p.defaultValue;
+  const multiple = p.multiple !== undefined
+    ? Boolean(p.multiple)
+    : !(typeof seed === "string" || typeof seed === "number");
+  const fallback = p.defaultValue !== undefined ? p.defaultValue : (multiple ? [] : null);
+  const [inner, setInner] = useState(fallback);
+  const value = controlled ? p.value : inner;
+  const onChange = (next) => {
+    if (!controlled) setInner(next);
+    if (typeof p.onChange === "function") p.onChange(next);
+    else if (typeof p.onSelect === "function") p.onSelect(next);
+    else if (typeof p.onPick === "function") p.onPick(next);
+  };
+  const rest = __assign({}, p);
+  delete rest.children;
+  delete rest.defaultValue;
+  rest.multiple = multiple;
+  rest.value = value;
+  rest.onChange = onChange;
+  return __h("Chips", rest);
+}
+
+function __CollapsibleCard(props) {
+  const p = props || {};
+  const controlled = p.open !== undefined;
+  const [inner, setInner] = useState(p.defaultOpen !== undefined ? Boolean(p.defaultOpen) : true);
+  const open = controlled ? Boolean(p.open) : Boolean(inner);
+  const onToggle = (next) => {
+    const b = Boolean(next);
+    if (!controlled) setInner(b);
+    if (typeof p.onToggle === "function") p.onToggle(b);
+    else if (typeof p.onChange === "function") p.onChange(b);
+  };
+  const rest = __assign({}, p);
+  const children = rest.children !== undefined
+    ? (__isArray(rest.children) ? rest.children : [rest.children])
+    : [];
+  delete rest.children;
+  delete rest.defaultOpen;
+  rest.collapsible = true;
+  rest.open = open;
+  rest.onToggle = onToggle;
+  return __h("Card", rest, ...children);
+}
+
+function Card(props) {
+  const p = props || {};
+  const children = p.children !== undefined
+    ? (__isArray(p.children) ? p.children : [p.children])
+    : [];
+  if (p.collapsible || p.open !== undefined) {
+    return __h(__CollapsibleCard, p, ...children);
+  }
+  const rest = __assign({}, p);
+  delete rest.children;
+  return __h("Card", rest, ...children);
+}
+
+function AccordionItem() { return null; }
+
+function __AccordionGroup(props) {
+  const p = props || {};
+  const rawItems = p.__items || [];
+  const multiple = Boolean(p.multiple);
+  const normalizeOpen = (val) => {
+    if (__isArray(val)) return val.map(String);
+    if (val === null || val === undefined || val === false) return [];
+    return [String(val)];
+  };
+  const controlled = p.open !== undefined || p.value !== undefined;
+  const seed = p.defaultOpen !== undefined ? p.defaultOpen : p.defaultValue;
+  const initial = seed !== undefined
+    ? normalizeOpen(seed)
+    : rawItems.filter((it) => it.defaultOpen).map((it) => it.id);
+  const [inner, setInner] = useState(multiple ? initial : initial.slice(0, 1));
+  const active = controlled
+    ? normalizeOpen(p.open !== undefined ? p.open : p.value)
+    : (__isArray(inner) ? inner.map(String) : []);
+  const onToggle = (id) => {
+    const key = String(id);
+    const isOpen = active.includes(key);
+    let next;
+    if (multiple) {
+      next = isOpen ? active.filter((x) => x !== key) : active.concat([key]);
+    } else {
+      next = isOpen ? [] : [key];
+    }
+    if (!controlled) setInner(next);
+    if (typeof p.onToggle === "function") p.onToggle(multiple ? next : (next[0] ?? null));
+    else if (typeof p.onChange === "function") p.onChange(multiple ? next : (next[0] ?? null));
+  };
+  const rendered = rawItems.map((it) => {
+    const open = active.includes(it.id);
+    const itemProps = {
+      key: it.id,
+      title: it.title,
+      subtitle: it.subtitle,
+      badge: it.badge,
+      badgeTone: it.badgeTone,
+      open,
+      grouped: true,
+      onToggle: () => onToggle(it.id),
+    };
+    const kids = it.children && it.children.length
+      ? it.children
+      : (it.content !== undefined && it.content !== null ? [__h("Markdown", { content: String(it.content) })] : []);
+    return __h("Disclosure", itemProps, ...kids);
+  });
+  return __h("Accordion", { multiple }, ...rendered);
+}
+
+function Accordion(props) {
+  const p = props || {};
+  const raw = p.children !== undefined
+    ? (__isArray(p.children) ? p.children : [p.children])
+    : [];
+  const flat = __flatten(raw, []);
+  if (__isArray(p.items)) {
+    const items = p.items
+      .filter((it) => it && typeof it === "object")
+      .slice(0, 32)
+      .map((it, i) => ({
+        id: String(it.id ?? it.value ?? i),
+        title: String(it.title ?? it.label ?? ("Section " + (i + 1))),
+        subtitle: it.subtitle !== undefined ? String(it.subtitle) : undefined,
+        badge: it.badge !== undefined ? String(it.badge) : undefined,
+        badgeTone: it.badgeTone !== undefined ? String(it.badgeTone) : undefined,
+        defaultOpen: Boolean(it.defaultOpen),
+        content: it.content !== undefined ? it.content : it.body,
+        children: [],
+      }));
+    const next = __assign({}, p, { __items: items });
+    delete next.children;
+    delete next.items;
+    return __h(__AccordionGroup, next);
+  }
+  const slotEls = flat.filter((c) => c && c.$$typeof === __EL && (c.type === AccordionItem || c.type === Disclosure || c.type === "Disclosure" || c.type === "AccordionItem"));
+  const hasAccordionItem = slotEls.some((c) => c.type === AccordionItem || c.type === "AccordionItem");
+  if ((hasAccordionItem || slotEls.length >= 2) && p.title === undefined) {
+    const items = slotEls.slice(0, 32).map((c, i) => ({
+      id: String(c.props?.id ?? c.props?.value ?? i),
+      title: String(c.props?.title ?? c.props?.label ?? ("Section " + (i + 1))),
+      subtitle: c.props?.subtitle !== undefined ? String(c.props.subtitle) : undefined,
+      badge: c.props?.badge !== undefined ? String(c.props.badge) : undefined,
+      badgeTone: c.props?.badgeTone !== undefined ? String(c.props.badgeTone) : undefined,
+      defaultOpen: Boolean(c.props?.defaultOpen || c.props?.open),
+      content: c.props?.content ?? c.props?.body,
+      children: c.children || [],
+    }));
+    const next = __assign({}, p, { __items: items });
+    delete next.children;
+    return __h(__AccordionGroup, next);
+  }
+  return __h(Disclosure, p, ...flat);
+}
+
+function RadioGroup(props) {
+  const p = props || {};
+  const controlled = p.value !== undefined;
+  const fallback = p.defaultValue !== undefined ? p.defaultValue : null;
+  const [inner, setInner] = useState(fallback);
+  const value = controlled ? p.value : inner;
+  const onChange = (next) => {
+    if (!controlled) setInner(next);
+    if (typeof p.onChange === "function") p.onChange(next);
+    else if (typeof p.onSelect === "function") p.onSelect(next);
+  };
+  const rest = __assign({}, p);
+  delete rest.children;
+  delete rest.defaultValue;
+  rest.value = value;
+  rest.onChange = onChange;
+  return __h("RadioGroup", rest);
+}
+
+function RangeSlider(props) {
+  const p = props || {};
+  const min = Number.isFinite(Number(p.min)) ? Number(p.min) : 0;
+  const max = Number.isFinite(Number(p.max)) ? Number(p.max) : 100;
+  const controlled = __isArray(p.value) && p.value.length >= 2;
+  const fallback = __isArray(p.defaultValue) && p.defaultValue.length >= 2
+    ? [Number(p.defaultValue[0]), Number(p.defaultValue[1])]
+    : [min, max];
+  const [inner, setInner] = useState(fallback);
+  const value = controlled ? [Number(p.value[0]), Number(p.value[1])] : (__isArray(inner) && inner.length >= 2 ? inner : fallback);
+  const onChange = (next) => {
+    if (!__isArray(next) || next.length < 2) return;
+    const pair = [Number(next[0]), Number(next[1])];
+    if (!controlled) setInner(pair);
+    if (typeof p.onChange === "function") p.onChange(pair);
+  };
+  const rest = __assign({}, p);
+  delete rest.children;
+  delete rest.defaultValue;
+  rest.value = value;
+  rest.onChange = onChange;
+  return __h("RangeSlider", rest);
+}
+
+function Rating(props) {
+  const p = props || {};
+  const controlled = p.value !== undefined;
+  const fallback = Number.isFinite(Number(p.defaultValue)) ? Number(p.defaultValue) : 0;
+  const [inner, setInner] = useState(fallback);
+  const value = controlled ? Number(p.value) : Number(inner);
+  const readOnly = p.readOnly !== undefined
+    ? Boolean(p.readOnly)
+    : (controlled && typeof p.onChange !== "function" && typeof p.onSelect !== "function");
+  const onChange = (next) => {
+    if (readOnly) return;
+    const n = Number(next);
+    if (!controlled) setInner(n);
+    if (typeof p.onChange === "function") p.onChange(n);
+    else if (typeof p.onSelect === "function") p.onSelect(n);
+  };
+  const rest = __assign({}, p);
+  delete rest.children;
+  delete rest.defaultValue;
+  rest.value = Number.isFinite(value) ? value : 0;
+  rest.readOnly = readOnly;
+  if (!readOnly) rest.onChange = onChange;
+  return __h("Rating", rest);
+}
+
+function __dateMonthOf(raw) {
+  if (typeof raw !== "string") return null;
+  const m = /^(\d{4})-(\d{2})(?:-\d{2})?/.exec(raw.trim());
+  if (!m) return null;
+  const mo = Number(m[2]);
+  if (mo < 1 || mo > 12) return null;
+  return m[1] + "-" + m[2];
+}
+
+function __DateControl(props, defaultInline) {
+  const p = props || {};
+  const controlled = p.value !== undefined;
+  const fallback = typeof p.defaultValue === "string" ? p.defaultValue : null;
+  const [inner, setInner] = useState(fallback);
+  const value = controlled ? (p.value ?? null) : inner;
+  const initMonth = __dateMonthOf(value) || __dateMonthOf(p.defaultMonth) || __dateMonthOf(p.month) || null;
+  const [viewMonth, setViewMonth] = useState(initMonth);
+  const onChange = (next) => {
+    const v = typeof next === "string" ? next : null;
+    if (!controlled) setInner(v);
+    const mo = __dateMonthOf(v);
+    if (mo) setViewMonth(mo);
+    if (typeof p.onChange === "function") p.onChange(v);
+    else if (typeof p.onSelect === "function") p.onSelect(v);
+  };
+  const onNavigate = (nextMonth) => {
+    const mo = __dateMonthOf(nextMonth);
+    if (mo) {
+      setViewMonth(mo);
+      if (typeof p.onNavigate === "function") p.onNavigate(mo);
+    }
+  };
+  const rest = __assign({}, p);
+  delete rest.children;
+  delete rest.defaultValue;
+  delete rest.defaultMonth;
+  rest.value = value;
+  rest.viewMonth = __dateMonthOf(p.month) || viewMonth || __dateMonthOf(value);
+  rest.inline = p.inline !== undefined ? Boolean(p.inline) : defaultInline;
+  rest.onChange = onChange;
+  rest.onNavigate = onNavigate;
+  return __h(defaultInline ? "Calendar" : "DatePicker", rest);
+}
+
+function DatePicker(props) { return __DateControl(props, false); }
+function Calendar(props) { return __DateControl(props, true); }
+
+function Steps(props) {
+  const p = props || {};
+  const controlled = p.current !== undefined;
+  const fallback = Number.isFinite(Number(p.defaultCurrent)) ? Number(p.defaultCurrent) : 0;
+  const [inner, setInner] = useState(fallback);
+  const current = controlled ? Number(p.current) : Number(inner);
+  const interactive = Boolean(p.clickable || typeof p.onChange === "function" || typeof p.onSelect === "function" || p.defaultCurrent !== undefined);
+  const onChange = (idx) => {
+    const n = Number(idx);
+    if (!Number.isFinite(n)) return;
+    if (!controlled) setInner(n);
+    if (typeof p.onChange === "function") p.onChange(n);
+    else if (typeof p.onSelect === "function") p.onSelect(n);
+  };
+  const rest = __assign({}, p);
+  delete rest.children;
+  delete rest.defaultCurrent;
+  rest.current = Number.isFinite(current) ? current : 0;
+  if (interactive) rest.onChange = onChange;
+  return __h("Steps", rest);
+}
+
+function __collectTreeExpanded(nodes, prefix, expandAll, out, depth) {
+  if (!__isArray(nodes) || depth > 8) return;
+  for (let i = 0; i < nodes.length && out.length < 128; i++) {
+    const n = nodes[i];
+    if (!n || typeof n !== "object") continue;
+    const id = String(n.id !== undefined ? n.id : (prefix ? prefix + "." + i : i));
+    const kids = __isArray(n.children) ? n.children : [];
+    if (kids.length > 0 && (expandAll || n.defaultOpen)) out.push(id);
+    if (kids.length > 0) __collectTreeExpanded(kids, id, expandAll, out, depth + 1);
+  }
+}
+
+function Tree(props) {
+  const p = props || {};
+  const items = __isArray(p.items) ? p.items : (__isArray(p.nodes) ? p.nodes : []);
+  const controlledExp = __isArray(p.expanded);
+  const initExp = () => {
+    if (__isArray(p.defaultExpanded)) return p.defaultExpanded.map(String);
+    const out = [];
+    __collectTreeExpanded(items, "", p.defaultExpanded === true || p.defaultExpanded === "all", out, 0);
+    return out;
+  };
+  const [innerExp, setInnerExp] = useState(initExp);
+  const expanded = controlledExp ? p.expanded.map(String) : (__isArray(innerExp) ? innerExp.map(String) : []);
+  const controlledSel = p.selected !== undefined;
+  const [innerSel, setInnerSel] = useState(p.defaultSelected ?? null);
+  const selected = controlledSel ? p.selected : innerSel;
+  const onToggle = (id) => {
+    const key = String(id);
+    const next = expanded.includes(key) ? expanded.filter((x) => x !== key) : expanded.concat([key]);
+    if (!controlledExp) setInnerExp(next);
+    if (typeof p.onToggle === "function") p.onToggle(key, !expanded.includes(key), next);
+  };
+  const onSelect = (payload) => {
+    const id = payload && typeof payload === "object" ? payload.id : payload;
+    if (!controlledSel) setInnerSel(id ?? null);
+    if (typeof p.onSelect === "function") p.onSelect(payload);
+    else if (typeof p.onChange === "function") p.onChange(id ?? null);
+  };
+  const rest = __assign({}, p);
+  delete rest.children;
+  delete rest.defaultExpanded;
+  delete rest.defaultSelected;
+  rest.items = items;
+  rest.expanded = expanded;
+  rest.selected = selected;
+  rest.onToggle = onToggle;
+  rest.onSelect = onSelect;
+  return __h("Tree", rest);
+}
+
+function Table(props) {
+  const p = props || {};
+  const controlled = p.sortKey !== undefined || p.sortDir !== undefined;
+  const initKey = typeof p.defaultSort === "string" ? p.defaultSort : null;
+  const initDir = p.defaultSortDir === "desc" ? "desc" : "asc";
+  const [inner, setInner] = useState({ key: initKey, dir: initDir });
+  const [innerQuery, setInnerQuery] = useState(typeof p.defaultQuery === "string" ? p.defaultQuery : "");
+  const [innerPage, setInnerPage] = useState(0);
+  const sortKey = controlled ? (p.sortKey ?? null) : (inner && inner.key !== undefined ? inner.key : initKey);
+  const sortDir = controlled ? (p.sortDir === "desc" ? "desc" : "asc") : (inner && inner.dir === "desc" ? "desc" : "asc");
+  const controlledQuery = p.query !== undefined;
+  const query = controlledQuery ? String(p.query ?? "") : String(innerQuery ?? "");
+  const controlledPage = p.page !== undefined;
+  const page = controlledPage ? Math.max(0, Math.floor(Number(p.page) || 0)) : Math.max(0, Math.floor(Number(innerPage) || 0));
+  const onSort = (colKey) => {
+    const k = typeof colKey === "string" ? colKey : null;
+    let next;
+    if (!k) next = { key: null, dir: "asc" };
+    else if (sortKey !== k) next = { key: k, dir: "asc" };
+    else if (sortDir === "asc") next = { key: k, dir: "desc" };
+    else next = { key: null, dir: "asc" };
+    if (!controlled) setInner(next);
+    if (!controlledPage) setInnerPage(0);
+    if (typeof p.onSort === "function") p.onSort(next.key, next.dir);
+  };
+  const onSearch = (nextQ) => {
+    const s = typeof nextQ === "string" ? nextQ : "";
+    if (!controlledQuery) setInnerQuery(s);
+    if (!controlledPage) setInnerPage(0);
+    if (typeof p.onSearch === "function") p.onSearch(s);
+  };
+  const onPage = (nextP) => {
+    const n = Math.max(0, Math.floor(Number(nextP) || 0));
+    if (!controlledPage) setInnerPage(n);
+    if (typeof p.onPage === "function") p.onPage(n);
+  };
+  const rowClicks = [];
+  let hasRowClick = typeof p.onRowClick === "function" || typeof p.onRowPress === "function";
+  if (__isArray(p.rows)) {
+    for (let i = 0; i < p.rows.length; i++) {
+      const r = p.rows[i];
+      if (r && typeof r === "object") {
+        const fn = typeof r.onClick === "function" ? r.onClick : (typeof r.onPress === "function" ? r.onPress : null);
+        if (fn) {
+          rowClicks[i] = fn;
+          hasRowClick = true;
+        }
+      }
+    }
+  }
+  const rest = __assign({}, p);
+  delete rest.children;
+  delete rest.defaultSort;
+  delete rest.defaultSortDir;
+  delete rest.defaultQuery;
+  rest.sortKey = sortKey;
+  rest.sortDir = sortDir;
+  rest.query = query;
+  rest.page = page;
+  if (p.sortable || (__isArray(p.columns) && p.columns.some((c) => c && typeof c === "object" && c.sortable)) || typeof p.onSort === "function") {
+    rest.onSort = onSort;
+  }
+  if (p.searchable || controlledQuery || typeof p.onSearch === "function") {
+    rest.onSearch = onSearch;
+  }
+  if ((Number(p.pageSize) || 0) > 0 || controlledPage || typeof p.onPage === "function") {
+    rest.onPage = onPage;
+  }
+  if (hasRowClick) {
+    rest.onRowClick = (idx) => {
+      const i = typeof idx === "number" ? idx : Number(idx);
+      const rawRow = __isArray(p.rows) && i >= 0 && i < p.rows.length ? p.rows[i] : undefined;
+      if (typeof rowClicks[i] === "function") rowClicks[i](rawRow, i);
+      if (typeof p.onRowClick === "function") p.onRowClick(rawRow, i);
+      else if (typeof p.onRowPress === "function") p.onRowPress(rawRow, i);
+    };
+  }
+  return __h("Table", rest);
 }
 
 const __HEX_COLOR = /^#[0-9a-fA-F]{3,8}$/;
@@ -936,8 +1435,15 @@ const HANDLER_PROPS = __freeze({
   onChange: true,
   onToggle: true,
   onSelect: true,
+  onPick: true,
   onSubmit: true,
   onStep: true,
+  onSort: true,
+  onRowClick: true,
+  onRowPress: true,
+  onSearch: true,
+  onPage: true,
+  onNavigate: true,
 });
 
 function __renderNode(node, path, depth) {
@@ -1152,6 +1658,250 @@ mod tests {
                 assert_eq!(rendered, "undefined:undefined");
             }
             other => panic!("expected Text element, got {other:?}"),
+        }
+    }
+
+    fn find_element<'a>(node: &'a UiNode, tag: &str) -> Option<&'a UiNode> {
+        match node {
+            UiNode::Element {
+                tag: t, children, ..
+            } => {
+                if t == tag {
+                    return Some(node);
+                }
+                children.iter().find_map(|c| find_element(c, tag))
+            }
+            UiNode::Fragment { children } => children.iter().find_map(|c| find_element(c, tag)),
+            UiNode::Text { .. } => None,
+        }
+    }
+
+    #[test]
+    fn table_composite_cycles_sort_and_forwards_row_onclick() {
+        let src = concat!(
+            "const [picked, setPicked] = useState('none')\n",
+            "const rows = [\n",
+            "  { name: 'Beta', score: 20, onClick: (r) => setPicked('row:' + r.name) },\n",
+            "  { name: 'Alpha', score: 10, onClick: (r) => setPicked('row:' + r.name) },\n",
+            "]\n",
+            "<Stack>\n",
+            "  <Table columns={['name', 'score']} rows={rows} sortable />\n",
+            "  <Text>{picked}</Text>\n",
+            "</Stack>\n",
+        );
+        let program = crate::compiler::compile(src, true).expect("compile");
+        let first = evaluate(
+            &program,
+            &UiStateSnapshot::new(),
+            &UiTheme::light_default(),
+            720.0,
+            None,
+        )
+        .expect("eval");
+        let (on_sort, on_row_click) = match find_element(&first.tree, "Table").expect("Table") {
+            UiNode::Element { handlers, .. } => (
+                handlers.get("onSort").expect("onSort").clone(),
+                handlers.get("onRowClick").expect("onRowClick").clone(),
+            ),
+            _ => unreachable!(),
+        };
+        let asc = evaluate(
+            &program,
+            &first.state,
+            &UiTheme::light_default(),
+            720.0,
+            Some(&UiEvent {
+                handler: on_sort.clone(),
+                payload: json!("score"),
+            }),
+        )
+        .expect("asc");
+        if let UiNode::Element { props, .. } = find_element(&asc.tree, "Table").unwrap() {
+            assert_eq!(props.get("sortKey"), Some(&json!("score")));
+            assert_eq!(props.get("sortDir"), Some(&json!("asc")));
+        }
+        let desc = evaluate(
+            &program,
+            &asc.state,
+            &UiTheme::light_default(),
+            720.0,
+            Some(&UiEvent {
+                handler: on_sort.clone(),
+                payload: json!("score"),
+            }),
+        )
+        .expect("desc");
+        if let UiNode::Element { props, .. } = find_element(&desc.tree, "Table").unwrap() {
+            assert_eq!(props.get("sortDir"), Some(&json!("desc")));
+        }
+        let cleared = evaluate(
+            &program,
+            &desc.state,
+            &UiTheme::light_default(),
+            720.0,
+            Some(&UiEvent {
+                handler: on_sort,
+                payload: json!("score"),
+            }),
+        )
+        .expect("clear");
+        if let UiNode::Element { props, .. } = find_element(&cleared.tree, "Table").unwrap() {
+            assert_eq!(props.get("sortKey"), Some(&Value::Null));
+        }
+        let clicked = evaluate(
+            &program,
+            &cleared.state,
+            &UiTheme::light_default(),
+            720.0,
+            Some(&UiEvent {
+                handler: on_row_click,
+                payload: json!(1),
+            }),
+        )
+        .expect("row click");
+        assert!(format!("{:?}", clicked.tree).contains("row:Alpha"));
+    }
+
+    #[test]
+    fn tabs_collect_inactive_images_and_hide_default_label() {
+        let src = concat!(
+            "<Tabs defaultValue=\"a\">\n",
+            "  <Tab label=\"A\" value=\"a\"><Image src=\"a.png\" /></Tab>\n",
+            "  <Tab label=\"B\" value=\"b\"><Image src=\"b.png\" /><Image src=\"c.png\" /></Tab>\n",
+            "</Tabs>\n",
+        );
+        let program = crate::compiler::compile(src, true).expect("compile");
+        let eval = evaluate(
+            &program,
+            &UiStateSnapshot::new(),
+            &UiTheme::light_default(),
+            720.0,
+            None,
+        )
+        .expect("eval");
+        if let UiNode::Element { props, .. } = find_element(&eval.tree, "Stack").unwrap() {
+            assert_eq!(props.get("preloadImages"), Some(&json!(["b.png", "c.png"])));
+        }
+        if let UiNode::Element { props, .. } = find_element(&eval.tree, "Segmented").unwrap() {
+            assert_eq!(props.get("hideLabel"), Some(&json!(true)));
+        }
+    }
+
+    #[test]
+    fn select_and_chips_composites_support_uncontrolled_state() {
+        let src = concat!(
+            "<Stack>\n",
+            "  <Select options={['one', 'two']} defaultValue=\"one\" />\n",
+            "  <Chips options={['a', 'b', 'c']} defaultValue={['a']} />\n",
+            "  <Chips options={['x', 'y']} defaultValue=\"x\" />\n",
+            "</Stack>\n",
+        );
+        let program = crate::compiler::compile(src, true).expect("compile");
+        let eval = evaluate(
+            &program,
+            &UiStateSnapshot::new(),
+            &UiTheme::light_default(),
+            720.0,
+            None,
+        )
+        .expect("eval");
+        let (sel_h, chips_multi_h) = match &eval.tree {
+            UiNode::Element { children, .. } => {
+                let s = match &children[0] {
+                    UiNode::Element { handlers, .. } => handlers["onChange"].clone(),
+                    _ => panic!(),
+                };
+                let c = match &children[1] {
+                    UiNode::Element {
+                        props, handlers, ..
+                    } => {
+                        assert_eq!(props.get("multiple"), Some(&json!(true)));
+                        handlers["onChange"].clone()
+                    }
+                    _ => panic!(),
+                };
+                if let UiNode::Element { props, .. } = &children[2] {
+                    assert_eq!(props.get("multiple"), Some(&json!(false)));
+                }
+                (s, c)
+            }
+            _ => panic!(),
+        };
+        let after_sel = evaluate(
+            &program,
+            &eval.state,
+            &UiTheme::light_default(),
+            720.0,
+            Some(&UiEvent {
+                handler: sel_h,
+                payload: json!("two"),
+            }),
+        )
+        .unwrap();
+        let after_chips = evaluate(
+            &program,
+            &after_sel.state,
+            &UiTheme::light_default(),
+            720.0,
+            Some(&UiEvent {
+                handler: chips_multi_h,
+                payload: json!(["a", "c"]),
+            }),
+        )
+        .unwrap();
+        if let UiNode::Element { props, .. } = find_element(&after_chips.tree, "Select").unwrap() {
+            assert_eq!(props.get("value"), Some(&json!("two")));
+        }
+        if let UiNode::Element { props, .. } = find_element(&after_chips.tree, "Chips").unwrap() {
+            assert_eq!(props.get("value"), Some(&json!(["a", "c"])));
+        }
+    }
+
+    #[test]
+    fn extended_composites_work_and_js_math_is_not_shadowed() {
+        let src = concat!(
+            "const m = Math.round(3.7)\n",
+            "<Stack>\n",
+            "  <Text>{'math:' + m}</Text>\n",
+            "  <Formula code=\"E = mc^2\" />\n",
+            "  <Card title=\"Foldable\" collapsible defaultOpen={false}><Text>Hidden</Text></Card>\n",
+            "  <RadioGroup options={['a', 'b']} defaultValue=\"a\" />\n",
+            "  <RangeSlider min={0} max={100} defaultValue={[10, 80]} />\n",
+            "  <Rating defaultValue={3} />\n",
+            "  <DatePicker defaultValue=\"2026-12-20\" />\n",
+            "  <Calendar defaultValue=\"2026-12-20\" />\n",
+            "  <Steps items={['One', 'Two', 'Three']} defaultCurrent={1} />\n",
+            "  <Accordion items={[{ id: 's1', title: 'S1', content: 'Body 1', defaultOpen: true }, { id: 's2', title: 'S2', content: 'Body 2' }]} />\n",
+            "  <Tree items={[{ id: 'root', label: 'src', children: [{ id: 'f1', label: 'main.rs' }] }]} />\n",
+            "  <Table columns={['name']} rows={[{ name: 'A' }, { name: 'B' }]} searchable pageSize={1} />\n",
+            "</Stack>\n",
+        );
+        let program = crate::compiler::compile(src, true).expect("compile");
+        let eval = evaluate(
+            &program,
+            &UiStateSnapshot::new(),
+            &UiTheme::light_default(),
+            720.0,
+            None,
+        )
+        .expect("eval");
+        let dbg = format!("{:?}", eval.tree);
+        assert!(dbg.contains("math:4"), "{dbg}");
+        assert!(find_element(&eval.tree, "Math").is_some());
+        if let UiNode::Element { props, .. } = find_element(&eval.tree, "Card").unwrap() {
+            assert_eq!(props.get("open"), Some(&json!(false)));
+            assert_eq!(props.get("collapsible"), Some(&json!(true)));
+        }
+        if let UiNode::Element { props, .. } = find_element(&eval.tree, "Calendar").unwrap() {
+            assert_eq!(props.get("inline"), Some(&json!(true)));
+        }
+        if let UiNode::Element { props, .. } = find_element(&eval.tree, "DatePicker").unwrap() {
+            assert_eq!(props.get("inline"), Some(&json!(false)));
+            assert_eq!(props.get("viewMonth"), Some(&json!("2026-12")));
+        }
+        if let UiNode::Element { handlers, .. } = find_element(&eval.tree, "Table").unwrap() {
+            assert!(handlers.contains_key("onSearch"));
+            assert!(handlers.contains_key("onPage"));
         }
     }
 }

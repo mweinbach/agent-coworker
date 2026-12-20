@@ -63,6 +63,14 @@ fn codex_cli_offers_custom_web_search_only_for_local_backends() {
         ProviderName::CodexCli,
         json!({ "codex-cli": { "webSearchBackend": "parallel" } })
     ));
+    assert!(has_web_search(
+        ProviderName::CodexCli,
+        json!({ "codex-cli": { "webSearchBackend": "perplexity" } })
+    ));
+    assert!(has_web_search(
+        ProviderName::Google,
+        json!({ "codex-cli": { "webSearchBackend": "perplexity" } })
+    ));
 }
 
 #[test]

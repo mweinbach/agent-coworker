@@ -364,8 +364,9 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+#[doc(hidden)]
 #[derive(Clone, Debug)]
-pub(super) struct SvgTextLine {
+pub struct SvgTextLine {
     pub text: String,
     pub x_vb: f32,
     pub top_vb: f32,
@@ -374,8 +375,9 @@ pub(super) struct SvgTextLine {
     pub color: Color,
 }
 
+#[doc(hidden)]
 #[derive(Clone, Debug)]
-pub(super) struct SvgTextOverlay {
+pub struct SvgTextOverlay {
     pub view_w: f32,
     pub view_h: f32,
     pub lines: Vec<SvgTextLine>,
@@ -563,7 +565,8 @@ fn parse_svg_is_bold(attrs: &str, default_bold: bool) -> bool {
 
 /// Extracts `<text>` and `<tspan>` text lines from inline SVGs (such as server-generated
 /// text-only fallback slides) because `rune::ImageCache::svg` rasterizes with an empty fontdb.
-pub(super) fn extract_svg_text_overlay(svg_bytes: &[u8]) -> Option<SvgTextOverlay> {
+#[doc(hidden)]
+pub fn extract_svg_text_overlay(svg_bytes: &[u8]) -> Option<SvgTextOverlay> {
     let svg = std::str::from_utf8(svg_bytes).ok()?;
     if !svg.contains("<text") {
         return None;

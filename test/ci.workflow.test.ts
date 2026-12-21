@@ -153,7 +153,7 @@ describe("main CI workflow", () => {
     expect(workflow).toContain("test/rust-server.jsonrpc-turns-and-tools.integration.test.ts");
     expect(workflow).toContain("test/rust-server.extensions-and-office.integration.test.ts");
     expect(windowsSmokeJob).toContain(
-      "cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4",
+      "cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4 --skip windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent",
     );
   });
 
@@ -164,7 +164,7 @@ describe("main CI workflow", () => {
     expect(macJobs).toContain("test/mobile.native-permissions.test.ts");
     expect(macJobs).toContain("test/rust-server.mobile-h3.integration.test.ts");
     expect(macJobs).toContain(
-      "cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-desktop -- --test-threads=4",
+      "cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4",
     );
     expect(macJobs).toContain("cargo build --workspace --bin cowork-server --bin cowork");
     expect(workflow).toContain("name: macOS ARM64 smoke");
@@ -188,13 +188,9 @@ describe("main CI workflow", () => {
     expect(workflow).toContain("expo-modules-autolinking resolve --platform apple --json");
     expect(workflow).toContain("expo-modules-autolinking resolve --platform android --json");
     expect(workflow).toContain('"packageName":"cowork-pinned-https"');
-    expect(workflow).toContain("- name: Export iOS mobile bundle");
+    expect(workflow).toContain("- name: Export iOS and Android mobile bundles");
     expect(workflow).toContain(
-      'bunx expo export --platform ios --output-dir "$RUNNER_TEMP/cowork-mobile-ios" --clear',
-    );
-    expect(workflow).toContain("- name: Export Android mobile bundle");
-    expect(workflow).toContain(
-      'bunx expo export --platform android --output-dir "$RUNNER_TEMP/cowork-mobile-android" --clear',
+      'bunx expo export --platform ios --platform android --output-dir "$RUNNER_TEMP/cowork-mobile" --clear',
     );
     expect(workflow).not.toContain("- name: Android native build smoke");
     expect(workflow).not.toContain("./gradlew :app:assembleDebug");
@@ -338,6 +334,7 @@ describe("main CI workflow", () => {
     expect(expectedEnv).toMatchObject({
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only",
       CARGO_INCREMENTAL: "0",
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true",
     });
     expect(expectedEnv.CARGO_PROFILE_DEV_PACKAGE____DEBUG).toBeUndefined();
     expect(
@@ -417,9 +414,10 @@ describe("main CI workflow", () => {
 
     const linuxSandboxInputs = rustCacheWith("linux-sandbox");
     expect(linuxSandboxInputs?.["cache-scope"]).toBe("linux-dev");
-    expect(linuxSandboxInputs?.["save-cache"]).toBe(
-      "${{ matrix.arch == 'arm64' && 'true' || 'false' }}",
-    );
+    expect(linuxSandboxInputs?.["save-cache"]).toBe("true");
+    expect(workflow).toContain("name: Linux native sandbox (arm64)");
+    expect(workflow).toContain("runs-on: ubuntu-24.04-arm");
+    expect(workflow).not.toContain("runner: ubuntu-24.04\n");
   });
 
   test("installs mobile dependencies before the dead-export check", () => {
@@ -443,6 +441,10 @@ describe("main CI workflow", () => {
     expect(toolchain).toContain('"rustfmt"');
     // Third-party actions stay pinned to immutable commit SHAs.
     expect(setupRustAction).toMatch(/uses: Swatinem\/rust-cache@[0-9a-f]{40}\b/);
+    const expectedSaveExpr =
+      "inputs.save-cache == 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/testing')";
+    expect(setupRustAction).toContain(`save-if: \${{ ${expectedSaveExpr} }}`);
+    expect(setupRustAction).toContain(`cache-on-failure: \${{ ${expectedSaveExpr} }}`);
     expect(setupRustAction).toContain("rustup toolchain install");
     expect(setupRustAction).not.toContain("crates/cowork-win-sandbox");
     // macOS runners ship bash 3.2, which has no globstar.

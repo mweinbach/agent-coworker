@@ -834,7 +834,8 @@ fn apply_scene_composer(state: &mut AppState) {
 /// A small teal PNG the trace fixture uses as a read image and a tool image.
 const DEMO_TEAL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAUAAAADICAIAAAAWZq/8AAABvUlEQVR42u3TQQkAAAgEwYtgXj9WN4QvYWASLGyqB3gqEoCBAQMDBgYDAwYGDAwYGAwMGBgwMBgYMDBgYMDAYGDAwICBAQODgQEDAwYGAwMGBgwMGBgMDBgYMDBgYDAwYGDAwGBgwMCAgQEDg4EBAwMGBgOrAAYGDAwYGAwMGBgwMGBgMDBgYMDAYGDAwICBAQODgQEDAwYGDAwGBgwMGBgMDBgYMDBgYDAwYGDAwICBwcCAgQEDg4EBAwMGBgwMBgYMDBgYDAwYGDAwYGAwMGBgwMCAgcHAgIEBA4OBAQMDBgYMDAYGDAwYGDAwGBgwMGBgMDBgYMDAgIHBwICBAQMDBgYDAwYGDAwGBgwMGBgwMBgYMDBgYDAwYGDAwICBwcCAgQEDAwYGAwMGBgwMBgYMDBgYMDAYGDAwYGDAwGBgwMCAgcHAgIEBAwMGBgMDBgYMDAZWAQwMGBgwMBgYMDBgYMDAYGDAwICBwcCAgQEDAwYGAwMGBgwMGBgMDBgYMDAYGDAwYGDAwGBgwMCAgQEDg4EBAwMGBgMDBgYMDBgYDAwYGDAwGBgwMGBgwMBgYMDAgIEBA4OBAQMDFwvs+NkfgrJRWAAAAABJRU5ErkJggg==";
 
-fn demo_tool(
+#[doc(hidden)]
+pub fn demo_tool(
     id: &str,
     tool_name: &str,
     status: state::ToolRunStatus,
@@ -859,7 +860,13 @@ fn demo_tool(
     }
 }
 
-fn demo_text(id: &str, role: state::FeedMessageRole, content: &str, ts: i64) -> state::FeedItem {
+#[doc(hidden)]
+pub fn demo_text(
+    id: &str,
+    role: state::FeedMessageRole,
+    content: &str,
+    ts: i64,
+) -> state::FeedItem {
     state::FeedItem::Message {
         id: id.to_string(),
         role,
@@ -873,7 +880,8 @@ fn demo_text(id: &str, role: state::FeedMessageRole, content: &str, ts: i64) -> 
     }
 }
 
-fn demo_reasoning(id: &str, content: &str, ts: i64) -> state::FeedItem {
+#[doc(hidden)]
+pub fn demo_reasoning(id: &str, content: &str, ts: i64) -> state::FeedItem {
     state::FeedItem::Reasoning {
         id: id.to_string(),
         content: content.to_string(),

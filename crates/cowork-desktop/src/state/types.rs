@@ -1245,7 +1245,8 @@ impl ThreadRuntime {
         }
     }
 
-    pub(crate) fn replace_feed(&mut self, next: Vec<FeedItem>) {
+    #[doc(hidden)]
+    pub fn replace_feed(&mut self, next: Vec<FeedItem>) {
         self.feed = next;
         self.sync_item_revs();
     }

@@ -3,9 +3,12 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 import {
+  buildBatchTestInvocation,
   buildTestInvocation,
   formatFailureSummary,
   parseJUnitFailures,
+  parseJUnitFailuresByFile,
+  partitionProjectTestFiles,
   prepareFullSuiteRustEnv,
   prepareRustBinariesEnv,
   requiredRustBinariesForArgs,
@@ -307,6 +310,116 @@ describe("project test runner", () => {
     expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "not-a-number" }, 6)).toBe(1);
     expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "1" }, 6)).toBe(1);
     expect(resolveTestWorkerCount({ COWORK_TEST_WORKERS: "4" }, 6)).toBe(4);
+  });
+
+  test("partitions standard, mobile, and serial test files with slow files dispatched first", () => {
+    const files = [
+      path.join(repoRoot, "test", "a.test.ts"),
+      path.join(repoRoot, "test", "mobile.a.test.ts"),
+      path.join(repoRoot, "test", "mobile.native-transport-lifecycle.test.ts"),
+      path.join(repoRoot, "test", "mobile.runtime-performance.test.ts"),
+      path.join(repoRoot, "test", "run_raw_agent_loops.test.ts"),
+    ];
+    expect(partitionProjectTestFiles(files)).toEqual({
+      batches: [
+        {
+          label: "standard",
+          preloadUi: false,
+          files: [
+            path.join(repoRoot, "test", "run_raw_agent_loops.test.ts"),
+            path.join(repoRoot, "test", "a.test.ts"),
+          ],
+        },
+        {
+          label: "mobile",
+          preloadUi: true,
+          files: [
+            path.join(repoRoot, "test", "mobile.native-transport-lifecycle.test.ts"),
+            path.join(repoRoot, "test", "mobile.a.test.ts"),
+          ],
+        },
+      ],
+      serial: [path.join(repoRoot, "test", "mobile.runtime-performance.test.ts")],
+    });
+  });
+
+  test("builds --parallel batch invocations with absolute preloads and platform-appropriate file paths", () => {
+    const junitOutfile = path.join(repoRoot, "batch.junit.xml");
+    const files = [
+      path.join(repoRoot, "test", "mobile.a.test.ts"),
+      path.join(repoRoot, "test", "mobile.b.test.ts"),
+    ];
+    expect(
+      buildBatchTestInvocation({
+        platform: "linux",
+        repoRoot,
+        bunPath,
+        files,
+        preloadUi: true,
+        workers: 8,
+        junitOutfile,
+      }),
+    ).toEqual({
+      command: [
+        bunPath,
+        "test",
+        "--parallel=2",
+        "--max-concurrency=1",
+        "--reporter=junit",
+        `--reporter-outfile=${junitOutfile}`,
+        "--preload",
+        path.join(repoRoot, "test", "bun-test-ui-setup.ts"),
+        path.join("test", "mobile.a.test.ts"),
+        path.join("test", "mobile.b.test.ts"),
+      ],
+      cwd: repoRoot,
+    });
+
+    expect(
+      buildBatchTestInvocation({
+        platform: "darwin",
+        repoRoot,
+        bunPath,
+        files,
+        preloadUi: true,
+        workers: 4,
+        junitOutfile,
+      }),
+    ).toEqual({
+      command: [
+        bunPath,
+        "test",
+        "--parallel=2",
+        "--max-concurrency=1",
+        "--reporter=junit",
+        `--reporter-outfile=${junitOutfile}`,
+        "--preload",
+        path.join(repoRoot, "test", "bun-test-bootstrap.ts"),
+        "--preload",
+        path.join(repoRoot, "test", "bun-test-ui-setup.ts"),
+        files[0],
+        files[1],
+      ],
+      cwd: repoRoot,
+    });
+  });
+
+  test("groups failing JUnit testcases by repo-relative file path with fallback", () => {
+    const absFile = path.join(repoRoot, "test", "crash.test.ts");
+    const report = `<testsuites>
+      <testcase name="first" classname="suite" file="test/a.test.ts"><failure /></testcase>
+      <testcase name="second" classname="" file="test/a.test.ts"><error /></testcase>
+      <testcase name="passes" classname="suite" file="test/a.test.ts" />
+      <testcase name="(worker crashed)" classname="" file="${absFile}"><failure /></testcase>
+      <testcase name="orphan" classname="x"><failure /></testcase>
+    </testsuites>`;
+    expect(parseJUnitFailuresByFile(report, repoRoot, "batch-fallback")).toEqual(
+      new Map([
+        ["test/a.test.ts", [{ name: "first", classname: "suite" }, { name: "second" }]],
+        [path.join("test", "crash.test.ts"), [{ name: "(worker crashed)" }]],
+        ["batch-fallback", [{ name: "orphan", classname: "x" }]],
+      ]),
+    );
   });
 
   test("rustServerHarness reuses COWORK_TEST_SERVER_BINARY and COWORK_TEST_CLI_BINARY without invoking cargo", async () => {

@@ -558,7 +558,7 @@ impl<'a, 's> Paragraph<'a, 's> {
         if old_len + new_len <= 65_536 {
             let diff = TextDiff::configure()
                 .timeout(Duration::from_millis(12))
-                .diff_chars(&self.text, text);
+                .diff_chars(self.text.as_str(), text);
             let mut ops = diff.ops().iter().peekable();
             for boundary in &mut boundaries {
                 while ops.peek().is_some_and(|op| op.old_range().end <= *boundary) {

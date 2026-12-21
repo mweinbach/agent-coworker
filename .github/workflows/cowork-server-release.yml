@@ -19,6 +19,7 @@ env:
   # on ephemeral CI runners so target/ stays compact and cacheable.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_INCREMENTAL: "0"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
   validate:
@@ -121,6 +122,8 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: server-release-${{ matrix.artifact_name }}
+          # Release target caches evict CI caches under the 10 GB repo cap; re-enable if quota is raised above ~30 GB.
+          save-cache: "false"
 
       - name: Install Windows ARM64 Rust target
         if: ${{ runner.os == 'Windows' && matrix.target_arch == 'arm64' }}

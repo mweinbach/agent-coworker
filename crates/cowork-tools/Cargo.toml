@@ -35,7 +35,6 @@ reader-mcp.workspace = true
 reader-ops.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-scraper.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true

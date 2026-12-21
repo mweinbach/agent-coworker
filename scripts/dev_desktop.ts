@@ -629,64 +629,203 @@ async function installManagedDx(env: NodeJS.ProcessEnv): Promise<string> {
   }
 }
 
-function listTrackedFiles(root: string, roots: readonly string[]): string[] {
+const UNTRACKED_RESCAN_INTERVAL_MS = 2000;
+
+export type TrackedFileListCache = {
+  root: string;
+  rootsKey: string;
+  gitIndexPath: string | null;
+  gitIndexStamp: FileStamp | null;
+  cachedFiles: string[];
+  otherFiles: string[];
+  lastOthersScanMs: number;
+  merged: string[];
+  fallbackMode: boolean;
+  initialized: boolean;
+};
+
+type GitLsRunner = (root: string, args: readonly string[]) => string;
+
+export function createTrackedFileListCache(): TrackedFileListCache {
+  return {
+    root: "",
+    rootsKey: "",
+    gitIndexPath: null,
+    gitIndexStamp: null,
+    cachedFiles: [],
+    otherFiles: [],
+    lastOthersScanMs: 0,
+    merged: [],
+    fallbackMode: false,
+    initialized: false,
+  };
+}
+
+function statFileStamp(filePath: string): FileStamp | null {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile()) return null;
+    return { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino };
+  } catch {
+    return null;
+  }
+}
+
+function resolveGitIndexPath(root: string): string | null {
+  const dotGit = path.join(root, ".git");
+  try {
+    const st = fs.lstatSync(dotGit);
+    if (st.isDirectory()) return path.join(dotGit, "index");
+    if (st.isFile()) {
+      const content = fs.readFileSync(dotGit, "utf8");
+      const match = /^gitdir:\s*(.+)$/m.exec(content);
+      if (match) {
+        return path.resolve(root, match[1].trim(), "index");
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function runGitLsFiles(root: string, args: readonly string[]): string {
+  return execFileSync("git", args, {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+}
+
+function parseGitCachedFiles(output: string): string[] {
+  const files: string[] = [];
+  for (const entry of output.split("\0")) {
+    if (!entry) continue;
+    const tab = entry.indexOf("\t");
+    if (tab < 0) continue;
+    const mode = entry.slice(0, entry.indexOf(" "));
+    const rel = entry.slice(tab + 1);
+    if (mode === "160000" || mode === "040000" || rel.endsWith("/")) continue;
+    files.push(rel);
+  }
+  return files;
+}
+
+function parseGitOtherFiles(output: string): string[] {
+  const files: string[] = [];
+  for (const rel of output.split("\0")) {
+    if (!rel || rel.endsWith("/")) continue;
+    files.push(rel);
+  }
+  return files;
+}
+
+function walkExistingFiles(root: string, existing: readonly string[]): string[] {
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (SKIP_DIRS.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        out.push(toPosixRelative(root, full));
+      }
+    }
+  };
+  for (const r of existing) {
+    const full = path.join(root, r);
+    if (fs.statSync(full).isDirectory()) walk(full);
+    else out.push(r);
+  }
+  return out.sort();
+}
+
+export function listTrackedFiles(
+  root: string,
+  roots: readonly string[],
+  listCache?: TrackedFileListCache,
+  options?: { nowMs?: number; untrackedIntervalMs?: number; runGit?: GitLsRunner },
+): string[] {
   const existing = roots.filter((r) => fs.existsSync(path.join(root, r)));
   if (existing.length === 0) return [];
+
+  const nowMs = options?.nowMs ?? Date.now();
+  const untrackedIntervalMs = options?.untrackedIntervalMs ?? UNTRACKED_RESCAN_INTERVAL_MS;
+  const runGit = options?.runGit ?? runGitLsFiles;
+  const rootsKey = existing.join("\0");
+
+  const scopeChanged =
+    !listCache?.initialized || listCache.root !== root || listCache.rootsKey !== rootsKey;
+
+  if (listCache && !scopeChanged && listCache.fallbackMode) {
+    if (nowMs - listCache.lastOthersScanMs < untrackedIntervalMs) {
+      return listCache.merged;
+    }
+    listCache.merged = walkExistingFiles(root, existing);
+    listCache.lastOthersScanMs = nowMs;
+    return listCache.merged;
+  }
+
+  const gitIndexPath =
+    !listCache || scopeChanged
+      ? resolveGitIndexPath(root)
+      : (listCache.gitIndexPath ?? resolveGitIndexPath(root));
+  const gitIndexStamp = gitIndexPath ? statFileStamp(gitIndexPath) : null;
+  const indexChanged =
+    !listCache ||
+    scopeChanged ||
+    !gitIndexStamp ||
+    !listCache.gitIndexStamp ||
+    !sameStamp(listCache.gitIndexStamp, gitIndexStamp);
+  const othersStale =
+    !listCache || indexChanged || nowMs - listCache.lastOthersScanMs >= untrackedIntervalMs;
+
+  if (!indexChanged && !othersStale) {
+    return listCache.merged;
+  }
+
   try {
-    const cached = execFileSync(
-      "git",
-      ["ls-files", "--cached", "--stage", "-z", "--", ...existing],
-      {
-        cwd: root,
-        encoding: "utf8",
-        maxBuffer: 32 * 1024 * 1024,
-        stdio: ["ignore", "pipe", "ignore"],
-      },
-    );
-    const others = execFileSync(
-      "git",
-      ["ls-files", "--others", "--exclude-standard", "-z", "--", ...existing],
-      {
-        cwd: root,
-        encoding: "utf8",
-        maxBuffer: 32 * 1024 * 1024,
-        stdio: ["ignore", "pipe", "ignore"],
-      },
-    );
-    const seen = new Set<string>();
-    for (const entry of cached.split("\0")) {
-      if (!entry) continue;
-      const tab = entry.indexOf("\t");
-      if (tab < 0) continue;
-      const mode = entry.slice(0, entry.indexOf(" "));
-      const rel = entry.slice(tab + 1);
-      if (mode === "160000" || mode === "040000" || rel.endsWith("/")) continue;
-      seen.add(rel);
+    const cachedFiles = indexChanged
+      ? parseGitCachedFiles(
+          runGit(root, ["ls-files", "--cached", "--stage", "-z", "--", ...existing]),
+        )
+      : listCache.cachedFiles;
+    const otherFiles = othersStale
+      ? parseGitOtherFiles(
+          runGit(root, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...existing]),
+        )
+      : listCache.otherFiles;
+    const merged = [...new Set([...cachedFiles, ...otherFiles])].sort();
+    if (listCache) {
+      listCache.root = root;
+      listCache.rootsKey = rootsKey;
+      listCache.gitIndexPath = gitIndexPath;
+      listCache.gitIndexStamp = gitIndexStamp;
+      listCache.cachedFiles = cachedFiles;
+      listCache.otherFiles = otherFiles;
+      if (othersStale) listCache.lastOthersScanMs = nowMs;
+      listCache.merged = merged;
+      listCache.fallbackMode = false;
+      listCache.initialized = true;
     }
-    for (const rel of others.split("\0")) {
-      if (!rel || rel.endsWith("/")) continue;
-      seen.add(rel);
-    }
-    return [...seen].sort();
+    return merged;
   } catch {
-    const out: string[] = [];
-    const walk = (dir: string) => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (SKIP_DIRS.has(entry.name)) continue;
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          walk(full);
-        } else if (entry.isFile()) {
-          out.push(toPosixRelative(root, full));
-        }
-      }
-    };
-    for (const r of existing) {
-      const full = path.join(root, r);
-      if (fs.statSync(full).isDirectory()) walk(full);
-      else out.push(r);
+    const merged = walkExistingFiles(root, existing);
+    if (listCache) {
+      listCache.root = root;
+      listCache.rootsKey = rootsKey;
+      listCache.gitIndexPath = null;
+      listCache.gitIndexStamp = null;
+      listCache.cachedFiles = [];
+      listCache.otherFiles = [];
+      listCache.lastOthersScanMs = nowMs;
+      listCache.merged = merged;
+      listCache.fallbackMode = true;
+      listCache.initialized = true;
     }
-    return out.sort();
+    return merged;
   }
 }
 
@@ -698,8 +837,9 @@ function scanWatchedFiles(
   root: string,
   roots: readonly string[],
   cache: Map<string, FileEntry>,
+  listCache?: TrackedFileListCache,
 ): Map<string, Buffer> | null {
-  const rels = listTrackedFiles(root, roots);
+  const rels = listTrackedFiles(root, roots, listCache);
   const next = new Map<string, FileEntry>();
   for (const rel of rels) {
     if (path.basename(rel).startsWith(".env") || rel.endsWith(".pem") || rel.endsWith(".key")) {
@@ -901,7 +1041,12 @@ function resolveRuneRoot(root: string): string {
   return path.resolve(path.dirname(runePkg.manifest_path), "..", "..");
 }
 
-function ensureRuneDevGuard(root: string, targetDir: string): string {
+type AsyncGuardBuild = {
+  promise: Promise<string>;
+  cancel: () => Promise<void>;
+};
+
+function startEnsureRuneDevGuard(root: string, targetDir: string): AsyncGuardBuild {
   const runeRoot = resolveRuneRoot(root);
   const guardManifest = path.join(runeRoot, "tools", "rune-dev-guard", "Cargo.toml");
   if (!fs.existsSync(guardManifest)) {
@@ -911,24 +1056,35 @@ function ensureRuneDevGuard(root: string, targetDir: string): string {
   const guardTarget = path.join(targetDir, `cowork-dev-guard-${runeTag}`);
   const guardBin = path.join(guardTarget, "release", binaryName("rune-dev-guard"));
   if (fs.existsSync(guardBin)) {
-    return guardBin;
+    return { promise: Promise.resolve(guardBin), cancel: () => Promise.resolve() };
   }
   log("building rune-dev-guard (one-time)...");
-  const build = spawnSync(
+  const child = spawn(
     "cargo",
     ["build", "--release", "--locked", "--manifest-path", guardManifest],
     {
       cwd: root,
       env: { ...process.env, CARGO_TARGET_DIR: guardTarget, RUSTC_WRAPPER: "" },
+      detached: hostPlatform() !== "win32",
       stdio: "inherit",
     },
   );
-  if (build.error || build.status !== 0 || !fs.existsSync(guardBin)) {
-    throw new Error(
-      `Failed to build rune-dev-guard: ${build.error?.message ?? `exit ${build.status}`}`,
-    );
-  }
-  return guardBin;
+  const promise = new Promise<string>((resolve, reject) => {
+    child.once("error", (err) => {
+      reject(new Error(`Failed to build rune-dev-guard: ${err.message}`));
+    });
+    child.once("exit", (code, signal) => {
+      if (code !== 0 || !fs.existsSync(guardBin)) {
+        reject(new Error(`Failed to build rune-dev-guard: exit ${code ?? signal ?? "unknown"}`));
+        return;
+      }
+      resolve(guardBin);
+    });
+  });
+  return {
+    promise,
+    cancel: () => stopChildGracefully(child),
+  };
 }
 
 type GuardResult =
@@ -1224,6 +1380,7 @@ async function run(): Promise<number> {
   let activeDesktopChild: ChildProcess | null = null;
   let activeDesktopBuild: AsyncBuildHandle | null = null;
   let activeServerBuild: AsyncBuildHandle | null = null;
+  let activeGuardBuild: AsyncGuardBuild | null = null;
   let serverRebuildQueued = false;
   let sidecarPath: string | null = explicitSidecar ?? null;
 
@@ -1233,6 +1390,7 @@ async function run(): Promise<number> {
       await Promise.allSettled([
         activeDesktopBuild?.cancel(),
         activeServerBuild?.cancel(),
+        activeGuardBuild?.cancel(),
         stopChildGracefully(activeDesktopChild),
       ]);
       handoff.close();
@@ -1256,10 +1414,11 @@ async function run(): Promise<number> {
   ];
 
   const cache = new Map<string, FileEntry>();
-  let baseline = scanWatchedFiles(root, watchRoots, cache);
+  const fileListCache = createTrackedFileListCache();
+  let baseline = scanWatchedFiles(root, watchRoots, cache, fileListCache);
   while (!baseline && !shuttingDown) {
     await sleep(50);
-    baseline = scanWatchedFiles(root, watchRoots, cache);
+    baseline = scanWatchedFiles(root, watchRoots, cache, fileListCache);
   }
   if (!baseline || shuttingDown) return 1;
 
@@ -1306,6 +1465,11 @@ async function run(): Promise<number> {
 
   try {
     if (selected.kind === "hot") {
+      // `rune-dev-guard` compiles into its own CARGO_TARGET_DIR, so overlap it with `serverBuild`.
+      const guardBuild = startEnsureRuneDevGuard(root, targetDir);
+      activeGuardBuild = guardBuild;
+      void guardBuild.promise.catch(() => undefined);
+
       if (shouldBuildServer) {
         log("building cowork-server sidecar...");
         const started = Date.now();
@@ -1315,6 +1479,10 @@ async function run(): Promise<number> {
         activeServerBuild = null;
         if (shuttingDown) return 130;
         if (!res.ok || !res.executables["cowork-server"]) {
+          await guardBuild.cancel();
+          if (activeGuardBuild === guardBuild) {
+            activeGuardBuild = null;
+          }
           logErr("initial cowork-server build failed");
           return 1;
         }
@@ -1322,7 +1490,18 @@ async function run(): Promise<number> {
         log(`cowork-server ready in ${((Date.now() - started) / 1000).toFixed(1)}s`);
       }
 
-      const guardBin = ensureRuneDevGuard(root, targetDir);
+      let guardBin: string;
+      try {
+        guardBin = await guardBuild.promise;
+      } catch (err) {
+        if (shuttingDown) return 130;
+        throw err;
+      } finally {
+        if (activeGuardBuild === guardBuild) {
+          activeGuardBuild = null;
+        }
+      }
+      if (shuttingDown) return 130;
       const mirrorDir = mirrorDirFor(root, baseEnv);
       const mirrorStagingDir = path.join(cacheRoot(baseEnv), "tmp");
       const mirrorDesktopDir = path.join(mirrorDir, "crates", "cowork-desktop");
@@ -1383,7 +1562,7 @@ async function run(): Promise<number> {
           await sleep(POLL_INTERVAL_MS);
           if (shuttingDown) break;
 
-          const current = scanWatchedFiles(root, watchRoots, cache);
+          const current = scanWatchedFiles(root, watchRoots, cache, fileListCache);
           if (current) {
             const stepDiff = diffSnapshots(baseline, current);
             if (
@@ -1544,6 +1723,7 @@ async function run(): Promise<number> {
           baseline = next;
         },
         () => shuttingDown,
+        fileListCache,
       );
     }
     if (!desktopPath || shuttingDown) return 0;
@@ -1638,7 +1818,7 @@ async function run(): Promise<number> {
       await sleep(POLL_INTERVAL_MS);
       if (shuttingDown) break;
 
-      const current = scanWatchedFiles(root, watchRoots, cache);
+      const current = scanWatchedFiles(root, watchRoots, cache, fileListCache);
       if (current) {
         const stepDiff = diffSnapshots(baseline, current);
         if (
@@ -1690,10 +1870,11 @@ async function waitForNextChange(
   baseline: Map<string, Buffer>,
   update: (next: Map<string, Buffer>) => void,
   isStopping: () => boolean,
+  listCache?: TrackedFileListCache,
 ): Promise<void> {
   while (!isStopping()) {
     await sleep(POLL_INTERVAL_MS);
-    const current = scanWatchedFiles(root, roots, cache);
+    const current = scanWatchedFiles(root, roots, cache, listCache);
     if (!current) continue;
     const diff = diffSnapshots(baseline, current);
     if (diff.added.length > 0 || diff.removed.length > 0 || diff.modified.length > 0) {

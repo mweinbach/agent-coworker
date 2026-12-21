@@ -21,6 +21,8 @@ env:
   # on ephemeral CI runners so target/ stays compact and cacheable.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_INCREMENTAL: "0"
+  # Use the git CLI instead of libgit2 for large HTTPS git dependencies (rune, darkline, psychoscript).
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
   complexity:
@@ -200,17 +202,12 @@ jobs:
       - name: Desktop server e2e roundtrip
         run: cargo build --workspace --bin cowork-server && cargo test --workspace --test e2e_roundtrip -- --ignored
 
+  # Linux x64 sandbox and server integration suites already run on `ubuntu-latest` in `rust-test`
+  # and `test`; keeping only ARM64 avoids duplicating those runs and stops an `ubuntu-24.04`
+  # (glibc 2.39) job from restoring `ubuntu-latest`'s (`ubuntu-26.04`, glibc 2.42) `linux-dev` cache.
   linux-sandbox:
-    name: Linux native sandbox (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    name: Linux native sandbox (arm64)
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -226,11 +223,11 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: linux-dev
-          save-cache: ${{ matrix.arch == 'arm64' && 'true' || 'false' }}
+          save-cache: "true"
 
       - name: Verify native runner architecture
         env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_ARCH: arm64
         run: bun -e 'if (process.platform !== "linux" || process.arch !== process.env.EXPECTED_ARCH) throw new Error("Native Linux runner architecture mismatch")'
 
       - name: Rust sandbox, runtime, and QuickJS VM regressions
@@ -338,8 +335,10 @@ jobs:
         with:
           cache-scope: windows-smoke-${{ matrix.arch }}
 
+      # Skip the live MXC test function here (libtest --skip matches test names, not target names)
+      # so the next step runs it once with `--nocapture` for host PSEC diagnostics.
       - name: Rust sandbox, runtime, QuickJS VM, storage, and desktop tests (Windows)
-        run: cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4
+        run: cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4 --skip windows_mxc_enforces_sandbox_or_fails_closed_when_psec_absent
 
       - name: Windows MXC sandbox enforcement
         shell: pwsh
@@ -392,8 +391,10 @@ jobs:
         with:
           cache-scope: macos-smoke
 
-      - name: Rust sandbox, runtime, QuickJS VM, and desktop tests (macOS)
-        run: cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-desktop -- --test-threads=4
+      # Include `cowork-storage` so `serde_json/unbounded_depth` stays unified with the
+      # `cargo build --workspace` step below instead of recompiling `serde_json` and dependents.
+      - name: Rust sandbox, runtime, QuickJS VM, storage, and desktop tests (macOS)
+        run: cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4
 
       - name: Prebuild Rust server and CLI binaries
         shell: bash
@@ -510,8 +511,5 @@ jobs:
           grep -q '"packageName":"cowork-pinned-https"' "$RUNNER_TEMP/mobile-autolinking-android.json"
           grep -q '"co.weinbach.cowork.mobile.pinnedhttps.CoworkPinnedHttpsModule"' "$RUNNER_TEMP/mobile-autolinking-android.json"
 
-      - name: Export iOS mobile bundle
-        run: cd apps/mobile && bunx expo export --platform ios --output-dir "$RUNNER_TEMP/cowork-mobile-ios" --clear
-
-      - name: Export Android mobile bundle
-        run: cd apps/mobile && bunx expo export --platform android --output-dir "$RUNNER_TEMP/cowork-mobile-android" --clear
+      - name: Export iOS and Android mobile bundles
+        run: cd apps/mobile && bunx expo export --platform ios --platform android --output-dir "$RUNNER_TEMP/cowork-mobile" --clear

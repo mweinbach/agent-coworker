@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cowork_config::AgentConfig;
+use cowork_config::sse::{SseEvent, SseParser};
 use dashmap::DashMap;
-use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
 use parking_lot::Mutex;
 use reqwest::StatusCode;
@@ -2050,16 +2050,7 @@ impl<E: std::fmt::Display> std::fmt::Display for SseStreamError<E> {
     }
 }
 
-type BoxedEventStream<E> = Pin<
-    Box<
-        dyn Stream<
-                Item = Result<
-                    eventsource_stream::Event,
-                    eventsource_stream::EventStreamError<SseStreamError<E>>,
-                >,
-            > + Send,
-    >,
->;
+type BoxedEventStream<E> = Pin<Box<dyn Stream<Item = Result<SseEvent, SseStreamError<E>>> + Send>>;
 
 /// Tracks the byte length of the current in-flight SSE event across chunks, resetting whenever a
 /// blank line (`\n\n`, `\r\n\r\n`, `\r\r`, or mixed consecutive EOLs) terminates the event.
@@ -2128,15 +2119,14 @@ struct SseDecodeState<S> {
     bytes: Pin<Box<S>>,
     decoder: LossyUtf8Decoder,
     tracker: SseEventSizeTracker,
+    parser: SseParser,
     max_event_bytes: usize,
-    seen_non_empty: bool,
     done: bool,
 }
 
 /// Decodes a byte stream through a streaming lossy UTF-8 decoder, strips at most one leading
-/// UTF-8 BOM (`\u{feff}`), and bounds each buffered SSE event/line to [`MAX_HTTP_JSON_BODY_BYTES`]
-/// before handing chunks to `eventsource-stream` (`0.2.3` panics with `&string[1..]` if the first
-/// non-empty string starts with a 3-byte UTF-8 BOM, and stalls after invalid UTF-8).
+/// UTF-8 BOM (`\u{feff}`), bounds each buffered SSE event/line to [`MAX_HTTP_JSON_BODY_BYTES`],
+/// and parses WHATWG SSE frames via [`SseParser`].
 fn safe_eventsource_stream<S, B, E>(bytes: S) -> BoxedEventStream<E>
 where
     S: Stream<Item = Result<B, E>> + Send + 'static,
@@ -2159,52 +2149,50 @@ where
         bytes: Box::pin(bytes),
         decoder: LossyUtf8Decoder::default(),
         tracker: SseEventSizeTracker::new(),
+        parser: SseParser::new(),
         max_event_bytes,
-        seen_non_empty: false,
         done: false,
     };
-    let decoded = futures_util::stream::unfold(initial, |mut state| async move {
-        if state.done {
-            return None;
-        }
-        match state.bytes.next().await {
-            Some(Ok(chunk)) => {
-                let mut text = state.decoder.decode(chunk.as_ref());
-                if !state.seen_non_empty && !text.is_empty() {
-                    state.seen_non_empty = true;
-                    if let Some(stripped) = text.strip_prefix('\u{feff}') {
-                        // Emit a harmless leading empty line so `eventsource-stream` transitions
-                        // out of its initial state even if another BOM immediately follows.
-                        let mut safe = String::with_capacity(stripped.len() + 1);
-                        safe.push('\n');
-                        safe.push_str(stripped);
-                        text = safe;
+    Box::pin(futures_util::stream::unfold(
+        initial,
+        |mut state| async move {
+            loop {
+                if let Some(ev) = state.parser.pop_event() {
+                    return Some((Ok(ev), state));
+                }
+                if state.done {
+                    return None;
+                }
+                match state.bytes.next().await {
+                    Some(Ok(chunk)) => {
+                        let text = state.decoder.decode(chunk.as_ref());
+                        if !state.tracker.push(text.as_bytes(), state.max_event_bytes) {
+                            state.done = true;
+                            return Some((
+                                Err(SseStreamError::EventTooLarge(state.max_event_bytes)),
+                                state,
+                            ));
+                        }
+                        state.parser.push(&text);
+                    }
+                    Some(Err(err)) => {
+                        return Some((Err(SseStreamError::Transport(err)), state));
+                    }
+                    None => {
+                        let tail = state.decoder.finish();
+                        state.done = true;
+                        if !state.tracker.push(tail.as_bytes(), state.max_event_bytes) {
+                            return Some((
+                                Err(SseStreamError::EventTooLarge(state.max_event_bytes)),
+                                state,
+                            ));
+                        }
+                        state.parser.push(&tail);
                     }
                 }
-                if !state.tracker.push(text.as_bytes(), state.max_event_bytes) {
-                    state.done = true;
-                    return Some((
-                        Err(SseStreamError::EventTooLarge(state.max_event_bytes)),
-                        state,
-                    ));
-                }
-                Some((Ok(text), state))
             }
-            Some(Err(err)) => Some((Err(SseStreamError::Transport(err)), state)),
-            None => {
-                let tail = state.decoder.finish();
-                state.done = true;
-                if !state.tracker.push(tail.as_bytes(), state.max_event_bytes) {
-                    return Some((
-                        Err(SseStreamError::EventTooLarge(state.max_event_bytes)),
-                        state,
-                    ));
-                }
-                Some((Ok(tail), state))
-            }
-        }
-    });
-    Box::pin(decoded.eventsource())
+        },
+    ))
 }
 
 #[derive(Default)]
@@ -2515,12 +2503,7 @@ mod sse_and_body_limit_tests {
         let over = run(vec![b"data: 012345678\n\n"], 16).await;
         assert_eq!(over.len(), 1);
         assert!(
-            matches!(
-                over[0],
-                Err(eventsource_stream::EventStreamError::Transport(
-                    SseStreamError::EventTooLarge(16)
-                ))
-            ),
+            matches!(over[0], Err(SseStreamError::EventTooLarge(16))),
             "expected EventTooLarge, got {:?}",
             over[0]
         );
@@ -2562,12 +2545,9 @@ mod sse_and_body_limit_tests {
         ] {
             let items = run(over_crlf, 16).await;
             assert!(
-                items.iter().any(|item| matches!(
-                    item,
-                    Err(eventsource_stream::EventStreamError::Transport(
-                        SseStreamError::EventTooLarge(16)
-                    ))
-                )),
+                items
+                    .iter()
+                    .any(|item| matches!(item, Err(SseStreamError::EventTooLarge(16)))),
                 "expected EventTooLarge(16), got {items:?}"
             );
         }
@@ -2577,9 +2557,7 @@ mod sse_and_body_limit_tests {
         assert_eq!(crlf_split_exact.len(), 2);
         assert!(crlf_split_exact.iter().all(Result::is_ok));
 
-        // `eventsource-stream` uses streaming `tag("\r\n")`, so a stream ending in a lone `\r`
-        // waits for one more byte; terminate the second event with `\n\n` to flush both 16-byte
-        // events while still verifying `\r\r` resets the tracker at the exact 16-byte boundary.
+        // Verify `\r\r` resets the tracker at the exact 16-byte boundary across consecutive events.
         let cr_exact = run(vec![b"data: 01234567\r\rdata: 01234567\n\n"], 16).await;
         assert_eq!(cr_exact.len(), 2, "got {cr_exact:?}");
         assert!(cr_exact.iter().all(Result::is_ok), "got {cr_exact:?}");

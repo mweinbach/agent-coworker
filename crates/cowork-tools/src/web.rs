@@ -9,7 +9,6 @@ use cowork_sandbox::policy_allows_network;
 use futures_util::StreamExt;
 use htmd::HtmlToMarkdown;
 use reqwest::redirect::Policy as RedirectPolicy;
-use scraper::{Html, Selector};
 use serde_json::{Map, Value, json};
 use url::Url;
 
@@ -219,27 +218,27 @@ pub async fn resolve_and_validate_url_target(
     Ok((host.to_owned(), addrs[0]))
 }
 
-/// `extractLikelyContentFragment` parity: the first `<main>`, else the first `<article>`, else
-/// `<body>`, else the whole input. Each selector is tried separately because a combined selector
-/// list matches in document order, which would always pick `<body>` before its descendants.
-fn extract_likely_content_fragment(raw_html: &str) -> String {
-    let document = Html::parse_document(raw_html);
-    ["main", "article", "body"]
-        .into_iter()
-        .filter_map(|tag| Selector::parse(tag).ok())
-        .find_map(|sel| document.select(&sel).next().map(|el| el.html()))
-        .unwrap_or_else(|| raw_html.to_owned())
-}
-
+/// Converts HTML to Markdown, preferring the first `<main>`, else `<article>`, else `<body>`,
+/// else the whole document (`extractLikelyContentFragment` parity). Each tag is searched
+/// separately in document order so `<body>` does not shadow a `<main>` or `<article>` descendant.
+/// Uses `htmd`'s default `scripting_enabled: true`, matching `html5ever`'s `TreeBuilderOpts::default()`.
 pub fn html_to_clean_markdown(raw_html: &str) -> String {
-    let selected_html = extract_likely_content_fragment(raw_html);
-
     let converter = HtmlToMarkdown::builder()
         .skip_tags(vec![
             "script", "style", "noscript", "template", "canvas", "svg", "iframe", "nav", "footer",
         ])
         .build();
-    let md = converter.convert(&selected_html).unwrap_or(selected_html);
+    let md = converter
+        .html_to_tree(raw_html)
+        .and_then(|tree| {
+            let root = tree.root();
+            let selected = ["main", "article", "body"]
+                .into_iter()
+                .find_map(|tag| root.find(|node| node.tag_name() == Some(tag)))
+                .unwrap_or(root);
+            converter.convert(selected)
+        })
+        .unwrap_or_else(|_| raw_html.to_owned());
 
     let mut collapsed = String::with_capacity(md.len());
     let mut consecutive_blank = 0usize;

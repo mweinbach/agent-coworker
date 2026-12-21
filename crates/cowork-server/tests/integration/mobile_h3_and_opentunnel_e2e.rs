@@ -1100,7 +1100,182 @@ async fn full_mobile_tls_pairing_permissions_sse_events_admin_routes_and_port_fa
 }
 
 /// Signs a PEM PKCS#10 CSR with a test CA using `rcgen` for deterministic offline OpenTunnel tests.
+///
+/// Parses the PKCS#10 DER directly so `rcgen` does not need the `x509-parser` feature.
 fn sign_csr_for_test(csr_pem: &str) -> (String, String, i64) {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use rustls::pki_types::CertificateSigningRequestDer;
+    use rustls::pki_types::pem::PemObject;
+
+    struct CsrPublicKey {
+        raw: Vec<u8>,
+        alg: &'static rcgen::SignatureAlgorithm,
+    }
+
+    impl rcgen::PublicKeyData for CsrPublicKey {
+        fn der_bytes(&self) -> &[u8] {
+            &self.raw
+        }
+
+        fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+            self.alg
+        }
+    }
+
+    fn read_tlv(input: &[u8]) -> (u8, &[u8], &[u8]) {
+        let tag = input[0];
+        let b0 = input[1];
+        let (len, rest) = if b0 < 0x80 {
+            (b0 as usize, &input[2..])
+        } else {
+            let n = (b0 & 0x7f) as usize;
+            assert!((1..=4).contains(&n) && input[2] != 0, "invalid DER length");
+            let mut len = 0usize;
+            for &b in &input[2..2 + n] {
+                len = (len << 8) | (b as usize);
+            }
+            assert!(len >= 0x80, "non-minimal DER length");
+            (len, &input[2 + n..])
+        };
+        let (val, rem) = rest.split_at(len);
+        (tag, val, rem)
+    }
+
+    fn read_oid(bytes: &[u8]) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            assert_ne!(bytes[i], 0x80, "non-minimal OID arc");
+            let mut arc = 0u64;
+            loop {
+                let b = bytes[i];
+                i += 1;
+                arc = (arc << 7) | u64::from(b & 0x7f);
+                if b & 0x80 == 0 {
+                    break;
+                }
+            }
+            if out.is_empty() {
+                if arc < 80 {
+                    out.push(arc / 40);
+                    out.push(arc % 40);
+                } else {
+                    out.push(2);
+                    out.push(arc - 80);
+                }
+            } else {
+                out.push(arc);
+            }
+        }
+        out
+    }
+
+    let csr_der = CertificateSigningRequestDer::from_pem_slice(csr_pem.as_bytes()).unwrap();
+    let (tag, csr_seq, rem) = read_tlv(csr_der.as_ref());
+    assert!(tag == 0x30 && rem.is_empty(), "invalid CSR SEQUENCE");
+    let (t_info, info, rem) = read_tlv(csr_seq);
+    assert_eq!(t_info, 0x30, "expected certificationRequestInfo");
+    let (t_alg, sig_alg_seq, rem) = read_tlv(rem);
+    assert_eq!(t_alg, 0x30, "expected signatureAlgorithm");
+    let (t_sig, _sig, rem) = read_tlv(rem);
+    assert!(t_sig == 0x03 && rem.is_empty(), "expected CSR signature");
+
+    let (t_oid, alg_oid, _) = read_tlv(sig_alg_seq);
+    assert_eq!(t_oid, 0x06, "expected signatureAlgorithm OID");
+    let alg = rcgen::SignatureAlgorithm::from_oid(&read_oid(alg_oid)).unwrap();
+
+    // certificationRequestInfo ::= SEQUENCE { version, subject, subjectPKInfo, attributes [0] }
+    let (t_ver, ver, rem) = read_tlv(info);
+    assert!(t_ver == 0x02 && ver == [0], "expected CSR version 0");
+    let (t_subj, mut subj, rem) = read_tlv(rem);
+    assert_eq!(t_subj, 0x30, "expected subject Name");
+    let mut common_name: Option<String> = None;
+    while !subj.is_empty() {
+        let (t_set, mut rdn, next_subj) = read_tlv(subj);
+        assert_eq!(t_set, 0x31, "expected RDN SET");
+        subj = next_subj;
+        while !rdn.is_empty() {
+            let (t_atv, atv, next_rdn) = read_tlv(rdn);
+            assert_eq!(t_atv, 0x30, "expected AttributeTypeAndValue");
+            rdn = next_rdn;
+            let (t_aoid, aoid, aval_rem) = read_tlv(atv);
+            assert_eq!(t_aoid, 0x06);
+            let (_t_val, aval, _) = read_tlv(aval_rem);
+            if read_oid(aoid) == [2, 5, 4, 3] {
+                common_name = Some(std::str::from_utf8(aval).unwrap().to_owned());
+            }
+        }
+    }
+
+    let (t_spki, spki, rem) = read_tlv(rem);
+    assert_eq!(t_spki, 0x30, "expected subjectPKInfo");
+    let (t_pk_alg, _pk_alg, spki_rem) = read_tlv(spki);
+    assert_eq!(t_pk_alg, 0x30);
+    let (t_pk_bits, pk_bits, _) = read_tlv(spki_rem);
+    assert!(
+        t_pk_bits == 0x03 && !pk_bits.is_empty() && pk_bits[0] == 0,
+        "expected byte-aligned SPKI BIT STRING"
+    );
+    let raw_pk = pk_bits[1..].to_vec();
+
+    let mut sans = Vec::new();
+    if !rem.is_empty() {
+        let (t_attrs, mut attrs, rem) = read_tlv(rem);
+        assert!(t_attrs == 0xa0 && rem.is_empty(), "expected attributes [0]");
+        while !attrs.is_empty() {
+            let (t_attr, attr, next_attrs) = read_tlv(attrs);
+            assert_eq!(t_attr, 0x30);
+            attrs = next_attrs;
+            let (t_oid, aoid, aval_rem) = read_tlv(attr);
+            assert_eq!(t_oid, 0x06);
+            if read_oid(aoid) != [1, 2, 840, 113_549, 1, 9, 14] {
+                continue;
+            }
+            let (t_set, mut vals, _) = read_tlv(aval_rem);
+            assert_eq!(t_set, 0x31);
+            while !vals.is_empty() {
+                let (t_exts, mut exts, next_vals) = read_tlv(vals);
+                assert_eq!(t_exts, 0x30);
+                vals = next_vals;
+                while !exts.is_empty() {
+                    let (t_ext, ext, next_exts) = read_tlv(exts);
+                    assert_eq!(t_ext, 0x30);
+                    exts = next_exts;
+                    let (t_eoid, eoid, mut erem) = read_tlv(ext);
+                    assert_eq!(t_eoid, 0x06);
+                    if read_oid(eoid) != [2, 5, 29, 17] {
+                        continue;
+                    }
+                    if erem.first() == Some(&0x01) {
+                        let (_, _, after_crit) = read_tlv(erem);
+                        erem = after_crit;
+                    }
+                    let (t_oct, oct, _) = read_tlv(erem);
+                    assert_eq!(t_oct, 0x04);
+                    let (t_gns, mut gns, _) = read_tlv(oct);
+                    assert_eq!(t_gns, 0x30);
+                    while !gns.is_empty() {
+                        let (t_gn, gn, next_gns) = read_tlv(gns);
+                        gns = next_gns;
+                        match t_gn {
+                            0x82 => sans.push(std::str::from_utf8(gn).unwrap().to_owned()),
+                            0x87 if gn.len() == 4 => {
+                                let octets: [u8; 4] = gn.try_into().unwrap();
+                                sans.push(Ipv4Addr::from(octets).to_string());
+                            }
+                            0x87 if gn.len() == 16 => {
+                                let octets: [u8; 16] = gn.try_into().unwrap();
+                                sans.push(Ipv6Addr::from(octets).to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params
@@ -1110,8 +1285,16 @@ fn sign_csr_for_test(csr_pem: &str) -> (String, String, i64) {
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let issuer = rcgen::Issuer::new(ca_params, ca_key);
 
-    let csr = rcgen::CertificateSigningRequestParams::from_pem(csr_pem).unwrap();
-    let leaf_cert = csr.signed_by(&issuer).unwrap();
+    let mut leaf_params = rcgen::CertificateParams::new(sans).unwrap();
+    leaf_params.distinguished_name = rcgen::DistinguishedName::new();
+    if let Some(cn) = common_name {
+        leaf_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+    }
+    let leaf_cert = leaf_params
+        .signed_by(&CsrPublicKey { raw: raw_pk, alg }, &issuer)
+        .unwrap();
     let expiry_ms = chrono::Utc::now().timestamp_millis() + 24 * 60 * 60 * 1000;
     (leaf_cert.pem(), ca_cert.pem(), expiry_ms)
 }

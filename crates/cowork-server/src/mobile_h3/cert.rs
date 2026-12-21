@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use chrono::{SecondsFormat, TimeZone, Utc};
+use chrono::{NaiveDate, SecondsFormat, TimeZone, Utc};
 use cowork_config::{ensure_private_dir_sync, write_text_file_atomic};
 use data_encoding::{BASE64, BASE64URL_NOPAD};
 use rcgen::{
@@ -55,20 +55,226 @@ pub fn resolve_h3_pairing_store_dir(store_root: &Path) -> PathBuf {
     store_root.join(MOBILE_PAIRING_DIRNAME)
 }
 
+#[derive(Clone, Copy)]
+struct DerTlv<'a> {
+    tag: u8,
+    raw: &'a [u8],
+    value: &'a [u8],
+}
+
+struct ParsedX509<'a> {
+    spki_der: &'a [u8],
+    not_before_ms: i64,
+    not_after_ms: i64,
+}
+
+fn read_der_tlv(input: &[u8]) -> anyhow::Result<(DerTlv<'_>, &[u8])> {
+    let (&tag, after_tag) = input
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("unexpected EOF reading DER tag"))?;
+    if tag & 0x1f == 0x1f {
+        anyhow::bail!("high-tag-number DER tag is unsupported");
+    }
+    let (&len_byte, after_len_byte) = after_tag
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("unexpected EOF reading DER length"))?;
+    let (len, header_len, body_and_rest) = if len_byte < 0x80 {
+        (len_byte as usize, 2usize, after_len_byte)
+    } else if len_byte == 0x80 {
+        anyhow::bail!("indefinite DER length is not allowed");
+    } else if len_byte == 0xff {
+        anyhow::bail!("reserved DER length octet 0xff");
+    } else {
+        let count = (len_byte & 0x7f) as usize;
+        if count > std::mem::size_of::<usize>() {
+            anyhow::bail!("DER length exceeds platform pointer width");
+        }
+        if after_len_byte.len() < count {
+            anyhow::bail!("unexpected EOF reading DER length octets");
+        }
+        let (len_octets, body_and_rest) = after_len_byte.split_at(count);
+        if len_octets[0] == 0 {
+            anyhow::bail!("non-minimal DER length encoding");
+        }
+        let mut len = 0usize;
+        for &b in len_octets {
+            len = (len << 8) | (b as usize);
+        }
+        if len < 0x80 {
+            anyhow::bail!("non-minimal DER long-form length");
+        }
+        (len, 2 + count, body_and_rest)
+    };
+    if body_and_rest.len() < len {
+        anyhow::bail!("truncated DER value");
+    }
+    let (value, rest) = body_and_rest.split_at(len);
+    let raw_len = header_len
+        .checked_add(len)
+        .ok_or_else(|| anyhow::anyhow!("DER length overflow"))?;
+    Ok((
+        DerTlv {
+            tag,
+            raw: &input[..raw_len],
+            value,
+        },
+        rest,
+    ))
+}
+
+fn read_der_tag<'a>(
+    input: &'a [u8],
+    expected: u8,
+    label: &str,
+) -> anyhow::Result<(DerTlv<'a>, &'a [u8])> {
+    let (tlv, rest) = read_der_tlv(input)?;
+    if tlv.tag != expected {
+        anyhow::bail!(
+            "expected DER tag 0x{expected:02x} for {label}, got 0x{:02x}",
+            tlv.tag
+        );
+    }
+    Ok((tlv, rest))
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> anyhow::Result<u32> {
+    if bytes.is_empty() {
+        anyhow::bail!("empty ASN.1 time field");
+    }
+    let mut value = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            anyhow::bail!("non-digit byte in ASN.1 time");
+        }
+        value = value * 10 + u32::from(b - b'0');
+    }
+    Ok(value)
+}
+
+fn parse_x509_time_ms(tlv: DerTlv<'_>) -> anyhow::Result<i64> {
+    let (year, tail) = match tlv.tag {
+        // RFC 5280 §4.1.2.5.1: UTCTime is strictly YYMMDDHHMMSSZ; >= 50 -> 19xx, < 50 -> 20xx.
+        0x17 => {
+            if tlv.value.len() != 13 || tlv.value[12] != b'Z' {
+                anyhow::bail!("invalid UTCTime encoding");
+            }
+            let yy = parse_ascii_digits(&tlv.value[0..2])?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (year, &tlv.value[2..12])
+        }
+        // RFC 5280 §4.1.2.5.2: GeneralizedTime is strictly YYYYMMDDHHMMSSZ (no fractional seconds).
+        0x18 => {
+            if tlv.value.len() != 15 || tlv.value[14] != b'Z' {
+                anyhow::bail!("invalid GeneralizedTime encoding");
+            }
+            let year = parse_ascii_digits(&tlv.value[0..4])?;
+            (year, &tlv.value[4..14])
+        }
+        tag => anyhow::bail!("expected UTCTime or GeneralizedTime, got 0x{tag:02x}"),
+    };
+    let month = parse_ascii_digits(&tail[0..2])?;
+    let day = parse_ascii_digits(&tail[2..4])?;
+    let hour = parse_ascii_digits(&tail[4..6])?;
+    let minute = parse_ascii_digits(&tail[6..8])?;
+    let second = parse_ascii_digits(&tail[8..10])?;
+    let dt = NaiveDate::from_ymd_opt(year as i32, month, day)
+        .and_then(|d| d.and_hms_opt(hour, minute, second))
+        .ok_or_else(|| anyhow::anyhow!("invalid calendar date/time in ASN.1 time"))?;
+    dt.and_utc()
+        .timestamp()
+        .checked_mul(1000)
+        .ok_or_else(|| anyhow::anyhow!("ASN.1 timestamp overflow"))
+}
+
+fn validate_bit_string(value: &[u8], label: &str) -> anyhow::Result<()> {
+    let (&unused_bits, payload) = value
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("empty DER BIT STRING for {label}"))?;
+    if unused_bits >= 8 || (payload.is_empty() && unused_bits != 0) {
+        anyhow::bail!("invalid DER BIT STRING unused-bits count for {label}");
+    }
+    if let Some(&last) = payload.last()
+        && last.trailing_zeros() < u32::from(unused_bits)
+    {
+        anyhow::bail!("non-zero unused trailing bits in DER BIT STRING for {label}");
+    }
+    Ok(())
+}
+
+fn parse_x509_der_info(der: &[u8]) -> anyhow::Result<ParsedX509<'_>> {
+    let (cert, trailing) = read_der_tag(der, 0x30, "Certificate")?;
+    if !trailing.is_empty() {
+        anyhow::bail!("trailing bytes after Certificate");
+    }
+    let (tbs, rest) = read_der_tag(cert.value, 0x30, "TBSCertificate")?;
+    let (_sig_alg, rest) = read_der_tag(rest, 0x30, "signatureAlgorithm")?;
+    let (sig_val, rest) = read_der_tag(rest, 0x03, "signatureValue")?;
+    validate_bit_string(sig_val.value, "signatureValue")?;
+    if !rest.is_empty() {
+        anyhow::bail!("trailing bytes inside Certificate");
+    }
+
+    let mut cursor = tbs.value;
+    if cursor.first() == Some(&0xa0) {
+        let (ver_wrap, next) = read_der_tag(cursor, 0xa0, "version")?;
+        let (ver_int, ver_rest) = read_der_tag(ver_wrap.value, 0x02, "version INTEGER")?;
+        if !ver_rest.is_empty() || !matches!(ver_int.value, [0] | [1] | [2]) {
+            anyhow::bail!("invalid X.509 version");
+        }
+        cursor = next;
+    }
+    let (serial, cursor) = read_der_tag(cursor, 0x02, "serialNumber")?;
+    if serial.value.is_empty() {
+        anyhow::bail!("empty X.509 serialNumber");
+    }
+    let (_tbs_sig, cursor) = read_der_tag(cursor, 0x30, "signature")?;
+    let (_issuer, cursor) = read_der_tag(cursor, 0x30, "issuer")?;
+    let (validity, cursor) = read_der_tag(cursor, 0x30, "validity")?;
+    let (nb_tlv, v_rest) = read_der_tlv(validity.value)?;
+    let (na_tlv, v_rest) = read_der_tlv(v_rest)?;
+    if !v_rest.is_empty() {
+        anyhow::bail!("trailing bytes inside Validity");
+    }
+    let not_before_ms = parse_x509_time_ms(nb_tlv)?;
+    let not_after_ms = parse_x509_time_ms(na_tlv)?;
+
+    let (_subject, cursor) = read_der_tag(cursor, 0x30, "subject")?;
+    let (spki, mut tail) = read_der_tag(cursor, 0x30, "subjectPublicKeyInfo")?;
+    let (_pk_alg, spki_rest) = read_der_tag(spki.value, 0x30, "subjectPublicKeyInfo.algorithm")?;
+    let (pk_bits, spki_rest) = read_der_tag(spki_rest, 0x03, "subjectPublicKey")?;
+    validate_bit_string(pk_bits.value, "subjectPublicKey")?;
+    if !spki_rest.is_empty() {
+        anyhow::bail!("trailing bytes inside subjectPublicKeyInfo");
+    }
+    while !tail.is_empty() {
+        let (_, next) = read_der_tlv(tail)?;
+        tail = next;
+    }
+
+    Ok(ParsedX509 {
+        spki_der: spki.raw,
+        not_before_ms,
+        not_after_ms,
+    })
+}
+
 pub fn fingerprint_x509_der(der: &[u8]) -> anyhow::Result<CertFingerprint> {
-    let (_, parsed) = x509_parser::parse_x509_certificate(der)
+    let parsed = parse_x509_der_info(der)
         .map_err(|e| anyhow::anyhow!("Invalid X.509 certificate DER: {e}"))?;
-    let spki_der = parsed.public_key().raw;
+    Ok(fingerprint_from_spki(der, parsed.spki_der))
+}
+
+fn fingerprint_from_spki(der: &[u8], spki_der: &[u8]) -> CertFingerprint {
     let cert_der_base64 = BASE64.encode(der);
     let cert_sha256 = hex::encode(Sha256::digest(der));
     let spki_sha256 = BASE64URL_NOPAD.encode(&Sha256::digest(spki_der));
     let identity_pub = BASE64URL_NOPAD.encode(spki_der);
-    Ok(CertFingerprint {
+    CertFingerprint {
         cert_der_base64,
         cert_sha256,
         spki_sha256,
         identity_pub,
-    })
+    }
 }
 
 fn format_epoch_millis_iso(ms: i64) -> String {
@@ -132,11 +338,11 @@ pub fn certificate_from_pem(
     let _private_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|e| anyhow::anyhow!("Invalid private key PEM: {e}"))?;
 
-    let (_, parsed) = x509_parser::parse_x509_certificate(first_cert.as_ref())
+    let parsed = parse_x509_der_info(first_cert.as_ref())
         .map_err(|e| anyhow::anyhow!("Invalid X.509 certificate: {e}"))?;
-    let fp = fingerprint_x509_der(first_cert.as_ref())?;
-    let not_before_ms = parsed.validity().not_before.timestamp() * 1000;
-    let not_after_ms = parsed.validity().not_after.timestamp() * 1000;
+    let fp = fingerprint_from_spki(first_cert.as_ref(), parsed.spki_der);
+    let not_before_ms = parsed.not_before_ms;
+    let not_after_ms = parsed.not_after_ms;
 
     Ok(EphemeralQuicCertificate {
         cert_pem: cert_pem.to_owned(),
@@ -216,4 +422,160 @@ pub fn persist_h3_listener_port(store_root: &Path, port: u16) -> anyhow::Result<
     let payload = serde_json::to_string_pretty(&H3ListenerConfig { version: 1, port })?;
     write_text_file_atomic(&path, &payload, Some(0o600))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rcgen::PublicKeyData;
+
+    use super::*;
+
+    fn tlv(tag: u8, value: &[u8]) -> DerTlv<'_> {
+        DerTlv {
+            tag,
+            raw: value,
+            value,
+        }
+    }
+
+    #[test]
+    fn rcgen_cert_round_trip_matches_spki_and_validity() {
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::new(vec!["example.test".to_owned()]).unwrap();
+        let nb_sec = 1_735_689_600i64; // 2025-01-01T00:00:00Z (UTCTime)
+        let na_sec = 2_556_143_999i64; // 2050-12-31T23:59:59Z (GeneralizedTime)
+        params.not_before = OffsetDateTime::from_unix_timestamp(nb_sec).unwrap();
+        params.not_after = OffsetDateTime::from_unix_timestamp(na_sec).unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+
+        let parsed = parse_x509_der_info(cert.der().as_ref()).unwrap();
+        assert_eq!(parsed.spki_der, key_pair.subject_public_key_info());
+        assert_eq!(parsed.not_before_ms, nb_sec * 1000);
+        assert_eq!(parsed.not_after_ms, na_sec * 1000);
+
+        let fp = fingerprint_x509_der(cert.der().as_ref()).unwrap();
+        assert_eq!(
+            fp.identity_pub,
+            BASE64URL_NOPAD.encode(&key_pair.subject_public_key_info())
+        );
+    }
+
+    #[test]
+    fn parses_utctime_and_generalized_time_bounds() {
+        assert_eq!(
+            parse_x509_time_ms(tlv(0x17, b"500101000000Z")).unwrap(),
+            NaiveDate::from_ymd_opt(1950, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                * 1000
+        );
+        assert_eq!(
+            parse_x509_time_ms(tlv(0x17, b"991231235959Z")).unwrap(),
+            NaiveDate::from_ymd_opt(1999, 12, 31)
+                .unwrap()
+                .and_hms_opt(23, 59, 59)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                * 1000
+        );
+        assert_eq!(
+            parse_x509_time_ms(tlv(0x17, b"000101000000Z")).unwrap(),
+            NaiveDate::from_ymd_opt(2000, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                * 1000
+        );
+        assert_eq!(
+            parse_x509_time_ms(tlv(0x17, b"491231235959Z")).unwrap(),
+            NaiveDate::from_ymd_opt(2049, 12, 31)
+                .unwrap()
+                .and_hms_opt(23, 59, 59)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                * 1000
+        );
+        assert_eq!(
+            parse_x509_time_ms(tlv(0x18, b"20500101000000Z")).unwrap(),
+            NaiveDate::from_ymd_opt(2050, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                * 1000
+        );
+        assert_eq!(
+            parse_x509_time_ms(tlv(0x18, b"99991231235959Z")).unwrap(),
+            NaiveDate::from_ymd_opt(9999, 12, 31)
+                .unwrap()
+                .and_hms_opt(23, 59, 59)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                * 1000
+        );
+
+        for (tag, bad) in [
+            (0x17, &b"250101000000+0000"[..]),
+            (0x17, &b"250101000000"[..]),
+            (0x17, &b"230229000000Z"[..]),
+            (0x17, &b"251301000000Z"[..]),
+            (0x17, &b"250101000060Z"[..]),
+            (0x18, &b"20500101000000.5Z"[..]),
+            (0x18, &b"20500101000000+0000"[..]),
+            (0x18, &b"2050010100000Z"[..]),
+            (0x16, &b"250101000000Z"[..]),
+        ] {
+            assert!(
+                parse_x509_time_ms(tlv(tag, bad)).is_err(),
+                "expected error for tag 0x{tag:02x} value {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_der_and_trailing_bytes() {
+        assert!(read_der_tlv(&[]).is_err());
+        assert!(read_der_tlv(&[0x30]).is_err());
+        assert!(read_der_tlv(&[0x1f, 0x01, 0x00]).is_err()); // high-tag-number
+        assert!(read_der_tlv(&[0x30, 0x80, 0x00, 0x00]).is_err()); // indefinite length
+        assert!(read_der_tlv(&[0x30, 0xff, 0x00]).is_err()); // reserved 0xff
+        assert!(read_der_tlv(&[0x30, 0x81, 0x01, 0x00]).is_err()); // non-minimal long form
+        assert!(read_der_tlv(&[0x30, 0x82, 0x00, 0x80]).is_err()); // leading zero length
+        assert!(read_der_tlv(&[0x30, 0x05, 0x01, 0x02]).is_err()); // truncated
+
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let der = cert.der().as_ref();
+        assert!(fingerprint_x509_der(&der[..der.len() - 1]).is_err());
+        let mut with_trailing = der.to_vec();
+        with_trailing.push(0x00);
+        assert!(fingerprint_x509_der(&with_trailing).is_err());
+        let mut bad_tag = der.to_vec();
+        bad_tag[0] = 0x31;
+        assert!(fingerprint_x509_der(&bad_tag).is_err());
+    }
+
+    #[test]
+    fn validates_bit_string_unused_bits() {
+        assert!(validate_bit_string(&[], "test").is_err());
+        assert!(validate_bit_string(&[0x01], "test").is_err());
+        assert!(validate_bit_string(&[0x08, 0x00], "test").is_err());
+        assert!(validate_bit_string(&[0x01, 0xff], "test").is_err());
+        assert!(validate_bit_string(&[0x02, 0x02], "test").is_err());
+        assert!(validate_bit_string(&[0x00], "test").is_ok());
+        assert!(validate_bit_string(&[0x00, 0xff], "test").is_ok());
+        assert!(validate_bit_string(&[0x01, 0xfe], "test").is_ok());
+        assert!(validate_bit_string(&[0x07, 0x80], "test").is_ok());
+    }
 }

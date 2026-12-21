@@ -27,6 +27,7 @@ pub mod patch_store;
 pub mod paths;
 pub mod provider_specs;
 pub mod providers;
+pub mod sse;
 pub mod stores;
 pub mod web_search_options;
 

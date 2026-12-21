@@ -47,6 +47,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
   CARGO_INCREMENTAL: "0"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
   validate:
@@ -343,6 +344,8 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: ${{ matrix.cache_scope }}
+          # 6 release target caches (~9 GB total) evict CI caches under the 10 GB repo cap; re-enable if quota is raised above ~30 GB.
+          save-cache: "false"
 
       - name: Add Rust cross-compile target
         shell: bash
@@ -558,6 +561,8 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           cache-scope: linux-release-tools
+          # Keep release jobs read-only under the 10 GB repo cache cap; re-enable if quota is raised above ~30 GB.
+          save-cache: "false"
 
       # Built before any step holds the signing key, so no build script ever sees it.
       - name: Build cowork-release

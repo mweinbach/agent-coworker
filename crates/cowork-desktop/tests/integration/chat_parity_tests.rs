@@ -5,18 +5,18 @@ use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
 use rune::{Cx, El, Env, Runtime, TextEdit, el, row};
 use serde_json::json;
 
-use crate::actions::{Action, ChatAction, NavAction, StoreEvent};
-use crate::state::{
+use cowork_desktop::actions::{Action, ChatAction, NavAction, StoreEvent};
+use cowork_desktop::state::{
     AgentViewerState, AppState, ChatInteraction, ChatViewReadOnlyNotice, CitationSource,
     ComposerDraft, FeedItem, FeedMessageRole, FilePreviewState, ONE_OFF_LANDING_SENTINEL,
     PluginSummary, ProviderModelSummary, ProviderSummary, ServerLifecycleState, SkillSummary,
     ThreadAgentSummary, ThreadRecord, ThreadRuntime, ThreadStatus, TodoItemView, ToolRunStatus,
     TranscriptDeliveryFailure, WorkspaceRecord, WorkspaceRuntime,
 };
-use crate::theme::{self, AccentPalette, ThemePreference};
-use crate::views::chat;
-use crate::views::chat::state::{CanvasFixtureState, CanvasLifecycleKind, CanvasTab};
-use crate::ws::{WsCommand, WsConnectionState, WsRpcError};
+use cowork_desktop::theme::{self, AccentPalette, ThemePreference};
+use cowork_desktop::views::chat;
+use cowork_desktop::views::chat::state::{CanvasFixtureState, CanvasLifecycleKind, CanvasTab};
+use cowork_desktop::ws::{WsCommand, WsConnectionState, WsRpcError};
 
 const SNAP_VIEWPORT: (f32, f32) = (1280.0, 820.0);
 
@@ -88,11 +88,9 @@ fn maybe_save_snap(name: &str, rgba: &[u8], scale: f32) {
 }
 
 fn build_populated_thread_state(dark: bool) -> AppState {
-    let mut s = AppState {
-        scene_mode: true,
-        system_dark_override: Some(dark),
-        ..Default::default()
-    };
+    let mut s = AppState::default();
+    s.scene_mode = true;
+    s.system_dark_override = Some(dark);
     s.desktop_settings.theme = if dark {
         ThemePreference::Dark
     } else {
@@ -112,16 +110,14 @@ fn build_populated_thread_state(dark: bool) -> AppState {
     s.active_workspace_id = Some(ws_id.clone());
     s.workspace_socket_by_id
         .insert(ws_id.clone(), WsConnectionState::Connected);
-    s.workspace_runtime_by_id.insert(
-        ws_id.clone(),
-        WorkspaceRuntime {
-            server_state: ServerLifecycleState::Running {
-                ws_url: "ws://127.0.0.1:7337/ws".into(),
-                port: 7337,
-            },
-            ..Default::default()
-        },
-    );
+    s.workspace_runtime_by_id.insert(ws_id.clone(), {
+        let mut value = WorkspaceRuntime::default();
+        value.server_state = ServerLifecycleState::Running {
+            ws_url: "ws://127.0.0.1:7337/ws".into(),
+            port: 7337,
+        };
+        value
+    });
 
     s.provider_catalog.push(ProviderSummary {
         id: "openai".into(),
@@ -182,38 +178,38 @@ fn build_populated_thread_state(dark: bool) -> AppState {
     s.dispatch(Action::Navigate(NavAction::OpenThread(tid.clone())));
 
     let diff_patch = "--- a/crates/cowork-desktop/src/views/chat/composer.rs\n+++ b/crates/cowork-desktop/src/views/chat/composer.rs\n@@ -10,4 +10,5 @@\n fn composer_ready() -> bool {\n-    false\n+    true\n }\n";
-    let rt = ThreadRuntime {
-        hydrated: true,
-        streaming: false,
-        agents: vec![ThreadAgentSummary {
-            agent_id: "agent-sub-1".into(),
-            name: "verifier".into(),
-            nickname: Some("Verifier".into()),
-            title: Some("Verify diff and citations".into()),
-            role: Some("verifier".into()),
-            depth: 1,
+    let mut rt = ThreadRuntime::default();
+    rt.hydrated = true;
+    rt.streaming = false;
+    rt.agents = vec![ThreadAgentSummary {
+        agent_id: "agent-sub-1".into(),
+        name: "verifier".into(),
+        nickname: Some("Verifier".into()),
+        title: Some("Verify diff and citations".into()),
+        role: Some("verifier".into()),
+        depth: 1,
+        status: "completed".into(),
+        model: Some("gpt-5".into()),
+        usage_label: Some("1.2k tok".into()),
+        started_at: Some(1_763_100_001_000),
+        completed_at: Some(1_763_100_008_000),
+        error: None,
+    }];
+    rt.todos = vec![
+        TodoItemView {
+            id: "todo-1".into(),
+            content: "Audit composer disabled states".into(),
             status: "completed".into(),
-            model: Some("gpt-5".into()),
-            usage_label: Some("1.2k tok".into()),
-            started_at: Some(1_763_100_001_000),
-            completed_at: Some(1_763_100_008_000),
-            error: None,
-        }],
-        todos: vec![
-            TodoItemView {
-                id: "todo-1".into(),
-                content: "Audit composer disabled states".into(),
-                status: "completed".into(),
-                priority: Some("high".into()),
-            },
-            TodoItemView {
-                id: "todo-2".into(),
-                content: "Verify Rune DiffView unified and split modes".into(),
-                status: "in_progress".into(),
-                priority: Some("medium".into()),
-            },
-        ],
-        feed: vec![
+            priority: Some("high".into()),
+        },
+        TodoItemView {
+            id: "todo-2".into(),
+            content: "Verify Rune DiffView unified and split modes".into(),
+            status: "in_progress".into(),
+            priority: Some("medium".into()),
+        },
+    ];
+    rt.feed = vec![
             FeedItem::Message {
                 id: "msg-u1".into(),
                 role: FeedMessageRole::User,
@@ -295,54 +291,50 @@ fn build_populated_thread_state(dark: bool) -> AppState {
                 streaming: false,
                 timestamp_ms: 1_763_100_010_000,
             },
-        ],
-        pending_interactions: vec![ChatInteraction::CommandApproval {
-            request_id: JsonRpcLiteId::String("req-1".into()),
-            item_id: "item-1".into(),
-            command: Some("cargo test -p cowork-desktop".into()),
-            cwd: Some("/tmp/agent-coworker".into()),
-            reason: Some("Run unit tests after editing composer.rs".into()),
-            risk_code: Some("workspace_command".into()),
-            dangerous: false,
-        }],
-        ..Default::default()
-    };
+        ];
+    rt.pending_interactions = vec![ChatInteraction::CommandApproval {
+        request_id: JsonRpcLiteId::String("req-1".into()),
+        item_id: "item-1".into(),
+        command: Some("cargo test -p cowork-desktop".into()),
+        cwd: Some("/tmp/agent-coworker".into()),
+        reason: Some("Run unit tests after editing composer.rs".into()),
+        risk_code: Some("workspace_command".into()),
+        dangerous: false,
+    }];
 
-    s.thread_runtime_by_id.insert(
-        "agent-sub-1".into(),
-        ThreadRuntime {
-            hydrated: true,
-            feed: vec![
-                FeedItem::Tool {
-                    id: "sub-tool-1".into(),
-                    tool_name: "grep_search".into(),
-                    title: Some("Search disabled checks".into()),
-                    call_id: None,
-                    status: ToolRunStatus::Completed,
-                    input: json!({ "query": "modelSelectorDisabled" }),
-                    output: Some(json!({ "matches": 2 })),
-                    error: None,
-                    diff: None,
-                    streaming: false,
-                    timestamp_ms: 1_763_100_003_000,
-                    completed_at_ms: Some(1_763_100_004_000),
-                    output_truncated: false,
-                },
-                FeedItem::Message {
-                    id: "sub-a1".into(),
-                    role: FeedMessageRole::Assistant,
-                    content: "Verified all disabled gates match `ChatView.tsx:823`.".into(),
-                    client_message_id: None,
-                    attachments: vec![],
-                    references: vec![],
-                    citations: vec![],
-                    streaming: false,
-                    timestamp_ms: 1_763_100_007_000,
-                },
-            ],
-            ..Default::default()
-        },
-    );
+    s.thread_runtime_by_id.insert("agent-sub-1".into(), {
+        let mut value = ThreadRuntime::default();
+        value.hydrated = true;
+        value.feed = vec![
+            FeedItem::Tool {
+                id: "sub-tool-1".into(),
+                tool_name: "grep_search".into(),
+                title: Some("Search disabled checks".into()),
+                call_id: None,
+                status: ToolRunStatus::Completed,
+                input: json!({ "query": "modelSelectorDisabled" }),
+                output: Some(json!({ "matches": 2 })),
+                error: None,
+                diff: None,
+                streaming: false,
+                timestamp_ms: 1_763_100_003_000,
+                completed_at_ms: Some(1_763_100_004_000),
+                output_truncated: false,
+            },
+            FeedItem::Message {
+                id: "sub-a1".into(),
+                role: FeedMessageRole::Assistant,
+                content: "Verified all disabled gates match `ChatView.tsx:823`.".into(),
+                client_message_id: None,
+                attachments: vec![],
+                references: vec![],
+                citations: vec![],
+                streaming: false,
+                timestamp_ms: 1_763_100_007_000,
+            },
+        ];
+        value
+    });
 
     s.thread_runtime_by_id.insert(tid.clone(), rt);
     s.composer_edit = TextEdit::new("Follow-up check ready");
@@ -500,10 +492,8 @@ fn renders_agent_viewer_drawer_recovery_banner_and_cancel_dialog() {
 #[test]
 fn interactive_runtime_clicks_and_disabled_gates_work() {
     // 1) Landing starter prompt click + empty model combobox opens popup.
-    let landing_state = AppState {
-        scene_mode: true,
-        ..Default::default()
-    };
+    let mut landing_state = AppState::default();
+    landing_state.scene_mode = true;
     let mut rt_landing = Runtime::new(
         landing_state,
         test_chat_root,
@@ -708,7 +698,7 @@ fn code_mode_trace_shows_each_native_command_once_and_preserves_denial() {
         ),
     ] {
         let quoted = serde_json::to_string(cmd).unwrap();
-        feed.push(crate::demo_tool(
+        feed.push(cowork_desktop::demo_tool(
             id,
             "commandExecution",
             status,
@@ -716,7 +706,7 @@ fn code_mode_trace_shows_each_native_command_once_and_preserves_denial() {
             None,
             1,
         ));
-        feed.push(crate::demo_tool(
+        feed.push(cowork_desktop::demo_tool(
             &format!("script-{id}"),
             "exec_command",
             Completed,
@@ -725,7 +715,7 @@ fn code_mode_trace_shows_each_native_command_once_and_preserves_denial() {
             2,
         ));
     }
-    feed.push(crate::demo_text(
+    feed.push(cowork_desktop::demo_text(
         "response",
         FeedMessageRole::Assistant,
         "The last command was denied.",
@@ -784,9 +774,9 @@ fn detached_trace_open_and_close_folds_smoothly_without_overlap() {
         let thread = s.thread_runtime_by_id.get_mut("th-demo").unwrap();
         thread.pending_interactions.clear();
         thread.replace_feed(vec![
-            crate::demo_text("u1", FeedMessageRole::User, "Check USB4", 1_700_000_000_000),
-            crate::demo_reasoning("r1", &long_reason, 1_700_000_001_000),
-            crate::demo_text(
+            cowork_desktop::demo_text("u1", FeedMessageRole::User, "Check USB4", 1_700_000_000_000),
+            cowork_desktop::demo_reasoning("r1", &long_reason, 1_700_000_001_000),
+            cowork_desktop::demo_text(
                 "a1",
                 FeedMessageRole::Assistant,
                 &long_answer,
@@ -865,14 +855,14 @@ fn detached_trace_open_and_close_folds_smoothly_without_overlap() {
         let thread = s.thread_runtime_by_id.get_mut("th-demo").unwrap();
         thread.pending_interactions.clear();
         thread.replace_feed(vec![
-            crate::demo_text(
+            cowork_desktop::demo_text(
                 "u1",
                 FeedMessageRole::User,
                 "Inspect repo",
                 1_700_000_000_000,
             ),
-            crate::demo_reasoning("r1", "Checking files first.", 1_700_000_001_000),
-            crate::demo_tool(
+            cowork_desktop::demo_reasoning("r1", "Checking files first.", 1_700_000_001_000),
+            cowork_desktop::demo_tool(
                 "t1",
                 "bash",
                 ToolRunStatus::Completed,
@@ -880,7 +870,7 @@ fn detached_trace_open_and_close_folds_smoothly_without_overlap() {
                 Some(json!({ "exitCode": 0, "stdout": "ok\n".repeat(16) })),
                 1_700_000_002_000,
             ),
-            crate::demo_text(
+            cowork_desktop::demo_text(
                 "a1",
                 FeedMessageRole::Assistant,
                 &long_answer,
@@ -960,9 +950,9 @@ fn detached_trace_open_and_close_folds_smoothly_without_overlap() {
             .collect::<Vec<_>>()
             .join("\n\n");
         thread.replace_feed(vec![
-            crate::demo_text("u1", FeedMessageRole::User, "Explain", 1_700_000_000_000),
-            crate::demo_reasoning("r1", &tall_reason, 1_700_000_001_000),
-            crate::demo_text(
+            cowork_desktop::demo_text("u1", FeedMessageRole::User, "Explain", 1_700_000_000_000),
+            cowork_desktop::demo_reasoning("r1", &tall_reason, 1_700_000_001_000),
+            cowork_desktop::demo_text(
                 "a1",
                 FeedMessageRole::Assistant,
                 "Short final reply.",
@@ -1142,12 +1132,10 @@ fn non_draft_busy_thread_disables_model_and_reasoning_selectors() {
 #[test]
 fn quick_chat_landing_and_review_55_fixes_hold_in_runtime() {
     // 1) Selecting "Quick chat" from landing target popup keeps workspace lazy via ONE_OFF_LANDING_SENTINEL.
-    let mut s = AppState {
-        scene_mode: true,
-        active_workspace_id: Some("ws-work".into()),
-        workspaces: vec![WorkspaceRecord::new("ws-work", "Work", "/tmp/work", 1)],
-        ..Default::default()
-    };
+    let mut s = AppState::default();
+    s.scene_mode = true;
+    s.active_workspace_id = Some("ws-work".into());
+    s.workspaces = vec![WorkspaceRecord::new("ws-work", "Work", "/tmp/work", 1)];
     s.workspaces[0].user_name = Some("Max".into());
     s.desktop_settings.theme = ThemePreference::Light;
     s.system_dark_override = Some(false);
@@ -1190,14 +1178,12 @@ fn quick_chat_landing_and_review_55_fixes_hold_in_runtime() {
     );
 
     // Save dark landing snapshot with Quick chat selected.
-    let mut dark_landing = AppState {
-        scene_mode: true,
-        active_workspace_id: Some("ws-work".into()),
-        workspaces: vec![WorkspaceRecord::new("ws-work", "Work", "/tmp/work", 1)],
-        landing_workspace_id: Some(ONE_OFF_LANDING_SENTINEL.into()),
-        system_dark_override: Some(true),
-        ..Default::default()
-    };
+    let mut dark_landing = AppState::default();
+    dark_landing.scene_mode = true;
+    dark_landing.active_workspace_id = Some("ws-work".into());
+    dark_landing.workspaces = vec![WorkspaceRecord::new("ws-work", "Work", "/tmp/work", 1)];
+    dark_landing.landing_workspace_id = Some(ONE_OFF_LANDING_SENTINEL.into());
+    dark_landing.system_dark_override = Some(true);
     dark_landing.desktop_settings.theme = ThemePreference::Dark;
     let mut rt_landing_dark = Runtime::new(
         dark_landing,
@@ -2052,9 +2038,9 @@ fn canvas_pane_conflict_reload_modal_load_error_and_truncation_guards() {
 
 #[test]
 fn canvas_pane_live_persistence_edit_save_conflict_reload_and_close_roundtrip() {
-    use crate::actions::{ChatAction, NativeAction};
-    use crate::state::CanvasDocumentStatus;
-    use crate::ws::WsRpcError;
+    use cowork_desktop::actions::{ChatAction, NativeAction};
+    use cowork_desktop::state::CanvasDocumentStatus;
+    use cowork_desktop::ws::WsRpcError;
 
     let collect_canvas_badge_texts = |rt: &Runtime<AppState>| -> Vec<String> {
         let mut texts = Vec::new();

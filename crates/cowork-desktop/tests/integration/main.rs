@@ -4,4 +4,6 @@
 //! `--test e2e_roundtrip` and it mutates process-wide environment variables.
 
 mod bridge_profile_continuity;
+mod chat_parity_tests;
+mod preview_tests;
 mod ui_architecture_invariants;

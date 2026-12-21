@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -54,7 +54,7 @@ pub fn runtime_root_dir(homedir: &Path) -> PathBuf {
     homedir.join(".cowork").join("runtime")
 }
 
-/// The `fs4` advisory lock file serializing runtime lifecycle work. It is deliberately not
+/// The `std::fs::File` advisory lock file serializing runtime lifecycle work. It is deliberately not
 /// [`legacy_bootstrap_lock_path`]: earlier installers own that path as a directory barrier.
 pub fn bootstrap_lock_path(homedir: &Path) -> PathBuf {
     runtime_root_dir(homedir).join(".bootstrap-v2.lock")
@@ -231,15 +231,15 @@ fn classify_legacy_barrier(path: &Path) -> Result<LegacyBarrierState> {
             .write(true)
             .open(path)
             .map_err(io_at(path))?;
-        return match <File as fs4::FileExt>::try_lock(&file) {
+        return match file.try_lock() {
             Ok(()) => {
-                let _ = <File as fs4::FileExt>::unlock(&file);
+                let _ = file.unlock();
                 Ok(LegacyBarrierState::StaleLockFile)
             }
-            Err(fs4::TryLockError::WouldBlock) => Ok(LegacyBarrierState::Live(
+            Err(TryLockError::WouldBlock) => Ok(LegacyBarrierState::Live(
                 "a pre-release installer holds the lock file".to_owned(),
             )),
-            Err(fs4::TryLockError::Error(err)) => Err(io_at(path)(err)),
+            Err(TryLockError::Error(err)) => Err(io_at(path)(err)),
         };
     }
     if !ft.is_dir() {
@@ -409,7 +409,7 @@ fn acquire_legacy_barrier(
     }
 }
 
-/// Synchronous single-writer bootstrap lock helper: an `fs4` lock on [`bootstrap_lock_path`],
+/// Synchronous single-writer bootstrap lock helper: an advisory `std::fs::File` lock on [`bootstrap_lock_path`],
 /// then the legacy `.bootstrap.lock` directory barrier (see [`legacy_bootstrap_lock_path`]).
 pub fn with_runtime_bootstrap_lock_sync<T, F>(
     homedir: &Path,
@@ -435,24 +435,24 @@ where
     let lock_path = bootstrap_lock_path(homedir);
     let file = open_lock_file(&lock_path)?;
 
-    match <File as fs4::FileExt>::try_lock(&file) {
+    match file.try_lock() {
         Ok(()) => {}
-        Err(fs4::TryLockError::WouldBlock) => {
+        Err(TryLockError::WouldBlock) => {
             report_wait();
             loop {
                 std::thread::sleep(Duration::from_millis(15));
-                match <File as fs4::FileExt>::try_lock(&file) {
+                match file.try_lock() {
                     Ok(()) => break,
-                    Err(fs4::TryLockError::WouldBlock) => {
+                    Err(TryLockError::WouldBlock) => {
                         if Instant::now() >= deadline {
                             return Err(EnvError::LockTimeout { path: lock_path });
                         }
                     }
-                    Err(fs4::TryLockError::Error(err)) => return Err(EnvError::Io(err)),
+                    Err(TryLockError::Error(err)) => return Err(EnvError::Io(err)),
                 }
             }
         }
-        Err(fs4::TryLockError::Error(err)) => return Err(EnvError::Io(err)),
+        Err(TryLockError::Error(err)) => return Err(EnvError::Io(err)),
     }
 
     let result = match acquire_legacy_barrier(homedir, deadline, &mut report_wait) {
@@ -463,7 +463,7 @@ where
         }
         Err(err) => Err(err),
     };
-    let _ = <File as fs4::FileExt>::unlock(&file);
+    let _ = file.unlock();
     result
 }
 
@@ -501,7 +501,7 @@ impl RuntimeConsumerLease {
         let canonical = canonicalize_sync(runtime_dir);
         let lease_path = consumer_lease_lock_path(&canonical);
         let file = open_lock_file(&lease_path)?;
-        <File as fs4::FileExt>::lock_shared(&file)?;
+        file.lock_shared()?;
         if !canonical.is_dir() {
             return Err(EnvError::Lock(format!(
                 "Cannot lease missing runtime {}",
@@ -521,7 +521,7 @@ impl RuntimeConsumerLease {
 
 impl Drop for RuntimeConsumerLease {
     fn drop(&mut self) {
-        let _ = <File as fs4::FileExt>::unlock(&self.file);
+        let _ = self.file.unlock();
     }
 }
 
@@ -530,10 +530,10 @@ impl Drop for RuntimeConsumerLease {
 fn try_lock_unused_runtime(runtime_dir: &Path) -> Result<Option<File>> {
     let path = consumer_lease_lock_path(&canonicalize_sync(runtime_dir));
     let file = open_lock_file(&path)?;
-    match <File as fs4::FileExt>::try_lock(&file) {
+    match file.try_lock() {
         Ok(()) => Ok(Some(file)),
-        Err(fs4::TryLockError::WouldBlock) => Ok(None),
-        Err(fs4::TryLockError::Error(err)) => Err(err.into()),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err.into()),
     }
 }
 

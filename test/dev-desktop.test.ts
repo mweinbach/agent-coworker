@@ -4,8 +4,10 @@ import path from "node:path";
 
 import {
   classifyChanges,
+  createTrackedFileListCache,
   isDioxusVersionOutput,
   isPatchableDesktopRelPath,
+  listTrackedFiles,
   matchesRequiredDxVersion,
   parseDevArgs,
   pruneWorkspaceCargoToml,
@@ -13,7 +15,9 @@ import {
   rewriteDesktopCargoTomlBinOnly,
   rewriteDesktopLibAsBinEntry,
   selectMode,
+  type TrackedFileListCache,
 } from "../scripts/dev_desktop";
+import { scratchRoots } from "../src/platform/scratchRoots";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 
@@ -162,5 +166,100 @@ describe("scripts/dev_desktop helpers", () => {
     expect(newLines[pubModIdx]).toBe("pub mod actions;");
     expect(rewrittenLib).toContain("#![allow(dead_code, unused_imports)]");
     expect(rewrittenLib).toContain("fn main() {");
+  });
+
+  test("listTrackedFiles caches git output across idle polls and refreshes on index or interval changes", () => {
+    const tmp = fs.mkdtempSync(path.join(scratchRoots()[0] ?? "/tmp", "cowork-dev-list-"));
+    try {
+      fs.mkdirSync(path.join(tmp, ".git"));
+      fs.mkdirSync(path.join(tmp, "src"));
+      fs.writeFileSync(path.join(tmp, "src", "a.rs"), "fn a() {}\n");
+      const indexPath = path.join(tmp, ".git", "index");
+      fs.writeFileSync(indexPath, "idx-v1");
+
+      const calls: string[][] = [];
+      let cachedOut = "100644 deadbeef 0\tsrc/a.rs\0";
+      let othersOut = "";
+      const runGit = (_root: string, args: readonly string[]) => {
+        calls.push([...args]);
+        if (args.includes("--cached")) return cachedOut;
+        return othersOut;
+      };
+
+      const listCache: TrackedFileListCache = createTrackedFileListCache();
+      expect(
+        listTrackedFiles(tmp, ["src"], listCache, {
+          nowMs: 1000,
+          untrackedIntervalMs: 2000,
+          runGit,
+        }),
+      ).toEqual(["src/a.rs"]);
+      expect(calls).toHaveLength(2);
+
+      // Unchanged .git/index and within untracked rescan interval: zero git calls.
+      expect(
+        listTrackedFiles(tmp, ["src"], listCache, {
+          nowMs: 1150,
+          untrackedIntervalMs: 2000,
+          runGit,
+        }),
+      ).toEqual(["src/a.rs"]);
+      expect(calls).toHaveLength(2);
+
+      // Once untracked interval elapses, only `--others` runs.
+      othersOut = "src/new.rs\0";
+      expect(
+        listTrackedFiles(tmp, ["src"], listCache, {
+          nowMs: 3000,
+          untrackedIntervalMs: 2000,
+          runGit,
+        }),
+      ).toEqual(["src/a.rs", "src/new.rs"]);
+      expect(calls).toHaveLength(3);
+      expect(calls[2]).toContain("--others");
+
+      // Changing .git/index immediately refreshes both `--cached` and `--others`.
+      fs.writeFileSync(indexPath, "idx-v2-longer");
+      cachedOut = ["100644 deadbeef 0\tsrc/a.rs", "100644 cafebabe 0\tsrc/new.rs", ""].join("\0");
+      othersOut = "";
+      expect(
+        listTrackedFiles(tmp, ["src"], listCache, {
+          nowMs: 3150,
+          untrackedIntervalMs: 2000,
+          runGit,
+        }),
+      ).toEqual(["src/a.rs", "src/new.rs"]);
+      expect(calls).toHaveLength(5);
+
+      // Non-git fallback caches directory walks until untrackedIntervalMs elapses.
+      const fallbackCache = createTrackedFileListCache();
+      const throwingGit = () => {
+        throw new Error("no git");
+      };
+      expect(
+        listTrackedFiles(tmp, ["src"], fallbackCache, {
+          nowMs: 1000,
+          untrackedIntervalMs: 2000,
+          runGit: throwingGit,
+        }),
+      ).toEqual(["src/a.rs"]);
+      fs.writeFileSync(path.join(tmp, "src", "b.rs"), "fn b() {}\n");
+      expect(
+        listTrackedFiles(tmp, ["src"], fallbackCache, {
+          nowMs: 1500,
+          untrackedIntervalMs: 2000,
+          runGit: throwingGit,
+        }),
+      ).toEqual(["src/a.rs"]);
+      expect(
+        listTrackedFiles(tmp, ["src"], fallbackCache, {
+          nowMs: 3000,
+          untrackedIntervalMs: 2000,
+          runGit: throwingGit,
+        }),
+      ).toEqual(["src/a.rs", "src/b.rs"]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

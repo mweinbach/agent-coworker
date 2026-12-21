@@ -3,8 +3,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::time::Duration;
 
+use cowork_config::sse::SseParser;
 use cowork_inference::ProviderTransportError;
-use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
 use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use serde_json::Value;
@@ -211,7 +211,7 @@ pub async fn send_with_header_timeout(
 }
 
 /// Sends a JSON `POST` request and converts a `2xx` response body into a streaming `BoxedSseStream`
-/// via `eventsource-stream`. Non-`2xx` responses capture HTTP headers (`retry-after`,
+/// via [`SseParser`]. Non-`2xx` responses capture HTTP headers (`retry-after`,
 /// `retry-after-ms`, `x-should-retry`) and extract vendor error messages cleanly.
 ///
 /// `header_timeout` bounds only the wait for response headers (see [`send_with_header_timeout`]);
@@ -295,59 +295,57 @@ pub(crate) async fn read_body_limited(
     Ok(buf)
 }
 
-/// Decodes a byte stream into SSE frames. Bytes go through [`LossyUtf8Decoder`] first:
-/// `eventsource-stream` buffers everything after an invalid UTF-8 byte forever, stalling the
-/// stream, whereas the SSE spec decodes the body with UTF-8 decode (invalid bytes become U+FFFD).
-/// Also strips a single leading UTF-8 BOM (`\u{feff}`) before handing chunks to
-/// `eventsource-stream` (0.2.3 slices `&string[1..]` on a leading BOM and panics).
+/// Decodes a byte stream into SSE frames using [`LossyUtf8Decoder`] (WHATWG UTF-8 decode: invalid
+/// bytes become U+FFFD instead of stalling) and [`SseParser`] (strips at most one leading BOM).
 fn sse_frames<S, B, E>(bytes: S) -> BoxedSseStream
 where
     S: Stream<Item = Result<B, E>> + Send + 'static,
     B: AsRef<[u8]>,
     E: std::fmt::Display + 'static,
 {
-    let decoded = futures_util::stream::unfold(
-        (Box::pin(bytes), LossyUtf8Decoder::default(), false, false),
-        |(mut bytes, mut decoder, mut seen_non_empty, done)| async move {
-            if done {
-                return None;
-            }
-            match bytes.next().await {
-                Some(Ok(chunk)) => {
-                    let mut text = decoder.decode(chunk.as_ref());
-                    if !seen_non_empty && !text.is_empty() {
-                        seen_non_empty = true;
-                        if let Some(stripped) = text.strip_prefix('\u{feff}') {
-                            // `eventsource-stream 0.2.3` panics with `&string[1..]` if the first
-                            // non-empty string it sees starts with a 3-byte UTF-8 BOM. Emit a
-                            // harmless leading empty line after stripping the single spec-allowed
-                            // BOM so the parser transitions to `Started` even if another BOM
-                            // immediately follows (which the spec keeps as field-name text).
-                            let mut safe = String::with_capacity(stripped.len() + 1);
-                            safe.push('\n');
-                            safe.push_str(stripped);
-                            text = safe;
-                        }
-                    }
-                    Some((Ok(text), (bytes, decoder, seen_non_empty, false)))
+    Box::pin(futures_util::stream::unfold(
+        (
+            Box::pin(bytes),
+            LossyUtf8Decoder::default(),
+            SseParser::new(),
+            false,
+        ),
+        |(mut bytes, mut decoder, mut parser, mut done)| async move {
+            loop {
+                if let Some(ev) = parser.pop_event() {
+                    return Some((
+                        Ok(SseFrame {
+                            event: ev.event,
+                            data: ev.data,
+                        }),
+                        (bytes, decoder, parser, done),
+                    ));
                 }
-                Some(Err(err)) => Some((Err(err), (bytes, decoder, seen_non_empty, false))),
-                None => {
-                    let tail = decoder.finish();
-                    Some((Ok(tail), (bytes, decoder, seen_non_empty, true)))
+                if done {
+                    return None;
+                }
+                match bytes.next().await {
+                    Some(Ok(chunk)) => {
+                        let text = decoder.decode(chunk.as_ref());
+                        parser.push(&text);
+                    }
+                    Some(Err(err)) => {
+                        return Some((
+                            Err(ProviderTransportError::network(format!(
+                                "SSE stream decode error: {err}"
+                            ))),
+                            (bytes, decoder, parser, done),
+                        ));
+                    }
+                    None => {
+                        let tail = decoder.finish();
+                        done = true;
+                        parser.push(&tail);
+                    }
                 }
             }
         },
-    );
-    Box::pin(decoded.eventsource().map(|item| match item {
-        Ok(ev) => Ok(SseFrame {
-            event: ev.event,
-            data: ev.data,
-        }),
-        Err(err) => Err(ProviderTransportError::network(format!(
-            "SSE stream decode error: {err}"
-        ))),
-    }))
+    ))
 }
 
 /// Streaming WHATWG "UTF-8 decode": each maximal invalid subsequence becomes one U+FFFD, and only a

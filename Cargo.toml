@@ -95,9 +95,8 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.read-fonts]
 opt-level = 2
-# JavaScript visualizations rasterize a new SVG for each interactive frame.
-[profile.dev.package.cowork-visualization]
-opt-level = 2
+# Keep SVG/PNG rasterizers at opt-level 2; the `cowork-visualization` wrapper crate and
+# background-cached `katex-rs` stay at opt-level 0.
 [profile.dev.package.usvg]
 opt-level = 2
 [profile.dev.package.resvg]
@@ -111,8 +110,6 @@ opt-level = 2
 [profile.dev.package.fdeflate]
 opt-level = 2
 [profile.dev.package.katex-native]
-opt-level = 2
-[profile.dev.package.katex-rs]
 opt-level = 2
 # OCR inference (PP-OCR via reader-ocr) is too slow unoptimized.
 [profile.dev.package.rten]
@@ -166,7 +163,6 @@ clap = { version = "4", features = ["derive"] }
 dashmap = "6"
 data-encoding = "2"
 dirs = "7"
-eventsource-stream = "0.2"
 futures-util = "0.3"
 hex = "0.4"
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
@@ -175,7 +171,7 @@ parking_lot = "0.13"
 percent-encoding = "2"
 rand = "0.10"
 # Use aws-lc-rs (matching rustls/reqwest) instead of default `ring` to avoid building a second C/ASM crypto stack.
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 rustls = "0.23"
@@ -215,13 +211,11 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Input",
   "Win32_UI_Input_KeyboardAndMouse",
 ] }
-x509-parser = "0.18"
 
 # Storage, locks, runtime crypto & archives
 blake3 = "1"
 ed25519-dalek = "3"
 flate2 = "1"
-fs4 = "1"
 # ICU root collation: `localeCompare` parity for persisted task-review fingerprints.
 icu_collator = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 rayon = "1"
@@ -253,7 +247,8 @@ notify = "9"
 # Aligned with psychoscript 0.4.0 (matching reader-js; `oxc_*` 0.159) to avoid compiling all 14 oxc crates twice.
 oxc_allocator = "0.159"
 oxc_ast = "0.159"
-oxc_codegen = "0.159"
+# Omit unused default `sourcemap` feature to avoid building `oxc_sourcemap` (`cdylib`).
+oxc_codegen = { version = "0.159", default-features = false }
 oxc_parser = "0.159"
 oxc_semantic = "0.159"
 oxc_span = "0.159"
@@ -265,8 +260,8 @@ calamine = "0.39"
 # `preserve-order` is kept so `serde_json::Map` ordering stays unchanged workspace-wide.
 psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "48b57eb7aa1439944832d96c3f12b411bf782526", default-features = false, features = ["preserve-order"] }
 rquickjs = { version = "0.15", features = ["futures", "loader"] }
-scraper = { version = "0.29", default-features = false, features = ["errors"] }
-similar = "3"
+# Aligned with `reader-core`'s `similar 2.7.0` to avoid compiling two major versions.
+similar = "2"
 walkdir = "2"
 
 # Leave Rune's unused media/audio decoders, speech, and Linux `hunspell` off.

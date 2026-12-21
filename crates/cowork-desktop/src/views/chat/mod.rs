@@ -24,8 +24,6 @@ pub mod landing;
 pub mod markdown;
 mod math;
 pub mod model;
-#[cfg(test)]
-mod parity_tests;
 mod row_version;
 pub mod sources_drawer;
 pub mod state;

@@ -58,9 +58,9 @@ pub fn classify_file_preview_kind(file_path: &Path) -> FilePreviewKind {
         ".pdf" => FilePreviewKind::Pdf,
         ".md" | ".mdx" | ".markdown" => FilePreviewKind::Markdown,
         ".docx" => FilePreviewKind::Docx,
-        ".doc" | ".odt" | ".rtf" | ".xls" | ".xlsb" | ".ods" => FilePreviewKind::Unsupported,
+        ".doc" | ".odt" | ".rtf" => FilePreviewKind::Unsupported,
         ".csv" => FilePreviewKind::Csv,
-        ".xlsx" | ".xlsm" => FilePreviewKind::Xlsx,
+        ".xlsx" | ".xlsm" | ".xlam" | ".xlsb" | ".xls" | ".xla" | ".ods" => FilePreviewKind::Xlsx,
         ".pptx" | ".ppt" | ".odp" => FilePreviewKind::Pptx,
         ".png" | ".jpg" | ".jpeg" | ".webp" | ".gif" | ".bmp" | ".ico" | ".avif" | ".svg" => {
             FilePreviewKind::Image
@@ -271,9 +271,6 @@ pub fn load_file_preview_state(
         ) {
             Ok(mut spreadsheet) => {
                 spreadsheet.file_version = Some(serde_json::to_value(&read.version)?);
-                let truncated = read.truncated
-                    || spreadsheet.sheets_truncated
-                    || spreadsheet.sheets.iter().any(|s| s.is_truncated());
                 Ok(FilePreviewState {
                     workspace_id: workspace_id.to_string(),
                     path: path_str,
@@ -281,7 +278,8 @@ pub fn load_file_preview_state(
                     content: raw_text,
                     is_binary: kind == FilePreviewKind::Xlsx,
                     is_markdown: false,
-                    truncated,
+                    // Limits on what is shown are part of the sheet data.
+                    truncated: read.truncated,
                     error: None,
                     spreadsheet: Some(spreadsheet),
                     image: None,
@@ -658,6 +656,30 @@ mod tests {
         assert_eq!(sp.format, "CSV");
         assert_eq!(sp.sheets.len(), 1);
         assert_eq!(sp.sheets[0].rows[1], vec!["Compute", "120.50"]);
+    }
+
+    #[test]
+    fn older_workbooks_open_as_sheets_and_long_ones_are_not_cut_off_files() {
+        let tmp = tempdir().unwrap();
+        let root = vec![tmp.path().to_path_buf()];
+        let book = include_bytes!("../../tests/fixtures/spreadsheets/workbook.xls");
+        let path = tmp.path().join("Budget.XLS");
+        fs::write(&path, book).unwrap();
+
+        let preview =
+            load_file_preview_state(&root, "ws-1", &path, DEFAULT_PREVIEW_MAX_BYTES).unwrap();
+        assert!(preview.is_binary && preview.error.is_none());
+        assert!(!preview.truncated);
+        let sheets = &preview.spreadsheet.as_ref().unwrap().sheets;
+        assert!(!sheets[0].is_truncated() && sheets[2].is_truncated());
+
+        for name in ["a.xlsb", "a.ods", "a.xla", "a.xlam", "a.xlsm"] {
+            assert_eq!(
+                classify_file_preview_kind(Path::new(name)),
+                FilePreviewKind::Xlsx,
+                "{name}"
+            );
+        }
     }
 
     #[test]

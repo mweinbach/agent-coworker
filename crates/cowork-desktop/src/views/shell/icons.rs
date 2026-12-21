@@ -338,9 +338,8 @@ pub fn file_type_icon(path: &str) -> (&'static Icon, FileIconTone) {
         "svg" | "ai" | "eps" | "fig" => (&FILE_SVG, FileIconTone::Accent),
         "pdf" => (&FILE_PDF, FileIconTone::Danger),
         "doc" | "docx" | "rtf" | "odt" | "pages" => (&FILE_DOC, FileIconTone::Info),
-        "xls" | "xlsx" | "xlsm" | "csv" | "tsv" | "ods" | "numbers" | "parquet" => {
-            (&FILE_SPREADSHEET, FileIconTone::Success)
-        }
+        "xls" | "xla" | "xlsx" | "xlsm" | "xlam" | "xlsb" | "csv" | "tsv" | "ods" | "numbers"
+        | "parquet" => (&FILE_SPREADSHEET, FileIconTone::Success),
         "ppt" | "pptx" | "key" | "odp" => (&FILE_PRESENTATION, FileIconTone::Warning),
         "md" | "markdown" | "mdx" => (&FILE_MARKDOWN, FileIconTone::Info),
         "txt" | "log" => (&FILE_TEXT, FileIconTone::Muted),

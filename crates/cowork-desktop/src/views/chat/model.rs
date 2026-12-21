@@ -2728,7 +2728,11 @@ pub(super) fn attachment_display_info_meta(
         (AttachmentCategory::Image, "Image attachment")
     } else if matches!(ext.as_str(), "csv") {
         (AttachmentCategory::Spreadsheet, "CSV spreadsheet")
-    } else if matches!(ext.as_str(), "xlsx" | "xls" | "ods") || lower_mime.contains("spreadsheet") {
+    } else if matches!(
+        ext.as_str(),
+        "xlsx" | "xlsm" | "xlam" | "xlsb" | "xls" | "xla" | "ods"
+    ) || lower_mime.contains("spreadsheet")
+    {
         (AttachmentCategory::Spreadsheet, "Spreadsheet")
     } else if ext == "pdf" || lower_mime == "application/pdf" {
         (AttachmentCategory::Pdf, "PDF document")

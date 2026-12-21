@@ -27,5 +27,7 @@
 *.dmg binary
 *.wasm binary
 *.pdf binary
+*.xls binary
+*.ods binary
 *.db binary
 *.sqlite binary

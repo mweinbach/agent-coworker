@@ -589,6 +589,21 @@ pub(super) fn toolbar(
                     .label(format!("Selection {}", e.address)),
             )
             .child(
+                // The grid clips long values, and these workbooks have no field to read them in.
+                text(if e.anchor == e.end {
+                    e.original.clone()
+                } else {
+                    String::new()
+                })
+                .key("spreadsheet-value")
+                .font(t.body)
+                .color(t.text_base)
+                .truncate()
+                .help(e.original.clone())
+                .grow(1.)
+                .min_w(0.),
+            )
+            .child(
                 secondary_button("Copy")
                     .control_size(ControlSize::Small)
                     .on_press(copy_selection)
@@ -1048,6 +1063,11 @@ mod tests {
         let mut rt = runtime(state, 620.);
         click(&mut rt, "Ada");
         assert!(!editor(&rt).editable());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("spreadsheet-value"))
+        );
         key(&mut rt, Key::Right, true);
         assert_eq!(editor(&rt).address, "A2:B2");
         assert_eq!(

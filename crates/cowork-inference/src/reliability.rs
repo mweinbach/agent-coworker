@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use rand::RngExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -697,7 +696,9 @@ where
                             )));
                         }
                     };
-                let rand_unit: f64 = rand::rng().random_range(0.0..1.0);
+                let mut buf = [0u8; 8];
+                getrandom::fill(&mut buf).expect("OS CSPRNG unavailable");
+                let rand_unit: f64 = (u64::from_le_bytes(buf) >> 11) as f64 / (1u64 << 53) as f64;
                 let sleep_ms = compute_backoff_delay_ms(
                     attempt_no,
                     retry_after,

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+use cowork_config::sync::Mutex;
 use cowork_config::{
     AgentConfig, ProviderName, SandboxMode as ConfigSandboxMode, ToolCallingConfig,
     ToolCallingStrategy, canonicalize_sync, get_ai_coworker_paths, read_connection_store,
@@ -48,7 +49,6 @@ use cowork_tools::{
     ApprovalHandler, ToolExecutionContext, create_builtin_tools, discover_skills,
     discover_skills_for_config,
 };
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -56,7 +56,7 @@ use uuid::Uuid;
 use crate::memory_and_fork_routes::{
     ServerThreadControlBridge, advance_memory_cursor, memory_generation_model_ref,
 };
-use crate::registry::{LiveSession, ServerRuntimeState, ThreadEmitGate};
+use crate::registry::{LiveSession, ServerRuntimeState, ThreadEmitGate, map_remove_if};
 
 const DEFAULT_MAX_TURN_STEPS: usize = 100;
 const USER_MESSAGE_ACCEPTED_EVENT: &str = "internal/userMessageAccepted";
@@ -330,7 +330,8 @@ impl ServerHarnessEventSink {
             // (lock order: `emit_gate` -> `live_session`, matching `resume_thread`) so a client
             // reacting immediately to `turn/completed` never hits a stale busy error, while no
             // concurrent mutator/evictor could see `busy == false` before DB persistence.
-            runtime.active_turns.remove(&self.thread_id);
+            let removed_turn = runtime.active_turns.write().remove(&self.thread_id);
+            drop(removed_turn);
             {
                 let mut live = live_session.lock();
                 live.busy = false;
@@ -408,11 +409,17 @@ impl HarnessEventSink for ServerHarnessEventSink {
         let Some(runtime) = self.runtime.upgrade() else {
             return;
         };
-        if method == "serverRequest/resolved"
-            && let Some((has_approval, has_ask)) = runtime
+        let pending_flags = if method == "serverRequest/resolved" {
+            let im = runtime
                 .interaction_managers
+                .read()
                 .get(&self.thread_id)
-                .map(|im| im.pending_flags())
+                .cloned();
+            im.map(|im| im.pending_flags())
+        } else {
+            None
+        };
+        if let Some((has_approval, has_ask)) = pending_flags
             && let Some(live_session) = self.live_session.upgrade()
         {
             let mut live = live_session.lock();
@@ -731,11 +738,11 @@ impl TurnReservation {
     }
 
     fn release_setup_interrupt(&self) -> bool {
-        self.runtime
-            .turn_setup_interrupts
-            .remove_if(&self.thread_id, |_, flag| {
-                Arc::ptr_eq(flag, &self.setup_interrupt)
-            });
+        drop(map_remove_if(
+            &self.runtime.turn_setup_interrupts,
+            &self.thread_id,
+            |_, flag| Arc::ptr_eq(flag, &self.setup_interrupt),
+        ));
         self.setup_interrupt
             .load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -1468,8 +1475,9 @@ impl ServerRuntimeState {
         &self,
         thread_id: &str,
     ) -> Arc<TurnIdempotencyLedger> {
-        if let Some(existing) = self.idempotency_ledgers.get(thread_id) {
-            return Arc::clone(existing.value());
+        let existing = self.idempotency_ledgers.read().get(thread_id).cloned();
+        if let Some(existing) = existing {
+            return existing;
         }
         let ledger = Arc::new(TurnIdempotencyLedger::new());
         match self
@@ -1489,9 +1497,9 @@ impl ServerRuntimeState {
         }
         Arc::clone(
             self.idempotency_ledgers
+                .write()
                 .entry(thread_id.to_owned())
-                .or_insert(ledger)
-                .value(),
+                .or_insert(ledger),
         )
     }
 
@@ -1520,38 +1528,71 @@ impl ServerRuntimeState {
     /// server-request receipts survive the turn boundary (bounded by count and age per thread).
     fn retire_interaction_manager(&self, thread_id: &str, manager: Arc<InteractionManager>) {
         let now = std::time::Instant::now();
-        let mut retired = self
-            .retired_interaction_managers
-            .entry(thread_id.to_owned())
-            .or_default();
-        retired.retain(|(at, _)| now.duration_since(*at) <= RETIRED_INTERACTION_MANAGER_TTL);
-        while retired.len() >= MAX_RETIRED_INTERACTION_MANAGERS_PER_THREAD {
-            retired.pop_front();
+        let mut evicted = Vec::new();
+        {
+            let mut map = self.retired_interaction_managers.write();
+            let retired = map.entry(thread_id.to_owned()).or_default();
+            let mut i = 0;
+            while i < retired.len() {
+                if now.duration_since(retired[i].0) > RETIRED_INTERACTION_MANAGER_TTL {
+                    if let Some((_, old)) = retired.remove(i) {
+                        evicted.push(old);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            while retired.len() >= MAX_RETIRED_INTERACTION_MANAGERS_PER_THREAD {
+                if let Some((_, old)) = retired.pop_front() {
+                    evicted.push(old);
+                }
+            }
+            retired.push_back((now, manager));
         }
-        retired.push_back((now, manager));
+        drop(evicted);
     }
 
     fn retired_interaction_owner(&self, request_id: &str) -> Option<Arc<InteractionManager>> {
         let now = std::time::Instant::now();
-        self.retired_interaction_managers.iter().find_map(|entry| {
-            entry
-                .value()
-                .iter()
-                .rev()
-                .filter(|(at, _)| now.duration_since(*at) <= RETIRED_INTERACTION_MANAGER_TTL)
-                .find(|(_, mgr)| mgr.owns_request_id(request_id))
-                .map(|(_, mgr)| Arc::clone(mgr))
-        })
+        let candidates: Vec<Arc<InteractionManager>> = self
+            .retired_interaction_managers
+            .read()
+            .values()
+            .flat_map(|retired| {
+                retired
+                    .iter()
+                    .rev()
+                    .filter(|(at, _)| now.duration_since(*at) <= RETIRED_INTERACTION_MANAGER_TTL)
+                    .map(|(_, mgr)| Arc::clone(mgr))
+            })
+            .collect();
+        candidates
+            .into_iter()
+            .find(|mgr| mgr.owns_request_id(request_id))
     }
 
     /// Drops retired interaction managers past [`RETIRED_INTERACTION_MANAGER_TTL`], removing
     /// empty per-thread buckets so idle threads do not retain expired entries indefinitely.
     pub(crate) fn prune_retired_interaction_managers(&self) {
         let now = std::time::Instant::now();
-        self.retired_interaction_managers.retain(|_, retired| {
-            retired.retain(|(at, _)| now.duration_since(*at) <= RETIRED_INTERACTION_MANAGER_TTL);
-            !retired.is_empty()
-        });
+        let mut evicted = Vec::new();
+        {
+            let mut map = self.retired_interaction_managers.write();
+            map.retain(|_, retired| {
+                let mut i = 0;
+                while i < retired.len() {
+                    if now.duration_since(retired[i].0) > RETIRED_INTERACTION_MANAGER_TTL {
+                        if let Some((_, old)) = retired.remove(i) {
+                            evicted.push(old);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                !retired.is_empty()
+            });
+        }
+        drop(evicted);
     }
 
     fn new_thread_event_sink(
@@ -1586,10 +1627,9 @@ impl ServerRuntimeState {
         yolo: bool,
         require_file_change_approval: bool,
     ) -> Option<Arc<InteractionManager>> {
-        if let Some(existing) = self.interaction_managers.get(thread_id) {
-            let im = Arc::clone(existing.value());
-            drop(existing);
-            if !self.active_turns.contains_key(thread_id)
+        let existing = self.interaction_managers.read().get(thread_id).cloned();
+        if let Some(im) = existing {
+            if !self.active_turns.read().contains_key(thread_id)
                 && !im.matches_approval_policy(yolo, require_file_change_approval)
             {
                 im.set_approval_policy(yolo, require_file_change_approval);
@@ -1607,11 +1647,11 @@ impl ServerRuntimeState {
         );
         let im = Arc::clone(
             self.interaction_managers
+                .write()
                 .entry(thread_id.to_owned())
-                .or_insert(created)
-                .value(),
+                .or_insert(created),
         );
-        if !self.active_turns.contains_key(thread_id)
+        if !self.active_turns.read().contains_key(thread_id)
             && !im.matches_approval_policy(yolo, require_file_change_approval)
         {
             im.set_approval_policy(yolo, require_file_change_approval);
@@ -1631,9 +1671,11 @@ impl ServerRuntimeState {
 
         let mut owner: Option<Arc<InteractionManager>> = None;
         let mut is_active_owner = false;
-        for entry in self.interaction_managers.iter() {
-            if entry.value().owns_request_id(&req_id_str) {
-                owner = Some(Arc::clone(entry.value()));
+        let active_managers: Vec<Arc<InteractionManager>> =
+            self.interaction_managers.read().values().cloned().collect();
+        for mgr in active_managers {
+            if mgr.owns_request_id(&req_id_str) {
+                owner = Some(mgr);
                 is_active_owner = true;
                 break;
             }
@@ -1688,8 +1730,9 @@ impl ServerRuntimeState {
                 let still_active_owner = is_active_owner
                     && self
                         .interaction_managers
+                        .read()
                         .get(&thread_id)
-                        .is_some_and(|cur| Arc::ptr_eq(cur.value(), &mgr));
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &mgr));
                 if still_active_owner {
                     let (has_approval, has_ask) = mgr.pending_flags();
                     if let Some(live_arc) = self.get_live_thread(&thread_id) {
@@ -1885,7 +1928,7 @@ impl ServerRuntimeState {
                 let reserved = {
                     let _admission = self.turn_admission_guard(&params.thread_id)?;
                     let mut live = live_arc.lock();
-                    if live.busy || self.active_turns.contains_key(&params.thread_id) {
+                    if live.busy || self.active_turns.read().contains_key(&params.thread_id) {
                         return Err(JsonRpcLiteError::new(
                             error_codes::INVALID_REQUEST,
                             "A turn is already in progress on this thread.",
@@ -1897,7 +1940,7 @@ impl ServerRuntimeState {
                     live.idle_since.take()
                 };
                 // Verify `live_arc` is still the live Arc registered in `self.sessions` AFTER
-                // dropping `live_arc.lock()` (preserving DashMap-shard -> live lock order) so an
+                // dropping `live_arc.lock()` (preserving `sessions` -> `live` lock order) so an
                 // idle eviction racing our reservation cannot allow two turns on the same thread
                 // (`SRV-15`).
                 if !self
@@ -1931,8 +1974,11 @@ impl ServerRuntimeState {
                 }
 
                 // Published only after confirming `live_arc` is the active live session.
-                self.turn_setup_interrupts
+                let prev_interrupt = self
+                    .turn_setup_interrupts
+                    .write()
                     .insert(params.thread_id.clone(), Arc::clone(&setup_interrupt));
+                drop(prev_interrupt);
                 let mut live = live_arc.lock();
                 // The parent's `AgentControl` may have run a follow-up on this child since this
                 // cache last saw its row; start from the stored transcript then.
@@ -2572,28 +2618,33 @@ impl ServerRuntimeState {
                     "replayed": true,
                 }));
             }
-            match self.active_turns.entry(params.thread_id.clone()) {
-                dashmap::mapref::entry::Entry::Occupied(_) => {
-                    materialized.rollback();
-                    return Err(JsonRpcLiteError::new(
-                        error_codes::INVALID_REQUEST,
-                        "A turn is already in progress on this thread.",
-                    ));
-                }
-                dashmap::mapref::entry::Entry::Vacant(slot) => {
-                    if let Some(previous) = self
-                        .interaction_managers
-                        .insert(params.thread_id.clone(), Arc::clone(&interactions))
-                    {
-                        self.retire_interaction_manager(&params.thread_id, previous);
+            {
+                let mut active_turns = self.active_turns.write();
+                match active_turns.entry(params.thread_id.clone()) {
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        drop(active_turns);
+                        materialized.rollback();
+                        return Err(JsonRpcLiteError::new(
+                            error_codes::INVALID_REQUEST,
+                            "A turn is already in progress on this thread.",
+                        ));
                     }
-                    slot.insert(ActiveTurnControl {
-                        turn_id: turn_id.clone(),
-                        cancel: cancel_handle,
-                        steer: Arc::clone(&steer),
-                        interactions: Arc::clone(&interactions),
-                        mention_context,
-                    });
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let previous = self
+                            .interaction_managers
+                            .write()
+                            .insert(params.thread_id.clone(), Arc::clone(&interactions));
+                        if let Some(previous) = previous {
+                            self.retire_interaction_manager(&params.thread_id, previous);
+                        }
+                        slot.insert(ActiveTurnControl {
+                            turn_id: turn_id.clone(),
+                            cancel: cancel_handle,
+                            steer: Arc::clone(&steer),
+                            interactions: Arc::clone(&interactions),
+                            mention_context,
+                        });
+                    }
                 }
             }
             params
@@ -3651,45 +3702,47 @@ impl ServerRuntimeState {
             ));
         }
 
-        let Some(ctrl) = self.active_turns.get(&params.thread_id) else {
-            return Err(JsonRpcLiteError::new(
-                error_codes::INVALID_REQUEST,
-                format!("No active turn to steer on thread {}", params.thread_id),
-            ));
+        let (steer, mention_context) = {
+            let active_turns = self.active_turns.read();
+            let Some(ctrl) = active_turns.get(&params.thread_id) else {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_REQUEST,
+                    format!("No active turn to steer on thread {}", params.thread_id),
+                ));
+            };
+            if let Some(expected_turn) = params.turn_id.as_deref().filter(|s| !s.trim().is_empty())
+                && ctrl.turn_id != expected_turn
+            {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_REQUEST,
+                    format!(
+                        "Active turn {} does not match requested turnId {}",
+                        ctrl.turn_id, expected_turn
+                    ),
+                ));
+            }
+            // A subagent turn run by its parent's `AgentControl` executor emits nothing to thread
+            // subscribers and has no live session here, so an external steer would be applied
+            // silently (text) or fail on the missing session (attachments). Only turns this server
+            // runs for the thread (whose interaction manager is the registered one) take steers.
+            let server_run_turn = self
+                .interaction_managers
+                .read()
+                .get(&params.thread_id)
+                .is_some_and(|im| Arc::ptr_eq(im, &ctrl.interactions));
+            if !server_run_turn {
+                return Err(JsonRpcLiteError::new(
+                    error_codes::INVALID_REQUEST,
+                    format!(
+                        "Thread {} is running a subagent turn driven by its parent agent; turn/steer is not supported for it. Send input through the parent agent instead.",
+                        params.thread_id
+                    ),
+                ));
+            }
+            // Release the `active_turns` read guard before resolving/enqueueing the steer,
+            // locking `sessions -> live`, or running attachment I/O to preserve lock order.
+            (Arc::clone(&ctrl.steer), Arc::clone(&ctrl.mention_context))
         };
-        if let Some(expected_turn) = params.turn_id.as_deref().filter(|s| !s.trim().is_empty())
-            && ctrl.turn_id != expected_turn
-        {
-            return Err(JsonRpcLiteError::new(
-                error_codes::INVALID_REQUEST,
-                format!(
-                    "Active turn {} does not match requested turnId {}",
-                    ctrl.turn_id, expected_turn
-                ),
-            ));
-        }
-        // A subagent turn run by its parent's `AgentControl` executor emits nothing to thread
-        // subscribers and has no live session here, so an external steer would be applied
-        // silently (text) or fail on the missing session (attachments). Only turns this server
-        // runs for the thread (whose interaction manager is the registered one) take steers.
-        let server_run_turn = self
-            .interaction_managers
-            .get(&params.thread_id)
-            .is_some_and(|im| Arc::ptr_eq(im.value(), &ctrl.interactions));
-        if !server_run_turn {
-            return Err(JsonRpcLiteError::new(
-                error_codes::INVALID_REQUEST,
-                format!(
-                    "Thread {} is running a subagent turn driven by its parent agent; turn/steer is not supported for it. Send input through the parent agent instead.",
-                    params.thread_id
-                ),
-            ));
-        }
-        // Release the `active_turns` shard read guard before resolving/enqueueing the steer,
-        // locking `sessions -> live`, or running attachment I/O to preserve lock order.
-        let steer = Arc::clone(&ctrl.steer);
-        let mention_context = Arc::clone(&ctrl.mention_context);
-        drop(ctrl);
 
         // Legacy `resolveSteerReferences`: explicit references (then `@` mentions) fold the
         // referenced skills' bodies into the model-facing steer message ahead of its content.
@@ -3810,6 +3863,7 @@ impl ServerRuntimeState {
     /// removing and reading this flag, so one phase always receives the interrupt.
     pub(crate) fn interrupt_turn_setup(&self, thread_id: &str) -> bool {
         self.turn_setup_interrupts
+            .read()
             .get(thread_id)
             .map(|flag| flag.store(true, std::sync::atomic::Ordering::SeqCst))
             .is_some()
@@ -3822,17 +3876,21 @@ impl ServerRuntimeState {
         let mut interrupted_children = 0usize;
         // Only an explicit `includeSubagents: true` cancels child agents (legacy
         // `TurnExecutionManager.cancel` parity; omitted means the thread's own turn only).
-        if params.include_subagents == Some(true)
-            && let Some(agent_ctrl) = self.agent_controls.get(&params.thread_id)
-        {
+        let agent_ctrl = (params.include_subagents == Some(true))
+            .then(|| self.agent_controls.read().get(&params.thread_id).cloned())
+            .flatten();
+        if let Some(agent_ctrl) = agent_ctrl {
             interrupted_children = agent_ctrl.interrupt_running_children();
         }
         let interrupted_in_setup = self.interrupt_turn_setup(&params.thread_id);
-        if let Some(ctrl) = self.active_turns.get(&params.thread_id) {
-            let cancel = ctrl.cancel.clone();
-            let steer = Arc::clone(&ctrl.steer);
-            let interactions = Arc::clone(&ctrl.interactions);
-            drop(ctrl);
+        let active = self.active_turns.read().get(&params.thread_id).map(|ctrl| {
+            (
+                ctrl.cancel.clone(),
+                Arc::clone(&ctrl.steer),
+                Arc::clone(&ctrl.interactions),
+            )
+        });
+        if let Some((cancel, steer, interactions)) = active {
             cancel.interrupt("Turn interrupted by user");
             steer.interrupt_codex_if_bound();
             interactions.cancel_all_pending("Turn interrupted by user");
@@ -4241,7 +4299,7 @@ mod tests {
         use cowork_tools::ApprovalHandler;
 
         struct CapturingSink {
-            requests: parking_lot::Mutex<Vec<String>>,
+            requests: cowork_config::sync::Mutex<Vec<String>>,
         }
         impl HarnessEventSink for CapturingSink {
             fn send_notification(&self, _method: &str, _params: Value) {}
@@ -4295,11 +4353,12 @@ mod tests {
         let live_arc = runtime.subscribe("conn-1", &tid).unwrap();
 
         let sink1 = Arc::new(CapturingSink {
-            requests: parking_lot::Mutex::new(Vec::new()),
+            requests: cowork_config::sync::Mutex::new(Vec::new()),
         });
         let im1 = Arc::new(InteractionManager::new(&tid, sink1.clone()));
         runtime
             .interaction_managers
+            .write()
             .insert(tid.clone(), Arc::clone(&im1));
         let im1_ask = Arc::clone(&im1);
         let ask_task = tokio::spawn(async move { im1_ask.ask_user("Need input?", None).await });
@@ -4331,11 +4390,12 @@ mod tests {
 
         // Retire im1 and install Turn 2 im2 with an active pending approval (XCORE-05).
         let sink2 = Arc::new(CapturingSink {
-            requests: parking_lot::Mutex::new(Vec::new()),
+            requests: cowork_config::sync::Mutex::new(Vec::new()),
         });
         let im2 = Arc::new(InteractionManager::new(&tid, sink2));
         let prev = runtime
             .interaction_managers
+            .write()
             .insert(tid.clone(), Arc::clone(&im2))
             .unwrap();
         runtime.retire_interaction_manager(&tid, prev);
@@ -4356,7 +4416,7 @@ mod tests {
         use std::task::{Context, Poll, Waker};
         use std::time::Duration;
 
-        let prompts: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+        let prompts: Arc<cowork_config::sync::Mutex<Vec<String>>> = Arc::default();
         let prompts_route = Arc::clone(&prompts);
         let app = axum::Router::new().route(
             "/v1/chat/completions",
@@ -4458,7 +4518,7 @@ mod tests {
                 if let Poll::Ready(done) = request.as_mut().poll(&mut cx) {
                     panic!("turn/start finished before it could be dropped: {done:?}");
                 }
-                if runtime.active_turns.contains_key(&tid) {
+                if runtime.active_turns.read().contains_key(&tid) {
                     break;
                 }
                 assert!(
@@ -4470,7 +4530,7 @@ mod tests {
         }
 
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while runtime.active_turns.contains_key(&tid) || live.lock().busy {
+        while runtime.active_turns.read().contains_key(&tid) || live.lock().busy {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the accepted turn never settled after its request was dropped"
@@ -4545,7 +4605,7 @@ mod tests {
             .ensure_thread_interaction_manager(&tid, true, false)
             .expect("registers interaction manager for existing thread");
         assert!(im1.matches_approval_policy(true, false));
-        assert!(runtime.interaction_managers.contains_key(&tid));
+        assert!(runtime.interaction_managers.read().contains_key(&tid));
 
         let im2 = runtime
             .ensure_thread_interaction_manager(&tid, false, true)

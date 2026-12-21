@@ -107,7 +107,10 @@ pub fn migrate_stored_message(
 
 fn synthesize_id(raw: &Value, index: usize) -> String {
     let digest = Sha256::digest(raw.to_string().as_bytes());
-    format!("legacy-{index}-{}", &hex::encode(digest)[..16])
+    format!(
+        "legacy-{index}-{}",
+        &data_encoding::HEXLOWER.encode(&digest)[..16]
+    )
 }
 
 fn message_created_at(obj: &Map<String, Value>) -> Option<String> {

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::Utc;
 use cowork_config::models::{OPENAI_REASONING_EFFORT_VALUES, is_openai_reasoning_effort};
+use cowork_config::sync::Mutex;
 use cowork_config::{
     CachedModelDiscoveryModel, CachedModelReasoning, cowork_home, env_map_from_process,
 };
@@ -22,7 +23,6 @@ use cowork_inference::{
     compute_continuation_fingerprint, filter_persisted_assistant_history,
     validate_continuation_state,
 };
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};

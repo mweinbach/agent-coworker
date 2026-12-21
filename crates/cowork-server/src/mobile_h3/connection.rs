@@ -5,13 +5,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::Bytes;
+use axum::body::Bytes;
+use cowork_config::sync::{Mutex, RwLock};
 use cowork_protocol::{
     JsonRpcLiteClientMessage, JsonRpcLiteId, JsonRpcLiteOutbound, WEBSOCKET_SUBPROTOCOL,
 };
-use dashmap::DashMap;
 use futures_util::Stream;
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -19,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::jsonrpc::{ConnectionRpcState, dispatch_client_message};
-use crate::registry::{ConnectionAccessFlags, ServerRuntimeState};
+use crate::registry::{ConnectionAccessFlags, ServerRuntimeState, map_remove_if};
 use crate::workspace_file_monitor::WORKSPACE_FILE_CHANGED_METHOD;
 
 pub const HTTP_RPC_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -282,7 +281,7 @@ fn is_workspace_file_changed_frame(frame: &str) -> bool {
 pub struct H3DeviceConnections {
     runtime: Arc<ServerRuntimeState>,
     keepalive_interval: Duration,
-    connections: DashMap<String, Arc<H3DeviceConnection>>,
+    connections: RwLock<HashMap<String, Arc<H3DeviceConnection>>>,
     /// The SSE stream that currently owns each device's connection. Every owner change and the
     /// owner-conditional teardown in [`Self::release_sse_stream`] run under this lock, so a stale
     /// stream can never read "still owner" and then tear down a replacement installed meanwhile.
@@ -295,7 +294,7 @@ impl H3DeviceConnections {
         Arc::new(Self {
             runtime,
             keepalive_interval,
-            connections: DashMap::new(),
+            connections: RwLock::new(HashMap::new()),
             stream_owners: Mutex::new(HashMap::new()),
             next_owner_id: AtomicU64::new(1),
         })
@@ -307,33 +306,43 @@ impl H3DeviceConnections {
 
     /// Like [`Self::get_or_create`], also reporting whether this call created the connection.
     pub fn get_or_create_tracked(&self, device_id: &str) -> (Arc<H3DeviceConnection>, bool) {
-        if let Some(existing) = self.connections.get(device_id)
+        let existing = self.connections.read().get(device_id).cloned();
+        if let Some(existing) = existing
             && !existing.cancel.is_cancelled()
         {
-            return (Arc::clone(existing.value()), false);
+            return (existing, false);
         }
         // A queue overflow removes the runtime sink. Reconnect with a fresh handshake
         // even if the previous SSE stream has not finished tearing down yet.
         let mut created = false;
-        let mut conn = self
-            .connections
-            .entry(device_id.to_owned())
-            .or_insert_with(|| {
+        let (result, replaced) = {
+            let mut connections = self.connections.write();
+            let conn = connections.entry(device_id.to_owned()).or_insert_with(|| {
                 created = true;
                 H3DeviceConnection::new(Arc::clone(&self.runtime), self.keepalive_interval)
             });
-        if conn.cancel.is_cancelled() {
-            conn.close();
-            *conn = H3DeviceConnection::new(Arc::clone(&self.runtime), self.keepalive_interval);
-            created = true;
+            let replaced = if conn.cancel.is_cancelled() {
+                created = true;
+                Some(std::mem::replace(
+                    conn,
+                    H3DeviceConnection::new(Arc::clone(&self.runtime), self.keepalive_interval),
+                ))
+            } else {
+                None
+            };
+            (Arc::clone(conn), replaced)
+        };
+        if let Some(old) = replaced {
+            old.close();
         }
-        (Arc::clone(conn.value()), created)
+        (result, created)
     }
 
     pub fn is_current(&self, device_id: &str, expected: &Arc<H3DeviceConnection>) -> bool {
         self.connections
+            .read()
             .get(device_id)
-            .is_some_and(|c| Arc::ptr_eq(c.value(), expected))
+            .is_some_and(|c| Arc::ptr_eq(c, expected))
     }
 
     pub fn open_sse_stream(self: &Arc<Self>, device_id: &str) -> SseDeviceEventStream {
@@ -374,8 +383,9 @@ impl H3DeviceConnections {
                 return false;
             }
             owners.remove(device_id);
-            self.connections
-                .remove_if(device_id, |_, current| Arc::ptr_eq(current, connection))
+            map_remove_if(&self.connections, device_id, |_, current| {
+                Arc::ptr_eq(current, connection)
+            })
         };
         match removed {
             Some((_, conn)) => {
@@ -390,9 +400,9 @@ impl H3DeviceConnections {
         let removed = {
             let mut owners = self.stream_owners.lock();
             owners.remove(device_id);
-            self.connections.remove(device_id)
+            self.connections.write().remove(device_id)
         };
-        if let Some((_, conn)) = removed {
+        if let Some(conn) = removed {
             conn.close();
         }
     }
@@ -401,13 +411,7 @@ impl H3DeviceConnections {
         let all: Vec<Arc<H3DeviceConnection>> = {
             let mut owners = self.stream_owners.lock();
             owners.clear();
-            let all = self
-                .connections
-                .iter()
-                .map(|e| Arc::clone(e.value()))
-                .collect();
-            self.connections.clear();
-            all
+            self.connections.write().drain().map(|(_, v)| v).collect()
         };
         for conn in all {
             conn.close();
@@ -593,6 +597,7 @@ mod tests {
             H3DeviceConnection::new(Arc::clone(&manager.runtime), manager.keepalive_interval);
         manager
             .connections
+            .write()
             .insert("device-1".to_owned(), Arc::clone(&replacement));
 
         assert!(!manager.release_sse_stream("device-1", owner, &stale));

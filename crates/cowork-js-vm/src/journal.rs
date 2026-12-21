@@ -2,13 +2,13 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
 
-use parking_lot::Mutex;
-use regex::Regex;
+use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+use crate::sync::Mutex;
 
 const RESULT_OPEN: &str = "<workflow_result>";
 const RESULT_CLOSE: &str = "</workflow_result>";
@@ -36,12 +36,16 @@ pub struct WorkflowJournalOpenOptions {
 }
 
 pub fn assert_safe_workflow_run_id(run_id: &str) -> Result<String, String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"^wf_[A-Za-z0-9][A-Za-z0-9_-]{0,63}$").expect("valid workflow run id regex")
-    });
     let trimmed = run_id.trim();
-    if !re.is_match(trimmed) {
+    let valid = trimmed.strip_prefix("wf_").is_some_and(|rest| {
+        let bytes = rest.as_bytes();
+        (1..=64).contains(&bytes.len())
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    });
+    if !valid {
         return Err(format!(
             "invalid workflow run id \"{run_id}\": expected wf_ followed by letters, digits, _ or -"
         ));
@@ -119,7 +123,7 @@ pub fn hash_workflow_args(args: &Value) -> String {
     let canonical = canonicalize_json(effective);
     let mut hasher = Sha256::new();
     hasher.update(canonical.as_bytes());
-    hex::encode(hasher.finalize())
+    HEXLOWER.encode(&hasher.finalize())
 }
 
 pub fn digest_agent_call(args_hash: &str, prompt: &str, opts: &Value) -> String {
@@ -131,7 +135,7 @@ pub fn digest_agent_call(args_hash: &str, prompt: &str, opts: &Value) -> String 
     let canonical = canonicalize_json(&envelope);
     let mut hasher = Sha256::new();
     hasher.update(canonical.as_bytes());
-    hex::encode(hasher.finalize())
+    HEXLOWER.encode(&hasher.finalize())
 }
 
 fn is_symlink_or_reparse_point(path: &Path) -> Result<bool, String> {

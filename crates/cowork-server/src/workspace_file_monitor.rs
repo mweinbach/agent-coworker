@@ -36,6 +36,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cowork_config::canonicalize_sync;
+use cowork_config::sync::{Condvar, Mutex};
 pub use cowork_harness::ooxml::{
     FileChangeVersion, file_change_version_from_metadata, read_file_change_version,
 };
@@ -44,7 +45,6 @@ use cowork_protocol::{
 };
 use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use parking_lot::{Condvar, Mutex};
 
 use crate::registry::ServerRuntimeState;
 

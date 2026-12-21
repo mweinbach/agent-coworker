@@ -56,3 +56,29 @@ mod task_revision_self_origin_deferral_tests;
 mod tool_output_overflow_threshold_tests;
 mod turn_runner_integration_tests;
 mod xlsx_shared_formula_tests;
+
+pub(crate) async fn poll_once<F: std::future::Future + Unpin>(
+    fut: &mut F,
+) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(std::pin::Pin::new(&mut *fut).poll(cx))).await
+}
+
+pub(crate) fn collect_dir_entries(
+    root: &std::path::Path,
+    out: &mut Vec<(std::path::PathBuf, bool)>,
+) {
+    let Ok(read_dir) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let is_dir = file_type.is_dir();
+        out.push((path.clone(), is_dir));
+        if is_dir {
+            collect_dir_entries(&path, out);
+        }
+    }
+}

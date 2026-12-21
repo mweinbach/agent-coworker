@@ -12,6 +12,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{
     ProviderName, canonicalize_sync, is_path_inside_one_off_chats_root, same_workspace_path,
 };
@@ -35,7 +36,6 @@ use cowork_storage::{
     WorkItemStatus, parse_and_validate_task_creation_input,
 };
 use cowork_tools::TaskToolBridge;
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -441,10 +441,12 @@ fn dispatch_task_continuation(
             return Err("Task continuation thread could not be loaded".to_owned());
         }
 
-        if let Some(ctrl) = runtime.active_turns.get(&session_id) {
-            let steer = Arc::clone(&ctrl.steer);
-            let turn_id = ctrl.turn_id.clone();
-            drop(ctrl);
+        let active = runtime
+            .active_turns
+            .read()
+            .get(&session_id)
+            .map(|ctrl| (Arc::clone(&ctrl.steer), ctrl.turn_id.clone()));
+        if let Some((steer, turn_id)) = active {
             let delivered_before = count_recorded_user_messages(&runtime, &session_id, &prompt);
             steer
                 .enqueue_steer(prompt.clone(), None)
@@ -528,6 +530,7 @@ async fn follow_up_steered_task_answer(
         let notified = settled.notified();
         let running = rt
             .active_turns
+            .read()
             .get(&session_id)
             .is_some_and(|ctrl| ctrl.turn_id == turn_id);
         if !running {
@@ -597,11 +600,8 @@ impl TaskThreadQuiescer for ServerTaskThreadQuiescer {
         }
 
         for sid in &session_ids {
-            if let Some(ctrl) = runtime
-                .agent_controls
-                .get(sid)
-                .map(|r| Arc::clone(r.value()))
-            {
+            let ctrl = runtime.agent_controls.read().get(sid).cloned();
+            if let Some(ctrl) = ctrl {
                 ctrl.quiesce_children(DEFAULT_TASK_TERMINAL_QUIESCE_TIMEOUT)
                     .await?;
             }
@@ -610,7 +610,7 @@ impl TaskThreadQuiescer for ServerTaskThreadQuiescer {
         let deadline = Instant::now() + DEFAULT_TASK_TERMINAL_QUIESCE_TIMEOUT;
         for sid in &session_ids {
             loop {
-                let busy = runtime.active_turns.contains_key(sid)
+                let busy = runtime.active_turns.read().contains_key(sid)
                     || runtime.get_live_thread(sid).is_some_and(|l| l.lock().busy);
                 if !busy {
                     break;
@@ -631,7 +631,7 @@ impl TaskThreadQuiescer for ServerTaskThreadQuiescer {
                     runtime.interrupt_session_for_quiesce(sid, &interrupt_msg);
                 }
                 let notified = runtime.turn_settled_notify.notified();
-                let still_busy = runtime.active_turns.contains_key(sid)
+                let still_busy = runtime.active_turns.read().contains_key(sid)
                     || runtime.get_live_thread(sid).is_some_and(|l| l.lock().busy);
                 if !still_busy {
                     break;
@@ -862,7 +862,11 @@ impl ServerRuntimeState {
         };
 
         let live_arc = Arc::new(Mutex::new(live));
-        self.sessions.insert(session_id.clone(), live_arc.clone());
+        let prev = self
+            .sessions
+            .write()
+            .insert(session_id.clone(), live_arc.clone());
+        drop(prev);
         self.persist_live_session(&live_arc, "thread/started")
             .await
             .map_err(|e| format!("Failed to persist task thread: {e}"))?;
@@ -1002,7 +1006,8 @@ impl ServerRuntimeState {
         {
             Ok(res) => res,
             Err(err) => {
-                self.sessions.remove(&task_session_id);
+                let removed = self.sessions.write().remove(&task_session_id);
+                drop(removed);
                 let _ = self.session_db.delete_session(&task_session_id).await;
                 return Err(err.to_string());
             }
@@ -1285,7 +1290,8 @@ impl ServerRuntimeState {
                 {
                     Ok(res) => res,
                     Err(err) => {
-                        self.sessions.remove(&session_id);
+                        let removed = self.sessions.write().remove(&session_id);
+                        drop(removed);
                         let _ = self.session_db.delete_session(&session_id).await;
                         return Err(err);
                     }

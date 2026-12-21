@@ -236,7 +236,7 @@ impl ArtifactVersionStore {
             size_bytes += n as u64;
         }
         Ok(Some(StoredArtifactBlob {
-            sha256: hex::encode(hasher.finalize()),
+            sha256: data_encoding::HEXLOWER.encode(&hasher.finalize()),
             size_bytes,
         }))
     }
@@ -409,7 +409,7 @@ fn read_bounded_artifact_file(file_path: &Path, max_bytes: u64) -> Result<Vec<u8
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    hex::encode(hasher.finalize())
+    data_encoding::HEXLOWER.encode(&hasher.finalize())
 }
 
 pub fn is_valid_sha256_hex(s: &str) -> bool {

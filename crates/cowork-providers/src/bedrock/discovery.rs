@@ -55,7 +55,7 @@ pub fn compute_bedrock_auth_fingerprint(auth: &BedrockAuthConfig) -> String {
             });
         }
     }
-    hex::encode(hasher.finalize())
+    data_encoding::HEXLOWER.encode(&hasher.finalize())
 }
 
 #[derive(Debug, Deserialize)]

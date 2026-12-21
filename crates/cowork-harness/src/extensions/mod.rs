@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use cowork_config::{
     AgentConfig, FileLockOptions, canonicalize_sync, file_lock_root_for_cowork_home,
-    harden_private_file_sync, with_file_lock_sync, write_text_file_atomic,
+    harden_private_file_sync, with_file_lock_sync_string, write_text_file_atomic,
 };
 use cowork_mcp::plugin_overrides::{
     PluginEnableOverride, PluginScope, discover_installed_plugin_roots, mutate_plugin_overrides,
@@ -298,15 +298,14 @@ impl ExtensionManager {
     {
         let lock_target = cfg.user_cowork_dir.join("locks").join(lock_name);
         let lock_root = file_lock_root_for_cowork_home(&cfg.user_cowork_dir);
-        with_file_lock_sync::<R, anyhow::Error, _>(
+        with_file_lock_sync_string(
             &lock_target,
-            || f().map_err(|m| anyhow::anyhow!(m)),
+            f,
             FileLockOptions {
                 lock_root: Some(lock_root),
                 ..Default::default()
             },
         )
-        .map_err(|e| e.to_string())
     }
 
     fn record_trusted_workspace_local_origins(
@@ -2844,8 +2843,8 @@ fn parse_candidate_skill_md(
     // Single-skill root: copy/alias check by parsing without dir-name mismatch, then enforcing frontmatter slug
     let (yaml_opt, _) = cowork_tools::split_yaml_frontmatter(raw);
     let yaml = yaml_opt.ok_or_else(|| "Missing YAML frontmatter in SKILL.md.".to_owned())?;
-    let fm: cowork_tools::ParsedSkillFrontmatter =
-        serde_saphyr::from_str(&yaml).map_err(|e| format!("Invalid YAML frontmatter: {e}"))?;
+    let fm = cowork_tools::parse_skill_frontmatter(&yaml)
+        .map_err(|e| format!("Invalid YAML frontmatter: {e}"))?;
     let slug = fm
         .name
         .as_deref()

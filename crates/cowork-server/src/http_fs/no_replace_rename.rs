@@ -20,7 +20,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use parking_lot::Mutex;
+use cowork_config::sync::Mutex;
 
 type DestinationLocks = Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>;
 

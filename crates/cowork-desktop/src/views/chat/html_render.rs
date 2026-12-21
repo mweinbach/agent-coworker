@@ -1430,7 +1430,6 @@ fn theme_payload(t: &ThemeTokens) -> (String, String, u64) {
 
 /// Decodes a `data:image/...;base64,...` URI into raw image bytes (capped at 10 MiB).
 pub(crate) fn decode_data_image_uri(src: &str) -> Option<Vec<u8>> {
-    use base64::Engine;
     let rest = src.strip_prefix("data:").or_else(|| {
         src.get(..5)
             .filter(|p| p.eq_ignore_ascii_case("data:"))
@@ -1444,9 +1443,7 @@ pub(crate) fn decode_data_image_uri(src: &str) -> Option<Vec<u8>> {
     if body.len() > 14 * 1024 * 1024 {
         return None;
     }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(body.trim())
-        .ok()?;
+    let decoded = data_encoding::BASE64.decode(body.trim().as_bytes()).ok()?;
     (decoded.len() <= 10 * 1024 * 1024).then_some(decoded)
 }
 

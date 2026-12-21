@@ -708,7 +708,7 @@ fn webview2_user_data_folder() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(dirs::data_local_dir)
+        .or_else(cowork_config::paths::data_local_dir)
         .unwrap_or_else(std::env::temp_dir);
     base.join("Cowork").join("WebView2")
 }

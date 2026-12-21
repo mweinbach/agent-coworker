@@ -202,8 +202,8 @@ const PROFILE_CREDENTIALS_CACHE_MAX_ENTRIES: usize = 32;
 /// `~/.aws` files, so edits to the profile take effect immediately while SSO / STS / process
 /// round-trips happen at most once per credential lifetime.
 static PROFILE_CREDENTIALS_CACHE: LazyLock<
-    parking_lot::Mutex<HashMap<String, CachedProfileCredentials>>,
-> = LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+    cowork_config::sync::Mutex<HashMap<String, CachedProfileCredentials>>,
+> = LazyLock::new(|| cowork_config::sync::Mutex::new(HashMap::new()));
 
 fn insert_cached_profile_credentials(
     cache: &mut HashMap<String, CachedProfileCredentials>,

@@ -616,7 +616,7 @@ impl CrashReportingService {
     ) -> Self {
         let config = resolve_crash_reporting_config(settings, env, is_packaged, None);
         let redaction = DiagnosticsRedactionContext {
-            home_dir: dirs::home_dir(),
+            home_dir: cowork_config::paths::home_dir(),
             workspace_paths,
             max_string_length: Some(MAX_SCRUB_STRING_LEN),
         };

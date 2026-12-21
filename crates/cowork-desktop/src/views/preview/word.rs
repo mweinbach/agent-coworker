@@ -40,6 +40,7 @@ fn xml(data: &[u8]) -> Result<Document<'_>> {
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: 250_000,
+            ..Default::default()
         },
     )?)
 }

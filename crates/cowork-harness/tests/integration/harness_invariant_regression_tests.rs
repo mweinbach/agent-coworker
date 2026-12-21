@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{LoadConfigOptions, ProviderName, SandboxConfig, SandboxMode, load_config};
 use cowork_harness::agents::{
     AgentControl, AgentControlConfig, AgentProfileDefinition, AgentProfilesStore,
@@ -48,7 +49,6 @@ use cowork_storage::{SessionDb, SessionDbOptions};
 use cowork_tools::{ApprovalDecisionRequest, ApprovalHandler, ToolExecutionContext, ToolMap};
 #[cfg(unix)]
 use data_encoding::BASE64;
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -654,7 +654,7 @@ async fn har_24_interaction_manager_linearizes_concurrent_replies_and_cleans_up_
             detail: None,
             cwd: std::env::temp_dir(),
         }));
-        assert!(futures_util::poll!(&mut fut).is_pending());
+        assert!(super::poll_once(&mut fut).await.is_pending());
         assert!(im.has_pending_approval());
         drop(fut);
     }

@@ -10,6 +10,7 @@ use axum::extract::ws::{Message as AxumWsMessage, WebSocketUpgrade};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, post};
+use cowork_config::sync::Mutex;
 use cowork_server::mobile_h3::cert::{
     certificate_from_pem, create_ephemeral_quic_certificate, fingerprint_x509_der,
     load_or_create_persisted_quic_certificate, persist_h3_listener_port, resolve_persisted_h3_port,
@@ -38,7 +39,6 @@ use cowork_server::workspace_file_monitor::{
 use cowork_server::{ServerOptions, start_server};
 use data_encoding::BASE64URL_NOPAD;
 use futures_util::{SinkExt, StreamExt};
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1099,29 +1099,22 @@ async fn full_mobile_tls_pairing_permissions_sse_events_admin_routes_and_port_fa
     server.shutdown().await;
 }
 
-/// Signs a PEM PKCS#10 CSR with a test CA using `rcgen` for deterministic offline OpenTunnel tests.
+/// Signs a PEM PKCS#10 CSR with an ephemeral test CA for deterministic offline OpenTunnel tests.
 ///
-/// Parses the PKCS#10 DER directly so `rcgen` does not need the `x509-parser` feature.
+/// Parses the PKCS#10 DER directly, verifies the P-256 self-signature, and encodes minimal X.509v3
+/// CA and leaf certificates with `aws-lc-rs` so no external CSR/cert crate is needed.
 fn sign_csr_for_test(csr_pem: &str) -> (String, String, i64) {
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+    use aws_lc_rs::encoding::{AsDer, PublicKeyX509Der};
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{
+        ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair,
+        UnparsedPublicKey,
+    };
+    use chrono::{DateTime, Datelike, Timelike};
     use rustls::pki_types::CertificateSigningRequestDer;
     use rustls::pki_types::pem::PemObject;
-
-    struct CsrPublicKey {
-        raw: Vec<u8>,
-        alg: &'static rcgen::SignatureAlgorithm,
-    }
-
-    impl rcgen::PublicKeyData for CsrPublicKey {
-        fn der_bytes(&self) -> &[u8] {
-            &self.raw
-        }
-
-        fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-            self.alg
-        }
-    }
 
     fn read_tlv(input: &[u8]) -> (u8, &[u8], &[u8]) {
         let tag = input[0];
@@ -1171,19 +1164,146 @@ fn sign_csr_for_test(csr_pem: &str) -> (String, String, i64) {
         out
     }
 
+    fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if val.len() < 0x80 {
+            out.push(val.len() as u8);
+        } else {
+            let be = val.len().to_be_bytes();
+            let first = be.iter().position(|&b| b != 0).unwrap_or(be.len() - 1);
+            out.push(0x80 | ((be.len() - first) as u8));
+            out.extend_from_slice(&be[first..]);
+        }
+        out.extend_from_slice(val);
+        out
+    }
+
+    fn der_seq(parts: &[&[u8]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        der_tlv(0x30, &body)
+    }
+
+    fn der_cn(cn: Option<&str>) -> Vec<u8> {
+        let Some(cn) = cn.filter(|s| !s.is_empty()) else {
+            return der_tlv(0x30, &[]);
+        };
+        let atv = der_seq(&[
+            &der_tlv(0x06, &[0x55, 0x04, 0x03]),
+            &der_tlv(0x0c, cn.as_bytes()),
+        ]);
+        der_tlv(0x30, &der_tlv(0x31, &atv))
+    }
+
+    fn der_time(sec: i64) -> Vec<u8> {
+        let dt = DateTime::from_timestamp(sec, 0).unwrap();
+        let (tag, s) = if (1950..=2049).contains(&dt.year()) {
+            (
+                0x17,
+                format!(
+                    "{:02}{:02}{:02}{:02}{:02}{:02}Z",
+                    dt.year() % 100,
+                    dt.month(),
+                    dt.day(),
+                    dt.hour(),
+                    dt.minute(),
+                    dt.second()
+                ),
+            )
+        } else {
+            (
+                0x18,
+                format!(
+                    "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+                    dt.year(),
+                    dt.month(),
+                    dt.day(),
+                    dt.hour(),
+                    dt.minute(),
+                    dt.second()
+                ),
+            )
+        };
+        der_tlv(tag, s.as_bytes())
+    }
+
+    fn der_ext(oid: &[u8], critical: bool, val: &[u8]) -> Vec<u8> {
+        let o = der_tlv(0x06, oid);
+        let v = der_tlv(0x04, val);
+        if critical {
+            der_seq(&[&o, &der_tlv(0x01, &[0xff]), &v])
+        } else {
+            der_seq(&[&o, &v])
+        }
+    }
+
+    fn encode_cert_pem(der: &[u8]) -> String {
+        let b64 = data_encoding::BASE64.encode(der);
+        let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).unwrap());
+            out.push('\n');
+        }
+        out.push_str("-----END CERTIFICATE-----\n");
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_cert(
+        issuer_key: &EcdsaKeyPair,
+        serial: u8,
+        issuer_cn: &str,
+        subject_cn: Option<&str>,
+        spki_der: &[u8],
+        nb_sec: i64,
+        na_sec: i64,
+        exts: &[Vec<u8>],
+    ) -> String {
+        let sig_alg = der_seq(&[&der_tlv(
+            0x06,
+            &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02],
+        )]);
+        let ver = der_tlv(0xa0, &der_tlv(0x02, &[0x02]));
+        let ser = der_tlv(0x02, &[serial]);
+        let issuer = der_cn(Some(issuer_cn));
+        let validity = der_seq(&[&der_time(nb_sec), &der_time(na_sec)]);
+        let subject = der_cn(subject_cn);
+        let ext_refs: Vec<&[u8]> = exts.iter().map(Vec::as_slice).collect();
+        let exts_wrap = der_tlv(0xa3, &der_seq(&ext_refs));
+        let tbs = der_seq(&[
+            &ver, &ser, &sig_alg, &issuer, &validity, &subject, spki_der, &exts_wrap,
+        ]);
+        let sig = issuer_key.sign(&SystemRandom::new(), &tbs).unwrap();
+        let mut sig_body = Vec::with_capacity(1 + sig.as_ref().len());
+        sig_body.push(0);
+        sig_body.extend_from_slice(sig.as_ref());
+        let cert_der = der_seq(&[&tbs, &sig_alg, &der_tlv(0x03, &sig_body)]);
+        encode_cert_pem(&cert_der)
+    }
+
     let csr_der = CertificateSigningRequestDer::from_pem_slice(csr_pem.as_bytes()).unwrap();
     let (tag, csr_seq, rem) = read_tlv(csr_der.as_ref());
     assert!(tag == 0x30 && rem.is_empty(), "invalid CSR SEQUENCE");
     let (t_info, info, rem) = read_tlv(csr_seq);
     assert_eq!(t_info, 0x30, "expected certificationRequestInfo");
+    let info_raw = &csr_seq[..csr_seq.len() - rem.len()];
     let (t_alg, sig_alg_seq, rem) = read_tlv(rem);
     assert_eq!(t_alg, 0x30, "expected signatureAlgorithm");
-    let (t_sig, _sig, rem) = read_tlv(rem);
-    assert!(t_sig == 0x03 && rem.is_empty(), "expected CSR signature");
+    let (t_sig, sig_bits, rem) = read_tlv(rem);
+    assert!(
+        t_sig == 0x03 && !sig_bits.is_empty() && sig_bits[0] == 0 && rem.is_empty(),
+        "expected CSR signature"
+    );
 
     let (t_oid, alg_oid, _) = read_tlv(sig_alg_seq);
     assert_eq!(t_oid, 0x06, "expected signatureAlgorithm OID");
-    let alg = rcgen::SignatureAlgorithm::from_oid(&read_oid(alg_oid)).unwrap();
+    assert_eq!(
+        read_oid(alg_oid),
+        [1, 2, 840, 10_045, 4, 3, 2],
+        "expected ecdsa-with-SHA256 CSR signature"
+    );
 
     // certificationRequestInfo ::= SEQUENCE { version, subject, subjectPKInfo, attributes [0] }
     let (t_ver, ver, rem) = read_tlv(info);
@@ -1208,8 +1328,9 @@ fn sign_csr_for_test(csr_pem: &str) -> (String, String, i64) {
         }
     }
 
-    let (t_spki, spki, rem) = read_tlv(rem);
+    let (t_spki, spki, after_spki) = read_tlv(rem);
     assert_eq!(t_spki, 0x30, "expected subjectPKInfo");
+    let spki_raw = &rem[..rem.len() - after_spki.len()];
     let (t_pk_alg, _pk_alg, spki_rem) = read_tlv(spki);
     assert_eq!(t_pk_alg, 0x30);
     let (t_pk_bits, pk_bits, _) = read_tlv(spki_rem);
@@ -1217,11 +1338,13 @@ fn sign_csr_for_test(csr_pem: &str) -> (String, String, i64) {
         t_pk_bits == 0x03 && !pk_bits.is_empty() && pk_bits[0] == 0,
         "expected byte-aligned SPKI BIT STRING"
     );
-    let raw_pk = pk_bits[1..].to_vec();
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &pk_bits[1..])
+        .verify(info_raw, &sig_bits[1..])
+        .expect("CSR self-signature must verify");
 
     let mut sans = Vec::new();
-    if !rem.is_empty() {
-        let (t_attrs, mut attrs, rem) = read_tlv(rem);
+    if !after_spki.is_empty() {
+        let (t_attrs, mut attrs, rem) = read_tlv(after_spki);
         assert!(t_attrs == 0xa0 && rem.is_empty(), "expected attributes [0]");
         while !attrs.is_empty() {
             let (t_attr, attr, next_attrs) = read_tlv(attrs);
@@ -1276,27 +1399,62 @@ fn sign_csr_for_test(csr_pem: &str) -> (String, String, i64) {
         }
     }
 
-    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca_params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, "OpenTunnel Test CA");
-    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(1));
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let ca_pkcs8 =
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
+            .unwrap();
+    let ca_key =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, ca_pkcs8.as_ref()).unwrap();
+    let ca_spki: PublicKeyX509Der<'static> = ca_key.public_key().as_der().unwrap();
+    let now_sec = chrono::Utc::now().timestamp();
+    let nb_sec = now_sec - 60;
+    let na_sec = now_sec + 24 * 60 * 60;
 
-    let mut leaf_params = rcgen::CertificateParams::new(sans).unwrap();
-    leaf_params.distinguished_name = rcgen::DistinguishedName::new();
-    if let Some(cn) = common_name {
-        leaf_params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, cn);
+    let ca_bc = der_ext(
+        &[0x55, 0x1d, 0x13],
+        true,
+        &der_seq(&[&der_tlv(0x01, &[0xff]), &der_tlv(0x02, &[0x01])]),
+    );
+    let ca_pem = sign_cert(
+        &ca_key,
+        1,
+        "OpenTunnel Test CA",
+        Some("OpenTunnel Test CA"),
+        ca_spki.as_ref(),
+        nb_sec,
+        na_sec,
+        &[ca_bc],
+    );
+
+    let mut leaf_exts = vec![
+        der_ext(&[0x55, 0x1d, 0x0f], true, &der_tlv(0x03, &[0x07, 0x80])),
+        der_ext(&[0x55, 0x1d, 0x13], true, &der_tlv(0x30, &[])),
+    ];
+    if !sans.is_empty() {
+        let mut gn_body = Vec::new();
+        for san in &sans {
+            match san.parse::<IpAddr>() {
+                Ok(IpAddr::V4(v4)) => gn_body.extend_from_slice(&der_tlv(0x87, &v4.octets())),
+                Ok(IpAddr::V6(v6)) => gn_body.extend_from_slice(&der_tlv(0x87, &v6.octets())),
+                Err(_) => gn_body.extend_from_slice(&der_tlv(0x82, san.as_bytes())),
+            }
+        }
+        leaf_exts.push(der_ext(
+            &[0x55, 0x1d, 0x11],
+            common_name.is_none(),
+            &der_tlv(0x30, &gn_body),
+        ));
     }
-    let leaf_cert = leaf_params
-        .signed_by(&CsrPublicKey { raw: raw_pk, alg }, &issuer)
-        .unwrap();
-    let expiry_ms = chrono::Utc::now().timestamp_millis() + 24 * 60 * 60 * 1000;
-    (leaf_cert.pem(), ca_cert.pem(), expiry_ms)
+    let leaf_pem = sign_cert(
+        &ca_key,
+        2,
+        "OpenTunnel Test CA",
+        common_name.as_deref(),
+        spki_raw,
+        nb_sec,
+        na_sec,
+        &leaf_exts,
+    );
+    (leaf_pem, ca_pem, na_sec * 1000)
 }
 
 #[derive(Clone)]
@@ -3178,7 +3336,7 @@ async fn mobile_tls_workspace_file_changes_need_handshake_and_workspace_settings
         )
     };
     let assert_withheld =
-        |chunk: Result<reqwest::Result<Option<bytes::Bytes>>, tokio::time::error::Elapsed>,
+        |chunk: Result<reqwest::Result<Option<axum::body::Bytes>>, tokio::time::error::Elapsed>,
          why: &str| {
             let leaked = match chunk {
                 Err(_) => None,

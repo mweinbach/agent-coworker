@@ -32,7 +32,7 @@ pub fn compile(source: &str, complete: bool) -> Result<CompiledUiProgram, String
     if trimmed.is_empty() {
         return Err("UI block is empty".into());
     }
-    let source_hash = hex::encode(Sha256::digest(source.as_bytes()));
+    let source_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(source.as_bytes()));
 
     if complete {
         let code = compile_candidate(trimmed)?;

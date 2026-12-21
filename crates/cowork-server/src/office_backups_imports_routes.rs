@@ -417,15 +417,17 @@ impl ServerRuntimeState {
             let Some(rt) = weak_busy.upgrade() else {
                 return false;
             };
-            if !rt.active_turns.is_empty() {
+            if !rt.active_turns.read().is_empty() {
                 return true;
             }
-            if rt.sessions.iter().any(|e| e.value().lock().busy) {
+            let live_sessions: Vec<_> = rt.sessions.read().values().cloned().collect();
+            if live_sessions.into_iter().any(|live| live.lock().busy) {
                 return true;
             }
-            rt.agent_controls
-                .iter()
-                .any(|c| c.value().list(false).iter().any(|a| a.busy))
+            let controls: Vec<_> = rt.agent_controls.read().values().cloned().collect();
+            controls
+                .into_iter()
+                .any(|ctrl| ctrl.list(false).iter().any(|a| a.busy))
         });
 
         let weak_mut = Arc::downgrade(self);
@@ -437,8 +439,9 @@ impl ServerRuntimeState {
                     }
                     let cwds: Vec<PathBuf> = rt
                         .workspace_subscribers
-                        .iter()
-                        .map(|e| PathBuf::from(e.key()))
+                        .read()
+                        .keys()
+                        .map(PathBuf::from)
                         .collect();
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         for cwd in cwds {
@@ -462,8 +465,9 @@ impl ServerRuntimeState {
                 };
                 let cwds: Vec<PathBuf> = rt
                     .workspace_subscribers
-                    .iter()
-                    .map(|e| PathBuf::from(e.key()))
+                    .read()
+                    .keys()
+                    .map(PathBuf::from)
                     .collect();
                 for cwd in cwds {
                     rt.broadcast_control_event(&cwd, &val);
@@ -853,10 +857,11 @@ impl ServerRuntimeState {
                 );
             }
         }
-        for entry in self.sessions.iter() {
-            let live = entry.value().lock();
+        let live_sessions: Vec<_> = self.sessions.read().values().cloned().collect();
+        for live_arc in live_sessions {
+            let live = live_arc.lock();
             if live.cwd == cwd_str {
-                let busy = live.busy || self.active_turns.contains_key(&live.id);
+                let busy = live.busy || self.active_turns.read().contains_key(&live.id);
                 map.insert(
                     live.id.clone(),
                     SessionLookupMetadata {

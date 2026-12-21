@@ -476,7 +476,11 @@ impl ServerRuntimeState {
                 }
             }
             let inflight_key = (base_url_key.clone(), norm.clone());
-            if self.google_reasoning_probes_in_flight.insert(inflight_key) {
+            if self
+                .google_reasoning_probes_in_flight
+                .write()
+                .insert(inflight_key)
+            {
                 to_probe.push((norm, trimmed.to_owned()));
             }
         }
@@ -499,8 +503,9 @@ impl ServerRuntimeState {
             }
             impl Drop for InFlightProbeGuard {
                 fn drop(&mut self) {
+                    let mut inflight = self.runtime.google_reasoning_probes_in_flight.write();
                     for key in &self.keys {
-                        self.runtime.google_reasoning_probes_in_flight.remove(key);
+                        inflight.remove(key);
                     }
                 }
             }
@@ -1292,10 +1297,11 @@ impl ServerRuntimeState {
                 .await
                 .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.message))?;
             // A new authorize supersedes the previous one: drop it so its listeners close.
-            if let Some(previous) = self
+            let previous = self
                 .oauth_challenges_by_provider
-                .insert((provider, method_id.to_owned()), ch.challenge_id.clone())
-            {
+                .write()
+                .insert((provider, method_id.to_owned()), ch.challenge_id.clone());
+            if let Some(previous) = previous {
                 self.oauth_manager.cancel_challenge(&previous);
             }
             return Ok(json!({
@@ -1331,7 +1337,7 @@ impl ServerRuntimeState {
                 .map_err(|e| JsonRpcLiteError::new(error_codes::INVALID_REQUEST, e.message))?;
             let auth_url = login_challenge.auth_url.clone();
 
-            self.pending_codex_logins.insert(
+            let previous = self.pending_codex_logins.write().insert(
                 (provider, method_id.to_owned()),
                 PendingCodexLogin {
                     client,
@@ -1341,6 +1347,7 @@ impl ServerRuntimeState {
                     notif_rx: tokio::sync::Mutex::new(notif_rx),
                 },
             );
+            drop(previous);
 
             return Ok(json!({
                 "event": {
@@ -1408,10 +1415,11 @@ impl ServerRuntimeState {
         }
 
         let paths = get_ai_coworker_paths(Some(&self.homedir), &self.env);
-        if let Some((_, challenge_id)) = self
+        let challenge_id = self
             .oauth_challenges_by_provider
-            .remove(&(provider, method_id.to_owned()))
-        {
+            .write()
+            .remove(&(provider, method_id.to_owned()));
+        if let Some(challenge_id) = challenge_id {
             let creds_file = paths
                 .auth_dir
                 .join(format!("oauth-{}.json", provider.as_str()));
@@ -1466,10 +1474,11 @@ impl ServerRuntimeState {
             }
         }
 
-        if let Some((_, pending)) = self
+        let pending = self
             .pending_codex_logins
-            .remove(&(provider, method_id.to_owned()))
-        {
+            .write()
+            .remove(&(provider, method_id.to_owned()));
+        if let Some(pending) = pending {
             let mut rx = pending.notif_rx.lock().await;
             let auth_url = pending.auth_url.clone();
             let env_snapshot = self.env.clone();
@@ -1564,7 +1573,16 @@ impl ServerRuntimeState {
             .await;
 
         if provider == ProviderName::CodexCli {
-            self.pending_codex_logins.retain(|(p, _), _| *p != provider);
+            let removed_logins: Vec<_> = {
+                let mut logins = self.pending_codex_logins.write();
+                let keys: Vec<_> = logins
+                    .keys()
+                    .filter(|(p, _)| *p == provider)
+                    .cloned()
+                    .collect();
+                keys.into_iter().filter_map(|k| logins.remove(&k)).collect()
+            };
+            drop(removed_logins);
             let codex_home = resolve_codex_home(&paths.root_dir);
             let active_client = match self.codex_pool.first_active_for_home(&codex_home).await {
                 Some(client) => Some(client),
@@ -1640,14 +1658,17 @@ impl ServerRuntimeState {
         if oauth_file.exists() {
             let _ = std::fs::remove_file(&oauth_file);
         }
-        let stale_challenges: Vec<String> = self
-            .oauth_challenges_by_provider
-            .iter()
-            .filter(|entry| entry.key().0 == provider)
-            .map(|entry| entry.value().clone())
-            .collect();
-        self.oauth_challenges_by_provider
-            .retain(|(p, _), _| *p != provider);
+        let stale_challenges: Vec<String> = {
+            let mut challenges = self.oauth_challenges_by_provider.write();
+            let keys: Vec<_> = challenges
+                .keys()
+                .filter(|(p, _)| *p == provider)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| challenges.remove(&k))
+                .collect()
+        };
         for challenge_id in stale_challenges {
             self.oauth_manager.cancel_challenge(&challenge_id);
         }
@@ -1688,8 +1709,9 @@ impl ServerRuntimeState {
     /// server's own, each live session's, and each directory that has a persisted thread.
     fn known_workspace_dirs(&self, cwd: &std::path::Path) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = vec![cwd.to_path_buf(), self.working_directory.clone()];
-        for entry in self.sessions.iter() {
-            dirs.push(PathBuf::from(entry.value().lock().cwd.as_str()));
+        let live_sessions: Vec<_> = self.sessions.read().values().cloned().collect();
+        for live in live_sessions {
+            dirs.push(PathBuf::from(live.lock().cwd.as_str()));
         }
         if let Ok(persisted) = self.session_db.list_workspace_directories() {
             dirs.extend(persisted.into_iter().map(PathBuf::from));

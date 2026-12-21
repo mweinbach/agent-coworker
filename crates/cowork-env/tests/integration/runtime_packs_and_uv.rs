@@ -8,17 +8,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cowork_config::canonicalize_sync;
+use cowork_config::sync::Mutex;
 use cowork_env::installer::skip_runtime_executable_probe;
 use cowork_env::{
     EnsureRuntimeOptions, RuntimeBootstrapPhase, RuntimeConsumerLease, RuntimeInstallOptions,
     RuntimePackId, StartupProgressEvent, TrustedKeyRing, UvManagerConfig, UvPythonManager,
     build_signed_v1_zip_fixture, build_signed_v2_pack_tar_zst_fixture,
-    compute_tree_state_digest_parallel, ensure_cowork_runtime_ready, format_ndjson_progress_event,
-    install_v1_zip_runtime, install_v2_pack_set, prune_installed_runtimes, resolve_host_asset,
-    verify_installed_runtime, with_runtime_bootstrap_lock,
+    compute_tree_state_digest_parallel, ed25519_public_key_bytes_from_seed,
+    ensure_cowork_runtime_ready, format_ndjson_progress_event, install_v1_zip_runtime,
+    install_v2_pack_set, prune_installed_runtimes, resolve_host_asset, verify_installed_runtime,
+    with_runtime_bootstrap_lock,
 };
-use ed25519_dalek::SigningKey;
-use parking_lot::Mutex;
 use tempfile::TempDir;
 
 fn canonical_temp_dir(prefix: &str) -> (TempDir, PathBuf) {
@@ -30,11 +30,14 @@ fn canonical_temp_dir(prefix: &str) -> (TempDir, PathBuf) {
     (dir, canonical)
 }
 
-fn test_keypair() -> (String, SigningKey, TrustedKeyRing) {
+fn test_keypair() -> (String, [u8; 32], TrustedKeyRing) {
     let key_id = "test-runtime-key-1".to_owned();
-    let signing_key = SigningKey::from_bytes(&[0x42_u8; 32]);
+    let signing_key = [0x42_u8; 32];
     let mut ring = TrustedKeyRing::with_official_defaults();
-    ring.insert_verifying_key(key_id.clone(), signing_key.verifying_key());
+    ring.insert_verifying_key(
+        key_id.clone(),
+        ed25519_public_key_bytes_from_seed(&signing_key),
+    );
     (key_id, signing_key, ring)
 }
 
@@ -568,7 +571,7 @@ async fn v2_modular_tar_zst_packs_and_uv_ephemeral_venv_work_offline_without_mut
     {
         // Re-compress tar stream with 1-byte mutation in a file entry while keeping original signature.
         let raw_zst = std::fs::read(&core_pack).unwrap();
-        let tar_bytes = zstd::decode_all(raw_zst.as_slice()).unwrap();
+        let tar_bytes = rune_zstd::decompress(raw_zst.as_slice()).unwrap();
         let needle = b"export const ok = true;";
         let replacement = b"export const ok = false"; // exact same byte length (23 bytes)!
         let pos = tar_bytes
@@ -578,7 +581,7 @@ async fn v2_modular_tar_zst_packs_and_uv_ephemeral_venv_work_offline_without_mut
         let mut mutated_tar = tar_bytes;
         mutated_tar[pos..pos + needle.len()].copy_from_slice(replacement);
         // Recompute tar header checksum if needed? Wait: changing file DATA blocks in tar does NOT affect header checksum!
-        let recompressed = zstd::encode_all(mutated_tar.as_slice(), 3).unwrap();
+        let recompressed = rune_zstd::compress(mutated_tar.as_slice(), 3);
         std::fs::write(&tampered_pack, recompressed).unwrap();
     }
     let bad_res = install_v2_pack_set(
@@ -826,10 +829,10 @@ fn build_exact_published_ts_v1_zip(
     version: &str,
     asset: &str,
     key_id: &str,
-    signing_key: &SigningKey,
+    signing_key: &[u8; 32],
 ) -> String {
-    use data_encoding::BASE64;
-    use ed25519_dalek::Signer;
+    use aws_lc_rs::signature::Ed25519KeyPair;
+    use data_encoding::{BASE64, HEXLOWER};
     use sha2::{Digest, Sha256};
 
     let windows = asset == "win-x86";
@@ -962,7 +965,7 @@ fn build_exact_published_ts_v1_zip(
                 "path": path,
                 "kind": "file",
                 "size": content.len(),
-                "sha256": hex::encode(Sha256::digest(content)),
+                "sha256": HEXLOWER.encode(&Sha256::digest(content)),
             })
         })
         .collect();
@@ -999,12 +1002,13 @@ fn build_exact_published_ts_v1_zip(
         serde_json::to_string_pretty(&integrity_val).unwrap()
     )
     .into_bytes();
-    let sig = signing_key.sign(&integrity_bytes);
+    let key_pair = Ed25519KeyPair::from_seed_unchecked(signing_key).unwrap();
+    let sig = key_pair.sign(&integrity_bytes);
     let sig_val = serde_json::json!({
         "schemaVersion": 1,
         "algorithm": "Ed25519",
         "keyId": key_id,
-        "signature": BASE64.encode(&sig.to_bytes()),
+        "signature": BASE64.encode(sig.as_ref()),
     });
     let sig_bytes = format!("{}\n", serde_json::to_string_pretty(&sig_val).unwrap()).into_bytes();
 
@@ -1025,7 +1029,7 @@ fn build_exact_published_ts_v1_zip(
     zw.finish().unwrap();
 
     let zip_raw = std::fs::read(out_zip).unwrap();
-    hex::encode(Sha256::digest(&zip_raw))
+    HEXLOWER.encode(&Sha256::digest(&zip_raw))
 }
 
 #[tokio::test]

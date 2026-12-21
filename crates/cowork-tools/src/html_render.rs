@@ -86,7 +86,7 @@ pub fn read_html_render_file(
 }
 
 fn session_index_key(session_id: &str) -> String {
-    hex::encode(Sha256::digest(session_id.as_bytes()))
+    data_encoding::HEXLOWER.encode(&Sha256::digest(session_id.as_bytes()))
 }
 
 /// Removes all persisted HTML renders owned by any of `session_ids`. Best-effort.

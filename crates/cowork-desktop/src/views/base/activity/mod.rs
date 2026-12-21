@@ -1,21 +1,18 @@
 //! Optional activity indicators, adapted from Jakub Antalik's MIT-licensed
-//! Libraries.dev `thinking-orbs` and `border-beam` (a1b5bde). See LICENSE.
+//! Libraries.dev `thinking-orbs` (a1b5bde). See LICENSE.
 
-mod beam;
 mod orb;
 
-pub use beam::{BeamLook, BeamPalette, BeamStyle, BorderBeam};
 pub use orb::{OrbSize, ThinkingOrb};
 
 use rune::{El, ScrollSpec, col, row, text};
-use rune_kit::Kit;
 
-use super::{ghost_button, hairline, secondary_button, trace, working_dots};
+use super::{hairline, trace, working_dots};
 use crate::{state::AppState, theme::ThemeTokens};
 
 /// `--scene activity`: compare all presets in isolation without starting a
 /// thread or persisting a preference.
-pub(crate) fn gallery(state: &AppState, kit: &Kit, t: &ThemeTokens, palette: BeamPalette) -> El {
+pub(crate) fn gallery(state: &AppState, t: &ThemeTokens) -> El {
     let reduced = state.effective_reduce_motion();
     let elapsed = (!reduced).then_some(state.app_elapsed_secs);
     let title = |s| text(s).font(t.title).color(t.text_base);
@@ -32,6 +29,8 @@ pub(crate) fn gallery(state: &AppState, kit: &Kit, t: &ThemeTokens, palette: Bea
     };
     let center = |child| row().center_y().justify_center().child(child);
     let mut orbs = col()
+        .w_full()
+        .max_w(560.0)
         .gap(4.0)
         .child(
             row()
@@ -66,77 +65,6 @@ pub(crate) fn gallery(state: &AppState, kit: &Kit, t: &ThemeTokens, palette: Bea
         );
     }
 
-    let beam_header = col()
-        .gap(4.0)
-        .child(row().center_y().h(40.0).child(title("Border beams")))
-        .child(
-            row()
-                .equal_columns(2)
-                .gap(32.0)
-                .h(28.0)
-                .child(center(caption("Glow")))
-                .child(center(caption("Dither"))),
-        );
-    let mut beams = col().gap(16.0).child(beam_header);
-    for (style, label) in [
-        (BeamStyle::Small, "Small"),
-        (BeamStyle::Medium, "Medium"),
-        (BeamStyle::Line, "Line"),
-        (BeamStyle::PulseInner, "Pulse inside"),
-        (BeamStyle::PulseOutside, "Pulse outside"),
-    ] {
-        let sample = |look| {
-            let beam = BorderBeam {
-                look,
-                palette,
-                ..BorderBeam::new(style)
-            };
-            let card = center(text(label).font(t.body).color(t.text_base))
-                .fill(t.panel_bg)
-                .radius(beam.radius)
-                .border(1.0, t.border);
-            let card = if style == BeamStyle::Small {
-                card.size(100.0, 36.0)
-            } else {
-                card.w_full().h(62.0)
-            };
-            center(beam.apply(card, t, reduced))
-        };
-        beams = beams.child(
-            row()
-                .equal_columns(2)
-                .gap(32.0)
-                .h(74.0)
-                .child(sample(BeamLook::Glow))
-                .child(sample(BeamLook::Dither)),
-        );
-    }
-    let mut colors = row().equal_columns(4).gap(4.0);
-    for choice in BeamPalette::ALL {
-        let name = format!("{choice:?}");
-        let button = if choice == palette {
-            secondary_button(&name)
-        } else {
-            ghost_button(&name)
-        };
-        colors = colors.child(
-            button
-                .on_press(move |s: &mut AppState| s.activity_preview = Some(choice))
-                .build(kit)
-                .key(name),
-        );
-    }
-    beams = beams
-        .child(hairline(t))
-        .child(caption("Palette"))
-        .child(colors);
-    let columns = row()
-        .w_full()
-        .max_w(1160.0)
-        .auto_fit_columns(404.0)
-        .gap(56.0)
-        .child(orbs)
-        .child(beams);
     col()
         .w_full()
         .h_full()
@@ -159,7 +87,7 @@ pub(crate) fn gallery(state: &AppState, kit: &Kit, t: &ThemeTokens, palette: Bea
                         .justify_center()
                         .px(32.0)
                         .py(16.0)
-                        .child(columns),
+                        .child(orbs),
                 ),
         )
 }
@@ -170,9 +98,10 @@ mod tests {
     use rune::{Env, Runtime};
 
     #[test]
-    fn gallery_palette_is_interactive_and_reduced_motion_rests() {
+    fn gallery_renders_orbs_and_reduced_motion_rests() {
         let mut state = AppState::default();
         crate::scene_activity(&mut state);
+        assert!(state.activity_preview);
         state.desktop_settings.reduce_motion = true;
         let mut rt = Runtime::new(
             state,
@@ -184,20 +113,7 @@ mod tests {
         for mode in ThinkingOrb::ALL {
             assert!(rt.presented(mode.label()).is_some());
         }
-        let ([left, top, w, h], _) = rt.presented("Ocean").unwrap();
-        let (x, y) = (left + w / 2.0, top + h / 2.0);
-        rt.pointer_move(x, y);
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.activity_preview, Some(BeamPalette::Ocean));
-        // Let the palette button's press feedback settle before checking for
-        // a stray shader clock, loop or scheduled orb tick.
-        rt.pointer_move(0.0, 0.0);
-        for i in 1..=60 {
-            rt.update_if(|state, tx| crate::poll_app(state, f64::from(i) / 60.0, tx));
-            rt.frame(1.0 / 60.0);
-        }
+        assert!(!rt.update_if(|state, tx| crate::poll_app(state, 1.0 / 60.0, tx)));
         assert!(!rt.frame(1.0 / 60.0));
         assert!(rt.wake_deadline().is_none());
     }

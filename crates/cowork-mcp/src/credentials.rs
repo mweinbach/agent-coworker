@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use cowork_config::{
     AgentConfig, FileLockOptions, ensure_private_dir_sync, file_lock_root_for_cowork_home,
-    harden_private_file_sync, with_file_lock_sync, write_text_file_atomic,
+    harden_private_file_sync, with_file_lock_sync_string, write_text_file_atomic,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -485,11 +485,10 @@ where
     if let Some(parent) = credentials_path.parent() {
         ensure_private_dir_sync(parent).map_err(|e| e.to_string())?;
     }
-    with_file_lock_sync::<R, anyhow::Error, _>(
+    with_file_lock_sync_string(
         credentials_path,
         || {
-            guard_scoped_credentials_path(scope, credentials_path)
-                .map_err(|e| anyhow::anyhow!(e))?;
+            guard_scoped_credentials_path(scope, credentials_path)?;
             // Refuse to mutate a store we cannot decode: writing back a
             // default store here would permanently drop the user's credentials.
             let mut store = try_read_credentials_file(credentials_path).map_err(|error| {
@@ -498,12 +497,16 @@ where
                     %error,
                     "refusing to overwrite unreadable MCP credential store"
                 );
-                anyhow::anyhow!(error)
+                error
             })?;
             store.version = 1;
             let out = f(&mut store);
-            let serialized = format!("{}\n", serde_json::to_string_pretty(&store)?);
-            write_text_file_atomic(credentials_path, &serialized, Some(0o600))?;
+            let serialized = format!(
+                "{}\n",
+                serde_json::to_string_pretty(&store).map_err(|e| e.to_string())?
+            );
+            write_text_file_atomic(credentials_path, &serialized, Some(0o600))
+                .map_err(|e| e.to_string())?;
             harden_private_file_sync(credentials_path);
             Ok(out)
         },
@@ -512,7 +515,6 @@ where
             ..Default::default()
         },
     )
-    .map_err(|e| e.to_string())
 }
 
 pub fn mutate_credentials_for_scope<F, R>(

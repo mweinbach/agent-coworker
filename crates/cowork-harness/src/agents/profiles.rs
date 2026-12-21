@@ -6,8 +6,8 @@ use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
 use cowork_config::{
-    FileLockOptions, file_lock_root_for_cowork_home, harden_private_file_sync, with_file_lock_sync,
-    write_text_file_atomic,
+    FileLockOptions, file_lock_root_for_cowork_home, harden_private_file_sync,
+    with_file_lock_sync_string, write_text_file_atomic,
 };
 use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode, same_file_identity};
 use cowork_tools::fs_tools::opened_file_real_path;
@@ -209,15 +209,14 @@ impl AgentProfilesStore {
         F: FnOnce() -> Result<R, String>,
     {
         let lock_root = file_lock_root_for_cowork_home(&self.user_cowork_dir);
-        with_file_lock_sync::<R, anyhow::Error, _>(
+        with_file_lock_sync_string(
             target,
-            || f().map_err(|m| anyhow::anyhow!(m)),
+            f,
             FileLockOptions {
                 lock_root: Some(lock_root),
                 ..Default::default()
             },
         )
-        .map_err(|e| e.to_string())
     }
 
     fn read_disabled_globals(&self) -> BTreeSet<String> {

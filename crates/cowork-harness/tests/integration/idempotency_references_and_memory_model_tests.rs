@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{AgentConfig, LoadConfigOptions, load_config};
 use cowork_harness::{
     MemoryGenerator, RemoteMemoryModel, TurnIdempotencyLedger, TurnReference, TurnReferenceKind,
@@ -18,7 +19,6 @@ use cowork_providers::{
 };
 use cowork_storage::MemoryStore;
 use cowork_tools::discover_skills;
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use uuid::Uuid;
 

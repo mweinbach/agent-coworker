@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_harness::tasks::{
     RegisterArtifactRequest, StartArtifactRevisionRequest, TaskCoordinator, TaskCoordinatorOptions,
     TaskThreadFactory, TaskThreadFactoryInput, TaskThreadQuiescer,
@@ -18,7 +19,6 @@ use cowork_storage::{
     TaskCreationOrigin, TaskRecord, TaskStatus, WorkItemStatus,
     parse_and_validate_task_creation_input,
 };
-use parking_lot::Mutex;
 use serde_json::json;
 use tokio::sync::Notify;
 use uuid::Uuid;

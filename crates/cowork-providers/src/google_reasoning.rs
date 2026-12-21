@@ -185,12 +185,12 @@ struct GoogleReasoningMemoryCache {
     global: GlobalCacheState,
 }
 
-static GOOGLE_REASONING_CACHE: OnceLock<parking_lot::RwLock<GoogleReasoningMemoryCache>> =
+static GOOGLE_REASONING_CACHE: OnceLock<cowork_config::sync::RwLock<GoogleReasoningMemoryCache>> =
     OnceLock::new();
 
-fn memory_cache() -> &'static parking_lot::RwLock<GoogleReasoningMemoryCache> {
+fn memory_cache() -> &'static cowork_config::sync::RwLock<GoogleReasoningMemoryCache> {
     GOOGLE_REASONING_CACHE
-        .get_or_init(|| parking_lot::RwLock::new(GoogleReasoningMemoryCache::default()))
+        .get_or_init(|| cowork_config::sync::RwLock::new(GoogleReasoningMemoryCache::default()))
 }
 
 pub fn clear_google_reasoning_cache_for_tests() {

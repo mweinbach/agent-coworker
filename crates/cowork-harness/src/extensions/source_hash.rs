@@ -142,7 +142,10 @@ fn compute_source_root_hash_with_limits(dir: &Path, limits: HashLimits) -> Resul
             }
         }
     }
-    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+    Ok(format!(
+        "sha256:{}",
+        data_encoding::HEXLOWER.encode(&hasher.finalize())
+    ))
 }
 
 fn collect_hash_records(
@@ -459,7 +462,7 @@ pub fn unmanaged_skill_installation_id(scope: &str, dir_path: &Path) -> String {
     let canonical = fs::canonicalize(dir_path).unwrap_or_else(|_| dir_path.to_path_buf());
     let mut hasher = Sha256::new();
     hasher.update(format!("{scope}:{}", canonical.display()).as_bytes());
-    let hex_digest = hex::encode(hasher.finalize());
+    let hex_digest = data_encoding::HEXLOWER.encode(&hasher.finalize());
     format!("adopted-{}", &hex_digest[..24])
 }
 
@@ -509,7 +512,10 @@ mod tests {
             expected.update(body);
             expected.update([0u8]);
         }
-        let expected_hex = format!("sha256:{}", hex::encode(expected.finalize()));
+        let expected_hex = format!(
+            "sha256:{}",
+            data_encoding::HEXLOWER.encode(&expected.finalize())
+        );
         assert_eq!(compute_source_root_hash(root).unwrap(), expected_hex);
     }
 

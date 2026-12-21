@@ -5,13 +5,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use chrono::Utc;
+use cowork_config::sync::Mutex;
 use cowork_config::{
     FileLockOptions, file_lock_root_for_cowork_home, harden_private_file_sync, with_file_lock_sync,
     write_text_file_atomic,
 };
 use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, PathOp, RecommendedWatcher, Watcher};
-use parking_lot::Mutex;
 
 use crate::extensions::types::SkillMutationSignal;
 

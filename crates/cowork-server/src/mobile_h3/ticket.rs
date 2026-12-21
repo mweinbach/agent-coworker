@@ -165,7 +165,7 @@ pub fn decode_cowork_pairing_ticket(raw_ticket: &str) -> anyhow::Result<CoworkPa
 
 pub fn create_pairing_nonce(byte_length: usize) -> String {
     let mut buf = vec![0u8; byte_length];
-    rand::fill(&mut buf[..]);
+    getrandom::fill(&mut buf[..]).expect("OS CSPRNG unavailable");
     BASE64URL_NOPAD.encode(&buf)
 }
 

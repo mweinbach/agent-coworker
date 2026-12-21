@@ -14,6 +14,8 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use cowork_config::canonicalize_sync;
+#[cfg(unix)]
+use cowork_config::sync::Mutex;
 use cowork_env::validate_soffice_args;
 #[cfg(unix)]
 use cowork_env::{
@@ -22,8 +24,6 @@ use cowork_env::{
 };
 #[cfg(unix)]
 use cowork_sandbox::SandboxManager;
-#[cfg(unix)]
-use parking_lot::Mutex;
 #[cfg(unix)]
 use tempfile::TempDir;
 

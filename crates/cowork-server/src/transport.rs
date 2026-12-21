@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,11 +10,11 @@ use axum::extract::{ConnectInfo, FromRequestParts, State};
 use axum::http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use axum::routing::any;
 use cowork_config::get_one_off_chats_root;
+use cowork_config::sync::RwLock;
 use cowork_protocol::{
     JsonRpcLiteClientMessage, JsonRpcLiteOutbound, WEBSOCKET_SUBPROTOCOL,
     decode_client_message_bytes, parse_client_message, parse_client_message_value,
 };
-use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -44,7 +45,7 @@ const MAX_WS_FRAME_BYTES: usize = 40 * 1024 * 1024;
 #[derive(Clone)]
 pub struct AppState {
     pub runtime: Arc<ServerRuntimeState>,
-    pub http_clients: Arc<DashMap<String, Arc<ConnectionRpcState>>>,
+    pub http_clients: Arc<RwLock<HashMap<String, Arc<ConnectionRpcState>>>>,
     pub shutdown: ShutdownCoordinator,
     /// The working directory as the caller passed it (absolute, lexically normalized, not
     /// realpath'd): TS `config.workingDirectory`. Reported by `/cowork/health` and as the `cwd`
@@ -636,34 +637,34 @@ const MAX_HTTP_CLIENTS: usize = 256;
 fn evict_idle_http_clients(state: &AppState, keep_client_id: &str) {
     let stale: Vec<(String, String)> = state
         .http_clients
+        .read()
         .iter()
-        .filter(|entry| {
-            entry.key() != keep_client_id && entry.value().idle_for() > HTTP_CLIENT_IDLE_TTL
-        })
-        .map(|entry| (entry.key().clone(), entry.value().connection_id.clone()))
+        .filter(|(k, v)| k.as_str() != keep_client_id && v.idle_for() > HTTP_CLIENT_IDLE_TTL)
+        .map(|(k, v)| (k.clone(), v.connection_id.clone()))
         .collect();
     for (client_id, connection_id) in stale {
-        state.http_clients.remove(&client_id);
+        let removed = state.http_clients.write().remove(&client_id);
+        drop(removed);
         state.runtime.remove_connection(&connection_id);
     }
-    if state.http_clients.len() > MAX_HTTP_CLIENTS {
+    if state.http_clients.read().len() > MAX_HTTP_CLIENTS {
         let mut candidates: Vec<(std::time::Duration, String, String)> = state
             .http_clients
+            .read()
             .iter()
-            .filter(|entry| entry.key() != keep_client_id)
-            .map(|entry| {
-                (
-                    entry.value().idle_for(),
-                    entry.key().clone(),
-                    entry.value().connection_id.clone(),
-                )
-            })
+            .filter(|(k, _)| k.as_str() != keep_client_id)
+            .map(|(k, v)| (v.idle_for(), k.clone(), v.connection_id.clone()))
             .collect();
         // Evict most-idle (oldest touched) first.
         candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-        let to_drop = state.http_clients.len().saturating_sub(MAX_HTTP_CLIENTS);
+        let to_drop = state
+            .http_clients
+            .read()
+            .len()
+            .saturating_sub(MAX_HTTP_CLIENTS);
         for (_, client_id, connection_id) in candidates.into_iter().take(to_drop) {
-            state.http_clients.remove(&client_id);
+            let removed = state.http_clients.write().remove(&client_id);
+            drop(removed);
             state.runtime.remove_connection(&connection_id);
         }
     }
@@ -722,18 +723,19 @@ async fn handle_loopback_rpc(
         Err(err) => return json_resp(StatusCode::BAD_REQUEST, &json!({ "error": err })),
     };
 
-    let conn_state = state
-        .http_clients
-        .entry(client_id.clone())
-        .or_insert_with(|| {
-            Arc::new(ConnectionRpcState::new(
-                format!("http:{client_id}:{}", Uuid::new_v4()),
-                "http",
-                Some(WEBSOCKET_SUBPROTOCOL.to_owned()),
-            ))
-        })
-        .value()
-        .clone();
+    let conn_state = Arc::clone(
+        state
+            .http_clients
+            .write()
+            .entry(client_id.clone())
+            .or_insert_with(|| {
+                Arc::new(ConnectionRpcState::new(
+                    format!("http:{client_id}:{}", Uuid::new_v4()),
+                    "http",
+                    Some(WEBSOCKET_SUBPROTOCOL.to_owned()),
+                ))
+            }),
+    );
 
     conn_state.touch();
     evict_idle_http_clients(state, &client_id);

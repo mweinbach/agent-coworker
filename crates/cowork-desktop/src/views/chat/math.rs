@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
+use cowork_visualization::{EmbeddedFontFace, FontSvgRasterizer};
 use katex_native::katex::KatexContext;
-use katex_native::raster::rasterize;
 use katex_native::{Color as KatexColor, Layout as KatexLayout};
 use rune::{Align, Color, Cursor, El, Pixels, Span, TextStyle, Tx, col, el, row, text};
 use rune_kit::Kit;
@@ -1600,6 +1600,19 @@ pub fn color_to_katex_srgb(color: Color) -> KatexColor {
     }
 }
 
+fn math_svg_rasterizer() -> &'static FontSvgRasterizer {
+    static RASTERIZER: OnceLock<FontSvgRasterizer> = OnceLock::new();
+    RASTERIZER.get_or_init(|| {
+        FontSvgRasterizer::new(katex_native::FONTS.iter().map(|file| EmbeddedFontFace {
+            family: file.font.family.name().to_owned(),
+            post_script_name: file.postscript_name(),
+            data: file.data,
+            bold: file.font.bold,
+            italic: file.font.italic,
+        }))
+    })
+}
+
 fn rasterize_layout_to_entry(
     layout: &KatexLayout,
     px_per_em: f64,
@@ -1607,16 +1620,33 @@ fn rasterize_layout_to_entry(
     render_scale: f32,
     reuse_pixels: Option<Pixels>,
 ) -> CachedMathEntry {
-    match rasterize(layout, px_per_em, color) {
-        Some(rast) if rast.width > 0 && rast.height > 0 => {
+    let css = format!(
+        "rgba({},{},{},{})",
+        color.r,
+        color.g,
+        color.b,
+        f64::from(color.a) / 255.0
+    );
+    let source = if layout.tag.is_some() {
+        let body = KatexLayout {
+            tag: None,
+            ..layout.clone()
+        };
+        katex_native::svg::to_svg(&body, px_per_em, &css)
+    } else {
+        katex_native::svg::to_svg(layout, px_per_em, &css)
+    };
+    let baseline = layout.height * px_per_em;
+    match math_svg_rasterizer().rasterize_rgba(&source) {
+        Some((width, height, rgba)) if width > 0 && height > 0 => {
             let pixels = reuse_pixels.unwrap_or_default();
-            pixels.set(rast.width, rast.height, rast.rgba);
-            let height_pt = (rast.height as f32 / render_scale).max(1.0);
+            pixels.set(width, height, rgba);
+            let height_pt = (height as f32 / render_scale).max(1.0);
             CachedMathEntry::Ready {
                 pixels,
-                width_pt: (rast.width as f32 / render_scale).max(1.0),
+                width_pt: (width as f32 / render_scale).max(1.0),
                 height_pt,
-                baseline_pt: (rast.baseline as f32 / render_scale).clamp(0.0, height_pt),
+                baseline_pt: (baseline as f32 / render_scale).clamp(0.0, height_pt),
             }
         }
         _ => CachedMathEntry::Empty,

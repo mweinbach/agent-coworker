@@ -1,5 +1,3 @@
-use base64::Engine as _;
-
 use super::*;
 
 impl AppState {
@@ -408,7 +406,7 @@ fn attach_bytes_to_composer_impl(
     mime_type: String,
     bytes: &[u8],
 ) {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let encoded = data_encoding::BASE64.encode(bytes);
     if mime_type.starts_with("image/") {
         let (width, height) = probe_image_dimensions(bytes)
             .map(|(w, h)| (Some(w), Some(h)))

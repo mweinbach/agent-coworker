@@ -15,13 +15,13 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use cowork_config::sync::Mutex;
 use cowork_config::{LoadConfigOptions, load_config};
 use cowork_mcp::{
     McpConfigSource, McpServerAuthConfig, McpServerConfig, McpServerTransport,
     complete_mcp_oauth_callback, start_mcp_oauth_authorization, upsert_mcp_server,
     validate_mcp_server,
 };
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use uuid::Uuid;

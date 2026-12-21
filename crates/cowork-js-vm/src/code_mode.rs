@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use parking_lot::Mutex;
 use psychoscript::{
     Diagnostic, DiagnosticKind, Failure, HostError, HostFunction, HostResult, HostString,
     HostValue, Limits, MAX_VALUE_DEPTH_LIMIT, Namespace, ProgramOptions, Resolved, Runtime,
@@ -34,6 +33,7 @@ use crate::realm::{
     BoundedConsoleBuffer, DEFAULT_MAX_CONSOLE_LINE_CHARS, DEFAULT_MAX_CONSOLE_LOGS,
     DEFAULT_WALL_CLOCK_TIMEOUT_MS, VmError,
 };
+use crate::sync::Mutex;
 use crate::transpile::{CODE_MODE_ENTRY_FUNCTION, compile_code_mode_function};
 use crate::{DEFAULT_ISOLATE_HEAP_LIMIT_BYTES, DEFAULT_ISOLATE_MAX_STACK_BYTES};
 

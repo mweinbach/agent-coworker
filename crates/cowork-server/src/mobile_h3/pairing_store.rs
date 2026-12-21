@@ -1,11 +1,12 @@
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use cowork_config::now_iso;
+use cowork_config::sync::RwLock;
 use cowork_config::{canonicalize_sync, ensure_private_dir_sync, write_text_file_atomic};
 use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode};
-use dashmap::DashMap;
 use data_encoding::BASE64URL_NOPAD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -67,18 +68,19 @@ pub enum ExpectedDeviceId<'a> {
     Header(Option<&'a str>),
 }
 
-fn store_locks() -> &'static DashMap<PathBuf, Arc<AsyncMutex<()>>> {
-    static LOCKS: OnceLock<DashMap<PathBuf, Arc<AsyncMutex<()>>>> = OnceLock::new();
-    LOCKS.get_or_init(DashMap::new)
+fn store_locks() -> &'static RwLock<HashMap<PathBuf, Arc<AsyncMutex<()>>>> {
+    static LOCKS: OnceLock<RwLock<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 fn lock_for_store(store_root: &Path) -> Arc<AsyncMutex<()>> {
     let key = canonicalize_sync(store_root);
-    store_locks()
-        .entry(key)
-        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-        .value()
-        .clone()
+    Arc::clone(
+        store_locks()
+            .write()
+            .entry(key)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+    )
 }
 
 fn resolve_devices_file(store_root: &Path) -> PathBuf {

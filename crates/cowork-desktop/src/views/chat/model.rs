@@ -11,7 +11,6 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use base64::Engine;
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use cowork_protocol::code_mode::{
     ParsedCodeModeCall, code_mode_parent_item_id, code_mode_root_item_id, extract_code_mode_calls,
@@ -1489,6 +1488,66 @@ fn shell_script<S: AsRef<str>>(argv: &[S]) -> Option<&str> {
         .then_some(script.as_ref())
 }
 
+/// Splits a shell-quoted command string into POSIX words (single/double quotes and backslash
+/// escapes), returning `None` on an unclosed quote or trailing backslash.
+fn split_posix_shell_words(input: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            c if c.is_whitespace() => {
+                if in_token {
+                    words.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_token = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => current.push(c),
+                    }
+                }
+            }
+            '"' => {
+                in_token = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            '\n' => {}
+                            c @ ('"' | '\\' | '$' | '`') => current.push(c),
+                            c => {
+                                current.push('\\');
+                                current.push(c);
+                            }
+                        },
+                        c => current.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                let escaped = chars.next()?;
+                if escaped != '\n' {
+                    in_token = true;
+                    current.push(escaped);
+                }
+            }
+            c => {
+                in_token = true;
+                current.push(c);
+            }
+        }
+    }
+    if in_token {
+        words.push(current);
+    }
+    Some(words)
+}
+
 /// Codex sends a shell-quoted string; other tools send argv. Unwrap only a
 /// standalone shell invocation. Keep the original text for ordinary commands.
 pub fn command_line(input: &Value) -> Option<String> {
@@ -1496,7 +1555,7 @@ pub fn command_line(input: &Value) -> Option<String> {
         Value::String(s) => {
             let s = s.trim();
             if command_shell(s.split_whitespace().next()?)
-                && let Some(argv) = shlex::split(s)
+                && let Some(argv) = split_posix_shell_words(s)
                 && let Some(script) = shell_script(&argv)
             {
                 script.to_string()
@@ -2712,8 +2771,8 @@ pub fn attachment_display_info(part: &TurnAttachmentInputPart) -> AttachmentDisp
     } = part
         && mime_type.starts_with("image/")
     {
-        info.decoded_image_bytes = base64::engine::general_purpose::STANDARD
-            .decode(content_base64.trim())
+        info.decoded_image_bytes = data_encoding::BASE64
+            .decode(content_base64.trim().as_bytes())
             .ok();
     }
     info

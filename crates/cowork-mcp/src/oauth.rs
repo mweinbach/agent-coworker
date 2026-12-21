@@ -4,13 +4,11 @@ use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::Query;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, Uri};
 use axum::response::Html;
 use axum::routing::get;
 use cowork_config::AgentConfig;
-use dashmap::DashMap;
-use parking_lot::Mutex;
+use cowork_config::sync::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -565,7 +563,8 @@ struct ActiveCallbackListener {
 }
 
 fn shutdown_callback_listener(map_key: &str) {
-    if let Some((_, mut listener)) = CALLBACK_LISTENERS.remove(map_key)
+    let removed = CALLBACK_LISTENERS.write().remove(map_key);
+    if let Some(mut listener) = removed
         && let Some(tx) = listener.shutdown_tx.take()
     {
         let _ = tx.send(());
@@ -573,8 +572,18 @@ fn shutdown_callback_listener(map_key: &str) {
 }
 
 fn remove_callback_listener_if_state(map_key: &str, expected_state: &str) {
-    if let Some((_, mut listener)) =
-        CALLBACK_LISTENERS.remove_if(map_key, |_, l| ct_eq(&l.state, expected_state))
+    let removed = {
+        let mut listeners = CALLBACK_LISTENERS.write();
+        if listeners
+            .get(map_key)
+            .is_some_and(|l| ct_eq(&l.state, expected_state))
+        {
+            listeners.remove(map_key)
+        } else {
+            None
+        }
+    };
+    if let Some(mut listener) = removed
         && let Some(tx) = listener.shutdown_tx.take()
     {
         let _ = tx.send(());
@@ -631,11 +640,11 @@ fn clear_pending_oauth_flow(
     });
 }
 
-static CALLBACK_LISTENERS: LazyLock<DashMap<String, ActiveCallbackListener>> =
-    LazyLock::new(DashMap::new);
+static CALLBACK_LISTENERS: LazyLock<RwLock<HashMap<String, ActiveCallbackListener>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
-static OAUTH_EXCHANGE_LOCKS: LazyLock<DashMap<String, Weak<tokio::sync::Mutex<()>>>> =
-    LazyLock::new(DashMap::new);
+static OAUTH_EXCHANGE_LOCKS: LazyLock<RwLock<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 struct ExchangeLockCleanup {
     map_key: String,
@@ -643,7 +652,18 @@ struct ExchangeLockCleanup {
 
 impl Drop for ExchangeLockCleanup {
     fn drop(&mut self) {
-        OAUTH_EXCHANGE_LOCKS.remove_if(&self.map_key, |_, weak| weak.strong_count() == 0);
+        let removed = {
+            let mut locks = OAUTH_EXCHANGE_LOCKS.write();
+            if locks
+                .get(&self.map_key)
+                .is_some_and(|weak| weak.strong_count() == 0)
+            {
+                locks.remove(&self.map_key)
+            } else {
+                None
+            }
+        };
+        drop(removed);
     }
 }
 
@@ -659,12 +679,13 @@ async fn acquire_exchange_lock(map_key: &str) -> ScopedExchangeLockGuard {
         map_key: map_key.to_owned(),
     };
     let lock = {
-        let mut entry = OAUTH_EXCHANGE_LOCKS.entry(map_key.to_owned()).or_default();
-        if let Some(existing) = entry.value().upgrade() {
+        let mut locks = OAUTH_EXCHANGE_LOCKS.write();
+        let entry = locks.entry(map_key.to_owned()).or_default();
+        if let Some(existing) = entry.upgrade() {
             existing
         } else {
             let fresh = Arc::new(tokio::sync::Mutex::new(()));
-            *entry.value_mut() = Arc::downgrade(&fresh);
+            *entry = Arc::downgrade(&fresh);
             fresh
         }
     };
@@ -1076,7 +1097,7 @@ async fn discover_oauth_endpoints(
 
 fn random_base64url(num_bytes: usize) -> String {
     let mut buf = vec![0u8; num_bytes];
-    rand::fill(&mut buf);
+    getrandom::fill(&mut buf).expect("OS CSPRNG unavailable");
     data_encoding::BASE64URL_NOPAD.encode(&buf)
 }
 
@@ -1112,7 +1133,11 @@ async fn spawn_loopback_callback_server(
     let state_for_route = expected_state.clone();
     let app = Router::new().route(
         "/oauth/callback",
-        get(move |Query(params): Query<HashMap<String, String>>| {
+        get(move |uri: Uri| {
+            let params: HashMap<String, String> =
+                url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+                    .into_owned()
+                    .collect();
             let captured = Arc::clone(&captured_for_route);
             let notify_cb = Arc::clone(&notify_for_route);
             let exp_state = state_for_route.clone();
@@ -1162,7 +1187,7 @@ async fn spawn_loopback_callback_server(
     );
     // Register before spawning so a fast server exit can always remove its matching entry.
     let (cleanup_key, returned_shutdown_tx) = if let Some((map_key, expires_at)) = registration {
-        CALLBACK_LISTENERS.insert(
+        let replaced = CALLBACK_LISTENERS.write().insert(
             map_key.clone(),
             ActiveCallbackListener {
                 state: expected_state.clone(),
@@ -1172,6 +1197,7 @@ async fn spawn_loopback_callback_server(
                 expires_at,
             },
         );
+        drop(replaced);
         (Some(map_key), None)
     } else {
         (None, Some(shutdown_tx))
@@ -1476,7 +1502,8 @@ pub async fn wait_and_complete_auto_mcp_oauth(
     let map_key = listener_map_key(&cred_path, &resolved.config.name);
 
     let (expected_state, captured_arc, notify, expires_at) = {
-        let Some(listener) = CALLBACK_LISTENERS.get(&map_key) else {
+        let listeners = CALLBACK_LISTENERS.read();
+        let Some(listener) = listeners.get(&map_key) else {
             return Ok(None);
         };
         (
@@ -1492,6 +1519,7 @@ pub async fn wait_and_complete_auto_mcp_oauth(
             return Ok(None);
         }
         let still_current = CALLBACK_LISTENERS
+            .read()
             .get(&map_key)
             .is_some_and(|l| ct_eq(&l.state, &expected_state));
         if !still_current {
@@ -1647,7 +1675,8 @@ async fn complete_mcp_oauth_callback_locked(
         let mut captured = None;
         for _ in 0..40 {
             let outcome = {
-                let Some(listener) = CALLBACK_LISTENERS.get(map_key) else {
+                let listeners = CALLBACK_LISTENERS.read();
+                let Some(listener) = listeners.get(map_key) else {
                     break;
                 };
                 if listener.expires_at < now_epoch_ms() || !ct_eq(&listener.state, &pending.state) {
@@ -2718,9 +2747,9 @@ mod tests {
         .await
         .unwrap();
         let guard = PendingCallbackListenerGuard::new(key_guard.clone(), "state-1".to_owned());
-        assert!(CALLBACK_LISTENERS.contains_key(&key_guard));
+        assert!(CALLBACK_LISTENERS.read().contains_key(&key_guard));
         drop(guard);
-        assert!(!CALLBACK_LISTENERS.contains_key(&key_guard));
+        assert!(!CALLBACK_LISTENERS.read().contains_key(&key_guard));
 
         // Disarmed guard leaves the listener registered.
         let (_, _, _, _) = spawn_loopback_callback_server(
@@ -2733,15 +2762,15 @@ mod tests {
         let mut guard = PendingCallbackListenerGuard::new(key_guard.clone(), "state-2".to_owned());
         guard.disarm();
         drop(guard);
-        assert!(CALLBACK_LISTENERS.contains_key(&key_guard));
+        assert!(CALLBACK_LISTENERS.read().contains_key(&key_guard));
         // A stale guard for an older state must not remove the newer entry.
         drop(PendingCallbackListenerGuard::new(
             key_guard.clone(),
             "state-1".to_owned(),
         ));
-        assert!(CALLBACK_LISTENERS.contains_key(&key_guard));
+        assert!(CALLBACK_LISTENERS.read().contains_key(&key_guard));
         shutdown_callback_listener(&key_guard);
-        assert!(!CALLBACK_LISTENERS.contains_key(&key_guard));
+        assert!(!CALLBACK_LISTENERS.read().contains_key(&key_guard));
 
         // Short TTL expiry removes the entry from `CALLBACK_LISTENERS`.
         let key_ttl = format!("test-ttl-{}", uuid::Uuid::new_v4());
@@ -2752,15 +2781,15 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(CALLBACK_LISTENERS.contains_key(&key_ttl));
+        assert!(CALLBACK_LISTENERS.read().contains_key(&key_ttl));
         for _ in 0..40 {
-            if !CALLBACK_LISTENERS.contains_key(&key_ttl) {
+            if !CALLBACK_LISTENERS.read().contains_key(&key_ttl) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(
-            !CALLBACK_LISTENERS.contains_key(&key_ttl),
+            !CALLBACK_LISTENERS.read().contains_key(&key_ttl),
             "expired listener entry must be removed from CALLBACK_LISTENERS"
         );
     }
@@ -2770,7 +2799,7 @@ mod tests {
         let key = format!("test-lock-{}", uuid::Uuid::new_v4());
         {
             let _g1 = acquire_exchange_lock(&key).await;
-            assert!(OAUTH_EXCHANGE_LOCKS.contains_key(&key));
+            assert!(OAUTH_EXCHANGE_LOCKS.read().contains_key(&key));
 
             // Spawn a waiter that is cancelled while blocked on `_g1`.
             let key_waiter = key.clone();
@@ -2780,10 +2809,10 @@ mod tests {
             tokio::task::yield_now().await;
             waiter.abort();
             let _ = waiter.await;
-            assert!(OAUTH_EXCHANGE_LOCKS.contains_key(&key));
+            assert!(OAUTH_EXCHANGE_LOCKS.read().contains_key(&key));
         }
         assert!(
-            !OAUTH_EXCHANGE_LOCKS.contains_key(&key),
+            !OAUTH_EXCHANGE_LOCKS.read().contains_key(&key),
             "unused OAUTH_EXCHANGE_LOCKS entry must be pruned after release"
         );
     }

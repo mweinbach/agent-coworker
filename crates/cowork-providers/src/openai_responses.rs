@@ -42,7 +42,7 @@ pub struct OpenAiResponsesTransport {
     /// `previous_response_id` handles OpenAI rejected through this transport. The harness
     /// retries a failed step with the same request (and the server builds one transport per
     /// turn), so a handle rejected once is never sent again from this instance.
-    rejected_response_ids: Arc<parking_lot::Mutex<HashSet<String>>>,
+    rejected_response_ids: Arc<cowork_config::sync::Mutex<HashSet<String>>>,
 }
 
 impl Default for OpenAiResponsesTransport {

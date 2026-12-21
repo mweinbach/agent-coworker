@@ -338,8 +338,6 @@ pub fn materialize_artifact_preview_file(
     mime_type: &str,
     data_url: &str,
 ) -> Result<PathBuf> {
-    use base64::Engine as _;
-
     let trimmed = data_url.trim();
     let Some(rest) = trimmed.strip_prefix("data:") else {
         bail!("Artifact preview must be a data: URL.");
@@ -365,8 +363,8 @@ pub fn materialize_artifact_preview_file(
     if cleaned_b64.len() > MAX_ARTIFACT_PREVIEW_OPEN_BYTES.saturating_mul(2) {
         bail!("Artifact preview exceeds maximum allowed size.");
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(&cleaned_b64)
+    let bytes = data_encoding::BASE64
+        .decode(cleaned_b64.as_bytes())
         .context("Failed to decode artifact preview base64 payload")?;
     if bytes.is_empty() || bytes.len() > MAX_ARTIFACT_PREVIEW_OPEN_BYTES {
         bail!("Artifact preview payload size is out of bounds.");

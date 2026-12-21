@@ -4,8 +4,8 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
+use cowork_config::sync::RwLock;
 use cowork_js_vm::{DEFAULT_INSPECTION_TIMEOUT_MS, inspect_workflow_source};
-use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

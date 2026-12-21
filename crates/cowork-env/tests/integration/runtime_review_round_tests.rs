@@ -164,11 +164,10 @@ mod unix {
     use cowork_env::{
         EnvError, PreparedRuntime, RuntimeBootstrapPhase, RuntimeInstallOptions, RuntimePackId,
         StartupProgressEvent, TrustedKeyRing, bootstrap_lock_path, build_signed_v1_zip_fixture,
-        build_signed_v2_pack_tar_zst_fixture, install_v1_zip_runtime, install_v2_pack_set,
-        read_current_pointer, resolve_host_asset, runtime_root_dir, verify_installed_runtime,
-        with_runtime_bootstrap_lock_sync,
+        build_signed_v2_pack_tar_zst_fixture, ed25519_public_key_bytes_from_seed,
+        install_v1_zip_runtime, install_v2_pack_set, read_current_pointer, resolve_host_asset,
+        runtime_root_dir, verify_installed_runtime, with_runtime_bootstrap_lock_sync,
     };
-    use ed25519_dalek::SigningKey;
 
     use super::*;
 
@@ -181,11 +180,14 @@ mod unix {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    fn keys() -> (String, SigningKey, TrustedKeyRing) {
+    fn keys() -> (String, [u8; 32], TrustedKeyRing) {
         let key_id = "test-review-round-key".to_owned();
-        let signing_key = SigningKey::from_bytes(&[0x5a_u8; 32]);
+        let signing_key = [0x5a_u8; 32];
         let mut ring = TrustedKeyRing::with_official_defaults();
-        ring.insert_verifying_key(key_id.clone(), signing_key.verifying_key());
+        ring.insert_verifying_key(
+            key_id.clone(),
+            ed25519_public_key_bytes_from_seed(&signing_key),
+        );
         (key_id, signing_key, ring)
     }
 
@@ -239,7 +241,7 @@ printf '%%PDF-1.4\n%%%%EOF\n' > "$outdir/$stem.pdf"
         root: PathBuf,
         home: PathBuf,
         key_id: String,
-        signing_key: SigningKey,
+        signing_key: [u8; 32],
         trusted_keys: TrustedKeyRing,
     }
 

@@ -21,7 +21,7 @@ const SEED: [u8; 32] = [7u8; 32];
 const FEED_URL: &str = "https://updates.example.test/latest.json";
 
 fn pubkey_b64(seed: &[u8; 32]) -> String {
-    BASE64_STANDARD.encode(public_key_from_secret(seed))
+    BASE64_STANDARD.encode(&public_key_from_secret(seed))
 }
 
 fn packaged_config() -> UpdaterConfig {
@@ -73,7 +73,7 @@ fn initial_state_requires_packaged_build_and_valid_key() {
         Some(DISABLED_BAD_PUBKEY_REASON)
     );
 
-    cfg.pubkey = Some(BASE64_STANDARD.encode([1u8; 16]));
+    cfg.pubkey = Some(BASE64_STANDARD.encode(&[1u8; 16]));
     assert_eq!(
         compute_initial_state(&cfg).notes.as_deref(),
         Some(DISABLED_BAD_PUBKEY_REASON)
@@ -88,7 +88,7 @@ fn initial_state_requires_packaged_build_and_valid_key() {
 #[test]
 fn decode_public_key_accepts_padded_base64_with_whitespace() {
     let key = public_key_from_secret(&SEED);
-    let raw = format!("  {}\n", BASE64_STANDARD.encode(key));
+    let raw = format!("  {}\n", BASE64_STANDARD.encode(&key));
     assert_eq!(decode_public_key(&raw), Some(key));
     assert_eq!(decode_public_key(""), None);
 }

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use cowork_config::sync::Mutex;
 use cowork_config::{
     AgentConfig, ProviderName, SandboxConfig, SandboxMode, ToolCallingConfig, UserProfile,
 };
@@ -25,7 +26,6 @@ use cowork_storage::{
 use cowork_tools::{
     AgentControlBridge, resolve_context_mode_and_briefing, validate_and_resolve_target_paths,
 };
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;

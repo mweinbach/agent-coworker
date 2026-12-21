@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{LoadConfigOptions, load_config};
 use cowork_harness::agents::{
     AgentControl, AgentControlConfig, AgentSpawnRequest, ChildTurnError, ChildTurnExecutor,
@@ -17,7 +18,6 @@ use cowork_inference::{
     CanonicalMessage, ContentBlock, MessageRole, ProviderOpaqueMeta, TurnUsage,
 };
 use cowork_storage::{SessionDb, SessionDbOptions};
-use parking_lot::Mutex;
 use serde_json::Value;
 use uuid::Uuid;
 

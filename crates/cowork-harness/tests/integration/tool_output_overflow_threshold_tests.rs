@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{LoadConfigOptions, ProviderName, load_config};
 use cowork_harness::{
     HarnessEventSink, InteractionManager, SteerCoordinator, TurnRunConfig, TurnStepRunner,
@@ -21,7 +22,6 @@ use cowork_providers::{
     ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
 };
 use cowork_tools::{DEFAULT_TOOL_OUTPUT_OVERFLOW_CHARS, ToolExecutionContext};
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 

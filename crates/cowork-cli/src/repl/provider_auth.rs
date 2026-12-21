@@ -6,6 +6,134 @@ use serde_json::{Map, Value, json};
 
 use super::{ActiveReplSession, PromptInputSource, PromptReply, sanitize};
 
+#[cfg(unix)]
+fn read_password_from_stdin() -> io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+
+    struct EchoGuard {
+        fd: libc::c_int,
+        orig: libc::termios,
+    }
+
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.fd` is stdin and `self.orig` was initialized by `tcgetattr`.
+            unsafe {
+                libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+            }
+        }
+    }
+
+    let stdin = io::stdin();
+    let fd = stdin.as_raw_fd();
+    let mut orig = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: `fd` is a valid terminal descriptor and `orig` points to writable `termios`.
+    if unsafe { libc::tcgetattr(fd, orig.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `tcgetattr` returned 0, so `orig` is initialized.
+    let orig = unsafe { orig.assume_init() };
+    let mut hidden = orig;
+    hidden.c_lflag &= !libc::ECHO;
+    hidden.c_lflag |= libc::ECHONL;
+    // SAFETY: `fd` is valid and `hidden` is a modified copy of `orig`.
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _guard = EchoGuard { fd, orig };
+
+    // Use `Read::read` rather than `BufRead::read_line` so `EINTR` surfaces as `Interrupted`.
+    let mut lock = stdin.lock();
+    let mut bytes = Vec::new();
+    let mut byte = [0_u8; 1];
+    loop {
+        match lock.read(&mut byte) {
+            Ok(0) if bytes.is_empty() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected end of file",
+                ));
+            }
+            Ok(0) => break,
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) => bytes.push(byte[0]),
+            Err(err) => return Err(err),
+        }
+    }
+    while matches!(bytes.last(), Some(b'\r' | b'\n')) {
+        bytes.pop();
+    }
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+#[cfg(windows)]
+fn read_password_from_stdin() -> io::Result<String> {
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_MODE, ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
+        SetConsoleMode,
+    };
+
+    struct ConsoleModeGuard {
+        handle: HANDLE,
+        orig: CONSOLE_MODE,
+    }
+
+    impl Drop for ConsoleModeGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.handle` is the verified standard input console handle acquired below.
+            unsafe {
+                SetConsoleMode(self.handle, self.orig);
+            }
+        }
+    }
+
+    // SAFETY: `GetStdHandle` is safe to call with `STD_INPUT_HANDLE`.
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    if handle.is_null() {
+        return Err(io::Error::other("standard input handle unavailable"));
+    }
+    let mut orig: CONSOLE_MODE = 0;
+    // SAFETY: `handle` is valid and `orig` is writable.
+    if unsafe { GetConsoleMode(handle, &mut orig) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: clears only `ENABLE_ECHO_INPUT` on the verified console input handle.
+    if unsafe { SetConsoleMode(handle, orig & !ENABLE_ECHO_INPUT) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _guard = ConsoleModeGuard { handle, orig };
+
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line)? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unexpected end of file",
+        ));
+    }
+    let trimmed_len = line.trim_end_matches(['\r', '\n']).len();
+    line.truncate(trimmed_len);
+    Ok(line)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_password_from_stdin() -> io::Result<String> {
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line)? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unexpected end of file",
+        ));
+    }
+    let trimmed_len = line.trim_end_matches(['\r', '\n']).len();
+    line.truncate(trimmed_len);
+    Ok(line)
+}
+
 async fn read_auth_input(
     source: &mut PromptInputSource,
     prompt: &str,
@@ -26,15 +154,15 @@ async fn read_auth_input(
             PromptInputSource::Interactive(_) => {
                 let input = tokio::task::spawn_blocking(|| {
                     if io::stdin().is_terminal() {
-                        // The password reader raises SIGINT on Ctrl-C. Keep the REPL alive so
-                        // its reader can restore terminal echo and return Interrupted.
+                        // Keep the REPL alive on Ctrl-C so the password reader can restore
+                        // terminal echo and return Interrupted.
                         #[cfg(unix)]
                         let _interrupt = tokio::signal::unix::signal(
                             tokio::signal::unix::SignalKind::interrupt(),
                         )?;
                         #[cfg(windows)]
                         let _interrupt = tokio::signal::windows::ctrl_c()?;
-                        rpassword::read_password().map(PromptReply::Line)
+                        read_password_from_stdin().map(PromptReply::Line)
                     } else {
                         let mut line = String::new();
                         match io::stdin().read_line(&mut line)? {

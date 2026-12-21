@@ -11,7 +11,6 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use base64::Engine as _;
 use rune::{
     Align, Color, Cursor, El, Icon, Image, ImageCache, Pixels, ScrollSpec, SurfaceFit, TextStyle,
     Tx, col, el, icon, memo, row, text,
@@ -263,13 +262,9 @@ fn decode_data_uri_payload(uri: &str) -> Option<Arc<CachedDecodedSlide>> {
                     compact.push(b);
                 }
             }
-            base64::engine::general_purpose::STANDARD
-                .decode(&compact)
-                .ok()?
+            data_encoding::BASE64.decode(&compact).ok()?
         } else {
-            base64::engine::general_purpose::STANDARD
-                .decode(raw.as_bytes())
-                .ok()?
+            data_encoding::BASE64.decode(raw.as_bytes()).ok()?
         }
     } else if raw.contains('%') {
         decode_percent_encoded_bytes(raw)
@@ -313,6 +308,7 @@ fn svg_backdrop(bytes: &[u8]) -> Option<Vec<u8>> {
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 4096,
+            ..Default::default()
         },
     )
     .ok()?;
@@ -2003,7 +1999,7 @@ mod slide_cache_tests {
             );
             let uri = format!(
                 "data:image/svg+xml;base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(svg)
+                data_encoding::BASE64.encode(svg.as_bytes())
             );
             let visual = decode_slide_visual(&state, &uri, 220.0, false);
             let pixels = visual.pixels.expect("valid slide raster");
@@ -2026,7 +2022,7 @@ mod slide_cache_tests {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360"><rect width="640" height="360" fill="navy"/><text x="20" y="60">Review</text></svg>"#;
         let uri = format!(
             "data:image/svg+xml;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(svg)
+            data_encoding::BASE64.encode(svg.as_bytes())
         );
         let fp = uri_fingerprint(&uri);
         let thumb = decode_slide_visual(&state, &uri, THUMB_SIZE_PT, false)
@@ -2068,7 +2064,7 @@ mod slide_cache_tests {
             state.services.waker = Some(Arc::new(move || {
                 let _ = send.send(());
             }));
-            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let encoded = data_encoding::BASE64.encode(bytes.as_bytes());
             let uri = format!("data:{mime};base64,{encoded}");
             let before = poll_pending_slide_visuals(&state);
             let first = decode_slide_visual(&state, &uri, 220.0, false);

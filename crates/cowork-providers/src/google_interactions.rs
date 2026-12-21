@@ -31,11 +31,11 @@ const GOOGLE_COMPACTION_STEP_META_KEY: &str = "googleCompactionStep";
 const GOOGLE_COMPACTION_USAGE_META_KEY: &str = "googleCompactionUsage";
 const MAX_REJECTED_SYSTEM_INPUT_ENDPOINTS: usize = 512;
 
-static GOOGLE_SYSTEM_INPUT_REJECTED: OnceLock<parking_lot::RwLock<HashSet<String>>> =
+static GOOGLE_SYSTEM_INPUT_REJECTED: OnceLock<cowork_config::sync::RwLock<HashSet<String>>> =
     OnceLock::new();
 
-fn rejected_system_input_cache() -> &'static parking_lot::RwLock<HashSet<String>> {
-    GOOGLE_SYSTEM_INPUT_REJECTED.get_or_init(|| parking_lot::RwLock::new(HashSet::new()))
+fn rejected_system_input_cache() -> &'static cowork_config::sync::RwLock<HashSet<String>> {
+    GOOGLE_SYSTEM_INPUT_REJECTED.get_or_init(|| cowork_config::sync::RwLock::new(HashSet::new()))
 }
 
 fn system_input_cache_key(endpoint: &str, model_id: &str) -> String {

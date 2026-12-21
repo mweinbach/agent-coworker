@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use cowork_config::ProviderName;
-use parking_lot::Mutex;
+use cowork_config::sync::Mutex;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 

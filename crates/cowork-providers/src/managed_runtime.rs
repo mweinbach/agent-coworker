@@ -24,11 +24,11 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use cowork_config::sync::Mutex;
 use cowork_config::{
     ConfigError, FileLockOptions, ensure_private_dir_sync, file_lock_root_for_cowork_home,
     with_file_lock,
 };
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
@@ -533,8 +533,8 @@ pub async fn download_and_verify(
         file.flush()
             .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
         let actual = match (sha256, sha512) {
-            (Some(h), _) => hex::encode(h.finalize()),
-            (_, Some(h)) => hex::encode(h.finalize()),
+            (Some(h), _) => data_encoding::HEXLOWER.encode(&h.finalize()),
+            (_, Some(h)) => data_encoding::HEXLOWER.encode(&h.finalize()),
             _ => unreachable!(),
         };
         if !actual.eq_ignore_ascii_case(expected_hex.trim()) {

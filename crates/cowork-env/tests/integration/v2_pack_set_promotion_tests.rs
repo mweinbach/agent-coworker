@@ -11,18 +11,20 @@ use std::path::{Path, PathBuf};
 use cowork_config::canonicalize_sync;
 use cowork_env::{
     RuntimeInstallOptions, RuntimePackId, TrustedKeyRing, build_signed_v2_pack_tar_zst_fixture,
-    install_v2_pack_set, read_current_pointer, resolve_host_asset, runtime_root_dir,
-    verify_installed_runtime,
+    ed25519_public_key_bytes_from_seed, install_v2_pack_set, read_current_pointer,
+    resolve_host_asset, runtime_root_dir, verify_installed_runtime,
 };
-use ed25519_dalek::SigningKey;
 
 const VERSION: &str = "2026-07-01";
 
-fn test_keypair() -> (String, SigningKey, TrustedKeyRing) {
+fn test_keypair() -> (String, [u8; 32], TrustedKeyRing) {
     let key_id = "test-runtime-key-1".to_owned();
-    let signing_key = SigningKey::from_bytes(&[0x42_u8; 32]);
+    let signing_key = [0x42_u8; 32];
     let mut ring = TrustedKeyRing::with_official_defaults();
-    ring.insert_verifying_key(key_id.clone(), signing_key.verifying_key());
+    ring.insert_verifying_key(
+        key_id.clone(),
+        ed25519_public_key_bytes_from_seed(&signing_key),
+    );
     (key_id, signing_key, ring)
 }
 

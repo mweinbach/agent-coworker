@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 
 pub type MobileH3AdminState = crate::mobile_h3::server::MobileH3Server;
@@ -392,18 +391,36 @@ impl ShutdownCoordinator {
 
         if parent_managed {
             let stdin_coord = self.clone();
-            tokio::spawn(async move {
-                let mut stdin = tokio::io::stdin();
-                let mut buf = [0u8; 256];
-                loop {
-                    match stdin.read(&mut buf).await {
-                        Ok(0) | Err(_) => {
-                            stdin_coord.trigger();
-                            break;
+            let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+            if std::thread::Builder::new()
+                .name("stdin-eof".into())
+                .spawn(move || {
+                    use std::io::Read;
+                    let mut stdin = std::io::stdin();
+                    let mut buf = [0u8; 256];
+                    loop {
+                        match stdin.read(&mut buf) {
+                            Ok(0) => {
+                                let _ = eof_tx.send(());
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                let _ = eof_tx.send(());
+                                break;
+                            }
                         }
-                        Ok(_) => {}
                     }
-                }
+                })
+                .is_err()
+            {
+                stdin_coord.trigger();
+                return;
+            }
+            tokio::spawn(async move {
+                let _ = eof_rx.await;
+                stdin_coord.trigger();
             });
         }
     }

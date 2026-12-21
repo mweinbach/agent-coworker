@@ -14,6 +14,7 @@ use svgtypes::{
 
 pub const VISUALIZATION_MAX_SIDE: u32 = 1600;
 pub const VISUALIZATION_MAX_PIXELS: u32 = 1_200_000;
+#[cfg(test)]
 pub const VISUALIZATION_MAX_PNG_BYTES: usize = 700 * 1024;
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -59,6 +60,7 @@ pub(crate) fn rasterize(html: &str) -> Result<tiny_skia::Pixmap, String> {
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: 1536,
+            ..ParsingOptions::default()
         },
     )
     .map_err(|e| format!("Expected well-formed SVG or figure: {e}"))?;
@@ -222,14 +224,12 @@ pub(crate) fn rasterize(html: &str) -> Result<tiny_skia::Pixmap, String> {
     Ok(pixmap)
 }
 
+#[cfg(test)]
 pub fn render(html: &str) -> Result<Vec<u8>, String> {
     encode(&rasterize(html)?)
 }
 
-/// Validates and rasterizes an SVG document into straight-alpha sRGB RGBA pixels.
-/// `resvg` produces premultiplied pixels; Rune expects straight alpha.
-pub fn rasterize_rgba(html: &str) -> Result<(u32, u32, Vec<u8>), String> {
-    let pixmap = rasterize(html)?;
+fn demultiply_pixmap(pixmap: tiny_skia::Pixmap) -> (u32, u32, Vec<u8>) {
     let (w, h) = (pixmap.width(), pixmap.height());
     let mut pixels = pixmap.take();
     for px in pixels.as_chunks_mut::<4>().0 {
@@ -240,9 +240,16 @@ pub fn rasterize_rgba(html: &str) -> Result<(u32, u32, Vec<u8>), String> {
             }
         }
     }
-    Ok((w, h, pixels))
+    (w, h, pixels)
 }
 
+/// Validates and rasterizes an SVG document into straight-alpha sRGB RGBA pixels.
+/// `resvg` produces premultiplied pixels; Rune expects straight alpha.
+pub fn rasterize_rgba(html: &str) -> Result<(u32, u32, Vec<u8>), String> {
+    Ok(demultiply_pixmap(rasterize(html)?))
+}
+
+#[cfg(test)]
 pub(crate) fn encode(pixmap: &tiny_skia::Pixmap) -> Result<Vec<u8>, String> {
     let png = pixmap
         .encode_png()
@@ -254,6 +261,75 @@ pub(crate) fn encode(pixmap: &tiny_skia::Pixmap) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(png)
+}
+
+/// Explicit font face metadata for [`FontSvgRasterizer`], used when bundled font files
+/// (such as KaTeX's) have OS/2 style flags that cannot be read directly by `fontdb`.
+#[derive(Clone, Debug)]
+pub struct EmbeddedFontFace {
+    pub family: String,
+    pub post_script_name: String,
+    pub data: &'static [u8],
+    pub bold: bool,
+    pub italic: bool,
+}
+
+/// Cached `usvg`/`fontdb` rasterizer for trusted locally generated SVG markup (such as
+/// `katex-native::svg::to_svg` output), sharing this crate's `resvg` version.
+pub struct FontSvgRasterizer {
+    fontdb: Arc<usvg::fontdb::Database>,
+}
+
+impl FontSvgRasterizer {
+    /// Registers each embedded font face under its explicit family and style metadata.
+    pub fn new(faces: impl IntoIterator<Item = EmbeddedFontFace>) -> Self {
+        use usvg::fontdb;
+
+        let mut db = fontdb::Database::new();
+        for face in faces {
+            db.push_face_info(fontdb::FaceInfo {
+                id: fontdb::ID::dummy(),
+                source: fontdb::Source::Binary(Arc::new(face.data)),
+                index: 0,
+                families: vec![(face.family, fontdb::Language::English_UnitedStates)],
+                post_script_name: face.post_script_name,
+                style: if face.italic {
+                    fontdb::Style::Italic
+                } else {
+                    fontdb::Style::Normal
+                },
+                weight: if face.bold {
+                    fontdb::Weight::BOLD
+                } else {
+                    fontdb::Weight::NORMAL
+                },
+                stretch: fontdb::Stretch::Normal,
+                monospaced: false,
+            });
+        }
+        Self {
+            fontdb: Arc::new(db),
+        }
+    }
+
+    /// Rasterizes `svg_source` into straight-alpha sRGB RGBA `(width, height, rgba)`,
+    /// returning `None` if parsing fails or the resulting canvas is empty.
+    pub fn rasterize_rgba(&self, svg_source: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let options = usvg::Options {
+            resources_dir: None,
+            image_href_resolver: usvg::ImageHrefResolver {
+                resolve_data: Box::new(|_, _, _| None),
+                resolve_string: Box::new(|_, _| None),
+            },
+            fontdb: Arc::clone(&self.fontdb),
+            ..Default::default()
+        };
+        let tree = usvg::Tree::from_str(svg_source, &options).ok()?;
+        let size = tree.size().to_int_size();
+        let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height())?;
+        resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
+        Some(demultiply_pixmap(pixmap))
+    }
 }
 
 // Bound total raster work and the sum of all possible offscreen opacity/filter layers,
@@ -277,8 +353,9 @@ fn paint_budget(group: &usvg::Group, remaining: &mut f64) -> Result<(), String> 
         if let usvg::Node::Text(text) = node {
             paint_budget(text.flattened(), remaining)?;
         }
-        let bbox = node.abs_stroke_bounding_box();
-        let (mut bw, mut bh) = (bbox.width(), bbox.height());
+        let (mut bw, mut bh) = node
+            .abs_stroke_bounding_box()
+            .map_or((0.0, 0.0), |bbox| (bbox.width(), bbox.height()));
         let mut multiplier = 1.0;
         if let usvg::Node::Group(child) = node {
             paint_budget(child, remaining)?;
@@ -286,8 +363,9 @@ fn paint_budget(group: &usvg::Group, remaining: &mut f64) -> Result<(), String> 
                 continue;
             }
             if !child.filters().is_empty() {
-                let layer = child.abs_layer_bounding_box();
-                (bw, bh) = (layer.width(), layer.height());
+                (bw, bh) = child
+                    .abs_layer_bounding_box()
+                    .map_or((0.0, 0.0), |layer| (layer.width(), layer.height()));
                 let filter_work: usize = child
                     .filters()
                     .iter()

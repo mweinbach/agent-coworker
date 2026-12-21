@@ -15,7 +15,6 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use base64::Engine;
 use rune::{Color, El, ImageCache, Pixels, col, el, row, text};
 use rune_kit::{Dialog, Kit, SegmentedControl, Select};
 
@@ -424,13 +423,9 @@ fn decode_data_image(s: &AppState, src: &str, size_pt: f32) -> Option<Pixels> {
                                 compact.push(b);
                             }
                         }
-                        base64::engine::general_purpose::STANDARD
-                            .decode(&compact)
-                            .ok()?
+                        data_encoding::BASE64.decode(&compact).ok()?
                     } else {
-                        base64::engine::general_purpose::STANDARD
-                            .decode(raw.as_bytes())
-                            .ok()?
+                        data_encoding::BASE64.decode(raw.as_bytes()).ok()?
                     }
                 } else if raw.contains('%') {
                     decode_percent_encoded_bytes(raw)

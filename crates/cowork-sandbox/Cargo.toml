@@ -13,7 +13,6 @@ doctest = false
 cowork-config.workspace = true
 ignore.workspace = true
 notify.workspace = true
-parking_lot.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

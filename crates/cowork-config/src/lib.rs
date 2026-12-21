@@ -29,6 +29,7 @@ pub mod provider_specs;
 pub mod providers;
 pub mod sse;
 pub mod stores;
+pub mod sync;
 pub mod web_search_options;
 
 use serde::{Deserialize, Serialize};
@@ -41,7 +42,7 @@ pub use feature_flags::{
 };
 pub use file_lock::{
     FILE_LOCK_ACQUIRE_TIMEOUT_MS, FileLockOptions, file_lock_root_for_cowork_home,
-    lock_database_path_for, with_file_lock, with_file_lock_sync,
+    lock_database_path_for, with_file_lock, with_file_lock_sync, with_file_lock_sync_string,
 };
 pub use lmstudio::{
     DEFAULT_LM_STUDIO_BASE_URL, LmStudioDiscoveryEndpoint, lmstudio_discovery_cache_scope,

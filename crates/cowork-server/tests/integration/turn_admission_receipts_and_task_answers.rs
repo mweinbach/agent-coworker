@@ -721,7 +721,14 @@ async fn delete_during_turn_setup_rejects_start_before_inference() {
     // Drive delete to its settlement wait while the reserved turn has no active runner.
     let runtime = server.runtime();
     let mut deletion = Box::pin(runtime.delete_session(&iso.workspace, &thread_id));
-    assert!(futures_util::poll!(&mut deletion).is_pending());
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(
+            deletion.as_mut(),
+            cx,
+        )))
+        .await
+        .is_pending()
+    );
     assert!(runtime.load_thread(&thread_id).is_none(), "not tombstoned");
     assert!(
         runtime.get_live_thread(&thread_id).is_some(),

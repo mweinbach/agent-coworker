@@ -62,10 +62,10 @@ impl ProxyEnvKey {
     }
 }
 
-static SHARED_HTTP_CLIENT: parking_lot::Mutex<Option<(ProxyEnvKey, reqwest::Client)>> =
-    parking_lot::Mutex::new(None);
-static SHARED_LOOPBACK_HTTP_CLIENT: parking_lot::Mutex<Option<reqwest::Client>> =
-    parking_lot::Mutex::new(None);
+static SHARED_HTTP_CLIENT: cowork_config::sync::Mutex<Option<(ProxyEnvKey, reqwest::Client)>> =
+    cowork_config::sync::Mutex::new(None);
+static SHARED_LOOPBACK_HTTP_CLIENT: cowork_config::sync::Mutex<Option<reqwest::Client>> =
+    cowork_config::sync::Mutex::new(None);
 
 fn pooled_http_client(
     cache: &mut Option<(ProxyEnvKey, reqwest::Client)>,
@@ -514,7 +514,7 @@ mod tests {
                             }
                             tokio::time::sleep(gap).await;
                             let frame = frames[i % frames.len()].clone();
-                            Some((Ok::<_, Infallible>(bytes::Bytes::from(frame)), i + 1))
+                            Some((Ok::<_, Infallible>(axum::body::Bytes::from(frame)), i + 1))
                         }
                     });
                     Response::builder()

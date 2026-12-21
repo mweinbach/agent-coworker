@@ -10,7 +10,7 @@
 //!   `--mobile-h3*`, and `__sandbox-exec`; emits NDJSON `server_startup_progress` and
 //!   `server_listening` (`<100ms` cold start) and shuts down cleanly within `<10s` on `stdin` EOF
 //!   when `COWORK_DESKTOP_PARENT_MANAGED=1`.
-//! - **Mobile TLS & OpenTunnel**: `--mobile-h3` `rustls` + `rcgen` pairing metadata and admin routes.
+//! - **Mobile TLS & OpenTunnel**: `--mobile-h3` `rustls` + P-256 X.509 pairing metadata and admin routes.
 
 pub mod apple_title;
 pub mod default_global_skills;
@@ -40,19 +40,20 @@ pub mod workspace_file_monitor;
 mod workspace_servers;
 
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fmt;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use cowork_config::sync::RwLock;
 use cowork_config::{
     canonicalize_sync, ensure_ai_coworker_home, env_map_from_process, get_ai_coworker_paths,
     resolve_builtin_dir, resolve_home_dir,
 };
 use cowork_storage::{SessionDb, SessionDbOptions, ThreadJournal};
-use dashmap::DashMap;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -102,71 +103,372 @@ pub const DEFAULT_BIND_PORT: u16 = 7337;
 /// Default bind host for `--mobile-h3`.
 pub const DEFAULT_MOBILE_H3_HOST: &str = "0.0.0.0";
 
+const SERVER_CLI_HELP: &str = "\
+Cowork native Rust harness server
+
+Usage: cowork-server [OPTIONS]
+
+Options:
+  -d, --dir <DIR>                        Workspace root directory served by this instance
+  -H, --host <HOST>                      Bind host address [default: 127.0.0.1]
+  -p, --port <PORT>                      Bind TCP port (`0` requests an ephemeral OS-assigned port) [default: 7337]
+  -y, --yolo                             Disable interactive approval prompts while preserving hard sandbox floors
+  -j, --json                             Emit machine-readable NDJSON startup events (`server_listening`) on stdout
+      --mobile-h3                        Enable the Mobile TLS pairing and RPC/SSE listener
+      --mobile-h3-host <MOBILE_H3_HOST>  Bind host for the Mobile TLS listener [default: 0.0.0.0]
+      --mobile-h3-port <MOBILE_H3_PORT>  Bind port for the Mobile TLS listener (`0` selects an ephemeral port) [default: 0]
+  -h, --help                             Print help
+  -V, --version                          Print version
+";
+
+/// Error or early-exit output returned by [`ServerCli::try_parse_from`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliError {
+    exit_code: i32,
+    message: String,
+}
+
+impl CliError {
+    fn stdout(message: impl Into<String>) -> Self {
+        Self {
+            exit_code: 0,
+            message: message.into(),
+        }
+    }
+
+    fn usage(message: impl fmt::Display) -> Self {
+        Self {
+            exit_code: 2,
+            message: format!("error: {message}\n\nFor more information, try '--help'.\n"),
+        }
+    }
+
+    /// Exit status code (`0` for `--help`/`--version`, `2` for invalid arguments).
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+
+    /// Rendered message text destined for stdout (`exit_code == 0`) or stderr.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Writes the message to stdout or stderr and terminates the process with [`Self::exit_code`].
+    pub fn exit(&self) -> ! {
+        if self.exit_code == 0 {
+            let mut out = std::io::stdout().lock();
+            let _ = out
+                .write_all(self.message.as_bytes())
+                .and_then(|()| out.flush());
+        } else {
+            let mut err = std::io::stderr().lock();
+            let _ = err
+                .write_all(self.message.as_bytes())
+                .and_then(|()| err.flush());
+        }
+        std::process::exit(self.exit_code);
+    }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliError {}
+
 /// Command-line interface for the `cowork-server` sidecar and standalone daemon.
-#[derive(Debug, Clone, PartialEq, Eq, Parser)]
-#[command(
-    name = "cowork-server",
-    version,
-    about = "Cowork native Rust harness server"
-)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerCli {
     /// Workspace root directory served by this instance.
-    #[arg(short = 'd', long)]
     pub dir: Option<PathBuf>,
 
     /// Bind host address.
-    #[arg(short = 'H', long, default_value = DEFAULT_BIND_HOST)]
     pub host: String,
 
     /// Bind TCP port (`0` requests an ephemeral OS-assigned port).
-    #[arg(short = 'p', long, default_value_t = DEFAULT_BIND_PORT)]
     pub port: u16,
 
     /// Disable interactive approval prompts while preserving hard sandbox floors.
-    #[arg(short = 'y', long)]
     pub yolo: bool,
 
     /// Emit machine-readable NDJSON startup events (`server_listening`) on stdout.
-    #[arg(short = 'j', long)]
     pub json: bool,
 
     /// Enable the Mobile TLS pairing and RPC/SSE listener.
-    #[arg(long = "mobile-h3")]
     pub mobile_h3: bool,
 
     /// Bind host for the Mobile TLS listener.
-    #[arg(long = "mobile-h3-host", default_value = DEFAULT_MOBILE_H3_HOST)]
     pub mobile_h3_host: String,
 
     /// Bind port for the Mobile TLS listener (`0` selects an ephemeral port).
-    #[arg(long = "mobile-h3-port", default_value_t = 0)]
     pub mobile_h3_port: u16,
 
     /// Internal self-exec subcommands.
-    #[command(subcommand)]
     pub subcommand: Option<ServerSubcommand>,
 }
 
 /// Internal subcommands dispatched by `cowork-server`.
-#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerSubcommand {
     /// Internal OS sandbox execution helper (`cowork-server __sandbox-exec`).
-    #[command(name = "__sandbox-exec", hide = true)]
     SandboxExec {
         /// Serialized sandbox runner arguments.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
     /// Internal offscreen macOS WKWebView HTML preview helper (`cowork-server __html-preview`).
-    #[command(name = "__html-preview", hide = true)]
     HtmlPreview,
     /// Internal JSON-RPC schema & protocol manifest exporter (`cowork-server __export-jsonrpc-schema`).
-    #[command(name = "__export-jsonrpc-schema", hide = true)]
     ExportJsonRpcSchema {
         /// Emit the protocol method/namespace manifest instead of the full wire JSON Schema.
-        #[arg(long)]
         manifest: bool,
     },
+}
+
+impl ServerCli {
+    /// Parses CLI arguments from `std::env::args_os()`, exiting on `--help`, `--version`, or errors.
+    pub fn parse() -> Self {
+        Self::try_parse_from(std::env::args_os()).unwrap_or_else(|err| err.exit())
+    }
+
+    /// Parses CLI arguments from an argv-style iterator (where element 0 is the binary name).
+    pub fn try_parse_from<I, T>(itr: I) -> Result<Self, CliError>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString>,
+    {
+        let mut iter = itr.into_iter().map(Into::into);
+        let _bin = iter.next();
+
+        let mut cli = Self {
+            dir: None,
+            host: DEFAULT_BIND_HOST.to_owned(),
+            port: DEFAULT_BIND_PORT,
+            yolo: false,
+            json: false,
+            mobile_h3: false,
+            mobile_h3_host: DEFAULT_MOBILE_H3_HOST.to_owned(),
+            mobile_h3_port: 0,
+            subcommand: None,
+        };
+
+        let next_os =
+            |iter: &mut dyn Iterator<Item = OsString>, flag: &str| -> Result<OsString, CliError> {
+                iter.next()
+                    .ok_or_else(|| CliError::usage(format!("a value is required for '{flag}'")))
+            };
+        let next_str =
+            |iter: &mut dyn Iterator<Item = OsString>, flag: &str| -> Result<String, CliError> {
+                next_os(iter, flag)?
+                    .into_string()
+                    .map_err(|_| CliError::usage(format!("invalid UTF-8 value for '{flag}'")))
+            };
+        let parse_port = |raw: &str, flag: &str| -> Result<u16, CliError> {
+            raw.parse::<u16>().map_err(|err| {
+                CliError::usage(format!("invalid value '{raw}' for '{flag}': {err}"))
+            })
+        };
+
+        while let Some(raw_arg) = iter.next() {
+            let Some(token) = raw_arg.to_str() else {
+                return Err(CliError::usage(format!(
+                    "invalid UTF-8 argument '{}'",
+                    raw_arg.to_string_lossy()
+                )));
+            };
+
+            if token == "--" {
+                if let Some(extra) = iter.next() {
+                    return Err(CliError::usage(format!(
+                        "unexpected argument '{}'",
+                        extra.to_string_lossy()
+                    )));
+                }
+                break;
+            }
+
+            if let Some(long_body) = token.strip_prefix("--") {
+                let (name, inline) = match long_body.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (long_body, None),
+                };
+                let flag = format!("--{name}");
+                let reject_inline = |inline: Option<&str>| -> Result<(), CliError> {
+                    if let Some(val) = inline {
+                        Err(CliError::usage(format!(
+                            "unexpected value '{val}' for '{flag}'"
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                };
+                match name {
+                    "help" => {
+                        reject_inline(inline)?;
+                        return Err(CliError::stdout(SERVER_CLI_HELP));
+                    }
+                    "version" => {
+                        reject_inline(inline)?;
+                        return Err(CliError::stdout(format!(
+                            "cowork-server {}\n",
+                            env!("CARGO_PKG_VERSION")
+                        )));
+                    }
+                    "dir" => {
+                        cli.dir = Some(match inline {
+                            Some(v) => PathBuf::from(v),
+                            None => PathBuf::from(next_os(&mut iter, &flag)?),
+                        });
+                    }
+                    "host" => {
+                        cli.host = match inline {
+                            Some(v) => v.to_owned(),
+                            None => next_str(&mut iter, &flag)?,
+                        };
+                    }
+                    "port" => {
+                        let raw = match inline {
+                            Some(v) => v.to_owned(),
+                            None => next_str(&mut iter, &flag)?,
+                        };
+                        cli.port = parse_port(&raw, &flag)?;
+                    }
+                    "yolo" => {
+                        reject_inline(inline)?;
+                        cli.yolo = true;
+                    }
+                    "json" => {
+                        reject_inline(inline)?;
+                        cli.json = true;
+                    }
+                    "mobile-h3" => {
+                        reject_inline(inline)?;
+                        cli.mobile_h3 = true;
+                    }
+                    "mobile-h3-host" => {
+                        cli.mobile_h3_host = match inline {
+                            Some(v) => v.to_owned(),
+                            None => next_str(&mut iter, &flag)?,
+                        };
+                    }
+                    "mobile-h3-port" => {
+                        let raw = match inline {
+                            Some(v) => v.to_owned(),
+                            None => next_str(&mut iter, &flag)?,
+                        };
+                        cli.mobile_h3_port = parse_port(&raw, &flag)?;
+                    }
+                    _ => return Err(CliError::usage(format!("unexpected argument '{flag}'"))),
+                }
+                continue;
+            }
+
+            if let Some(shorts) = token.strip_prefix('-')
+                && !shorts.is_empty()
+            {
+                let mut chars = shorts.chars();
+                while let Some(ch) = chars.next() {
+                    let rest = chars.as_str();
+                    let attached = if rest.is_empty() {
+                        None
+                    } else {
+                        Some(rest.strip_prefix('=').unwrap_or(rest))
+                    };
+                    match ch {
+                        'h' => return Err(CliError::stdout(SERVER_CLI_HELP)),
+                        'V' => {
+                            return Err(CliError::stdout(format!(
+                                "cowork-server {}\n",
+                                env!("CARGO_PKG_VERSION")
+                            )));
+                        }
+                        'y' => cli.yolo = true,
+                        'j' => cli.json = true,
+                        'd' => {
+                            cli.dir = Some(match attached {
+                                Some(v) => PathBuf::from(v),
+                                None => PathBuf::from(next_os(&mut iter, "-d")?),
+                            });
+                            break;
+                        }
+                        'H' => {
+                            cli.host = match attached {
+                                Some(v) => v.to_owned(),
+                                None => next_str(&mut iter, "-H")?,
+                            };
+                            break;
+                        }
+                        'p' => {
+                            let raw = match attached {
+                                Some(v) => v.to_owned(),
+                                None => next_str(&mut iter, "-p")?,
+                            };
+                            cli.port = parse_port(&raw, "-p")?;
+                            break;
+                        }
+                        _ => return Err(CliError::usage(format!("unexpected argument '-{ch}'"))),
+                    }
+                }
+                continue;
+            }
+
+            match token {
+                "__sandbox-exec" => {
+                    let mut args = Vec::new();
+                    for rest in iter {
+                        let s = rest.into_string().map_err(|_| {
+                            CliError::usage("invalid UTF-8 argument passed to '__sandbox-exec'")
+                        })?;
+                        args.push(s);
+                    }
+                    cli.subcommand = Some(ServerSubcommand::SandboxExec { args });
+                    break;
+                }
+                "__html-preview" => {
+                    if let Some(rest) = iter.next() {
+                        let s = rest.to_str().ok_or_else(|| {
+                            CliError::usage("invalid UTF-8 argument passed to '__html-preview'")
+                        })?;
+                        match s {
+                            "-h" | "--help" => {
+                                return Err(CliError::stdout(
+                                    "Usage: cowork-server __html-preview\n",
+                                ));
+                            }
+                            _ => return Err(CliError::usage(format!("unexpected argument '{s}'"))),
+                        }
+                    }
+                    cli.subcommand = Some(ServerSubcommand::HtmlPreview);
+                    break;
+                }
+                "__export-jsonrpc-schema" => {
+                    let mut manifest = false;
+                    for rest in iter {
+                        let s = rest.to_str().ok_or_else(|| {
+                            CliError::usage(
+                                "invalid UTF-8 argument passed to '__export-jsonrpc-schema'",
+                            )
+                        })?;
+                        match s {
+                            "--manifest" => manifest = true,
+                            "-h" | "--help" => {
+                                return Err(CliError::stdout(
+                                    "Usage: cowork-server __export-jsonrpc-schema [--manifest]\n",
+                                ));
+                            }
+                            _ => return Err(CliError::usage(format!("unexpected argument '{s}'"))),
+                        }
+                    }
+                    cli.subcommand = Some(ServerSubcommand::ExportJsonRpcSchema { manifest });
+                    break;
+                }
+                _ => return Err(CliError::usage(format!("unexpected argument '{token}'"))),
+            }
+        }
+
+        Ok(cli)
+    }
 }
 
 /// Programmatic options for launching an in-process `cowork-server` instance.
@@ -451,7 +753,7 @@ async fn start_server_inner(
     desktop_state_watcher::start_for_runtime(&runtime, &shutdown);
     let app_state = AppState {
         runtime: runtime.clone(),
-        http_clients: Arc::new(DashMap::new()),
+        http_clients: Arc::new(RwLock::new(HashMap::new())),
         shutdown: shutdown.clone(),
         reported_working_directory: Arc::clone(&reported_working_directory),
     };
@@ -662,5 +964,63 @@ mod tests {
             sandbox_cli.subcommand,
             Some(ServerSubcommand::SandboxExec { .. })
         ));
+
+        let eq_cli = ServerCli::try_parse_from([
+            "cowork-server",
+            "--dir=/tmp/ws",
+            "--host=0.0.0.0",
+            "--port=8080",
+            "-jy",
+            "--mobile-h3-host=::1",
+            "--mobile-h3-port=9443",
+        ])
+        .unwrap();
+        assert_eq!(eq_cli.dir, Some(PathBuf::from("/tmp/ws")));
+        assert_eq!(eq_cli.host, "0.0.0.0");
+        assert_eq!(eq_cli.port, 8080);
+        assert!(eq_cli.json && eq_cli.yolo);
+        assert_eq!(eq_cli.mobile_h3_host, "::1");
+        assert_eq!(eq_cli.mobile_h3_port, 9443);
+
+        let schema_cli =
+            ServerCli::try_parse_from(["cowork-server", "__export-jsonrpc-schema", "--manifest"])
+                .unwrap();
+        assert_eq!(
+            schema_cli.subcommand,
+            Some(ServerSubcommand::ExportJsonRpcSchema { manifest: true })
+        );
+        let html_cli = ServerCli::try_parse_from(["cowork-server", "__html-preview"]).unwrap();
+        assert_eq!(html_cli.subcommand, Some(ServerSubcommand::HtmlPreview));
+
+        let version_err = ServerCli::try_parse_from(["cowork-server", "--version"]).unwrap_err();
+        assert_eq!(version_err.exit_code(), 0);
+        assert_eq!(
+            version_err.message(),
+            format!("cowork-server {}\n", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            ServerCli::try_parse_from(["cowork-server", "-V"])
+                .unwrap_err()
+                .exit_code(),
+            0
+        );
+        assert_eq!(
+            ServerCli::try_parse_from(["cowork-server", "--help"])
+                .unwrap_err()
+                .exit_code(),
+            0
+        );
+        assert_eq!(
+            ServerCli::try_parse_from(["cowork-server", "--unknown"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(
+            ServerCli::try_parse_from(["cowork-server", "--port=notaport"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
     }
 }

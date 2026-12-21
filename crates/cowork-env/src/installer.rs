@@ -10,29 +10,34 @@ use std::time::{Duration, Instant};
 
 use cowork_config::canonicalize_sync;
 use cowork_sandbox::{host_arch, host_platform};
+#[cfg(any(test, feature = "test-support"))]
 use data_encoding::BASE64;
-use ed25519_dalek::{Signer, SigningKey};
-use rayon::prelude::*;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::archive::assert_safe_relative_runtime_path;
 use crate::archive::{
-    ArchiveFormat, assert_safe_relative_runtime_path, detect_archive_format,
-    extract_v1_zip_archive, extract_v2_tar_zst_archive,
+    ArchiveFormat, detect_archive_format, extract_v1_zip_archive, extract_v2_tar_zst_archive,
 };
 use crate::error::{EnvError, Result};
+#[cfg(any(test, feature = "test-support"))]
+use crate::integrity::{hash_bytes_dual, try_map_parallel};
 use crate::integrity::{
-    hash_bytes_dual, hash_regular_file, remove_sealed_tree, seal_tree_readonly,
-    verify_ed25519_envelope, verify_installed_runtime, verify_integrity_tree_parallel,
+    hash_regular_file, remove_sealed_tree, seal_tree_readonly, verify_ed25519_envelope,
+    verify_installed_runtime, verify_integrity_tree_parallel,
 };
 use crate::manifest::{
-    InstalledRuntimePointer, IntegrityEntryKind, IntegrityFileEntry, PreparedRuntime,
-    RuntimeComponents, RuntimeIntegrityManifest, RuntimeManifest, RuntimeManifestComponent,
-    RuntimeManifestIntegrityRef, RuntimeManifestPaths, RuntimeManifestPayload,
-    RuntimeManifestSource, RuntimePackId, RuntimePackManifest, RuntimeProgressCallback,
-    RuntimeSignatureEnvelope, StartupProgressEvent, TrustedKeyRing, compatible_hosts_for_asset,
-    is_asset_compatible_with_host, resolve_host_asset, runtime_asset_file_name,
-    runtime_release_tag, validate_runtime_version,
+    InstalledRuntimePointer, PreparedRuntime, RuntimeComponents, RuntimeIntegrityManifest,
+    RuntimeManifest, RuntimeManifestPaths, RuntimePackId, RuntimePackManifest,
+    RuntimeProgressCallback, RuntimeSignatureEnvelope, StartupProgressEvent, TrustedKeyRing,
+    compatible_hosts_for_asset, is_asset_compatible_with_host, resolve_host_asset,
+    runtime_asset_file_name, runtime_release_tag, validate_runtime_version,
+};
+#[cfg(any(test, feature = "test-support"))]
+use crate::manifest::{
+    IntegrityEntryKind, IntegrityFileEntry, RuntimeManifestComponent, RuntimeManifestIntegrityRef,
+    RuntimeManifestPayload, RuntimeManifestSource,
 };
 use crate::shell::{ShellEnvOptions, build_canonical_shell_env, redact_secrets};
 
@@ -1306,7 +1311,7 @@ fn promote_staged_runtime(
 /// error rolls the promotion back and keeps the previous installation current.
 pub type RuntimeExecutableProbe = Arc<dyn Fn(&PreparedRuntime) -> Result<()> + Send + Sync>;
 
-type ProbeOverrides = parking_lot::Mutex<HashMap<PathBuf, (u64, RuntimeExecutableProbe)>>;
+type ProbeOverrides = cowork_config::sync::Mutex<HashMap<PathBuf, (u64, RuntimeExecutableProbe)>>;
 
 fn executable_probe_overrides() -> &'static ProbeOverrides {
     static OVERRIDES: OnceLock<ProbeOverrides> = OnceLock::new();
@@ -1687,8 +1692,7 @@ fn read_pack_id_from_tar_zst(archive_path: &Path) -> Result<RuntimePackId> {
         path: archive_path.to_path_buf(),
         source,
     })?;
-    let decoder = zstd::stream::read::Decoder::new(file)
-        .map_err(|e| EnvError::Archive(format!("zstd decode init failed: {e}")))?;
+    let decoder = rune_zstd::Decoder::new(file);
     let mut tar_archive = tar::Archive::new(decoder);
     let entries = tar_archive
         .entries()
@@ -2103,7 +2107,7 @@ async fn download_runtime_release_streaming(
     tokio::io::AsyncWriteExt::flush(&mut out_file).await?;
     drop(out_file);
 
-    let actual_sha256 = hex::encode(sha256_hasher.finalize());
+    let actual_sha256 = data_encoding::HEXLOWER.encode(&sha256_hasher.finalize());
     if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
         let _ = std::fs::remove_file(&partial_path);
         return Err(EnvError::Integrity(format!(
@@ -2560,6 +2564,7 @@ async fn recover_with_fallback_runtime_async(
         .map_err(|e| EnvError::Lock(format!("Runtime fallback join failure: {e}")))?
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn collect_integrity_entries_parallel(
     root: &Path,
     excluded: &HashSet<&str>,
@@ -2599,9 +2604,9 @@ fn collect_integrity_entries_parallel(
     disk_entries.sort_by(|a, b| a.0.cmp(&b.0));
     trusted_symlinks.sort();
 
-    let files = disk_entries
-        .par_iter()
-        .map(|(rel, full, is_link)| -> Result<IntegrityFileEntry> {
+    let files = try_map_parallel(
+        &disk_entries,
+        |(rel, full, is_link)| -> Result<IntegrityFileEntry> {
             if *is_link {
                 let target = std::fs::read_link(full)?
                     .to_string_lossy()
@@ -2624,26 +2629,30 @@ fn collect_integrity_entries_parallel(
                     blake3: Some(blake3),
                 })
             }
-        })
-        .collect::<Result<Vec<_>>>()?;
+        },
+    )?;
 
     Ok((files, trusted_symlinks))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn sign_bytes_envelope(
     bytes: &[u8],
     key_id: &str,
-    signing_key: &SigningKey,
+    signing_key_seed: &[u8; 32],
 ) -> RuntimeSignatureEnvelope {
-    let sig = signing_key.sign(bytes);
+    let key_pair = aws_lc_rs::signature::Ed25519KeyPair::from_seed_unchecked(signing_key_seed)
+        .expect("valid 32-byte Ed25519 signing seed");
+    let sig = key_pair.sign(bytes);
     RuntimeSignatureEnvelope {
         schema_version: 1,
         algorithm: "Ed25519".to_owned(),
         key_id: key_id.to_owned(),
-        signature: BASE64.encode(&sig.to_bytes()),
+        signature: BASE64.encode(sig.as_ref()),
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn detect_staging_manifest_paths(staging: &Path) -> RuntimeManifestPaths {
     let pick = |rel: &str| staging.join(rel).exists().then(|| rel.to_owned());
     let poppler_bin = staging
@@ -2679,12 +2688,13 @@ fn detect_staging_manifest_paths(staging: &Path) -> RuntimeManifestPaths {
 }
 
 /// Builds a signed v1 `.zip` Cowork runtime archive from `staging_dir` for packaging or deterministic offline tests.
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_signed_v1_zip_fixture(
     staging_dir: &Path,
     version: &str,
     asset: &str,
     key_id: &str,
-    signing_key: &SigningKey,
+    signing_key_seed: &[u8; 32],
     output_zip_path: &Path,
 ) -> Result<()> {
     let tmp_build = staging_dir
@@ -2784,7 +2794,7 @@ pub fn build_signed_v1_zip_fixture(
         entrypoints,
     };
     let int_bytes = serde_json::to_vec_pretty(&integrity).unwrap();
-    let sig_env = sign_bytes_envelope(&int_bytes, key_id, signing_key);
+    let sig_env = sign_bytes_envelope(&int_bytes, key_id, signing_key_seed);
 
     std::fs::write(tmp_build.join("runtime-integrity.json"), &int_bytes)?;
     std::fs::write(
@@ -2845,6 +2855,7 @@ pub fn build_signed_v1_zip_fixture(
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn belongs_to_pack(rel_path: &str, pack_id: RuntimePackId) -> bool {
     match pack_id {
         RuntimePackId::Core => {
@@ -2866,13 +2877,14 @@ fn belongs_to_pack(rel_path: &str, pack_id: RuntimePackId) -> bool {
 }
 
 /// Builds a signed modular v2 `.tar.zst` runtime pack (`core`, `python-wheels`, or `libreoffice`).
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_signed_v2_pack_tar_zst_fixture(
     staging_dir: &Path,
     pack_id: RuntimePackId,
     version: &str,
     asset: &str,
     key_id: &str,
-    signing_key: &SigningKey,
+    signing_key_seed: &[u8; 32],
     output_tar_zst_path: &Path,
 ) -> Result<()> {
     let tmp_pack = staging_dir.parent().unwrap_or(staging_dir).join(format!(
@@ -3013,7 +3025,7 @@ pub fn build_signed_v2_pack_tar_zst_fixture(
         entrypoints: BTreeMap::new(),
     };
     let int_bytes = serde_json::to_vec_pretty(&integrity).unwrap();
-    let sig_env = sign_bytes_envelope(&int_bytes, key_id, signing_key);
+    let sig_env = sign_bytes_envelope(&int_bytes, key_id, signing_key_seed);
 
     std::fs::write(tmp_pack.join("pack-integrity.json"), &int_bytes)?;
     std::fs::write(
@@ -3022,8 +3034,7 @@ pub fn build_signed_v2_pack_tar_zst_fixture(
     )?;
 
     let out_file = File::create(output_tar_zst_path)?;
-    let encoder = zstd::stream::write::Encoder::new(out_file, 3)
-        .map_err(|e| EnvError::Archive(format!("zstd encoder init failed: {e}")))?;
+    let encoder = rune_zstd::Encoder::new(out_file, 3);
     let mut tar_builder = tar::Builder::new(encoder);
     tar_builder.follow_symlinks(false);
     tar_builder

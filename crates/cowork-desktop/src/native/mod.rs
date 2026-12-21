@@ -44,7 +44,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use cowork_config::canonicalize_sync;
 use rune::{App, AppHandle};
 use serde_json::{Map, Value, json};
@@ -426,7 +425,6 @@ pub fn configure_app(app: App<AppState>) -> App<AppState> {
         .on_quit(|state, _tx| {
             flush_window_bounds_for("main");
             on_shutdown(state);
-            crate::views::preview::pdf_gpu::settle();
         })
 }
 
@@ -1637,8 +1635,7 @@ impl NativeWorkerContext {
                                     "\"{filename_for_task}\" changed size while reading and exceeds the 10 MB inline limit. Please attach it again."
                                 ));
                             }
-                            let content_base64 =
-                                base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            let content_base64 = data_encoding::BASE64.encode(&bytes);
                             let (data_url, width, height) = if mime_for_task.starts_with("image/") {
                                 let (w, h) = crate::state::probe_image_dimensions(&bytes)
                                     .map(|(w, h)| (Some(w), Some(h)))

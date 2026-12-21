@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use cowork_config::ProviderName;
+use cowork_config::sync::Mutex;
 use cowork_harness::{
     HarnessEventSink, InteractionManager, SteerCoordinator, TurnRunConfig, TurnStepRunner,
 };
@@ -21,7 +22,6 @@ use cowork_providers::{
     ProviderStepRequest, ProviderStepResult, ProviderTransport, StreamEventCallback,
 };
 use cowork_tools::ToolExecutionContext;
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 struct NullSink;

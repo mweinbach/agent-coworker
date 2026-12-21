@@ -10,7 +10,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 
-use base64::Engine as _;
 use rune::{
     Cx, El, Image, ImageCache, Pixels, ScrollSpec, SurfaceFit, TextEdit, col, el, icon, memo, row,
     spacer, text,
@@ -193,11 +192,11 @@ fn decode_data_image_into_cache(
         .any(|param| param.trim().eq_ignore_ascii_case("base64"));
     let bytes: Vec<u8> = if is_base64 {
         let raw = payload.trim();
-        base64::engine::general_purpose::STANDARD
-            .decode(raw)
+        data_encoding::BASE64
+            .decode(raw.as_bytes())
             .or_else(|_| {
                 let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-                base64::engine::general_purpose::STANDARD.decode(compact)
+                data_encoding::BASE64.decode(compact.as_bytes())
             })
             .ok()?
     } else {

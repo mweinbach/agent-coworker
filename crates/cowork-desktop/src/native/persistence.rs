@@ -94,7 +94,7 @@ pub fn resolve_app_data_dir_from_env(env: &HashMap<String, String>) -> PathBuf {
         if let Some(app_data) = non_empty_env(env, "APPDATA") {
             return PathBuf::from(app_data);
         }
-        if let Some(dir) = dirs::config_dir() {
+        if let Some(dir) = cowork_config::paths::config_dir() {
             return dir;
         }
         if let Some(profile) = non_empty_env(env, "USERPROFILE") {
@@ -122,7 +122,7 @@ pub fn resolve_app_data_dir_from_env(env: &HashMap<String, String>) -> PathBuf {
     if let Some(home) = non_empty_env(env, "HOME") {
         return PathBuf::from(home).join(".config");
     }
-    dirs::config_dir()
+    cowork_config::paths::config_dir()
         .unwrap_or_else(|| cowork_config::resolve_home_dir(env, platform).join(".config"))
 }
 
@@ -1782,8 +1782,6 @@ fn legacy_research_draft_from_document(doc: &Map<String, Value>) -> Option<Legac
 /// Reads the previous app's pending new-chat prompt (`creationDrafts.research`, saved in the
 /// composer-draft shape). Returns `None` when there is nothing in it to restore.
 fn legacy_research_draft_from_value(value: Option<&Value>) -> Option<LegacyResearchDraft> {
-    use base64::Engine as _;
-
     let map = value?.as_object()?;
     let without_attachments: Map<String, Value> = map
         .iter()
@@ -1812,7 +1810,7 @@ fn legacy_research_draft_from_value(value: Option<&Value>) -> Option<LegacyResea
         let part = parse_persisted_composer_attachment(raw);
         let decoded_len = match &part {
             Some(TurnAttachmentInputPart::InlineFile { content_base64, .. }) => {
-                base64::engine::general_purpose::STANDARD
+                data_encoding::BASE64
                     .decode(content_base64.as_bytes())
                     .ok()
                     .map(|bytes| bytes.len())
@@ -4038,8 +4036,7 @@ mod tests {
 
     #[test]
     fn legacy_research_draft_keeps_only_attachments_it_can_send() {
-        use base64::Engine as _;
-        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let b64 = |bytes: &[u8]| data_encoding::BASE64.encode(bytes);
         let inline = |name: &str, content: String| json!({ "filename": name, "mimeType": "application/octet-stream", "contentBase64": content });
         let big = b64(&vec![7u8; 13 * 1024 * 1024]);
         let mut attachments = vec![

@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use parking_lot::Mutex;
+use cowork_config::sync::Mutex;
 
 use crate::env_utils::host_platform;
 #[cfg(unix)]

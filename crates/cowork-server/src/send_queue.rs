@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use cowork_config::sync::Mutex;
 use cowork_protocol::is_evictable_stream_delta;
-use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::Value;
 

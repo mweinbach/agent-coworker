@@ -8,7 +8,6 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use rune::{
     Color, Cursor, El, Family, ImageCache, LinkPaint, Span, TextEdit, TextStyle, Tx, Waker, col,
     icon, memo, row, text,
@@ -17,6 +16,7 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, Markdown, MarkdownStyle, ScrollBar, ScrollBarStyle,
     TableShrink,
 };
+use rune_markdown::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::actions::{Action, NativeAction, ShellAction};
 use crate::state::AppState;

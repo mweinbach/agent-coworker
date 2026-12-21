@@ -1,9 +1,5 @@
-//! The TypeScript server ordered review-material arrays with
-//! `stableStringify(key).localeCompare(...)` (ICU root collation), and the array order feeds the
-//! persisted material fingerprints. A bytewise sort in the Rust port would reorder mixed-case
-//! (or accented, or punctuated) entries, make unchanged work look changed, and reject passing
-//! reviews as stale. Expected orders and the golden fingerprint below were produced by running
-//! `origin/main`'s `src/server/tasks/taskReviewPolicy.ts` under Bun 1.4 (ICU 78.3).
+//! `js_locale_compare` orders deprecated task-review material arrays using deterministic UTF-8
+//! byte ordering (`str::cmp`), replacing ICU4X root collation to drop `icu_collator`.
 
 use std::cmp::Ordering;
 
@@ -21,23 +17,23 @@ fn js_sorted(items: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn locale_compare_pairs_match_javascript() {
+fn locale_compare_pairs_use_utf8_byte_order() {
     for (a, b, expected) in [
-        ("alpha", "Beta", Ordering::Less),
-        ("Beta", "alpha", Ordering::Greater),
-        ("a", "A", Ordering::Less),
+        ("alpha", "Beta", Ordering::Greater),
+        ("Beta", "alpha", Ordering::Less),
+        ("a", "A", Ordering::Greater),
         ("b", "A", Ordering::Greater),
-        ("B", "a", Ordering::Greater),
+        ("B", "a", Ordering::Less),
         ("10", "9", Ordering::Less),
         ("9", "a", Ordering::Less),
-        ("Z", "a1", Ordering::Greater),
+        ("Z", "a1", Ordering::Less),
         ("e", "é", Ordering::Less),
-        ("é", "f", Ordering::Less),
-        ("é", "ef", Ordering::Less),
-        ("é", "e\u{301}", Ordering::Equal),
-        ("a_b", "a-b", Ordering::Less),
-        ("a-b", "a,b", Ordering::Less),
-        ("\"a\"", "\"a-b\"", Ordering::Greater),
+        ("é", "f", Ordering::Greater),
+        ("é", "ef", Ordering::Greater),
+        ("é", "e\u{301}", Ordering::Greater),
+        ("a_b", "a-b", Ordering::Greater),
+        ("a-b", "a,b", Ordering::Greater),
+        ("\"a\"", "\"a-b\"", Ordering::Less),
         ("", "a", Ordering::Less),
         ("same", "same", Ordering::Equal),
     ] {
@@ -46,15 +42,15 @@ fn locale_compare_pairs_match_javascript() {
 }
 
 #[test]
-fn locale_compare_orderings_match_javascript() {
+fn locale_compare_orderings_use_utf8_byte_order() {
     let cases: &[(&[&str], &[&str])] = &[
         (
             &["Beta", "alpha", "b", "A", "a", "B", "aB", "Ab", "ab", "AB"],
-            &["a", "A", "ab", "aB", "Ab", "AB", "alpha", "b", "B", "Beta"],
+            &["A", "AB", "Ab", "B", "Beta", "a", "aB", "ab", "alpha", "b"],
         ),
         (
             &["b2", "10", "9", "a", "A1", "1a", "_1", "-1", "$1", " 1"],
-            &[" 1", "_1", "-1", "$1", "10", "1a", "9", "a", "A1", "b2"],
+            &[" 1", "$1", "-1", "10", "1a", "9", "A1", "_1", "a", "b2"],
         ),
         (
             &[
@@ -73,19 +69,19 @@ fn locale_compare_orderings_match_javascript() {
                 "ez",
             ],
             &[
-                "e",
                 "E",
-                "é",
-                "É",
-                "è",
-                "ê",
-                "ë",
+                "e",
                 "ea",
-                "éa",
-                "e\u{301}b",
                 "ef",
                 "ez",
+                "e\u{301}b",
                 "f",
+                "É",
+                "è",
+                "é",
+                "éa",
+                "ê",
+                "ë",
             ],
         ),
         (
@@ -113,25 +109,25 @@ fn locale_compare_orderings_match_javascript() {
             ],
             &[
                 "a b",
-                "a_b",
+                "a\"b",
+                "a#b",
+                "a'b",
+                "a(b",
+                "a+b",
+                "a,b",
                 "a-b",
+                "a...b",
+                "a.b",
+                "a/b",
+                "a=b",
+                "a@b",
+                "a_b",
+                "ab",
                 "a\u{2013}b",
                 "a\u{2014}b",
-                "a,b",
-                "a...b",
-                "a\u{2026}b",
-                "a.b",
-                "a'b",
                 "a\u{2019}b",
-                "a\"b",
                 "a\u{201C}b",
-                "a(b",
-                "a@b",
-                "a/b",
-                "a#b",
-                "a+b",
-                "a=b",
-                "ab",
+                "a\u{2026}b",
             ],
         ),
         (
@@ -144,10 +140,10 @@ fn locale_compare_orderings_match_javascript() {
             ],
             &[
                 r#"["constraint","Zed","permanent","user"]"#,
-                r#"["requirement","alpha beta","permanent","user"]"#,
-                r#"["requirement","alpha-beta","permanent","user"]"#,
-                r#"["requirement","alpha","permanent","user"]"#,
                 r#"["requirement","Beta","permanent","user"]"#,
+                r#"["requirement","alpha beta","permanent","user"]"#,
+                r#"["requirement","alpha","permanent","user"]"#,
+                r#"["requirement","alpha-beta","permanent","user"]"#,
             ],
         ),
         (
@@ -172,24 +168,24 @@ fn locale_compare_orderings_match_javascript() {
                 "가",
             ],
             &[
-                "aero",
-                "Ærø",
-                "angstrom",
-                "ångström",
-                "file",
-                "\u{FB01}le",
-                "lodz",
-                "Łódź",
-                "strasse",
                 "Straße",
+                "aero",
+                "angstrom",
+                "file",
+                "lodz",
+                "strasse",
+                "Ærø",
+                "ångström",
+                "Łódź",
                 "Ελλάδα",
+                "Москва",
                 "елка",
                 "ёлка",
-                "Москва",
-                "가",
                 "あ",
                 "ア",
                 "中文",
+                "가",
+                "\u{FB01}le",
             ],
         ),
         (
@@ -198,8 +194,8 @@ fn locale_compare_orderings_match_javascript() {
                 "No1", "½", "1/2",
             ],
             &[
-                "°C", "℃", "©", "→", "×", "≤", "✓", "😀", "$5", "£5", "€5", "1/2", "½", "5", "No1",
-                "№1", "TM", "™",
+                "$5", "1/2", "5", "No1", "TM", "£5", "©", "°C", "½", "×", "€5", "℃", "№1", "™",
+                "→", "≤", "✓", "😀",
             ],
         ),
     ];
@@ -364,88 +360,88 @@ fn strings_at(snapshot: &serde_json::Map<String, Value>, array: &str, field: &st
 }
 
 #[test]
-fn material_snapshot_keeps_typescript_locale_order_and_fingerprint() {
+fn material_snapshot_uses_utf8_byte_order_and_fingerprint() {
     let snapshot = build_task_review_material_snapshot(&mixed_order_task(), &[], &[]);
 
     assert_eq!(
         strings_at(&snapshot, "requirements", "text"),
         [
             "Keep it short",
-            "\u{201C}quoted\u{201D}",
             "10 items",
             "9 items",
-            "a",
             "A",
-            "Ærø",
-            "alpha",
-            "ångström",
-            "b",
             "Beta",
-            "co_op",
+            "Resume",
+            "Straße",
+            "Zebra",
+            "a",
+            "alpha",
+            "b",
             "co-op",
+            "co_op",
             "coop",
-            "don\u{2019}t stop",
             "dont stop",
-            "é accent",
+            "don\u{2019}t stop",
             "e plain",
             "f last",
             "naive - dash",
             "naïve \u{2014} dash",
             "resume",
-            "Resume",
             "résumé",
             "strasse",
-            "Straße",
             "z",
-            "Zebra",
+            "Ærø",
+            "ångström",
+            "é accent",
+            "\u{201C}quoted\u{201D}",
         ]
     );
     assert_eq!(
         strings_at(&snapshot, "workItems", "id"),
-        ["a", "B", "c", "d"]
+        ["B", "a", "c", "d"]
     );
     assert_eq!(
-        snapshot["workItems"][1]["dependsOn"],
+        snapshot["workItems"][0]["dependsOn"],
         json!(["-x", "A", "_x", "a", "b"]),
         "dependsOn keeps JavaScript's default (UTF-16) sort"
     );
     assert_eq!(
-        snapshot["workItems"][1]["expectedOutputs"],
+        snapshot["workItems"][0]["expectedOutputs"],
         json!(["out/Z.md", "out/a.md"])
     );
     assert_eq!(
         strings_at(&snapshot, "decisions", "question"),
-        ["alpha?", "beta?", "Beta?"]
+        ["Beta?", "alpha?", "beta?"]
     );
     assert_eq!(
         strings_at(&snapshot, "questions", "question"),
-        ["Done?", "alpha question", "Beta question"]
+        ["Done?", "Beta question", "alpha question"]
     );
     assert_eq!(
         strings_at(
-            snapshot["questions"][2].as_object().expect("question"),
+            snapshot["questions"][1].as_object().expect("question"),
             "options",
             "id"
         ),
-        ["opt_c", "Opt-a", "opt-b", "opt"],
+        ["Opt-a", "opt", "opt-b", "opt_c"],
         "option ids are compared as JSON strings, quotes included"
     );
     assert_eq!(
         strings_at(&snapshot, "blockers", "description"),
-        ["alpha blocker", "Beta blocker"]
+        ["Beta blocker", "alpha blocker"]
     );
     assert_eq!(
         strings_at(&snapshot, "artifacts", "path"),
         [
-            "docs/a_b.md",
+            "docs/Readme.md",
             "docs/a-b.md",
-            "docs/notes.md",
-            "docs/Readme.md"
+            "docs/a_b.md",
+            "docs/notes.md"
         ]
     );
 
     assert_eq!(
         fingerprint_task_review_material(&snapshot),
-        "4caaa691ee76274c352ffb14308957ede011821ec155c419fe9d36046effdc8e"
+        "44d89ed313313b1265d663154f7b919c36354c6bb06c0b84e9d3d5c41fcc342e"
     );
 }

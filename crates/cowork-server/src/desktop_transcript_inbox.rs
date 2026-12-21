@@ -286,7 +286,7 @@ pub struct TranscriptInbox {
     retention_ms: i64,
     /// Serializes in-process writers; SQLite `BEGIN IMMEDIATE` plus the busy
     /// timeout covers other processes sharing the store.
-    lock: parking_lot::Mutex<bool>,
+    lock: cowork_config::sync::Mutex<bool>,
 }
 
 impl TranscriptInbox {
@@ -297,7 +297,7 @@ impl TranscriptInbox {
             transcripts_dir: user_data_dir.join("transcripts"),
             max_batches: TRANSCRIPT_DEDUPE_MAX_BATCHES,
             retention_ms: TRANSCRIPT_DEDUPE_RETENTION_MS,
-            lock: parking_lot::Mutex::new(false),
+            lock: cowork_config::sync::Mutex::new(false),
         }
     }
 
@@ -405,7 +405,7 @@ impl TranscriptInbox {
                 413,
             ));
         }
-        let digest = hex::encode(Sha256::digest(serialized.as_bytes()));
+        let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(serialized.as_bytes()));
         let timestamp = now_ms();
 
         let mut initialized = self.lock.lock();
@@ -925,7 +925,9 @@ fn matches_typescript_receipt(
         original.push('}');
     }
     original.push(']');
-    if rows.next()?.is_some() || hex::encode(Sha256::digest(original.as_bytes())) != digest {
+    if rows.next()?.is_some()
+        || data_encoding::HEXLOWER.encode(&Sha256::digest(original.as_bytes())) != digest
+    {
         return Ok(false);
     }
     // Verify the retry supplied the same events, in the same order. The receipt

@@ -12,9 +12,9 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use cowork_config::sync::Mutex;
 use cowork_config::{AgentConfig, LoadConfigOptions, load_config};
 use cowork_harness::extensions::ExtensionManager;
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -104,22 +104,16 @@ async fn tree(
     let Some(root) = state.lock().snapshot(&format!("{owner}/{repo}"), &sha) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut entries = Vec::new();
-    for entry in walkdir::WalkDir::new(&root).into_iter().flatten() {
-        if entry.path() == root {
-            continue;
-        }
-        let rel = entry
-            .path()
+    let mut raw_entries = Vec::new();
+    super::collect_dir_entries(&root, &mut raw_entries);
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for (path, is_dir) in raw_entries {
+        let rel = path
             .strip_prefix(&root)
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let kind = if entry.file_type().is_dir() {
-            "tree"
-        } else {
-            "blob"
-        };
+        let kind = if is_dir { "tree" } else { "blob" };
         entries.push(json!({ "path": rel, "type": kind }));
     }
     axum::Json(json!({ "sha": sha, "truncated": false, "tree": entries })).into_response()

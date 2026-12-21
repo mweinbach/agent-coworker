@@ -1,7 +1,7 @@
 //! Opt-in workspace session backups (`cowork/backups/workspace/*` + `cowork/session/backupState`).
 //!
 //! Enforces strict workspace & backup root confinement, tar-entry count/size/traversal/symlink
-//! bounds, deterministic `session-backup-workspace-v2` SHA-256 fingerprinting, and crash-safe
+//! bounds, deterministic `session-backup-workspace-v3` SHA-256 fingerprinting, and crash-safe
 //! `.restore-rollback-<id>` directory replacement.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,11 +14,10 @@ use chrono::{DateTime, Utc};
 use cowork_config::now_iso;
 use cowork_config::{
     FileLockOptions, canonicalize_sync, ensure_private_dir_sync, file_lock_root_for_cowork_home,
-    harden_private_file_sync, is_inside, same_workspace_path, with_file_lock_sync,
+    harden_private_file_sync, is_inside, same_workspace_path, with_file_lock_sync_string,
     write_text_file_atomic,
 };
 use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode};
-use cowork_storage::task_review_policy::js_locale_compare;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -464,7 +463,8 @@ fn collect_directory_manifest(root: &Path) -> Result<BTreeMap<String, EntrySigna
             if ft.is_symlink() {
                 let target = fs::read_link(&full_path)
                     .map_err(|e| format!("Failed reading symlink {}: {e}", full_path.display()))?;
-                let digest = hex::encode(Sha256::digest(target.to_string_lossy().as_bytes()));
+                let digest = data_encoding::HEXLOWER
+                    .encode(&Sha256::digest(target.to_string_lossy().as_bytes()));
                 out.insert(
                     rel_path,
                     EntrySignature {
@@ -513,25 +513,23 @@ fn hash_file_hex(path: &Path) -> Result<String, String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(data_encoding::HEXLOWER.encode(&hasher.finalize()))
 }
 
-/// Deterministic `session-backup-workspace-v2` SHA-256 fingerprint.
+/// Deterministic `session-backup-workspace-v3` SHA-256 fingerprint.
 ///
-/// Byte-compatible with the TypeScript `workspaceFingerprint` that wrote the same prefix, so a
-/// checkpoint of an unchanged workspace deduplicates against a fingerprint recorded before the
-/// upgrade: entries are walked depth-first in pre-order, siblings sorted with `localeCompare`
-/// (ICU root collation), and each entry hashes one `JSON.stringify` line:
+/// Entries are walked depth-first in pre-order, siblings sorted in deterministic UTF-8 byte order
+/// (replacing `v2`'s ICU `localeCompare` ordering), and each entry hashes one JSON line:
 /// `["directory", rel, mode]`, `["file", rel, mode, sha256]`, `["symlink", rel, rawTarget]`, or
 /// `["other", rel, st_mode, size]`. Top-level `.ModelScratchpad` (and `.restore-rollback-*`,
 /// which the recovery guard keeps absent whenever a fingerprint is taken) are skipped.
 pub fn compute_workspace_fingerprint(working_directory: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
-    hasher.update(b"session-backup-workspace-v2\n");
+    hasher.update(b"session-backup-workspace-v3\n");
     if working_directory.exists() {
         fingerprint_walk(&mut hasher, working_directory, working_directory, true)?;
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(data_encoding::HEXLOWER.encode(&hasher.finalize()))
 }
 
 fn fingerprint_walk(
@@ -553,9 +551,7 @@ fn fingerprint_walk(
                 })
         })
         .collect::<Result<_, _>>()?;
-    // `entries.sort((a, b) => a.name.localeCompare(b.name))`; byte order only breaks collation
-    // ties, which the TS stable sort left in (unspecified) `readdir` order.
-    entries.sort_by(|a, b| js_locale_compare(&a.0, &b.0).then_with(|| a.0.cmp(&b.0)));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (name, full_path) in entries {
         if is_root && is_excluded_top_level_name(&name) {
@@ -2168,15 +2164,14 @@ impl WorkspaceBackupManager {
         F: FnOnce() -> Result<R, String>,
     {
         let lock_root = file_lock_root_for_cowork_home(&self.cowork_home);
-        with_file_lock_sync::<R, anyhow::Error, _>(
+        with_file_lock_sync_string(
             target,
-            || f().map_err(|m| anyhow::anyhow!(m)),
+            f,
             FileLockOptions {
                 lock_root: Some(lock_root),
                 ..FileLockOptions::default()
             },
         )
-        .map_err(|e| e.to_string())
     }
 
     /// Runs `f` holding the session-backup lock and then the workspace lock, re-checking for an

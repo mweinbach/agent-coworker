@@ -744,7 +744,7 @@ impl GenUiHost {
         sync_eval: bool,
     ) -> BlockSnapshot {
         let bucket_w = (width / 16.0).round() * 16.0;
-        let source_hash = hex::encode(Sha256::digest(source.as_bytes()));
+        let source_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(source.as_bytes()));
         let mut inner = self.inner.borrow_mut();
         let effective_wake = waker.cloned().or_else(|| inner.default_waker.clone());
         let eval_inline = sync_eval && complete && effective_wake.is_none();
@@ -1116,7 +1116,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store_path = dir.path().join("genui-state.json");
         let src = "const [n, setN] = useState(1)\n<Text>{n}</Text>";
-        let hash = hex::encode(Sha256::digest(src.as_bytes()));
+        let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(src.as_bytes()));
         let mut saved = UiStateSnapshot::new();
         saved.insert("0#0".into(), serde_json::json!(42));
 

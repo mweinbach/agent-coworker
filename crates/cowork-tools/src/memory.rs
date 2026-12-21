@@ -912,7 +912,7 @@ fn workspace_memory_folder_name(workspace_root: &Path, platform: &str) -> String
         basename
     });
     let canonical = ts_canonical_workspace_path(workspace_root, platform);
-    let digest = hex::encode(Sha256::digest(canonical.as_bytes()));
+    let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(canonical.as_bytes()));
     format!("{readable}-{}", &digest[..12])
 }
 

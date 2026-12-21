@@ -845,7 +845,8 @@ async fn write_coordinator_stale_pid_recovery_and_sqlite_with_file_lock_multi_pr
     let expected_identity = canonicalize_sync(&target_file)
         .to_string_lossy()
         .to_lowercase();
-    let expected_hash = hex::encode(Sha256::digest(expected_identity.as_bytes()));
+    let expected_hash =
+        data_encoding::HEXLOWER.encode(&Sha256::digest(expected_identity.as_bytes()));
     assert_eq!(
         computed_lock_db,
         canonicalize_sync(&lock_root).join(format!("{expected_hash}.sqlite"))
@@ -866,7 +867,7 @@ async fn write_coordinator_stale_pid_recovery_and_sqlite_with_file_lock_multi_pr
         )
         .await
         .unwrap();
-        let lexical_hash = hex::encode(Sha256::digest(
+        let lexical_hash = data_encoding::HEXLOWER.encode(&Sha256::digest(
             alias.to_string_lossy().to_lowercase().as_bytes(),
         ));
         assert!(lock_root.join(format!("{expected_hash}.sqlite")).exists());

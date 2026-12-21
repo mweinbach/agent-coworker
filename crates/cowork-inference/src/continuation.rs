@@ -300,7 +300,7 @@ pub fn compute_continuation_fingerprint(input: &ContinuationFingerprintInput<'_>
     }
     w.bytes(b"]}");
 
-    hex::encode(w.0.finalize())
+    data_encoding::HEXLOWER.encode(&w.0.finalize())
 }
 
 /// Validates whether a stored `ProviderContinuationState` may still be used for `(provider, model)`
@@ -482,7 +482,7 @@ mod tests {
             "canonicalPrefix": msgs,
             "streamOptions": expected_opts,
         });
-        let expected_hex = hex::encode(Sha256::digest(
+        let expected_hex = data_encoding::HEXLOWER.encode(&Sha256::digest(
             legacy_canonical_json_stringify(&expected_payload).as_bytes(),
         ));
         assert_eq!(compute_continuation_fingerprint(&input), expected_hex);

@@ -8,9 +8,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cowork_config::AgentConfig;
 use cowork_config::sse::{SseEvent, SseParser};
-use dashmap::DashMap;
+use cowork_config::sync::{Mutex, RwLock};
 use futures_util::{Stream, StreamExt};
-use parking_lot::Mutex;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -171,7 +170,7 @@ pub(crate) struct RequestOptions {
     pub id_slot: Option<Arc<AtomicU64>>,
 }
 
-type PendingMap = DashMap<u64, oneshot::Sender<Result<Value, TransportError>>>;
+type PendingMap = RwLock<HashMap<u64, oneshot::Sender<Result<Value, TransportError>>>>;
 
 /// Handles what a server sends that is not a response to us: its requests (`ping`,
 /// `roots/list`, `sampling/createMessage`, `elicitation/create`) and its notifications
@@ -474,7 +473,7 @@ impl StdioTransport {
             .ok_or_else(|| "Failed to open stdout pipe for MCP stdio child".to_owned())?;
         let stderr = child.stderr.take();
 
-        let pending: Arc<PendingMap> = Arc::new(DashMap::new());
+        let pending: Arc<PendingMap> = Arc::new(RwLock::new(HashMap::new()));
         let pending_reader = Arc::clone(&pending);
         let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(Some(stdin)));
         let reply_stdin = Arc::clone(&stdin);
@@ -532,11 +531,9 @@ impl StdioTransport {
             // Flag first (marks the connection unhealthy), then drain: a request that registers
             // after the drain sees the flag.
             reader_done_flag.store(true, Ordering::SeqCst);
-            let keys: Vec<u64> = pending_reader.iter().map(|e| *e.key()).collect();
-            for k in keys {
-                if let Some((_, tx)) = pending_reader.remove(&k) {
-                    let _ = tx.send(Err(TransportError::Other(exit_reason.clone())));
-                }
+            let drained: Vec<_> = pending_reader.write().drain().map(|(_, tx)| tx).collect();
+            for tx in drained {
+                let _ = tx.send(Err(TransportError::Other(exit_reason.clone())));
             }
         });
 
@@ -660,9 +657,9 @@ impl RpcTransport for StdioTransport {
             slot.store(id, Ordering::SeqCst);
         }
         let (tx, rx) = oneshot::channel();
-        self.pending.insert(id, tx);
+        self.pending.write().insert(id, tx);
         if self.reader_done.load(Ordering::SeqCst) {
-            self.pending.remove(&id);
+            self.pending.write().remove(&id);
             return Err("MCP stdio server closed stdout".to_owned().into());
         }
 
@@ -688,7 +685,7 @@ impl RpcTransport for StdioTransport {
             || format!("MCP stdio request \"{method}\" timed out"),
         )
         .await;
-        self.pending.remove(&id);
+        self.pending.write().remove(&id);
         outcome
     }
 
@@ -745,11 +742,9 @@ impl RpcTransport for StdioTransport {
         }
         // The aborted reader may not have drained in-flight requests; fail them now rather
         // than leaving callers waiting for the request timeout.
-        let keys: Vec<u64> = self.pending.iter().map(|e| *e.key()).collect();
-        for k in keys {
-            if let Some((_, tx)) = self.pending.remove(&k) {
-                let _ = tx.send(Err("MCP stdio connection is closed".to_owned().into()));
-            }
+        let drained: Vec<_> = self.pending.write().drain().map(|(_, tx)| tx).collect();
+        for tx in drained {
+            let _ = tx.send(Err("MCP stdio connection is closed".to_owned().into()));
         }
     }
 }
@@ -827,7 +822,7 @@ impl SseTransport {
 
         let (ep_tx, ep_rx) = oneshot::channel::<Result<Url, String>>();
         let mut ep_tx_opt = Some(ep_tx);
-        let pending: Arc<PendingMap> = Arc::new(DashMap::new());
+        let pending: Arc<PendingMap> = Arc::new(RwLock::new(HashMap::new()));
         let pending_reader = Arc::clone(&pending);
         let stream_sink = Arc::clone(&sink);
         let base_sse_url = sse_url.clone();
@@ -887,11 +882,9 @@ impl SseTransport {
             }
             // Flag first, then drain: a request that registers after the drain sees the flag.
             stream_done_flag.store(true, Ordering::SeqCst);
-            let keys: Vec<u64> = pending_reader.iter().map(|e| *e.key()).collect();
-            for k in keys {
-                if let Some((_, tx)) = pending_reader.remove(&k) {
-                    let _ = tx.send(Err("MCP SSE stream closed".to_owned().into()));
-                }
+            let drained: Vec<_> = pending_reader.write().drain().map(|(_, tx)| tx).collect();
+            for tx in drained {
+                let _ = tx.send(Err("MCP SSE stream closed".to_owned().into()));
             }
         })));
 
@@ -1042,9 +1035,9 @@ impl RpcTransport for SseTransport {
             slot.store(id, Ordering::SeqCst);
         }
         let (tx, rx) = oneshot::channel();
-        self.pending.insert(id, tx);
+        self.pending.write().insert(id, tx);
         if self.stream_done.load(Ordering::SeqCst) {
-            self.pending.remove(&id);
+            self.pending.write().remove(&id);
             return Err("MCP SSE stream closed".to_owned().into());
         }
 
@@ -1076,7 +1069,7 @@ impl RpcTransport for SseTransport {
             || format!("MCP SSE request \"{method}\" timed out"),
         )
         .await;
-        self.pending.remove(&id);
+        self.pending.write().remove(&id);
         outcome
     }
 
@@ -1102,11 +1095,9 @@ impl RpcTransport for SseTransport {
         if let Some(handle) = self.reply_task.lock().take() {
             handle.abort();
         }
-        let keys: Vec<u64> = self.pending.iter().map(|e| *e.key()).collect();
-        for k in keys {
-            if let Some((_, tx)) = self.pending.remove(&k) {
-                let _ = tx.send(Err("MCP SSE transport closed".to_owned().into()));
-            }
+        let drained: Vec<_> = self.pending.write().drain().map(|(_, tx)| tx).collect();
+        for tx in drained {
+            let _ = tx.send(Err("MCP SSE transport closed".to_owned().into()));
         }
     }
 
@@ -2327,7 +2318,8 @@ fn dispatch_incoming(
     for frame in frames(msg) {
         match classify_frame(frame) {
             IncomingFrame::Response(id) => {
-                if let Some((_, tx)) = pending.remove(&id) {
+                let tx = pending.write().remove(&id);
+                if let Some(tx) = tx {
                     let _ = tx.send(response_outcome(frame));
                 }
             }
@@ -2584,8 +2576,8 @@ mod sse_and_body_limit_tests {
                 "/chunked",
                 get(|| async {
                     let stream = futures_util::stream::iter([
-                        Ok::<_, Infallible>(bytes::Bytes::from_static(b"123")),
-                        Ok(bytes::Bytes::from_static(b"456")),
+                        Ok::<_, Infallible>(axum::body::Bytes::from_static(b"123")),
+                        Ok(axum::body::Bytes::from_static(b"456")),
                     ]);
                     Response::builder()
                         .status(200)
@@ -2674,9 +2666,9 @@ mod server_request_bound_tests {
                     async move {
                         let rx = rx_slot.lock().take().expect("single SSE connection");
                         let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-                            rx.recv()
-                                .await
-                                .map(|chunk| (Ok::<_, Infallible>(bytes::Bytes::from(chunk)), rx))
+                            rx.recv().await.map(|chunk| {
+                                (Ok::<_, Infallible>(axum::body::Bytes::from(chunk)), rx)
+                            })
                         });
                         Response::builder()
                             .header(axum::http::header::CONTENT_TYPE, "text/event-stream")

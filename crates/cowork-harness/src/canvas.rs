@@ -11,10 +11,10 @@ use std::sync::Arc;
 #[cfg(not(unix))]
 use std::time::UNIX_EPOCH;
 
+use cowork_config::sync::Mutex;
 use cowork_config::{ConfigError, FileLockOptions, with_file_lock};
 use cowork_storage::sha256_hex;
 use cowork_tools::context::passes_pre_canonical_gate;
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -946,7 +946,7 @@ fn read_stable_bytes(
         if total_read != after.len() as usize || !same_meta_snapshot(&before, &after) {
             continue;
         }
-        let digest = hex::encode(hasher.finalize());
+        let digest = data_encoding::HEXLOWER.encode(&hasher.finalize());
         return Ok((prefix, revision_from_meta_and_digest(&after, &digest)));
     }
     Err(CanvasOpError::Io(

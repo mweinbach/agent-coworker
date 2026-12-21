@@ -1338,7 +1338,7 @@ impl ClaudeSdkTransport {
         })?;
         let child_stderr = child.stderr.take();
 
-        let stderr_tail: Arc<parking_lot::Mutex<VecDeque<String>>> = Arc::default();
+        let stderr_tail: Arc<cowork_config::sync::Mutex<VecDeque<String>>> = Arc::default();
         let stderr_task = child_stderr.map(|stderr| {
             let tail = Arc::clone(&stderr_tail);
             tokio::spawn(async move {

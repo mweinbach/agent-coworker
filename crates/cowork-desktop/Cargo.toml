@@ -24,35 +24,29 @@ hot = ["rune/hot"]
 
 [dependencies]
 anyhow.workspace = true
-base64 = "0.23"
-blake3.workspace = true
-calamine.workspace = true
 chrono.workspace = true
 cowork-config.workspace = true
 cowork-protocol.workspace = true
 cowork-visualization.workspace = true
-dirs.workspace = true
+data-encoding.workspace = true
 futures-util.workspace = true
-hex.workspace = true
-katex-native = { version = "0.1.1", features = ["raster"] }
+katex-native = "0.1.1"
 notify.workspace = true
-pulldown-cmark = { version = "0.13", default-features = false }
 qrcode = { version = "0.15", default-features = false }
+quick-xml.workspace = true
 reader-core.workspace = true
 reader-ops.workspace = true
-reader-render-gpu.workspace = true
 reqwest.workspace = true
-roxmltree = "0.20"
+roxmltree.workspace = true
 rune.workspace = true
 rune-kit.workspace = true
+rune-markdown.workspace = true
 rune-notify.workspace = true
-rune-update = { workspace = true, features = ["in-app", "net", "tar-zst", "delta", "ed25519"] }
+rune-update = { workspace = true, features = ["in-app", "net", "tar-zst", "ed25519"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-shlex = "2"
 thiserror.workspace = true
-tiny-skia = "0.11"
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
@@ -83,12 +77,9 @@ windows = { version = "0.62", features = [
 windows-core = "0.62"
 windows-sys.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
-tray-icon = { version = "0.27", default-features = false }
-
 [dev-dependencies]
 # Signs test manifests the way `cowork-release` does.
-rune-update = { workspace = true, features = ["packaging"] }
+rune-update = { workspace = true, features = ["manifest-sign"] }
 tempfile.workspace = true
 
 [[bench]]

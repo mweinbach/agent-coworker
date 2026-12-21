@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{ChildModelRoutingMode, ModelRegistry, ProviderName, parse_child_model_ref};
 use cowork_js_vm::{
     CompileIssue, DEFAULT_ISOLATE_HEAP_LIMIT_BYTES, WorkflowAgentBridgeReply,
@@ -12,7 +13,6 @@ use cowork_js_vm::{
     WorkflowMeta, WorkflowVmBridge, WorkflowVmRunOptions, compile_workflow_source,
     digest_agent_call, execute_workflow_module, hash_workflow_args,
 };
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;

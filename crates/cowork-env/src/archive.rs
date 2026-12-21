@@ -494,12 +494,7 @@ pub fn extract_v2_tar_zst_archive(archive_path: &Path, dest_dir: &Path) -> Resul
         path: archive_path.to_path_buf(),
         source,
     })?;
-    let decoder = zstd::stream::read::Decoder::new(file).map_err(|e| {
-        EnvError::Archive(format!(
-            "Failed to initialize zstd decoder for {}: {e}",
-            archive_path.display()
-        ))
-    })?;
+    let decoder = rune_zstd::Decoder::new(file);
     let mut archive = tar::Archive::new(decoder);
     archive.set_preserve_permissions(false);
     archive.set_unpack_xattrs(false);

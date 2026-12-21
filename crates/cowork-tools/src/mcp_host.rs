@@ -868,7 +868,7 @@ fn mcp_result_to_output(result: Value, images_ok: bool) -> ToolOutput {
 mod tests {
     use super::*;
     use crate::context::CostTrackerBridge as _;
-    use parking_lot::Mutex;
+    use cowork_config::sync::Mutex;
 
     struct ScriptedAsk {
         answers: BTreeMap<String, String>,

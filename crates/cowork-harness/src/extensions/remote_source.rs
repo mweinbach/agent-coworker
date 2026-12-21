@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use tempfile::TempDir;
 use url::Url;
 
 use crate::extensions::types::{ExtensionSourceDescriptor, SkillOriginMetadata};
@@ -16,6 +15,45 @@ const MAX_GITHUB_API_JSON_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_GITHUB_BLOB_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_GITHUB_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_GITHUB_BLOB_COUNT: usize = 20_000;
+
+/// RAII owner of a private (`0700` on Unix) temporary staging directory removed on drop.
+#[derive(Debug)]
+pub struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn create_in(base: &Path, prefix: &str) -> std::io::Result<Self> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        for _ in 0..64 {
+            let candidate = base.join(format!("{prefix}{}", uuid::Uuid::new_v4().simple()));
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary directory after 64 attempts",
+        ))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum ParsedExtensionSource {
@@ -39,7 +77,7 @@ pub struct MaterializedSource {
     pub root_dir: PathBuf,
     pub descriptor: ExtensionSourceDescriptor,
     pub origin: SkillOriginMetadata,
-    pub _temp_guard: Option<TempDir>,
+    pub _temp_guard: Option<TempDirGuard>,
 }
 
 pub(crate) fn is_valid_github_segment(segment: &str) -> bool {
@@ -820,10 +858,8 @@ pub(crate) async fn materialize_source_with_policy(
                 .map(|s| s.trim_matches('/').to_owned())
                 .filter(|s| !s.is_empty());
 
-            let temp_dir = tempfile::Builder::new()
-                .prefix("cowork-gh-src-")
-                .tempdir_in("/private/tmp")
-                .or_else(|_| tempfile::tempdir())
+            let temp_dir = TempDirGuard::create_in(Path::new("/private/tmp"), "cowork-gh-src-")
+                .or_else(|_| TempDirGuard::create_in(&std::env::temp_dir(), "cowork-gh-src-"))
                 .map_err(|e| format!("Failed creating temp staging dir: {e}"))?;
 
             let mut downloaded = 0usize;

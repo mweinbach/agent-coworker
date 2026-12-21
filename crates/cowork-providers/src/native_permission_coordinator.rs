@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use parking_lot::Mutex as SyncMutex;
+use cowork_config::sync::Mutex as SyncMutex;
 use tokio::sync::{Mutex as TokioMutex, MutexGuard, Notify};
 use uuid::Uuid;
 

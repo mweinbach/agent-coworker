@@ -12,6 +12,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use cowork_config::sync::Mutex;
 use cowork_config::{LoadConfigOptions, load_config};
 use cowork_mcp::{
     McpAuthMode, McpConfigSource, McpServerAuthConfig, McpServerConfig, McpServerTransport,
@@ -19,7 +20,6 @@ use cowork_mcp::{
     load_mcp_tools, normalize_mcp_json_schema, read_mcp_servers_snapshot, set_mcp_server_api_key,
     set_mcp_server_enabled, upsert_mcp_server, validate_mcp_server,
 };
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;

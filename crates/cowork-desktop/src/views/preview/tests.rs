@@ -109,8 +109,6 @@ pub(super) fn render_preview_root(state: &AppState, cx: &mut Cx<AppState>) -> El
 }
 
 pub(super) fn encode_png_slide_data_url(width: u32, height: u32, top_rgb: [u8; 3]) -> String {
-    use base64::Engine as _;
-
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
@@ -129,6 +127,6 @@ pub(super) fn encode_png_slide_data_url(width: u32, height: u32, top_rgb: [u8; 3
     let png_bytes = std::fs::read(&file).expect("read slide png");
     format!(
         "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        data_encoding::BASE64.encode(&png_bytes)
     )
 }

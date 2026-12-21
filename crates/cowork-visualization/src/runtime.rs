@@ -1,29 +1,46 @@
-//! Sandboxed QuickJS runtime for compiled GenUI programs.
+//! Sandboxed psychoscript runtime for compiled GenUI programs.
 //!
-//! Each evaluation runs inside a fresh QuickJS `Runtime` with strict memory (12 MiB), stack
-//! (512 KiB), wall-clock (100 ms), and serialized output (192 KiB) bounds. No module loader,
-//! DOM, network, filesystem, timers, or Cowork bindings exist inside the realm; `eval` and
-//! dynamic `Function` construction are neutralized before user code executes.
+//! Each evaluation runs inside a fresh psychoscript VM run with strict memory (12 MiB),
+//! wall-clock (100 ms), value-depth, and serialized output (192 KiB) bounds, plus psychoscript's
+//! built-in 512 KiB native stack guard and 10,000-frame call-depth limit. No module loader, DOM,
+//! network, filesystem, timers, or Cowork bindings exist inside the realm; `eval` and dynamic
+//! `Function` construction are unavailable, and remaining intrinsics/globals are hardened before
+//! user code executes.
 //!
 //! Invoke on a background worker thread, never inside a Rune layout or drawing callback.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::{Duration, Instant};
 
 use cowork_protocol::genui::{
     CompiledUiProgram, MAX_GENUI_DEPTH, MAX_GENUI_HANDLERS, MAX_GENUI_HOOKS, MAX_GENUI_NODES,
     MAX_GENUI_OUTPUT_BYTES, MAX_GENUI_SVGS, MAX_GENUI_TEXT_BYTES, UiEvalResult, UiEvent, UiNode,
     UiStateSnapshot, UiTheme, canonical_tag, validate_state, validate_tree,
 };
-use rquickjs::{Context, Function, Runtime};
+use psychoscript::{
+    Data, DiagnosticKind, HostValue, Limits, MAX_VALUE_DEPTH_LIMIT, ProgramOptions, Runtime,
+    Translate, TranslateFunctions, TranslatePromises,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::svg;
 
+const STRIPPED_GLOBALS: &[&str] = &[
+    "require",
+    "URL",
+    "URLSearchParams",
+    "Headers",
+    "Buffer",
+    "TextEncoder",
+    "TextDecoder",
+    "atob",
+    "btoa",
+    "crypto",
+    "structuredClone",
+];
+
 const MEMORY_LIMIT_BYTES: usize = 12 * 1024 * 1024;
-const MAX_STACK_BYTES: usize = 512 * 1024;
-const TIME_LIMIT: Duration = Duration::from_millis(100);
+const TIME_LIMIT_MS: u64 = 100;
 const MAX_SVG_CACHE_ENTRIES: usize = 64;
 
 /// Straight-alpha sRGB RGBA bitmap rasterized from a sanitized inline SVG.
@@ -44,7 +61,7 @@ pub struct EvaluatedUi {
 
 /// Content hash used to key cached inline SVG rasterizations.
 pub fn svg_markup_hash(markup: &str) -> String {
-    hex::encode(Sha256::digest(markup.as_bytes()))
+    data_encoding::HEXLOWER.encode(&Sha256::digest(markup.as_bytes()))
 }
 
 /// Returns `true` when `node` contains at least one non-whitespace text leaf or element.
@@ -92,40 +109,48 @@ pub fn evaluate_with_svg_cache(
         "event": event,
         "complete": program.complete,
     });
-    let input_json = serde_json::to_string(&input).map_err(|e| format!("Invalid UI input: {e}"))?;
 
-    let runtime = Runtime::new().map_err(|e| e.to_string())?;
-    runtime.set_memory_limit(MEMORY_LIMIT_BYTES);
-    runtime.set_max_stack_size(MAX_STACK_BYTES);
-    let deadline = Instant::now() + TIME_LIMIT;
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
-    let context = Context::full(&runtime).map_err(|e| e.to_string())?;
-
+    let runtime = Runtime::make()
+        .globals(|_run| {
+            STRIPPED_GLOBALS
+                .iter()
+                .map(|&name| (name, HostValue::Undefined))
+                .collect::<Vec<_>>()
+        })
+        .limits(Limits {
+            timeout_ms: Some(TIME_LIMIT_MS),
+            max_heap_bytes: Some(MEMORY_LIMIT_BYTES as u64),
+            max_value_depth: Some(MAX_VALUE_DEPTH_LIMIT),
+            ..Limits::default()
+        })
+        .translate(Translate {
+            functions: TranslateFunctions::Drop,
+            promises: TranslatePromises::Await,
+        });
+    let options = ProgramOptions::new().bindings([("__cowork_input", Data::from_json(&input))]);
     let harness = build_harness(&program.code);
-    let encoded = context.with(|ctx| {
-        let run = || -> rquickjs::Result<String> {
-            let entry: Function = ctx.eval(harness)?;
-            let parsed = ctx.json_parse(input_json)?;
-            let result: rquickjs::Value = entry.call((parsed,))?;
-            ctx.json_stringify(result)?
-                .ok_or(rquickjs::Error::Unknown)?
-                .to_string()
-        };
-        run().map_err(|err| {
-            if Instant::now() >= deadline {
-                return "UI block exceeded its 100 ms JavaScript time limit".into();
+    let outcome = runtime.execute_with(harness.as_str(), &options);
+    let encoded = match outcome.result {
+        Ok(Data::String(s)) => s.to_string_lossy().into_owned(),
+        Ok(_) => return Err("UI runtime error: expected serialized JSON string output".into()),
+        Err(diag) => {
+            if matches!(
+                diag.kind,
+                DiagnosticKind::TimeoutExceeded
+                    | DiagnosticKind::SliceExceeded
+                    | DiagnosticKind::StepExceeded
+            ) {
+                return Err(format!(
+                    "UI block exceeded its {TIME_LIMIT_MS} ms JavaScript time limit"
+                ));
             }
-            let message = ctx
-                .catch()
-                .as_exception()
-                .and_then(|e| e.message())
-                .unwrap_or_else(|| err.to_string());
-            format!(
+            let message = diag.message_lossy();
+            return Err(format!(
                 "UI runtime error: {}",
                 message.chars().take(256).collect::<String>()
-            )
-        })
-    })?;
+            ));
+        }
+    };
 
     if encoded.len() > MAX_GENUI_OUTPUT_BYTES {
         return Err(format!(
@@ -207,8 +232,9 @@ fn build_harness(compiled_code: &str) -> String {
         svg::VISUALIZATION_MAX_PIXELS,
     );
     format!(
-        r#"(function(__input) {{
+        r#"return (function(__input) {{
 "use strict";
+const __stringify = JSON.stringify;
 {limits}
 {RUNTIME_JS}
 const __userFactory = (function(
@@ -225,7 +251,7 @@ const __userFactory = (function(
   Select, Dropdown, Chips, ChipGroup, FilterChips, TagGroup, Rating, Stars, DatePicker, DateInput, DateField, Calendar,
   Stepper, Input, TextInput, TextArea, Textarea, MultilineInput,
   Disclosure, Details, Accordion, AccordionItem, Tabs, Tab, FileRow, Handoff, List,
-  globalThis, self, window, Function, Proxy
+  globalThis, self, window, Function, Proxy, require, URL, URLSearchParams, Headers, Buffer, TextEncoder, TextDecoder, atob, btoa, crypto, structuredClone, __cowork_input
 ) {{
   "use strict";
   {compiled_code}
@@ -246,16 +272,14 @@ const __rootFn = __userFactory(
   Select, Select, Chips, Chips, Chips, Chips, Rating, Rating, DatePicker, DatePicker, DatePicker, Calendar,
   "Stepper", "Input", "Input", "TextArea", "TextArea", "TextArea",
   Disclosure, Disclosure, Accordion, AccordionItem, Tabs, Tab, "FileRow", "Handoff", List,
-  undefined, undefined, undefined, undefined, undefined
+  undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined
 );
-return __run(__rootFn, __input);
-}})"#
+return __stringify(__run(__rootFn, __input));
+}})(__cowork_input);"#
     )
 }
 
 const RUNTIME_JS: &str = r##"
-const __EL = Symbol("cowork.el");
-const __Frag = Symbol("cowork.frag");
 const __own = Object.prototype.hasOwnProperty;
 const __keys = Object.keys;
 const __isArray = Array.isArray;
@@ -264,27 +288,32 @@ const __assign = Object.assign;
 const __freeze = Object.freeze;
 const __defineProperty = Object.defineProperty;
 const __getProto = Object.getPrototypeOf;
+// Unforgeable identity sentinels (psychoscript does not allow calling `Symbol(...)`).
+const __EL = __freeze(__create(null));
+const __Frag = __freeze(__create(null));
 
 function __harden() {
   try { delete globalThis.eval; } catch (_) {}
   try { __defineProperty(globalThis, "eval", { value: undefined, writable: false, configurable: false }); } catch (_) {}
   try { __defineProperty(globalThis, "Function", { value: undefined, writable: false, configurable: false }); } catch (_) {}
   try {
-    const fnCtor = __getProto(function(){}).constructor;
-    if (fnCtor && fnCtor.prototype) {
-      __defineProperty(fnCtor.prototype, "constructor", { value: undefined, writable: false, configurable: false });
-    }
-    const asyncCtor = __getProto(async function(){}).constructor;
-    if (asyncCtor && asyncCtor.prototype) {
-      __defineProperty(asyncCtor.prototype, "constructor", { value: undefined, writable: false, configurable: false });
-    }
-    const genCtor = __getProto(function*(){}).constructor;
-    if (genCtor && genCtor.prototype) {
-      __defineProperty(genCtor.prototype, "constructor", { value: undefined, writable: false, configurable: false });
-    }
-    const asyncGenCtor = __getProto(async function*(){}).constructor;
-    if (asyncGenCtor && asyncGenCtor.prototype) {
-      __defineProperty(asyncGenCtor.prototype, "constructor", { value: undefined, writable: false, configurable: false });
+    for (const sample of [
+      function(){},
+      async function(){},
+      function*(){},
+      async function*(){},
+    ]) {
+      const proto = __getProto(sample);
+      if (!proto) continue;
+      const ctor = proto.constructor;
+      try {
+        __defineProperty(proto, "constructor", { value: undefined, writable: false, configurable: false });
+      } catch (_) {}
+      if (ctor && ctor.prototype) {
+        try {
+          __defineProperty(ctor.prototype, "constructor", { value: undefined, writable: false, configurable: false });
+        } catch (_) {}
+      }
     }
   } catch (_) {}
   for (const obj of [
@@ -1903,5 +1932,39 @@ mod tests {
             assert!(handlers.contains_key("onSearch"));
             assert!(handlers.contains_key("onPage"));
         }
+    }
+
+    #[test]
+    fn stripped_globals_are_undefined() {
+        let src = r#"
+<Text>{[
+  typeof crypto,
+  typeof TextEncoder,
+  typeof TextDecoder,
+  typeof structuredClone,
+  typeof require,
+  typeof URL,
+  typeof URLSearchParams,
+  typeof Headers,
+  typeof Buffer,
+  typeof atob,
+  typeof btoa,
+  typeof globalThis,
+].join(",")}</Text>
+"#;
+        let program = crate::compiler::compile(src, true).expect("compile");
+        let eval = evaluate(
+            &program,
+            &UiStateSnapshot::new(),
+            &UiTheme::light_default(),
+            480.0,
+            None,
+        )
+        .expect("eval");
+        let expected = std::iter::repeat_n("undefined", 12)
+            .collect::<Vec<_>>()
+            .join(",");
+        let dbg = format!("{:?}", eval.tree);
+        assert!(dbg.contains(&expected), "{dbg}");
     }
 }

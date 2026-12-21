@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) use cowork_config::now_iso;
+use cowork_config::sync::Mutex as SyncMutex;
 use cowork_config::{FileLockOptions, with_file_lock};
-use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;

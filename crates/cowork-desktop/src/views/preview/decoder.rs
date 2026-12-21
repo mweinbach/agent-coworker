@@ -1,15 +1,16 @@
-//! Bounded spreadsheet preview decoder for `.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`, and `.csv`.
+//! Bounded spreadsheet preview decoder for `.xlsx`, `.xlsm`, and `.csv`.
 //!
 //! File bytes must be supplied by `native::file_preview_read` after workspace path-boundary,
 //! canonical identity, and `O_NOFOLLOW` checks.
 
-use std::io::{Cursor, Read};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
-use calamine::{
-    Data, ExcelDateTime, Ods, Range, Reader, Sheets, Xls, Xlsb, Xlsx, open_workbook_auto_from_rs,
-    open_workbook_from_rs,
-};
+use chrono::{Datelike as _, NaiveDate, TimeDelta, Timelike as _};
+use quick_xml::Reader;
+use quick_xml::events::{BytesRef, BytesStart, BytesText, Event};
 
 use super::state::{
     MAX_PREVIEW_CELLS, MAX_PREVIEW_COLS, MAX_PREVIEW_ROWS, MAX_SHEET_TABS, SpreadsheetCellAlign,
@@ -50,44 +51,94 @@ pub fn decode_spreadsheet_preview(
         );
     }
 
-    let mut workbook = open_workbook_for_extension(&ext, bytes)?;
-    let sheet_names = workbook.sheet_names();
-    let total_sheets = sheet_names.len();
+    let format = match ext.as_str() {
+        "xlsx" | "xlsm" => ext.to_ascii_uppercase(),
+        "xls" | "xla" | "xlsb" | "ods" => {
+            return Err(format!(
+                "Spreadsheet format \".{ext}\" is not supported for inline preview. Open it in your default app instead."
+            ));
+        }
+        _ if is_zip_magic(bytes) => "XLSX".to_string(),
+        _ => {
+            return Err(
+                "Unable to preview spreadsheet (unsupported format). Open it in your default app instead."
+                    .to_string(),
+            );
+        }
+    };
+
+    validate_spreadsheet_zip(&ext, bytes)?;
+
+    let wrap_err = |err: String| {
+        format!("Unable to preview spreadsheet ({err}). Open it in your default app instead.")
+    };
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|err| wrap_err(err.to_string()))?;
+    let (date1904, sheet_defs) = read_zip_xml(
+        &mut archive,
+        "xl/workbook.xml",
+        MAX_ZIP_ENTRY_BYTES,
+        parse_workbook,
+    )
+    .and_then(|opt| opt.ok_or_else(|| "missing xl/workbook.xml".to_string()))
+    .map_err(wrap_err)?;
+    let rels = read_zip_xml(
+        &mut archive,
+        "xl/_rels/workbook.xml.rels",
+        MAX_ZIP_ENTRY_BYTES,
+        parse_workbook_rels,
+    )
+    .and_then(|opt| opt.ok_or_else(|| "missing xl/_rels/workbook.xml.rels".to_string()))
+    .map_err(wrap_err)?;
+    let shared_strings = read_zip_xml(
+        &mut archive,
+        rels.shared_strings
+            .as_deref()
+            .unwrap_or("xl/sharedStrings.xml"),
+        MAX_ZIP_ENTRY_BYTES,
+        parse_shared_strings,
+    )
+    .map_err(wrap_err)?
+    .unwrap_or_default();
+    let styles = read_zip_xml(
+        &mut archive,
+        rels.styles.as_deref().unwrap_or("xl/styles.xml"),
+        MAX_ZIP_ENTRY_BYTES,
+        parse_styles,
+    )
+    .map_err(wrap_err)?
+    .unwrap_or_default();
+
+    let worksheet_entries: Vec<(String, String)> = sheet_defs
+        .into_iter()
+        .filter_map(|(name, rel_id)| {
+            rels.worksheets
+                .get(&rel_id)
+                .map(|target| (name, target.clone()))
+        })
+        .collect();
+    let total_sheets = worksheet_entries.len();
     let sheets_truncated = total_sheets > MAX_SHEET_TABS;
+    let ctx = WorksheetCtx {
+        shared_strings: &shared_strings,
+        styles: &styles,
+        date1904,
+        include_formulas: ext == "xlsx",
+    };
 
     let mut sheets = Vec::with_capacity(total_sheets.min(MAX_SHEET_TABS));
-    for name in sheet_names.into_iter().take(MAX_SHEET_TABS) {
-        let range = workbook.worksheet_range(&name).map_err(|err| {
+    for (name, target) in worksheet_entries.into_iter().take(MAX_SHEET_TABS) {
+        let sheet = read_zip_xml(&mut archive, &target, MAX_SHEET_XML_BYTES, |reader| {
+            parse_worksheet(&name, reader, &ctx)
+        })
+        .and_then(|opt| opt.ok_or_else(|| format!("missing worksheet part \"{target}\"")))
+        .map_err(|err| {
             format!(
                 "Unable to preview sheet \"{name}\" ({err}). Open it in your default app instead."
             )
         })?;
-        let mut sheet = extract_calamine_sheet(name, &range);
-        if ext == "xlsx"
-            && let Ok(formulas) = workbook.worksheet_formula(&sheet.name)
-        {
-            for r in sheet.start_row..sheet.start_row + sheet.rows.len() {
-                for c in sheet.start_col..sheet.start_col + sheet.headers.len() {
-                    if let Some(formula) = formulas
-                        .get_value((r as u32, c as u32))
-                        .filter(|f| !f.is_empty())
-                    {
-                        let address = format!("{}{}", excel_column_name(c), r + 1);
-                        sheet.raw_inputs.insert(address, format!("={formula}"));
-                    }
-                }
-            }
-        }
         sheets.push(sheet);
     }
-
-    let format = match ext.as_str() {
-        "xlsx" | "xlsm" | "xlam" => ext.to_ascii_uppercase(),
-        "xls" | "xla" => "XLS".to_string(),
-        "xlsb" => "XLSB".to_string(),
-        "ods" => "ODS".to_string(),
-        _ => "XLSX".to_string(),
-    };
 
     Ok(SpreadsheetPreviewData {
         file_version: None,
@@ -101,36 +152,723 @@ pub fn decode_spreadsheet_preview(
     })
 }
 
-fn open_workbook_for_extension<'a>(
-    ext: &str,
-    bytes: &'a [u8],
-) -> Result<Sheets<Cursor<&'a [u8]>>, String> {
-    if matches!(ext, "xlsx" | "xlsm" | "xlam" | "xlsb" | "ods")
-        || (!matches!(ext, "xls" | "xla") && is_zip_magic(bytes))
-    {
-        validate_spreadsheet_zip(ext, bytes)?;
+type ZipXmlReader<'a, R> = Reader<BufReader<std::io::Take<zip::read::ZipFile<'a, R>>>>;
+
+#[derive(Default)]
+struct WorkbookRels {
+    worksheets: HashMap<String, String>,
+    shared_strings: Option<String>,
+    styles: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellNumFormat {
+    Other,
+    DateTime,
+    Duration,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellType {
+    Number,
+    SharedString,
+    InlineStr,
+    Str,
+    Bool,
+    Error,
+    DateIso,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellField {
+    Value,
+    Formula,
+    InlineText,
+}
+
+struct ActiveCell {
+    row: usize,
+    col: usize,
+    cell_type: CellType,
+    style_idx: Option<usize>,
+    keep: bool,
+    has_content: bool,
+    field: Option<CellField>,
+    in_inline_str: bool,
+    phonetic_depth: usize,
+    value: String,
+    formula: String,
+    inline_text: String,
+}
+
+impl ActiveCell {
+    fn field_buf(&mut self, field: CellField) -> &mut String {
+        match field {
+            CellField::Value => &mut self.value,
+            CellField::Formula => &mut self.formula,
+            CellField::InlineText => &mut self.inline_text,
+        }
+    }
+}
+
+struct ParsedCell {
+    row: usize,
+    col: usize,
+    display: String,
+    numeric: bool,
+    formula: Option<String>,
+}
+
+struct WorksheetCtx<'a> {
+    shared_strings: &'a [String],
+    styles: &'a [CellNumFormat],
+    date1904: bool,
+    include_formulas: bool,
+}
+
+fn local_xml_name(raw: &str) -> &str {
+    raw.rsplit(':').next().unwrap_or(raw)
+}
+
+fn unescape_xml_str(raw: &str) -> String {
+    quick_xml::escape::unescape(raw)
+        .map(Cow::into_owned)
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+fn push_xml_text(out: &mut String, t: &BytesText<'_>) {
+    let raw = t.xml10_content();
+    match quick_xml::escape::unescape(&raw) {
+        Ok(s) => out.push_str(&s),
+        Err(_) => out.push_str(&raw),
+    }
+}
+
+fn push_xml_ref(out: &mut String, g: &BytesRef<'_>) {
+    let content = g.xml10_content();
+    let raw = format!("&{content};");
+    match quick_xml::escape::unescape(&raw) {
+        Ok(s) => out.push_str(&s),
+        Err(_) => out.push_str(&raw),
+    }
+}
+
+fn resolve_zip_entry_name<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    target: &str,
+) -> Option<String> {
+    if matches!(archive.by_name(target), Ok(entry) if !entry.is_dir()) {
+        return Some(target.to_string());
+    }
+    archive
+        .file_names()
+        .flatten()
+        .find(|name| name.eq_ignore_ascii_case(target))
+        .map(Cow::into_owned)
+}
+
+fn read_zip_xml<R: Read + Seek, T>(
+    archive: &mut zip::ZipArchive<R>,
+    target: &str,
+    limit: u64,
+    parse: impl FnOnce(&mut ZipXmlReader<'_, R>) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    let Some(resolved) = resolve_zip_entry_name(archive, target) else {
+        return Ok(None);
+    };
+    let entry = archive.by_name(&resolved).map_err(|e| e.to_string())?;
+    if entry.is_dir() {
+        return Ok(None);
+    }
+    if entry.size() > limit {
+        return Err("part exceeds the inline preview size limit".to_string());
+    }
+    let mut reader = Reader::from_reader(BufReader::new(entry.take(limit + 1)));
+    let value = parse(&mut reader)?;
+    if reader.into_inner().into_inner().limit() == 0 {
+        return Err("part exceeds the inline preview size limit".to_string());
+    }
+    Ok(Some(value))
+}
+
+fn resolve_workbook_rel_target(target: &str) -> Result<String, String> {
+    let normalized = target.replace('\\', "/");
+    let joined = match normalized.strip_prefix('/') {
+        Some(abs) => abs.to_string(),
+        None => format!("xl/{normalized}"),
+    };
+    let mut parts = Vec::new();
+    for segment in joined.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => return Err("invalid parent-directory relationship path".to_string()),
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return Err("empty relationship path".to_string());
+    }
+    Ok(parts.join("/"))
+}
+
+fn parse_workbook<R: Read>(
+    reader: &mut ZipXmlReader<'_, R>,
+) -> Result<(bool, Vec<(String, String)>), String> {
+    let mut buf = Vec::new();
+    let mut date1904 = false;
+    let mut sheets = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e) | Event::Empty(e)) => match local_xml_name(e.name().as_ref()) {
+                "workbookPr" => {
+                    for attr in e.attributes().flatten() {
+                        if local_xml_name(attr.key.as_ref()) == "date1904" {
+                            let v = unescape_xml_str(&attr.value);
+                            date1904 = v == "1" || v.eq_ignore_ascii_case("true");
+                        }
+                    }
+                }
+                "sheet" => {
+                    let (mut name, mut rel_id) = (None, None);
+                    for attr in e.attributes().flatten() {
+                        match local_xml_name(attr.key.as_ref()) {
+                            "name" => name = Some(unescape_xml_str(&attr.value)),
+                            "id" => rel_id = Some(unescape_xml_str(&attr.value)),
+                            _ => {}
+                        }
+                    }
+                    if let (Some(name), Some(rel_id)) = (name, rel_id) {
+                        sheets.push((name, rel_id));
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(format!("invalid workbook XML: {err}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok((date1904, sheets))
+}
+
+fn parse_workbook_rels<R: Read>(reader: &mut ZipXmlReader<'_, R>) -> Result<WorkbookRels, String> {
+    let mut buf = Vec::new();
+    let mut rels = WorkbookRels::default();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e) | Event::Empty(e))
+                if local_xml_name(e.name().as_ref()) == "Relationship" =>
+            {
+                let (mut id, mut rel_type, mut target, mut external) = (None, None, None, false);
+                for attr in e.attributes().flatten() {
+                    match local_xml_name(attr.key.as_ref()) {
+                        "Id" => id = Some(unescape_xml_str(&attr.value)),
+                        "Type" => rel_type = Some(unescape_xml_str(&attr.value)),
+                        "Target" => target = Some(unescape_xml_str(&attr.value)),
+                        "TargetMode" => {
+                            external =
+                                unescape_xml_str(&attr.value).eq_ignore_ascii_case("external");
+                        }
+                        _ => {}
+                    }
+                }
+                if external {
+                    buf.clear();
+                    continue;
+                }
+                if let (Some(id), Some(rel_type), Some(target)) = (id, rel_type, target) {
+                    if rel_type.ends_with("/worksheet") {
+                        rels.worksheets
+                            .insert(id, resolve_workbook_rel_target(&target)?);
+                    } else if rel_type.ends_with("/sharedStrings") {
+                        rels.shared_strings = Some(resolve_workbook_rel_target(&target)?);
+                    } else if rel_type.ends_with("/styles") {
+                        rels.styles = Some(resolve_workbook_rel_target(&target)?);
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(format!("invalid workbook relationships XML: {err}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(rels)
+}
+
+fn parse_shared_strings<R: Read>(reader: &mut ZipXmlReader<'_, R>) -> Result<Vec<String>, String> {
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    let (mut in_si, mut in_t, mut phonetic_depth) = (false, false, 0usize);
+    let mut cur = String::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => match local_xml_name(e.name().as_ref()) {
+                "si" => {
+                    in_si = true;
+                    cur.clear();
+                }
+                "rPh" if in_si => phonetic_depth += 1,
+                "t" if in_si && phonetic_depth == 0 => in_t = true,
+                _ => {}
+            },
+            Ok(Event::Empty(e)) if !in_si && local_xml_name(e.name().as_ref()) == "si" => {
+                out.push(String::new());
+            }
+            Ok(Event::Text(t)) if in_si && in_t && phonetic_depth == 0 => {
+                push_xml_text(&mut cur, &t);
+            }
+            Ok(Event::CData(c)) if in_si && in_t && phonetic_depth == 0 => {
+                cur.push_str(&c.xml10_content());
+            }
+            Ok(Event::GeneralRef(g)) if in_si && in_t && phonetic_depth == 0 => {
+                push_xml_ref(&mut cur, &g);
+            }
+            Ok(Event::End(e)) => match local_xml_name(e.name().as_ref()) {
+                "t" => in_t = false,
+                "rPh" => phonetic_depth = phonetic_depth.saturating_sub(1),
+                "si" if in_si => {
+                    out.push(std::mem::take(&mut cur));
+                    in_si = false;
+                    in_t = false;
+                    phonetic_depth = 0;
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(format!("invalid sharedStrings XML: {err}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(out)
+}
+
+fn builtin_num_format(id: u32) -> CellNumFormat {
+    match id {
+        14..=22 | 45 | 47 => CellNumFormat::DateTime,
+        46 => CellNumFormat::Duration,
+        _ => CellNumFormat::Other,
+    }
+}
+
+fn detect_custom_num_format(code: &str) -> CellNumFormat {
+    let (mut escaped, mut in_quote, mut bracket_hms, mut saw_a) = (false, false, false, false);
+    let mut bracket_depth = 0u8;
+    let mut prev = '\0';
+    for ch in code.chars() {
+        if escaped {
+            escaped = false;
+        } else if in_quote {
+            if ch == '"' {
+                in_quote = false;
+            }
+        } else if bracket_depth > 0 {
+            match ch {
+                '[' => {
+                    bracket_depth = bracket_depth.saturating_add(1);
+                    bracket_hms = false;
+                }
+                ']' => {
+                    if bracket_depth == 1 && bracket_hms {
+                        return CellNumFormat::Duration;
+                    }
+                    bracket_depth -= 1;
+                    bracket_hms = false;
+                }
+                _ if bracket_depth == 1 => {
+                    bracket_hms = if prev == '[' {
+                        matches!(ch.to_ascii_lowercase(), 'h' | 'm' | 's')
+                    } else {
+                        bracket_hms && ch.eq_ignore_ascii_case(&prev)
+                    };
+                }
+                _ => {}
+            }
+        } else {
+            match ch {
+                '\\' | '_' | '*' => {
+                    escaped = true;
+                    saw_a = false;
+                }
+                '"' => {
+                    in_quote = true;
+                    saw_a = false;
+                }
+                ';' => return CellNumFormat::Other,
+                '[' => {
+                    bracket_depth = 1;
+                    bracket_hms = false;
+                    saw_a = false;
+                }
+                'a' | 'A' => saw_a = true,
+                'm' | 'M' | 'p' | 'P' | '/' if saw_a => return CellNumFormat::DateTime,
+                'y' | 'Y' | 'm' | 'M' | 'd' | 'D' | 'h' | 'H' | 's' | 'S' => {
+                    return CellNumFormat::DateTime;
+                }
+                _ => saw_a = false,
+            }
+        }
+        prev = ch;
+    }
+    CellNumFormat::Other
+}
+
+fn parse_styles<R: Read>(reader: &mut ZipXmlReader<'_, R>) -> Result<Vec<CellNumFormat>, String> {
+    let mut buf = Vec::new();
+    let (mut in_num_fmts, mut in_cell_xfs) = (false, false);
+    let mut custom = HashMap::new();
+    let mut xf_ids = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(ev @ (Event::Start(_) | Event::Empty(_))) => {
+                let (is_start, e) = match &ev {
+                    Event::Start(e) => (true, e),
+                    Event::Empty(e) => (false, e),
+                    _ => unreachable!(),
+                };
+                match local_xml_name(e.name().as_ref()) {
+                    "numFmts" if is_start => in_num_fmts = true,
+                    "cellXfs" if is_start => in_cell_xfs = true,
+                    "numFmt" if in_num_fmts => {
+                        let (mut id, mut code) = (None, None);
+                        for attr in e.attributes().flatten() {
+                            match local_xml_name(attr.key.as_ref()) {
+                                "numFmtId" => id = attr.value.trim().parse::<u32>().ok(),
+                                "formatCode" => code = Some(unescape_xml_str(&attr.value)),
+                                _ => {}
+                            }
+                        }
+                        if let (Some(id), Some(code)) = (id, code) {
+                            custom.insert(id, detect_custom_num_format(&code));
+                        }
+                    }
+                    "xf" if in_cell_xfs => {
+                        let mut num_fmt_id = 0u32;
+                        for attr in e.attributes().flatten() {
+                            if local_xml_name(attr.key.as_ref()) == "numFmtId"
+                                && let Ok(id) = attr.value.trim().parse::<u32>()
+                            {
+                                num_fmt_id = id;
+                            }
+                        }
+                        xf_ids.push(num_fmt_id);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) => match local_xml_name(e.name().as_ref()) {
+                "numFmts" => in_num_fmts = false,
+                "cellXfs" => in_cell_xfs = false,
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(format!("invalid styles XML: {err}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(xf_ids
+        .into_iter()
+        .map(|id| {
+            custom
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| builtin_num_format(id))
+        })
+        .collect())
+}
+
+fn parse_cell_attrs(e: &BytesStart<'_>) -> (Option<(u64, u64)>, CellType, Option<usize>) {
+    let (mut cell_ref, mut cell_type, mut style_idx) = (None, CellType::Number, None);
+    for attr in e.attributes().flatten() {
+        match local_xml_name(attr.key.as_ref()) {
+            "r" => cell_ref = parse_cell_ref(&attr.value),
+            "t" => {
+                cell_type = match attr.value.trim() {
+                    "s" => CellType::SharedString,
+                    "inlineStr" => CellType::InlineStr,
+                    "str" => CellType::Str,
+                    "b" => CellType::Bool,
+                    "e" => CellType::Error,
+                    "d" => CellType::DateIso,
+                    _ => CellType::Number,
+                };
+            }
+            "s" => style_idx = attr.value.trim().parse::<usize>().ok(),
+            _ => {}
+        }
+    }
+    (cell_ref, cell_type, style_idx)
+}
+
+fn format_parsed_cell(cell: &ActiveCell, ctx: &WorksheetCtx<'_>) -> (String, bool) {
+    match cell.cell_type {
+        CellType::Number => {
+            let trimmed = cell.value.trim();
+            if trimmed.is_empty() {
+                return (String::new(), false);
+            }
+            let fmt = cell
+                .style_idx
+                .and_then(|idx| ctx.styles.get(idx).copied())
+                .unwrap_or(CellNumFormat::Other);
+            match fmt {
+                CellNumFormat::DateTime | CellNumFormat::Duration => match trimmed.parse::<f64>() {
+                    Ok(v) => (
+                        format_excel_serial(v, fmt == CellNumFormat::Duration, ctx.date1904),
+                        false,
+                    ),
+                    Err(_) => (normalize_cell_whitespace(trimmed), false),
+                },
+                CellNumFormat::Other => {
+                    if let Ok(i) = trimmed.parse::<i64>() {
+                        (i.to_string(), true)
+                    } else if let Ok(v) = trimmed.parse::<f64>() {
+                        (format_float_cell(v), true)
+                    } else {
+                        (normalize_cell_whitespace(trimmed), false)
+                    }
+                }
+            }
+        }
+        CellType::SharedString => {
+            let text = cell
+                .value
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|idx| ctx.shared_strings.get(idx))
+                .map(String::as_str)
+                .unwrap_or("");
+            (normalize_cell_whitespace(text), false)
+        }
+        CellType::InlineStr => (normalize_cell_whitespace(&cell.inline_text), false),
+        CellType::Str | CellType::DateIso => (normalize_cell_whitespace(&cell.value), false),
+        CellType::Bool => match cell.value.trim() {
+            "" => (String::new(), false),
+            v if v == "1" || v.eq_ignore_ascii_case("true") => ("TRUE".to_string(), false),
+            _ => ("FALSE".to_string(), false),
+        },
+        CellType::Error => (cell.value.trim().to_string(), false),
+    }
+}
+
+fn parse_worksheet<R: Read>(
+    name: &str,
+    reader: &mut ZipXmlReader<'_, R>,
+    ctx: &WorksheetCtx<'_>,
+) -> Result<SpreadsheetSheetData, String> {
+    let mut buf = Vec::new();
+    let mut sheet_bounds = SheetBounds::default();
+    let mut in_sheet_data = false;
+    let (mut current_row, mut next_col) = (0u64, 1u64);
+    let mut active: Option<ActiveCell> = None;
+    let (mut min_r, mut min_c): (Option<usize>, Option<usize>) = (None, None);
+    let (mut max_r, mut max_c) = (0usize, 0usize);
+    let mut cells = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(ev @ (Event::Start(_) | Event::Empty(_))) => {
+                let (is_start, e) = match &ev {
+                    Event::Start(e) => (true, e),
+                    Event::Empty(e) => (false, e),
+                    _ => unreachable!(),
+                };
+                match local_xml_name(e.name().as_ref()) {
+                    "dimension" => {
+                        for attr in e.attributes().flatten() {
+                            if local_xml_name(attr.key.as_ref()) == "ref"
+                                && let Some(((r0, c0), (r1, c1))) =
+                                    parse_dimension_bounds(&attr.value)
+                            {
+                                sheet_bounds.include(r0, c0)?;
+                                sheet_bounds.include(r1, c1)?;
+                            }
+                        }
+                    }
+                    "sheetData" if is_start => in_sheet_data = true,
+                    "row" if in_sheet_data => {
+                        let explicit = e.attributes().flatten().find_map(|attr| {
+                            (local_xml_name(attr.key.as_ref()) == "r")
+                                .then(|| parse_row_number(&attr.value))
+                                .flatten()
+                        });
+                        current_row = explicit.unwrap_or_else(|| current_row.saturating_add(1));
+                        next_col = 1;
+                    }
+                    "c" if in_sheet_data && active.is_none() => {
+                        let (cell_ref, cell_type, style_idx) = parse_cell_attrs(e);
+                        let coords = if let Some((r1, c1)) = cell_ref {
+                            next_col = c1.saturating_add(1);
+                            Some((r1, c1))
+                        } else if current_row > 0 {
+                            let c1 = next_col;
+                            next_col = next_col.saturating_add(1);
+                            Some((current_row, c1))
+                        } else {
+                            None
+                        };
+                        if let Some((r1, c1)) = coords {
+                            sheet_bounds.include(r1, c1)?;
+                            if is_start
+                                && let (Ok(row), Ok(col)) =
+                                    (usize::try_from(r1 - 1), usize::try_from(c1 - 1))
+                            {
+                                let keep = min_r
+                                    .is_none_or(|mr| row < mr.saturating_add(MAX_PREVIEW_ROWS))
+                                    && min_c
+                                        .is_none_or(|mc| col < mc.saturating_add(MAX_PREVIEW_COLS));
+                                active = Some(ActiveCell {
+                                    row,
+                                    col,
+                                    cell_type,
+                                    style_idx,
+                                    keep,
+                                    has_content: false,
+                                    field: None,
+                                    in_inline_str: false,
+                                    phonetic_depth: 0,
+                                    value: String::new(),
+                                    formula: String::new(),
+                                    inline_text: String::new(),
+                                });
+                            }
+                        }
+                    }
+                    tag if is_start => {
+                        if let Some(cell) = active.as_mut() {
+                            match tag {
+                                "v" if !cell.in_inline_str => cell.field = Some(CellField::Value),
+                                "f" if !cell.in_inline_str && ctx.include_formulas => {
+                                    cell.field = Some(CellField::Formula);
+                                }
+                                "is" => cell.in_inline_str = true,
+                                "rPh" if cell.in_inline_str => cell.phonetic_depth += 1,
+                                "t" if cell.in_inline_str && cell.phonetic_depth == 0 => {
+                                    cell.field = Some(CellField::InlineText);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if let Some(cell) = active.as_mut()
+                    && let Some(field) = cell.field
+                {
+                    if cell.keep {
+                        push_xml_text(cell.field_buf(field), &t);
+                    } else if !t.xml10_content().is_empty() {
+                        cell.has_content = true;
+                    }
+                }
+            }
+            Ok(Event::CData(c)) => {
+                if let Some(cell) = active.as_mut()
+                    && let Some(field) = cell.field
+                {
+                    let content = c.xml10_content();
+                    if cell.keep {
+                        cell.field_buf(field).push_str(&content);
+                    } else if !content.is_empty() {
+                        cell.has_content = true;
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(g)) => {
+                if let Some(cell) = active.as_mut()
+                    && let Some(field) = cell.field
+                {
+                    if cell.keep {
+                        push_xml_ref(cell.field_buf(field), &g);
+                    } else {
+                        cell.has_content = true;
+                    }
+                }
+            }
+            Ok(Event::End(e)) => match local_xml_name(e.name().as_ref()) {
+                "sheetData" => in_sheet_data = false,
+                "v" | "f" => {
+                    if let Some(cell) = active.as_mut()
+                        && !cell.in_inline_str
+                    {
+                        cell.field = None;
+                    }
+                }
+                "t" => {
+                    if let Some(cell) = active.as_mut()
+                        && cell.in_inline_str
+                    {
+                        cell.field = None;
+                    }
+                }
+                "rPh" => {
+                    if let Some(cell) = active.as_mut() {
+                        cell.phonetic_depth = cell.phonetic_depth.saturating_sub(1);
+                    }
+                }
+                "is" => {
+                    if let Some(cell) = active.as_mut() {
+                        cell.in_inline_str = false;
+                        cell.field = None;
+                        cell.phonetic_depth = 0;
+                    }
+                }
+                "c" => {
+                    if let Some(cell) = active.take() {
+                        let (display, numeric, formula, non_empty) = if cell.keep {
+                            let (display, numeric) = format_parsed_cell(&cell, ctx);
+                            let formula = (ctx.include_formulas && !cell.formula.is_empty())
+                                .then_some(cell.formula);
+                            let non_empty = !display.is_empty() || formula.is_some();
+                            (display, numeric, formula, non_empty)
+                        } else {
+                            (String::new(), false, None, cell.has_content)
+                        };
+                        if non_empty {
+                            let mr = min_r.map_or(cell.row, |prev| prev.min(cell.row));
+                            let mc = min_c.map_or(cell.col, |prev| prev.min(cell.col));
+                            min_r = Some(mr);
+                            min_c = Some(mc);
+                            max_r = max_r.max(cell.row);
+                            max_c = max_c.max(cell.col);
+                            if cell.keep
+                                && cell.row < mr.saturating_add(MAX_PREVIEW_ROWS)
+                                && cell.col < mc.saturating_add(MAX_PREVIEW_COLS)
+                            {
+                                cells.push(ParsedCell {
+                                    row: cell.row,
+                                    col: cell.col,
+                                    display,
+                                    numeric,
+                                    formula,
+                                });
+                                if cells.len() > MAX_PREVIEW_CELLS * 4 {
+                                    cells.retain(|entry| {
+                                        entry.row < mr.saturating_add(MAX_PREVIEW_ROWS)
+                                            && entry.col < mc.saturating_add(MAX_PREVIEW_COLS)
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(format!("invalid worksheet XML: {err}")),
+            _ => {}
+        }
+        buf.clear();
     }
 
-    let cur = Cursor::new(bytes);
-    let opened = match ext {
-        "xls" | "xla" => open_workbook_from_rs::<Xls<_>, _>(cur)
-            .map(Sheets::Xls)
-            .map_err(|e| e.to_string()),
-        "xlsx" | "xlsm" | "xlam" => open_workbook_from_rs::<Xlsx<_>, _>(cur)
-            .map(Sheets::Xlsx)
-            .map_err(|e| e.to_string()),
-        "xlsb" => open_workbook_from_rs::<Xlsb<_>, _>(cur)
-            .map(Sheets::Xlsb)
-            .map_err(|e| e.to_string()),
-        "ods" => open_workbook_from_rs::<Ods<_>, _>(cur)
-            .map(Sheets::Ods)
-            .map_err(|e| e.to_string()),
-        _ => open_workbook_auto_from_rs(cur).map_err(|e| e.to_string()),
-    };
-
-    opened.map_err(|err| {
-        format!("Unable to preview spreadsheet ({err}). Open it in your default app instead.")
-    })
+    let bounds = min_r.zip(min_c).map(|(sr, sc)| (sr, sc, max_r, max_c));
+    Ok(build_parsed_sheet(name.to_string(), bounds, cells))
 }
 
 fn is_zip_magic(bytes: &[u8]) -> bool {
@@ -176,8 +914,7 @@ fn validate_spreadsheet_zip(ext: &str, bytes: &[u8]) -> Result<(), String> {
                 .to_string(),
         );
     }
-    let check_sheet_dimensions = matches!(ext, "xlsx" | "xlsm" | "xlam")
-        || (!matches!(ext, "xls" | "xla" | "xlsb" | "ods") && is_zip_magic(bytes));
+    let check_sheet_dimensions = matches!(ext, "xlsx" | "xlsm") || is_zip_magic(bytes);
     let mut total_uncompressed: u64 = 0;
     let mut scratch = [0u8; 8192];
 
@@ -292,8 +1029,8 @@ impl SheetBounds {
 
 /// Quote-aware streaming scan over bounded worksheet XML bytes checking actual bounding-box
 /// dimensions across `<c r="...">` (falling back to `<row r="...">` and sequential columns when
-/// `<c>` omits `r`) plus `<dimension ref="...">`, since `calamine` ignores `<dimension>` when
-/// materializing sparse ranges.
+/// `<c>` omits `r`) plus `<dimension ref="...">` so sparse sheets cannot bypass preview caps
+/// with an understated `<dimension>` header.
 fn check_worksheet_xml_bounds(xml: &[u8]) -> Result<(), String> {
     let mut bounds = SheetBounds::default();
     let mut current_row: u64 = 0;
@@ -682,18 +1419,17 @@ fn decode_utf8_prefix_for_csv(bytes: &[u8], byte_truncated: bool) -> Result<&str
     }
 }
 
-fn extract_calamine_sheet(name: String, range: &Range<Data>) -> SpreadsheetSheetData {
-    let (Some((sr_u32, sc_u32)), Some((er_u32, ec_u32))) = (range.start(), range.end()) else {
+fn build_parsed_sheet(
+    name: String,
+    bounds: Option<(usize, usize, usize, usize)>,
+    cells: Vec<ParsedCell>,
+) -> SpreadsheetSheetData {
+    let Some((sr, sc, er, ec)) = bounds else {
         return SpreadsheetSheetData {
             name,
             ..Default::default()
         };
     };
-
-    let sr = sr_u32 as usize;
-    let sc = sc_u32 as usize;
-    let er = er_u32 as usize;
-    let ec = ec_u32 as usize;
 
     // Anchor near A1 when leading empty margin is modest so row/column coords match Excel.
     let start_row = if sr <= 20 { 0 } else { sr };
@@ -711,20 +1447,26 @@ fn extract_calamine_sheet(name: String, range: &Range<Data>) -> SpreadsheetSheet
         .map(|c| excel_column_name(start_col + c))
         .collect();
 
-    let mut rows = Vec::with_capacity(row_count);
-    let mut cell_numeric = Vec::with_capacity(row_count);
-    for r in 0..row_count {
-        let abs_r = (start_row + r) as u32;
-        let mut row_vals = Vec::with_capacity(col_count);
-        let mut row_nums = Vec::with_capacity(col_count);
-        for c in 0..col_count {
-            let abs_c = (start_col + c) as u32;
-            let cell = range.get_value((abs_r, abs_c));
-            row_vals.push(cell.map(format_calamine_cell).unwrap_or_default());
-            row_nums.push(cell.is_some_and(is_calamine_numeric));
+    let mut rows = vec![vec![String::new(); col_count]; row_count];
+    let mut cell_numeric = vec![vec![false; col_count]; row_count];
+    let mut raw_inputs = BTreeMap::new();
+    for cell in cells {
+        if cell.row < start_row || cell.col < start_col {
+            continue;
         }
-        rows.push(row_vals);
-        cell_numeric.push(row_nums);
+        let r = cell.row - start_row;
+        let c = cell.col - start_col;
+        if r >= row_count || c >= col_count {
+            continue;
+        }
+        if !cell.display.is_empty() {
+            rows[r][c] = cell.display;
+            cell_numeric[r][c] = cell.numeric;
+        }
+        if let Some(formula) = cell.formula {
+            let address = format!("{}{}", excel_column_name(cell.col), cell.row + 1);
+            raw_inputs.insert(address, format!("={formula}"));
+        }
     }
 
     let (col_alignments, col_widths) = compute_sheet_metrics(&headers, &rows, |r, c, _val| {
@@ -736,7 +1478,7 @@ fn extract_calamine_sheet(name: String, range: &Range<Data>) -> SpreadsheetSheet
     });
 
     SpreadsheetSheetData {
-        raw_inputs: Default::default(),
+        raw_inputs,
         name,
         headers,
         rows,
@@ -883,23 +1625,6 @@ pub(crate) fn looks_numeric_text(raw: &str) -> bool {
     normalized.parse::<f64>().is_ok_and(f64::is_finite)
 }
 
-fn is_calamine_numeric(cell: &Data) -> bool {
-    matches!(cell, Data::Int(_) | Data::Float(_))
-}
-
-fn format_calamine_cell(cell: &Data) -> String {
-    match cell {
-        Data::Empty => String::new(),
-        Data::String(s) => normalize_cell_whitespace(s),
-        Data::Int(v) => v.to_string(),
-        Data::Float(v) => format_float_cell(*v),
-        Data::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-        Data::DateTime(dt) => format_excel_datetime(dt),
-        Data::DateTimeIso(s) | Data::DurationIso(s) => normalize_cell_whitespace(s),
-        Data::Error(err) => err.to_string(),
-    }
-}
-
 fn format_float_cell(v: f64) -> String {
     if !v.is_finite() {
         return v.to_string();
@@ -914,9 +1639,12 @@ fn format_float_cell(v: f64) -> String {
     v.to_string()
 }
 
-fn format_excel_datetime(dt: &ExcelDateTime) -> String {
-    if dt.is_duration() {
-        let total_secs = (dt.as_f64() * 86_400.0).round() as i64;
+fn format_excel_serial(serial: f64, is_duration: bool, is_1904: bool) -> String {
+    if !serial.is_finite() {
+        return format_float_cell(serial);
+    }
+    if is_duration {
+        let total_secs = (serial * 86_400.0).round() as i64;
         let sign = if total_secs < 0 { "-" } else { "" };
         let abs = total_secs.unsigned_abs();
         let hours = abs / 3600;
@@ -924,14 +1652,40 @@ fn format_excel_datetime(dt: &ExcelDateTime) -> String {
         let secs = abs % 60;
         return format!("{sign}{hours:02}:{mins:02}:{secs:02}");
     }
-
-    let (year, month, day, hour, min, sec, _milli) = dt.to_ymd_hms_milli();
-    if dt.as_f64() >= 0.0 && dt.as_f64() < 1.0 {
+    // In the 1900 date system, Excel treats 1900 as a leap year (serial 60 = 1900-02-29),
+    // so serials below 60 shift forward by 1 day relative to 1899-12-30.
+    let adjusted = if is_1904 || serial >= 60.0 {
+        serial
+    } else {
+        serial + 1.0
+    };
+    let epoch = if is_1904 {
+        NaiveDate::from_ymd_opt(1904, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(1899, 12, 30)
+    }
+    .and_then(|d| d.and_hms_opt(0, 0, 0));
+    let millis = (adjusted * 86_400_000.0).round();
+    let Some(dt) = epoch.and_then(|base| {
+        if !(-8.64e15..=8.64e15).contains(&millis) {
+            return None;
+        }
+        base.checked_add_signed(TimeDelta::milliseconds(millis as i64))
+    }) else {
+        return format_float_cell(serial);
+    };
+    let (hour, min, sec) = (dt.hour(), dt.minute(), dt.second());
+    if (0.0..1.0).contains(&serial) && (!is_1904 || serial > 0.0) {
         format!("{hour:02}:{min:02}:{sec:02}")
     } else if hour == 0 && min == 0 && sec == 0 {
-        format!("{year:04}-{month:02}-{day:02}")
+        format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day())
     } else {
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
+        format!(
+            "{:04}-{:02}-{:02} {hour:02}:{min:02}:{sec:02}",
+            dt.year(),
+            dt.month(),
+            dt.day()
+        )
     }
 }
 
@@ -1094,7 +1848,7 @@ mod tests {
             .expect_err("high-ratio zip entry should be rejected");
         assert!(err.contains("compression ratio"), "{err}");
 
-        // Huge sparse worksheet dimension bounding box is rejected before calamine allocates.
+        // Huge sparse worksheet dimension bounding box is rejected before allocating.
         let mut sparse = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let stored =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
@@ -1119,8 +1873,93 @@ mod tests {
             many.start_file(format!("e{i}"), stored).unwrap();
         }
         let many_bytes = many.finish().unwrap().into_inner();
-        let err = super::validate_spreadsheet_zip("ods", &many_bytes)
+        let err = super::validate_spreadsheet_zip("xlsx", &many_bytes)
             .expect_err("too many zip entries should be rejected");
         assert!(err.contains("too many entries"), "{err}");
+    }
+
+    #[test]
+    fn xlsx_parser_handles_shared_strings_rph_dates_formulas_and_rel_traversal() {
+        use std::io::Write as _;
+        use std::path::Path;
+        use zip::write::SimpleFileOptions;
+
+        let build_zip = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+            let stored =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for &(name, data) in entries {
+                archive.start_file(name, stored).unwrap();
+                archive.write_all(data).unwrap();
+            }
+            archive.finish().unwrap().into_inner()
+        };
+
+        let bytes = build_zip(&[
+            (
+                "xl/workbook.xml",
+                br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><workbookPr date1904="0"/><sheets><sheet name="A &amp; B" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/sharedStrings.xml",
+                br#"<sst><si><t>Hello</t><rPh sb="0" eb="2"><t>RUBY</t></rPh></si><si/><si><r><t>R&amp;</t></r><r><t>D</t></r></si></sst>"#,
+            ),
+            (
+                "xl/styles.xml",
+                br#"<styleSheet><numFmts><numFmt numFmtId="164" formatCode="[h]:mm:ss"/><numFmt numFmtId="165" formatCode="[Red]0.00&quot;d&quot;"/></numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="165"/></cellXfs></styleSheet>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                br#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c t="s"><v>2</v></c><c s="1"><v>59</v></c><c s="2"><v>1.5</v></c><c s="3"><v>7</v></c><c><f>SUM(E1:E1)</f><v>7</v></c></row></sheetData></worksheet>"#,
+            ),
+        ]);
+
+        let xlsx = super::decode_spreadsheet_preview(Path::new("book.xlsx"), &bytes, false)
+            .expect("xlsx should decode");
+        assert_eq!(xlsx.format, "XLSX");
+        let s = &xlsx.sheets[0];
+        assert_eq!(s.name, "A & B");
+        assert_eq!(
+            s.rows[0],
+            vec!["Hello", "R&D", "1900-02-28", "36:00:00", "7", "7"]
+        );
+        assert_eq!(
+            s.raw_inputs.get("F1").map(String::as_str),
+            Some("=SUM(E1:E1)")
+        );
+
+        let xlsm = super::decode_spreadsheet_preview(Path::new("book.xlsm"), &bytes, false)
+            .expect("xlsm should decode");
+        assert_eq!(xlsm.format, "XLSM");
+        assert!(xlsm.sheets[0].raw_inputs.is_empty());
+
+        // date1904 epoch: serial 0 is 1904-01-01.
+        assert_eq!(super::format_excel_serial(0.0, false, true), "1904-01-01");
+        assert_eq!(super::format_excel_serial(0.5, false, false), "12:00:00");
+        assert_eq!(
+            super::format_excel_serial(46341.0, false, false),
+            "2026-11-15"
+        );
+
+        // Parent-directory traversal in workbook.xml.rels is rejected.
+        let bad_rel = build_zip(&[
+            (
+                "xl/workbook.xml",
+                br#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="../worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+        ]);
+        assert!(super::decode_spreadsheet_preview(Path::new("bad.xlsx"), &bad_rel, false).is_err());
+
+        for legacy in ["old.xls", "bin.xlsb", "calc.ods"] {
+            assert!(super::decode_spreadsheet_preview(Path::new(legacy), b"x", false).is_err());
+        }
     }
 }

@@ -10,7 +10,6 @@ description = "Agentic TurnStepRunner, SteerCoordinator, InteractionManager, Age
 doctest = false
 
 [dependencies]
-anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 cowork-config.workspace = true
@@ -22,24 +21,19 @@ cowork-providers.workspace = true
 cowork-sandbox.workspace = true
 cowork-storage.workspace = true
 cowork-tools.workspace = true
-dashmap.workspace = true
 data-encoding.workspace = true
 flate2.workspace = true
-hex.workspace = true
 notify.workspace = true
-parking_lot.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-roxmltree = "0.20"
+roxmltree.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
-serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 similar.workspace = true
 tar.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -52,7 +46,6 @@ zip.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
-ed25519-dalek.workspace = true
-futures-util.workspace = true
-walkdir.workspace = true
+axum = { workspace = true, features = ["json"] }
+cowork-env = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

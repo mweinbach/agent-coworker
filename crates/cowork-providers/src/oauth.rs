@@ -5,15 +5,15 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::extract::State;
+use axum::http::{StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use cowork_config::sync::Mutex;
 use cowork_config::{ensure_private_dir_sync, harden_private_file_sync, write_text_file_atomic};
 use cowork_inference::ProviderTransportError;
 use data_encoding::BASE64URL_NOPAD;
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
@@ -140,7 +140,7 @@ struct TokenEndpointResponse {
 
 pub fn generate_pkce_s256_pair() -> (String, String) {
     let mut verifier_bytes = [0u8; 32];
-    rand::fill(&mut verifier_bytes);
+    getrandom::fill(&mut verifier_bytes).expect("OS CSPRNG unavailable");
     let verifier = BASE64URL_NOPAD.encode(&verifier_bytes);
     let digest = Sha256::digest(verifier.as_bytes());
     let challenge = BASE64URL_NOPAD.encode(&digest);
@@ -149,7 +149,7 @@ pub fn generate_pkce_s256_pair() -> (String, String) {
 
 pub fn generate_oauth_state() -> String {
     let mut state_bytes = [0u8; 24];
-    rand::fill(&mut state_bytes);
+    getrandom::fill(&mut state_bytes).expect("OS CSPRNG unavailable");
     BASE64URL_NOPAD.encode(&state_bytes)
 }
 
@@ -352,10 +352,11 @@ fn parse_oauth_endpoint_url(raw: &str, field: &str) -> Result<url::Url, Provider
     Ok(parsed)
 }
 
-async fn handle_oauth_callback(
-    State(shared): State<CallbackSharedState>,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
+async fn handle_oauth_callback(State(shared): State<CallbackSharedState>, uri: Uri) -> Response {
+    let params: HashMap<String, String> =
+        url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+            .into_owned()
+            .collect();
     let state = params.get("state").map(String::as_str).unwrap_or_default();
     if !ct_eq(state, &shared.expected_state) {
         return (

@@ -1,4 +1,4 @@
-//! Sandboxed GenUI JSX/TSX compiler, QuickJS runtime, and sanitized SVG renderer shared by
+//! Sandboxed GenUI JSX/TSX compiler, psychoscript runtime, and sanitized SVG renderer shared by
 //! Cowork backend and desktop crates.
 //!
 //! Invoke compilation, evaluation, and SVG rasterization on a worker thread, never inside a Rune
@@ -16,6 +16,7 @@ pub use runtime::{
     EvaluatedUi, RenderedSvg, evaluate, evaluate_with_svg_cache, has_visible_content,
     svg_markup_hash,
 };
+pub use svg::{EmbeddedFontFace, FontSvgRasterizer};
 
 /// Maximum UTF-8 byte length accepted by the SVG sanitizer.
 pub const MAX_HTML_BYTES: usize = 64 * 1024;

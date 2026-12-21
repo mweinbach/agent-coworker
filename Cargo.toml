@@ -87,6 +87,7 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.rune-cpu-boot]
 opt-level = 2
+# Darkline PDF font discovery, shaping, and parsing.
 [profile.dev.package.harfrust]
 opt-level = 2
 [profile.dev.package.fontique]
@@ -156,22 +157,14 @@ cowork-server = { path = "crates/cowork-server" }
 # Core async, HTTP/WS, TLS & serialization
 anyhow = "1"
 async-trait = "0.1"
-axum = "0.8"
-bytes = "1"
-chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive"] }
-dashmap = "6"
+aws-lc-rs = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 data-encoding = "2"
-dirs = "7"
-futures-util = "0.3"
-hex = "0.4"
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink", "std"] }
+getrandom = "0.4"
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 jsonschema = { version = "0.63", default-features = false }
-parking_lot = "0.13"
-percent-encoding = "2"
-rand = "0.10"
-# Use aws-lc-rs (matching rustls/reqwest) instead of default `ring` to avoid building a second C/ASM crypto stack.
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 rustls = "0.23"
@@ -185,17 +178,16 @@ sha2 = "0.11"
 subtle = "2"
 tempfile = "3"
 thiserror = "2"
-time = "0.3"
-# Explicit tokio features matching `"full"` minus `"parking_lot"` (which pulled a duplicate parking_lot 0.12).
-tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+# Explicit tokio features matching `"full"` minus `"parking_lot"` and `"io-std"`.
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = "0.26"
 # Aligned with axum 0.8's `tokio-tungstenite` 0.29 to avoid compiling two tungstenite stacks.
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "ansi", "std"] }
-url = { version = "2", features = ["serde"] }
-uuid = { version = "1", features = ["v4", "serde"] }
+url = "2"
+uuid = { version = "1", default-features = false, features = ["v4"] }
 # Union of Windows crate features plus `Win32_UI_Input*` (enabled transitively by rustyline in
 # `cowork-cli`) so switching between `cowork-server`/`cowork-desktop`, `cowork-cli`, and
 # `--workspace` on Windows does not recompile ~72 downstream crates. Keep Windows-gated per crate.
@@ -206,6 +198,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_Networking_WinSock",
   "Win32_Security",
   "Win32_Storage_FileSystem",
+  "Win32_System_Console",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
   "Win32_UI_Input",
@@ -214,16 +207,12 @@ windows-sys = { version = "0.61", features = [
 
 # Storage, locks, runtime crypto & archives
 blake3 = "1"
-ed25519-dalek = "3"
+crc32fast = "1"
 flate2 = "1"
-# ICU root collation: `localeCompare` parity for persisted task-review fingerprints.
-icu_collator = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
-rayon = "1"
+png = "0.18"
 rusqlite = { version = "0.43", features = ["bundled"] }
 tar = { version = "0.4", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate"] }
-# Standard RFC 8878 zstd 1.x streams only (omits legacy pre-1.0 decoders, dict builder, and arrays).
-zstd = { version = "0.14", default-features = false }
 
 # Sandboxing, search, HTML/OOXML & scripting VM
 # Profile-file credentials for Bedrock `aws_profile` (static keys, credential_process, SSO,
@@ -233,16 +222,13 @@ aws-config = { version = "1.13", default-features = false, features = ["rt-tokio
 aws-credential-types = "1"
 aws-runtime = { version = "1", default-features = false }
 aws-sigv4 = "1"
-aws-smithy-eventstream = "0.61"
 aws-smithy-runtime-api = { version = "1", features = ["client"] }
-aws-smithy-types = "1"
-grep-regex = "0.1"
-grep-searcher = "0.1"
 htmd = "0.7"
 ignore = "0.4"
 # Enable `extra_traits` workspace-wide so building `cowork-server` then `cowork-cli` (which
 # transitively enables it via rustyline -> nix) does not recompile ~100 downstream crates.
 libc = { version = "0.2", features = ["extra_traits"] }
+memchr = "2"
 notify = "9"
 # Aligned with psychoscript 0.4.0 (matching reader-js; `oxc_*` 0.159) to avoid compiling all 14 oxc crates twice.
 oxc_allocator = "0.159"
@@ -254,40 +240,37 @@ oxc_semantic = "0.159"
 oxc_span = "0.159"
 oxc_transformer = "0.159"
 quick-xml = "0.42"
-calamine = "0.39"
+roxmltree = "0.21"
 # Keep `rev` aligned with Darkline's `crates/js/Cargo.toml` so `psychoscript` compiles once.
 # `locale` is omitted (`Intl` is disabled in `codeMode`, dropping ~17.9 MB of ICU4X datetime data);
 # `preserve-order` is kept so `serde_json::Map` ordering stays unchanged workspace-wide.
 psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "48b57eb7aa1439944832d96c3f12b411bf782526", default-features = false, features = ["preserve-order"] }
-rquickjs = { version = "0.15", features = ["futures", "loader"] }
 # Aligned with `reader-core`'s `similar 2.7.0` to avoid compiling two major versions.
 similar = "2"
 walkdir = "2"
 
-# Leave Rune's unused media/audio decoders, speech, and Linux `hunspell` off.
+# Leave Rune's unused media/audio decoders, speech, runtime WGSL compiler, and Linux `hunspell` off.
 # `devtools` is enabled via `cowork-desktop`'s default feature and omitted in release packaging.
-# Matches Darkline's pinned Rune rev so `reader-render-gpu` shares `rune-gpu`'s device.
-# `metal-wgsl-compiler` (which implies `wgsl-compiler`) enables runtime WGSL compilation for
-# custom shaders (activity beams and vello GPU PDF rendering).
-rune = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false, features = ["accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "embedded-fonts", "gif", "icc", "ico", "icons", "jpeg", "layer-effects", "macos-standard-menus", "metal-backend", "metal-wgsl-compiler", "native-file-dialog", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "virtual-list", "webp", "x11"] }
-# Opt out of default `studio` bundle and enable only the `code-editor` widget used in canvas.rs.
+rune = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false, features = ["accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "embedded-fonts", "gif", "icc", "ico", "icons", "jpeg", "layer-effects", "macos-standard-menus", "metal-backend", "native-file-dialog", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "virtual-list", "webp", "x11"] }
+# Opt out of default `studio` bundle and enable only the `code-editor`, `markdown`, `mermaid`, and `syntax` features.
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false, features = ["code-editor", "markdown", "mermaid", "syntax"] }
+rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea" }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea" }
 # Self-updater: feeds, Ed25519 trust, verified transport, staging, and per-OS install transactions.
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false }
+# Pure-Rust RFC 8878 Zstandard compression/decompression shared with `rune-update`.
+rune-zstd = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea" }
 
 # Darkline's PDF crates (https://github.com/anomalyco/darkline): patched hayro with bounded decodes,
-# lazy page tree, xref repair, tiled + GPU rendering, OCR, editing/annotations, and MCP tools.
-# Keep `rev` aligned with the darkline entries in `[patch.crates-io]` and keep Rune aligned with
-# Darkline's pinned Rune rev so `reader-render-gpu` shares `rune-gpu`'s device.
+# lazy page tree, xref repair, tiled CPU rendering, OCR, editing/annotations, and MCP tools.
+# Keep `rev` aligned with the darkline entries in `[patch.crates-io]`.
 reader-core = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37", default-features = false, features = ["threads", "system-fonts", "ocr"] }
 reader-ops = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37", default-features = false, features = ["threads", "system-fonts", "svg"] }
-reader-render-gpu = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
 reader-mcp = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37", default-features = false, features = ["pdf"] }
 
 [patch.crates-io]
-# Darkline's vendored patches required by `reader-core` and `reader-render-gpu` (Cargo does not
-# inherit `[patch.crates-io]` from dependencies). Keep on the same URL and rev as `reader-core`.
+# Darkline's vendored patches required by `reader-core` (Cargo does not inherit
+# `[patch.crates-io]` from dependencies). Keep on the same URL and rev as `reader-core`.
 hayro-syntax = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
 hayro-interpret = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
 hayro-font = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
@@ -295,5 +278,3 @@ hayro-cmap = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf
 hayro-jpeg2000 = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
 hayro-jbig2 = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
 zune-jpeg = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
-vello = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }
-vello_shaders = { git = "https://github.com/anomalyco/darkline", rev = "3d8da412cbf2cc851046034e94b579da0b788c37" }

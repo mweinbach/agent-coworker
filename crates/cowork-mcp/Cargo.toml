@@ -10,16 +10,13 @@ description = "Native Rust MCP client (stdio, SSE, StreamableHTTP), 4-layer conf
 doctest = false
 
 [dependencies]
-anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 cowork-config.workspace = true
-dashmap.workspace = true
 data-encoding.workspace = true
 futures-util.workspace = true
-parking_lot.workspace = true
-rand.workspace = true
+getrandom.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,6 +30,6 @@ url.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-bytes.workspace = true
+axum = { workspace = true, features = ["form", "json"] }
 tempfile.workspace = true
 uuid.workspace = true

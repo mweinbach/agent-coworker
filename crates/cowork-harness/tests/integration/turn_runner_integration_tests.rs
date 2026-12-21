@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{LoadConfigOptions, ProviderName, load_config};
 use cowork_harness::{
     HarnessEventSink, InteractionManager, MemoryGenerator, SteerCoordinator,
@@ -25,7 +26,6 @@ use cowork_providers::{
 };
 use cowork_storage::{MemoryScope, MemoryStore, SessionTitleSource};
 use cowork_tools::{ASK_SKIP_TOKEN, ToolExecutionContext, discover_skills};
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use uuid::Uuid;
 

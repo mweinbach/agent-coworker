@@ -605,7 +605,7 @@ async fn download_response_to_workspace(
     }
 
     let byte_len = bytes.len();
-    let bytes_slot = Arc::new(parking_lot::Mutex::new(Some(bytes)));
+    let bytes_slot = Arc::new(cowork_config::sync::Mutex::new(Some(bytes)));
     for suffix in 1..=MAX_DOWNLOAD_NAME_SUFFIX {
         let candidate = download_candidate_path(&download_dir, file_name, suffix);
         if std::fs::symlink_metadata(&candidate).is_ok() {

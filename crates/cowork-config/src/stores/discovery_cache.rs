@@ -225,7 +225,10 @@ pub fn model_discovery_cache_path(
 ) -> PathBuf {
     let suffix = match scope {
         None => String::new(),
-        Some(s) => format!("-{}", hex::encode(Sha256::digest(s.as_bytes()))),
+        Some(s) => format!(
+            "-{}",
+            data_encoding::HEXLOWER.encode(&Sha256::digest(s.as_bytes()))
+        ),
     };
     cache_dir(paths).join(format!("{}{suffix}.json", provider.as_str()))
 }

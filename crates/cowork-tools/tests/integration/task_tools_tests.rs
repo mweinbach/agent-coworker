@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{LoadConfigOptions, ProviderName, load_config};
 use cowork_storage::{
     TaskContextSnapshot, TaskCreationOrigin, TaskCreationResult, TaskDirective,
@@ -15,7 +16,6 @@ use cowork_tools::{
     create_builtin_tools, omit_provider_null_optionals, parse_reviewer_verdict,
     parse_task_update_directive,
 };
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 

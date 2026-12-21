@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use cowork_config::sync::{Mutex, RwLock};
 use cowork_config::{
     AgentConfig, ProviderName, SupportedModel, canonicalize_sync, get_ai_coworker_paths,
     get_one_off_chats_root, normalize_child_routing_config, parse_child_model_ref,
@@ -28,20 +29,19 @@ use cowork_storage::{
     ThreadJournalEventInput,
 };
 use cowork_tools::{AdvancedMemoryStore, ThreadControlBridge, WorktreeCreateOptions};
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::http_desktop::{build_workspace_summaries, fnv1a32_hex};
 use crate::jsonrpc_turn::CurrentModelConnection;
-use crate::registry::{LiveSession, ServerRuntimeState};
+use crate::registry::{LiveSession, ServerRuntimeState, map_remove_if};
 
 /// Holds a thread's advanced-memory generation slot (TS `memoryGenerationQueue`). Generations
 /// on one thread run one at a time in FIFO order (tokio's mutex is fair), so each reads the
 /// transcript cursor only once the previous one has committed. Dropping the last guard (with no
 /// waiter left) removes the thread's entry, so the map never outlives in-flight generations.
 pub(crate) struct MemoryGenerationGuard<'a> {
-    locks: &'a dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    locks: &'a RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     thread_id: String,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
@@ -50,10 +50,11 @@ impl Drop for MemoryGenerationGuard<'_> {
     fn drop(&mut self) {
         drop(self.guard.take());
         // Only the map's own reference is left once no generation holds or awaits the lock;
-        // `remove_if` checks that under the shard lock, so a concurrent `lock` either cloned
+        // `map_remove_if` checks that under the write lock, so a concurrent `lock` either cloned
         // the entry first (and keeps it) or inserts a fresh one afterwards.
-        self.locks
-            .remove_if(&self.thread_id, |_, lock| Arc::strong_count(lock) == 1);
+        drop(map_remove_if(self.locks, &self.thread_id, |_, lock| {
+            Arc::strong_count(lock) == 1
+        }));
     }
 }
 
@@ -77,9 +78,9 @@ impl ServerRuntimeState {
     ) -> MemoryGenerationGuard<'_> {
         let lock = Arc::clone(
             self.memory_generation_locks
+                .write()
                 .entry(thread_id.to_owned())
-                .or_default()
-                .value(),
+                .or_default(),
         );
         // Built before the wait: if the caller is cancelled while queued, the pending wait (and
         // its `Arc`) drops first, then this guard's `Drop` removes the entry when it was the
@@ -95,7 +96,7 @@ impl ServerRuntimeState {
 
     /// Threads with an advanced-memory generation running or queued.
     pub fn memory_generation_queue_count(&self) -> usize {
-        self.memory_generation_locks.len()
+        self.memory_generation_locks.read().len()
     }
 
     /// The SQLite memory store every memory RPC, tool, and turn prompt reads. Paths match
@@ -646,7 +647,7 @@ impl ServerRuntimeState {
         };
         let src_snapshot = {
             let live = src_arc.lock();
-            if live.busy || self.active_turns.contains_key(src_id) {
+            if live.busy || self.active_turns.read().contains_key(src_id) {
                 return Err(invalid(
                     "Cannot fork a thread while it is running".to_owned(),
                 ));
@@ -843,7 +844,11 @@ impl ServerRuntimeState {
             self.reconcile_live_reasoning_state(&mut forked_live);
         }
         let forked_arc = Arc::new(Mutex::new(forked_live));
-        self.sessions.insert(new_id.clone(), forked_arc.clone());
+        let prev = self
+            .sessions
+            .write()
+            .insert(new_id.clone(), forked_arc.clone());
+        drop(prev);
         self.persist_live_session(&forked_arc, "thread/started")
             .await
             .map_err(|e| {
@@ -1712,13 +1717,14 @@ impl ServerThreadControlBridge {
     /// applied, with the running turn's id (`null` when it is not known yet).
     fn busy_send_result(&self, thread_id: &str) -> Option<Value> {
         let live_arc = self.runtime.load_thread(thread_id)?;
-        let busy = live_arc.lock().busy || self.runtime.active_turns.contains_key(thread_id);
+        let busy = live_arc.lock().busy || self.runtime.active_turns.read().contains_key(thread_id);
         if !busy {
             return None;
         }
         let active_turn_id = self
             .runtime
             .active_turns
+            .read()
             .get(thread_id)
             .map(|ctrl| ctrl.turn_id.clone());
         Some(json!({
@@ -1751,7 +1757,7 @@ impl ServerThreadControlBridge {
             (
                 live.provider,
                 live.model.clone(),
-                live.busy || self.runtime.active_turns.contains_key(thread_id),
+                live.busy || self.runtime.active_turns.read().contains_key(thread_id),
             )
         };
         if busy {

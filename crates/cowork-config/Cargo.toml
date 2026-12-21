@@ -11,9 +11,7 @@ doctest = false
 
 [dependencies]
 chrono.workspace = true
-dirs.workspace = true
-hex.workspace = true
-parking_lot.workspace = true
+data-encoding.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

@@ -12,9 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-base64 = "0.23"
-clap.workspace = true
-rune-update = { workspace = true, default-features = false, features = ["packaging"] }
+data-encoding.workspace = true
+# `tar_zst::{PackOptions, pack_dir}` is gated on `packaging` in `rune-update` (not just `tar-zst`).
+rune-update = { workspace = true, features = ["packaging"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

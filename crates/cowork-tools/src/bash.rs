@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_env::{
     ShellEnvOptions, build_canonical_shell_env, build_non_login_shell_plan,
     materialize_temp_script, select_shell_candidate,
@@ -11,7 +12,6 @@ use cowork_sandbox::{
     SandboxExecutionRequest, SandboxPolicy, SandboxRunner, SandboxType, classify_command_detailed,
     host_platform, normalize_shell_command_for_classification,
 };
-use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 

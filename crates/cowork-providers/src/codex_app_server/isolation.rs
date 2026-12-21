@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
-use parking_lot::Mutex;
+use cowork_config::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::antigravity_acp::installer::path_is_within_any;

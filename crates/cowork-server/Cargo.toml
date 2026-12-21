@@ -17,10 +17,9 @@ test = false
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+aws-lc-rs.workspace = true
 axum = { workspace = true, features = ["ws"] }
-bytes.workspace = true
 chrono.workspace = true
-clap.workspace = true
 cowork-config.workspace = true
 cowork-env.workspace = true
 cowork-harness.workspace = true
@@ -31,16 +30,11 @@ cowork-providers.workspace = true
 cowork-sandbox.workspace = true
 cowork-storage.workspace = true
 cowork-tools.workspace = true
-dashmap.workspace = true
 data-encoding.workspace = true
 futures-util.workspace = true
-hex.workspace = true
+getrandom.workspace = true
 hyper-util.workspace = true
 notify.workspace = true
-parking_lot.workspace = true
-percent-encoding.workspace = true
-rand.workspace = true
-rcgen.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
@@ -49,7 +43,6 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
-time.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
@@ -66,6 +59,7 @@ libc.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
-ed25519-dalek.workspace = true
+axum = { workspace = true, features = ["json"] }
+cowork-env = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 zip.workspace = true

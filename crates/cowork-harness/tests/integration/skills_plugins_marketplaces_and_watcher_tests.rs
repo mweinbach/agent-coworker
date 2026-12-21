@@ -9,12 +9,12 @@ use axum::extract::Path as AxumPath;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
+use cowork_config::sync::Mutex;
 use cowork_config::{LoadConfigOptions, load_config};
 use cowork_harness::extensions::{
     ExtensionManager, MarketplaceSourceInput, SkillMutationBus, compute_source_root_hash,
 };
 use cowork_tools::discover_skills_for_config;
-use parking_lot::Mutex;
 use serde_json::json;
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -204,22 +204,16 @@ async fn discovers_layered_skills_frames_untrusted_project_skills_and_installs_f
                 move || {
                     let root = root.clone();
                     async move {
-                        let mut tree = Vec::new();
-                        for entry in walkdir::WalkDir::new(&root).into_iter().flatten() {
-                            if entry.path() == root {
-                                continue;
-                            }
-                            let rel = entry
-                                .path()
+                        let mut raw_entries = Vec::new();
+                        super::collect_dir_entries(&root, &mut raw_entries);
+                        let mut tree = Vec::with_capacity(raw_entries.len());
+                        for (path, is_dir) in raw_entries {
+                            let rel = path
                                 .strip_prefix(&root)
                                 .unwrap()
                                 .to_string_lossy()
                                 .replace('\\', "/");
-                            let kind = if entry.file_type().is_dir() {
-                                "tree"
-                            } else {
-                                "blob"
-                            };
+                            let kind = if is_dir { "tree" } else { "blob" };
                             tree.push(json!({ "path": rel, "type": kind }));
                         }
                         axum::Json(json!({ "sha": "0123456789abcdef0123456789abcdef01234567", "truncated": false, "tree": tree }))

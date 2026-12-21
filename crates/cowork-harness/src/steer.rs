@@ -3,12 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use cowork_config::sync::Mutex;
 use cowork_inference::ContentBlock;
 use cowork_protocol::{JsonRpcLiteError, SessionSteerAcceptedNotification, error_codes};
 use cowork_providers::codex_app_server::{
     CodexAppServerClient, CodexTurnObserver, CodexTurnSteerParams, codex_steer_input,
 };
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use uuid::Uuid;
 

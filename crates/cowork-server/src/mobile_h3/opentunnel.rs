@@ -5,11 +5,9 @@ use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use cowork_config::sync::{Mutex, RwLock};
 use cowork_config::{ensure_private_dir_sync, write_text_file_atomic};
 use futures_util::{SinkExt, StreamExt};
-use parking_lot::{Mutex, RwLock};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,7 +20,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use url::Url;
 
 use crate::mobile_h3::cert::{
-    CERT_RENEWAL_BUFFER_MS, EphemeralQuicCertificate, certificate_from_pem,
+    CERT_RENEWAL_BUFFER_MS, EphemeralQuicCertificate, certificate_from_pem, generate_p256_csr_pem,
     resolve_h3_pairing_store_dir,
 };
 use crate::mobile_h3::pairing_store::read_regular_file_bounded;
@@ -200,7 +198,18 @@ fn resolve_identity_path(store_root: &Path) -> PathBuf {
 }
 
 fn encode_path_segment(seg: &str) -> String {
-    utf8_percent_encode(seg, NON_ALPHANUMERIC).to_string()
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(seg.len());
+    for &b in seg.as_bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
 fn bundle_from_identity(
@@ -301,12 +310,12 @@ pub fn create_open_tunnel_csr(hostname: &str) -> anyhow::Result<(String, String)
     if trimmed.is_empty() {
         anyhow::bail!("OpenTunnel CSR hostname cannot be empty.");
     }
-    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-    let sans = vec![trimmed.to_owned(), format!("*.{trimmed}")];
-    let mut params = CertificateParams::new(sans)?;
-    params.distinguished_name.push(DnType::CommonName, trimmed);
-    let csr = params.serialize_request(&key_pair)?;
-    Ok((csr.pem()?, key_pair.serialize_pem()))
+    let sans = if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        vec![trimmed.to_owned()]
+    } else {
+        vec![trimmed.to_owned(), format!("*.{trimmed}")]
+    };
+    generate_p256_csr_pem(trimmed, &sans)
 }
 
 pub fn encode_open_tunnel_binary_frame(conn: u32, payload: &[u8]) -> Vec<u8> {

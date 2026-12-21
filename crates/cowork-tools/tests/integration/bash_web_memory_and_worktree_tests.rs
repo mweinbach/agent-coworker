@@ -14,6 +14,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use cowork_config::ProviderName;
+use cowork_config::sync::Mutex;
 use cowork_storage::{
     AgentExecutionState, MemoryStore, PersistedSessionMutation, PersistedSessionSnapshotData,
     SessionDb, SessionDbOptions, SessionKind, SessionPersistenceStatus, SessionTitleSource,
@@ -23,7 +24,6 @@ use cowork_tools::{
     ThreadControlBridge, ThreadManagementTool, ToolExecutionContext, WorktreeCreateOptions,
     WorktreeService, assert_read_path_allowed, create_builtin_tools, protected_credential_roots,
 };
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 #[cfg(unix)]

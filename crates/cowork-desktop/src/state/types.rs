@@ -2557,7 +2557,7 @@ pub struct AppState {
     /// True when started under a static Rune `--scene`; prevents `NativeReady` from overwriting scene state.
     pub scene_mode: bool,
     /// Only set by the offline `activity` comparison scene.
-    pub(crate) activity_preview: Option<crate::views::base::BeamPalette>,
+    pub(crate) activity_preview: bool,
     /// Transient UI state restored from `App::dev_state` after a dev restart; applied once
     /// `StoreEvent::NativeReady` finishes hydrating persisted workspaces and threads.
     #[cfg(debug_assertions)]
@@ -2773,7 +2773,7 @@ impl Default for AppState {
             pending_color_motion: None,
             visual_bootstrapped: false,
             scene_mode: false,
-            activity_preview: None,
+            activity_preview: false,
             #[cfg(debug_assertions)]
             pending_dev_state: None,
             now_secs: 0.0,

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use chrono::Utc;
+use cowork_config::sync::Mutex;
 use cowork_config::{ProviderName, ToolCallingConfig, ToolCallingStrategy};
 use cowork_inference::{
     CanonicalMessage, Citation, ClientCapabilities as ProjectorCapabilities, ContentBlock,
@@ -30,7 +31,6 @@ use cowork_tools::{
     execute_tool_batch, maybe_spill_tool_output_with_inner, native_mcp_server_allowed,
     normalize_lexical_path, protected_credential_roots,
 };
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -141,7 +141,7 @@ pub struct TurnStepRunner {
 /// turn starts dispatches the same tools the provider is told about.
 #[derive(Clone, Default)]
 pub struct CodexBridgeCatalog {
-    inner: Arc<parking_lot::RwLock<Option<BridgeCatalogState>>>,
+    inner: Arc<cowork_config::sync::RwLock<Option<BridgeCatalogState>>>,
 }
 
 #[derive(Clone)]
@@ -2611,7 +2611,7 @@ pub fn digest_tool_input(tool_name: &str, args: &Value) -> Value {
     );
     json!({
         "algorithm": "sha256",
-        "value": hex::encode(Sha256::digest(canonical.as_bytes())),
+        "value": data_encoding::HEXLOWER.encode(&Sha256::digest(canonical.as_bytes())),
         "canonicalBytes": canonical.len(),
     })
 }

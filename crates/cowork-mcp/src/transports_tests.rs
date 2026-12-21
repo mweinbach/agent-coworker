@@ -8,11 +8,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use bytes::Bytes;
-use dashmap::DashMap;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -28,9 +27,9 @@ mod node_bin;
 
 #[test]
 fn server_request_with_pending_id_is_answered_not_dispatched() {
-    let pending: PendingMap = DashMap::new();
+    let pending: PendingMap = PendingMap::default();
     let (tx, mut rx) = oneshot::channel();
-    pending.insert(3, tx);
+    pending.write().insert(3, tx);
 
     let replies = dispatch_jsonrpc_response(
         &pending,
@@ -52,7 +51,7 @@ fn server_request_with_pending_id_is_answered_not_dispatched() {
         ]
     );
     assert!(
-        pending.contains_key(&3),
+        pending.read().contains_key(&3),
         "client request 3 must stay pending"
     );
     assert!(rx.try_recv().is_err());
@@ -143,7 +142,7 @@ rl.on("line", (line) => {
 
 #[tokio::test]
 async fn streamable_http_answers_ping_that_reuses_pending_id() {
-    let replies: Arc<parking_lot::Mutex<Vec<Value>>> = Arc::default();
+    let replies: Arc<cowork_config::sync::Mutex<Vec<Value>>> = Arc::default();
     let recorded = Arc::clone(&replies);
     let app = Router::new().route(
         "/mcp",
@@ -265,7 +264,7 @@ async fn assert_times_out<T: std::fmt::Debug>(
 /// Legacy SSE server: GET `/sse` announces `/messages` and then delivers responses for
 /// POSTs on the long-lived event stream; GET `/sse-hang` never sends response headers.
 fn legacy_sse_app() -> Router {
-    type EventTx = Arc<parking_lot::Mutex<Option<mpsc::UnboundedSender<String>>>>;
+    type EventTx = Arc<cowork_config::sync::Mutex<Option<mpsc::UnboundedSender<String>>>>;
     let events: EventTx = Arc::default();
     let get_events = Arc::clone(&events);
     Router::new()
@@ -336,7 +335,7 @@ async fn sse_request_times_out_when_post_never_responds() {
     )
     .await;
     assert!(
-        transport.pending.is_empty(),
+        transport.pending.read().is_empty(),
         "timed-out requests must not leak pending entries"
     );
 
@@ -455,7 +454,7 @@ async fn stdio_request_times_out_when_server_stops_reading_stdin() {
         "MCP stdio notification \"notifications/initialized\" timed out",
     )
     .await;
-    assert!(transport.pending.is_empty());
+    assert!(transport.pending.read().is_empty());
 
     // Closing must not wait on the stdin lock held by the stalled write.
     tokio::time::timeout(SAFETY_BOUND, transport.close())
@@ -995,7 +994,7 @@ async fn stdio_oversized_unterminated_frame_fails_pending_requests_and_marks_unh
     );
     assert!(started.elapsed() < Duration::from_secs(5));
     assert!(!transport.is_healthy());
-    assert!(transport.pending.is_empty());
+    assert!(transport.pending.read().is_empty());
 
     let err = tokio::time::timeout(SAFETY_BOUND, transport.request("tools/list", None))
         .await
@@ -1068,10 +1067,13 @@ async fn sse_close_drains_and_fails_in_flight_pending_requests_immediately() {
 
     // Wait until POST 202 has completed and the request is registered in `self.pending`.
     let deadline = Instant::now() + Duration::from_secs(2);
-    while transport.pending.is_empty() && Instant::now() < deadline {
+    while transport.pending.read().is_empty() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(!transport.pending.is_empty(), "request should be pending");
+    assert!(
+        !transport.pending.read().is_empty(),
+        "request should be pending"
+    );
 
     let started = Instant::now();
     transport.close().await;
@@ -1085,7 +1087,7 @@ async fn sse_close_drains_and_fails_in_flight_pending_requests_immediately() {
         "in-flight request must return error on close, got {res:?}"
     );
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(transport.pending.is_empty());
+    assert!(transport.pending.read().is_empty());
     server.abort();
 }
 

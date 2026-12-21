@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use parking_lot::RwLock;
+use crate::sync::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -723,7 +723,7 @@ pub fn load_models_dev_cache(paths: &AiCoworkerPaths) -> bool {
 }
 
 /// Cache files [`ensure_models_dev_cache_loaded`] already read, with the `(mtime, len)` seen.
-static LOADED_CACHES: LazyLock<parking_lot::Mutex<HashMap<PathBuf, CacheStamp>>> =
+static LOADED_CACHES: LazyLock<crate::sync::Mutex<HashMap<PathBuf, CacheStamp>>> =
     LazyLock::new(Default::default);
 type CacheStamp = (Option<std::time::SystemTime>, u64);
 

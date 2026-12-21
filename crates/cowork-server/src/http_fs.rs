@@ -3,9 +3,8 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{HeaderValue, Response, StatusCode, header};
-use bytes::Bytes;
 use cowork_config::{canonicalize_sync, is_inside};
 use cowork_harness::ooxml::read_file_change_version;
 use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode, same_file_identity};

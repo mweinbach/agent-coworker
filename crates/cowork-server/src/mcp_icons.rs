@@ -9,10 +9,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use cowork_config::sync::Mutex;
 use cowork_mcp::{MAX_MCP_ICON_DATA_URI_BYTES, McpIcon, McpServerCatalogEntry};
 use data_encoding::BASE64;
 use futures_util::StreamExt;
-use parking_lot::Mutex;
 use url::Url;
 
 /// Largest icon fetched, in bytes.

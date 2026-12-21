@@ -257,12 +257,12 @@ struct CachedCapabilityEntry {
 }
 
 static CAPABILITY_CACHE: OnceLock<
-    parking_lot::RwLock<HashMap<CapabilityCacheKey, CachedCapabilityEntry>>,
+    cowork_config::sync::RwLock<HashMap<CapabilityCacheKey, CachedCapabilityEntry>>,
 > = OnceLock::new();
 
 fn capability_cache()
--> &'static parking_lot::RwLock<HashMap<CapabilityCacheKey, CachedCapabilityEntry>> {
-    CAPABILITY_CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()))
+-> &'static cowork_config::sync::RwLock<HashMap<CapabilityCacheKey, CachedCapabilityEntry>> {
+    CAPABILITY_CACHE.get_or_init(|| cowork_config::sync::RwLock::new(HashMap::new()))
 }
 
 fn insert_cached_capability(

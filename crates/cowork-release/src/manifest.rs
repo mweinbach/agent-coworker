@@ -19,8 +19,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use data_encoding::BASE64;
 use rune_update::model::Checksum;
 use rune_update::packaging::manifest::{
     ManifestBuildInput, TargetArtifactInput, build_and_sign_manifest,
@@ -97,8 +96,8 @@ pub fn signing_key_from_env() -> Result<Option<Zeroizing<[u8; 32]>>> {
 
 pub fn decode_signing_key(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
     let bytes = Zeroizing::new(
-        STANDARD
-            .decode(raw.trim())
+        BASE64
+            .decode(raw.trim().as_bytes())
             .map_err(|_| anyhow!("{SIGNING_KEY_ENV} is not valid base64"))?,
     );
     let mut seed = Zeroizing::new([0u8; 32]);
@@ -113,8 +112,8 @@ pub fn decode_signing_key(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
 }
 
 pub fn decode_public_key(raw: &str) -> Result<[u8; 32]> {
-    let bytes = STANDARD
-        .decode(raw.trim())
+    let bytes = BASE64
+        .decode(raw.trim().as_bytes())
         .map_err(|_| anyhow!("public key is not valid base64"))?;
     bytes
         .try_into()
@@ -122,7 +121,7 @@ pub fn decode_public_key(raw: &str) -> Result<[u8; 32]> {
 }
 
 pub fn public_key_base64(secret: &[u8; 32]) -> String {
-    STANDARD.encode(public_key_from_secret(secret))
+    BASE64.encode(&public_key_from_secret(secret))
 }
 
 pub fn release_download_prefix(owner: &str, repo: &str, tag: &str) -> String {

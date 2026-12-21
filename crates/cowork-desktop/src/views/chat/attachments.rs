@@ -8,7 +8,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use base64::Engine as _;
 use cowork_protocol::TurnAttachmentInputPart;
 use rune::{El, Image, ImageCache, SurfaceFit, col, el, icon, row, text};
 use rune_kit::Kit;
@@ -91,16 +90,12 @@ impl Base64DecodeCache {
             }
             let mut compact = Vec::with_capacity(compact_len);
             compact.extend(trimmed.bytes().filter(|b| !b.is_ascii_whitespace()));
-            base64::engine::general_purpose::STANDARD
-                .decode(&compact)
-                .ok()?
+            data_encoding::BASE64.decode(&compact).ok()?
         } else {
             if trimmed.len() > MAX_BASE64_COMPACT_BYTES {
                 return None;
             }
-            base64::engine::general_purpose::STANDARD
-                .decode(trimmed)
-                .ok()?
+            data_encoding::BASE64.decode(trimmed.as_bytes()).ok()?
         };
         if decoded.len() > MAX_DATA_URL_DECODED_BYTES {
             return None;
@@ -890,10 +885,10 @@ mod tests {
     #[test]
     fn base64_decode_cache_evicts_oldest_entries_to_stay_within_byte_budget() {
         let mut cache = Base64DecodeCache::with_max_bytes(10);
-        let a = base64::engine::general_purpose::STANDARD.encode(b"aaaa");
-        let b = base64::engine::general_purpose::STANDARD.encode(b"bbbb");
-        let c = base64::engine::general_purpose::STANDARD.encode(b"ccccc");
-        let huge = base64::engine::general_purpose::STANDARD.encode(b"0123456789a");
+        let a = data_encoding::BASE64.encode(b"aaaa");
+        let b = data_encoding::BASE64.encode(b"bbbb");
+        let c = data_encoding::BASE64.encode(b"ccccc");
+        let huge = data_encoding::BASE64.encode(b"0123456789a");
 
         assert_eq!(cache.get_or_decode(&a).as_deref(), Some(b"aaaa".as_slice()));
         assert_eq!(cache.get_or_decode(&b).as_deref(), Some(b"bbbb".as_slice()));
@@ -939,11 +934,8 @@ mod tests {
             assert!(decode_data_url_payload("image/png;base64", &oversized_b64).is_none());
         }
         {
-            let exact_over_b64 = base64::engine::general_purpose::STANDARD.encode(vec![
-                0u8;
-                MAX_DATA_URL_DECODED_BYTES
-                    + 1
-            ]);
+            let exact_over_b64 =
+                data_encoding::BASE64.encode(&vec![0u8; MAX_DATA_URL_DECODED_BYTES + 1]);
             assert_eq!(exact_over_b64.len(), MAX_BASE64_COMPACT_BYTES);
             assert!(decode_data_url_payload("image/png;base64", &exact_over_b64).is_none());
         }

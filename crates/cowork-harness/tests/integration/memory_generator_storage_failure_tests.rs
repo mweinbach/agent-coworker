@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_harness::{MemoryGenerator, RemoteMemoryModel};
 use cowork_inference::{
     CanonicalMessage, ContentBlock, MessageRole, ProviderOpaqueMeta, ProviderTransportError,
@@ -18,7 +19,6 @@ use cowork_providers::{
 };
 use cowork_storage::MemoryStore;
 use cowork_tools::AdvancedMemoryStore;
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use uuid::Uuid;
 

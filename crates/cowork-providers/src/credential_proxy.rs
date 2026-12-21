@@ -51,8 +51,8 @@ impl std::fmt::Debug for UpstreamAuth {
 impl UpstreamAuth {
     fn generate_proxy_token(&self) -> String {
         let mut raw = [0u8; 32];
-        rand::fill(&mut raw);
-        let hex_token = hex::encode(raw);
+        getrandom::fill(&mut raw).expect("OS CSPRNG unavailable");
+        let hex_token = data_encoding::HEXLOWER.encode(&raw);
         match self {
             Self::AnthropicApiKey(_) => format!("sk-ant-api03-cowork-proxy-{hex_token}"),
             Self::AnthropicOAuthToken(_) => format!("sk-ant-oat01-cowork-proxy-{hex_token}"),

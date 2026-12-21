@@ -293,7 +293,10 @@ fn truncate_long_string(value: &str, max_len: usize) -> String {
 
 /// Redacts local paths, usernames, auth tokens, and excessive lengths from diagnostic text.
 pub fn redact_diagnostic_text(value: &str, context: &DiagnosticsRedactionContext) -> String {
-    let home = context.home_dir.clone().or_else(dirs::home_dir);
+    let home = context
+        .home_dir
+        .clone()
+        .or_else(cowork_config::paths::home_dir);
     let max_len = context.max_string_length.unwrap_or(DEFAULT_MAX_STRING_LEN);
     let mut next = value.to_string();
 
@@ -496,7 +499,7 @@ impl LocalLogger {
             return;
         };
         let context = DiagnosticsRedactionContext {
-            home_dir: dirs::home_dir(),
+            home_dir: cowork_config::paths::home_dir(),
             workspace_paths: guard.workspace_paths.clone(),
             max_string_length: Some(DEFAULT_MAX_STRING_LEN),
         };

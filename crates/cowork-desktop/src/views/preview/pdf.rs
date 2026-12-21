@@ -1,14 +1,13 @@
-//! Native PDF preview and editor powered by Darkline (`reader-core`, `reader-ops`,
-//! `reader-render-gpu`, and `reader-ocr`).
+//! Native PDF preview and editor powered by Darkline (`reader-core`, `reader-ops`, and
+//! `reader-ocr`).
 //!
 //! Only the native file reader opens the selected file; [`PdfPreview::with_version`] parses its
 //! authorized, capped byte snapshot via [`Document::from_bytes`] so subsequent renders, text
 //! extraction, OCR, edits, and searches never reopen the filesystem path. Pages render on
 //! Darkline's background [`PageRenderer`] as low-resolution whole-page previews under sharp 512 px
-//! tiles, and promote to GPU vector rendering via [`super::pdf_gpu::PdfCompositor`] once pipelines
-//! and page display lists are ready (unless `READER_GPU=0`). Edits and annotations run on
-//! [`EditDoc`] via in-memory overlays ([`Document::with_overlay`]) with undo/redo, and save
-//! atomically through `NativeCommand::SavePdfPreview` using Darkline's durable temp-file writer.
+//! tiles. Edits and annotations run on [`EditDoc`] via in-memory overlays
+//! ([`Document::with_overlay`]) with undo/redo, and save atomically through
+//! `NativeCommand::SavePdfPreview` using Darkline's durable temp-file writer.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -33,7 +32,6 @@ use rune::{
 };
 use rune_kit::{ControlSize, Kit, TextInput, glyphs};
 
-use super::pdf_gpu::{self, PdfGpuScenes};
 use super::pdf_ocr::{OcrState, PdfOcr};
 use crate::actions::{Action, NativeCommand, ShellAction};
 use crate::state::{AppState, PreviewImage};
@@ -158,7 +156,7 @@ struct InitialPreview {
 /// Immutable handle to an opened PDF snapshot stored inside [`PreviewImage::Pdf`].
 ///
 /// Cheap to clone across `active_file_preview` and `open_file_previews`. Per-document viewport,
-/// zoom, scroll, selection, search, GPU, OCR, and edit state live in [`PdfViewerState`], keyed by
+/// zoom, scroll, selection, search, OCR, and edit state live in [`PdfViewerState`], keyed by
 /// [`Document::id`].
 #[derive(Clone)]
 pub struct PdfPreview {
@@ -1154,11 +1152,10 @@ impl PdfDocView {
 
 /// Ephemeral PDF viewer host stored once on `PreviewUiState`.
 ///
-/// The background [`PageRenderer`], [`PdfGpuScenes`], and [`PdfOcr`] workers are all constructed
-/// lazily on first PDF use, so windows that never open a PDF allocate zero worker threads.
+/// The background [`PageRenderer`] and [`PdfOcr`] workers are both constructed lazily on first PDF
+/// use, so windows that never open a PDF allocate zero worker threads.
 pub(crate) struct PdfViewerState {
     renderer: Option<Arc<PageRenderer>>,
-    pub(crate) gpu: Option<PdfGpuScenes>,
     ocr: Option<PdfOcr>,
     notify_has_waker: bool,
     landed: Arc<AtomicBool>,
@@ -1177,7 +1174,6 @@ impl Default for PdfViewerState {
     fn default() -> Self {
         Self {
             renderer: None,
-            gpu: None,
             ocr: None,
             notify_has_waker: false,
             landed: Arc::new(AtomicBool::new(false)),
@@ -1206,29 +1202,6 @@ impl Drop for PdfViewerState {
 }
 
 impl PdfViewerState {
-    pub(crate) fn has_open_docs(&self) -> bool {
-        !self.docs.is_empty()
-    }
-
-    pub(crate) fn active_visible_pages(&self) -> Option<(u64, Range<usize>)> {
-        let base_id = self.active_doc?;
-        let view = self.docs.get(&base_id)?;
-        let y = view.scroll.pos()[1];
-        Some((view.render_id(), view.layout.range(y, y + view.viewport[1])))
-    }
-
-    pub(crate) fn forget_cpu_tiles_for_gpu(&mut self, display_id: u64, pages: Range<usize>) {
-        if let Some(r) = self.renderer.as_ref() {
-            r.forget_tiles(display_id, pages.clone());
-        }
-        if let Some(base_id) = self.active_doc
-            && let Some(view) = self.docs.get(&base_id)
-            && view.render_id() == display_id
-        {
-            view.display_doc.forget_lists(pages, false);
-        }
-    }
-
     fn ensure_renderer(&mut self, waker: Option<&Waker>) -> Arc<PageRenderer> {
         let renderer = self
             .renderer
@@ -1242,11 +1215,6 @@ impl PdfViewerState {
                     w();
                 }
             });
-            if let Some(g) = self.gpu.as_ref()
-                && let Some(w) = waker.cloned()
-            {
-                g.set_waker(w);
-            }
             if let Some(o) = self.ocr.as_ref()
                 && let Some(w) = waker.cloned()
             {
@@ -1260,21 +1228,6 @@ impl PdfViewerState {
             });
         }
         Arc::clone(renderer)
-    }
-
-    fn ensure_gpu(&mut self, waker: Option<&Waker>) {
-        if self.gpu.is_none()
-            && let Some(scenes) = PdfGpuScenes::new()
-        {
-            if let Some(w) = waker.cloned() {
-                scenes.set_waker(w);
-            }
-            self.gpu = Some(scenes);
-        } else if let Some(g) = self.gpu.as_ref()
-            && let Some(w) = waker.cloned()
-        {
-            g.set_waker(w);
-        }
     }
 
     fn ensure_ocr(&mut self, waker: Option<&Waker>) -> &mut PdfOcr {
@@ -1309,11 +1262,7 @@ impl PdfViewerState {
             return;
         };
         if matches!(key.kind, TileKind::Tile { .. })
-            && (TileKey::quantize(view.layout.zoom * view.dpr) != key.scale_q
-                || self
-                    .gpu
-                    .as_ref()
-                    .is_some_and(|g| g.draws(key.doc, key.page as usize)))
+            && TileKey::quantize(view.layout.zoom * view.dpr) != key.scale_q
         {
             return;
         }
@@ -1347,12 +1296,6 @@ impl PdfViewerState {
                         r.forget(rid);
                     }
                 }
-                if let Some(g) = self.gpu.as_ref() {
-                    g.forget(*id);
-                    if rid != *id {
-                        g.forget(rid);
-                    }
-                }
                 if let Some(o) = self.ocr.as_mut() {
                     o.forget(*id);
                     if rid != *id {
@@ -1381,9 +1324,6 @@ impl PdfViewerState {
         let base_id = preview.doc.id();
         self.active_doc = Some(base_id);
         let renderer = self.ensure_renderer(waker);
-        if !scene_mode {
-            self.ensure_gpu(waker);
-        }
 
         let (
             doc,
@@ -1463,18 +1403,6 @@ impl PdfViewerState {
         let _ = scroll;
         let rs = zoom * dpr;
 
-        // Feed GPU scene builders once GPU pipelines are ready/racing or initial CPU tiles settled.
-        if let Some(g) = self.gpu.as_ref()
-            && !scene_mode
-            && (g.on_gpu() || g.is_racing() || sharp_scale.is_some())
-        {
-            g.want(
-                &doc,
-                vis.clone().chain(near.clone().filter(|p| !vis.contains(p))),
-                rs,
-            );
-        }
-
         // Feed background OCR for visible pages and one page ahead/behind in live windows.
         if !scene_mode {
             let ocr_pages: Vec<usize> = vis
@@ -1491,9 +1419,6 @@ impl PdfViewerState {
             self.ensure_ocr(waker).want(&doc, ocr_pages);
         }
 
-        let gpu_draws = |page: usize| {
-            !scene_mode && self.gpu.as_ref().is_some_and(|g| g.draws(render_id, page))
-        };
         let mut jobs: Vec<TileJob> = Vec::new();
         let mut show: HashSet<TileKey> = HashSet::new();
         let make_job = |key: TileKey| TileJob {
@@ -1512,7 +1437,7 @@ impl PdfViewerState {
         }
 
         let mut tiles = Vec::new();
-        for page in vis.clone().filter(|p| !gpu_draws(*p)) {
+        for page in vis.clone() {
             tiles_in(
                 (render_id, layers),
                 page,
@@ -1556,10 +1481,7 @@ impl PdfViewerState {
             view_rect.y1 + viewport[1] * 0.5,
         );
         let mut ahead = Vec::new();
-        for page in layout_snapshot
-            .range(ahead_rect.y0, ahead_rect.y1)
-            .filter(|p| !gpu_draws(*p))
-        {
+        for page in layout_snapshot.range(ahead_rect.y0, ahead_rect.y1) {
             tiles_in(
                 (render_id, layers),
                 page,
@@ -1600,20 +1522,11 @@ impl PdfViewerState {
                 TileKind::Preview => r.intersects(&view_rect),
             }
         };
-        let mut missing_tiles: HashSet<u32> = tiles
+        let missing_tiles: HashSet<u32> = tiles
             .iter()
             .filter(|k| on_screen(k) && !self.tiles.contains_key(k) && !renderer.has(k))
             .map(|k| k.page)
             .collect();
-        if let Some(g) = self.gpu.as_ref()
-            && !scene_mode
-        {
-            missing_tiles.extend(
-                vis.clone()
-                    .filter(|&p| g.draws(render_id, p) && !g.has(render_id, p))
-                    .map(|p| p as u32),
-            );
-        }
         let held: HashSet<u32> = if since.elapsed() >= ZOOM_HOLD {
             HashSet::new()
         } else {
@@ -1981,7 +1894,7 @@ fn discard_pdf_edits_and_leave(s: &mut AppState, doc_id: u64) {
 }
 
 /// Synchronizes ephemeral PDF view entries with open previews: prunes closed documents (freeing
-/// cached tiles, GPU scenes, OCR jobs, and searches) and ensures the active PDF has a `PdfDocView`
+/// cached tiles, OCR jobs, and searches) and ensures the active PDF has a `PdfDocView`
 /// ready before its first frame without spawning worker threads until layout or poll runs.
 pub(crate) fn sync_open(s: &mut AppState) {
     if !s.preview_ui.pdf.docs.is_empty() {
@@ -1997,20 +1910,13 @@ pub(crate) fn sync_open(s: &mut AppState) {
     }
 }
 
-/// Drains newly landed Darkline tiles, GPU scenes, OCR events, background page sizes, scroll
+/// Drains newly landed Darkline tiles, OCR events, background page sizes, scroll
 /// syncs, and search hits. Returns `true` only when visible PDF state changed.
 pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
     let active = active_pdf_preview(s);
-    let has_gpu_landed = s
-        .preview_ui
-        .pdf
-        .gpu
-        .as_ref()
-        .is_some_and(PdfGpuScenes::take_landed);
     if active.is_none()
         && s.preview_ui.pdf.docs.is_empty()
         && !s.preview_ui.pdf.landed.load(Ordering::Acquire)
-        && !has_gpu_landed
     {
         return false;
     }
@@ -2024,7 +1930,7 @@ pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
     let dpr = tx.scale().clamp(0.5, 4.0);
     let waker = waker_for(s);
     let scene_mode = s.scene_mode;
-    let landed = s.preview_ui.pdf.landed.swap(false, Ordering::AcqRel) || has_gpu_landed;
+    let landed = s.preview_ui.pdf.landed.swap(false, Ordering::AcqRel);
     let mut changed = false;
     let mut jump_to_hit = None;
     let mut needs_sync = landed || s.preview_ui.pdf.active_doc != Some(doc_id);
@@ -2112,7 +2018,6 @@ fn refresh_overlay(
     s: &mut AppState,
     doc_id: u64,
     pairs: &[(usize, usize)],
-    redrawn: &HashSet<usize>,
     relayout: bool,
     tx: &mut Tx,
 ) -> Result<(), String> {
@@ -2172,9 +2077,6 @@ fn refresh_overlay(
     if old_id != new_id {
         if let Some(r) = s.preview_ui.pdf.renderer.as_ref() {
             r.replace_doc(old_id, new_id, pairs);
-        }
-        if let Some(g) = s.preview_ui.pdf.gpu.as_ref() {
-            g.replace_doc(old_id, new_id, pairs, redrawn);
         }
         if let Some(o) = s.preview_ui.pdf.ocr.as_mut() {
             o.carry(old_id, new_id, pairs);
@@ -2263,7 +2165,7 @@ fn apply_text_markup(s: &mut AppState, doc_id: u64, kind: TextMarkKind, tx: &mut
                 .filter(|p| !redrawn.contains(p))
                 .map(|p| (p, p))
                 .collect();
-            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, false, tx) {
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, false, tx) {
                 ensure_view_mut(s, &preview).save_error = Some(err);
             }
         }
@@ -2305,13 +2207,11 @@ fn add_note_at(s: &mut AppState, doc_id: u64, page: usize, pt: Point, tx: &mut T
     };
     match res {
         Ok(_) => {
-            let mut redrawn = HashSet::new();
-            redrawn.insert(page);
             let pairs: Vec<(usize, usize)> = (0..page_count)
                 .filter(|p| *p != page)
                 .map(|p| (p, p))
                 .collect();
-            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, false, tx) {
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, false, tx) {
                 ensure_view_mut(s, &preview).save_error = Some(err);
                 return;
             }
@@ -2403,13 +2303,11 @@ fn commit_annot_contents(s: &mut AppState, doc_id: u64, tx: &mut Tx) {
     };
     match res {
         Ok(()) => {
-            let mut redrawn = HashSet::new();
-            redrawn.insert(sel.page);
             let pairs: Vec<(usize, usize)> = (0..page_count)
                 .filter(|p| *p != sel.page)
                 .map(|p| (p, p))
                 .collect();
-            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, false, tx) {
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, false, tx) {
                 ensure_view_mut(s, &preview).save_error = Some(err);
             } else {
                 s.preview_ui.pdf.annot_edit.focused = false;
@@ -2447,13 +2345,11 @@ fn delete_selected_annot(s: &mut AppState, doc_id: u64, tx: &mut Tx) {
         Ok(()) => {
             ensure_view_mut(s, &preview).selected_annot = None;
             s.preview_ui.pdf.annot_edit = TextEdit::default();
-            let mut redrawn = HashSet::new();
-            redrawn.insert(sel.page);
             let pairs: Vec<(usize, usize)> = (0..page_count)
                 .filter(|p| *p != sel.page)
                 .map(|p| (p, p))
                 .collect();
-            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, false, tx) {
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, false, tx) {
                 ensure_view_mut(s, &preview).save_error = Some(err);
             }
         }
@@ -2486,13 +2382,11 @@ fn rotate_current_page(s: &mut AppState, doc_id: u64, tx: &mut Tx) {
     };
     match res {
         Ok(()) => {
-            let mut redrawn = HashSet::new();
-            redrawn.insert(page);
             let pairs: Vec<(usize, usize)> = (0..page_count)
                 .filter(|p| *p != page)
                 .map(|p| (p, p))
                 .collect();
-            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &redrawn, true, tx) {
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, true, tx) {
                 ensure_view_mut(s, &preview).save_error = Some(err);
             }
         }
@@ -2541,7 +2435,7 @@ fn delete_current_page(s: &mut AppState, doc_id: u64, tx: &mut Tx) {
                 .filter(|&i| i != page)
                 .map(|i| (i, if i > page { i - 1 } else { i }))
                 .collect();
-            if let Err(err) = refresh_overlay(s, doc_id, &pairs, &HashSet::new(), true, tx) {
+            if let Err(err) = refresh_overlay(s, doc_id, &pairs, true, tx) {
                 ensure_view_mut(s, &preview).save_error = Some(err);
             }
         }
@@ -2577,9 +2471,7 @@ fn undo_or_redo(s: &mut AppState, doc_id: u64, redo: bool, tx: &mut Tx) {
             let view = ensure_view_mut(s, &preview);
             view.selected_annot = None;
             view.selection = None;
-            let n = view.sizes.len();
-            let redrawn: HashSet<usize> = (0..n).collect();
-            if let Err(err) = refresh_overlay(s, doc_id, &[], &redrawn, true, tx) {
+            if let Err(err) = refresh_overlay(s, doc_id, &[], true, tx) {
                 ensure_view_mut(s, &preview).save_error = Some(err);
             }
         }
@@ -3390,21 +3282,6 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
             sheet = sheet.child(paint_shown(tile_el, shown));
         }
 
-        if !s.scene_mode
-            && s.preview_ui
-                .pdf
-                .gpu
-                .as_ref()
-                .is_some_and(|g| g.has(render_id, page_idx))
-        {
-            sheet = sheet.child(
-                pdf_gpu::effect_slot(render_id, page_idx)
-                    .key("gpu")
-                    .absolute(0.0, 0.0)
-                    .size(r.width(), r.height()),
-            );
-        }
-
         if let Some(v) = view {
             if let Some(hits) = v.search.resolved.get(&page_idx) {
                 for (hit_idx, hit) in hits.iter().enumerate() {
@@ -3446,7 +3323,7 @@ pub(crate) fn pdf_view(s: &AppState, pdf: &PdfPreview, k: &Kit, t: &ThemeTokens)
         }
 
         // Sticky-note markers (`/Text`) drawn at a fixed screen size because `no_zoom` is false
-        // on tile and GPU renders.
+        // on tile renders.
         let annots = display_doc.annots(page_idx);
         for annot in annots.iter().filter(|a| a.note() && a.reply_to.is_none()) {
             let ax = (annot.rect[0] * z).clamp(0.0, (r.width() - NOTE_MARKER_SIZE).max(0.0));
@@ -4484,7 +4361,6 @@ pub(super) mod tests {
         let mut tx = Tx::default();
         assert!(!poll(&mut empty, &mut tx));
         assert!(empty.preview_ui.pdf.renderer.is_none());
-        assert!(empty.preview_ui.pdf.gpu.is_none());
         assert!(empty.preview_ui.pdf.ocr.is_none());
 
         let mut rt = runtime(read_pdf(&build_two_page_pdf()));

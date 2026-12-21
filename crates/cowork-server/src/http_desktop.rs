@@ -144,7 +144,7 @@ pub struct WebDesktopService {
     /// SQLite-backed transcript inbox (TS `TranscriptInbox`).
     transcript_inbox: TranscriptInbox,
     /// Memoized normalized `state.json` keyed by file signature.
-    cached_state: parking_lot::Mutex<Option<(StateFileSig, Value)>>,
+    cached_state: cowork_config::sync::Mutex<Option<(StateFileSig, Value)>>,
     /// Generation bumped on every in-process write so unlocked loads cannot cache stale state.
     state_cache_gen: AtomicU64,
 }
@@ -179,7 +179,7 @@ impl WebDesktopService {
             workspace_servers: WorkspaceServers::default(),
             state_changes: StateChangeHub::default(),
             transcript_inbox,
-            cached_state: parking_lot::Mutex::new(None),
+            cached_state: cowork_config::sync::Mutex::new(None),
             state_cache_gen: AtomicU64::new(0),
         }
     }
@@ -1032,12 +1032,33 @@ pub async fn handle_mobile_h3_admin_route(
         }
     }
 
+    fn percent_decode_utf8(input: &str) -> Result<String, std::string::FromUtf8Error> {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                )
+            {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out)
+    }
+
     if let Some(rest) = pathname.strip_prefix("/mobile-h3/trusted/") {
         if let Some(encoded_id) = rest.strip_suffix("/permissions")
             && method == Method::PATCH
         {
-            let Ok(decoded_cow) = percent_encoding::percent_decode_str(encoded_id).decode_utf8()
-            else {
+            let Ok(decoded_cow) = percent_decode_utf8(encoded_id) else {
                 return json_response(
                     StatusCode::BAD_REQUEST,
                     &json!({ "error": "Invalid device identifier." }),
@@ -1099,7 +1120,7 @@ pub async fn handle_mobile_h3_admin_route(
                 }
             }
         } else if method == Method::DELETE && !rest.contains('/') {
-            let Ok(decoded_cow) = percent_encoding::percent_decode_str(rest).decode_utf8() else {
+            let Ok(decoded_cow) = percent_decode_utf8(rest) else {
                 return json_response(
                     StatusCode::BAD_REQUEST,
                     &json!({ "error": "Invalid device identifier." }),

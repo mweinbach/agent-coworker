@@ -264,8 +264,8 @@ async fn cancellation_interrupts_pending_module_init() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn log_and_phase_flood_is_bounded_synchronously() {
     struct CountingBridge {
-        logs: parking_lot::Mutex<Vec<String>>,
-        phases: parking_lot::Mutex<Vec<String>>,
+        logs: std::sync::Mutex<Vec<String>>,
+        phases: std::sync::Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -274,11 +274,17 @@ async fn log_and_phase_flood_is_bounded_synchronously() {
             Ok(())
         }
         async fn on_phase(&self, title: String) -> Result<(), String> {
-            self.phases.lock().push(title);
+            self.phases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(title);
             Ok(())
         }
         async fn on_log(&self, message: String) {
-            self.logs.lock().push(message);
+            self.logs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(message);
         }
         async fn run_agent(
             &self,
@@ -309,8 +315,8 @@ export default async function ({ log, phase }) {
 "#;
 
     let bridge = Arc::new(CountingBridge {
-        logs: parking_lot::Mutex::new(Vec::new()),
-        phases: parking_lot::Mutex::new(Vec::new()),
+        logs: std::sync::Mutex::new(Vec::new()),
+        phases: std::sync::Mutex::new(Vec::new()),
     });
     let opts = WorkflowVmRunOptions {
         js: compile(source),
@@ -326,7 +332,10 @@ export default async function ({ log, phase }) {
         .expect("bounded flood workflow should complete cleanly");
     assert_eq!(value, serde_json::json!({ "ok": true }));
 
-    let logs = bridge.logs.lock();
+    let logs = bridge
+        .logs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert!(
         logs.len() <= 500,
         "expected <= 500 logs, got {}",
@@ -342,7 +351,10 @@ export default async function ({ log, phase }) {
         "expected total log bytes <= 1 MiB, got {total_log_bytes}"
     );
 
-    let phases = bridge.phases.lock();
+    let phases = bridge
+        .phases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert!(
         phases.len() <= 500,
         "expected <= 500 phase events, got {}",

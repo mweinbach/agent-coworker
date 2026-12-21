@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cowork_config::canonicalize_sync;
+use cowork_config::sync::RwLock;
 use cowork_sandbox::{
     SandboxCommand, SandboxErrorCode, SandboxExecutionRequest, SandboxManager, SandboxPolicy,
     SandboxRunner, SandboxType, get_env, host_platform, minimal_sandbox_env, scratch_roots,
     set_env,
 };
-use dashmap::DashMap;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, watch};
@@ -163,17 +163,17 @@ impl Drop for InFlightCounterGuard {
 }
 
 struct ActiveCancelGuard {
-    active_cancels: Arc<DashMap<u64, watch::Sender<bool>>>,
+    active_cancels: Arc<RwLock<HashMap<u64, watch::Sender<bool>>>>,
     job_id: u64,
 }
 
 impl ActiveCancelGuard {
     fn register(
-        active_cancels: Arc<DashMap<u64, watch::Sender<bool>>>,
+        active_cancels: Arc<RwLock<HashMap<u64, watch::Sender<bool>>>>,
         job_id: u64,
     ) -> (Self, watch::Receiver<bool>) {
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        active_cancels.insert(job_id, cancel_tx);
+        active_cancels.write().insert(job_id, cancel_tx);
         let guard = Self {
             active_cancels,
             job_id,
@@ -184,7 +184,8 @@ impl ActiveCancelGuard {
 
 impl Drop for ActiveCancelGuard {
     fn drop(&mut self) {
-        if let Some((_, cancel_tx)) = self.active_cancels.remove(&self.job_id) {
+        let removed = self.active_cancels.write().remove(&self.job_id);
+        if let Some(cancel_tx) = removed {
             let _ = cancel_tx.send(true);
         }
     }
@@ -512,7 +513,7 @@ pub struct SofficeRunner {
     sandbox_runner: SandboxRunner,
     in_flight: Arc<AtomicUsize>,
     next_job_id: AtomicU64,
-    active_cancels: Arc<DashMap<u64, watch::Sender<bool>>>,
+    active_cancels: Arc<RwLock<HashMap<u64, watch::Sender<bool>>>>,
     /// User home whose credential stores are hidden from every sandboxed run (see
     /// [`soffice_read_denied_roots`]).
     homedir: PathBuf,
@@ -635,17 +636,20 @@ impl SofficeRunner {
             sandbox_runner: SandboxRunner::new(cfg.sandbox_manager),
             in_flight: Arc::new(AtomicUsize::new(0)),
             next_job_id: AtomicU64::new(1),
-            active_cancels: Arc::new(DashMap::new()),
+            active_cancels: Arc::new(RwLock::new(HashMap::new())),
             homedir: cfg.homedir,
         }
     }
 
     /// Cancels all in-flight LibreOffice / `pdftoppm` child process groups immediately.
     pub async fn shutdown(&self) {
-        for entry in self.active_cancels.iter() {
-            let _ = entry.value().send(true);
+        let senders: Vec<_> = {
+            let mut guard = self.active_cancels.write();
+            guard.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in senders {
+            let _ = tx.send(true);
         }
-        self.active_cancels.clear();
     }
 
     fn verify_full_sandbox_enforcement(&self, env: &HashMap<String, String>) -> Result<()> {
@@ -1185,29 +1189,29 @@ mod tests {
 
     #[test]
     fn active_cancel_guard_removes_and_signals_on_drop() {
-        let active_cancels = Arc::new(DashMap::new());
+        let active_cancels = Arc::new(RwLock::new(HashMap::new()));
         let (guard, cancel_rx) = ActiveCancelGuard::register(active_cancels.clone(), 42);
-        assert!(active_cancels.contains_key(&42));
+        assert!(active_cancels.read().contains_key(&42));
         assert!(!*cancel_rx.borrow());
 
         drop(guard);
-        assert!(!active_cancels.contains_key(&42));
+        assert!(!active_cancels.read().contains_key(&42));
         assert!(*cancel_rx.borrow());
     }
 
     #[test]
     fn active_cancel_guard_drop_after_shutdown_clear_preserves_newer_jobs() {
-        let active_cancels = Arc::new(DashMap::new());
+        let active_cancels = Arc::new(RwLock::new(HashMap::new()));
         let (guard, cancel_rx) = ActiveCancelGuard::register(active_cancels.clone(), 7);
-        for entry in active_cancels.iter() {
-            let _ = entry.value().send(true);
+        for tx in active_cancels.read().values() {
+            let _ = tx.send(true);
         }
-        active_cancels.clear();
+        active_cancels.write().clear();
         let (_other, _other_rx) = ActiveCancelGuard::register(active_cancels.clone(), 8);
 
         drop(guard);
-        assert!(!active_cancels.contains_key(&7));
-        assert!(active_cancels.contains_key(&8));
+        assert!(!active_cancels.read().contains_key(&7));
+        assert!(active_cancels.read().contains_key(&8));
         assert!(*cancel_rx.borrow());
     }
 }

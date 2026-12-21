@@ -18,7 +18,7 @@ use cowork_config::{
     AgentConfig, FileLockOptions, ProviderName, SkillImprovementScope, canonicalize_sync,
     ensure_private_dir_sync, file_lock_root_for_cowork_home, get_ai_coworker_paths, host_platform,
     is_inside, normalize_lexical_path, parse_child_model_ref, read_connection_store,
-    resolve_home_dir, with_file_lock_sync, write_text_file_atomic,
+    resolve_home_dir, with_file_lock_sync_string, write_text_file_atomic,
 };
 use cowork_inference::{
     CanonicalMessage, ContentBlock, MessageRole, ProviderContinuationState, ProviderOpaqueMeta,
@@ -785,7 +785,7 @@ struct SkillImproverToolExecutor {
     editor: ConfinedSkillDirectoryEditor,
     skill_root_dir: PathBuf,
     web_tool_ctx: ToolExecutionContext,
-    state: parking_lot::Mutex<SkillImproverRunState>,
+    state: cowork_config::sync::Mutex<SkillImproverRunState>,
 }
 
 impl SkillImproverToolExecutor {
@@ -1005,7 +1005,7 @@ impl SkillImproverRunner for ModelBackedSkillImprover {
             editor,
             skill_root_dir: input.skill_root_dir.clone(),
             web_tool_ctx,
-            state: parking_lot::Mutex::new(SkillImproverRunState::default()),
+            state: cowork_config::sync::Mutex::new(SkillImproverRunState::default()),
         });
         let codex_tool_handler: Arc<dyn DynamicToolHandler> =
             Arc::new(SkillImproverCodexToolHandler {
@@ -1375,7 +1375,7 @@ impl SkillImprovementJobStore {
         F: FnOnce(&mut SkillImprovementState) -> T,
     {
         ensure_private_dir_sync(&self.root_dir).map_err(|e| e.to_string())?;
-        with_file_lock_sync::<T, anyhow::Error, _>(
+        with_file_lock_sync_string(
             &self.state_path,
             || {
                 let mut state = self.read();
@@ -1383,15 +1383,13 @@ impl SkillImprovementJobStore {
                 Self::recover_stale_running_in_memory(&mut state, now_ms);
                 let out = mutator(&mut state);
                 state.run_history.truncate(RUN_HISTORY_LIMIT);
-                let serialized =
-                    serde_json::to_string_pretty(&state).map_err(|e| anyhow::anyhow!(e))?;
+                let serialized = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
                 write_text_file_atomic(&self.state_path, &serialized, Some(0o600))
-                    .map_err(|e| anyhow::anyhow!(e))?;
+                    .map_err(|e| e.to_string())?;
                 Ok(out)
             },
             self.lock_options(),
         )
-        .map_err(|e| e.to_string())
     }
 
     fn recover_stale_running_in_memory(state: &mut SkillImprovementState, now_ms: i64) {
@@ -1754,7 +1752,7 @@ fn node_path_resolve(path: &Path) -> PathBuf {
 /// TS `backupKeyForSkill`: `<sanitized name>-<sha256(path.resolve(root))[..16]>`. Hashing the
 /// lexical path (not the realpath) keeps keys stable for symlinked skill dirs improved by TS.
 pub fn skill_improvement_backup_key(skill_name: &str, source_root_dir: &Path) -> String {
-    let digest = hex::encode(Sha256::digest(
+    let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(
         node_path_resolve(source_root_dir)
             .to_string_lossy()
             .as_bytes(),

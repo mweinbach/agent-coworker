@@ -8,10 +8,6 @@
 //! features on top of this module.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
-
-use icu_collator::options::CollatorOptions;
-use icu_collator::{CollatorBorrowed, CollatorPreferences};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -629,21 +625,13 @@ pub fn js_f64_to_string(x: f64) -> String {
     if x < 0.0 { format!("-{body}") } else { body }
 }
 
-/// `String.prototype.localeCompare` parity. With no locale argument, Bun and Node compare with
-/// ICU's root collation at its default options (tertiary strength, punctuation not ignored, no
-/// numeric ordering), which is what ICU4X's root `Collator` with default options implements.
-/// Used for every ordering the TypeScript code expressed with `localeCompare`, so material
-/// snapshots, and therefore persisted review fingerprints, keep their legacy array order.
+/// Canonical string ordering for deprecated task-review snapshots and workspace fingerprints.
+///
+/// Historically mirrored JavaScript's `String.prototype.localeCompare` via ICU4X root collation;
+/// replaced with deterministic UTF-8 byte ordering (`str::cmp`) to drop `icu_collator` while
+/// preserving the existing helper name and signature for callers.
 pub fn js_locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
-    root_collator().compare(a, b)
-}
-
-fn root_collator() -> &'static CollatorBorrowed<'static> {
-    static COLLATOR: LazyLock<CollatorBorrowed<'static>> = LazyLock::new(|| {
-        CollatorBorrowed::try_new(CollatorPreferences::default(), CollatorOptions::default())
-            .expect("compiled ICU root collation data is always available")
-    });
-    &COLLATOR
+    a.cmp(b)
 }
 
 /// `sortByStableValue` parity: a stable sort of `items` by

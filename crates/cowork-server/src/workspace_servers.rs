@@ -133,7 +133,7 @@ type WorkspaceSlot = Arc<Mutex<Option<WorkspaceServer>>>;
 
 #[derive(Default)]
 pub(crate) struct WorkspaceServers {
-    slots: parking_lot::Mutex<HashMap<String, WorkspaceSlot>>,
+    slots: cowork_config::sync::Mutex<HashMap<String, WorkspaceSlot>>,
     shutdown: CancellationToken,
 }
 

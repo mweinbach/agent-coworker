@@ -2,13 +2,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_inference::{MediaKind, MediaSource, ToolResultPart};
 use cowork_js_vm::{
     CodeModeCallEvent, CodeModeCallEventSink, CodeModeCatalog, CodeModeExecutionResult,
     CodeModeLimits, CodeModeOptions, RESERVED_CODE_MODE_TOOL_NAMES, code_mode_string_parameter,
     execute_code_mode,
 };
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 

@@ -21,9 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cowork_config::sync::Mutex;
 use cowork_config::{ConfigError, FileLockOptions, with_file_lock_sync, write_text_file_atomic};
 use data_encoding::HEXLOWER;
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

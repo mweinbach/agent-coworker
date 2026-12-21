@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use cowork_config::ProviderName;
-use parking_lot::RwLock;
+use cowork_config::sync::RwLock;
 use serde_json::{Map, Value, json};
 
 use crate::transport::ToolDefinition;

@@ -222,7 +222,7 @@ pub fn spill_workflow_prompt_to_file(
     hasher.update(fmt.as_bytes());
     hasher.update(b"\0");
     hasher.update(prompt.as_bytes());
-    let digest = hex::encode(hasher.finalize());
+    let digest = data_encoding::HEXLOWER.encode(&hasher.finalize());
 
     let rel_target = format!("{MODEL_SCRATCHPAD_DIRNAME}/workflows/inputs/{digest}.{fmt}");
     let input_dir = working_directory

@@ -7,8 +7,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
+use cowork_config::sync::Mutex;
 use cowork_harness::{HarnessEventSink, SteerCoordinator};
-use parking_lot::Mutex;
 use serde_json::Value;
 
 #[derive(Default)]

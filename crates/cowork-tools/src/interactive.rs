@@ -577,6 +577,11 @@ pub fn read_skill_md_confined(skill_dir: &Path, scope: SkillScope) -> std::io::R
     })
 }
 
+/// Parses a YAML skill frontmatter block (as returned by [`split_yaml_frontmatter`]) using `serde-saphyr`.
+pub fn parse_skill_frontmatter(raw: &str) -> Result<ParsedSkillFrontmatter, String> {
+    serde_saphyr::from_str(raw).map_err(|e| e.to_string())
+}
+
 /// Strictly validates and parses a `SKILL.md` file using `serde-saphyr` (`2.0`).
 pub fn parse_and_validate_skill_md(
     dir_path: &Path,
@@ -596,7 +601,7 @@ pub fn parse_and_validate_skill_md(
     }
 
     let parsed_fm: ParsedSkillFrontmatter = match yaml_opt.as_deref() {
-        Some(yaml) => serde_saphyr::from_str(yaml)
+        Some(yaml) => parse_skill_frontmatter(yaml)
             .map_err(|e| format!("Invalid YAML frontmatter in SKILL.md: {e}"))?,
         None => ParsedSkillFrontmatter::default(),
     };

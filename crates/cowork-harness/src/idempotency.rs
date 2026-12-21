@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 
+use cowork_config::sync::{Mutex, MutexGuard};
 use cowork_protocol::{JsonRpcLiteError, TurnAttachmentInputPart, TurnToolsMode, error_codes};
-use parking_lot::{Mutex, MutexGuard};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -150,7 +150,7 @@ impl TurnIdempotencyLedger {
             hasher.update((retry.len() as u64).to_le_bytes());
             hasher.update(retry.as_bytes());
         }
-        hex::encode(hasher.finalize())
+        data_encoding::HEXLOWER.encode(&hasher.finalize())
     }
 
     pub fn hydrate_from_journal_payload(&self, payload: &Value) {

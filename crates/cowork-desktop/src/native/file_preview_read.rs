@@ -58,9 +58,9 @@ pub fn classify_file_preview_kind(file_path: &Path) -> FilePreviewKind {
         ".pdf" => FilePreviewKind::Pdf,
         ".md" | ".mdx" | ".markdown" => FilePreviewKind::Markdown,
         ".docx" => FilePreviewKind::Docx,
-        ".doc" | ".odt" | ".rtf" => FilePreviewKind::Unsupported,
+        ".doc" | ".odt" | ".rtf" | ".xls" | ".xlsb" | ".ods" => FilePreviewKind::Unsupported,
         ".csv" => FilePreviewKind::Csv,
-        ".xlsx" | ".xls" | ".xlsm" | ".xlsb" | ".ods" => FilePreviewKind::Xlsx,
+        ".xlsx" | ".xlsm" => FilePreviewKind::Xlsx,
         ".pptx" | ".ppt" | ".odp" => FilePreviewKind::Pptx,
         ".png" | ".jpg" | ".jpeg" | ".webp" | ".gif" | ".bmp" | ".ico" | ".avif" | ".svg" => {
             FilePreviewKind::Image

@@ -24,17 +24,17 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
-use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use regex::Regex;
+use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
@@ -57,6 +57,8 @@ const MAX_GREP_TIMEOUT_SECS: u64 = 600;
 const MAX_GREP_CONTEXT_LINES: u64 = 50;
 /// TS `grep` ran rg with `maxBuffer: 1024 * 1024 * 10`; past it the run failed.
 const GREP_MAX_OUTPUT_BYTES: usize = 1024 * 1024 * 10;
+/// Read buffer size for in-process grep (matches ripgrep/grep-searcher's 64 KiB default).
+const GREP_READ_BUFFER_BYTES: usize = 64 * 1024;
 
 // ---------------------------------------------------------------------------------------------
 // Checked, no-follow open (swap point for fs_tools' `open_read_checked`)
@@ -641,8 +643,15 @@ pub(crate) enum GrepOutcome {
     Stopped(GrepStop),
 }
 
+fn build_grep_regex(pattern: &str, case_sensitive: bool) -> Result<BytesRegex, regex::Error> {
+    BytesRegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .multi_line(false)
+        .build()
+}
+
 pub(crate) struct GrepParams<'a> {
-    pub matcher: &'a RegexMatcher,
+    pub matcher: &'a BytesRegex,
     pub context_lines: usize,
     pub file_glob: Option<&'a str>,
     /// Separator semantics for `file_glob` (production: [`PathFlavor::host`]).
@@ -726,24 +735,12 @@ impl FileSink<'_> {
     fn push(&mut self, line: &str) -> bool {
         self.printer.push(line)
     }
-}
 
-impl Sink for FileSink<'_> {
-    type Error = io::Error;
-
-    fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
-        Ok(self.emit(':', mat.line_number(), mat.bytes()))
-    }
-
-    fn context(&mut self, _searcher: &Searcher, ctx: &SinkContext<'_>) -> Result<bool, io::Error> {
-        Ok(self.emit('-', ctx.line_number(), ctx.bytes()))
-    }
-
-    fn context_break(&mut self, _searcher: &Searcher) -> Result<bool, io::Error> {
+    fn context_break(&mut self) -> bool {
         if self.printer.context_enabled {
-            return Ok(self.push("--"));
+            return self.push("--");
         }
-        Ok(true)
+        true
     }
 }
 
@@ -765,8 +762,132 @@ impl<R: Read> Read for StopAwareReader<'_, R> {
     }
 }
 
+/// Reusable per-search scratch buffers for line-oriented scanning.
+struct LineSearcher {
+    line_buf: Vec<u8>,
+    before: VecDeque<(u64, Vec<u8>)>,
+}
+
+impl LineSearcher {
+    fn new(context_lines: usize) -> Self {
+        Self {
+            line_buf: Vec::new(),
+            before: VecDeque::with_capacity(context_lines),
+        }
+    }
+
+    fn reset(&mut self) {
+        if self.line_buf.capacity() > GREP_READ_BUFFER_BYTES {
+            self.line_buf = Vec::new();
+        } else {
+            self.line_buf.clear();
+        }
+        self.before.clear();
+    }
+
+    /// Scans `reader` line-by-line (terminated by `b'\n'`), quitting immediately without emitting
+    /// matches from any read chunk that contains a NUL byte (`BinaryDetection::quit(0)` semantics).
+    fn search_reader<R: Read>(
+        &mut self,
+        matcher: &BytesRegex,
+        context_lines: usize,
+        reader: R,
+        sink: &mut FileSink<'_>,
+    ) -> io::Result<()> {
+        self.reset();
+        let mut reader = BufReader::with_capacity(GREP_READ_BUFFER_BYTES, reader);
+        let line_buf = &mut self.line_buf;
+        let before = &mut self.before;
+        let mut line_no: u64 = 0;
+        let mut after_remaining: usize = 0;
+        let mut last_emitted_line: Option<u64> = None;
+
+        let mut handle_line = |line: &[u8]| -> bool {
+            line_no += 1;
+            if matcher.is_match(line) {
+                let first_in_group = before.front().map_or(line_no, |(n, _)| *n);
+                if context_lines > 0
+                    && let Some(prev) = last_emitted_line
+                    && first_in_group > prev + 1
+                    && !sink.context_break()
+                {
+                    return false;
+                }
+                while let Some((ctx_no, ctx_line)) = before.pop_front() {
+                    if !sink.emit('-', Some(ctx_no), &ctx_line) {
+                        return false;
+                    }
+                }
+                if !sink.emit(':', Some(line_no), line) {
+                    return false;
+                }
+                last_emitted_line = Some(line_no);
+                after_remaining = context_lines;
+            } else if after_remaining > 0 {
+                if !sink.emit('-', Some(line_no), line) {
+                    return false;
+                }
+                last_emitted_line = Some(line_no);
+                after_remaining -= 1;
+            } else if context_lines > 0 {
+                if before.len() == context_lines {
+                    before.pop_front();
+                }
+                before.push_back((line_no, line.to_vec()));
+            }
+            true
+        };
+
+        loop {
+            let chunk = match reader.fill_buf() {
+                Ok([]) => break,
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            if memchr::memchr(b'\0', chunk).is_some() {
+                return Ok(());
+            }
+            let chunk_len = chunk.len();
+            let mut pos = 0;
+            let mut keep_going = true;
+            while pos < chunk_len {
+                let rest = &chunk[pos..];
+                match memchr::memchr(b'\n', rest) {
+                    Some(rel) => {
+                        if line_buf.is_empty() {
+                            keep_going = handle_line(&rest[..rel]);
+                        } else {
+                            line_buf.extend_from_slice(&rest[..rel]);
+                            keep_going = handle_line(line_buf);
+                            line_buf.clear();
+                        }
+                        pos += rel + 1;
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                    None => {
+                        line_buf.extend_from_slice(rest);
+                        break;
+                    }
+                }
+            }
+            reader.consume(chunk_len);
+            if !keep_going {
+                return Ok(());
+            }
+        }
+        if !line_buf.is_empty() {
+            let _ = handle_line(line_buf);
+            line_buf.clear();
+        }
+        Ok(())
+    }
+}
+
 fn search_one(
-    searcher: &mut Searcher,
+    searcher: &mut LineSearcher,
     params: &GrepParams<'_>,
     file: File,
     display: Option<&str>,
@@ -779,13 +900,13 @@ fn search_one(
         should_stop,
         stopped: &stopped,
     };
-    let sink = FileSink {
+    let mut sink = FileSink {
         path: display,
         printer,
         started: false,
     };
     // Per-file read errors are skipped, like rg (which reports them on stderr).
-    let _ = searcher.search_reader(params.matcher, reader, sink);
+    let _ = searcher.search_reader(params.matcher, params.context_lines, reader, &mut sink);
     if let Some(reason) = stopped.get() {
         return Some(GrepOutcome::Stopped(reason));
     }
@@ -802,12 +923,7 @@ pub(crate) fn run_grep(
     checker: &dyn Fn(&Path) -> bool,
     should_stop: &dyn Fn() -> Option<GrepStop>,
 ) -> ToolResult<GrepOutcome> {
-    let mut searcher = SearcherBuilder::new()
-        .binary_detection(BinaryDetection::quit(0))
-        .line_number(true)
-        .before_context(params.context_lines)
-        .after_context(params.context_lines)
-        .build();
+    let mut searcher = LineSearcher::new(params.context_lines);
     let mut printer = GrepPrinter {
         out: String::new(),
         context_enabled: params.context_lines > 0,
@@ -1023,13 +1139,9 @@ impl BuiltinTool for GrepTool {
         let cancel_rx = ctx.cancel_rx.clone();
 
         tokio::task::spawn_blocking(move || -> ToolResult<ToolOutput> {
-            let matcher = RegexMatcherBuilder::new()
-                .case_insensitive(!case_sensitive)
-                .line_terminator(Some(b'\n'))
-                .build(&pattern)
-                .map_err(|e| {
-                    ToolError::InvalidArguments(format!("Invalid regex pattern '{pattern}': {e}"))
-                })?;
+            let matcher = build_grep_regex(&pattern, case_sensitive).map_err(|e| {
+                ToolError::InvalidArguments(format!("Invalid regex pattern '{pattern}': {e}"))
+            })?;
             let params = GrepParams {
                 matcher: &matcher,
                 context_lines,
@@ -1168,7 +1280,7 @@ mod tests {
             fs::create_dir_all(tmp.path().join(dir)).unwrap();
             fs::write(tmp.path().join(dir).join("f.txt"), "needle\n").unwrap();
         }
-        let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
+        let matcher = build_grep_regex("needle", true).unwrap();
         let params = GrepParams {
             matcher: &matcher,
             context_lines: 0,
@@ -1191,7 +1303,7 @@ mod tests {
         fs::create_dir_all(tmp.path().join("sub")).unwrap();
         fs::write(tmp.path().join("sub").join("a.rs"), "needle\n").unwrap();
         fs::write(tmp.path().join("b.rs"), "needle\n").unwrap();
-        let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
+        let matcher = build_grep_regex("needle", true).unwrap();
         let run = |glob: &str, flavor: PathFlavor| {
             let params = GrepParams {
                 matcher: &matcher,
@@ -1248,7 +1360,7 @@ mod tests {
     fn timeout_is_applied_within_a_single_large_file() {
         let tmp = tempfile::tempdir().unwrap();
         let path = big_file(tmp.path(), 200_000); // ~12MB, many buffer refills
-        let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
+        let matcher = build_grep_regex("needle", true).unwrap();
         let params = GrepParams {
             matcher: &matcher,
             context_lines: 0,
@@ -1333,5 +1445,42 @@ mod tests {
         assert!(!sink.emit(':', Some(1), b"\xff\n"));
         assert!(printer.overflowed);
         assert_eq!(printer.out.len(), GREP_MAX_OUTPUT_BYTES - 5);
+    }
+
+    #[test]
+    fn line_searcher_quits_on_nul_and_handles_context_breaks_and_trailing_line() {
+        let matcher = build_grep_regex("hit", true).unwrap();
+        let run = |data: &[u8], ctx: usize| {
+            let mut searcher = LineSearcher::new(ctx);
+            let mut printer = GrepPrinter {
+                out: String::new(),
+                context_enabled: ctx > 0,
+                overflowed: false,
+            };
+            let mut sink = FileSink {
+                path: None,
+                printer: &mut printer,
+                started: false,
+            };
+            searcher
+                .search_reader(&matcher, ctx, data, &mut sink)
+                .unwrap();
+            printer.out
+        };
+
+        // NUL byte in the read chunk suppresses matches from that chunk.
+        assert_eq!(run(b"hit 1\n\x00hit 2\n", 0), "");
+        // Adjacent context windows (gap of 0) must not emit `--`.
+        assert_eq!(
+            run(b"hit 1\n2\n3\nhit 4", 1),
+            "1:hit 1\n2-2\n3-3\n4:hit 4\n"
+        );
+        // Gap of 1 line emits `--`.
+        assert_eq!(
+            run(b"hit 1\n2\n3\n4\nhit 5\n", 1),
+            "1:hit 1\n2-2\n--\n4-4\n5:hit 5\n"
+        );
+        // Empty input emits nothing.
+        assert_eq!(run(b"", 1), "");
     }
 }

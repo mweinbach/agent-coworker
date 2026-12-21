@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use cowork_config::sync::Mutex;
 use cowork_config::{ProviderName, SandboxConfig, SandboxMode, same_workspace_path};
-use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use uuid::Uuid;

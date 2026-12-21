@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
+use cowork_config::sync::Mutex;
 use cowork_harness::{HarnessEventSink, InteractionManager};
 use cowork_tools::{ApprovalDecisionRequest, ApprovalHandler};
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 #[derive(Default)]

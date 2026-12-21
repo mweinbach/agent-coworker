@@ -1,6 +1,6 @@
-//! System tray icon (macOS via `tray-icon`; Linux/Windows via `rune::tray::Tray`) and
-//! global Quick Chat shortcut registration (`AppHandle::register_shortcut`), matching
-//! `apps/desktop/electron/services/quickChatController.ts` and `trayIcon.ts`.
+//! System tray icon (via `rune::tray::Tray` on all desktop platforms; created on the main
+//! thread on macOS) and global Quick Chat shortcut registration (`AppHandle::register_shortcut`),
+//! matching `apps/desktop/electron/services/quickChatController.ts` and `trayIcon.ts`.
 
 use std::str::FromStr;
 #[cfg(target_os = "macos")]
@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(not(target_os = "macos"))]
-use rune::tray::{Tray, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use rune::tray::{Tray, TrayError, TrayEvent};
+use rune::tray::{TrayIcon, TrayItem, TraySpec};
 use rune::{AppHandle, Shortcut, ShortcutError, ShortcutId};
 use serde_json::json;
 
@@ -117,12 +118,19 @@ fn handle_tray_menu_action(handle: &AppHandle<AppState>, id: &str) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
 fn default_tray_bitmap() -> TrayIcon {
-    TrayIcon::rgba(16, 16, build_tray_bitmap_rgba(16))
+    #[cfg(target_os = "macos")]
+    {
+        TrayIcon::rgba(18, 18, build_tray_bitmap_rgba(18))
+            .point_size(18.0, 18.0)
+            .template(true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        TrayIcon::rgba(16, 16, build_tray_bitmap_rgba(16))
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
 fn build_tray_menu() -> Vec<TrayItem> {
     vec![
         TrayItem::action("quick_chat", "Open Quick Chat"),
@@ -134,114 +142,38 @@ fn build_tray_menu() -> Vec<TrayItem> {
     ]
 }
 
+fn build_tray_spec() -> TraySpec {
+    // `rune::tray::TraySpec` does not expose `autosave_name` yet (unlike `tray-icon`).
+    TraySpec::new(TRAY_ID, "Cowork", default_tray_bitmap())
+        .tooltip("Cowork")
+        .menu(build_tray_menu())
+        .menu_on_primary_click(false)
+}
+
 #[cfg(target_os = "macos")]
 mod macos_tray {
     use std::cell::RefCell;
-    use std::sync::{Mutex, Once, OnceLock};
 
     use rune::AppHandle;
+    use rune::tray::{Tray, TrayEvent};
     use serde_json::json;
-    use std::sync::Arc;
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{
-        Icon as TrayIconBitmap, MouseButton, MouseButtonState, TrayIcon as MacOsTrayIcon,
-        TrayIconBuilder, TrayIconEvent,
-    };
 
     use crate::state::AppState;
 
     use super::super::local_logs::LocalLogger;
-    use super::{TRAY_ID, build_tray_bitmap_rgba, handle_tray_activate, handle_tray_menu_action};
+    use super::{build_tray_spec, handle_tray_activate, handle_tray_menu_action};
 
-    // `!Send` AppKit objects live exclusively inside the main UI thread's `thread_local!`.
-    struct MacOsTrayHandle {
-        _tray: MacOsTrayIcon,
-        _menu: Menu,
-    }
-
+    // `rune::tray::Tray::new` requires the main thread on macOS; hold the handle there so
+    // `destroy_macos_tray_on_main_thread` tears it down synchronously during shutdown.
     thread_local! {
-        static MACOS_TRAY: RefCell<Option<MacOsTrayHandle>> = const { RefCell::new(None) };
+        static MACOS_TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
     }
 
-    static HANDLERS_INIT: Once = Once::new();
-    static TRAY_APP_HANDLE: OnceLock<Mutex<Option<AppHandle<AppState>>>> = OnceLock::new();
-
-    fn app_handle_slot() -> &'static Mutex<Option<AppHandle<AppState>>> {
-        TRAY_APP_HANDLE.get_or_init(|| Mutex::new(None))
-    }
-
-    pub(super) fn set_app_handle(handle: Option<AppHandle<AppState>>) {
-        *app_handle_slot().lock().unwrap_or_else(|e| e.into_inner()) = handle;
-    }
-
-    fn current_handle() -> Option<AppHandle<AppState>> {
-        app_handle_slot()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn ensure_event_handlers() {
-        HANDLERS_INIT.call_once(|| {
-            TrayIconEvent::set_event_handler(Some(|ev: TrayIconEvent| {
-                if let TrayIconEvent::Click {
-                    id,
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = ev
-                    && id.as_ref() == TRAY_ID
-                    && let Some(handle) = current_handle()
-                {
-                    handle_tray_activate(&handle);
-                }
-            }));
-            // tray-icon 0.27 (muda) takes an Arc'd handler for menu events.
-            MenuEvent::set_event_handler(Some(Arc::new(|ev: MenuEvent| {
-                if let Some(handle) = current_handle() {
-                    handle_tray_menu_action(&handle, ev.id.as_ref());
-                }
-            })));
-        });
-    }
-
-    fn macos_tray_bitmap() -> Result<TrayIconBitmap, String> {
-        TrayIconBitmap::from_rgba(build_tray_bitmap_rgba(18), 18, 18).map_err(|err| err.to_string())
-    }
-
-    fn build_macos_menu() -> Result<Menu, String> {
-        let quick_chat = MenuItem::with_id("quick_chat", "Open Quick Chat", true, None);
-        let new_chat = MenuItem::with_id("new_chat", "New Chat", true, None);
-        let sep1 = PredefinedMenuItem::separator();
-        let show_main = MenuItem::with_id("show_main", "Show Cowork", true, None);
-        let sep2 = PredefinedMenuItem::separator();
-        let quit = MenuItem::with_id("quit", "Quit Cowork", true, None);
-
-        Menu::with_items(&[&quick_chat, &new_chat, &sep1, &show_main, &sep2, &quit])
-            .map_err(|err| err.to_string())
-    }
-
-    fn create_macos_tray() -> Result<MacOsTrayHandle, String> {
-        ensure_event_handlers();
-        let icon = macos_tray_bitmap()?;
-        let menu = build_macos_menu()?;
-        let tray = TrayIconBuilder::new()
-            .with_id(TRAY_ID)
-            .with_tooltip("Cowork")
-            .with_icon_templated(icon)
-            .with_menu(Box::new(menu.clone()))
-            .with_menu_on_left_click(false)
-            .with_menu_on_right_click(true)
-            .with_autosave_name(TRAY_ID)
-            .build()
-            .map_err(|err| err.to_string())?;
-        Ok(MacOsTrayHandle {
-            _tray: tray,
-            _menu: menu,
-        })
-    }
-
-    pub(super) fn sync_tray_on_main_thread(should_show: bool, logger: Option<&LocalLogger>) {
+    pub(super) fn sync_tray_on_main_thread(
+        should_show: bool,
+        handle: &AppHandle<AppState>,
+        logger: Option<&LocalLogger>,
+    ) {
         if !should_show {
             destroy_tray();
             return;
@@ -249,15 +181,20 @@ mod macos_tray {
         if MACOS_TRAY.with(|cell| cell.borrow().is_some()) {
             return;
         }
-        match create_macos_tray() {
-            Ok(tray_handle) => {
+        let cb_handle = handle.clone();
+        match Tray::new(build_tray_spec(), move |event| match event {
+            TrayEvent::Activate { .. } => handle_tray_activate(&cb_handle),
+            TrayEvent::Menu(id) => handle_tray_menu_action(&cb_handle, &id),
+            _ => {}
+        }) {
+            Ok(tray) => {
                 MACOS_TRAY.with(|cell| {
-                    *cell.borrow_mut() = Some(tray_handle);
+                    *cell.borrow_mut() = Some(tray);
                 });
             }
             Err(err) => {
                 if let Some(logger) = logger {
-                    let meta = json!({ "error": err });
+                    let meta = json!({ "error": err.to_string() });
                     logger.warn("tray", "failed to create macOS tray icon", Some(&meta));
                 }
             }
@@ -290,7 +227,6 @@ struct TrayControllerInner {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn destroy_macos_tray_on_main_thread() {
-    macos_tray::set_app_handle(None);
     macos_tray::destroy_tray();
 }
 
@@ -395,7 +331,6 @@ impl QuickChatTrayController {
         {
             guard.macos_tray_desired = false;
             self.macos_desired.store(false, Ordering::Release);
-            macos_tray::set_app_handle(None);
             if let Some(handle) = app_handle
                 && !rune::quitting()
             {
@@ -429,7 +364,6 @@ impl QuickChatTrayController {
         {
             guard.macos_tray_desired = false;
             self.macos_desired.store(false, Ordering::Release);
-            macos_tray::set_app_handle(None);
         }
         guard.shortcut_id = None;
         guard.registered_accelerator = None;
@@ -452,31 +386,24 @@ impl QuickChatTrayController {
                 if !should_show {
                     guard.macos_tray_desired = false;
                     self.macos_desired.store(false, Ordering::Release);
-                    macos_tray::set_app_handle(None);
                 }
                 return;
             };
 
             if guard.macos_tray_desired == should_show {
-                if should_show {
-                    macos_tray::set_app_handle(Some(handle));
-                }
                 return;
             }
 
             guard.macos_tray_desired = should_show;
             self.macos_desired.store(should_show, Ordering::Release);
-            macos_tray::set_app_handle(if should_show {
-                Some(handle.clone())
-            } else {
-                None
-            });
 
             let desired_flag = self.macos_desired.clone();
             let logger = self.logger.clone();
+            let handle_for_cb = handle.clone();
             handle.update(move |_state, _tx| {
                 macos_tray::sync_tray_on_main_thread(
                     desired_flag.load(Ordering::Acquire),
+                    &handle_for_cb,
                     logger.as_deref(),
                 );
             });
@@ -495,11 +422,7 @@ impl QuickChatTrayController {
                 return;
             };
 
-            let spec = TraySpec::new(TRAY_ID, "Cowork", default_tray_bitmap())
-                .tooltip("Cowork")
-                .menu(build_tray_menu());
-
-            match Tray::new(spec, move |event| match event {
+            match Tray::new(build_tray_spec(), move |event| match event {
                 TrayEvent::Activate { .. } => handle_tray_activate(&handle),
                 TrayEvent::Menu(id) => handle_tray_menu_action(&handle, &id),
                 _ => {}

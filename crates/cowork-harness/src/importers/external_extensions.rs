@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cowork_config::{AgentConfig, canonicalize_sync};
-use cowork_tools::{ParsedSkillFrontmatter, split_yaml_frontmatter};
+use cowork_tools::{parse_skill_frontmatter, split_yaml_frontmatter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -340,7 +340,7 @@ fn build_plugin_item(
 fn parse_loose_skill_frontmatter(raw: &str) -> Option<(String, String)> {
     let (yaml_opt, _) = split_yaml_frontmatter(raw);
     let yaml = yaml_opt?;
-    if let Ok(fm) = serde_saphyr::from_str::<ParsedSkillFrontmatter>(&yaml) {
+    if let Ok(fm) = parse_skill_frontmatter(&yaml) {
         let name = fm
             .name
             .as_deref()

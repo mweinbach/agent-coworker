@@ -24,8 +24,8 @@ use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cowork_config::sync::Mutex;
 use cowork_config::{ensure_private_dir_sync, harden_private_file_sync};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -1419,7 +1419,7 @@ mod tests {
                 .unwrap();
             builder.into_inner().unwrap().finish().unwrap()
         };
-        let archive_sha = hex::encode(Sha512::digest(&archive));
+        let archive_sha = data_encoding::HEXLOWER.encode(&Sha512::digest(&archive));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let artifact_url = format!("{base}/artifacts/antigravity");

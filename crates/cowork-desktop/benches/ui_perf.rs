@@ -22,7 +22,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
-use base64::Engine as _;
 use cowork_desktop::actions::{Action, NavAction, ShellAction, StoreEvent};
 use cowork_desktop::perf_hooks;
 use cowork_desktop::router::{SettingsPageId, ViewId};
@@ -1175,7 +1174,7 @@ fn encode_png_slide_data_url(temp_dir: &Path, idx: usize, width: u32, height: u3
     let png_bytes = std::fs::read(&file).expect("read slide png");
     format!(
         "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        data_encoding::BASE64.encode(&png_bytes)
     )
 }
 
@@ -1205,7 +1204,7 @@ fn encode_svg_slide_data_url(slide_num: usize) -> String {
     );
     format!(
         "data:image/svg+xml;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(svg.as_bytes())
+        data_encoding::BASE64.encode(svg.as_bytes())
     )
 }
 

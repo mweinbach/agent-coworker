@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use cowork_config::sync::Mutex;
 use cowork_config::{AgentConfig, LoadConfigOptions, ProviderName, load_config};
 use cowork_harness::{
     AgentControl, AgentControlConfig, ChildTurnError, ChildTurnExecutor, ChildTurnInput,
@@ -20,7 +21,6 @@ use cowork_providers::{
 };
 use cowork_storage::{SessionDb, SessionDbOptions};
 use cowork_tools::{AgentControlBridge, ToolExecutionContext};
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;

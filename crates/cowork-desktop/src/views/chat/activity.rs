@@ -62,6 +62,7 @@ const REASONING_OPEN_CHARS: usize = 400;
 
 /// Context passed into `build_activity_group_card`.
 pub(super) struct ActivityCardContext<'a> {
+    pub thread_key: &'a str,
     pub thread_id: &'a str,
     pub is_agent_viewer: bool,
     pub workspace_id: Option<&'a str>,
@@ -227,10 +228,19 @@ pub(super) fn build_activity_group_card(
                                         ToolRunStatus::Failed | ToolRunStatus::Declined
                                     ),
                                 };
-                                build_step_cell_inner(s, k, t, &synthetic, ctx, None, Some(extra))
-                                    .key(cell_key.as_str())
-                                    .fold_glide(fold_spring)
-                                    .fold_feather(12.0)
+                                build_step_cell_inner(
+                                    s,
+                                    k,
+                                    t,
+                                    &synthetic,
+                                    ctx,
+                                    &cell_key,
+                                    None,
+                                    Some(extra),
+                                )
+                                .key(cell_key.as_str())
+                                .fold_glide(fold_spring)
+                                .fold_feather(12.0)
                             };
                             cells.push(if can_memo {
                                 memo(
@@ -248,10 +258,19 @@ pub(super) fn build_activity_group_card(
                         let cell_key = format!("{}:node:{pos}", group.id);
                         let summary_name = format_parsed_code_mode_summary_name(&parsed);
                         let build_cell = || {
-                            build_step_cell_inner(s, k, t, item, ctx, Some(&summary_name), None)
-                                .key(cell_key.as_str())
-                                .fold_glide(fold_spring)
-                                .fold_feather(12.0)
+                            build_step_cell_inner(
+                                s,
+                                k,
+                                t,
+                                item,
+                                ctx,
+                                &cell_key,
+                                Some(&summary_name),
+                                None,
+                            )
+                            .key(cell_key.as_str())
+                            .fold_glide(fold_spring)
+                            .fold_feather(12.0)
                         };
                         cells.push(if can_memo {
                             memo(
@@ -274,10 +293,11 @@ pub(super) fn build_activity_group_card(
                             t,
                             item,
                             ctx,
+                            &cell_key,
                             keep_reasoning_open,
                             single_reasoning_group,
                         ),
-                        _ => build_step_cell(s, k, t, item, ctx),
+                        _ => build_step_cell(s, k, t, item, ctx, &cell_key),
                     };
                     cell.key(cell_key.as_str())
                         .fold_glide(fold_spring)
@@ -525,10 +545,21 @@ fn build_group_summary(
     } else {
         Vec::new()
     };
+    let hdr_key = format!("group-hdr:{}", group.id);
+    let keep_key = hdr_key.clone();
+    let keep_thread_key = ctx.thread_key.to_string();
+    let is_live = group.is_live;
     summary
         .diff_stat(added, removed)
         .open(expanded)
-        .on_toggle(move |s: &mut AppState| {
+        .on_toggle_tx(move |s: &mut AppState, tx: &mut Tx| {
+            // Keep the header anchored under the pointer so Rune's virtualized growth stack
+            // runs the `fold_glide` open/close animation instead of snapping (which would leave
+            // the exiting card body unclipped behind the following reply). When expanding a live
+            // group while already pinned at the bottom, let `stick_bottom_stop_at` reveal it.
+            if expanded || !is_live || s.chat_ui.feed_scroll(&keep_thread_key).is_detached() {
+                tx.keep_on_screen(&keep_key);
+            }
             if !expanded {
                 for rid in &pin_reasoning_ids {
                     let closed = format!("reason:{rid}:closed");
@@ -542,7 +573,7 @@ fn build_group_summary(
             s.chat_ui.toggle_activity(&toggle_id, expanded);
         })
         .build(k, t)
-        .key(format!("group-hdr:{}", group.id))
+        .key(hdr_key)
 }
 
 /// Tokens whose base ink is the muted ink, so reasoning markdown reads as quiet thinking.
@@ -577,12 +608,14 @@ fn reasoning_group_summary(feed: &[FeedItem], indices: &[usize]) -> Option<Strin
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_reasoning_cell(
     s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
     item: &FeedItem,
     ctx: &ActivityCardContext<'_>,
+    cell_key: &str,
     keep_open: bool,
     direct: bool,
 ) -> El {
@@ -647,6 +680,7 @@ fn build_reasoning_cell(
             .min_w(0.0)
     };
     let toggle_id = id.clone();
+    let keep_key = cell_key.to_string();
     TraceNote::new(col().key(format!("reason:{id}")).w_full().child(body))
         .open(open)
         .label("Thinking")
@@ -654,7 +688,10 @@ fn build_reasoning_cell(
             s.motion_tokens().fold_body_transition(),
             rune::MotionIntent::NONE,
         )
-        .on_toggle(move |s: &mut AppState| s.chat_ui.toggle_reasoning(&toggle_id, open))
+        .on_toggle_tx(move |s: &mut AppState, tx: &mut Tx| {
+            tx.keep_on_screen(&keep_key);
+            s.chat_ui.toggle_reasoning(&toggle_id, open);
+        })
         .build(k, t)
 }
 
@@ -705,16 +742,19 @@ fn build_step_cell(
     t: &ThemeTokens,
     item: &FeedItem,
     ctx: &ActivityCardContext<'_>,
+    cell_key: &str,
 ) -> El {
-    build_step_cell_inner(s, k, t, item, ctx, None, None)
+    build_step_cell_inner(s, k, t, item, ctx, cell_key, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_step_cell_inner(
     s: &AppState,
     k: &Kit,
     t: &ThemeTokens,
     item: &FeedItem,
     ctx: &ActivityCardContext<'_>,
+    cell_key: &str,
     verb_override: Option<&str>,
     parsed_extra: Option<ParsedCodeModeExtra<'_>>,
 ) -> El {
@@ -788,17 +828,21 @@ fn build_step_cell_inner(
             let toggle_id = id.clone();
             let toggle_thread_id = ctx.thread_id.to_string();
             let is_agent_viewer = ctx.is_agent_viewer;
-            step = step.open(expanded).on_toggle(move |s: &mut AppState| {
-                s.chat_ui.toggle_tool(&toggle_id, expanded);
-                if !expanded {
-                    ensure_tool_diff_state_loaded(
-                        s,
-                        &toggle_thread_id,
-                        &toggle_id,
-                        is_agent_viewer,
-                    );
-                }
-            });
+            let keep_key = cell_key.to_string();
+            step = step
+                .open(expanded)
+                .on_toggle_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    tx.keep_on_screen(&keep_key);
+                    s.chat_ui.toggle_tool(&toggle_id, expanded);
+                    if !expanded {
+                        ensure_tool_diff_state_loaded(
+                            s,
+                            &toggle_thread_id,
+                            &toggle_id,
+                            is_agent_viewer,
+                        );
+                    }
+                });
             if expanded {
                 step.body(build_step_body_inner(
                     s,
@@ -1069,10 +1113,12 @@ fn build_script_disclosure_section(
 ) -> El {
     let script_key = format!("{tool_id}:script");
     let preview_id = script_key.clone();
+    let keep_key = format!("script-disclosure:{tool_id}");
     let open = default_open ^ s.chat_ui.expanded_raw_io.contains(&script_key);
     let toggle_btn = quiet_button(if open { "Hide script" } else { "Show script" })
         .control_size(ControlSize::Small)
-        .on_press(move |s: &mut AppState| {
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            tx.keep_on_screen(&keep_key);
             if !s.chat_ui.expanded_raw_io.remove(&script_key) {
                 s.chat_ui.expanded_raw_io.insert(script_key.clone());
             }
@@ -1646,6 +1692,7 @@ fn build_raw_io_section(
 ) -> El {
     let open = s.chat_ui.expanded_raw_io.contains(tool_id);
     let toggle_id = tool_id.to_string();
+    let keep_key = format!("raw-io:{tool_id}");
     let toggle_key = if open {
         format!("raw-hide:{tool_id}")
     } else {
@@ -1657,7 +1704,8 @@ fn build_raw_io_section(
         "Show raw JSON"
     })
     .control_size(ControlSize::Small)
-    .on_press(move |s: &mut AppState| {
+    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+        tx.keep_on_screen(&keep_key);
         if !s.chat_ui.expanded_raw_io.remove(&toggle_id) {
             s.chat_ui.expanded_raw_io.insert(toggle_id.clone());
         }
@@ -1936,6 +1984,7 @@ mod tests {
                 default_open: false,
             };
             let ctx = ActivityCardContext {
+                thread_key: "th-1",
                 thread_id: "th-1",
                 is_agent_viewer: false,
                 workspace_id: None,
@@ -2060,6 +2109,7 @@ mod tests {
                 default_open: false,
             };
             let ctx = ActivityCardContext {
+                thread_key: "th-1",
                 thread_id: "th-1",
                 is_agent_viewer: false,
                 workspace_id: None,
@@ -2177,6 +2227,7 @@ mod tests {
                 default_open: true,
             };
             let ctx = ActivityCardContext {
+                thread_key: "th-1",
                 thread_id: "th-1",
                 is_agent_viewer: false,
                 workspace_id: None,
@@ -2249,6 +2300,7 @@ mod tests {
                 default_open: true,
             };
             let ctx = ActivityCardContext {
+                thread_key: "th-1",
                 thread_id: "th-1",
                 is_agent_viewer: false,
                 workspace_id: None,

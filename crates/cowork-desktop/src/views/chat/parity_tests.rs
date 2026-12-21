@@ -746,6 +746,266 @@ fn code_mode_trace_shows_each_native_command_once_and_preserves_denial() {
 }
 
 #[test]
+fn detached_trace_open_and_close_folds_smoothly_without_overlap() {
+    use rune::motion_gate::Run;
+
+    let long_reason = (0..6)
+        .map(|i| {
+            format!(
+                "Paragraph {i}: Investigating Thunderbolt networking capabilities between Mac and Windows over USB4 cables and checking RDMA details."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let long_answer = (0..10)
+        .map(|i| {
+            format!(
+                "**Section {i}**: It depends on whether you mean standard USB4/Thunderbolt networking or the new RDMA over USB4 feature. People regularly connect a Mac directly to a Windows PC over a USB4/Thunderbolt cable for a fast peer-to-peer IP link."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    let assert_clean_gate = |label: &str, findings: Vec<rune::motion_gate::Finding>| {
+        let bad: Vec<_> = findings
+            .iter()
+            .filter(|f| matches!(f.kind, "ink-overlap" | "never-settles" | "wakes-after-end"))
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "{label}: unexpected motion gate findings: {bad:?}"
+        );
+    };
+
+    // 1. Overflowing feed scrolled to top (detached): single-reasoning group must smoothly fold
+    //    both open and closed without snapping or leaving exiting text behind the reply below.
+    {
+        let mut s = build_populated_thread_state(false);
+        let thread = s.thread_runtime_by_id.get_mut("th-demo").unwrap();
+        thread.pending_interactions.clear();
+        thread.replace_feed(vec![
+            crate::demo_text("u1", FeedMessageRole::User, "Check USB4", 1_700_000_000_000),
+            crate::demo_reasoning("r1", &long_reason, 1_700_000_001_000),
+            crate::demo_text(
+                "a1",
+                FeedMessageRole::Assistant,
+                &long_answer,
+                1_700_000_005_000,
+            ),
+        ]);
+        let mut rt = Runtime::new(s, test_chat_root, SNAP_VIEWPORT, Env::new(false, 2.));
+        rt.core_mut().enable_motion_needs_cause();
+        rt.frame(0.);
+        let (sx, sy) = rt.find("chat-feed-scroll").expect("scroll");
+        for _ in 0..8 {
+            rt.wheel(sx, sy, 10_000.0);
+            rt.frame(1.0 / 60.0);
+        }
+        let mut run = Run::new(rt, 60.0);
+        let closed_rect = run.rt.presented("group:activity-r1").expect("closed").0;
+        let (hx, hy) = run.rt.find("trace-summary").expect("trace-summary");
+        run.act("open detached reasoning group", |rt| {
+            rt.pointer_move(hx, hy);
+            rt.pointer_down(hx, hy);
+            rt.pointer_up(hx, hy);
+        });
+        let mut open_hs = Vec::new();
+        for _ in 0..35 {
+            run.step();
+            let (r, _) = run.rt.presented("group:activity-r1").expect("opening");
+            assert!(
+                (r[1] - closed_rect[1]).abs() < 1.5,
+                "header drifted on detached open: {} vs {}",
+                r[1],
+                closed_rect[1]
+            );
+            open_hs.push(r[3]);
+        }
+        let open_h = *open_hs.last().unwrap();
+        assert!(
+            open_hs
+                .iter()
+                .any(|&h| h > closed_rect[3] + 10.0 && h < open_h - 10.0),
+            "detached open must animate height instead of snapping: {open_hs:?}"
+        );
+
+        let (hx, hy) = run.rt.find("trace-summary").expect("trace-summary open");
+        run.act("close detached reasoning group", |rt| {
+            rt.pointer_move(hx, hy);
+            rt.pointer_down(hx, hy);
+            rt.pointer_up(hx, hy);
+        });
+        let mut close_hs = Vec::new();
+        for _ in 0..35 {
+            run.step();
+            let (r, _) = run.rt.presented("group:activity-r1").expect("closing");
+            assert!(
+                (r[1] - closed_rect[1]).abs() < 1.5,
+                "header drifted on detached close: {} vs {}",
+                r[1],
+                closed_rect[1]
+            );
+            close_hs.push(r[3]);
+        }
+        assert!(
+            close_hs
+                .iter()
+                .any(|&h| h < open_h - 10.0 && h > closed_rect[3] + 10.0),
+            "detached close must animate height instead of snapping: {close_hs:?}"
+        );
+        assert!(run.rt.presented("group-body:activity-r1").is_none());
+        run.quiet();
+        run.play(0.2);
+        assert_clean_gate("detached single reasoning", run.finish());
+    }
+
+    // 2. Overflowing feed scrolled to top (detached): multi-step group + inner step toggle.
+    {
+        let mut s = build_populated_thread_state(false);
+        let thread = s.thread_runtime_by_id.get_mut("th-demo").unwrap();
+        thread.pending_interactions.clear();
+        thread.replace_feed(vec![
+            crate::demo_text(
+                "u1",
+                FeedMessageRole::User,
+                "Inspect repo",
+                1_700_000_000_000,
+            ),
+            crate::demo_reasoning("r1", "Checking files first.", 1_700_000_001_000),
+            crate::demo_tool(
+                "t1",
+                "bash",
+                ToolRunStatus::Completed,
+                json!({ "command": "cargo test --workspace" }),
+                Some(json!({ "exitCode": 0, "stdout": "ok\n".repeat(16) })),
+                1_700_000_002_000,
+            ),
+            crate::demo_text(
+                "a1",
+                FeedMessageRole::Assistant,
+                &long_answer,
+                1_700_000_005_000,
+            ),
+        ]);
+        let mut rt = Runtime::new(s, test_chat_root, SNAP_VIEWPORT, Env::new(false, 2.));
+        rt.core_mut().enable_motion_needs_cause();
+        rt.frame(0.);
+        let (sx, sy) = rt.find("chat-feed-scroll").expect("scroll");
+        for _ in 0..8 {
+            rt.wheel(sx, sy, 10_000.0);
+            rt.frame(1.0 / 60.0);
+        }
+        let mut run = Run::new(rt, 60.0);
+        let (hx, hy) = run.rt.find("trace-summary").expect("trace-summary");
+        run.act("open multi-step group", |rt| {
+            rt.pointer_down(hx, hy);
+            rt.pointer_up(hx, hy);
+        });
+        for _ in 0..30 {
+            run.step();
+        }
+        let step_closed_h = run.rt.presented("activity-r1:node:1").expect("step cell").0[3];
+        let (tx, ty) = run.rt.find("activity-r1:node:1").expect("step pos");
+        run.act("open inner step", |rt| {
+            rt.pointer_down(tx, ty);
+            rt.pointer_up(tx, ty);
+        });
+        for _ in 0..30 {
+            run.step();
+        }
+        let step_open_h = run.rt.presented("activity-r1:node:1").expect("step open").0[3];
+        assert!(step_open_h > step_closed_h + 20.0);
+        let step_rect = run.rt.presented("activity-r1:node:1").expect("step").0;
+        run.act("close inner step", |rt| {
+            rt.pointer_down(step_rect[0] + 40.0, step_rect[1] + 16.0);
+            rt.pointer_up(step_rect[0] + 40.0, step_rect[1] + 16.0);
+        });
+        let mut step_close_hs = Vec::new();
+        for _ in 0..35 {
+            run.step();
+            step_close_hs.push(run.rt.presented("activity-r1:node:1").expect("step").0[3]);
+        }
+        assert!(
+            step_close_hs
+                .iter()
+                .any(|&h| h < step_open_h - 10.0 && h > step_closed_h + 10.0),
+            "detached inner step close must animate height: {step_close_hs:?}"
+        );
+        let (hx, hy) = run.rt.find("trace-summary").expect("trace-summary");
+        run.act("close multi-step group", |rt| {
+            rt.pointer_down(hx, hy);
+            rt.pointer_up(hx, hy);
+        });
+        for _ in 0..35 {
+            run.step();
+        }
+        assert!(run.rt.presented("group-body:activity-r1").is_none());
+        run.quiet();
+        run.play(0.2);
+        assert_clean_gate("detached multi-step group", run.finish());
+    }
+
+    // 3. Pinned non-overflowing feed with tall reasoning: opening keeps the clicked header on
+    //    screen instead of scrolling it off the top, and closing folds cleanly without overlap.
+    {
+        let mut s = build_populated_thread_state(false);
+        let thread = s.thread_runtime_by_id.get_mut("th-demo").unwrap();
+        thread.pending_interactions.clear();
+        let tall_reason = (0..12)
+            .map(|i| {
+                format!(
+                    "Paragraph {i}: Detailed reasoning paragraph that exceeds the viewport height when expanded."
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        thread.replace_feed(vec![
+            crate::demo_text("u1", FeedMessageRole::User, "Explain", 1_700_000_000_000),
+            crate::demo_reasoning("r1", &tall_reason, 1_700_000_001_000),
+            crate::demo_text(
+                "a1",
+                FeedMessageRole::Assistant,
+                "Short final reply.",
+                1_700_000_005_000,
+            ),
+        ]);
+        let mut rt = Runtime::new(s, test_chat_root, SNAP_VIEWPORT, Env::new(false, 2.));
+        rt.core_mut().enable_motion_needs_cause();
+        rt.frame(0.);
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        let mut run = Run::new(rt, 60.0);
+        let initial_y = run.rt.presented("group:activity-r1").expect("closed").0[1];
+        let (hx, hy) = run.rt.find("trace-summary").expect("trace-summary");
+        run.act("open tall reasoning while pinned", |rt| {
+            rt.pointer_down(hx, hy);
+            rt.pointer_up(hx, hy);
+        });
+        for _ in 0..35 {
+            run.step();
+            let y = run.rt.presented("group:activity-r1").expect("opening").0[1];
+            assert!(
+                (y - initial_y).abs() < 1.5,
+                "opening tall settled trace scrolled header offscreen: {y} vs {initial_y}"
+            );
+        }
+        let (hx, hy) = run.rt.find("trace-summary").expect("trace-summary open");
+        run.act("close tall reasoning", |rt| {
+            rt.pointer_down(hx, hy);
+            rt.pointer_up(hx, hy);
+        });
+        for _ in 0..35 {
+            run.step();
+        }
+        assert!(run.rt.presented("group-body:activity-r1").is_none());
+        run.quiet();
+        run.play(0.2);
+        assert_clean_gate("pinned tall reasoning", run.finish());
+    }
+}
+
+#[test]
 fn steer_preview_frees_the_toolbar_and_clears_on_delivery_while_still_busy() {
     let mut s = build_populated_thread_state(false);
     let thread = s.thread_runtime_by_id.get_mut("th-demo").unwrap();

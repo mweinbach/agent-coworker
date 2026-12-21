@@ -183,6 +183,7 @@ impl RowSpec {
 /// at layout time after the view has returned.
 struct FeedRows {
     rows: Vec<RowSpec>,
+    thread_key: String,
     thread_id: String,
     workspace_id: Option<String>,
     workspace_path: Option<String>,
@@ -319,6 +320,7 @@ impl FeedRows {
                     return col().key(key.as_str());
                 }
                 let ctx = ActivityCardContext {
+                    thread_key: &self.thread_key,
                     thread_id: &self.thread_id,
                     is_agent_viewer: self.is_agent_viewer,
                     workspace_id: self.workspace_id.as_deref(),
@@ -757,6 +759,7 @@ pub fn build_chat_feed(s: &AppState, k: &Kit, t: &ThemeTokens, props: &ChatFeedP
     let row_count = rows.len();
     let feed_rows = Rc::new(FeedRows {
         rows,
+        thread_key: props.thread_key.to_string(),
         thread_id: props.thread_id.to_string(),
         workspace_id: props.workspace_id.map(str::to_string),
         workspace_path: props.workspace_path.map(str::to_string),

@@ -1679,6 +1679,11 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         if let Some(delay) = clock_wake {
             tx.wake_at(state.app_elapsed_secs + delay);
         }
+        let (toast_expired, toast_wake) = state.tick_toasts();
+        changed |= toast_expired;
+        if let Some(delay) = toast_wake {
+            tx.wake_at(state.app_elapsed_secs + delay);
+        }
     }
     if state.shell_ui.os_accessibility.take_system_dark_changed()
         && state.desktop_settings.theme == theme::ThemePreference::System

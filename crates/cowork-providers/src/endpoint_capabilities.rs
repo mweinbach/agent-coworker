@@ -459,7 +459,7 @@ pub fn classify_static_endpoint_capabilities(
                         (
                             Some(NativeToolSearchKind::OpenRouterResponses),
                             None,
-                            Some("OpenRouter Responses openrouter:tool_search + Cowork QuickJS codeMode".to_string()),
+                            Some("OpenRouter Responses openrouter:tool_search + Cowork psychoscript codeMode".to_string()),
                         )
                     } else {
                         (
@@ -504,7 +504,7 @@ pub fn classify_static_endpoint_capabilities(
                         (
                             Some(NativeToolSearchKind::AnthropicBm25),
                             None,
-                            Some("Anthropic Messages native BM25 tool search + Cowork QuickJS codeMode".to_string()),
+                            Some("Anthropic Messages native BM25 tool search + Cowork psychoscript codeMode".to_string()),
                         )
                     } else {
                         (
@@ -522,7 +522,7 @@ pub fn classify_static_endpoint_capabilities(
                             Some(NativeToolSearchKind::AnthropicRegex),
                             None,
                             Some(
-                                "OpenRouter Anthropic regex tool search + Cowork QuickJS codeMode"
+                                "OpenRouter Anthropic regex tool search + Cowork psychoscript codeMode"
                                     .to_string(),
                             ),
                         )
@@ -563,7 +563,7 @@ pub fn classify_static_endpoint_capabilities(
             source: EndpointCapabilitySource::StaticClassifier,
             checked_at_ms: None,
             detail: Some(format!(
-                "Provider '{}' uses Cowork's built-in Rust toolSearch and QuickJS codeMode harness",
+                "Provider '{}' uses Cowork's built-in Rust toolSearch and psychoscript codeMode harness",
                 provider.as_str()
             )),
         },

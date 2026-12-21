@@ -1,6 +1,31 @@
 use super::*;
 
 impl AppState {
+    /// The workspaces whose server a defaults change replaces: the sandbox setting (`yolo`) is
+    /// fixed when a server starts.
+    pub(super) fn workspaces_restarted_by_defaults(
+        &self,
+        workspace_id: &str,
+        defaults: &Value,
+    ) -> Vec<String> {
+        let Some(defaults) = defaults.as_object() else {
+            return Vec::new();
+        };
+        self.resolve_workspace_settings_target_ids(workspace_id)
+            .into_iter()
+            .filter(|id| {
+                self.workspaces
+                    .iter()
+                    .find(|ws| ws.id == *id)
+                    .is_some_and(|ws| {
+                        let mut updated = ws.clone();
+                        apply_defaults_obj_to_workspace(&mut updated, defaults, false);
+                        updated.yolo != ws.yolo
+                    })
+            })
+            .collect()
+    }
+
     fn resolve_workspace_settings_target_ids(&self, workspace_id: &str) -> Vec<String> {
         resolve_workspace_settings_target_ids_impl(self, workspace_id)
     }
@@ -380,7 +405,18 @@ fn reduce_settings_impl(state: &mut AppState, action: SettingsAction) {
             if state.desktop_settings.archived_chats_auto_delete_days > 0
                 && state.desktop_settings.archived_chats_auto_delete_days != prev_days
             {
-                state.enforce_archived_chat_retention(None);
+                // Deleting works from the server's own archive times: ask for them again.
+                let connected: Vec<String> = state
+                    .workspaces
+                    .iter()
+                    .filter(|ws| !ws.archived && state.is_workspace_ws_connected(&ws.id))
+                    .map(|ws| ws.id.clone())
+                    .collect();
+                for workspace_id in connected {
+                    state.dispatch(Action::Settings(SettingsAction::ListArchivedThreads {
+                        workspace_id,
+                    }));
+                }
             }
             state.persist_state();
         }
@@ -1769,9 +1805,6 @@ fn reduce_settings_impl(state: &mut AppState, action: SettingsAction) {
                 &params,
                 false,
             );
-        }
-        SettingsAction::DismissSettingsMutationError => {
-            state.settings_mutation_error = None;
         }
         SettingsAction::SetFeatureFlag { flag_id, enabled } => {
             if (state.is_packaged && !is_desktop_preference(&flag_id))

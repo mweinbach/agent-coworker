@@ -354,7 +354,12 @@ fn provider_errors_survive_unrelated_success_and_clear_on_retry() {
         state.workspace_runtime_by_id["ws"].provider_errors[save],
         "Key rejected"
     );
-    assert!(state.settings_mutation_error.is_none());
+    assert!(
+        state
+            .toasts
+            .iter()
+            .all(|t| t.tone != NotificationTone::Error)
+    );
     state.apply_ws_response("ws", 6, save, Ok(json!({"ok":true})));
     assert!(
         state.workspace_runtime_by_id["ws"]
@@ -865,7 +870,10 @@ fn cowork_prefixed_settings_and_thread_rpcs_conform_to_protocol() {
         .collect();
 
     assert_eq!(sent[0].0, "thread/archived/set");
-    assert!(serde_json::from_value::<ThreadArchivedSetParams>(sent[0].1.clone()).is_ok());
+    assert!(
+        serde_json::from_value::<cowork_protocol::ThreadArchivedSetParams>(sent[0].1.clone())
+            .is_ok()
+    );
 
     assert_eq!(sent[1].0, "cowork/session/config/set");
     assert!(serde_json::from_value::<SessionConfigSetParams>(sent[1].1.clone()).is_ok());

@@ -1,8 +1,8 @@
 use cowork_protocol::{
     JSONRPC_PROTOCOL_VERSION, JsonRpcLiteClientMessage, JsonRpcLiteError, JsonRpcLiteId,
     JsonRpcLiteNotification, JsonRpcLiteOutbound, JsonRpcLiteRequest, JsonRpcLiteResponse,
-    NAMESPACE_NAMES, PersistedJournalEventView, ThreadTurnProjector, WEBSOCKET_PROTOCOL_VERSION,
-    WEBSOCKET_SUBPROTOCOL, decode_client_message_bytes, error_codes,
+    NAMESPACE_NAMES, PersistedJournalEventView, ThreadTurnProjector, TurnInterruptParams,
+    WEBSOCKET_PROTOCOL_VERSION, WEBSOCKET_SUBPROTOCOL, decode_client_message_bytes, error_codes,
     export_protocol_schema_manifest, is_evictable_stream_delta, occurrence_item_id,
     parse_client_message, parse_initialize_params, parse_initialized_params,
     project_tool_retry_compatibility,
@@ -878,6 +878,36 @@ fn methods_registry_doc_comments_do_not_hardcode_counts() {
             );
         }
     }
+}
+
+#[test]
+fn turn_interrupt_names_a_turn_only_when_the_client_does() {
+    let old_client: TurnInterruptParams =
+        serde_json::from_value(json!({ "threadId": "t1" })).unwrap();
+    assert_eq!(old_client.turn_id, None);
+    assert_eq!(
+        serde_json::to_value(&old_client).unwrap().get("turnId"),
+        None
+    );
+
+    let named: TurnInterruptParams =
+        serde_json::from_value(json!({ "threadId": "t1", "turnId": "turn-1" })).unwrap();
+    assert_eq!(named.turn_id.as_deref(), Some("turn-1"));
+    assert_eq!(
+        serde_json::to_value(&named).unwrap()["turnId"],
+        json!("turn-1")
+    );
+
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../src/ws_jsonrpc_schema.json")).unwrap();
+    let request = &schema["properties"]["requests"]["properties"]["turn/interrupt"];
+    assert_eq!(request["properties"]["turnId"]["type"], "string");
+    assert!(
+        !request["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("turnId"))
+    );
 }
 
 #[test]

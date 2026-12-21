@@ -9,9 +9,10 @@ import { TodoCard } from "./todo-card";
 type ThreadFeedItemProps = {
   item: SessionFeedItem;
   showDebugMessages: boolean;
+  streaming?: boolean;
 };
 
-export function ThreadFeedItem({ item, showDebugMessages }: ThreadFeedItemProps) {
+export function ThreadFeedItem({ item, showDebugMessages, streaming }: ThreadFeedItemProps) {
   const theme = useAppTheme();
 
   if (item.kind === "message") {
@@ -36,7 +37,7 @@ export function ThreadFeedItem({ item, showDebugMessages }: ThreadFeedItemProps)
           }}
         >
           {isAssistant ? (
-            <MarkdownText text={item.text} color={theme.text} />
+            <MarkdownText text={item.text} color={theme.text} streaming={streaming} />
           ) : (
             <Text
               selectable

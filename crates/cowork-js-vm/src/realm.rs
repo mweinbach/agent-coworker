@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use psychoscript::{
     Call, DEFAULT_MAX_SOURCE_BYTES, Diagnostic, DiagnosticKind, DisabledClock, DisabledRandom,
@@ -38,6 +38,62 @@ const MAX_IN_PLACE_COMPILE_STACK_BYTES: usize = 512 * 1024;
 /// psychoscript does not fail fast on permanently-unsettled promises such as
 /// `await new Promise(() => {})`; the caller's deadline or cancellation token ends them instead.
 pub(crate) const KEEPALIVE_GLOBAL: &str = "__cowork_keepalive";
+
+/// Host-side backstop for the compute limit ([`Limits::slice_ms`]), which psychoscript only checks
+/// between VM steps: one built-in call that never returns, such as a backtracking regex match, would
+/// otherwise run on until the whole run's deadline.
+///
+/// psychoscript polls its host calls only while no program code runs, so the calls wrapped in
+/// [`Self::watch`] keep reporting that the run is waiting, and time spent in agents or tools does not
+/// count. When no report arrives for the limit plus one beat, the program is computing and stuck.
+/// Every wait of the run must therefore be on a watched call (workflows: the keepalive).
+///
+/// Known gap: Rust cannot kill a thread, so the run ends with an error on time but its two VM threads
+/// (one computing, one waiting for it) stay until the built-in returns, which may be never. Callers
+/// must not retry such a program by themselves: each attempt would leave another busy thread.
+pub(crate) struct ComputeWatchdog {
+    limit: Duration,
+    beat: Duration,
+    last_waiting: Mutex<Instant>,
+}
+
+impl ComputeWatchdog {
+    pub(crate) fn new(limit_ms: u64) -> Arc<Self> {
+        let limit = Duration::from_millis(limit_ms);
+        Arc::new(Self {
+            limit,
+            beat: (limit / 10).clamp(Duration::from_millis(10), Duration::from_secs(1)),
+            last_waiting: Mutex::new(Instant::now()),
+        })
+    }
+
+    /// Awaits a host call's work, reporting while it is pending that the run is not computing.
+    pub(crate) async fn watch<T>(&self, call: impl Future<Output = T>) -> T {
+        let mut call = std::pin::pin!(call);
+        loop {
+            let finished = tokio::select! {
+                biased;
+                out = &mut call => Some(out),
+                () = tokio::time::sleep(self.beat) => None,
+            };
+            *self.last_waiting.lock() = Instant::now();
+            if let Some(out) = finished {
+                return out;
+            }
+        }
+    }
+
+    /// Resolves once the program has computed past the limit without psychoscript stopping it.
+    pub(crate) async fn expired(&self) {
+        loop {
+            let deadline = *self.last_waiting.lock() + self.limit + self.beat;
+            if Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep_until(deadline.into()).await;
+        }
+    }
+}
 
 /// Built-in globals exposed by psychoscript that are outside the isolate's strict allowlist.
 const STRIPPED_GLOBALS: &[&str] = &[
@@ -333,6 +389,8 @@ pub(crate) struct PsychoscriptRunConfig {
     pub slice_timeout_ms: Option<u64>,
     pub determinism: DeterminismMode,
     pub cancel_token: Option<CancellationToken>,
+    /// Installs [`KEEPALIVE_GLOBAL`]; required for `slice_timeout_ms` to hold inside one long
+    /// built-in call (see [`ComputeWatchdog`]).
     pub keepalive_pending_promises: bool,
 }
 
@@ -407,8 +465,8 @@ type ThreadRunResult = Result<Option<RunResult>, String>;
 /// `std::thread`, guarded by a wall-clock timeout and optional cancellation token.
 ///
 /// Matches `code_mode.rs`: psychoscript checks its clock between VM steps, so a detached OS thread
-/// ensures deadline/cancellation return promptly without blocking Tokio runtime shutdown if a run
-/// stalls near its heap cap. On normal completion the runtime (and every host-global capture) is
+/// (with [`ComputeWatchdog`] for the compute limit) ensures deadline/cancellation return promptly
+/// without blocking Tokio runtime shutdown if a run stalls near its heap cap. On normal completion the runtime (and every host-global capture) is
 /// dropped before the result is sent back over the oneshot channel.
 pub(crate) async fn run_psychoscript<F>(
     program: String,
@@ -426,7 +484,7 @@ where
         return Err(VmError::Cancelled);
     }
 
-    let (ps_limits, timeout_ms, _slice_ms) =
+    let (ps_limits, timeout_ms, slice_ms) =
         compute_limits(&config.limits, config.slice_timeout_ms, program.len());
     let console = Arc::new(Mutex::new(BoundedConsoleBuffer::new(
         config.limits.max_console_logs,
@@ -436,6 +494,8 @@ where
     let max_stack_bytes = config.limits.max_stack_bytes;
     let determinism = config.determinism;
     let keepalive = config.keepalive_pending_promises;
+    let watchdog = slice_ms.filter(|_| keepalive).map(ComputeWatchdog::new);
+    let keepalive_watchdog = watchdog.clone();
     let cancel_token = config.cancel_token;
     let thread_name = config.thread_name;
 
@@ -460,13 +520,18 @@ where
                             entries.push(("console", console_namespace(&console_for_rt)));
                             if keepalive {
                                 let armed = Arc::new(AtomicBool::new(false));
+                                let watchdog = keepalive_watchdog.clone();
                                 let keep_fn = HostFunction::new_async(move |_args, _call| {
                                     let first = !armed.swap(true, Ordering::SeqCst);
+                                    let watchdog = watchdog.clone();
                                     async move {
-                                        if first {
-                                            std::future::pending::<HostResult>().await
-                                        } else {
-                                            Ok(HostValue::Undefined)
+                                        if !first {
+                                            return Ok(HostValue::Undefined);
+                                        }
+                                        let forever = std::future::pending::<HostResult>();
+                                        match watchdog {
+                                            Some(watchdog) => watchdog.watch(forever).await,
+                                            None => forever.await,
                                         }
                                     }
                                 })
@@ -519,6 +584,12 @@ where
             None => std::future::pending::<()>().await,
         }
     };
+    let stuck = async {
+        match &watchdog {
+            Some(watchdog) => watchdog.expired().await,
+            None => std::future::pending().await,
+        }
+    };
     let outcome = tokio::select! {
         finished = finished_rx => match finished {
             Ok(Ok(Some(Ok(outcome)))) => outcome,
@@ -549,6 +620,10 @@ where
         () = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
             drop(abort);
             return Err(VmError::TimedOut { timeout_ms });
+        }
+        () = stuck => {
+            drop(abort);
+            return Err(VmError::TimedOut { timeout_ms: slice_ms.unwrap_or(timeout_ms) });
         }
     };
     drop(abort);
@@ -661,6 +736,63 @@ pub async fn eval_isolated_module(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_child::ran_in_child;
+
+    async fn run_with_compute_limit(body: &str) -> Result<Value, VmError> {
+        let output = run_psychoscript(
+            format!("const keep = {KEEPALIVE_GLOBAL}();\n{body}"),
+            PsychoscriptRunConfig {
+                thread_name: "cowork-watchdog-test",
+                limits: IsolateLimits {
+                    wall_clock_timeout_ms: 60_000,
+                    ..IsolateLimits::default()
+                },
+                slice_timeout_ms: Some(500),
+                determinism: DeterminismMode::Live,
+                cancel_token: None,
+                keepalive_pending_promises: true,
+            },
+            || {
+                let agent = HostFunction::new_async(|_args, _call| async {
+                    tokio::time::sleep(Duration::from_millis(1_200)).await;
+                    Ok(HostValue::Bool(true))
+                });
+                vec![("agent", HostValue::from(agent))]
+            },
+        )
+        .await?;
+        output
+            .outcome
+            .json()
+            .map_err(|d| map_diagnostic(&d, 60_000, Some(500), 0))
+    }
+
+    #[tokio::test]
+    async fn compute_limit_stops_a_backtracking_regex_but_not_host_waits() {
+        if ran_in_child("realm::tests::compute_limit_stops_a_backtracking_regex_but_not_host_waits")
+        {
+            return;
+        }
+        // Two waits, each longer than the limit, with compute in between.
+        let waited = run_with_compute_limit(
+            "await agent(); for (let i = 0; i < 1e4; i++) {} return await agent();",
+        )
+        .await;
+        assert_eq!(waited.expect("waits do not count"), Value::Bool(true));
+
+        let started = Instant::now();
+        let stuck = run_with_compute_limit(
+            r#"await agent(); return /^(a+)+$/.test("a".repeat(64) + "b");"#,
+        )
+        .await;
+        assert!(
+            matches!(stuck, Err(VmError::TimedOut { timeout_ms: 500 })),
+            "{stuck:?}"
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(1_700), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    }
 
     #[test]
     fn compute_limits_clamps_zero_and_slice() {

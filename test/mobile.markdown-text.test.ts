@@ -98,6 +98,53 @@ describe("mobile markdown parser", () => {
     ]);
   });
 
+  test.each([
+    ["a plain fence", "```ui\n<Card />\n```"],
+    ["a tilde fence", "~~~ui\n<Card />\n~~~"],
+    ["a longer closing fence", "````ui\n<Card />\n`````"],
+    ["an info string", "```ui title\n<Card />\n```"],
+    ["a space before the tag", "``` ui\n<Card />\n```"],
+    ["an indented fence", "   ```ui\n<Card />\n  ```  "],
+    ["CRLF line endings", "```ui\r\n<Card />\r\n```\r\n"],
+  ])("parses a ui block from %s", (_name, fence) => {
+    const ui: RichBlock = { type: "ui", source: "<Card />", complete: true };
+    expect(parseRichBlocks(fence)).toEqual([ui]);
+    expect(parseRichBlocks(`Before\n${fence}\n\nAfter`)).toEqual([
+      { type: "paragraph", content: "Before" },
+      ui,
+      { type: "paragraph", content: "After" },
+    ]);
+  });
+
+  test("keeps an unclosed ui fence as an incomplete block", () => {
+    expect(parseRichBlocks("Intro\n\n```ui")).toEqual([
+      { type: "paragraph", content: "Intro" },
+      { type: "ui", source: "", complete: false },
+    ]);
+    expect(parseRichBlocks("~~~ui\n<Card>\n```")).toEqual([
+      { type: "ui", source: "<Card>\n```", complete: false },
+    ]);
+  });
+
+  test("a shorter or tagged marker inside a ui block does not close it", () => {
+    const source = "<Markdown>\n```ts\n1\n```\n</Markdown>";
+    expect(parseRichBlocks(`\`\`\`\`ui\n${source}\n\`\`\`\``)).toEqual([
+      { type: "ui", source, complete: true },
+    ]);
+  });
+
+  test("does not promote other tags or nested examples to ui blocks", () => {
+    for (const text of [
+      "```uikit\nx\n```",
+      "```tsx\nui\n```",
+      "~~~md\n```ui\n<Card />\n```\n~~~",
+      "    ```ui\n<Card />",
+      "```ui``` is the tag",
+    ]) {
+      expect(parseRichBlocks(text).some((block) => block.type === "ui")).toBe(false);
+    }
+  });
+
   test("handles a message that previously triggered duplicate React keys for `paragraph:---`", () => {
     const text = [
       "first paragraph",

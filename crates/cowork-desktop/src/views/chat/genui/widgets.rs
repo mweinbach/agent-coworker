@@ -19,7 +19,7 @@ use rune_kit::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::actions::{Action, ChatAction, NativeAction, ShellAction};
+use crate::actions::{Action, NativeAction, ShellAction};
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout, linear_to_srgb_channel};
 use crate::views::base::{self, Tone};
@@ -31,8 +31,8 @@ use super::data;
 use super::host::{GenUiHost, SvgSlot};
 use super::viz;
 use super::{
-    handoff, image_cache_key, image_cell_with_options, title_icon, tone_for, tone_icon,
-    ui_error_note, ui_note,
+    handoff, image_cache_key, image_cell_with_options, prefill_prompt, send_prompt, title_icon,
+    tone_for, tone_icon, ui_error_note, ui_note,
 };
 
 /// Shared rendering context for a single reactive GenUI block.
@@ -62,7 +62,7 @@ impl RenderCtx<'_> {
         self.is_copied_fn.as_ref().is_some_and(|f| f(key))
     }
 
-    fn error_note(&self, key: &str, note: &str, detail: &str) -> El {
+    pub(super) fn error_note(&self, key: &str, note: &str, detail: &str) -> El {
         ui_error_note(
             self.k,
             self.t,
@@ -1515,7 +1515,11 @@ fn render_stat(ctx: &RenderCtx<'_>, props: &Map<String, Value>) -> El {
         .children(hint.map(|s| {
             text(s.to_owned())
                 .font(ctx.t.caption)
-                .color(tone.map_or(ctx.t.text_muted, |tone| tone.ink(ctx.t)))
+                // The accent marks emphasis, not a verdict, and beside a number it reads as a bad one.
+                .color(match tone {
+                    Some(tone) if tone != Tone::Accent => tone.ink(ctx.t),
+                    _ => ctx.t.text_muted,
+                })
                 .wrap_anywhere()
         }));
     if !spark_values.is_empty() {
@@ -2206,6 +2210,7 @@ fn render_button(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let prompt_text = prop_nonempty(props, "prompt").map(str::to_owned);
+    let sends = prop_bool(props, "send").unwrap_or(false);
     let href_url = prop_nonempty(props, "href")
         .or_else(|| prop_nonempty(props, "url"))
         .filter(|u| markdown::is_allowed_external_url(u))
@@ -2271,6 +2276,11 @@ fn render_button(
         .get("onClick")
         .or_else(|| handlers.get("onPress"))
         .cloned();
+    // The label is the model's; what a press says in the user's name shouldn't be a surprise.
+    let help = prompt_text
+        .as_ref()
+        .filter(|_| sends)
+        .map(|prompt| format!("Sends: {}", prompt_preview(prompt)));
     if copy_text.is_some() || prompt_text.is_some() || href_url.is_some() || handler.is_some() {
         let block_key = ctx.block_key.to_owned();
         let on_copy = ctx.on_copy.clone();
@@ -2286,13 +2296,11 @@ fn render_button(
                 }
             }
             if let Some(prompt) = &prompt_text {
-                let key = s.composer_key();
-                s.dispatch(Action::Chat(ChatAction::SetComposerDraftText {
-                    key,
-                    text: prompt.clone(),
-                }));
-                s.composer_edit.focused = true;
-                tx.focus("composer-input", false);
+                if sends {
+                    send_prompt(s, tx, prompt);
+                } else {
+                    prefill_prompt(s, tx, prompt);
+                }
             }
             if let Some(url) = &href_url {
                 s.dispatch(Action::Shell(ShellAction::RequestExternalUrl(url.clone())));
@@ -2302,7 +2310,21 @@ fn render_button(
             }
         });
     }
-    btn.build(ctx.k)
+    let built = btn.build(ctx.k);
+    match help {
+        Some(help) => built.help(help),
+        None => built,
+    }
+}
+
+/// `prompt` on one line, cut to what a tooltip can hold.
+fn prompt_preview(prompt: &str) -> String {
+    let line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= 240 {
+        return line;
+    }
+    let cut: String = line.chars().take(239).collect();
+    format!("{}…", cut.trim_end())
 }
 
 fn render_checkbox(

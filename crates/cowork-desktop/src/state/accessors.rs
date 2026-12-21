@@ -367,6 +367,10 @@ impl AppState {
         if let NativeCommand::StartWorkspaceServer { workspace_id, .. } = &cmd {
             self.pending_workspace_server_starts
                 .insert(workspace_id.clone());
+            // Requests made while the server starts wait for its connection instead of failing.
+            self.send_ws(WsCommand::AwaitWorkspace {
+                workspace_id: workspace_id.clone(),
+            });
         }
         if let Some(ref tx) = self.services.native_tx {
             let _ = tx.send(cmd);

@@ -169,6 +169,9 @@ fn apply_ws_response_impl(
     } else if method == "turn/steer" {
         state.finish_composer_steer(request_id, &result);
     }
+    if state.settle_thread_change(request_id, result.as_ref().err()) {
+        return true;
+    }
     let payload = match result {
         Ok(v) => v,
         Err(err) => {
@@ -184,6 +187,10 @@ fn apply_ws_response_impl(
         return true;
     }
 
+    if settings_mutation_label(method).is_some() {
+        let key = settings_mutation_toast_key(method);
+        state.toasts.retain(|toast| toast.key != key);
+    }
     if method.starts_with("cowork/provider/") {
         let errors = &mut state
             .workspace_runtime_by_id
@@ -1117,6 +1124,57 @@ fn apply_ws_response_impl(
     true
 }
 
+/// What a settings request was doing, for "Couldn't …". `None` for reads, and for requests whose
+/// failure is shown where they were made (providers, backups, chats, documents).
+fn settings_mutation_label(method: &str) -> Option<&'static str> {
+    Some(match method {
+        "cowork/agentProfiles/upsert" => "save the subagent",
+        "cowork/agentProfiles/delete" => "delete the subagent",
+        "cowork/agentProfiles/copy" => "copy the subagent",
+        "cowork/agentProfiles/workspaceAvailability/set" => {
+            "change where the subagent is available"
+        }
+        "cowork/connectors/openai-native/setEnabled" => "change the connector",
+        "cowork/import/plugin" => "import the plugin",
+        "cowork/import/skill" => "import the skill",
+        "cowork/marketplaces/add" => "add the marketplace",
+        "cowork/marketplaces/remove" => "remove the marketplace",
+        "cowork/mcp/server/upsert" => "save the connector",
+        "cowork/mcp/server/delete" => "remove the connector",
+        "cowork/mcp/server/setEnabled" => "turn the connector on or off",
+        "cowork/mcp/server/validate" => "check the connector",
+        "cowork/mcp/server/auth/authorize"
+        | "cowork/mcp/server/auth/callback"
+        | "cowork/mcp/server/auth/setApiKey" => "sign in to the connector",
+        "cowork/memory/upsert" | "cowork/memory/advanced/upsert" => "save the memory",
+        "cowork/memory/delete" | "cowork/memory/advanced/delete" => "delete the memory",
+        "cowork/plugins/install" => "install the plugin",
+        "cowork/plugins/update" => "update the plugin",
+        "cowork/plugins/delete" => "remove the plugin",
+        "cowork/plugins/enable" => "turn on the plugin",
+        "cowork/plugins/disable" => "turn off the plugin",
+        "cowork/plugins/checkUpdate" => "check for plugin updates",
+        "cowork/runtime/libreoffice/check" => "check LibreOffice",
+        "cowork/session/config/set" => "change the reasoning effort",
+        "cowork/session/defaults/apply" => "apply the workspace settings",
+        "cowork/session/model/set" => "change the model",
+        "cowork/session/usageBudget/set" => "change the usage limit",
+        "cowork/skills/install" => "install the skill",
+        "cowork/skills/delete" | "cowork/skills/installation/delete" => "remove the skill",
+        "cowork/skills/enable" | "cowork/skills/installation/enable" => "turn on the skill",
+        "cowork/skills/disable" | "cowork/skills/installation/disable" => "turn off the skill",
+        "cowork/skills/installation/update" => "update the skill",
+        "cowork/skills/installation/checkUpdate" => "check for skill updates",
+        "cowork/skills/improvement/run" => "improve the skill",
+        "cowork/skills/improvement/restore" => "restore the skill",
+        _ => return None,
+    })
+}
+
+fn settings_mutation_toast_key(method: &str) -> String {
+    format!("settings-error:{method}")
+}
+
 fn assign_thread_to_created_section_impl(
     state: &mut AppState,
     workspace_id: &str,
@@ -1127,11 +1185,12 @@ fn assign_thread_to_created_section_impl(
             && thread.section_id.as_deref() == Some(pending.section_id.as_str())
     });
     if still_placed {
-        let _ = state.send_ws_request(
+        let params = json!({ "threadId": pending.thread_id, "sectionId": pending.section_id });
+        let _ = state.send_thread_change(
             workspace_id,
-            "thread/section/set",
-            json!({ "threadId": pending.thread_id, "sectionId": pending.section_id }),
-            false,
+            &pending.thread_id,
+            ThreadChange::Section,
+            params,
         );
     }
 }
@@ -1174,11 +1233,16 @@ fn apply_ws_error_impl(
         && let Some(pending) = state.pending_section_create_by_rpc_id.remove(&request_id)
     {
         state.roll_back_thread_section_create(pending);
+        state.push_error_toast("chat-section", "Couldn’t add the section", &err.message);
     }
     if method == "thread/project/set"
         && let Some(pending) = state.pending_project_move_by_rpc_id.remove(&request_id)
     {
         state.roll_back_thread_project_move(pending);
+        state.push_error_toast("chat-move", "Couldn’t move the chat", &err.message);
+    }
+    if method == "turn/interrupt" {
+        state.push_error_toast("stop-turn", "Couldn’t stop the response", &err.message);
     }
     if method.starts_with("cowork/backups/workspace/") {
         // An earlier read can fail after the user has turned backups off.
@@ -1423,12 +1487,15 @@ fn apply_ws_error_impl(
     {
         state.pending_advanced_memory_upsert_rpc = None;
     }
+    // The open editor shows its own error.
+    let mut shown_inline = false;
     if method == "cowork/agentProfiles/upsert"
         && state
             .pending_agent_profile_upsert_rpc
             .as_ref()
             .is_some_and(|(id, ws)| *id == request_id && ws == workspace_id)
     {
+        shown_inline = true;
         state.pending_agent_profile_upsert_rpc = None;
         state.settings_ui.subagent_saving = false;
         state.settings_ui.subagent_save_error = Some(err.message.clone());
@@ -1439,6 +1506,7 @@ fn apply_ws_error_impl(
             .as_ref()
             .is_some_and(|(id, ws)| *id == request_id && ws == workspace_id)
     {
+        shown_inline = true;
         state.pending_mcp_upsert_rpc = None;
         state.settings_ui.mcp_editor_saving = false;
         state.settings_ui.mcp_editor_error = Some(err.message.clone());
@@ -1526,6 +1594,13 @@ fn apply_ws_error_impl(
     if !state.workspaces.iter().any(|w| w.id == workspace_id) {
         return;
     }
+    if !shown_inline && let Some(action) = settings_mutation_label(method) {
+        state.push_error_toast(
+            &settings_mutation_toast_key(method),
+            &format!("Couldn’t {action}"),
+            &err.message,
+        );
+    }
     let rt = state
         .workspace_runtime_by_id
         .entry(workspace_id.to_string())
@@ -1552,8 +1627,6 @@ fn apply_ws_error_impl(
                     .insert(method.to_owned(), err.message.clone());
             }
         }
-    } else if method.starts_with("cowork/") && !method.starts_with("cowork/workspace/document/") {
-        state.settings_mutation_error = Some(err.message.clone());
     }
     rt.last_error = Some(err.message);
 }
@@ -1658,6 +1731,7 @@ fn apply_thread_list_response_impl(state: &mut AppState, workspace_id: &str, pay
     });
 
     let mut archived = Vec::new();
+    let mut restores_to_resend = Vec::new();
     for v in arr {
         let Some(id) = v.get("id").and_then(Value::as_str) else {
             continue;
@@ -1666,10 +1740,6 @@ fn apply_thread_list_response_impl(state: &mut AppState, workspace_id: &str, pay
             .pending_delete_threads_by_rpc_id
             .values()
             .any(|tid| tid == id)
-            || state
-                .pending_expired_archived_deletes
-                .iter()
-                .any(|(ws_id, tid)| ws_id == workspace_id && tid == id)
         {
             continue;
         }
@@ -1716,6 +1786,7 @@ fn apply_thread_list_response_impl(state: &mut AppState, workspace_id: &str, pay
             legacy_transcript_id: prev_legacy_ids.get(id).cloned(),
             pinned,
             archived: is_archived,
+            restore_unconfirmed: false,
             project_id: v
                 .get("projectId")
                 .and_then(Value::as_str)
@@ -1755,8 +1826,36 @@ fn apply_thread_list_response_impl(state: &mut AppState, workspace_id: &str, pay
                 .map(str::to_string),
             last_event_seq: v.get("lastEventSeq").and_then(Value::as_u64).unwrap_or(0),
         };
+        // A list read before a change made here has landed still shows the old value.
+        let changes: Vec<ThreadChange> = state.pending_thread_changes(id).collect();
+        let restoring = changes.contains(&ThreadChange::Archived(false));
         let existing = state.threads.iter_mut().find(|thread| thread.id == id);
+        if is_archived && (restoring || existing.as_ref().is_some_and(|t| t.restore_unconfirmed)) {
+            record.archived = false;
+            record.archived_at = None;
+            record.restore_unconfirmed = true;
+            if !restoring && !changes.contains(&ThreadChange::Archived(true)) {
+                restores_to_resend.push((id.to_string(), record.workspace_id.clone()));
+            }
+        }
         if let Some(old) = existing.as_deref() {
+            for change in changes {
+                match change {
+                    ThreadChange::Title => {
+                        record.title.clone_from(&old.title);
+                        record.title_source = old.title_source;
+                    }
+                    ThreadChange::Pinned => record.pinned = old.pinned,
+                    ThreadChange::Unread(unread) => record.unread = unread,
+                    ThreadChange::Section => record.section_id.clone_from(&old.section_id),
+                    ThreadChange::Archived(true) => {
+                        record.archived = true;
+                        record.archived_at = old.archived_at;
+                        record.restore_unconfirmed = false;
+                    }
+                    ThreadChange::Archived(false) | ThreadChange::Delete | ThreadChange::Fork => {}
+                }
+            }
             if moving_thread_ids.contains(id) {
                 record.project_id.clone_from(&old.project_id);
             }
@@ -1771,7 +1870,7 @@ fn apply_thread_list_response_impl(state: &mut AppState, workspace_id: &str, pay
             }
             record.updated_at = updated_at.max(old.updated_at);
         }
-        if is_archived {
+        if record.archived {
             archived.push(ArchivedThreadSummary {
                 id: id.to_string(),
                 workspace_id: record.workspace_id.clone(),
@@ -1835,7 +1934,16 @@ fn apply_thread_list_response_impl(state: &mut AppState, workspace_id: &str, pay
         }
     }
     state.bump_threads_rev();
-    state.enforce_archived_chat_retention(Some(workspace_id));
+    for (thread_id, execution_workspace_id) in restores_to_resend {
+        let params = json!({ "threadId": thread_id, "archived": false });
+        let _ = state.send_thread_change(
+            &execution_workspace_id,
+            &thread_id,
+            ThreadChange::Archived(false),
+            params,
+        );
+    }
+    state.enforce_archived_chat_retention(arr);
 
     if let Some(active_tid) = state.nav.current().active_thread_id.clone() {
         if let Some(active_thread) = state.threads.iter().find(|t| t.id == active_tid) {
@@ -1952,6 +2060,7 @@ fn apply_thread_start_response_impl(
             .unwrap_or(false),
         archived: false,
         archived_at: None,
+        restore_unconfirmed: false,
         project_id: thread_val
             .get("projectId")
             .and_then(Value::as_str)
@@ -2015,12 +2124,9 @@ fn apply_thread_start_response_impl(
                 thread_id: server_id.clone(),
                 config,
             };
-            if let Some(cfg_rpc_id) = state.send_ws_typed(
-                workspace_id,
-                "cowork/session/config/set",
-                &cfg_params,
-                false,
-            ) {
+            if let Some(cfg_rpc_id) =
+                state.send_ws_typed(workspace_id, "cowork/session/config/set", &cfg_params, true)
+            {
                 state
                     .pending_draft_config_by_rpc_id
                     .insert(cfg_rpc_id, server_id.clone());
@@ -2073,6 +2179,7 @@ fn apply_thread_fork_response_impl(state: &mut AppState, workspace_id: &str, pay
             .get("archived")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        restore_unconfirmed: false,
         project_id: thread_val
             .get("projectId")
             .and_then(Value::as_str)

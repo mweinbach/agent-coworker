@@ -104,9 +104,20 @@ fn take_os(
     iter: &mut std::iter::Peekable<std::vec::IntoIter<OsString>>,
     usage: &'static str,
 ) -> std::result::Result<OsString, ParseOutcome> {
-    inline
-        .or_else(|| iter.next())
-        .ok_or_else(|| ParseOutcome::Err(format!("a value is required for '{flag}'"), usage))
+    if let Some(value) = inline {
+        return Ok(value);
+    }
+    let value = iter
+        .next()
+        .ok_or_else(|| ParseOutcome::Err(format!("a value is required for '{flag}'"), usage))?;
+    // `--out --unsigned` is a forgotten value, not a file named `--unsigned`.
+    if value.len() > 1 && value.as_encoded_bytes().starts_with(b"-") {
+        return Err(ParseOutcome::Err(
+            format!("a value is required for '{flag}' but {value:?} was found"),
+            usage,
+        ));
+    }
+    Ok(value)
 }
 
 fn take_string(
@@ -496,4 +507,24 @@ fn pack(src: &Path, out: &Path, root_prefix: Option<&str>, level: i32) -> Result
         stats.uncompressed_bytes
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_flags_do_not_swallow_the_next_flag() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args.iter().map(OsString::from).collect());
+        for args in [
+            ["pack", "--src", "--out", "/tmp/out"],
+            ["verify", "--manifest", "/tmp/latest.json", "--public-key"],
+        ] {
+            assert!(matches!(parse(&args), Err(ParseOutcome::Err(..))));
+        }
+        assert!(matches!(
+            parse(&["pack", "--src", "/tmp/in", "--out=--odd"]).map(|cli| cli.command),
+            Ok(Command::Pack { out, .. }) if out == Path::new("--odd")
+        ));
+    }
 }

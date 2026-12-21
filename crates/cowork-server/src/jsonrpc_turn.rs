@@ -715,6 +715,14 @@ pub(crate) fn turn_start_retry_key(retry: Option<&TurnRetrySpec>) -> Option<Stri
     serde_json::to_string(&retry_ids).ok()
 }
 
+/// Whether a session write lost to a newer one by another process sharing `sessions.db`.
+fn is_revision_conflict(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<cowork_storage::StorageError>(),
+        Some(cowork_storage::StorageError::Conflict(_))
+    )
+}
+
 /// Releases a thread's `busy` reservation (taken atomically with the busy check in
 /// `turn/start`) unless the turn was committed to `active_turns`.
 struct TurnReservation {
@@ -2823,21 +2831,36 @@ impl ServerRuntimeState {
         // first event until the request has returned its answer or been dropped.
         let (receipt_written_tx, mut receipt_written_rx) = mpsc::channel::<()>(1);
         tokio::spawn(async move {
-            if let Some(accepted_payload) = accepted_journal_payload
-                && !runtime.is_session_deleted(&thread_id)
-            {
-                let _ = runtime
-                    .journal
-                    .enqueue(ThreadJournalEventInput {
+            let mut user_blocks = materialized.content_blocks;
+            for skill_block in mentions.injected_skill_blocks {
+                user_blocks.push(new_text_block(&skill_block));
+            }
+            if user_blocks.is_empty() {
+                user_blocks.push(new_text_block(&materialized.display_text));
+            }
+            let user_message = new_canonical_message(MessageRole::User, user_blocks);
+            runtime
+                .persist_accepted_turn_message(&live_for_task, &user_message)
+                .await;
+            if !runtime.is_session_deleted(&thread_id) {
+                let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let mut events = vec![ThreadJournalEventInput::turn_owner(
+                    &thread_id,
+                    &turn_id,
+                    ts.clone(),
+                )];
+                if let Some(payload) = accepted_journal_payload {
+                    events.push(ThreadJournalEventInput {
                         thread_id: thread_id.clone(),
-                        ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        ts,
                         event_type: USER_MESSAGE_ACCEPTED_EVENT.to_owned(),
                         turn_id: Some(turn_id.clone()),
                         item_id: None,
                         request_id: None,
-                        payload: accepted_payload,
-                    })
-                    .await;
+                        payload,
+                    });
+                }
+                let _ = runtime.journal.enqueue_batch(events).await;
             }
             let _ = receipt_written_tx.send(()).await;
             receipt_written_tx.closed().await;
@@ -2897,15 +2920,7 @@ impl ServerRuntimeState {
             }
             let mut history = stored_history.messages.clone();
             let turn_message_start_index = history.len();
-
-            let mut user_blocks = materialized.content_blocks;
-            for skill_block in mentions.injected_skill_blocks {
-                user_blocks.push(new_text_block(&skill_block));
-            }
-            if user_blocks.is_empty() {
-                user_blocks.push(new_text_block(&materialized.display_text));
-            }
-            history.push(new_canonical_message(MessageRole::User, user_blocks));
+            history.push(user_message);
 
             let live_for_todos = Arc::clone(&live_for_task);
             let runtime_for_todos = Arc::clone(&runtime);
@@ -3203,6 +3218,7 @@ impl ServerRuntimeState {
                         live.has_pending_approval = false;
                         live.has_pending_ask = false;
                         live.updated_at = now;
+                        live.pending_turn_message = None;
                         live.messages = serialized_msgs.clone();
                         live.message_count = live.messages.len();
                         live.last_message_preview = Some(preview);
@@ -3213,12 +3229,7 @@ impl ServerRuntimeState {
                     let persist_res = runtime
                         .persist_live_session_after_turn(&live_for_task, "turn/completed")
                         .await;
-                    let is_conflict = persist_res.as_ref().is_err_and(|e| {
-                        matches!(
-                            e.downcast_ref::<cowork_storage::StorageError>(),
-                            Some(cowork_storage::StorageError::Conflict(_))
-                        )
-                    });
+                    let is_conflict = persist_res.as_ref().is_err_and(is_revision_conflict);
                     let persist_error = persist_res
                         .err()
                         .map(|e| format!("Failed to save this turn: {e}"));
@@ -3550,6 +3561,8 @@ impl ServerRuntimeState {
                     }
                 }
                 Err(msg) => {
+                    // `run_turn` never ran, so the accepted request is still unannounced.
+                    runner.emit_opening_events(sink.as_ref());
                     sink.send_notification(
                         "error",
                         SessionErrorNotification::new(thread_id.clone(), &msg)
@@ -3599,18 +3612,19 @@ impl ServerRuntimeState {
                         live.has_pending_ask = false;
                         live.updated_at =
                             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                        // Keep the request in the model's history, so "try again" has it.
+                        let request = live.pending_turn_message.take();
+                        live.messages.extend(request);
+                        live.message_count = live.messages.len();
+                        live.last_message_preview =
+                            Some(effective_display_text.chars().take(180).collect());
                     }
                     sink_impl.clear_turn_journal_tx();
                     let _ = journal_writer.await;
                     let persist_res = runtime
                         .persist_live_session_after_turn(&live_for_task, "turn/completed")
                         .await;
-                    let is_conflict = persist_res.as_ref().is_err_and(|e| {
-                        matches!(
-                            e.downcast_ref::<cowork_storage::StorageError>(),
-                            Some(cowork_storage::StorageError::Conflict(_))
-                        )
-                    });
+                    let is_conflict = persist_res.as_ref().is_err_and(is_revision_conflict);
                     let persist_error = persist_res
                         .err()
                         .map(|e| format!("Failed to save this turn: {e}"));
@@ -3859,6 +3873,35 @@ impl ServerRuntimeState {
         result
     }
 
+    /// Saves the user message of a turn that was just accepted, ahead of the turn itself: the
+    /// transcript is otherwise only written when a turn ends, so a crash would leave the model
+    /// with no memory of the request. The turn's own persist replaces it (see
+    /// `LiveSession::pending_turn_message`).
+    async fn persist_accepted_turn_message(
+        &self,
+        live: &Arc<Mutex<LiveSession>>,
+        message: &CanonicalMessage,
+    ) {
+        const MAX_ATTEMPTS: usize = 3;
+        live.lock().pending_turn_message = serde_json::to_value(message).ok();
+        for attempt in 1..=MAX_ATTEMPTS {
+            match self
+                .persist_live_session_after_turn(live, "turn/accepted")
+                .await
+            {
+                Ok(()) => return,
+                // Another process saved the session during setup. The conflict reloaded its
+                // newer transcript, which this turn now continues from.
+                Err(error) if attempt < MAX_ATTEMPTS && is_revision_conflict(&error) => {}
+                Err(error) => {
+                    // The turn still runs, and reports its own failure to save if it has one.
+                    tracing::warn!(%error, "Could not save the accepted user message");
+                    return;
+                }
+            }
+        }
+    }
+
     /// Flag setup before checking `active_turns`: activation installs the runner before
     /// removing and reading this flag, so one phase always receives the interrupt.
     pub(crate) fn interrupt_turn_setup(&self, thread_id: &str) -> bool {
@@ -3873,6 +3916,30 @@ impl ServerRuntimeState {
         &self,
         params: &TurnInterruptParams,
     ) -> Result<Value, JsonRpcLiteError> {
+        // A Stop meant for a turn that has since ended must not touch the one that followed it. A
+        // turn still being set up has not told any client its id, so it never matches.
+        let requested_turn = params
+            .turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let Some(requested) = requested_turn {
+            let active_turn = self
+                .active_turns
+                .read()
+                .get(&params.thread_id)
+                .map(|ctrl| ctrl.turn_id.clone());
+            let superseded = match active_turn {
+                Some(active) => active != requested,
+                None => self
+                    .turn_setup_interrupts
+                    .read()
+                    .contains_key(&params.thread_id),
+            };
+            if superseded {
+                return Ok(json!({ "interrupted": false }));
+            }
+        }
         let mut interrupted_children = 0usize;
         // Only an explicit `includeSubagents: true` cancels child agents (legacy
         // `TurnExecutionManager.cancel` parity; omitted means the thread's own turn only).
@@ -3882,14 +3949,20 @@ impl ServerRuntimeState {
         if let Some(agent_ctrl) = agent_ctrl {
             interrupted_children = agent_ctrl.interrupt_running_children();
         }
-        let interrupted_in_setup = self.interrupt_turn_setup(&params.thread_id);
-        let active = self.active_turns.read().get(&params.thread_id).map(|ctrl| {
-            (
-                ctrl.cancel.clone(),
-                Arc::clone(&ctrl.steer),
-                Arc::clone(&ctrl.interactions),
-            )
-        });
+        let interrupted_in_setup =
+            requested_turn.is_none() && self.interrupt_turn_setup(&params.thread_id);
+        let active = self
+            .active_turns
+            .read()
+            .get(&params.thread_id)
+            .filter(|ctrl| requested_turn.is_none_or(|id| id == ctrl.turn_id))
+            .map(|ctrl| {
+                (
+                    ctrl.cancel.clone(),
+                    Arc::clone(&ctrl.steer),
+                    Arc::clone(&ctrl.interactions),
+                )
+            });
         if let Some((cancel, steer, interactions)) = active {
             cancel.interrupt("Turn interrupted by user");
             steer.interrupt_codex_if_bound();

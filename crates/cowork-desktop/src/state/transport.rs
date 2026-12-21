@@ -513,15 +513,12 @@ fn report_unrestored_legacy_attachments_impl(
         filenames.len(),
         filenames.join(", ")
     );
-    let toast_ts = state.wall_clock_secs();
-    state.toasts.retain(|t| t.key != "legacy-draft-attachments");
-    state.toasts.push(NotificationRecord {
+    state.push_toast(NotificationRecord {
         key: "legacy-draft-attachments".to_string(),
         title: "Some draft attachments were not restored".to_string(),
         description: Some(message),
         tone: NotificationTone::Warning,
-        created_at_secs: toast_ts,
-        link: None,
+        ..NotificationRecord::default()
     });
 }
 
@@ -531,17 +528,12 @@ fn report_composer_attachment_error_impl(state: &mut AppState, key: &str, messag
         .entry(key.to_string())
         .or_default()
         .submission_error = Some(message.clone());
-    let toast_ts = state.wall_clock_secs();
-    state
-        .toasts
-        .retain(|t| t.key != "composer-attachment-error");
-    state.toasts.push(NotificationRecord {
+    state.push_toast(NotificationRecord {
         key: "composer-attachment-error".to_string(),
         title: "Unable to attach file".to_string(),
         description: Some(message),
         tone: NotificationTone::Warning,
-        created_at_secs: toast_ts,
-        link: None,
+        ..NotificationRecord::default()
     });
 }
 
@@ -768,7 +760,6 @@ fn apply_store_event_tracked_impl(app_state: &mut AppState, event: StoreEvent) -
                     archived_at: t.archived_at.unwrap_or(t.updated_at),
                 })
                 .collect();
-            app_state.enforce_archived_chat_retention(None);
             app_state.collapsed_workspace_ids =
                 persisted.collapsed_workspace_ids.into_iter().collect();
             app_state.collapsed_sidebar_sections =
@@ -1619,6 +1610,21 @@ fn apply_store_event_tracked_impl(app_state: &mut AppState, event: StoreEvent) -
         }
         StoreEvent::QuickChatShortcutStatus { error } => {
             app_state.quick_chat_shortcut_error = error;
+        }
+        StoreEvent::StateSaveHealth { error } => {
+            const KEY: &str = "desktop-state-save";
+            match error {
+                Some(error) => app_state.push_toast(NotificationRecord {
+                    key: KEY.to_owned(),
+                    title: "Your changes aren’t being saved".to_owned(),
+                    description: Some(format!(
+                        "Settings and chat changes made now may be lost when Cowork quits. {error}"
+                    )),
+                    tone: NotificationTone::Warning,
+                    ..NotificationRecord::default()
+                }),
+                None => app_state.toasts.retain(|toast| toast.key != KEY),
+            }
         }
         StoreEvent::Toast {
             key,

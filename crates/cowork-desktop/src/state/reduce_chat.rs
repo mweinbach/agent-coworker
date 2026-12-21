@@ -20,6 +20,15 @@ impl AppState {
         resolve_landing_target_workspace_impl(self)
     }
 
+    fn supports_tool_retry_lineage(&self, workspace_id: &str) -> bool {
+        self.workspace_runtime_by_id
+            .get(workspace_id)
+            .and_then(|w| w.capabilities.as_ref())
+            .and_then(|c| c.get("toolRetryLineage"))
+            .and_then(Value::as_bool)
+            != Some(false)
+    }
+
     fn is_workspace_preflight_ready(&self, workspace_id: &str) -> bool {
         self.is_workspace_ws_connected(workspace_id)
             || self
@@ -327,8 +336,14 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
                 return;
             }
             if let Some(ws_id) = state.workspace_for_thread(&thread_id) {
+                // Naming the turn keeps a late Stop from ending the one that follows it.
+                let turn_id = state
+                    .thread_runtime_by_id
+                    .get(&thread_id)
+                    .and_then(|rt| rt.active_turn_id.clone());
                 let params = TurnInterruptParams {
                     thread_id,
+                    turn_id,
                     include_subagents: Some(include_subagents),
                 };
                 let _ = state.send_ws_typed(&ws_id, "turn/interrupt", &params, false);
@@ -400,7 +415,8 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
                 provider,
                 model,
             };
-            let _ = state.send_ws_typed(&workspace_id, "thread/start", &params, false);
+            state.ensure_workspace_server_started(&workspace_id);
+            let _ = state.send_ws_typed(&workspace_id, "thread/start", &params, true);
         }
         ChatAction::RenameThread { thread_id, title } => {
             let mut changed = false;
@@ -411,8 +427,8 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
                 state.bump_threads_rev();
             }
             if let Some(ws_id) = state.workspace_for_thread(&thread_id) {
-                let params = SessionTitleSetParams { thread_id, title };
-                let _ = state.send_ws_typed(&ws_id, "cowork/session/title/set", &params, false);
+                let params = json!({ "threadId": thread_id, "title": title });
+                let _ = state.send_thread_change(&ws_id, &thread_id, ThreadChange::Title, params);
             }
             if changed && !state.scene_mode {
                 state.persist_state();
@@ -426,8 +442,8 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
                 state.bump_threads_rev();
             }
             if let Some(ws_id) = state.workspace_for_thread(&thread_id) {
-                let params = ThreadPinnedSetParams { thread_id, pinned };
-                let _ = state.send_ws_typed(&ws_id, "thread/pinned/set", &params, false);
+                let params = json!({ "threadId": thread_id, "pinned": pinned });
+                let _ = state.send_thread_change(&ws_id, &thread_id, ThreadChange::Pinned, params);
             }
             if changed && !state.scene_mode {
                 state.persist_state();
@@ -446,11 +462,11 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
             }
             state.bump_threads_rev();
             if let Some(workspace_id) = state.workspace_for_thread(&thread_id) {
-                let _ = state.send_ws_request(
+                let _ = state.send_thread_change(
                     &workspace_id,
-                    "thread/unread/set",
+                    &thread_id,
+                    ThreadChange::Unread(unread),
                     json!({ "threadId": thread_id, "unread": unread }),
-                    false,
                 );
             }
             if !state.scene_mode {
@@ -479,11 +495,12 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
                     // The destination's chat list is fetched only after the server confirms
                     // the move: a list read before then omits the chat and would drop it,
                     // with its unsent draft, from the sidebar.
+                    state.ensure_workspace_server_started(&workspace_id);
                     let request_id = state.send_ws_request(
                         &workspace_id,
                         "thread/project/set",
                         json!({ "threadId": thread_id, "projectId": project_id }),
-                        false,
+                        true,
                     );
                     state.pending_project_move_by_rpc_id.insert(
                         request_id,
@@ -513,11 +530,11 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
             }
             state.bump_threads_rev();
             if let Some(workspace_id) = state.workspace_for_thread(&thread_id) {
-                let _ = state.send_ws_request(
+                let _ = state.send_thread_change(
                     &workspace_id,
-                    "thread/section/set",
+                    &thread_id,
+                    ThreadChange::Section,
                     json!({ "threadId": thread_id, "sectionId": section_id }),
-                    false,
                 );
             }
             if !state.scene_mode {
@@ -547,11 +564,11 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
                 }
                 state.bump_threads_rev();
                 if let Some(workspace_id) = state.workspace_for_thread(&thread_id) {
-                    let _ = state.send_ws_request(
+                    let _ = state.send_thread_change(
                         &workspace_id,
-                        "thread/section/set",
+                        &thread_id,
+                        ThreadChange::Section,
                         json!({ "threadId": thread_id, "sectionId": existing_id }),
-                        false,
                     );
                 }
                 if !state.scene_mode {
@@ -587,6 +604,7 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
                     // `thread/section/set` follows only after the server acknowledges the
                     // section: requests run concurrently there, and assigning a chat to a
                     // section that does not exist yet fails.
+                    state.ensure_workspace_server_started(&workspace_id);
                     let request_id = state.send_ws_request(
                         &workspace_id,
                         "thread/section/upsert",
@@ -597,7 +615,7 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
                             "name": name,
                             "position": position,
                         }),
-                        false,
+                        true,
                     );
                     state.pending_section_create_by_rpc_id.insert(
                         request_id,
@@ -629,6 +647,7 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
             if let Some(t) = state.threads.iter_mut().find(|t| t.id == thread_id) {
                 t.archived = true;
                 t.archived_at = Some(now);
+                t.restore_unconfirmed = false;
                 changed = !t.draft;
                 if !t.draft {
                     archived_entry = Some(ArchivedThreadSummary {
@@ -642,35 +661,51 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
                 state.bump_threads_rev();
             }
             if let Some(entry) = archived_entry {
+                state.push_toast(NotificationRecord {
+                    key: format!("chat-change:{}", entry.id),
+                    title: format!("Archived “{}”", entry.title.trim()),
+                    undo_archive_thread_id: Some(entry.id.clone()),
+                    ..NotificationRecord::default()
+                });
                 state.archived_threads.retain(|t| t.id != entry.id);
                 state.archived_threads.insert(0, entry);
             }
             if let Some(ws_id) = state.workspace_for_thread(&thread_id) {
-                let params = ThreadArchivedSetParams {
-                    thread_id,
-                    archived: true,
-                };
-                let _ = state.send_ws_typed(&ws_id, "thread/archived/set", &params, false);
+                let params = json!({ "threadId": thread_id, "archived": true });
+                let _ = state.send_thread_change(
+                    &ws_id,
+                    &thread_id,
+                    ThreadChange::Archived(true),
+                    params,
+                );
             }
             if changed && !state.scene_mode {
                 state.persist_state();
             }
         }
         ChatAction::RestoreThread(thread_id) => {
+            // Read before the archive entry goes: it can be the only record of the workspace.
+            let workspace_id = state.workspace_for_thread(&thread_id);
             let mut changed = false;
             if let Some(t) = state.threads.iter_mut().find(|t| t.id == thread_id) {
                 t.archived = false;
                 t.archived_at = None;
+                t.restore_unconfirmed = !t.draft;
                 changed = !t.draft;
                 state.bump_threads_rev();
             }
             state.archived_threads.retain(|t| t.id != thread_id);
-            if let Some(ws_id) = state.workspace_for_thread(&thread_id) {
-                let params = ThreadArchivedSetParams {
-                    thread_id,
-                    archived: false,
-                };
-                let _ = state.send_ws_typed(&ws_id, "thread/archived/set", &params, false);
+            state
+                .toasts
+                .retain(|toast| toast.undo_archive_thread_id.as_ref() != Some(&thread_id));
+            if let Some(ws_id) = workspace_id {
+                let params = json!({ "threadId": thread_id, "archived": false });
+                let _ = state.send_thread_change(
+                    &ws_id,
+                    &thread_id,
+                    ThreadChange::Archived(false),
+                    params,
+                );
             }
             if changed && !state.scene_mode {
                 state.persist_state();
@@ -688,13 +723,9 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
                 } else {
                     let cwd = state.workspace_path(&ws_id);
                     // The user asked for this delete: it is unconditional.
-                    let params = SessionDeleteParams {
-                        cwd,
-                        target_session_id: thread_id.clone(),
-                        if_archived_at: None,
-                    };
+                    let params = json!({ "cwd": cwd, "targetSessionId": thread_id });
                     if let Some(req_id) =
-                        state.send_ws_typed(&ws_id, "cowork/session/delete", &params, false)
+                        state.send_thread_change(&ws_id, &thread_id, ThreadChange::Delete, params)
                     {
                         state
                             .pending_delete_threads_by_rpc_id
@@ -705,15 +736,8 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
         }
         ChatAction::ForkThread { thread_id, .. } => {
             if let Some(ws_id) = state.workspace_for_thread(&thread_id) {
-                let params = ThreadForkParams {
-                    thread_id,
-                    environment: None,
-                    title: None,
-                    prompt: None,
-                    model: None,
-                    thinking: None,
-                };
-                let _ = state.send_ws_typed(&ws_id, "thread/fork", &params, false);
+                let params = json!({ "threadId": thread_id });
+                let _ = state.send_thread_change(&ws_id, &thread_id, ThreadChange::Fork, params);
             }
         }
         ChatAction::SetThreadModel {
@@ -746,8 +770,9 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
                     provider: Some(provider.clone()),
                     model: model.clone(),
                 };
+                state.ensure_workspace_server_started(&ws_id);
                 if let Some(rpc_id) =
-                    state.send_ws_typed(&ws_id, "cowork/session/model/set", &params, false)
+                    state.send_ws_typed(&ws_id, "cowork/session/model/set", &params, true)
                     && let Some((previous_provider, previous_model, previous_reasoning_effort)) =
                         previous
                 {
@@ -790,8 +815,9 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
                     thread_id: thread_id.clone(),
                     config,
                 };
+                state.ensure_workspace_server_started(&ws_id);
                 if let Some(rpc_id) =
-                    state.send_ws_typed(&ws_id, "cowork/session/config/set", &params, false)
+                    state.send_ws_typed(&ws_id, "cowork/session/config/set", &params, true)
                 {
                     state.pending_reasoning_effort_config_by_rpc_id.insert(
                         rpc_id,
@@ -960,111 +986,48 @@ fn reduce_chat_impl(state: &mut AppState, action: ChatAction) {
             {
                 return;
             }
-            if let Some(pending) = state.shift_pending_thread_message(&thread_id) {
-                if let Some(ws_id) = state.workspace_for_thread(&thread_id) {
-                    let input = build_turn_input(&pending.text, &pending.attachments);
-                    let references = (!pending.references.is_empty()).then(|| {
-                        pending
-                            .references
-                            .iter()
-                            .filter_map(|r| serde_json::to_value(r).ok())
-                            .collect()
+            let Some(ws_id) = state.workspace_for_thread(&thread_id) else {
+                return;
+            };
+            state.ensure_workspace_server_started(&ws_id);
+            if state
+                .pending_thread_messages
+                .get(&thread_id)
+                .is_some_and(|queue| !queue.is_empty())
+            {
+                state.flush_next_pending_message(&ws_id, &thread_id);
+                return;
+            }
+            let message = state.thread_runtime_by_id.get(&thread_id).and_then(|rt| {
+                if state.supports_tool_retry_lineage(&ws_id)
+                    && !failed_tool_ids_to_retry(rt).is_empty()
+                {
+                    return Some(PendingThreadMessage {
+                        text: HIDDEN_RETRY_TURN_PROMPT.to_string(),
+                        ..PendingThreadMessage::default()
                     });
-                    let params = TurnStartParams {
-                        thread_id,
-                        client_message_id: pending.client_message_id,
-                        input,
-                        references,
-                        retry: None,
-                        tools: None,
-                    };
-                    let _ = state.send_ws_typed(&ws_id, "turn/start", &params, false);
                 }
-            } else if let Some(ws_id) = state.workspace_for_thread(&thread_id) {
-                let supports_retry_lineage = state
-                    .workspace_runtime_by_id
-                    .get(&ws_id)
-                    .and_then(|w| w.capabilities.as_ref())
-                    .and_then(|c| c.get("toolRetryLineage"))
-                    .and_then(Value::as_bool)
-                    != Some(false);
-                let retry_plan = state.thread_runtime_by_id.get(&thread_id).and_then(|rt| {
-                    let last_user_idx = rt.feed.iter().rposition(|item| {
-                        matches!(
-                            item,
-                            FeedItem::Message {
-                                role: FeedMessageRole::User,
-                                content,
-                                ..
-                            } if content.trim() != HIDDEN_RETRY_TURN_PROMPT
-                        )
-                    });
-                    let tail_start = last_user_idx.map(|i| i + 1).unwrap_or(0);
-                    let tail = &rt.feed[tail_start..];
-                    let tail_tool_ids: std::collections::HashSet<&str> = tail
-                        .iter()
-                        .filter_map(|item| match item {
-                            FeedItem::Tool { id, .. } => Some(id.as_str()),
-                            _ => None,
-                        })
-                        .collect();
-                    let failed_tool_ids: Vec<String> = tail
-                        .iter()
-                        .filter_map(|item| match item {
-                            FeedItem::Tool {
-                                id,
-                                status: ToolRunStatus::Failed,
-                                ..
-                            } if !cowork_protocol::code_mode::code_mode_parent_item_id(id)
-                                .is_some_and(|parent| tail_tool_ids.contains(parent)) =>
-                            {
-                                Some(id.clone())
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    if supports_retry_lineage && !failed_tool_ids.is_empty() {
-                        return Some((
-                            TurnInput::Text(HIDDEN_RETRY_TURN_PROMPT.to_string()),
-                            None,
-                            Some(TurnRetrySpec {
-                                tool_item_ids: failed_tool_ids,
-                            }),
-                        ));
+                let FeedItem::Message {
+                    content,
+                    attachments,
+                    references,
+                    ..
+                } = &rt.feed[last_user_message_index(rt)?]
+                else {
+                    return None;
+                };
+                (!content.trim().is_empty() || !attachments.is_empty()).then(|| {
+                    PendingThreadMessage {
+                        text: content.clone(),
+                        attachments: attachments.clone(),
+                        references: references.clone(),
+                        ..PendingThreadMessage::default()
                     }
-                    let user_idx = last_user_idx?;
-                    if let FeedItem::Message {
-                        content,
-                        attachments,
-                        references,
-                        ..
-                    } = &rt.feed[user_idx]
-                    {
-                        if content.trim().is_empty() && attachments.is_empty() {
-                            return None;
-                        }
-                        let refs = (!references.is_empty()).then(|| {
-                            references
-                                .iter()
-                                .filter_map(|r| serde_json::to_value(r).ok())
-                                .collect()
-                        });
-                        return Some((build_turn_input(content, attachments), refs, None));
-                    }
-                    None
-                });
-                if let Some((input, references, retry)) = retry_plan {
-                    let cid = format!("retry-{}", uuid::Uuid::new_v4());
-                    let params = TurnStartParams {
-                        thread_id,
-                        client_message_id: Some(cid),
-                        input,
-                        references,
-                        retry,
-                        tools: None,
-                    };
-                    let _ = state.send_ws_typed(&ws_id, "turn/start", &params, false);
-                }
+                })
+            });
+            if let Some(mut message) = message {
+                message.client_message_id = Some(format!("retry-{}", uuid::Uuid::new_v4()));
+                state.send_composer_turn(&ws_id, &thread_id, message);
             }
         }
         ChatAction::StartLmStudioAndRetry {
@@ -1406,15 +1369,12 @@ fn submit_chat_message_impl(
                     let message = "No configured provider or model is available. Connect a provider in Settings before sending.".to_string();
                     let draft = state.composer_drafts.entry(draft_key.clone()).or_default();
                     draft.submission_error = Some(message.clone());
-                    let toast_ts = state.wall_clock_secs();
-                    state.toasts.retain(|t| t.key != "no-configured-model");
-                    state.toasts.push(NotificationRecord {
+                    state.push_toast(NotificationRecord {
                         key: "no-configured-model".to_string(),
                         title: "Select or connect a model".to_string(),
                         description: Some(message),
                         tone: NotificationTone::Warning,
-                        created_at_secs: toast_ts,
-                        link: None,
+                        ..NotificationRecord::default()
                     });
                     return;
                 }
@@ -1492,6 +1452,46 @@ fn submit_chat_message_impl(
             state.start_draft_thread_creation(&ws_id, &draft_thread_id);
         }
     }
+}
+
+/// The newest message the user wrote, skipping the prompts Retry sent on their behalf.
+fn last_user_message_index(rt: &ThreadRuntime) -> Option<usize> {
+    rt.feed.iter().rposition(|item| {
+        matches!(
+            item,
+            FeedItem::Message {
+                role: FeedMessageRole::User,
+                content,
+                ..
+            } if content.trim() != HIDDEN_RETRY_TURN_PROMPT
+        )
+    })
+}
+
+/// The failed tool calls of the last turn, without the ones a listed parent call ran.
+fn failed_tool_ids_to_retry(rt: &ThreadRuntime) -> Vec<String> {
+    let tail = &rt.feed[last_user_message_index(rt).map_or(0, |index| index + 1)..];
+    let tool_ids: HashSet<&str> = tail
+        .iter()
+        .filter_map(|item| match item {
+            FeedItem::Tool { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    tail.iter()
+        .filter_map(|item| match item {
+            FeedItem::Tool {
+                id,
+                status: ToolRunStatus::Failed,
+                ..
+            } if !cowork_protocol::code_mode::code_mode_parent_item_id(id)
+                .is_some_and(|parent| tool_ids.contains(parent)) =>
+            {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn resolve_landing_target_workspace_impl(state: &AppState) -> Option<&WorkspaceRecord> {
@@ -1879,7 +1879,10 @@ fn start_draft_thread_creation_impl(state: &mut AppState, workspace_id: &str, dr
     let first_msg = queued.first().cloned();
     let timestamp_ms = state.wall_clock_ms();
 
-    if let Some(rpc_id) = state.send_ws_typed(workspace_id, "thread/start", &params, false) {
+    // The server answers a repeated `clientThreadId` with the same chat, so this can wait for
+    // the workspace to start or reconnect.
+    state.ensure_workspace_server_started(workspace_id);
+    if let Some(rpc_id) = state.send_ws_typed(workspace_id, "thread/start", &params, true) {
         state
             .pending_draft_threads_by_rpc_id
             .insert(rpc_id, draft_id.to_string());
@@ -1965,6 +1968,7 @@ fn send_composer_turn_keeping_impl(
     } else {
         None
     };
+    state.ensure_workspace_server_started(workspace_id);
     // The server may execute adjacent requests concurrently. Keep the optimistic
     // message on screen, but do not start a turn with the previous model or effort.
     let request_id = if let Some(id) = state.pending_turn_setting_change(thread_id) {
@@ -1976,8 +1980,17 @@ fn send_composer_turn_keeping_impl(
             arguments: Some(command_args),
             client_message_id: Some(client_id.clone()),
         };
-        state.send_ws_typed(workspace_id, "command/execute", &params, false)
+        state.send_ws_typed(workspace_id, "command/execute", &params, true)
     } else {
+        // Retry's hidden prompt only makes sense with the tool calls it asks to run again.
+        let retry = state
+            .thread_runtime_by_id
+            .get(thread_id)
+            .filter(|_| pending.text == HIDDEN_RETRY_TURN_PROMPT)
+            .map(|rt| TurnRetrySpec {
+                tool_item_ids: failed_tool_ids_to_retry(rt),
+            })
+            .filter(|spec| !spec.tool_item_ids.is_empty());
         let input = build_turn_input(&pending.text, &pending.attachments);
         let references = (!pending.references.is_empty()).then(|| {
             pending
@@ -1991,10 +2004,12 @@ fn send_composer_turn_keeping_impl(
             client_message_id: pending.client_message_id.clone(),
             input,
             references,
-            retry: None,
+            retry,
             tools: None,
         };
-        state.send_ws_typed(workspace_id, "turn/start", &params, false)
+        // A repeated `clientMessageId` is answered without starting a second turn, so the
+        // send can wait for the workspace to start or reconnect.
+        state.send_ws_typed(workspace_id, "turn/start", &params, true)
     };
     let Some(request_id) = request_id else {
         return;

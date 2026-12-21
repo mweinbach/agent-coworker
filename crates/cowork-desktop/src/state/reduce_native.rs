@@ -258,6 +258,10 @@ fn reduce_native_impl(state: &mut AppState, action: NativeAction) {
             state.pending_delete_threads_by_rpc_id.retain(|id, tid| {
                 !removed_rpc_ids.contains(id) && !removed_thread_set.contains(tid.as_str())
             });
+            state.pending_thread_change_by_rpc_id.retain(|id, pending| {
+                !removed_rpc_ids.contains(id)
+                    && !removed_thread_set.contains(pending.thread_id.as_str())
+            });
             state.pending_draft_threads_by_rpc_id.retain(|id, tid| {
                 !removed_rpc_ids.contains(id) && !removed_thread_set.contains(tid.as_str())
             });

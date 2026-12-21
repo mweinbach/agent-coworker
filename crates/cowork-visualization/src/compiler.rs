@@ -12,7 +12,10 @@ use std::path::Path;
 
 use cowork_protocol::genui::{CompiledUiProgram, MAX_GENUI_SOURCE_BYTES};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::Statement;
+use oxc_ast::{
+    AstKind,
+    ast::{ImportDeclaration, ImportDeclarationSpecifier, Statement},
+};
 use oxc_codegen::Codegen;
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
@@ -114,6 +117,10 @@ pub fn repair_streaming_source(src: &str) -> Vec<String> {
 
     let mut in_template_text = false;
     let mut template_start_stack: Vec<usize> = Vec::new();
+
+    // Where the unfinished start tag could be cut short and still show the rows it has so far:
+    // the offset, and what closes the tag from there.
+    let mut partial_tag: Option<(usize, &'static str)> = None;
 
     let push_safe = |ends: &mut Vec<(usize, Vec<Context>)>, pos: usize, st: &[Context]| {
         if ends.last().is_none_or(|(p, _)| *p != pos) {
@@ -229,6 +236,11 @@ pub fn repair_streaming_source(src: &str) -> Vec<String> {
                     i += 1;
                 }
                 b'{' => {
+                    if tag_open_stack.is_empty()
+                        && partial_tag.is_some_and(|(pos, _)| pos < open_lt)
+                    {
+                        partial_tag = None;
+                    }
                     tag_open_stack.push((open_lt, std::mem::take(&mut current_tag_name)));
                     active_tag_open = None;
                     stack.push(Context::JsxExpr { open_brace: i });
@@ -296,6 +308,10 @@ pub fn repair_streaming_source(src: &str) -> Vec<String> {
                     active_block_comment = Some(i);
                     i += 2;
                 }
+                b'/' if let Some(end) = regex_literal_end(src, i, prev) => {
+                    prev = TokenKind::ExprEnd;
+                    i = end;
+                }
                 b'"' | b'\'' => {
                     active_string = Some((b, i));
                     i += 1;
@@ -331,6 +347,9 @@ pub fn repair_streaming_source(src: &str) -> Vec<String> {
                 b'}' => {
                     match stack.pop() {
                         Some(Context::JsxExpr { .. }) => {
+                            if tag_open_stack.len() == 1 && partial_tag.is_some() {
+                                partial_tag = Some((i + 1, " />"));
+                            }
                             if let Some((open_lt, saved_name)) = tag_open_stack.pop() {
                                 active_tag_open = Some(open_lt);
                                 current_tag_name = saved_name;
@@ -344,6 +363,9 @@ pub fn repair_streaming_source(src: &str) -> Vec<String> {
                         }
                         Some(Context::JsBrace) => {
                             prev = TokenKind::ExprEnd;
+                            if in_growing_list(src, &stack, &tag_open_stack) {
+                                partial_tag = Some((i + 1, "]} />"));
+                            }
                             if is_stmt_boundary(&stack) {
                                 push_safe(&mut last_safe_ends, i + 1, &stack);
                             }
@@ -367,7 +389,17 @@ pub fn repair_streaming_source(src: &str) -> Vec<String> {
                     if matches!(stack.last(), Some(Context::JsBracket)) {
                         stack.pop();
                         prev = TokenKind::ExprEnd;
+                        if in_growing_list(src, &stack, &tag_open_stack) {
+                            partial_tag = Some((i + 1, "]} />"));
+                        }
                     }
+                    i += 1;
+                }
+                b',' => {
+                    if prev == TokenKind::ExprEnd && in_growing_list(src, &stack, &tag_open_stack) {
+                        partial_tag = Some((i, "]} />"));
+                    }
+                    prev = TokenKind::ExprOp;
                     i += 1;
                 }
                 b';' => {
@@ -393,8 +425,8 @@ pub fn repair_streaming_source(src: &str) -> Vec<String> {
                     prev = TokenKind::ExprOp;
                     i += 2;
                 }
-                b'=' | b',' | b':' | b'?' | b'!' | b'&' | b'|' | b'+' | b'-' | b'*' | b'/'
-                | b'%' | b'^' | b'~' | b'<' | b'>' => {
+                b'=' | b':' | b'?' | b'!' | b'&' | b'|' | b'+' | b'-' | b'*' | b'/' | b'%'
+                | b'^' | b'~' | b'<' | b'>' => {
                     prev = TokenKind::ExprOp;
                     i += 1;
                 }
@@ -505,6 +537,29 @@ pub fn repair_streaming_source(src: &str) -> Vec<String> {
         skip_primary = true;
     }
 
+    // A long list or code sample inside an unfinished tag is worth showing as it arrives.
+    if let Some(open_lt) = tag_open_stack
+        .first()
+        .map(|(pos, _)| *pos)
+        .or(active_tag_open)
+    {
+        if in_template_text
+            && template_start_stack.len() == 1
+            && in_growing_code(src, &stack, &tag_open_stack)
+        {
+            let text = src.trim_end_matches(['\\', '$']);
+            if text.len() > template_start_stack[0] {
+                partial_tag = Some((text.len(), "`} />"));
+            }
+        }
+        if let Some((pos, closer)) = partial_tag.filter(|(pos, _)| *pos > open_lt) {
+            let mut s = src[..pos].to_owned();
+            s.push_str(closer);
+            append_closers(&mut s, &close_stack);
+            push_unique(s);
+        }
+    }
+
     if !skip_primary {
         if cut == len && needs_newline {
             let mut s = src.to_owned();
@@ -548,6 +603,63 @@ pub fn repair_streaming_source(src: &str) -> Vec<String> {
     out
 }
 
+/// The tag and attribute name whose `{expression}` value is being written directly at the top of
+/// `stack`, given that `depth` more delimiters are open inside that value.
+fn open_attribute<'a>(
+    src: &'a str,
+    stack: &[Context],
+    tags: &'a [(usize, String)],
+    depth: usize,
+) -> Option<(&'a str, &'a str, usize)> {
+    let [(open_lt, tag)] = tags else {
+        return None;
+    };
+    let Context::JsxExpr { open_brace } = stack.get(stack.len().checked_sub(depth + 1)?)? else {
+        return None;
+    };
+    if open_brace <= open_lt {
+        return None;
+    }
+    let before = src[*open_lt..*open_brace].trim_end().strip_suffix('=')?;
+    let start = before
+        .rfind(|c: char| !c.is_ascii_alphanumeric())
+        .map_or(0, |at| at + 1);
+    Some((tag, &before[start..], *open_lt))
+}
+
+/// Whether the scanner sits directly inside the list of a component that reads well with only
+/// its first entries, so the rows received so far can be shown.
+fn in_growing_list(src: &str, stack: &[Context], tags: &[(usize, String)]) -> bool {
+    if !matches!(stack.last(), Some(Context::JsBracket)) {
+        return false;
+    }
+    let Some((tag, attr, open_lt)) = open_attribute(src, stack, tags, 1) else {
+        return false;
+    };
+    match tag {
+        // Rows written as plain lists mean nothing until the columns are known.
+        "Table" | "DataTable" => {
+            matches!(attr, "rows" | "data")
+                && (src[open_lt..].contains("columns=")
+                    || src[open_lt..]
+                        .split_once(&format!("{attr}={{["))
+                        .is_some_and(|(_, rows)| rows.trim_start().starts_with('{')))
+        }
+        "Timeline" | "Steps" | "Tree" | "FileTree" | "TreeView" | "Accordion" => {
+            matches!(attr, "items" | "steps" | "events" | "nodes")
+        }
+        _ => false,
+    }
+}
+
+/// Whether the scanner sits in a template string that is the whole text of a code or prose block.
+fn in_growing_code(src: &str, stack: &[Context], tags: &[(usize, String)]) -> bool {
+    open_attribute(src, stack, tags, 0).is_some_and(|(tag, attr, _)| {
+        matches!(tag, "CodeBlock" | "Code" | "Pre" | "Terminal" | "Markdown")
+            && matches!(attr, "code" | "source" | "value" | "content" | "text")
+    })
+}
+
 fn is_stmt_boundary(stack: &[Context]) -> bool {
     stack.is_empty() || stack.iter().all(|c| matches!(c, Context::JsBrace))
 }
@@ -581,11 +693,15 @@ fn is_known_lowercase_tag(name: &str) -> bool {
         "a" | "article"
             | "aside"
             | "b"
+            | "blockquote"
             | "button"
             | "code"
             | "details"
             | "div"
+            | "dl"
             | "em"
+            | "fieldset"
+            | "figure"
             | "footer"
             | "form"
             | "h1"
@@ -605,12 +721,16 @@ fn is_known_lowercase_tag(name: &str) -> bool {
             | "nav"
             | "ol"
             | "p"
+            | "pre"
             | "progress"
             | "section"
+            | "select"
             | "small"
             | "span"
             | "strong"
             | "svg"
+            | "table"
+            | "textarea"
             | "ul"
     )
 }
@@ -805,12 +925,26 @@ fn insert_jsx_semicolons(src: &str) -> String {
             Mode::Js => match b {
                 b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
                     let end = src[i..].find('\n').map_or(len, |d| i + d);
+                    // The separator has to go before the comment: after it, on the same line, it
+                    // would be part of the comment.
+                    if prev == TokenKind::ExprEnd
+                        && is_stmt_boundary(&stack)
+                        && next_line_starts_jsx(src, end)
+                    {
+                        out.push(';');
+                        prev = TokenKind::Start;
+                    }
                     out.push_str(&src[i..end]);
                     i = end;
                 }
                 b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
                     let end = src[i + 2..].find("*/").map_or(len, |d| i + 2 + d + 2);
                     out.push_str(&src[i..end]);
+                    i = end;
+                }
+                b'/' if let Some(end) = regex_literal_end(src, i, prev) => {
+                    out.push_str(&src[i..end]);
+                    prev = TokenKind::ExprEnd;
                     i = end;
                 }
                 b'"' | b'\'' => {
@@ -979,12 +1113,144 @@ fn insert_jsx_semicolons(src: &str) -> String {
     out
 }
 
+/// Whether the next token from `pos`, past whitespace and comments, opens a JSX element.
 fn next_line_starts_jsx(src: &str, mut pos: usize) -> bool {
     let bytes = src.as_bytes();
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let rest = &bytes[pos..];
+        if rest.starts_with(b"//") {
+            pos += rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+        } else if rest.starts_with(b"/*") {
+            pos += rest[2..]
+                .windows(2)
+                .position(|pair| pair == b"*/")
+                .map_or(rest.len(), |end| end + 4);
+        } else {
+            break;
+        }
     }
     pos < bytes.len() && bytes[pos] == b'<' && can_start_jsx(TokenKind::Newline, src, pos)
+}
+
+/// Returns the offset just past the regular expression literal (flags included) that opens at
+/// `pos`, or `None` when that slash is a division sign. Without this, a quote inside a pattern
+/// such as `/'/g` reads as the start of a string that swallows the rest of the block.
+fn regex_literal_end(src: &str, pos: usize, prev: TokenKind) -> Option<usize> {
+    if prev == TokenKind::ExprEnd {
+        return None;
+    }
+    let bytes = src.as_bytes();
+    let mut in_class = false;
+    let mut i = pos + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' | b'\r' => return None,
+            b'\\' => i += 1,
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'/' if !in_class => {
+                i += 1;
+                while i < bytes.len() && is_ident_continue(bytes[i]) {
+                    i += 1;
+                }
+                return Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `pattern` repeats a group that itself repeats something and has no fixed character
+/// to separate the rounds, such as `(a+)+` or `(\w+\s*)*`. The engine backtracks through every
+/// split of the input and can't be interrupted while it does, so the time limit doesn't apply.
+fn regex_may_backtrack_forever(pattern: &str) -> bool {
+    #[derive(Default)]
+    struct Group {
+        repeats: bool,
+        has_literal: bool,
+    }
+    let bytes = pattern.as_bytes();
+    let unbounded_at = |i: usize| match bytes.get(i) {
+        Some(b'*' | b'+') => true,
+        Some(b'{') => {
+            let body = &bytes[i + 1..];
+            body.iter()
+                .position(|&b| b == b'}')
+                .is_some_and(|end| end > 1 && body[end - 1] == b',')
+        }
+        _ => false,
+    };
+    let mut stack = vec![Group::default()];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut literal = false;
+        match bytes[i] {
+            b'(' => {
+                stack.push(Group::default());
+                i += 1;
+                // Skip `?:`, `?=`, `?<name>` and the like: they aren't part of what's matched.
+                if bytes.get(i) == Some(&b'?') {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'<') && !matches!(bytes.get(i + 1), Some(b'=' | b'!'))
+                    {
+                        while i < bytes.len() && bytes[i] != b'>' {
+                            i += 1;
+                        }
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b')' => {
+                let group = if stack.len() > 1 {
+                    stack.pop().unwrap_or_default()
+                } else {
+                    Group::default()
+                };
+                let repeated = unbounded_at(i + 1);
+                if repeated && group.repeats && !group.has_literal {
+                    return true;
+                }
+                if let Some(parent) = stack.last_mut() {
+                    parent.repeats |= repeated || group.repeats;
+                    parent.has_literal |=
+                        group.has_literal && !matches!(bytes.get(i + 1), Some(b'*' | b'?' | b'{'));
+                }
+                i += 1;
+                continue;
+            }
+            b'[' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b']' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'\\' => {
+                i += 1;
+                literal = bytes.get(i).is_some_and(u8::is_ascii_punctuation);
+            }
+            // A counted repeat: its digits aren't part of what's matched.
+            b'{' => {
+                while i < bytes.len() && bytes[i] != b'}' {
+                    i += 1;
+                }
+            }
+            b'*' | b'+' | b'?' | b'}' | b'|' | b'^' | b'$' | b'.' => {}
+            _ => literal = true,
+        }
+        i += 1;
+        if let Some(group) = stack.last_mut() {
+            group.repeats |= unbounded_at(i);
+            group.has_literal |=
+                literal && !matches!(bytes.get(i), Some(b'*' | b'+' | b'?' | b'{'));
+        }
+    }
+    false
 }
 
 fn maybe_insert_after_top_level_jsx(rest: &str, out: &mut String) {
@@ -1039,9 +1305,17 @@ fn compile_candidate(raw: &str) -> Result<String, String> {
         return Err(format!("UI syntax error: {joined}"));
     }
 
-    if !parsed.module_record.requested_modules.is_empty()
-        || !parsed.module_record.dynamic_imports.is_empty()
+    if let Some(name) = parsed
+        .module_record
+        .requested_modules
+        .keys()
+        .find(|name| !is_react_module(name.as_str()))
     {
+        return Err(format!(
+            "UI blocks may not use imports (`{name}`): every component and hook is already in scope"
+        ));
+    }
+    if !parsed.module_record.dynamic_imports.is_empty() {
         return Err("UI blocks may not use imports".into());
     }
 
@@ -1053,6 +1327,11 @@ fn compile_candidate(raw: &str) -> Result<String, String> {
     for stmt in &parsed.program.body {
         check_disallowed_stmt(stmt)?;
         match stmt {
+            Statement::ImportDeclaration(decl) => edits.push((
+                decl.span.start as usize,
+                decl.span.end as usize,
+                react_import_bindings(decl),
+            )),
             Statement::ExportDefaultDeclaration(decl) => {
                 if has_default_export {
                     return Err("UI block may only have one default export".into());
@@ -1136,11 +1415,45 @@ fn compile_candidate(raw: &str) -> Result<String, String> {
     transpile_wrapped(&wrapped)
 }
 
+fn is_react_module(name: &str) -> bool {
+    matches!(
+        name,
+        "react" | "react-dom" | "react/jsx-runtime" | "react/jsx-dev-runtime"
+    )
+}
+
+/// The hooks and `React` itself are already in scope, so a React import only has to leave behind
+/// the names it would have introduced under another name.
+fn react_import_bindings(decl: &ImportDeclaration<'_>) -> String {
+    let mut out = String::new();
+    if decl.import_kind.is_type() {
+        return out;
+    }
+    for spec in decl.specifiers.iter().flatten() {
+        let local = spec.local().name.as_str();
+        let value = match spec {
+            ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                let imported = named.imported.name();
+                if named.import_kind.is_type() || imported.as_str() == local {
+                    continue;
+                }
+                format!("React.{imported}")
+            }
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(_)
+            | ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => "React".to_owned(),
+        };
+        if local != value {
+            out.push_str(&format!("const {local} = {value};"));
+        }
+    }
+    out
+}
+
 fn check_disallowed_stmt(stmt: &Statement<'_>) -> Result<(), String> {
     match stmt {
-        Statement::ImportDeclaration(_)
-        | Statement::ExportAllDeclaration(_)
-        | Statement::TSImportEqualsDeclaration(_) => Err("UI blocks may not use imports".into()),
+        Statement::ExportAllDeclaration(_) | Statement::TSImportEqualsDeclaration(_) => {
+            Err("UI blocks may not use imports".into())
+        }
         Statement::WithStatement(_) => Err("UI blocks may not use `with`".into()),
         Statement::DebuggerStatement(_) => Err("UI blocks may not use `debugger`".into()),
         _ => Ok(()),
@@ -1176,6 +1489,7 @@ fn transpile_wrapped(wrapped: &str) -> Result<String, String> {
     let semantic_ret = SemanticBuilder::new()
         .with_check_syntax_error(true)
         .with_enum_eval(true)
+        .with_build_nodes(true)
         .build(&program);
     if !semantic_ret.diagnostics.is_empty() {
         let joined = semantic_ret
@@ -1185,6 +1499,16 @@ fn transpile_wrapped(wrapped: &str) -> Result<String, String> {
             .collect::<Vec<_>>()
             .join("; ");
         return Err(format!("UI semantic error: {joined}"));
+    }
+    for node in semantic_ret.semantic.nodes().iter() {
+        if let AstKind::RegExpLiteral(literal) = node.kind()
+            && regex_may_backtrack_forever(literal.regex.pattern.text.as_str())
+        {
+            return Err(format!(
+                "UI blocks may not use a regular expression that repeats a repeated group, which can run forever: /{}/",
+                literal.regex.pattern.text
+            ));
+        }
     }
     let scoping = semantic_ret.semantic.into_scoping();
     let mut opts = TransformOptions::default();
@@ -1234,6 +1558,129 @@ mod tests {
         assert!(compile(src, false).is_ok());
         assert_eq!(insert_jsx_semicolons("const s = \"\\"), "const s = \"\\");
         assert_eq!(insert_jsx_semicolons("`\\"), "`\\");
+    }
+
+    #[test]
+    fn comments_and_regexes_before_jsx_do_not_break_semicolon_free_code() {
+        for src in [
+            "const a = 1 // one\n<Text>{a}</Text>",
+            "const a = 1\n// the card\n<Text>{a}</Text>",
+            "const a = 1\n/* the\n card */\n<Text>{a}</Text>",
+            "const a = 1 // it's fine\n// <b>really</b>\n<Text>{a}</Text>",
+            "const s = \"it's\".replace(/'/g, '')\n<Text>{s}</Text>",
+            "const s = 'a/b'.split(/[/\"]/)\n<Text>{s.length / 2}</Text>",
+            "const s = 'x'.replace(/\\//g, '-') // slash\n<Text>{s}</Text>",
+            "const half = (4 + 2) / 2 / 1\n<Text>{half}</Text>",
+        ] {
+            compile(src, true).unwrap_or_else(|err| panic!("{src:?}: {err}"));
+        }
+        // A comment never swallows the separator.
+        assert_eq!(
+            insert_jsx_semicolons("const a = 1 // one\n<Text />"),
+            "const a = 1 ;// one\n<Text />"
+        );
+    }
+
+    #[test]
+    fn html_form_and_table_tags_may_be_the_root_after_semicolon_free_code() {
+        for tag in [
+            "select",
+            "table",
+            "textarea",
+            "pre",
+            "blockquote",
+            "dl",
+            "figure",
+        ] {
+            let src = format!("const a = 1\n<{tag}>{{a}}</{tag}>");
+            compile(&src, true).unwrap_or_else(|err| panic!("{tag}: {err}"));
+        }
+    }
+
+    #[test]
+    fn react_imports_are_dropped_and_other_imports_name_the_module() {
+        for src in [
+            "import React from 'react'\nconst [n] = React.useState(1)\n<Text>{n}</Text>",
+            "import { useState } from \"react\";\nconst [n] = useState(1);\n<Text>{n}</Text>",
+            "import R, { useState as useS, type FC } from 'react'\nconst [n] = useS(1)\n<Text>{n}</Text>",
+        ] {
+            let program = compile(src, true).unwrap_or_else(|err| panic!("{src:?}: {err}"));
+            assert!(!program.code.contains("import"), "{}", program.code);
+        }
+        let renamed = compile(
+            "import R, { useState as useS } from 'react'\n<Text>x</Text>",
+            true,
+        );
+        let code = renamed.unwrap().code;
+        assert!(code.contains("const R = React") && code.contains("useS = React.useState"));
+        let err = compile("import { Bar } from 'recharts'\n<Bar />", true).unwrap_err();
+        assert!(err.contains("imports") && err.contains("recharts"), "{err}");
+    }
+
+    #[test]
+    fn regexes_that_can_backtrack_forever_are_refused() {
+        for bad in [
+            "(a+)+$",
+            "^(\\w+\\s*)*$",
+            "(?:[a-z]+)*x",
+            "((\\d+)?)+",
+            "(?<n>.*)+",
+            "(a{2,})+",
+        ] {
+            assert!(regex_may_backtrack_forever(bad), "{bad}");
+        }
+        for fine in [
+            "\\B(?=(\\d{3})+(?!\\d))",
+            "(?:,\\d+)*",
+            "([a-z]+\\.)+",
+            "\\s+",
+            "^[^@]+@[^@]+$",
+            "(a|b)+",
+            "(\\*\\*[^*]+\\*\\*|`[^`]+`)",
+            "[(a+)+]*",
+        ] {
+            assert!(!regex_may_backtrack_forever(fine), "{fine}");
+        }
+        let err = compile("const ok = /(a+)+$/.test('aaa')\n<Text>{ok}</Text>", true).unwrap_err();
+        assert!(err.contains("run forever"), "{err}");
+    }
+
+    #[test]
+    fn unfinished_lists_and_code_samples_stream_what_has_arrived() {
+        let first = |src: &str| {
+            repair_streaming_source(src)
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            first("<Card>\n<Table columns={['A','B']} rows={[['a', 1], ['b', 2], ['c'"),
+            "<Card>\n<Table columns={['A','B']} rows={[['a', 1], ['b', 2]]} /></Card>"
+        );
+        assert_eq!(
+            first("<Table rows={[{ a: 1 }, { a: 2 }]} caption=\"To"),
+            "<Table rows={[{ a: 1 }, { a: 2 }]} />"
+        );
+        assert_eq!(
+            first("<Timeline items={[{ title: 'x' }, { title:"),
+            "<Timeline items={[{ title: 'x' }]} />"
+        );
+        assert_eq!(
+            first("<CodeBlock language=\"js\" code={`let a = 1;\nlet b = \\"),
+            "<CodeBlock language=\"js\" code={`let a = 1;\nlet b = `} />"
+        );
+        for src in [
+            // Rows without column names, a list still waiting for its first entry, and components
+            // that would jump around half-drawn all wait for the tag to close.
+            "<Card>\n<Table rows={[['a', 1], ['b'",
+            "<Card>\n<Table columns={['A','B'",
+            "<Card>\n<Chart type=\"bar\" labels={['a', 'b'",
+        ] {
+            assert_eq!(first(src), "<Card>\n</Card>", "{src}");
+        }
+        // A finished table does not leak into the next unfinished tag.
+        let next = "<Card><Table rows={[{ a: 1 }]} /><Badge tone={";
+        assert_eq!(first(next), "<Card><Table rows={[{ a: 1 }]} /></Card>");
     }
 
     #[test]

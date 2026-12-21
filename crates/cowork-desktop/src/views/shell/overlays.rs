@@ -109,6 +109,8 @@ fn is_toast_claimed_inline(s: &AppState, toast_key: &str) -> bool {
     op.busy && op.error.is_none()
 }
 
+const MAX_VISIBLE_TOASTS: usize = 5;
+
 fn build_toast_region(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
     let visible: Vec<_> = s
         .toasts
@@ -120,8 +122,10 @@ fn build_toast_region(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
         return None;
     }
 
+    // The newest notices, oldest of them first. Dismissing one brings back an older one.
+    let hidden = visible.len().saturating_sub(MAX_VISIBLE_TOASTS);
     let mut region = ToastRegion::new();
-    for toast in visible.into_iter().take(5) {
+    for toast in visible.into_iter().skip(hidden) {
         let key_for_close = toast.key.clone();
         let (glyph, tint) = match toast.tone {
             NotificationTone::Success => (&icons::CHECK_CIRCLE, t.success),
@@ -136,8 +140,19 @@ fn build_toast_region(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
             .on_close(move |s: &mut AppState| {
                 dismiss_toast(s, key_for_close.clone());
             });
+        if matches!(
+            toast.tone,
+            NotificationTone::Error | NotificationTone::Warning
+        ) {
+            built = built.role("alert").wrap_title(true);
+        }
         if let Some(desc) = toast.description.as_deref() {
             built = built.description(desc);
+        }
+        if let Some(thread_id) = toast.undo_archive_thread_id.clone() {
+            built = built.action(k, "Undo", true, move |s: &mut AppState, _tx| {
+                s.dispatch(Action::Chat(ChatAction::RestoreThread(thread_id.clone())));
+            });
         }
         if let Some(link) = toast.link.as_deref() {
             // The link comes from a server event, so opening it goes through the same
@@ -341,11 +356,14 @@ fn push_lmstudio_start_modal(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut
     let Some(modal) = s.lmstudio_start_modal.as_ref() else {
         return;
     };
-    let desc = match modal.base_url.as_deref() {
-        Some(url) if !url.is_empty() => format!(
-            "LM Studio local inference at {url} is configured, but the local server is not running."
-        ),
-        _ => "LM Studio local inference is configured, but the local server does not appear to be running.".to_owned(),
+    let address = modal.base_url.as_deref().filter(|url| !url.is_empty());
+    let at = address.map(|url| format!(" at {url}")).unwrap_or_default();
+    let desc = if modal.can_auto_start {
+        format!("LM Studio is set up, but its server{at} is not running.")
+    } else {
+        format!(
+            "LM Studio’s server{at} is not running, and Cowork can’t start it from here. Open LM Studio, start its server from the Developer tab, then check again."
+        )
     };
 
     let mut body = col().gap(layout::SPACE_MD);
@@ -388,7 +406,14 @@ fn push_lmstudio_start_modal(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut
                     })
                     .build(k),
             )
-            .child(
+            .child(if !modal.can_auto_start {
+                primary_button("Check again")
+                    .on_press(|s: &mut AppState| {
+                        s.dispatch(Action::Shell(ShellAction::RecheckCreationReadiness));
+                    })
+                    .build(k)
+                    .key("lmstudio-check-again")
+            } else {
                 primary_button(if modal.starting {
                     "Starting..."
                 } else {
@@ -405,11 +430,16 @@ fn push_lmstudio_start_modal(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut
                     }));
                     s.dispatch(Action::Shell(ShellAction::DismissLmStudioStartModal));
                 })
-                .build(k),
-            ),
+                .build(k)
+            }),
     );
 
-    let dialog = Dialog::new("lmstudio-start-dialog", "Start LM Studio server?")
+    let title = if modal.can_auto_start {
+        "Start LM Studio server?"
+    } else {
+        "LM Studio isn’t running"
+    };
+    let dialog = Dialog::new("lmstudio-start-dialog", title)
         .open(true)
         .width(440.0)
         .fit()

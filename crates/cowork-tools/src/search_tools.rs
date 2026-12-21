@@ -59,6 +59,10 @@ const MAX_GREP_CONTEXT_LINES: u64 = 50;
 const GREP_MAX_OUTPUT_BYTES: usize = 1024 * 1024 * 10;
 /// Read buffer size for in-process grep (matches ripgrep/grep-searcher's 64 KiB default).
 const GREP_READ_BUFFER_BYTES: usize = 64 * 1024;
+/// Compiled-regex and lazy-DFA cache limits ripgrep's matcher used; the `regex` defaults (10 MB
+/// and 2 MB) refuse or slow down large patterns it accepted.
+const GREP_REGEX_SIZE_LIMIT: usize = 100 << 20;
+const GREP_REGEX_DFA_SIZE_LIMIT: usize = 1000 << 20;
 
 // ---------------------------------------------------------------------------------------------
 // Checked, no-follow open (swap point for fs_tools' `open_read_checked`)
@@ -643,11 +647,233 @@ pub(crate) enum GrepOutcome {
     Stopped(GrepStop),
 }
 
-fn build_grep_regex(pattern: &str, case_sensitive: bool) -> Result<BytesRegex, regex::Error> {
-    BytesRegexBuilder::new(pattern)
+fn build_grep_regex(pattern: &str, case_sensitive: bool) -> Result<BytesRegex, String> {
+    let regex = BytesRegexBuilder::new(pattern)
         .case_insensitive(!case_sensitive)
         .multi_line(false)
+        .size_limit(GREP_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(GREP_REGEX_DFA_SIZE_LIMIT)
         .build()
+        .map_err(|e| e.to_string())?;
+    if NewlineScan::requires_newline(pattern) {
+        // ripgrep's wording. Lines are searched one at a time, so this could never match.
+        return Err(r#"the literal "\n" is not allowed in a regex"#.to_owned());
+    }
+    Ok(regex)
+}
+
+/// What one piece of a pattern matches, as far as [`NewlineScan`] cares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Piece {
+    /// A newline and nothing else.
+    Newline,
+    /// One character, which may be something other than a newline.
+    Char,
+    /// Anything else: an assertion, a sequence, a repetition, a capture.
+    Other,
+}
+
+/// A piece of the pattern has to match a newline.
+struct NewlineRequired;
+
+/// Finds newlines a line-by-line search can never match, with ripgrep's rule: a newline is refused
+/// (`a\nb`, `\n+`, `foo(\n|$)`) unless it is one choice of a set of single characters
+/// (`[\n;]`, `\s`, `(\n|;)`), which then just never picks it. ripgrep also refuses a few of those
+/// sets because of how it simplifies them (`\s|\n`); here they search for the other choices.
+struct NewlineScan<'p> {
+    pattern: &'p str,
+    pos: usize,
+    /// Inline flags in force, as pattern text (`(?x)(?-u)`).
+    flags: String,
+    /// Whether `x` is on: whitespace and `#` comments are not part of the pattern.
+    verbose: bool,
+}
+
+impl<'p> NewlineScan<'p> {
+    /// `pattern` must already compile: the scan relies on its syntax being valid.
+    fn requires_newline(pattern: &'p str) -> bool {
+        // Every way to spell a newline; most patterns stop here.
+        if !["\n", r"\n", r"\x", r"\u", r"\U"]
+            .iter()
+            .any(|spelling| pattern.contains(spelling))
+        {
+            return false;
+        }
+        let mut scan = Self {
+            pattern,
+            pos: 0,
+            flags: String::new(),
+            verbose: false,
+        };
+        !matches!(scan.alternation(), Ok(Piece::Char | Piece::Other))
+    }
+
+    fn rest(&self) -> &'p str {
+        &self.pattern[self.pos..]
+    }
+
+    /// Scans `a|b|...` up to the end of the enclosing group (its `)` is left) or pattern.
+    fn alternation(&mut self) -> Result<Piece, NewlineRequired> {
+        let mut choices = Vec::new();
+        let mut sequence = Vec::new();
+        loop {
+            let next = self.rest().chars().next();
+            if matches!(next, None | Some('|' | ')')) {
+                choices.push(match sequence[..] {
+                    [only] => only,
+                    _ if sequence.contains(&Piece::Newline) => return Err(NewlineRequired),
+                    _ => Piece::Other,
+                });
+                sequence.clear();
+                if next != Some('|') {
+                    break;
+                }
+                self.pos += 1;
+                continue;
+            }
+            match next.unwrap_or_default() {
+                '(' => sequence.extend(self.group()?),
+                '[' => sequence.push(self.class()),
+                '\\' => sequence.push(self.escape()),
+                // The digits of `{2,3}` are then read as characters, which changes nothing: the
+                // sequence already has more than one piece.
+                '*' | '+' | '?' | '{' => {
+                    self.pos += 1;
+                    if sequence.pop() == Some(Piece::Newline) {
+                        return Err(NewlineRequired);
+                    }
+                    sequence.push(Piece::Other);
+                }
+                '^' | '$' => {
+                    self.pos += 1;
+                    sequence.push(Piece::Other);
+                }
+                '#' if self.verbose => {
+                    let comment = self.rest();
+                    self.pos += comment.find('\n').map_or(comment.len(), |end| end + 1);
+                }
+                c => {
+                    self.pos += c.len_utf8();
+                    if !(self.verbose && c.is_whitespace()) {
+                        sequence.push(if c == '\n' {
+                            Piece::Newline
+                        } else {
+                            Piece::Char
+                        });
+                    }
+                }
+            }
+        }
+        if let [only] = choices[..] {
+            return Ok(only);
+        }
+        if choices.contains(&Piece::Other) {
+            return if choices.contains(&Piece::Newline) {
+                Err(NewlineRequired)
+            } else {
+                Ok(Piece::Other)
+            };
+        }
+        Ok(if choices.contains(&Piece::Char) {
+            Piece::Char
+        } else {
+            Piece::Newline
+        })
+    }
+
+    /// Scans `(...)`; `None` for a bare flag group such as `(?i)`, which matches nothing itself.
+    fn group(&mut self) -> Result<Option<Piece>, NewlineRequired> {
+        let outer = (self.flags.clone(), self.verbose);
+        self.pos += 1;
+        if self.verbose {
+            self.pos += self.rest().len() - self.rest().trim_start().len();
+        }
+        let mut capture = true;
+        if self.rest().starts_with("?P<") || self.rest().starts_with("?<") {
+            self.pos += self.rest().find('>').map_or(0, |end| end + 1);
+        } else if let Some(flags) = self.rest().strip_prefix('?') {
+            let len = flags.find([':', ')']).unwrap_or(flags.len());
+            let (flags, end) = (&flags[..len], flags[len..].chars().next());
+            self.pos += 1 + len;
+            if !flags.is_empty() {
+                self.flags.push_str(&format!("(?{flags})"));
+                if let Some(at) = flags.find('x') {
+                    self.verbose = !flags[..at].contains('-');
+                }
+            }
+            self.pos += 1;
+            if end == Some(')') {
+                return Ok(None);
+            }
+            capture = false;
+        }
+        let inner = self.alternation()?;
+        self.pos += 1;
+        (self.flags, self.verbose) = outer;
+        if !capture {
+            return Ok(Some(inner));
+        }
+        if inner == Piece::Newline {
+            return Err(NewlineRequired);
+        }
+        Ok(Some(Piece::Other))
+    }
+
+    /// Scans `[...]`, which ends at the first `]` that makes it compile.
+    fn class(&mut self) -> Piece {
+        let class = self.rest();
+        for (at, _) in class.match_indices(']') {
+            if let Ok(regex) = BytesRegex::new(&format!(r"{}\A{}\z", self.flags, &class[..=at])) {
+                self.pos += at + 1;
+                return Self::class_piece(&regex);
+            }
+        }
+        self.pos = self.pattern.len();
+        Piece::Char
+    }
+
+    fn class_piece(regex: &BytesRegex) -> Piece {
+        let matches_another = || {
+            ('\0'..=char::MAX)
+                .filter(|c| *c != '\n')
+                .any(|c| regex.is_match(c.encode_utf8(&mut [0; 4]).as_bytes()))
+                || (0x80..=0xFF).any(|byte| regex.is_match(&[byte]))
+        };
+        if regex.is_match(b"\n") && !matches_another() {
+            Piece::Newline
+        } else {
+            Piece::Char
+        }
+    }
+
+    fn escape(&mut self) -> Piece {
+        let escaped = &self.rest()[1..];
+        let kind = escaped.chars().next().unwrap_or_default();
+        self.pos += 1 + kind.len_utf8();
+        let braced = self.rest().starts_with('{');
+        match kind {
+            'n' | '\n' => Piece::Newline,
+            'x' | 'u' | 'U' | 'p' | 'P' => {
+                let len = match kind {
+                    _ if braced => self.rest().find('}').map_or(0, |end| end + 1),
+                    'x' => 2,
+                    'u' => 4,
+                    'U' => 8,
+                    _ => self.rest().chars().next().map_or(0, char::len_utf8),
+                };
+                let value = self.rest().get(..len).unwrap_or_default();
+                self.pos += value.len();
+                let digits = value.trim_matches(|c: char| "{}".contains(c) || c.is_whitespace());
+                if !matches!(kind, 'p' | 'P') && u32::from_str_radix(digits, 16) == Ok(0xA) {
+                    Piece::Newline
+                } else {
+                    Piece::Char
+                }
+            }
+            'A' | 'z' | 'b' | 'B' | '<' | '>' => Piece::Other,
+            _ => Piece::Char,
+        }
+    }
 }
 
 pub(crate) struct GrepParams<'a> {
@@ -762,6 +988,135 @@ impl<R: Read> Read for StopAwareReader<'_, R> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum TextEncoding {
+    /// Nothing has been read yet.
+    Unknown,
+    /// UTF-8 or anything else: passed through as it is.
+    Bytes,
+    Utf16 {
+        big_endian: bool,
+    },
+}
+
+/// Drops a UTF-8 byte-order mark and transcodes UTF-16 (recognized by its BOM) to UTF-8 while
+/// reading, as ripgrep does. A file without a BOM passes through with its read sizes unchanged, so
+/// NUL detection sees the same chunks.
+struct BomReader<R> {
+    inner: R,
+    encoding: TextEncoding,
+    /// UTF-16 input not decoded yet: between reads, at most a lead surrogate and an odd byte.
+    raw: Vec<u8>,
+    /// Decoded text, handed out up to `text_pos`.
+    text: String,
+    text_pos: usize,
+}
+
+impl<R: Read> BomReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            encoding: TextEncoding::Unknown,
+            raw: Vec::new(),
+            text: String::new(),
+            text_pos: 0,
+        }
+    }
+
+    fn read_utf16(&mut self, buf: &mut [u8], big_endian: bool) -> io::Result<usize> {
+        loop {
+            let ready = &self.text.as_bytes()[self.text_pos..];
+            if !ready.is_empty() {
+                let len = ready.len().min(buf.len());
+                buf[..len].copy_from_slice(&ready[..len]);
+                self.text_pos += len;
+                return Ok(len);
+            }
+            self.text.clear();
+            self.text_pos = 0;
+            self.decode_utf16(big_endian);
+            if !self.text.is_empty() {
+                continue;
+            }
+
+            let pending = self.raw.len();
+            self.raw.resize(pending + GREP_READ_BUFFER_BYTES, 0);
+            let read = self.inner.read(&mut self.raw[pending..]);
+            self.raw
+                .truncate(pending + read.as_ref().copied().unwrap_or(0));
+            if read? == 0 {
+                if self.raw.is_empty() {
+                    return Ok(0);
+                }
+                // The file ends inside a character.
+                self.raw.clear();
+                self.text.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+    }
+
+    /// Moves every complete character of `raw` to `text`.
+    fn decode_utf16(&mut self, big_endian: bool) {
+        let mut units: Vec<u16> = self
+            .raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|unit| match big_endian {
+                true => u16::from_be_bytes(*unit),
+                false => u16::from_le_bytes(*unit),
+            })
+            .collect();
+        // A lead surrogate at the end waits for the other half of its pair.
+        units.pop_if(|unit| (0xD800..0xDC00).contains(unit));
+        self.raw.drain(..units.len() * 2);
+        self.text
+            .extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+    }
+}
+
+impl<R: Read> Read for BomReader<R> {
+    /// `buf` must hold a BOM (3 bytes) on the first call; the search's `BufReader` passes 64 KiB.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let TextEncoding::Unknown = self.encoding {
+            let mut len = 0;
+            while len < 3 {
+                match self.inner.read(&mut buf[len..]) {
+                    Ok(0) => break,
+                    Ok(n) => len += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            self.encoding = TextEncoding::Bytes;
+            match buf[..len] {
+                [0xEF, 0xBB, 0xBF, ..] => {
+                    buf.copy_within(3..len, 0);
+                    len -= 3;
+                    if len == 0 {
+                        // Not the end of the file yet.
+                        return self.inner.read(buf);
+                    }
+                }
+                [a @ (0xFF | 0xFE), b @ (0xFF | 0xFE), ..] if a != b => {
+                    self.encoding = TextEncoding::Utf16 {
+                        big_endian: a == 0xFE,
+                    };
+                    self.raw.extend_from_slice(&buf[2..len]);
+                }
+                _ => {}
+            }
+            if let TextEncoding::Bytes = self.encoding {
+                return Ok(len);
+            }
+        }
+        match self.encoding {
+            TextEncoding::Utf16 { big_endian } => self.read_utf16(buf, big_endian),
+            _ => self.inner.read(buf),
+        }
+    }
+}
+
 /// Reusable per-search scratch buffers for line-oriented scanning.
 struct LineSearcher {
     line_buf: Vec<u8>,
@@ -795,7 +1150,7 @@ impl LineSearcher {
         sink: &mut FileSink<'_>,
     ) -> io::Result<()> {
         self.reset();
-        let mut reader = BufReader::with_capacity(GREP_READ_BUFFER_BYTES, reader);
+        let mut reader = BufReader::with_capacity(GREP_READ_BUFFER_BYTES, BomReader::new(reader));
         let line_buf = &mut self.line_buf;
         let before = &mut self.before;
         let mut line_no: u64 = 0;
@@ -1445,6 +1800,115 @@ mod tests {
         assert!(!sink.emit(':', Some(1), b"\xff\n"));
         assert!(printer.overflowed);
         assert_eq!(printer.out.len(), GREP_MAX_OUTPUT_BYTES - 5);
+    }
+
+    fn grep_bytes(pattern: &str, data: &[u8]) -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f.cs");
+        fs::write(&path, data).unwrap();
+        let matcher = build_grep_regex(pattern, true).unwrap();
+        let params = GrepParams {
+            matcher: &matcher,
+            context_lines: 0,
+            file_glob: None,
+            path_flavor: PathFlavor::host(),
+        };
+        match run_grep(&path, &params, &allow_all, &|| None).unwrap() {
+            GrepOutcome::Output(out) => out,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn utf16(text: &str, big_endian: bool) -> Vec<u8> {
+        format!("\u{feff}{text}")
+            .encode_utf16()
+            .flat_map(|unit| match big_endian {
+                true => unit.to_be_bytes(),
+                false => unit.to_le_bytes(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn grep_strips_a_utf8_bom_and_transcodes_utf16() {
+        let text = "using System;\nclass Ünï { } // 🦀\n";
+        let bom = [b"\xEF\xBB\xBF", text.as_bytes()].concat();
+        for data in [
+            text.as_bytes().to_vec(),
+            bom,
+            utf16(text, false),
+            utf16(text, true),
+        ] {
+            assert_eq!(grep_bytes("^using", &data), "1:using System;\n");
+            assert_eq!(grep_bytes("Ü.*🦀$", &data), "2:class Ünï { } // 🦀\n");
+        }
+        assert_eq!(grep_bytes(".", b"\xEF\xBB\xBF"), "");
+        assert_eq!(grep_bytes(".", b"\xFF\xFE"), "");
+    }
+
+    #[test]
+    fn grep_utf16_is_streamed_across_buffers_and_keeps_nul_detection() {
+        // An odd line length moves surrogate pairs across every read boundary.
+        let line = format!("{}🦀needle\n", "x".repeat(76));
+        let text = line.repeat(5_000);
+        let expected: String = (1..=5_000).map(|n| format!("{n}:{line}")).collect();
+        assert!(grep_bytes("🦀needle$", &utf16(&text, false)) == expected);
+
+        assert_eq!(grep_bytes("needle", &utf16("needle\n\0", false)), "");
+        // Truncated input ends in U+FFFD: half a unit, or half a surrogate pair.
+        let mut cut = utf16("needle🦀", false);
+        cut.pop();
+        assert_eq!(grep_bytes("needle", &cut), "1:needle\u{fffd}\n");
+        cut.pop();
+        assert_eq!(grep_bytes("needle", &cut), "1:needle\u{fffd}\n");
+    }
+
+    /// Verdicts checked against grep-regex 0.1.15 with `line_terminator(b'\n')`.
+    #[test]
+    fn grep_refuses_patterns_that_need_a_newline() {
+        for refused in [
+            "foo\nbar",
+            r"foo\nbar",
+            r"\n",
+            r"a\x0Ab",
+            r"a\x{A}b",
+            "a\\u{A}b",
+            r"a\n?",
+            r"a(\n|$)",
+            r"a|b\n",
+            r"(\n)",
+            r"[\n]",
+            r"[\s&&\n]",
+            "(?x) a \\n # c",
+            "(?x: a ) \n",
+        ] {
+            let err = build_grep_regex(refused, true).unwrap_err();
+            assert_eq!(err, r#"the literal "\n" is not allowed in a regex"#);
+        }
+        for accepted in [
+            r"\s",
+            r"[^a]",
+            r"[\n;]",
+            r"(\n|;)",
+            r"(?:a|\n|b)",
+            r"\\n",
+            r"[]\n]",
+            r"\x41",
+            "(?x) a # not \\n\n b",
+            "(?x)\n a",
+        ] {
+            assert!(build_grep_regex(accepted, true).is_ok(), "{accepted:?}");
+        }
+        assert_eq!(grep_bytes(r"a[\n;]", b"a;\na\n"), "1:a;\n");
+        // Refused by grep-regex, although the other choice can match.
+        assert_eq!(grep_bytes(r"\d|\n", b"a\n1\n"), "2:1\n");
+    }
+
+    #[test]
+    fn grep_accepts_patterns_over_the_regex_crate_default_size_limit() {
+        let pattern = r"\w{400}";
+        assert!(BytesRegex::new(pattern).is_err());
+        assert!(build_grep_regex(pattern, true).is_ok());
     }
 
     #[test]

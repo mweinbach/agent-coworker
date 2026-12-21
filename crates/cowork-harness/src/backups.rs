@@ -421,6 +421,17 @@ fn entry_mode(meta: &fs::Metadata) -> u32 {
     }
 }
 
+/// Metadata of an entry a directory listing just returned, or `None` if it is gone by now. Files
+/// come and go while a workspace is walked (SQLite drops its `-shm` and `-wal` files when the last
+/// connection closes), and one that has gone is simply not part of the workspace any more.
+fn stat_listed_entry(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Failed stating {}: {e}", path.display())),
+    }
+}
+
 fn collect_directory_manifest(root: &Path) -> Result<BTreeMap<String, EntrySignature>, String> {
     let mut manifest = BTreeMap::new();
     if !root.exists() {
@@ -457,8 +468,9 @@ fn collect_directory_manifest(root: &Path) -> Result<BTreeMap<String, EntrySigna
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("/");
-            let meta = fs::symlink_metadata(&full_path)
-                .map_err(|e| format!("Failed stating {}: {e}", full_path.display()))?;
+            let Some(meta) = stat_listed_entry(&full_path)? else {
+                continue;
+            };
             let ft = meta.file_type();
             if ft.is_symlink() {
                 let target = fs::read_link(&full_path)
@@ -564,8 +576,9 @@ fn fingerprint_walk(
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join("/");
-        let meta = fs::symlink_metadata(&full_path)
-            .map_err(|e| format!("Failed stating {}: {e}", full_path.display()))?;
+        let Some(meta) = stat_listed_entry(&full_path)? else {
+            continue;
+        };
         let ft = meta.file_type();
         let line = if ft.is_dir() {
             serde_json::to_string(&("directory", &rel_path, entry_mode(&meta)))
@@ -653,8 +666,9 @@ pub fn write_snapshot_tar_gz(source_dir: &Path, archive_path: &Path) -> Result<u
                     .collect::<Vec<_>>()
                     .join("/");
                 let rel_path = validate_contained_relative_path(&rel_str)?;
-                let meta = fs::symlink_metadata(&full_path)
-                    .map_err(|e| format!("Failed stating {}: {e}", full_path.display()))?;
+                let Some(meta) = stat_listed_entry(&full_path)? else {
+                    continue;
+                };
                 let ft = meta.file_type();
                 let mtime = meta
                     .modified()

@@ -2,7 +2,7 @@
 //! inline in chat Markdown.
 //!
 //! A `ui` block can contain either:
-//! 1. **Composable JSX/TSX** (default) evaluated inside the sandboxed QuickJS worker with React
+//! 1. **Composable JSX/TSX** (default) evaluated inside the sandboxed worker with React
 //!    hooks (`useState`, `useReducer`, `useMemo`, `useRef`), theme tokens (`theme`), inline
 //!    `<Chart>` and `<svg>`, and streaming auto-close with state preserved across deltas.
 //! 2. **Declarative JSON** (starting with `{`) for backward-compatible specs: `image`, `gallery`,
@@ -29,7 +29,8 @@ use rune::{El, Image, ImageCache, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{ControlSize, Kit};
 use serde_json::Value;
 
-use crate::state::AppState;
+use crate::actions::{Action, ChatAction};
+use crate::state::{AppState, ThreadBusyPolicy};
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{self, Tone};
 
@@ -654,6 +655,7 @@ pub(super) fn render_ui_block(
             tree,
             svgs,
             streaming,
+            error,
         } => {
             let mut visible_imgs = Vec::new();
             let mut preload_imgs = Vec::new();
@@ -722,7 +724,20 @@ pub(super) fn render_ui_block(
                 render_md,
                 streaming,
             };
-            widgets::render_tree(&ctx, &tree, streaming)
+            let view = widgets::render_tree(&ctx, &tree, streaming);
+            match error {
+                Some(err) => col()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(layout::SPACE_SM)
+                    .child(view)
+                    .child(ctx.error_note(
+                        key,
+                        "Something in this view stopped working. This is how it last looked.",
+                        &err,
+                    )),
+                None => view,
+            }
         }
         host::BlockSnapshot::Error(err) => ui_error_note(
             k,
@@ -887,6 +902,68 @@ pub(super) fn ui_note(t: &ThemeTokens, key: &str, note: &str) -> El {
         )
 }
 
+/// Puts `prompt` in the composer for the user to read and send. Anything already typed there stays,
+/// with the prompt below it.
+fn prefill_prompt(s: &mut AppState, tx: &mut Tx, prompt: &str) {
+    let key = s.composer_key();
+    let typed = s.composer_edit.text.trim_end();
+    let text = if typed.trim().is_empty() || typed == prompt {
+        prompt.to_owned()
+    } else {
+        format!("{typed}\n\n{prompt}")
+    };
+    s.dispatch(Action::Chat(ChatAction::SetComposerDraftText { key, text }));
+    s.composer_edit.focused = true;
+    tx.focus("composer-input", false);
+}
+
+/// Sends `prompt` to the open chat as the user's own message.
+///
+/// The text comes from the model, so it only goes out on a press, always shows up in the chat as
+/// written, and never runs a slash command. When it can't go out right now, or would take a
+/// half-written message with it, it lands in the composer instead.
+fn send_prompt(s: &mut AppState, tx: &mut Tx, prompt: &str) {
+    let prompt = prompt.trim();
+    let key = s.composer_key();
+    let thread_id = s.nav.current().active_thread_id.clone();
+    let ready = thread_id.as_ref().is_some_and(|id| {
+        s.threads.iter().any(|t| &t.id == id && !t.draft)
+            && s.thread_runtime_by_id.get(id).is_some_and(|rt| {
+                !rt.streaming
+                    && rt.pending_turn_count == 0
+                    && !rt.sending_composer_message()
+                    && !rt.usage_hard_cap_reached
+                    && !rt.attachment_ingesting
+                    && rt.read_only_notice.is_none()
+                    && rt.source_task.is_none()
+            })
+    });
+    let composing = !s.composer_edit.text.trim().is_empty()
+        || s.composer_drafts
+            .get(&key)
+            .is_some_and(|draft| !draft.attachments.is_empty());
+    if !ready || composing || prompt.starts_with('/') {
+        prefill_prompt(s, tx, prompt);
+        return;
+    }
+    s.dispatch(Action::Chat(ChatAction::SendMessage {
+        thread_id,
+        text: prompt.to_owned(),
+        busy_policy: ThreadBusyPolicy::default(),
+        attachments: Vec::new(),
+        references: Vec::new(),
+    }));
+}
+
+/// What "Ask to fix" says to the model about a block that failed with `detail`.
+fn fix_request(detail: &str) -> String {
+    let detail: String = detail.chars().take(600).collect();
+    format!(
+        "The interactive view you sent (a `ui` block) failed with this error:\n\n> {}\n\nPlease fix it and send the corrected version.",
+        detail.replace('\n', "\n> ")
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ui_error_note(
     k: &Kit,
@@ -930,6 +1007,12 @@ pub(super) fn ui_error_note(
         })
         .build(k)
         .key(copy_key);
+    let request = fix_request(detail_trimmed);
+    let fix_btn = base::quiet_button("Ask to fix")
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| send_prompt(s, tx, &request))
+        .build(k)
+        .key(format!("{note_key}:fix"));
     let header = row()
         .w_full()
         .min_w(0.0)
@@ -948,6 +1031,7 @@ pub(super) fn ui_error_note(
                 .min_w(0.0)
                 .wrap_anywhere(),
         )
+        .child(fix_btn)
         .child(details_btn)
         .child(copy_btn);
     let mut box_el = col()
@@ -1914,6 +1998,111 @@ mod tests {
         let details_rect = wait_for_label(&mut rt, "Details");
         click_rect(&mut rt, details_rect);
         wait_for_text(&mut rt, "one value per label");
+    }
+
+    fn chat_with_reply(src: &str) -> Runtime<crate::state::AppState> {
+        let mut s = crate::state::AppState::default();
+        crate::scene_insights(&mut s);
+        s.onboarding.completed = true;
+        s.desktop_settings.reduce_motion = true;
+        s.thread_runtime_by_id
+            .get_mut("release-check")
+            .unwrap()
+            .replace_feed(vec![crate::state::FeedItem::Message {
+                id: "m-ui".into(),
+                role: crate::state::FeedMessageRole::Assistant,
+                content: format!("```ui\n{src}\n```\n"),
+                client_message_id: None,
+                attachments: Vec::new(),
+                references: Vec::new(),
+                citations: Vec::new(),
+                streaming: false,
+                timestamp_ms: 1,
+            }]);
+        let mut rt = Runtime::new(s, crate::root_view, (1160.0, 900.0), Env::new(false, 1.0));
+        rt.poll = Some(crate::poll_app);
+        rt.on_key = Some(crate::handle_key);
+        rt
+    }
+
+    fn sent_messages(rt: &Runtime<crate::state::AppState>) -> Vec<String> {
+        rt.state.thread_runtime_by_id["release-check"]
+            .feed
+            .iter()
+            .filter_map(|item| match item {
+                crate::state::FeedItem::Message {
+                    role: crate::state::FeedMessageRole::User,
+                    content,
+                    ..
+                } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_failing_handler_keeps_the_view_and_offers_a_fix() {
+        let mut rt = chat_with_reply(concat!(
+            "const [n, setN] = useState(0)\n",
+            "<Stack>\n",
+            "  <Text>{'count ' + n}</Text>\n",
+            "  <Button onClick={() => setN(n + 1)}>Count up</Button>\n",
+            "  <Button onClick={() => missing.call()}>Break</Button>\n",
+            "</Stack>",
+        ));
+        let add = wait_for_label(&mut rt, "Count up");
+        click_rect(&mut rt, add);
+        wait_for_text(&mut rt, "count 1");
+        let broken = wait_for_label(&mut rt, "Break");
+        click_rect(&mut rt, broken);
+        wait_for_text(&mut rt, "stopped working");
+        // The view stays, still works, and a working click clears the notice.
+        assert!(texts(&rt).iter().any(|t| t == "count 1"));
+        let add = wait_for_label(&mut rt, "Count up");
+        click_rect(&mut rt, add);
+        wait_for_text(&mut rt, "count 2");
+        assert!(!texts(&rt).iter().any(|t| t.contains("stopped working")));
+
+        let broken = wait_for_label(&mut rt, "Break");
+        click_rect(&mut rt, broken);
+        let fix = wait_for_label(&mut rt, "Ask to fix");
+        // Text already in the composer is kept, and nothing is sent around it.
+        rt.state.composer_edit = rune::TextEdit::new("half a thought");
+        click_rect(&mut rt, fix);
+        let draft = rt.state.composer_edit.text.clone();
+        assert!(
+            draft.starts_with("half a thought\n\n") && draft.contains("missing"),
+            "{draft}"
+        );
+        assert!(sent_messages(&rt).is_empty());
+    }
+
+    #[test]
+    fn a_send_button_posts_its_answer_but_never_a_command_or_over_a_draft() {
+        let src = concat!(
+            "const [day, setDay] = useState('Mon')\n",
+            "<Stack>\n",
+            "  <Button onClick={() => setDay('Tue')}>Tuesday</Button>\n",
+            "  <Text>{'day ' + day}</Text>\n",
+            "  <Button prompt={`Book ${day}`} send>Book it</Button>\n",
+            "  <Button prompt=\"/clear\" send>Tidy up</Button>\n",
+            "</Stack>",
+        );
+        let mut rt = chat_with_reply(src);
+        let tue = wait_for_label(&mut rt, "Tuesday");
+        click_rect(&mut rt, tue);
+        wait_for_text(&mut rt, "day Tue");
+
+        let command = wait_for_label(&mut rt, "Tidy up");
+        click_rect(&mut rt, command);
+        assert!(sent_messages(&rt).is_empty());
+        assert_eq!(rt.state.composer_edit.text, "/clear");
+
+        rt.state.composer_edit = rune::TextEdit::new("");
+        let book = wait_for_label(&mut rt, "Book it");
+        click_rect(&mut rt, book);
+        assert_eq!(sent_messages(&rt), ["Book Tue"]);
+        assert_eq!(rt.state.composer_edit.text, "");
     }
 
     #[test]

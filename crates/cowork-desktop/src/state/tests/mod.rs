@@ -10,6 +10,7 @@ mod part_07;
 mod part_08;
 mod part_09;
 mod part_10;
+mod part_11;
 
 fn uploaded(name: &str) -> TurnAttachmentInputPart {
     TurnAttachmentInputPart::UploadedFile {

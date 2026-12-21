@@ -8,7 +8,12 @@ import { connectRustJsonRpc, startRustTestServer } from "./helpers/rustServerHar
 describe("Rust cowork-server JSON-RPC thread lifecycle, streaming turns, tools, and persistence", () => {
   test("streams turn/start, executes write tool, and cold-rehydrates thread across server restart", async () => {
     let callIndex = 0;
-    const mockServer = http.createServer((_req, res) => {
+    const mockServer = http.createServer((req, res) => {
+      if (req.method !== "POST") {
+        // The server also lists the endpoint's models; only turns are scripted here.
+        res.writeHead(404).end();
+        return;
+      }
       callIndex += 1;
       res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
       if (callIndex === 1) {
@@ -323,6 +328,11 @@ describe("Rust cowork-server JSON-RPC thread lifecycle, streaming turns, tools, 
     ];
 
     const mockServer = http.createServer((req, res) => {
+      if (req.method !== "POST") {
+        // The server also lists the endpoint's models; only turns are scripted here.
+        res.writeHead(404).end();
+        return;
+      }
       const chunks: Buffer[] = [];
       req.on("data", (chunk: Buffer) => chunks.push(chunk));
       req.on("end", () => {

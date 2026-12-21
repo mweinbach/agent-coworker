@@ -224,7 +224,12 @@ fn removed_workspace_events_and_responses_are_ignored() {
     assert!(!state.workspace_socket_by_id.contains_key("ws-1"));
     assert!(!state.thread_runtime_by_id.contains_key("th-ghost"));
     assert!(!state.pending_rpc_meta.contains_key(&88));
-    assert!(state.settings_mutation_error.is_none());
+    assert!(
+        state
+            .toasts
+            .iter()
+            .all(|t| t.tone != NotificationTone::Error)
+    );
 }
 
 #[test]

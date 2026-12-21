@@ -19,6 +19,8 @@ pub mod code_mode;
 pub mod journal;
 pub mod realm;
 pub(crate) mod sync;
+#[cfg(test)]
+mod test_child;
 pub mod transpile;
 pub mod workflow_vm;
 

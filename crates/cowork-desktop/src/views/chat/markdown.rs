@@ -1491,6 +1491,90 @@ fn split_table_segments(src: &str) -> Option<TableSplit<'_>> {
     })
 }
 
+/// Gives a table that directly follows a line of text a blank line of its own.
+///
+/// GFM lets a table interrupt a paragraph, and models write it that way all the time ("Here are
+/// the results:" and then the table), but the parser only starts one at the top of a block and
+/// would show the rows as text full of pipes.
+fn separate_tables(src: String) -> String {
+    if !src.contains('|') || !src.contains('-') {
+        return src;
+    }
+    let cells = |line: &str| {
+        let line = line.trim();
+        let line = line.strip_prefix('|').unwrap_or(line);
+        let line = line
+            .strip_suffix('|')
+            .filter(|rest| !rest.ends_with('\\'))
+            .unwrap_or(line);
+        1 + line
+            .char_indices()
+            .filter(|&(i, c)| c == '|' && !line[..i].ends_with('\\'))
+            .count()
+    };
+    let is_delimiter = |line: &str| {
+        let line = line.trim();
+        line.contains('|')
+            && line.trim_matches('|').split('|').all(|cell| {
+                let cell = cell.trim();
+                let cell = cell.strip_prefix(':').unwrap_or(cell);
+                let cell = cell.strip_suffix(':').unwrap_or(cell);
+                !cell.is_empty() && cell.bytes().all(|b| b == b'-')
+            })
+    };
+
+    let lines: Vec<&str> = src.split_inclusive('\n').collect();
+    let mut breaks = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_table = false;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let marker = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let run = marker.map_or(0, |c| trimmed.chars().take_while(|x| *x == c).count());
+        if let Some((open, len)) = fence {
+            if marker == Some(open) && run >= len && trimmed.chars().all(|c| c == open) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(c) = marker
+            && run >= 3
+        {
+            fence = Some((c, run));
+            in_table = false;
+            continue;
+        }
+        if trimmed.is_empty() {
+            in_table = false;
+            continue;
+        }
+        // A quoted table needs its marker on the blank line too; leave those alone.
+        if in_table || !trimmed.contains('|') || trimmed.starts_with('>') {
+            continue;
+        }
+        let Some(next) = lines.get(i + 1) else {
+            continue;
+        };
+        if is_delimiter(next) && cells(next) == cells(trimmed) {
+            in_table = true;
+            if i > 0 && !lines[i - 1].trim().is_empty() {
+                breaks.push(i);
+            }
+        }
+    }
+    if breaks.is_empty() {
+        return src;
+    }
+    let mut out = String::with_capacity(src.len() + breaks.len());
+    for (i, line) in lines.iter().enumerate() {
+        if breaks.contains(&i) {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 fn table_has_ref_def(src: &str) -> bool {
     let mut lines = Vec::new();
     let mut offset = 0usize;
@@ -1933,6 +2017,7 @@ fn desktop_markdown_chunk(
     external_cache: Option<Arc<ImageCache>>,
     hooks: &MarkdownHooks,
 ) -> El {
+    let normalized = separate_tables(normalized);
     let style = markdown_style(k, t, compact, None);
     let body_font = markdown_body_font(k, t, compact);
 
@@ -2886,6 +2971,38 @@ mod tests {
                 .any(|e| e.key.as_deref() == Some("tbl-test:tbl:1:code:0:copy")),
             "fenced code block keeps its copy header beside a split table"
         );
+    }
+
+    #[test]
+    fn a_table_may_directly_follow_text() {
+        let table = "| A | B |\n|---|:-:|\n| 1 | 2 |";
+        let src = separate_tables(format!("Intro\nHere it is:\n{table}\n\nOutro"));
+        let split = split_table_segments(&src).expect("table detected");
+        assert_eq!(
+            split.segments,
+            vec![
+                TableSegment::Markdown("Intro\nHere it is:"),
+                TableSegment::Table(table),
+                TableSegment::Markdown("Outro"),
+            ]
+        );
+        let bare = separate_tables("Results\nA | B\n--- | ---\n1 | 2".into());
+        assert_eq!(bare, "Results\n\nA | B\n--- | ---\n1 | 2");
+        let listed = separate_tables("- Item\n  | A | B |\n  | --- | --- |\n  | 1 | 2 |\n".into());
+        assert!(split_table_segments(&listed).is_some_and(|split| split.has_nested_table));
+
+        for unchanged in [
+            format!("Intro\n\n{table}"),
+            table.to_owned(),
+            format!("```md\nIntro\n{table}\n```"),
+            format!("~~~\n```\nIntro\n{table}\n~~~"),
+            format!("{table}\n|---|---|\n| 3 | 4 |"),
+            "a | b\nc | d".to_owned(),
+            "Either a | b | c\n--- | ---".to_owned(),
+            "Heading | x\n---".to_owned(),
+        ] {
+            assert_eq!(separate_tables(unchanged.clone()), unchanged);
+        }
     }
 
     #[test]

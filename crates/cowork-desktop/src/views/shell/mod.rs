@@ -1376,6 +1376,92 @@ mod tests {
     }
 
     #[test]
+    fn notices_show_the_newest_and_announce_failures_as_alerts() {
+        use crate::state::{NotificationRecord, NotificationTone};
+
+        let mut s = AppState {
+            scene_mode: true,
+            ..Default::default()
+        };
+        s.onboarding.completed = true;
+        for i in 0..7 {
+            s.push_toast(NotificationRecord {
+                key: format!("n{i}"),
+                title: format!("Notice {i}"),
+                tone: if i == 6 {
+                    NotificationTone::Error
+                } else {
+                    NotificationTone::Info
+                },
+                undo_archive_thread_id: (i == 5).then(|| "th-1".to_owned()),
+                ..Default::default()
+            });
+        }
+        let mut rt = Runtime::new(s, test_shell_root, (1280.0, 900.0), Env::new(true, 1.0));
+        settle_shell(&mut rt);
+        let tree = rt.a11y_json();
+        assert!(!tree.contains("Notice 1"));
+        for i in 2..7 {
+            assert!(tree.contains(&format!("Notice {i}")), "Notice {i}");
+        }
+        assert!(tree.contains("Undo"));
+        let alerts = rt.elements().iter().filter(|e| e.role == "alert").count();
+        assert_eq!(alerts, 1);
+    }
+
+    #[test]
+    fn sidebar_section_headers_fold_from_the_keyboard() {
+        use rune::{Key, KeyEvent};
+
+        fn header(s: &AppState, cx: &mut Cx<AppState>) -> El {
+            cx.web_focus();
+            let (kit, tokens) = theme::build_kit(true, false, false);
+            crate::views::base::NavHeader::new("Projects")
+                .collapsed(s.command_palette_open)
+                .on_toggle(|s: &mut AppState| s.command_palette_open = !s.command_palette_open)
+                .build(&kit, &tokens)
+        }
+        let s = AppState::default();
+        let before = s.command_palette_open;
+        let mut rt = Runtime::new(s, header, (300.0, 100.0), Env::new(true, 1.0));
+        settle_shell(&mut rt);
+        rt.key(KeyEvent::from(Key::Tab));
+        rt.key(KeyEvent::from(Key::Enter));
+        settle_shell(&mut rt);
+        assert_ne!(rt.state.command_palette_open, before);
+        rt.key(KeyEvent::from(Key::Text(" ".into())));
+        settle_shell(&mut rt);
+        assert_eq!(rt.state.command_palette_open, before);
+    }
+
+    #[test]
+    fn lm_studio_dialog_offers_a_start_only_when_cowork_can_do_it() {
+        for can_auto_start in [false, true] {
+            let mut s = AppState {
+                scene_mode: true,
+                ..Default::default()
+            };
+            s.onboarding.completed = true;
+            s.lmstudio_start_modal = Some(crate::state::LmStudioStartModalState {
+                workspace_id: "ws-1".into(),
+                can_auto_start,
+                ..Default::default()
+            });
+            let mut rt = Runtime::new(s, test_shell_root, (1280.0, 900.0), Env::new(true, 1.0));
+            settle_shell(&mut rt);
+            assert_eq!(rt.find("lmstudio-check-again").is_some(), !can_auto_start);
+            assert_eq!(
+                rt.a11y_json().contains("Start LM Studio server?"),
+                can_auto_start
+            );
+            if !can_auto_start {
+                press_shell(&mut rt, "lmstudio-check-again");
+                assert!(rt.state.lmstudio_start_modal.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn packaged_desktop_switches_expose_optional_features_without_pairing() {
         use crate::actions::{NativeCommand, NavAction};
         use crate::router::SettingsPageId;

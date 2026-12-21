@@ -413,19 +413,21 @@ fn desktop_starts_workspace_server_lists_threads_and_streams_reply() {
         let rt = state.thread_runtime_by_id.get(&thread_id);
         let ws_rt = state.workspace_runtime_by_id.get(&ws_id);
         panic!(
-            "timed out waiting for streamed reply: hits={}, ws_last_error={:?}, settings_err={:?}, thread_rt={rt:?}, toasts={:?}",
+            "timed out waiting for streamed reply: hits={}, ws_last_error={:?}, thread_rt={rt:?}, toasts={:?}",
             mock_openai.hits.load(Ordering::Relaxed),
             ws_rt.and_then(|w| w.last_error.as_deref()),
-            state.settings_mutation_error,
             state.toasts
         );
     }
 
     assert!(mock_openai.hits.load(Ordering::Relaxed) >= 1);
     assert!(
-        state.settings_mutation_error.is_none(),
-        "workspace settings failed during the round trip: {:?}",
-        state.settings_mutation_error
+        !state
+            .toasts
+            .iter()
+            .any(|toast| toast.tone == cowork_desktop::state::NotificationTone::Error),
+        "a request failed during the round trip: {:?}",
+        state.toasts
     );
     assert!(
         state

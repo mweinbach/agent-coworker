@@ -971,6 +971,11 @@ describe("raw loop attempts and repair", () => {
   test("live server repair turn disables tools so a hallucinated write neither runs nor passes validation", async () => {
     const wireRequests: Array<Record<string, unknown>> = [];
     const mockOpenAi = http.createServer((req, res) => {
+      if (req.method !== "POST") {
+        // The server also lists the endpoint's models; only turns are scripted here.
+        res.writeHead(404).end();
+        return;
+      }
       const chunks: Buffer[] = [];
       req.on("data", (chunk: Buffer) => chunks.push(chunk));
       req.on("end", () => {

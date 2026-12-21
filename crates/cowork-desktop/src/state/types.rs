@@ -503,6 +503,10 @@ pub struct ThreadRecord {
     pub unread: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<i64>,
+    /// Restored from the archive here, but not yet confirmed by the server, which may still
+    /// list the chat as archived. Saved so quitting before the server is reached cannot lose it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restore_unconfirmed: bool,
     #[serde(default)]
     pub draft: bool,
     pub provider: Option<String>,
@@ -1375,6 +1379,9 @@ pub struct NotificationRecord {
     /// because an unbreakable URL cannot wrap inside the toast.
     #[serde(default)]
     pub link: Option<String>,
+    /// The chat an "Undo" button restores, on the notice shown after archiving it.
+    #[serde(default)]
+    pub undo_archive_thread_id: Option<String>,
 }
 
 /// Long-running operation indicator displayed by `views/shell` and `views/settings`.
@@ -2102,6 +2109,9 @@ pub struct RemoteAccessState {
     pub error: Option<String>,
     #[serde(default)]
     pub relay_url: Option<String>,
+    /// The workspace whose server carries Remote Access; turning it off restarts that server.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2520,7 +2530,6 @@ pub struct AppState {
     pub libreoffice_check: Option<RuntimeLibreOfficeCheckResult>,
     pub libreoffice_status: Option<Value>,
     pub telemetry_status: Option<Value>,
-    pub settings_mutation_error: Option<String>,
     pub quick_chat_shortcut_error: Option<String>,
     pub commands_by_workspace: HashMap<String, Vec<CommandInfo>>,
     pub attachment_previews_by_key: HashMap<String, Vec<AttachmentPreviewMeta>>,
@@ -2581,6 +2590,8 @@ pub struct AppState {
     pub canvas_discard_confirm: Option<PendingCanvasTransition>,
     pub product_analytics: Option<Value>,
     pub(crate) pending_launchable_open_path: Option<String>,
+    /// The server restart waiting for the user to confirm that it may interrupt running chats.
+    pub(crate) pending_interrupting_action: Option<Action>,
     pub(crate) last_launchable_window: WindowMode,
     pub(crate) pending_launchable_paths_by_window: HashMap<WindowMode, String>,
     pub(crate) pending_confirm_dialogs_by_window: HashMap<WindowMode, ConfirmDialogRequest>,
@@ -2626,7 +2637,7 @@ pub struct AppState {
     pub(crate) last_applied_openai_connectors_rpc_id: u64,
     pub(crate) last_applied_marketplaces_rpc_id: u64,
     pub(crate) pending_workspace_server_starts: HashSet<String>,
-    pub(crate) pending_expired_archived_deletes: Vec<(String, String)>,
+    pub(crate) pending_thread_change_by_rpc_id: HashMap<u64, PendingThreadChange>,
     pub(crate) subscribed_threads_by_workspace: HashMap<String, HashSet<String>>,
     pub(crate) pending_upload_stages_by_key: HashMap<String, usize>,
     pub(crate) persisted_active_thread_id: Option<String>,
@@ -2746,7 +2757,6 @@ impl Default for AppState {
             libreoffice_check: None,
             libreoffice_status: None,
             telemetry_status: None,
-            settings_mutation_error: None,
             quick_chat_shortcut_error: None,
             commands_by_workspace: HashMap::new(),
             attachment_previews_by_key: HashMap::new(),
@@ -2787,6 +2797,7 @@ impl Default for AppState {
             canvas_discard_confirm: None,
             product_analytics: None,
             pending_launchable_open_path: None,
+            pending_interrupting_action: None,
             last_launchable_window: WindowMode::Main,
             pending_launchable_paths_by_window: HashMap::new(),
             pending_confirm_dialogs_by_window: HashMap::new(),
@@ -2828,7 +2839,7 @@ impl Default for AppState {
             last_applied_openai_connectors_rpc_id: 0,
             last_applied_marketplaces_rpc_id: 0,
             pending_workspace_server_starts: HashSet::new(),
-            pending_expired_archived_deletes: Vec::new(),
+            pending_thread_change_by_rpc_id: HashMap::new(),
             subscribed_threads_by_workspace: HashMap::new(),
             pending_upload_stages_by_key: HashMap::new(),
             persisted_active_thread_id: None,

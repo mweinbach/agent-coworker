@@ -1889,7 +1889,7 @@ fn apply_mcp_validation_event_impl(state: &mut AppState, workspace_id: &str, evt
     if state.is_active_or_sole_workspace(workspace_id) {
         apply_to_list(&mut state.mcp_servers);
     }
-    state.toasts.push(NotificationRecord {
+    state.push_toast(NotificationRecord {
         key: format!("mcp-validate:{name}"),
         title: if ok {
             format!("MCP validation passed: {name}")
@@ -1902,8 +1902,7 @@ fn apply_mcp_validation_event_impl(state: &mut AppState, workspace_id: &str, evt
         } else {
             NotificationTone::Error
         },
-        created_at_secs: state.wall_clock_secs(),
-        link: None,
+        ..NotificationRecord::default()
     });
 }
 
@@ -1935,14 +1934,13 @@ fn apply_mcp_auth_challenge_event_impl(state: &mut AppState, evt: &Value) {
         (true, None) => None,
     };
     let key = format!("mcp-auth-challenge:{name}");
-    state.toasts.retain(|t| t.key != key);
-    state.toasts.push(NotificationRecord {
+    state.push_toast(NotificationRecord {
         key,
         title: format!("Sign in to {name}"),
         description: detail,
         tone: NotificationTone::Info,
-        created_at_secs: state.wall_clock_secs(),
         link: url.map(str::to_owned),
+        ..NotificationRecord::default()
     });
 }
 
@@ -1987,7 +1985,7 @@ fn apply_mcp_auth_result_event_impl(state: &mut AppState, workspace_id: &str, ev
     state
         .toasts
         .retain(|t| t.key != challenge_key && t.key != result_key);
-    state.toasts.push(NotificationRecord {
+    state.push_toast(NotificationRecord {
         key: result_key,
         title: if ok {
             format!("MCP auth updated: {name}")
@@ -2000,7 +1998,6 @@ fn apply_mcp_auth_result_event_impl(state: &mut AppState, workspace_id: &str, ev
         } else {
             NotificationTone::Error
         },
-        created_at_secs: state.wall_clock_secs(),
-        link: None,
+        ..NotificationRecord::default()
     });
 }

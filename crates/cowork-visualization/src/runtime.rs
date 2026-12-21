@@ -10,6 +10,8 @@
 //! Invoke on a background worker thread, never inside a Rune layout or drawing callback.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::time::Duration;
 
 use cowork_protocol::genui::{
     CompiledUiProgram, MAX_GENUI_DEPTH, MAX_GENUI_HANDLERS, MAX_GENUI_HOOKS, MAX_GENUI_NODES,
@@ -41,6 +43,11 @@ const STRIPPED_GLOBALS: &[&str] = &[
 
 const MEMORY_LIMIT_BYTES: usize = 12 * 1024 * 1024;
 const TIME_LIMIT_MS: u64 = 100;
+/// How long past the time limit to wait for the engine to notice it, on a busy machine.
+const OVERRUN_GRACE: Duration = Duration::from_millis(1500);
+/// Deeply nested values overflow the default thread stack in debug builds before the engine's own
+/// guard stops them.
+const VM_STACK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SVG_CACHE_ENTRIES: usize = 64;
 
 /// Straight-alpha sRGB RGBA bitmap rasterized from a sanitized inline SVG.
@@ -110,47 +117,11 @@ pub fn evaluate_with_svg_cache(
         "complete": program.complete,
     });
 
-    let runtime = Runtime::make()
-        .globals(|_run| {
-            STRIPPED_GLOBALS
-                .iter()
-                .map(|&name| (name, HostValue::Undefined))
-                .collect::<Vec<_>>()
-        })
-        .limits(Limits {
-            timeout_ms: Some(TIME_LIMIT_MS),
-            max_heap_bytes: Some(MEMORY_LIMIT_BYTES as u64),
-            max_value_depth: Some(MAX_VALUE_DEPTH_LIMIT),
-            ..Limits::default()
-        })
-        .translate(Translate {
-            functions: TranslateFunctions::Drop,
-            promises: TranslatePromises::Await,
-        });
-    let options = ProgramOptions::new().bindings([("__cowork_input", Data::from_json(&input))]);
-    let harness = build_harness(&program.code);
-    let outcome = runtime.execute_with(harness.as_str(), &options);
-    let encoded = match outcome.result {
-        Ok(Data::String(s)) => s.to_string_lossy().into_owned(),
-        Ok(_) => return Err("UI runtime error: expected serialized JSON string output".into()),
-        Err(diag) => {
-            if matches!(
-                diag.kind,
-                DiagnosticKind::TimeoutExceeded
-                    | DiagnosticKind::SliceExceeded
-                    | DiagnosticKind::StepExceeded
-            ) {
-                return Err(format!(
-                    "UI block exceeded its {TIME_LIMIT_MS} ms JavaScript time limit"
-                ));
-            }
-            let message = diag.message_lossy();
-            return Err(format!(
-                "UI runtime error: {}",
-                message.chars().take(256).collect::<String>()
-            ));
-        }
-    };
+    let encoded = run_harness(
+        &program.source_hash,
+        build_harness(&program.code),
+        Data::from_json(&input),
+    )?;
 
     if encoded.len() > MAX_GENUI_OUTPUT_BYTES {
         return Err(format!(
@@ -171,6 +142,81 @@ pub fn evaluate_with_svg_cache(
         state: result.state,
         svgs,
     })
+}
+
+/// Runs a harness on a thread of its own and gives up on it when it overruns.
+///
+/// The engine checks its limits between steps, not inside a built-in, so a backtracking regular
+/// expression or a huge `replaceAll` can go on long after the time limit. Such a thread can't be
+/// stopped, only left behind: its block is remembered so that a resize or a click doesn't start
+/// another one.
+fn run_harness(source_hash: &str, harness: String, input: Data) -> Result<String, String> {
+    static RUNAWAY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let runaway = || RUNAWAY.lock().unwrap_or_else(PoisonError::into_inner);
+    let too_slow = || format!("UI block exceeded its {TIME_LIMIT_MS} ms JavaScript time limit");
+    if runaway().iter().any(|hash| hash == source_hash) {
+        return Err(too_slow());
+    }
+    let (send, receive) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("cowork-genui-vm".into())
+        .stack_size(VM_STACK_BYTES)
+        .spawn(move || {
+            let _ = send.send(execute_harness(&harness, input));
+        })
+        .map_err(|err| format!("UI worker unavailable: {err}"))?;
+    match receive.recv_timeout(Duration::from_millis(TIME_LIMIT_MS) + OVERRUN_GRACE) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            runaway().push(source_hash.to_owned());
+            Err(too_slow())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("UI worker stopped".into()),
+    }
+}
+
+fn execute_harness(harness: &str, input: Data) -> Result<String, String> {
+    let runtime = Runtime::make()
+        .globals(|_run| {
+            STRIPPED_GLOBALS
+                .iter()
+                .map(|&name| (name, HostValue::Undefined))
+                .collect::<Vec<_>>()
+        })
+        .limits(Limits {
+            timeout_ms: Some(TIME_LIMIT_MS),
+            max_heap_bytes: Some(MEMORY_LIMIT_BYTES as u64),
+            max_value_depth: Some(MAX_VALUE_DEPTH_LIMIT),
+            ..Limits::default()
+        })
+        .translate(Translate {
+            functions: TranslateFunctions::Drop,
+            promises: TranslatePromises::Await,
+        });
+    let options = ProgramOptions::new().bindings([("__cowork_input", input)]);
+    match runtime.execute_with(harness, &options).result {
+        Ok(Data::String(s)) => Ok(s.to_string_lossy().into_owned()),
+        Ok(_) => Err("UI runtime error: expected serialized JSON string output".into()),
+        Err(diag) => {
+            if matches!(
+                diag.kind,
+                DiagnosticKind::TimeoutExceeded
+                    | DiagnosticKind::SliceExceeded
+                    | DiagnosticKind::StepExceeded
+            ) {
+                return Err(format!(
+                    "UI block exceeded its {TIME_LIMIT_MS} ms JavaScript time limit"
+                ));
+            }
+            // The stack below the message lists wrapper lines that mean nothing to a reader.
+            let message = diag.message_lossy();
+            let message = message.split("\n    at ").next().unwrap_or_default();
+            Err(format!(
+                "UI runtime error: {}",
+                message.chars().take(256).collect::<String>()
+            ))
+        }
+    }
 }
 
 fn collect_and_rasterize_svgs(
@@ -251,7 +297,8 @@ const __userFactory = (function(
   Select, Dropdown, Chips, ChipGroup, FilterChips, TagGroup, Rating, Stars, DatePicker, DateInput, DateField, Calendar,
   Stepper, Input, TextInput, TextArea, Textarea, MultilineInput,
   Disclosure, Details, Accordion, AccordionItem, Tabs, Tab, FileRow, Handoff, List,
-  globalThis, self, window, Function, Proxy, require, URL, URLSearchParams, Headers, Buffer, TextEncoder, TextDecoder, atob, btoa, crypto, structuredClone, __cowork_input
+  Intl, structuredClone,
+  globalThis, self, window, Function, Proxy, require, URL, URLSearchParams, Headers, Buffer, TextEncoder, TextDecoder, atob, btoa, crypto, __cowork_input
 ) {{
   "use strict";
   {compiled_code}
@@ -272,7 +319,8 @@ const __rootFn = __userFactory(
   Select, Select, Chips, Chips, Chips, Chips, Rating, Rating, DatePicker, DatePicker, DatePicker, Calendar,
   "Stepper", "Input", "Input", "TextArea", "TextArea", "TextArea",
   Disclosure, Disclosure, Accordion, AccordionItem, Tabs, Tab, "FileRow", "Handoff", List,
-  undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined
+  __Intl, (value) => __clone(value),
+  undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined
 );
 return __stringify(__run(__rootFn, __input));
 }})(__cowork_input);"#
@@ -291,6 +339,287 @@ const __getProto = Object.getPrototypeOf;
 // Unforgeable identity sentinels (psychoscript does not allow calling `Symbol(...)`).
 const __EL = __freeze(__create(null));
 const __Frag = __freeze(__create(null));
+
+// The engine ships without locale data, so the usual formatting calls are implemented here:
+// English names, with the separators of the most common other locales for numbers.
+const __CURRENCY_SYMBOLS = __freeze({
+  USD: "$", EUR: "€", GBP: "£", JPY: "¥", INR: "₹", KRW: "₩", CNY: "CN¥", CAD: "CA$", AUD: "A$",
+  NZD: "NZ$", HKD: "HK$", TWD: "NT$", MXN: "MX$", BRL: "R$", ILS: "₪", VND: "₫",
+});
+const __UNIT_LABELS = __freeze({
+  percent: "%", celsius: "°C", fahrenheit: "°F", degree: " deg", kilometer: " km", meter: " m",
+  centimeter: " cm", millimeter: " mm", mile: " mi", foot: " ft", inch: " in", kilogram: " kg",
+  gram: " g", pound: " lb", ounce: " oz", liter: " L", milliliter: " mL", byte: " byte",
+  kilobyte: " kB", megabyte: " MB", gigabyte: " GB", terabyte: " TB", second: " sec",
+  minute: " min", hour: " hr", day: " days", week: " wks", month: " mths", year: " yrs",
+  millisecond: " ms", "kilometer-per-hour": " km/h", "mile-per-hour": " mph",
+});
+const __COMPACT_UNITS = [[1e12, "T", " trillion"], [1e9, "B", " billion"], [1e6, "M", " million"], [1e3, "K", " thousand"]];
+
+function __localeTag(locales) {
+  const raw = __isArray(locales) ? locales[0] : locales;
+  return typeof raw === "string" ? raw : "en-US";
+}
+
+function __digits(raw, fallback) {
+  const n = Number(raw);
+  return raw === undefined || !Number.isFinite(n) ? fallback : Math.min(20, Math.max(0, Math.floor(n)));
+}
+
+function __formatNumber(value, locales, options) {
+  const o = options && typeof options === "object" ? options : {};
+  let n = Number(value);
+  if (Number.isNaN(n)) return "NaN";
+  const negative = n < 0;
+  n = Math.abs(n);
+  const lang = __localeTag(locales).toLowerCase().split("-")[0];
+  const dotGroups = ["de", "es", "it", "pt", "nl", "id", "tr", "da", "el"].includes(lang);
+  const spaceGroups = ["fr", "ru", "pl", "uk", "cs", "sv", "nb", "no", "fi", "hu"].includes(lang);
+  const decimal = dotGroups || spaceGroups ? "," : ".";
+  const group = dotGroups ? "." : (spaceGroups ? " " : ",");
+  const percent = o.style === "percent";
+  const currency = o.style === "currency" ? String(o.currency || "USD").toUpperCase() : "";
+  if (percent) n *= 100;
+  const compact = o.notation === "compact";
+  let suffix = "";
+  if (compact && Number.isFinite(n)) {
+    for (const [size, short, long] of __COMPACT_UNITS) {
+      // 999,950 reads as 1M, not 1000K.
+      if (n >= size * 0.9995 && (n >= size || size > 1e3)) {
+        n /= size;
+        suffix = o.compactDisplay === "long" ? long : short;
+        break;
+      }
+    }
+  }
+  const usual = currency ? (["JPY", "KRW", "VND"].includes(currency) ? 0 : 2) : (percent ? 0 : 3);
+  let min = __digits(o.minimumFractionDigits, undefined);
+  let max = __digits(o.maximumFractionDigits, undefined);
+  if (compact && min === undefined && max === undefined) {
+    min = 0;
+    max = n < 99.5 && Math.round(n * 10) / 10 < 10 ? 1 : 0;
+  }
+  if (min === undefined) min = currency ? Math.min(usual, max === undefined ? usual : max) : 0;
+  if (max === undefined) max = Math.max(usual, min);
+  if (min > max) min = max;
+  let body;
+  if (!Number.isFinite(n)) {
+    body = "∞";
+  } else {
+    const significant = __digits(o.maximumSignificantDigits, 0);
+    if (significant > 0) {
+      n = Number(n.toPrecision(significant));
+      min = 0;
+      max = 20;
+      body = String(n).includes("e") ? n.toFixed(0) : String(n);
+    } else {
+      body = n < 1e21 ? n.toFixed(max) : String(n);
+    }
+    let [whole, fraction = ""] = body.split(".");
+    while (fraction.length > min && fraction.endsWith("0")) fraction = fraction.slice(0, -1);
+    whole = whole.padStart(__digits(o.minimumIntegerDigits, 1), "0");
+    if (o.useGrouping !== false && !whole.includes("e")) {
+      whole = whole.replace(/\B(?=(\d{3})+(?!\d))/g, group);
+    }
+    body = fraction ? whole + decimal + fraction : whole;
+  }
+  body += suffix;
+  if (percent) body += spaceGroups || dotGroups ? " %" : "%";
+  if (o.style === "unit") {
+    const unit = String(o.unit || "");
+    body += __own.call(__UNIT_LABELS, unit) ? __UNIT_LABELS[unit] : " " + unit;
+  }
+  if (currency) {
+    let symbol = __own.call(__CURRENCY_SYMBOLS, currency) ? __CURRENCY_SYMBOLS[currency] : currency + " ";
+    if (o.currencyDisplay === "code") symbol = currency + " ";
+    else if (o.currencyDisplay === "narrowSymbol") symbol = symbol.replace(/^[A-Z]+(?=[^A-Z\s])/, "");
+    if (dotGroups || spaceGroups) body += " " + symbol.trim();
+    else body = symbol + body;
+  }
+  const zero = !/[1-9∞]/.test(body);
+  const display = o.signDisplay;
+  if (negative && !zero && display !== "never") {
+    return o.currencySign === "accounting" ? "(" + body + ")" : "-" + body;
+  }
+  if (!negative && (display === "always" || (display === "exceptZero" && !zero))) return "+" + body;
+  return body;
+}
+
+const __MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const __WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+function __formatDate(value, options, defaults) {
+  const d = value === undefined ? new Date() : (value instanceof Date ? value : new Date(value));
+  if (Number.isNaN(d.getTime())) return "Invalid Date";
+  let o = options && typeof options === "object" ? options : {};
+  const utc = o.timeZone === "UTC" || o.timeZone === "GMT";
+  const get = (part) => (utc ? d["getUTC" + part]() : d["get" + part]());
+  const hour12 = o.hour12 !== undefined ? Boolean(o.hour12) : !(o.hourCycle === "h23" || o.hourCycle === "h24");
+  let joiner = ", ";
+  if (o.dateStyle || o.timeStyle) {
+    const styled = {};
+    if (o.dateStyle === "full") styled.weekday = "long";
+    if (o.dateStyle) {
+      styled.day = "numeric";
+      styled.year = o.dateStyle === "short" ? "2-digit" : "numeric";
+      styled.month = o.dateStyle === "short" ? "numeric" : (o.dateStyle === "medium" ? "short" : "long");
+      if (o.dateStyle === "full" || o.dateStyle === "long") joiner = " at ";
+    }
+    if (o.timeStyle) {
+      styled.hour = "numeric";
+      styled.minute = "2-digit";
+      if (o.timeStyle !== "short") styled.second = "2-digit";
+    }
+    o = styled;
+  } else if (!["weekday", "year", "month", "day", "hour", "minute", "second"].some((k) => o[k] !== undefined)) {
+    o = {};
+    if (defaults !== "time") { o.year = "numeric"; o.month = "numeric"; o.day = "numeric"; }
+    if (defaults !== "date") { o.hour = "numeric"; o.minute = "2-digit"; o.second = "2-digit"; }
+  } else if (defaults === "time" && o.hour === undefined && o.minute === undefined && o.second === undefined) {
+    o = __assign({}, o, { hour: "numeric", minute: "2-digit", second: "2-digit" });
+  }
+  const pad = (n) => String(n).padStart(2, "0");
+  const weekday = o.weekday ? (o.weekday === "long" ? __WEEKDAYS[get("Day")] : __WEEKDAYS[get("Day")].slice(0, o.weekday === "narrow" ? 1 : 3)) : "";
+  const year = o.year ? (o.year === "2-digit" ? pad(get("FullYear") % 100) : String(get("FullYear"))) : "";
+  const day = o.day ? (o.day === "2-digit" ? pad(get("Date")) : String(get("Date"))) : "";
+  let date = "";
+  if (o.month === "long" || o.month === "short" || o.month === "narrow") {
+    const name = __MONTHS[get("Month")];
+    const month = o.month === "long" ? name : name.slice(0, o.month === "narrow" ? 1 : 3);
+    date = day ? month + " " + day : month;
+    if (year) date += (day ? ", " : " ") + year;
+  } else {
+    const month = o.month ? (o.month === "2-digit" ? pad(get("Month") + 1) : String(get("Month") + 1)) : "";
+    date = [month, day, year].filter(Boolean).join("/");
+  }
+  if (weekday) date = date ? weekday + ", " + date : weekday;
+  let time = "";
+  if (o.hour !== undefined || o.minute !== undefined || o.second !== undefined) {
+    const h = get("Hours");
+    const parts = [];
+    if (o.hour !== undefined) {
+      const shown = hour12 ? (h % 12 || 12) : h;
+      parts.push(o.hour === "2-digit" || !hour12 ? pad(shown) : String(shown));
+    }
+    if (o.minute !== undefined) parts.push(parts.length || o.second !== undefined ? pad(get("Minutes")) : String(get("Minutes")));
+    if (o.second !== undefined) parts.push(parts.length ? pad(get("Seconds")) : String(get("Seconds")));
+    time = parts.join(":");
+    if (o.hour !== undefined && hour12) time += h < 12 ? " AM" : " PM";
+  }
+  return date && time ? date + joiner + time : date || time;
+}
+
+function __defineMethod(proto, name, value) {
+  __defineProperty(proto, name, { value, writable: true, configurable: true, enumerable: false });
+}
+__defineMethod(Number.prototype, "toLocaleString", function (locales, options) { return __formatNumber(this, locales, options); });
+__defineMethod(BigInt.prototype, "toLocaleString", function (locales, options) { return __formatNumber(this, locales, options); });
+__defineMethod(Date.prototype, "toLocaleString", function (_locales, options) { return __formatDate(this, options, "all"); });
+__defineMethod(Date.prototype, "toLocaleDateString", function (_locales, options) { return __formatDate(this, options, "date"); });
+__defineMethod(Date.prototype, "toLocaleTimeString", function (_locales, options) { return __formatDate(this, options, "time"); });
+
+// Classes, because the engine only allows `new` on those.
+const __Intl = __freeze({
+  NumberFormat: class {
+    constructor(locales, options) {
+      this.format = (n) => __formatNumber(n, locales, options);
+      this.resolvedOptions = () => ({ locale: __localeTag(locales) });
+    }
+  },
+  DateTimeFormat: class {
+    constructor(locales, options) {
+      this.format = (d) => __formatDate(d, options, "date");
+      this.resolvedOptions = () => ({ locale: __localeTag(locales) });
+    }
+  },
+  PluralRules: class {
+    constructor(_locales, options) {
+      const ordinal = Boolean(options && options.type === "ordinal");
+      this.select = (raw) => {
+        const n = Math.abs(Number(raw));
+        if (!ordinal) return n === 1 ? "one" : "other";
+        if (n % 100 >= 11 && n % 100 <= 13) return "other";
+        return ["other", "one", "two", "few"][n % 10] || "other";
+      };
+    }
+  },
+  RelativeTimeFormat: class {
+    constructor(_locales, options) {
+      this.format = (raw, unitRaw) => {
+        const n = Number(raw);
+        const unit = String(unitRaw).replace(/s$/, "");
+        if (options && options.numeric === "auto") {
+          if (unit === "day" && (n === 0 || n === 1 || n === -1)) return ["yesterday", "today", "tomorrow"][n + 1];
+          if (n === 0) return unit === "second" ? "now" : "this " + unit;
+          if (n === 1 || n === -1) {
+            if (["week", "month", "quarter", "year"].includes(unit)) return (n > 0 ? "next " : "last ") + unit;
+          }
+        }
+        const count = __formatNumber(Math.abs(n)) + " " + unit + (Math.abs(n) === 1 ? "" : "s");
+        return n < 0 || Object.is(n, -0) ? count + " ago" : "in " + count;
+      };
+    }
+  },
+  ListFormat: class {
+    constructor(_locales, options) {
+      const word = options && options.type === "disjunction" ? "or" : "and";
+      this.format = (raw) => {
+        const items = [...raw].map(String);
+        if (items.length < 2) return items.join("");
+        if (items.length === 2) return items[0] + " " + word + " " + items[1];
+        return items.slice(0, -1).join(", ") + ", " + word + " " + items[items.length - 1];
+      };
+    }
+  },
+});
+
+// Handlers receive the new value itself, but most React code reads it from an event. Answering
+// both means "e.target.value", "e.target.checked" and a plain value all work.
+for (const proto of [String.prototype, Number.prototype, Boolean.prototype, Array.prototype]) {
+  for (const name of ["target", "currentTarget"]) {
+    __defineProperty(proto, name, {
+      configurable: true,
+      enumerable: false,
+      get() {
+        const value = this.valueOf();
+        return { value, checked: value, valueAsNumber: Number(value) };
+      },
+    });
+  }
+  __defineMethod(proto, "preventDefault", function () {});
+  __defineMethod(proto, "stopPropagation", function () {});
+}
+
+function __clickEvent() {
+  const target = { value: null, checked: false };
+  return { type: "click", target, currentTarget: target, preventDefault() {}, stopPropagation() {} };
+}
+
+function __clone(value, seen) {
+  if (value === null || typeof value !== "object") {
+    if (typeof value === "function") throw new TypeError("structuredClone can't copy a function");
+    return value;
+  }
+  const known = seen instanceof Map ? seen : new Map();
+  if (known.has(value)) return known.get(value);
+  if (value instanceof Date) return new Date(value.getTime());
+  if (value instanceof Map) {
+    const out = new Map();
+    known.set(value, out);
+    for (const [k, v] of value) out.set(__clone(k, known), __clone(v, known));
+    return out;
+  }
+  if (value instanceof Set) {
+    const out = new Set();
+    known.set(value, out);
+    for (const v of value) out.add(__clone(v, known));
+    return out;
+  }
+  const out = __isArray(value) ? [] : {};
+  known.set(value, out);
+  for (const k of __keys(value)) out[k] = __clone(value[k], known);
+  return out;
+}
 
 function __harden() {
   try { delete globalThis.eval; } catch (_) {}
@@ -321,6 +650,7 @@ function __harden() {
     Array.prototype,
     String.prototype,
     Number.prototype,
+    BigInt.prototype,
     Boolean.prototype,
     RegExp.prototype,
     Date.prototype,
@@ -1475,6 +1805,161 @@ const HANDLER_PROPS = __freeze({
   onNavigate: true,
 });
 
+// Plain HTML the model reaches for out of habit, mapped onto the closest native component.
+const __HTML_ALIASES = __freeze({
+  figure: "Stack", fieldset: "Stack", hgroup: "Stack", address: "Stack", summary: "strong", legend: "strong",
+  dt: "strong", caption: "small", figcaption: "small", blockquote: "Well", samp: "code", var: "em",
+  mark: "span", u: "span", s: "span", del: "span", ins: "span", sub: "span", sup: "span", time: "span",
+  abbr: "span", cite: "em", q: "span", dfn: "span",
+});
+const __INLINE_TAGS = __freeze({
+  a: true, abbr: true, b: true, cite: true, code: true, del: true, dfn: true, em: true, i: true, ins: true,
+  kbd: true, label: true, mark: true, p: true, q: true, s: true, samp: true, small: true, span: true,
+  strong: true, sub: true, sup: true, time: true, u: true, var: true, Text: true, Kbd: true,
+});
+
+/** The text of inline content, or null when it holds something text can't stand in for. */
+function __inlineText(node) {
+  if (node === null || node === undefined || typeof node === "boolean") return "";
+  if (typeof node !== "object") return String(node);
+  if (__isArray(node)) {
+    let out = "";
+    for (const child of node) {
+      const part = __inlineText(child);
+      if (part === null) return null;
+      out += part;
+    }
+    return out;
+  }
+  if (node.$$typeof !== __EL) return null;
+  if (node.type === "br") return "\n";
+  if (node.type === __Frag || (typeof node.type === "string" && __own.call(__INLINE_TAGS, node.type))) {
+    return __inlineText(node.children);
+  }
+  return null;
+}
+
+function __isTag(node, name) {
+  return Boolean(node) && node.$$typeof === __EL && node.type === name;
+}
+
+function __htmlSelect(node) {
+  const options = [];
+  let placeholder = node.props.placeholder;
+  let initial;
+  const walk = (items) => {
+    for (const item of items) {
+      if (__isTag(item, "optgroup") || (item && item.$$typeof === __EL && item.type === __Frag)) {
+        walk(item.children);
+      } else if (__isTag(item, "option")) {
+        const label = item.props.label !== undefined ? String(item.props.label) : (__inlineText(item.children) || "");
+        const value = item.props.value !== undefined ? item.props.value : label;
+        // An empty first option is how HTML spells a placeholder.
+        if (value === "" && options.length === 0 && placeholder === undefined) {
+          placeholder = label;
+          continue;
+        }
+        if (item.props.selected || initial === undefined) initial = item.props.selected ? value : initial;
+        options.push({ label, value, disabled: Boolean(item.props.disabled) });
+      }
+    }
+  };
+  walk(node.children);
+  const props = __assign({}, node.props, { options });
+  if (placeholder !== undefined) props.placeholder = placeholder;
+  if (props.value === undefined && props.defaultValue === undefined) {
+    if (initial !== undefined) props.defaultValue = initial;
+    else if (placeholder === undefined && options.length) props.defaultValue = options[0].value;
+  }
+  return __h(Select, props);
+}
+
+function __htmlTable(node) {
+  const head = [];
+  const body = [];
+  let caption = null;
+  const walk = (items, inHead) => {
+    for (const item of items) {
+      if (!item || item.$$typeof !== __EL) continue;
+      if (item.type === "thead") walk(item.children, true);
+      else if (item.type === "tbody" || item.type === "tfoot" || item.type === __Frag) walk(item.children, inHead);
+      else if (item.type === "caption") caption = item;
+      else if (item.type === "tr") {
+        const cells = item.children.filter((c) => __isTag(c, "td") || __isTag(c, "th"));
+        const isHead = inHead || (head.length === 0 && body.length === 0 && cells.length > 0 && cells.every((c) => c.type === "th"));
+        (isHead ? head : body).push(cells);
+      }
+    }
+  };
+  walk(node.children, false);
+  const wide = (cell) => Number(cell.props.colSpan ?? cell.props.colspan ?? 1) > 1 || Number(cell.props.rowSpan ?? cell.props.rowspan ?? 1) > 1;
+  const alignOf = (cell) => cell && (cell.props.align || (cell.props.style && cell.props.style.textAlign));
+  const toCell = (cell) => {
+    if (wide(cell)) return null;
+    const only = cell.children.length === 1 ? cell.children[0] : null;
+    if (only && only.$$typeof === __EL && only.type === "Badge") {
+      const label = only.props.label !== undefined ? String(only.props.label) : __inlineText(only.children);
+      return label === null ? null : { text: label, tone: only.props.tone, badge: true };
+    }
+    return __inlineText(cell.children);
+  };
+  const labels = head.length === 1 ? head[0].map(toCell) : [];
+  const rows = body.map((cells) => cells.map(toCell));
+  const flat = labels.length > 0 && labels.every((l) => typeof l === "string") && rows.every((r) => r.every((c) => c !== null));
+  if (flat) {
+    const columns = labels.map((label, i) => ({ key: String(i), label: label.trim() || " ", align: alignOf(head[0][i]) || alignOf(body[0] && body[0][i]) }));
+    const table = __h("Table", { columns, rows });
+    return caption ? __h("Stack", { gap: "xs" }, table, __h("small", { muted: true }, ...caption.children)) : table;
+  }
+  const line = (cells, strong) => __h(
+    "Row",
+    { align: "start", gap: "md", wrap: false },
+    ...cells.map((c) => __h("Stack", { gap: "xs", grow: 1 }, ...(strong ? [__h("strong", null, ...c.children)] : c.children)))
+  );
+  const lines = head.map((cells) => line(cells, true)).concat(body.map((cells) => line(cells, false)));
+  if (caption) lines.push(__h("small", { muted: true }, ...caption.children));
+  return __h("Stack", { gap: "sm" }, ...lines);
+}
+
+function __htmlElement(node) {
+  switch (node.type) {
+    case "select": return __htmlSelect(node);
+    case "table": return __htmlTable(node);
+    case "pre": {
+      const inner = node.children.find((c) => __isTag(c, "code"));
+      const lang = /language-([\w-]+)/.exec(String((inner || node).props.className || ""));
+      const code = __inlineText(node.children);
+      return code === null ? null : __h("CodeBlock", { code, language: lang ? lang[1] : undefined });
+    }
+    case "details": {
+      const summary = node.children.find((c) => __isTag(c, "summary"));
+      const title = (summary && __inlineText(summary.children)) || "Details";
+      return __h(
+        Disclosure,
+        { title, defaultOpen: Boolean(node.props.open || node.props.defaultOpen) },
+        ...node.children.filter((c) => c !== summary)
+      );
+    }
+    case "dl": {
+      const items = __flatten(node.children.map((c) => (__isTag(c, "div") ? c.children : c)), []);
+      const out = [];
+      for (let i = 0; i < items.length; i++) {
+        const next = items[i + 1];
+        const label = __isTag(items[i], "dt") ? __inlineText(items[i].children) : null;
+        const value = __isTag(next, "dd") ? __inlineText(next.children) : null;
+        if (label !== null && value !== null) {
+          out.push(__h("KeyValue", { label, value }));
+          i++;
+        } else {
+          out.push(__isTag(items[i], "dd") ? __h("Stack", { gap: "xs" }, ...items[i].children) : items[i]);
+        }
+      }
+      return __h("Stack", { gap: "xs" }, ...out);
+    }
+    default: return null;
+  }
+}
+
 function __renderNode(node, path, depth) {
   if (depth > MAX_DEPTH) throw new Error("UI nesting depth exceeded");
   if (node === null || node === undefined || typeof node === "boolean") return null;
@@ -1550,10 +2035,14 @@ function __renderNode(node, path, depth) {
     return __renderNode(__h("Stack", { gap: "xs" }, ...items), path, depth);
   }
 
+  if (rawTag === "br") return { kind: "text", text: "\n" };
+  const native = __htmlElement(node);
+  if (native) return __renderNode(native, path, depth);
+
   const props = {};
   const handlers = {};
   const ks = __keys(node.props);
-  let tag = rawTag;
+  let tag = __own.call(__HTML_ALIASES, rawTag) ? __HTML_ALIASES[rawTag] : rawTag;
   if (rawTag === "input") {
     const t = String(node.props.type || "text").toLowerCase();
     if (t === "checkbox") tag = "Checkbox";
@@ -1639,7 +2128,9 @@ function __run(rootFn, input) {
     const fn = __own.call(__handlers, input.event.handler) ? __handlers[input.event.handler] : null;
     if (typeof fn === "function") {
       __dirty = false;
-      fn(input.event.payload);
+      const payload = input.event.payload;
+      const bare = payload === null || payload === undefined;
+      fn(bare && /:on(Click|Press|Submit)$/.test(input.event.handler) ? __clickEvent() : payload);
       if (__dirty) {
         tree = __renderPass(rootFn, props);
       }
@@ -1941,7 +2432,6 @@ mod tests {
   typeof crypto,
   typeof TextEncoder,
   typeof TextDecoder,
-  typeof structuredClone,
   typeof require,
   typeof URL,
   typeof URLSearchParams,
@@ -1961,10 +2451,302 @@ mod tests {
             None,
         )
         .expect("eval");
-        let expected = std::iter::repeat_n("undefined", 12)
+        let expected = std::iter::repeat_n("undefined", 11)
             .collect::<Vec<_>>()
             .join(",");
         let dbg = format!("{:?}", eval.tree);
         assert!(dbg.contains(&expected), "{dbg}");
+    }
+
+    fn eval_event(src: &str, event: Option<(&str, Value)>) -> UiNode {
+        let program = crate::compiler::compile(src, true).unwrap_or_else(|e| panic!("{src}: {e}"));
+        let event = event.map(|(handler, payload)| UiEvent {
+            handler: handler.to_owned(),
+            payload,
+        });
+        evaluate(
+            &program,
+            &UiStateSnapshot::new(),
+            &UiTheme::light_default(),
+            480.0,
+            event.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("{src}: {e}"))
+        .tree
+    }
+
+    fn text_of(node: &UiNode) -> String {
+        match node {
+            UiNode::Text { text } => text.clone(),
+            UiNode::Fragment { children } | UiNode::Element { children, .. } => {
+                children.iter().map(text_of).collect()
+            }
+        }
+    }
+
+    fn assert_js(cases: &[(&str, &str)]) {
+        for (expr, expected) in cases {
+            let tree = eval_event(&format!("<Text>{{{expr}}}</Text>"), None);
+            assert_eq!(text_of(&tree), *expected, "{expr}");
+        }
+    }
+
+    #[test]
+    fn numbers_format_like_a_browser() {
+        assert_js(&[
+            ("(1234567.891).toLocaleString()", "1,234,567.891"),
+            ("(0).toLocaleString()", "0"),
+            ("(-1234.5).toLocaleString('en-US')", "-1,234.5"),
+            (
+                "(1234.5).toLocaleString('en-US', { style: 'currency', currency: 'USD' })",
+                "$1,234.50",
+            ),
+            (
+                "(-1234.5).toLocaleString(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })",
+                "-$1,235",
+            ),
+            (
+                "(1234.5).toLocaleString('de-DE', { style: 'currency', currency: 'EUR' })",
+                "1.234,50 €",
+            ),
+            (
+                "(5000).toLocaleString('ja-JP', { style: 'currency', currency: 'JPY' })",
+                "¥5,000",
+            ),
+            (
+                "(0.256).toLocaleString('en-US', { style: 'percent' })",
+                "26%",
+            ),
+            (
+                "(0.256).toLocaleString('en-US', { style: 'percent', minimumFractionDigits: 1 })",
+                "25.6%",
+            ),
+            (
+                "(3).toLocaleString('en-US', { minimumFractionDigits: 2 })",
+                "3.00",
+            ),
+            (
+                "(1234.5678).toLocaleString('en-US', { maximumFractionDigits: 1 })",
+                "1,234.6",
+            ),
+            (
+                "(1234567).toLocaleString('en-US', { notation: 'compact' })",
+                "1.2M",
+            ),
+            (
+                "(999950).toLocaleString('en-US', { notation: 'compact' })",
+                "1M",
+            ),
+            (
+                "(15300).toLocaleString('en-US', { notation: 'compact' })",
+                "15K",
+            ),
+            (
+                "(950).toLocaleString('en-US', { notation: 'compact' })",
+                "950",
+            ),
+            (
+                "new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', notation: 'compact' }).format(2500000)",
+                "$2.5M",
+            ),
+            (
+                "new Intl.NumberFormat('en-US', { signDisplay: 'always' }).format(5)",
+                "+5",
+            ),
+            (
+                "new Intl.NumberFormat('en-US', { style: 'unit', unit: 'kilometer' }).format(12)",
+                "12 km",
+            ),
+            (
+                "[1,2,3,11,22].map((n) => new Intl.PluralRules('en', { type: 'ordinal' }).select(n)).join()",
+                "one,two,few,other,two",
+            ),
+            (
+                "new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(-1, 'day')",
+                "yesterday",
+            ),
+            (
+                "new Intl.ListFormat('en').format(['a', 'b', 'c'])",
+                "a, b, and c",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn dates_format_like_a_browser() {
+        let at = "new Date(2026, 11, 5, 15, 4, 9)";
+        for (call, expected) in [
+            ("toLocaleDateString()", "12/5/2026"),
+            ("toLocaleTimeString()", "3:04:09 PM"),
+            ("toLocaleString()", "12/5/2026, 3:04:09 PM"),
+            (
+                "toLocaleDateString('en-US', { month: 'short', day: 'numeric' })",
+                "Dec 5",
+            ),
+            (
+                "toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })",
+                "Saturday, December 5, 2026",
+            ),
+            (
+                "toLocaleDateString('en-US', { month: 'long', year: 'numeric' })",
+                "December 2026",
+            ),
+            (
+                "toLocaleDateString('en-US', { dateStyle: 'medium' })",
+                "Dec 5, 2026",
+            ),
+            (
+                "toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })",
+                "3:04 PM",
+            ),
+            (
+                "toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })",
+                "15:04",
+            ),
+        ] {
+            assert_js(&[(&format!("{at}.{call}"), expected)]);
+        }
+        assert_js(&[
+            (
+                "new Date('2026-12-05T23:30:00Z').toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'short' })",
+                "Sat",
+            ),
+            ("new Date('nope').toLocaleDateString()", "Invalid Date"),
+            (
+                "new Intl.DateTimeFormat('en-US', { month: 'short' }).format(new Date(2026, 0, 2))",
+                "Jan",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn handlers_may_read_the_value_or_a_dom_style_event() {
+        let cases = [
+            ("Input", "(v) => set(v)", json!("hi"), "hi"),
+            (
+                "Input",
+                "(e) => { e.preventDefault(); set(e.target.value) }",
+                json!("hi"),
+                "hi",
+            ),
+            (
+                "Slider",
+                "(e) => set(Number(e.target.value) + 1)",
+                json!(7),
+                "8",
+            ),
+            (
+                "Checkbox",
+                "(e) => set(String(e.target.checked))",
+                json!(true),
+                "true",
+            ),
+            (
+                "Checkbox",
+                "(e) => set(String(e.currentTarget.checked))",
+                json!(false),
+                "false",
+            ),
+        ];
+        for (tag, handler, payload, expected) in cases {
+            let src = format!(
+                "const [x, set] = useState('')\n<Stack><{tag} onChange={{{handler}}} /><Text>{{x}}</Text></Stack>"
+            );
+            let tree = eval_event(&src, Some(("0.c.0:onChange", payload)));
+            assert_eq!(text_of(&tree), expected, "{src}");
+        }
+        let click = "const [n, set] = useState(0)\n<Button onClick={(e) => { e.stopPropagation(); set(n + 1) }}>{n}</Button>";
+        assert_eq!(
+            text_of(&eval_event(click, Some(("0.c:onClick", Value::Null)))),
+            "1"
+        );
+    }
+
+    #[test]
+    fn plain_html_becomes_native_components() {
+        let element = |src: &str| match eval_event(src, None) {
+            UiNode::Element {
+                tag,
+                props,
+                children,
+                ..
+            } => (tag, Value::Object(props), children),
+            other => panic!("{src}: {other:?}"),
+        };
+        let (tag, props, _) = element(
+            "<table><thead><tr><th>Name</th><th align=\"right\">Qty</th></tr></thead><tbody><tr><td><strong>A</strong> x</td><td>{2}</td></tr><tr><td>B</td><td><Badge tone=\"success\">ok</Badge></td></tr></tbody></table>",
+        );
+        assert_eq!(tag, "Table");
+        assert_eq!(
+            props["columns"][1],
+            json!({ "key": "1", "label": "Qty", "align": "right" })
+        );
+        assert_eq!(props["rows"][0], json!(["A x", "2"]));
+        assert_eq!(
+            props["rows"][1][1],
+            json!({ "text": "ok", "tone": "success", "badge": true })
+        );
+
+        // A cell with a control in it can't be plain text, so the rows are laid out instead.
+        let (tag, _, children) =
+            element("<table><tr><td>A</td><td><Button>Go</Button></td></tr></table>");
+        assert_eq!((tag.as_str(), children.len()), ("Stack", 1));
+
+        let (tag, props, _) = element(
+            "<select><option value=\"\">Pick one</option><option value=\"a\">Alpha</option><option selected>Beta</option></select>",
+        );
+        assert_eq!(tag, "Select");
+        assert_eq!(props["placeholder"], "Pick one");
+        assert_eq!(props["value"], "Beta");
+        assert_eq!(
+            props["options"][0],
+            json!({ "label": "Alpha", "value": "a", "disabled": false })
+        );
+
+        let (tag, props, _) =
+            element("<pre><code className=\"language-js\">{`let a = 1`}</code></pre>");
+        assert_eq!(
+            (tag.as_str(), &props["code"], &props["language"]),
+            ("CodeBlock", &json!("let a = 1"), &json!("js"))
+        );
+        let (tag, props, _) = element("<details><summary>More</summary><p>Text</p></details>");
+        assert_eq!(
+            (tag.as_str(), &props["title"], &props["open"]),
+            ("Disclosure", &json!("More"), &json!(false))
+        );
+    }
+
+    #[test]
+    fn structured_clone_copies_deeply() {
+        assert_js(&[(
+            "(() => { const a = { n: [1, { b: 2 }] }; const c = structuredClone(a); c.n[1].b = 3; return a.n[1].b + ',' + c.n[1].b })()",
+            "2,3",
+        )]);
+    }
+
+    #[test]
+    fn a_builtin_that_overruns_is_abandoned_and_not_started_again() {
+        // About three seconds of work inside one call, so nothing is left running afterwards.
+        let src =
+            "const s = 'a'.repeat(1e5).replaceAll('a', 'b'.repeat(4000))\n<Text>{s.length}</Text>";
+        let program = crate::compiler::compile(src, true).expect("compile");
+        let run = || {
+            let started = std::time::Instant::now();
+            let result = evaluate(
+                &program,
+                &UiStateSnapshot::new(),
+                &UiTheme::light_default(),
+                480.0,
+                None,
+            );
+            (result, started.elapsed())
+        };
+        let (first, _) = run();
+        // A fast machine may finish the call and stop at the engine's own check instead.
+        let Err(err) = first else { return };
+        assert!(err.contains("time limit") || err.contains("emory"), "{err}");
+        if err.contains("time limit") {
+            assert!(run().1 < Duration::from_millis(TIME_LIMIT_MS + 1500));
+        }
     }
 }

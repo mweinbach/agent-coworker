@@ -80,6 +80,13 @@ impl ToolAccessTab {
     }
 }
 
+/// What the Manage Models dialog asks about before doing it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManageModelsConfirm {
+    RemoveCustomModel(String),
+    ResetDefaults,
+}
+
 /// Open right-click context menu for a model row inside the Manage Models dialog.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ManageModelContextMenu {
@@ -132,6 +139,8 @@ pub struct SettingsUiState {
     pub chats_search_edit: TextEdit,
     pub chats_workspace_filter: Option<String>,
     pub chats_confirm_delete_id: Option<String>,
+    /// The auto-delete period waiting for confirmation because it would delete chats now.
+    pub chats_confirm_retention_days: Option<u32>,
     pub(crate) conversation_import: Option<super::conversation_import::ImportDialog>,
     pub import_selected_sources: HashSet<String>,
     pub import_path_edit: TextEdit,
@@ -152,6 +161,8 @@ pub struct SettingsUiState {
     pub manage_models_workspace_id: Option<String>,
     pub manage_models_for: Option<String>,
     pub manage_models_context_menu: Option<ManageModelContextMenu>,
+    /// The destructive change in the Manage Models dialog waiting for confirmation.
+    pub manage_models_confirm: Option<ManageModelsConfirm>,
     pub provider_search_edit: TextEdit,
     pub models_search_edit: TextEdit,
     pub api_key_edit: TextEdit,
@@ -369,6 +380,7 @@ impl Default for SettingsUiState {
             chats_search_edit: TextEdit::new(""),
             chats_workspace_filter: None,
             chats_confirm_delete_id: None,
+            chats_confirm_retention_days: None,
             conversation_import: None,
             import_selected_sources: HashSet::from([
                 "codex".to_string(),
@@ -388,6 +400,7 @@ impl Default for SettingsUiState {
             manage_models_workspace_id: None,
             manage_models_for: None,
             manage_models_context_menu: None,
+            manage_models_confirm: None,
             provider_search_edit: TextEdit::new(""),
             models_search_edit: TextEdit::new(""),
             api_key_edit: TextEdit::new(""),

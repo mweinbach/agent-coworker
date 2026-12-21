@@ -21,15 +21,17 @@ impl AppState {
         flush_pending_workspace_defaults_impl(self, workspace_id, connection_ready)
     }
 
-    pub(super) fn flush_pending_expired_archived_deletes(&mut self, workspace_id: &str) {
-        flush_pending_expired_archived_deletes_impl(self, workspace_id)
+    /// Asks the server to delete the archived chats in `listed` (the `threads` of a
+    /// `thread/list` response that was just applied) that are older than
+    /// `desktop_settings.archived_chats_auto_delete_days`. Runs only on a fresh list, so an
+    /// archive state cached here cannot delete a chat that was restored elsewhere.
+    pub(super) fn enforce_archived_chat_retention(&mut self, listed: &[Value]) {
+        enforce_archived_chat_retention_impl(self, listed)
     }
 
-    /// Enforces `desktop_settings.archived_chats_auto_delete_days` by pruning expired archived
-    /// threads, removing their local transcripts, and requesting server-side session deletion
-    /// (immediately when connected, or once the workspace WS initializes).
-    pub(super) fn enforce_archived_chat_retention(&mut self, workspace_filter: Option<&str>) {
-        enforce_archived_chat_retention_impl(self, workspace_filter)
+    /// How many archived chats an auto-delete period of `days` would delete now.
+    pub(crate) fn expired_archived_chat_count(&self, days: u32) -> usize {
+        expired_archived_chat_count_impl(self, days)
     }
 
     pub(super) fn record_thread_workspace(&mut self, thread_id: &str, workspace_id: &str) {
@@ -399,139 +401,91 @@ fn flush_pending_workspace_defaults_impl(
     }
 }
 
-fn flush_pending_expired_archived_deletes_impl(state: &mut AppState, workspace_id: &str) {
-    let mut to_delete: Vec<String> = Vec::new();
-    state
-        .pending_expired_archived_deletes
-        .retain(|(ws_id, tid)| {
-            if ws_id == workspace_id {
-                if !to_delete.iter().any(|existing| existing == tid) {
-                    to_delete.push(tid.clone());
-                }
-                false
-            } else {
-                true
-            }
-        });
-    if to_delete.is_empty() {
-        return;
-    }
-    let cwd = state.workspace_path(workspace_id);
-    for target_session_id in to_delete {
-        if state
-            .pending_delete_threads_by_rpc_id
-            .values()
-            .any(|existing| existing == &target_session_id)
-        {
-            continue;
-        }
-        let params = SessionDeleteParams {
-            cwd: cwd.clone(),
-            target_session_id: target_session_id.clone(),
-            if_archived_at: None,
-        };
-        if let Some(req_id) =
-            state.send_ws_typed(workspace_id, "cowork/session/delete", &params, false)
-        {
-            state
-                .pending_delete_threads_by_rpc_id
-                .insert(req_id, target_session_id);
-        }
-    }
+fn archived_chat_is_expired(archived_at: i64, now_ms: i64, days: u32) -> bool {
+    archived_at > 0
+        && now_ms.saturating_sub(archived_at) > i64::from(days).saturating_mul(86_400_000)
 }
 
-fn enforce_archived_chat_retention_impl(state: &mut AppState, workspace_filter: Option<&str>) {
+fn expired_archived_chat_count_impl(state: &AppState, days: u32) -> usize {
+    if days == 0 {
+        return 0;
+    }
+    let now_ms = state.wall_clock_ms();
+    let archived_threads = state
+        .threads
+        .iter()
+        .filter(|thread| thread.archived && !thread.draft)
+        .map(|thread| {
+            let archived_at = thread.archived_at.unwrap_or(thread.updated_at);
+            (thread.id.as_str(), archived_at)
+        });
+    let summaries = state
+        .archived_threads
+        .iter()
+        .map(|thread| (thread.id.as_str(), thread.archived_at));
+    archived_threads
+        .chain(summaries)
+        .filter(|&(id, archived_at)| {
+            archived_chat_is_expired(archived_at, now_ms, days)
+                && !state.has_unconfirmed_restore(id)
+        })
+        .map(|(id, _)| id)
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+fn enforce_archived_chat_retention_impl(state: &mut AppState, listed: &[Value]) {
     let days = state.desktop_settings.archived_chats_auto_delete_days;
     if days == 0 {
         return;
     }
-    let threshold_ms = i64::from(days).saturating_mul(86_400_000);
     let now_ms = state.wall_clock_ms();
-
-    // Collect `(workspace_id, thread_id, server_session_id, is_draft)`.
-    let mut expired: Vec<(String, String, Option<String>, bool)> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-
-    for t in &state.threads {
-        if !t.archived {
+    for thread in listed {
+        let Some(id) = thread.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        // Only the server's own archive time can be checked by the server again when it
+        // deletes, so a chat listed without one is left alone.
+        let Some(archived_at) = thread
+            .get("archivedAt")
+            .and_then(Value::as_str)
+            .filter(|_| thread.get("archived").and_then(Value::as_bool) == Some(true))
+        else {
+            continue;
+        };
+        if !archived_chat_is_expired(parse_timestamp_ms(thread.get("archivedAt")), now_ms, days) {
             continue;
         }
-        if workspace_filter.is_some_and(|ws| t.workspace_id != ws) {
+        let Some(workspace_id) = state
+            .threads
+            .iter()
+            .find(|record| record.id == id && record.archived)
+            .map(|record| record.workspace_id.clone())
+        else {
             continue;
-        }
-        let archived_at = t.archived_at.unwrap_or(t.updated_at);
-        if archived_at > 0
-            && now_ms.saturating_sub(archived_at) > threshold_ms
-            && seen_ids.insert(t.id.clone())
-        {
-            let server_sid = if t.draft {
-                None
-            } else {
-                Some(
-                    t.session_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(t.id.as_str())
-                        .to_string(),
-                )
-            };
-            expired.push((t.workspace_id.clone(), t.id.clone(), server_sid, t.draft));
-        }
-    }
-
-    for a in &state.archived_threads {
-        if workspace_filter.is_some_and(|ws| a.workspace_id != ws) {
-            continue;
-        }
-        if a.archived_at > 0
-            && now_ms.saturating_sub(a.archived_at) > threshold_ms
-            && seen_ids.insert(a.id.clone())
-        {
-            expired.push((
-                a.workspace_id.clone(),
-                a.id.clone(),
-                Some(a.id.clone()),
-                false,
-            ));
-        }
-    }
-
-    if expired.is_empty() {
-        return;
-    }
-
-    for (ws_id, thread_id, server_sid, is_draft) in expired {
-        state.reconcile_deleted_thread(&ws_id, &thread_id);
-        if !is_draft
-            && let Some(target_session_id) = server_sid
-            && !state
+        };
+        if state.has_unconfirmed_restore(id)
+            || !state.is_workspace_ws_connected(&workspace_id)
+            || state
                 .pending_delete_threads_by_rpc_id
                 .values()
-                .any(|existing| existing == &target_session_id)
+                .any(|existing| existing == id)
         {
-            if state.is_workspace_ws_connected(&ws_id) {
-                let params = SessionDeleteParams {
-                    cwd: state.workspace_path(&ws_id),
-                    target_session_id: target_session_id.clone(),
-                    if_archived_at: None,
-                };
-                if let Some(req_id) =
-                    state.send_ws_typed(&ws_id, "cowork/session/delete", &params, false)
-                {
-                    state
-                        .pending_delete_threads_by_rpc_id
-                        .insert(req_id, target_session_id);
-                }
-            } else if !state
-                .pending_expired_archived_deletes
-                .iter()
-                .any(|(w, t)| w == &ws_id && t == &target_session_id)
-            {
-                state
-                    .pending_expired_archived_deletes
-                    .push((ws_id, target_session_id));
-            }
+            continue;
+        }
+        let params = SessionDeleteParams {
+            cwd: state.workspace_path(&workspace_id),
+            target_session_id: id.to_string(),
+            if_archived_at: Some(archived_at.to_string()),
+        };
+        // The chat stays here until the server confirms: it refuses when the chat was
+        // restored or archived again in the meantime.
+        if let Some(request_id) =
+            state.send_ws_typed(&workspace_id, "cowork/session/delete", &params, false)
+        {
+            state
+                .pending_delete_threads_by_rpc_id
+                .insert(request_id, id.to_string());
         }
     }
 }

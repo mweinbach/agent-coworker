@@ -669,8 +669,17 @@ fn build_workspace_step(
                 (!message.trim().is_empty()).then(|| message.clone()),
                 true,
             ),
-            _ => ("Ready", Tone::Success, None, false),
+            _ => (
+                "Not running",
+                Tone::Neutral,
+                Some("The workspace server is stopped.".to_owned()),
+                false,
+            ),
         };
+        let can_retry = !matches!(
+            rt.map(|r| &r.server_state),
+            Some(ServerLifecycleState::Running { .. } | ServerLifecycleState::Starting { .. })
+        );
 
         let mut ws_card = col()
             .w_full()
@@ -710,6 +719,22 @@ fn build_workspace_step(
                     .font(t.caption)
                     .color(if is_error { t.danger } else { t.text_muted })
                     .wrap(),
+            );
+        }
+        if can_retry {
+            let workspace_id = ws.id.clone();
+            ws_card = ws_card.child(
+                row().w_full().child(
+                    secondary_button(if is_error { "Retry" } else { "Start server" })
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| {
+                            s.dispatch(Action::Native(NativeAction::RestartWorkspaceServer(
+                                workspace_id.clone(),
+                            )));
+                        })
+                        .build(k)
+                        .key("onboarding-workspace-retry"),
+                ),
             );
         }
 
@@ -1931,7 +1956,7 @@ fn build_first_thread_step(s: &AppState, k: &Kit, t: &ThemeTokens) -> (El, El) {
 }
 
 fn push_skip_confirm_dialog(k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
-    let desc = "You haven't finished adding a workspace or connecting a model provider yet. You can reopen guided setup anytime from Settings → Developer.";
+    let desc = "You haven't finished adding a workspace or connecting a model provider yet. You can reopen guided setup anytime from Settings → Diagnostics.";
 
     let footer = row()
         .w_full()
@@ -2167,7 +2192,6 @@ mod tests {
         older.id = "older".into();
         older.one_off_chat = true;
         s.workspaces.insert(0, older);
-        s.settings_mutation_error = Some("WebSocket not connected".into());
         s.workspace_runtime_by_id
             .entry("older".into())
             .or_default()
@@ -2516,6 +2540,66 @@ mod tests {
                 let rgba = render_offscreen_rgba(&gpu, &mut renderer, &mut rt, dark);
                 maybe_save_snap(&format!("06_skip_confirm_{suffix}"), &rgba, 2.0);
             }
+        }
+    }
+
+    #[test]
+    fn workspace_step_tells_a_stopped_server_from_a_ready_one_and_can_start_it() {
+        for (server_state, label, button) in [
+            (
+                ServerLifecycleState::Stopped,
+                "Not running",
+                Some("Start server"),
+            ),
+            (
+                ServerLifecycleState::Failed {
+                    message: "port in use".into(),
+                },
+                "port in use",
+                Some("Retry"),
+            ),
+            (
+                ServerLifecycleState::Running {
+                    port: 4100,
+                    ws_url: "ws://127.0.0.1:4100".into(),
+                },
+                "Ready",
+                None,
+            ),
+        ] {
+            let mut s = AppState::default();
+            s.workspaces
+                .push(WorkspaceRecord::new("ws-1", "Reports", "/tmp/reports", 1));
+            s.active_workspace_id = Some("ws-1".into());
+            s.workspace_runtime_by_id.insert(
+                "ws-1".into(),
+                WorkspaceRuntime {
+                    server_state,
+                    ..Default::default()
+                },
+            );
+            s.shell_ui.onboarding_step = 1;
+            let mut rt = Runtime::new(s, test_shell_root, (1280.0, 900.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.frame(1.0);
+            let tree = rt.a11y_json();
+            assert!(tree.contains(label), "{label}");
+            let Some(button) = button else {
+                assert!(rt.find("onboarding-workspace-retry").is_none());
+                continue;
+            };
+            assert!(tree.contains(button), "{button}");
+            click_key(&mut rt, "onboarding-workspace-retry");
+            assert!(
+                rt.state
+                    .services
+                    .emitted_native_commands
+                    .iter()
+                    .any(|cmd| matches!(
+                        cmd,
+                        crate::actions::NativeCommand::StartWorkspaceServer { .. }
+                    ))
+            );
         }
     }
 

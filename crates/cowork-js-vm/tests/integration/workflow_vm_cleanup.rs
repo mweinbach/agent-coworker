@@ -187,8 +187,8 @@ async fn workflow_execution_error_cancels_outstanding_agent_before_cleanup() {
     );
 }
 
-/// A valid workflow whose module initialisation never settles. QuickJS has no JavaScript left to
-/// run, so the isolate's interrupt handler never fires; only the host-side deadline can end it.
+/// A valid workflow whose module initialisation never settles. The VM has no JavaScript left to
+/// run, so it checks no limits of its own; only the host-side deadline can end it.
 const PENDING_TOP_LEVEL_AWAIT: &str = r#"
     await new Promise(() => {});
     export const meta = { name: "stuck", description: "never finishes module init", phases: ["one"] };

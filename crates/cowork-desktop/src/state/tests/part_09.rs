@@ -204,6 +204,7 @@ fn create_thread_section_survives_stale_thread_list_before_acknowledgement() {
     assert_eq!(thread.section_id.as_deref(), Some(section_id.as_str()));
 
     // Once acknowledged, the server's lists are authoritative again.
+    state.apply_ws_response("ws-1", sent[0].0, "thread/section/set", Ok(json!({})));
     state.apply_ws_response(
         "ws-1",
         9_002,

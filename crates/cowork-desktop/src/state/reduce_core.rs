@@ -116,6 +116,13 @@ fn dispatch_impl(state: &mut AppState, action: Action) {
     ) {
         state.shared_dirty = true;
     }
+    if let Some(action) = state.hold_interrupting_action(action) {
+        dispatch_unguarded(state, action);
+    }
+}
+
+/// Reduces an action that needs no confirmation, or already has it.
+pub(super) fn dispatch_unguarded(state: &mut AppState, action: Action) {
     match action {
         Action::Navigate(nav) => state.reduce_nav(nav),
         Action::Shell(shell) => state.reduce_shell(shell),
@@ -277,11 +284,11 @@ fn reduce_nav_impl(state: &mut AppState, action: NavAction) {
             if clear_manual_unread {
                 state.bump_threads_rev();
                 if let Some(workspace_id) = state.workspace_for_thread(&thread_id) {
-                    let _ = state.send_ws_request(
+                    let _ = state.send_thread_change(
                         &workspace_id,
-                        "thread/unread/set",
+                        &thread_id,
+                        ThreadChange::Unread(false),
                         json!({ "threadId": thread_id, "unread": false }),
-                        false,
                     );
                 }
             }
@@ -694,14 +701,12 @@ fn reduce_shell_impl(app_state: &mut AppState, action: ShellAction) {
             description,
             tone,
         } => {
-            app_state.toasts.retain(|t| t.key != key);
-            app_state.toasts.push(NotificationRecord {
+            app_state.push_toast(NotificationRecord {
                 key,
                 title,
                 description,
                 tone,
-                created_at_secs: app_state.wall_clock_secs(),
-                link: None,
+                ..NotificationRecord::default()
             });
         }
         ShellAction::DismissToast(key) => {
@@ -851,11 +856,19 @@ fn reduce_shell_impl(app_state: &mut AppState, action: ShellAction) {
             app_state.lmstudio_start_modal = None;
             app_state.pending_lmstudio_start_rpc = None;
         }
+        ShellAction::RecheckCreationReadiness => {
+            app_state.lmstudio_start_modal = None;
+            app_state.pending_lmstudio_start_rpc = None;
+            app_state.refresh_creation_preflight();
+        }
         ShellAction::RequestConfirmDialog(req) => {
             app_state.pending_confirm_dialog = Some(req);
         }
         ShellAction::ResolveConfirmDialog { id, confirmed } => {
             app_state.pending_confirm_dialog = None;
+            if app_state.resolve_interrupting_action(&id, confirmed) {
+                return;
+            }
             if id.starts_with("launchable-open:") {
                 if let Some(path) = app_state.pending_launchable_open_path.take()
                     && confirmed
@@ -1095,6 +1108,10 @@ fn swap_shared_core_impl(state: &mut AppState, other: &mut AppState) {
     std::mem::swap(
         &mut state.pending_launchable_open_path,
         &mut other.pending_launchable_open_path,
+    );
+    std::mem::swap(
+        &mut state.pending_interrupting_action,
+        &mut other.pending_interrupting_action,
     );
     std::mem::swap(&mut state.chat_ui, &mut other.chat_ui);
     std::mem::swap(&mut state.settings_ui, &mut other.settings_ui);

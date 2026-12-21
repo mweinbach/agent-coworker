@@ -738,8 +738,7 @@ async fn workflow_journal_replays_occurrences_and_validates_json_schemas() {
 }
 
 /// Upper bound for a run stuck on a never-settling promise to return once its deadline (or Stop)
-/// fires. QuickJS has no JavaScript left to run, so the isolate's interrupt handler never fires;
-/// only the host-side deadline can end these runs.
+/// fires. The VM has no JavaScript left to run, so it checks no limits of its own; only the host-side deadline can end these runs.
 const PENDING_PROMISE_RETURN_BOUND: Duration = Duration::from_secs(10);
 
 fn realm_options(timeout_ms: u64, cancel_token: Option<CancellationToken>) -> VmEvalOptions {

@@ -1713,131 +1713,110 @@ fn adding_workspace_and_quick_chat_inherit_shared_defaults() {
 }
 
 #[test]
-fn archived_chat_retention_deletes_expired_threads_on_startup_and_settings_update() {
+fn archived_chat_retention_deletes_only_what_a_fresh_list_still_shows_as_expired() {
     let mut state = AppState::default();
-    let now_secs: u64 = 1_750_000_000;
-    let now_ms = (now_secs as i64) * 1_000;
-    state.now_secs = now_secs as f64;
-
+    let now_ms: i64 = 1_750_000_000_000;
+    state.now_secs = 1_750_000_000.0;
     let expired_ts = now_ms - 40 * 86_400_000;
     let recent_ts = now_ms - 5 * 86_400_000;
-    let settings = DesktopSettings {
-        archived_chats_auto_delete_days: 30,
-        ..DesktopSettings::default()
+    let archived = |id: &str, archived_at: i64| ThreadRecord {
+        id: id.to_string(),
+        workspace_id: "ws-1".to_string(),
+        title: id.to_string(),
+        archived: true,
+        archived_at: Some(archived_at),
+        updated_at: archived_at,
+        created_at: archived_at,
+        ..ThreadRecord::default()
     };
-
-    let persisted = PersistedDesktopState {
-        settings,
-        workspaces: vec![WorkspaceRecord::new("ws-1", "Alpha", "/tmp/alpha", 1)],
-        workspace_order: vec!["ws-1".to_string()],
-        threads: vec![
-            ThreadRecord {
-                id: "th-expired".to_string(),
-                workspace_id: "ws-1".to_string(),
-                title: "Old Archived".to_string(),
-                session_id: Some("sess-expired".to_string()),
-                legacy_transcript_id: Some("legacy-expired".to_string()),
-                archived: true,
-                archived_at: Some(expired_ts),
-                updated_at: expired_ts,
-                created_at: expired_ts,
-                ..ThreadRecord::default()
-            },
-            ThreadRecord {
-                id: "th-recent".to_string(),
-                workspace_id: "ws-1".to_string(),
-                title: "Recent Archived".to_string(),
-                session_id: Some("sess-recent".to_string()),
-                archived: true,
-                archived_at: Some(recent_ts),
-                updated_at: recent_ts,
-                created_at: recent_ts,
-                ..ThreadRecord::default()
-            },
-        ],
-        active_workspace_id: Some("ws-1".to_string()),
-        ..PersistedDesktopState::default()
-    };
-
     state.apply_store_event(StoreEvent::NativeReady {
-        persisted: Box::new(persisted),
+        persisted: Box::new(PersistedDesktopState {
+            settings: DesktopSettings {
+                archived_chats_auto_delete_days: 30,
+                ..DesktopSettings::default()
+            },
+            workspaces: vec![WorkspaceRecord::new("ws-1", "Alpha", "/tmp/alpha", 1)],
+            workspace_order: vec!["ws-1".to_string()],
+            threads: vec![
+                archived("th-expired", expired_ts),
+                archived("th-restored", expired_ts),
+                archived("th-recent", recent_ts),
+            ],
+            active_workspace_id: Some("ws-1".to_string()),
+            ..PersistedDesktopState::default()
+        }),
         is_packaged: false,
         system_dark: None,
     });
-
-    assert!(state.threads.iter().all(|t| t.id != "th-expired"));
-    assert!(state.archived_threads.iter().all(|t| t.id != "th-expired"));
-    assert!(state.threads.iter().any(|t| t.id == "th-recent"));
-    assert!(state.archived_threads.iter().any(|t| t.id == "th-recent"));
-    assert!(
-        state
-            .services
-            .emitted_native_commands
-            .iter()
-            .any(|cmd| matches!(
-                cmd,
-                NativeCommand::DeleteLocalTranscripts { thread_ids }
-                    if thread_ids.iter().any(|id| id == "th-expired")
-                        && thread_ids.iter().any(|id| id == "sess-expired")
-                        && thread_ids.iter().any(|id| id == "legacy-expired")
-            )),
-        "expected local transcript cleanup for expired archived thread"
-    );
-
-    // Once the workspace WS initializes, queued server deletion is sent.
-    state
-        .workspace_socket_by_id
-        .insert("ws-1".to_string(), WsConnectionState::Connected);
-    let init_res: InitializeResult = serde_json::from_value(json!({
-        "protocolVersion": "1",
-        "serverInfo": { "name": "cowork-server" },
-        "capabilities": { "experimentalApi": true },
-        "transport": { "type": "websocket", "protocolMode": "jsonrpc-lite" }
-    }))
-    .unwrap();
-    state.apply_store_event(StoreEvent::WsInitialized {
-        workspace_id: "ws-1".to_string(),
-        epoch: 0,
-        result: Box::new(init_res),
-    });
-    assert!(
+    let deletes = |state: &AppState| -> Vec<(u64, Value)> {
         state
             .services
             .emitted_ws_commands
             .iter()
-            .any(|cmd| matches!(
-                cmd,
-                WsCommand::SendRequest { method, params, .. }
-                    if method == "cowork/session/delete"
-                        && params.get("targetSessionId").and_then(Value::as_str)
-                            == Some("sess-expired")
-            )),
-        "expected cowork/session/delete for expired archived session on WS connect"
-    );
+            .filter_map(|cmd| match cmd {
+                WsCommand::SendRequest {
+                    method,
+                    request_id,
+                    params,
+                    ..
+                } if method == "cowork/session/delete" => Some((*request_id, params.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    // The saved copy can be stale, so nothing is deleted before the server lists its chats.
+    assert_eq!(state.threads.len(), 3);
+    assert!(deletes(&state).is_empty());
 
-    // Lowering retention to 3 days immediately deletes the 5-day-old archived chat too.
+    state
+        .workspace_socket_by_id
+        .insert("ws-1".to_string(), WsConnectionState::Connected);
+    let listed = |id: &str, archived_at: Option<&str>| {
+        json!({
+            "id": id,
+            "title": id,
+            "archived": archived_at.is_some(),
+            "archivedAt": archived_at,
+            "createdAt": "2025-01-01T00:00:00.000Z",
+            "updatedAt": "2025-01-01T00:00:00.000Z",
+        })
+    };
+    let expired_at = "2025-05-06T15:06:40.123Z";
+    let threads = vec![
+        listed("th-expired", Some(expired_at)),
+        listed("th-restored", None),
+        listed("th-recent", Some("2025-06-10T15:06:40.000Z")),
+    ];
+    state.apply_ws_response(
+        "ws-1",
+        900,
+        "thread/list",
+        Ok(json!({ "threads": threads })),
+    );
+    let sent = deletes(&state);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1["targetSessionId"], "th-expired");
+    // The server checks this against its own value, unchanged.
+    assert_eq!(sent[0].1["ifArchivedAt"], expired_at);
+    // The chat stays until the server confirms.
+    assert!(state.threads.iter().any(|t| t.id == "th-expired"));
+
+    state.apply_ws_response("ws-1", sent[0].0, "cowork/session/delete", Ok(json!({})));
+    assert!(state.threads.iter().all(|t| t.id != "th-expired"));
+    assert!(state.archived_threads.iter().all(|t| t.id != "th-expired"));
+    assert_eq!(state.threads.len(), 2);
+
+    // A shorter period reads the list again instead of trusting the copy here.
     state.services.emitted_ws_commands.clear();
     let mut tighter = state.desktop_settings.clone();
     tighter.archived_chats_auto_delete_days = 3;
     state.dispatch(Action::Settings(SettingsAction::UpdateDesktopSettings(
         tighter,
     )));
-    assert!(state.threads.iter().all(|t| t.id != "th-recent"));
-    assert!(state.archived_threads.iter().all(|t| t.id != "th-recent"));
-    assert!(
-        state
-            .services
-            .emitted_ws_commands
-            .iter()
-            .any(|cmd| matches!(
-                cmd,
-                WsCommand::SendRequest { method, params, .. }
-                    if method == "cowork/session/delete"
-                        && params.get("targetSessionId").and_then(Value::as_str)
-                            == Some("sess-recent")
-            )),
-        "expected cowork/session/delete when tightening retention days"
-    );
+    assert!(deletes(&state).is_empty());
+    assert!(state.services.emitted_ws_commands.iter().any(
+        |cmd| matches!(cmd, WsCommand::SendRequest { method, .. } if method == "thread/list")
+    ));
 }
 
 #[test]

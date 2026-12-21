@@ -1057,8 +1057,14 @@ pub async fn run_workflow(opts: WorkflowRunOptions) -> Result<WorkflowRunOutcome
         Err(vm_err) => {
             let is_cancelled =
                 matches!(vm_err, cowork_js_vm::VmError::Cancelled) || opts.ctx.is_cancelled();
-            let err_msg = if matches!(vm_err, cowork_js_vm::VmError::TimedOut { .. }) {
-                format!("workflow {run_id} exceeded {run_timeout_ms}ms")
+            let err_msg = if let cowork_js_vm::VmError::TimedOut { timeout_ms } = vm_err {
+                if timeout_ms < run_timeout_ms {
+                    format!(
+                        "workflow {run_id} computed for over {timeout_ms}ms without waiting on an agent or tool"
+                    )
+                } else {
+                    format!("workflow {run_id} exceeded {run_timeout_ms}ms")
+                }
             } else if is_cancelled {
                 "workflow cancelled".to_owned()
             } else {

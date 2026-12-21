@@ -14,9 +14,9 @@ use crate::views::base::{
     search_field, secondary_button, status_badge,
 };
 use crate::views::settings::icons;
-use crate::views::settings::primitives::contains_ascii_ci;
+use crate::views::settings::primitives::{ConfirmDialogSpec, confirm_dialog, contains_ascii_ci};
 use crate::views::settings::providers_utils::{compare_models_for_display, model_display_name};
-use crate::views::settings::state::ManageModelContextMenu;
+use crate::views::settings::state::{ManageModelContextMenu, ManageModelsConfirm};
 
 /// Filters a provider's model list by case-insensitive ID or display name query and sorts
 /// deterministically (independent of `enabled` state).
@@ -75,6 +75,7 @@ fn close_dialog(s: &mut AppState) {
     s.settings_ui.manage_models_workspace_id = None;
     s.settings_ui.manage_models_for = None;
     s.settings_ui.manage_models_context_menu = None;
+    s.settings_ui.manage_models_confirm = None;
     s.settings_ui.models_search_edit = rune::TextEdit::new("");
     s.settings_ui.custom_model_id_edit = rune::TextEdit::new("");
     s.settings_ui.custom_model_name_edit = rune::TextEdit::new("");
@@ -215,12 +216,7 @@ pub fn push_overlay(
                         return;
                     }
                     s.settings_ui.manage_models_context_menu = None;
-                    s.dispatch(Action::Settings(
-                        SettingsAction::ResetProviderModelPreferences {
-                            workspace_id: ws_reset.clone(),
-                            provider: prov_reset.clone(),
-                        },
-                    ));
+                    s.settings_ui.manage_models_confirm = Some(ManageModelsConfirm::ResetDefaults);
                 })
                 .build(k)
                 .key("manage-models-reset-defaults-btn"),
@@ -372,11 +368,8 @@ pub fn push_overlay(
                             if !ensure_pinned_target(s, &ws_del, &prov_del) {
                                 return;
                             }
-                            s.dispatch(Action::Settings(SettingsAction::DeleteCustomModel {
-                                workspace_id: ws_del.clone(),
-                                provider: prov_del.clone(),
-                                model_id: mid_del.clone(),
-                            }));
+                            s.settings_ui.manage_models_confirm =
+                                Some(ManageModelsConfirm::RemoveCustomModel(mid_del.clone()));
                         })
                         .build(k)
                         .key(format!("manage-model-delete-{}", model.id)),
@@ -601,6 +594,65 @@ pub fn push_overlay(
             s.motion_tokens(),
             k,
             t,
+            overlays,
+        );
+    }
+
+    if let (Some(confirm), Some(ws_id)) =
+        (s.settings_ui.manage_models_confirm.as_ref(), active_ws_id)
+    {
+        let (title, description, confirm_label) = match confirm {
+            ManageModelsConfirm::RemoveCustomModel(model_id) => (
+                "Remove custom model?",
+                format!(
+                    "Removes “{model_id}” from {provider_label}. You can add it again with its model ID."
+                ),
+                "Remove model",
+            ),
+            ManageModelsConfirm::ResetDefaults => (
+                "Reset models to defaults?",
+                format!(
+                    "Replaces your choices of which {provider_label} models are enabled with the defaults. This cannot be undone."
+                ),
+                "Reset defaults",
+            ),
+        };
+        let (workspace_id, provider) = (ws_id.to_owned(), provider_id.to_owned());
+        confirm_dialog(
+            ConfirmDialogSpec {
+                key: "manage-models-confirm-dialog",
+                open: true,
+                title,
+                description,
+                confirm_label,
+                danger: true,
+            },
+            |s| s.settings_ui.manage_models_confirm = None,
+            move |s| {
+                let Some(confirm) = s.settings_ui.manage_models_confirm.take() else {
+                    return;
+                };
+                if !ensure_pinned_target(s, &workspace_id, &provider) {
+                    return;
+                }
+                let (workspace_id, provider) = (workspace_id.clone(), provider.clone());
+                s.dispatch(Action::Settings(match confirm {
+                    ManageModelsConfirm::RemoveCustomModel(model_id) => {
+                        SettingsAction::DeleteCustomModel {
+                            workspace_id,
+                            provider,
+                            model_id,
+                        }
+                    }
+                    ManageModelsConfirm::ResetDefaults => {
+                        SettingsAction::ResetProviderModelPreferences {
+                            workspace_id,
+                            provider,
+                        }
+                    }
+                }));
+            },
+            k,
             overlays,
         );
     }

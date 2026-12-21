@@ -2270,6 +2270,9 @@ async fn mobile_tls_withholds_thread_management_tools_without_conversations_perm
         "TOGETHER_BASE_URL".into(),
         format!("http://127.0.0.1:{llm_port}/v1"),
     );
+    // Reads the declared tool list, which deferred tool search would hide.
+    iso.env
+        .insert("COWORK_DEFERRED_TOOL_SEARCH".into(), "0".into());
 
     let server = start_server(iso.server_options()).await.unwrap();
     let h3 = server

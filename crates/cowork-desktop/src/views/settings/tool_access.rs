@@ -652,34 +652,6 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
     let mut overlays = Vec::new();
     let mut children = Vec::new();
 
-    if let Some(err) = s
-        .settings_mutation_error
-        .as_deref()
-        .filter(|e| !e.trim().is_empty())
-    {
-        children.push(
-            row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    el().grow(1.0)
-                        .min_w(0.0)
-                        .child(Banner::new(Tone::Danger, err).build(k, t)),
-                )
-                .child(
-                    secondary_button("Dismiss")
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| {
-                            s.dispatch(Action::Settings(
-                                SettingsAction::DismissSettingsMutationError,
-                            ));
-                        })
-                        .build(k),
-                ),
-        );
-    }
-
     let mut tabs: Vec<(&'static str, ToolAccessTab)> = vec![
         ("Plugins", ToolAccessTab::Plugins),
         ("Skills", ToolAccessTab::Skills),

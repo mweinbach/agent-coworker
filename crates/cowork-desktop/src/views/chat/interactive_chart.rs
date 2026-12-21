@@ -2,10 +2,10 @@
 use std::{collections::VecDeque, rc::Rc};
 
 use cowork_protocol::chart::{Chart, Kind, tick};
-use rune::{Color, Cursor, El, Key, LineCap, Shape, canvas_with, col, el, oklch, row, text};
+use rune::{Color, Cursor, El, Key, LineCap, Shape, canvas_with, col, el, icon, oklch, row, text};
 use rune_kit::{Kit, PreviewFrame, image_zoom};
 
-use crate::{state::AppState, theme::ThemeTokens};
+use crate::{state::AppState, theme::ThemeTokens, views::base};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Selection {
@@ -13,6 +13,8 @@ struct Selection {
     pinned: bool,
     hidden: u8,
     kind: Option<Kind>,
+    /// The chart type choices are showing.
+    choosing: bool,
 }
 
 fn series_hidden_bit(j: usize) -> u8 {
@@ -146,7 +148,7 @@ fn expand_button(t: &ThemeTokens, key: &str, data: Rc<Chart>) -> El {
     let key = key.to_owned();
     button(t, "Expand chart", false)
         .help("Expand chart")
-        .child(text("Expand").font(t.ui_small).color(t.accent))
+        .child(text("Expand").font(t.ui_small).color(t.text_muted))
         .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
             let Some(thread) = s.route().active_thread_id.clone() else {
                 return;
@@ -656,23 +658,56 @@ pub(super) fn view(
     if n > 1 || data.kind == Kind::Stacked {
         kind_options.insert(1, ("Stacked", Kind::Stacked));
     }
-    for (name, option) in kind_options {
-        let key = key.to_owned();
-        header = header.child(
-            button(t, name, kind == option)
-                .child(text(name).font(t.ui_small).color(if kind == option {
-                    t.text_base
-                } else {
-                    t.text_muted
-                }))
-                .on_press(move |s: &mut AppState| {
-                    s.chat_ui.charts.update(&key, |v| v.kind = Some(option));
-                }),
-        );
-    }
+    let current = kind_options
+        .iter()
+        .find(|(_, option)| *option == kind)
+        .map_or("Bars", |(name, _)| *name);
+    let toggle_key = key.to_owned();
+    header = header.child(
+        button(t, &format!("Chart type: {current}"), sel.choosing)
+            .help("Change chart type")
+            .expanded(sel.choosing)
+            .child(text(current).font(t.ui_small).color(t.text_muted))
+            .child(
+                icon(&base::icons::CHEVRON_DOWN, 10.)
+                    .color(t.text_faint)
+                    .a11y_hidden(),
+            )
+            .on_press(move |s: &mut AppState| {
+                s.chat_ui
+                    .charts
+                    .update(&toggle_key, |v| v.choosing = !v.choosing);
+            }),
+    );
     if !expanded {
         header = header.child(expand_button(t, key, data.clone()));
     }
+    let choices = sel.choosing.then(|| {
+        let mut choices = row()
+            .w_full()
+            .items_center()
+            .justify_end()
+            .flex_wrap()
+            .gap(3.);
+        for (name, option) in kind_options {
+            let key = key.to_owned();
+            choices = choices.child(
+                button(t, name, kind == option)
+                    .child(text(name).font(t.ui_small).color(if kind == option {
+                        t.text_base
+                    } else {
+                        t.text_muted
+                    }))
+                    .on_press(move |s: &mut AppState| {
+                        s.chat_ui.charts.update(&key, |v| {
+                            v.kind = Some(option);
+                            v.choosing = false;
+                        });
+                    }),
+            );
+        }
+        choices
+    });
     let mut legend = row().w_full().items_center().flex_wrap().gap(5.);
     let status = format!(
         "{}{}",
@@ -727,7 +762,13 @@ pub(super) fn view(
                 .px(6.),
         );
     }
-    let unit = data.unit.clone();
+    // Named next to the numbers it belongs to: above the value axis, or under a sideways one.
+    let unit = (!data.unit.trim().is_empty()).then(|| {
+        text(data.unit.trim().to_owned())
+            .font(t.caption)
+            .color(t.text_muted)
+            .truncate()
+    });
     let (lo, hi) = if kind == Kind::Stacked {
         stacked_bounds(&data, sel.hidden)
     } else {
@@ -777,7 +818,8 @@ pub(super) fn view(
                 .w(0.)
                 .gap(4.)
                 .child(plot_horizontal(t, data, sel, key, height, expanded))
-                .child(x_ticks),
+                .child(x_ticks)
+                .children(unit.map(|unit| row().w_full().justify_center().child(unit))),
         )
     } else {
         let mut axis = col().w(54.).h(height).items_end().justify_between();
@@ -809,7 +851,7 @@ pub(super) fn view(
                     ),
             );
         }
-        row().w_full().gap(10.).child(axis).child(
+        let graph = row().w_full().gap(10.).child(axis).child(
             col()
                 .grow(1.)
                 .min_w(0.)
@@ -817,40 +859,36 @@ pub(super) fn view(
                 .gap(4.)
                 .child(plot(t, data, sel, key, height, expanded))
                 .child(labels),
-        )
-    };
-    let footer = row()
-        .w_full()
-        .items_center()
-        .gap(8.)
-        .child(
-            text(unit)
-                .font(t.ui_small)
-                .color(t.text_base)
-                .grow(1.)
-                .min_w(0.)
-                .truncate(),
-        )
-        .child(
-            text(if sel.pinned {
-                "Click again to unpin"
-            } else if is_horizontal {
-                "Hover or use ↑ ↓  ·  Click to pin"
-            } else {
-                "Hover or use ← →  ·  Click to pin"
-            })
-            .font(t.caption)
-            .color(t.text_muted),
         );
+        col().w_full().gap(6.).children(unit).child(graph)
+    };
+    // In the feed the pointer already explains itself; the keys are only worth a line where
+    // there's room for one.
+    let hint = if sel.pinned {
+        Some("Click again to unpin")
+    } else if !expanded {
+        None
+    } else if is_horizontal {
+        Some("Hover or use ↑ ↓  ·  Click to pin")
+    } else {
+        Some("Hover or use ← →  ·  Click to pin")
+    };
+    let footer = hint.map(|hint| {
+        row()
+            .w_full()
+            .justify_end()
+            .child(text(hint).font(t.caption).color(t.text_muted))
+    });
     col()
         .w_full()
         .min_w(0.)
         .gap(12.)
         .py(10.)
         .child(header)
+        .children(choices)
         .child(legend)
         .child(graph)
-        .child(footer)
+        .children(footer)
         .transition(rune::Transition::none())
         .instant_changes()
 }
@@ -921,7 +959,16 @@ mod tests {
         rect(&rt, "Weekday orders, Wed, East 4");
         click(&mut rt, "Hide East");
         rect(&rt, "Weekday orders, Wed, West 6");
+        // The type buttons stay out of the way until asked for.
+        let has = |rt: &Runtime<AppState>, label: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.label.as_deref() == Some(label))
+        };
+        assert!(!has(&rt, "Line"));
+        click(&mut rt, "Chart type: Bars");
         click(&mut rt, "Line");
+        assert!(!has(&rt, "Line") && has(&rt, "Chart type: Line"));
         assert_eq!(rt.state.chat_ui.charts.entries[0].1.kind, Some(Kind::Line));
         click(&mut rt, "Expand chart");
         assert!(rt.find("chart-preview-plot").is_some());
@@ -947,6 +994,7 @@ mod tests {
             pinned: true,
             hidden: 0b1111_0101,
             kind: Some(Kind::Line),
+            choosing: false,
         };
         assert_eq!(
             sanitize_selection(stale, 3, 2),
@@ -955,6 +1003,7 @@ mod tests {
                 pinned: true,
                 hidden: 0b0000_0001,
                 kind: Some(Kind::Line),
+                choosing: false,
             }
         );
 

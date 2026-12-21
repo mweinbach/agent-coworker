@@ -255,8 +255,17 @@ impl ServerCli {
 
         let next_os =
             |iter: &mut dyn Iterator<Item = OsString>, flag: &str| -> Result<OsString, CliError> {
-                iter.next()
-                    .ok_or_else(|| CliError::usage(format!("a value is required for '{flag}'")))
+                let value = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage(format!("a value is required for '{flag}'")))?;
+                // `--dir --yolo` is a forgotten value, not a directory named `--yolo`.
+                if value.len() > 1 && value.as_encoded_bytes().starts_with(b"-") {
+                    return Err(CliError::usage(format!(
+                        "a value is required for '{flag}' but '{}' was found",
+                        value.to_string_lossy()
+                    )));
+                }
+                Ok(value)
             };
         let next_str =
             |iter: &mut dyn Iterator<Item = OsString>, flag: &str| -> Result<String, CliError> {
@@ -268,6 +277,24 @@ impl ServerCli {
             raw.parse::<u16>().map_err(|err| {
                 CliError::usage(format!("invalid value '{raw}' for '{flag}': {err}"))
             })
+        };
+
+        let parse_dir = |value: OsString, flag: &str| -> Result<PathBuf, CliError> {
+            // An empty path resolves to the current directory, so `--dir "$UNSET"` would serve it.
+            if value.is_empty() {
+                return Err(CliError::usage(format!("a value is required for '{flag}'")));
+            }
+            Ok(PathBuf::from(value))
+        };
+        let mut seen = Vec::new();
+        let mut set_once = |flag: &'static str| -> Result<(), CliError> {
+            if seen.contains(&flag) {
+                return Err(CliError::usage(format!(
+                    "the argument '{flag}' cannot be used multiple times"
+                )));
+            }
+            seen.push(flag);
+            Ok(())
         };
 
         while let Some(raw_arg) = iter.next() {
@@ -316,18 +343,22 @@ impl ServerCli {
                         )));
                     }
                     "dir" => {
-                        cli.dir = Some(match inline {
-                            Some(v) => PathBuf::from(v),
-                            None => PathBuf::from(next_os(&mut iter, &flag)?),
-                        });
+                        set_once("--dir")?;
+                        let value = match inline {
+                            Some(v) => OsString::from(v),
+                            None => next_os(&mut iter, &flag)?,
+                        };
+                        cli.dir = Some(parse_dir(value, &flag)?);
                     }
                     "host" => {
+                        set_once("--host")?;
                         cli.host = match inline {
                             Some(v) => v.to_owned(),
                             None => next_str(&mut iter, &flag)?,
                         };
                     }
                     "port" => {
+                        set_once("--port")?;
                         let raw = match inline {
                             Some(v) => v.to_owned(),
                             None => next_str(&mut iter, &flag)?,
@@ -347,12 +378,14 @@ impl ServerCli {
                         cli.mobile_h3 = true;
                     }
                     "mobile-h3-host" => {
+                        set_once("--mobile-h3-host")?;
                         cli.mobile_h3_host = match inline {
                             Some(v) => v.to_owned(),
                             None => next_str(&mut iter, &flag)?,
                         };
                     }
                     "mobile-h3-port" => {
+                        set_once("--mobile-h3-port")?;
                         let raw = match inline {
                             Some(v) => v.to_owned(),
                             None => next_str(&mut iter, &flag)?,
@@ -386,13 +419,16 @@ impl ServerCli {
                         'y' => cli.yolo = true,
                         'j' => cli.json = true,
                         'd' => {
-                            cli.dir = Some(match attached {
-                                Some(v) => PathBuf::from(v),
-                                None => PathBuf::from(next_os(&mut iter, "-d")?),
-                            });
+                            set_once("--dir")?;
+                            let value = match attached {
+                                Some(v) => OsString::from(v),
+                                None => next_os(&mut iter, "-d")?,
+                            };
+                            cli.dir = Some(parse_dir(value, "-d")?);
                             break;
                         }
                         'H' => {
+                            set_once("--host")?;
                             cli.host = match attached {
                                 Some(v) => v.to_owned(),
                                 None => next_str(&mut iter, "-H")?,
@@ -400,6 +436,7 @@ impl ServerCli {
                             break;
                         }
                         'p' => {
+                            set_once("--port")?;
                             let raw = match attached {
                                 Some(v) => v.to_owned(),
                                 None => next_str(&mut iter, "-p")?,
@@ -414,6 +451,15 @@ impl ServerCli {
             }
 
             match token {
+                "help" => {
+                    return Err(match iter.next() {
+                        None => CliError::stdout(SERVER_CLI_HELP),
+                        Some(topic) => CliError::usage(format!(
+                            "unrecognized subcommand '{}'",
+                            topic.to_string_lossy()
+                        )),
+                    });
+                }
                 "__sandbox-exec" => {
                     let mut args = Vec::new();
                     for rest in iter {
@@ -556,13 +602,20 @@ impl ServerHandle {
     pub async fn shutdown(self) {
         self.shutdown.trigger();
         self.evict_task.abort();
-        if let Some(service) = &self.runtime.desktop_service {
-            service.workspace_servers.stop_all().await;
-        }
         if let Some(monitor) = &self.workspace_file_monitor {
             monitor.stop();
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.serve_task).await;
+        // Side by side, so none of these waits eats into the time running turns have to save
+        // their work before the process is killed.
+        let _ = tokio::join!(
+            self.runtime.settle_turns_for_shutdown(),
+            async {
+                if let Some(service) = &self.runtime.desktop_service {
+                    service.workspace_servers.stop_all().await;
+                }
+            },
+            tokio::time::timeout(Duration::from_secs(5), self.serve_task),
+        );
         self.runtime.shutdown().await;
     }
 }
@@ -1022,5 +1075,49 @@ mod tests {
                 .exit_code(),
             2
         );
+    }
+
+    #[test]
+    fn rejects_missing_swallowed_and_repeated_flag_values() {
+        let parse = |args: &[&str]| ServerCli::try_parse_from(["cowork-server"].iter().chain(args));
+        for args in [
+            &["--yolo", "--dir", ""][..],
+            &["--dir="],
+            &["-d", ""],
+            &["-d="],
+            &["-yd="],
+            &["--dir", "--yolo"],
+            &["--dir", "--"],
+            &["-d", "-y"],
+            &["--host", "--json"],
+            &["-H", "-j"],
+            &["--port", "-5"],
+            &["--mobile-h3-host", "--yolo"],
+            &["--mobile-h3-port", "--yolo"],
+            &["--dir", "/a", "-d", "/b"],
+            &["--host=a", "-H", "b"],
+            &["-p=1", "--port", "2"],
+            &["--mobile-h3-host=a", "--mobile-h3-host=b"],
+            &["--mobile-h3-port=1", "--mobile-h3-port=2"],
+        ] {
+            assert_eq!(
+                parse(args).map_err(|err| err.exit_code()),
+                Err(2),
+                "{args:?}"
+            );
+        }
+
+        let cli = parse(&["-d=/tmp/ws", "-H=::1", "-p=4321"]).unwrap();
+        assert_eq!(cli.dir, Some(PathBuf::from("/tmp/ws")));
+        assert_eq!((cli.host.as_str(), cli.port), ("::1", 4321));
+        assert_eq!(
+            parse(&["--dir", "-"]).unwrap().dir,
+            Some(PathBuf::from("-"))
+        );
+        assert_eq!(
+            parse(&["--dir=--odd"]).unwrap().dir,
+            Some(PathBuf::from("--odd"))
+        );
+        assert_eq!(parse(&["help"]).unwrap_err().message(), SERVER_CLI_HELP);
     }
 }

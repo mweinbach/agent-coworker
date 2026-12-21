@@ -7,7 +7,7 @@ Cowork supports one live WebSocket protocol on `/ws`: JSON-RPC-lite. The canonic
 ## Connection
 
 - URL: `ws://127.0.0.1:{port}/ws`
-- Current protocol version: `7.51`
+- Current protocol version: `7.52`
 - WebSocket protocol mode: `jsonrpc`
 
 Loopback listeners (`127.0.0.1`, `localhost`, or `::1`) allow local non-browser clients to
@@ -330,7 +330,11 @@ For `turn/steer`, `clientMessageId` is an idempotency key for the active thread 
 
 A client can receive the steer's `userMessage` while the turn is still running. Codex forwards eligible steers as soon as its native turn is available and projects the message after native acknowledgement. A steer can redirect a streaming API answer within the same turn when another step is available. Active tools, required provider continuations, and SDK-managed loops finish before queued input is applied. Clear the pending indicator on the correlated user item or error, even if it arrives before the RPC response.
 
-`turn/interrupt` accepts `{ threadId, includeSubagents? }`. Omitting
+`turn/interrupt` accepts `{ threadId, turnId?, includeSubagents? }`. Pass the `turnId` the user
+is stopping: when the thread has already moved on to another turn, including one still being set up,
+the request is ignored, subagents included, and returns `{ interrupted: false }`. Without `turnId`
+it applies to whichever turn is running. Servers that predate the field reject it as an unknown
+parameter. Omitting
 `includeSubagents`, or explicitly passing `false`, cancels only the thread's own active turn.
 Passing `includeSubagents: true` also cancels its running descendant agents, including when the
 parent thread is already idle. Clients must forward the user's explicit cancellation choice instead
@@ -341,6 +345,17 @@ clients must immediately clear stale parent stopping indicators instead of waiti
 event that cannot arrive. Running parents return `{ interrupted: true }`, and clients should await
 their authoritative `turn/completed` notification. Older servers may return `{}`; clients should
 preserve their existing event-driven behavior when `interrupted` is absent.
+
+A turn that uses up its step budget (`maxSteps`) still completes with `status: "completed"`, after an
+`error` item (`code: "validation_failed"`, `source: "session"`) saying it stopped at the limit and may
+be unfinished.
+
+An accepted user message is saved to the thread's model history before the turn runs, so a later
+turn has it even when the provider cannot be started or the server dies. A turn that fails before it
+reaches the provider still emits `turn/started` and its `userMessage` item. A server that is stopping
+interrupts running turns, waits up to 2.5 seconds for them to save their work, and rejects new ones
+with `-32600`. On startup the server closes turns whose process died with
+`turn/completed` `status: "interrupted"`; turns run by another live process are left alone.
 
 After negotiating `toolRetryLineage`, `turn/start` also accepts
 `retry: { "toolItemIds": string[] }` with 1–16 exact failed projected tool item IDs. The server
@@ -1104,6 +1119,11 @@ The remainder of this document describes the JSON-RPC method and notification pa
 - [Session event payload shapes](#session-event-payload-shapes)
 
 ## Protocol v7 Notes
+
+Changes in `7.52`:
+
+- `turn/interrupt` accepts an optional `turnId` and ignores a request whose turn is no longer the current one.
+- A turn that stops at its step limit reports it with an `error` item.
 
 Changes in `7.51`:
 
@@ -3591,8 +3611,9 @@ Message history response to `get_messages`.
 
 **Inline Generative UI (`ui` fences) and HTML renders.** For structured layouts, interactive controls, native charts, and theme-adaptive diagrams, assistant messages emit fenced code blocks tagged `ui` directly inside Markdown:
 
-- **Composable JSX/TSX** (default): evaluated off the UI thread inside a sandboxed QuickJS runtime (`cowork-visualization`) with zero ambient capabilities (no DOM, filesystem, network, timers, imports, or `eval`/`Function`; 32 KiB source, 16 KiB JSON state, 12 MiB JS heap, 512 KiB stack, 100 ms deadline per eval, 192 KiB output cap; runs in-process without OS-level isolation). Supports bare JSX, interleaved top-level state declarations and JSX without semicolons, React hooks (`useState`, `useReducer`, `useMemo`, `useCallback`, `useRef`, `useId`), theme tokens via `theme`, shared `tooltip`/`help` prop, collapsible `<Card collapsible>` with optional `icon`, `<Accordion>` groups, `<SectionHeader>`, rich inline formatting inside `<Text>`, `<Formula>`/`<Equation>`/`<Latex>` (rendered via KaTeX without shadowing JS `Math`), `<Badge>` (`icon`, `dot`, `count`), `<StatusDot>`, named `<Icon>`, `<Kbd>`, `<Avatar>`/`<AvatarGroup>`, `<Stat>` (optional inline `sparkline` and `icon`), `<EmptyState>`, `<Spinner>`, `<Skeleton>`, `<Table>` (sortable, compact, striped, `searchable`, `pageSize` pagination, `copyCsv`, tabular numbers, cell tones/badges, row click handlers), `<CodeBlock>` (syntax-highlighted, optional `lineNumbers`, copy button, no fence collisions), `<Terminal>`/`<Command>`, `<Timeline>`, `<Steps>`, collapsible `<Tree>`, `<QrCode>`, `<Link>` (safe external URLs via `RequestExternalUrl` or workspace-relative `path` previews), multi-segment `<Progress>` with legend, `<Sparkline>` (`line|area|bar`), `<Gauge>` and multi-segment `<Donut>`, `<Select>` dropdowns (with `↑`/`↓`/`Home`/`End`/`Enter` keyboard navigation), `<RadioGroup>`, `<RangeSlider>`, `<Rating>`, `<DatePicker>` (anchored popover) and inline `<Calendar>`, `<TextArea>`, wrapping multi-select `<Chips>`/`<ChipGroup>`, declarative `<Button copy>`, `<Button prompt>` (prefills and focuses the composer), and `<Button href>` (safe external URL), native interactive `<Chart>` (optional title; `bar`, `stacked`, `horizontal`, `line`, and `area` kinds), native `<Mermaid>`/`<Diagram>` and schema-driven `<Flow>` diagrams (rendered via `rune-mermaid`), composable `<Well>`/`<Card>` + `<Connector>` layout diagrams, `<Image>` (explicit-only `caption`, optional `fit="cover"` and `height`, multi-image lightbox navigation, and hidden-tab image preloading/retention), expandable error detail banners with copy, and sanitized inline `<svg>` rasterized via `resvg` (click-to-zoom/pan in the lightbox). Open blocks auto-close while streaming and preserve hook state across deltas, light/dark theme switches, eviction past the 24 active in-memory sessions, and desktop restarts (up to 256 validated entries keyed by block key and source hash in `genui-state.json` under the desktop profile directory; disabled in headless runs).
+- **Composable JSX/TSX** (default): evaluated off the UI thread inside a sandboxed JavaScript interpreter (`cowork-visualization`, built on psychoscript) with zero ambient capabilities (no DOM, filesystem, network, timers, imports, or `eval`/`Function`; 32 KiB source, 16 KiB JSON state, 12 MiB JS heap, bounded call depth, 100 ms deadline per eval, 192 KiB output cap; runs in-process without OS-level isolation). Supports bare JSX, interleaved top-level state declarations and JSX without semicolons, React hooks (`useState`, `useReducer`, `useMemo`, `useCallback`, `useRef`, `useId`), theme tokens via `theme`, shared `tooltip`/`help` prop, collapsible `<Card collapsible>` with optional `icon`, `<Accordion>` groups, `<SectionHeader>`, rich inline formatting inside `<Text>`, `<Formula>`/`<Equation>`/`<Latex>` (rendered via KaTeX without shadowing JS `Math`), `<Badge>` (`icon`, `dot`, `count`), `<StatusDot>`, named `<Icon>`, `<Kbd>`, `<Avatar>`/`<AvatarGroup>`, `<Stat>` (optional inline `sparkline` and `icon`), `<EmptyState>`, `<Spinner>`, `<Skeleton>`, `<Table>` (sortable, compact, striped, `searchable`, `pageSize` pagination, `copyCsv`, tabular numbers, cell tones/badges, row click handlers), `<CodeBlock>` (syntax-highlighted, optional `lineNumbers`, copy button, no fence collisions), `<Terminal>`/`<Command>`, `<Timeline>`, `<Steps>`, collapsible `<Tree>`, `<QrCode>`, `<Link>` (safe external URLs via `RequestExternalUrl` or workspace-relative `path` previews), multi-segment `<Progress>` with legend, `<Sparkline>` (`line|area|bar`), `<Gauge>` and multi-segment `<Donut>`, `<Select>` dropdowns (with `↑`/`↓`/`Home`/`End`/`Enter` keyboard navigation), `<RadioGroup>`, `<RangeSlider>`, `<Rating>`, `<DatePicker>` (anchored popover) and inline `<Calendar>`, `<TextArea>`, wrapping multi-select `<Chips>`/`<ChipGroup>`, declarative `<Button copy>`, `<Button prompt>` (adds its text to the composer without replacing a draft, and focuses it), `<Button prompt send>` (sends the text as the user's message when the thread is idle and the composer is empty; otherwise, and for text starting with `/`, it only fills the composer), and `<Button href>` (safe external URL), native interactive `<Chart>` (optional title; `bar`, `stacked`, `horizontal`, `line`, and `area` kinds), native `<Mermaid>`/`<Diagram>` and schema-driven `<Flow>` diagrams (rendered via `rune-mermaid`), composable `<Well>`/`<Card>` + `<Connector>` layout diagrams, `<Image>` (explicit-only `caption`, optional `fit="cover"` and `height`, multi-image lightbox navigation, and hidden-tab image preloading/retention), expandable error detail banners with copy and an **Ask to fix** button that puts a repair request in the composer (after a failed interaction, the last working view stays on screen above the banner), and sanitized inline `<svg>` rasterized via `resvg` (click-to-zoom/pan in the lightbox). Open blocks auto-close while streaming and preserve hook state across deltas, light/dark theme switches, eviction past the 24 active in-memory sessions, and desktop restarts (only for blocks the user has interacted with; up to 256 validated entries keyed by block key and source hash in `genui-state.json` under the desktop profile directory; disabled in headless runs).
 - **Declarative JSON** (body starting with `{`): backward-compatible specs for `card`, `stats`, `callout`, `chart`, `image`, `gallery`, and `handoff`, with progressive partial-JSON rendering while streaming. `handoff` blocks accept optional workspace-relative `image` (`{ src, alt?, caption? }`) or inline `chart` previews.
+- **Mobile fallback:** the mobile app never evaluates `ui` source. It renders `card`, `stats`, `callout`, and `handoff` JSON specs with native components once the fence closes, and shows JSX and other specs as a card with the literal title and text, a pointer to the desktop app, and a collapsed "View source" option.
 - **HTML escape hatch (`html_preview` and `html_render`):** Reserved for bespoke HTML/CSS/Canvas/WebGL/Web Audio visuals that go beyond native `ui` primitives. `html_render` persists bootstrapped, self-contained HTML under `~/.cowork/html-renders/<attachmentId>.html` (served over `GET /cowork/html-render/<attachmentId>` with `Content-Security-Policy: sandbox ...` and an optional per-render `renderToken` query parameter) and returns `{ htmlRender: { attachmentId, title, height, heights? }, message }` in the tool output; clients embed the render directly from that tool result without a prose marker.
 
 ---

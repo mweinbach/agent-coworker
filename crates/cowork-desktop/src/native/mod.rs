@@ -507,7 +507,7 @@ fn trigger_dev_server_reload(server_manager: &ServerManager) {
     );
     handle.update(move |state, _| {
         for id in ids {
-            state.dispatch(crate::actions::Action::Native(
+            state.dispatch_confirmed(crate::actions::Action::Native(
                 crate::actions::NativeAction::RestartWorkspaceServer(id),
             ));
         }
@@ -721,6 +721,8 @@ struct NativeWorkerContext {
     tray: QuickChatTrayController,
     last_feature_flags: HashMap<String, bool>,
     last_privacy: Option<PrivacyTelemetrySettings>,
+    /// The last write of `state.json` failed, and the UI is showing it.
+    state_save_failing: bool,
     last_emitted_telemetry_status: Option<Value>,
     last_applied_workspace_roots: Vec<(String, String)>,
     watched_explorer_scopes: WatchedExplorerScopes,
@@ -900,6 +902,7 @@ impl NativeWorkerContext {
             tray,
             last_feature_flags: HashMap::new(),
             last_privacy: None,
+            state_save_failing: false,
             last_emitted_telemetry_status: None,
             last_applied_workspace_roots: Vec::new(),
             watched_explorer_scopes: Arc::new(Mutex::new(HashMap::new())),
@@ -1067,9 +1070,18 @@ impl NativeWorkerContext {
                 let saved_core = persistence::core_state_from_document(&doc);
                 runtime_snapshot.workspaces = saved_core.workspaces;
                 runtime_snapshot.workspace_order = saved_core.workspace_order;
+                if std::mem::take(&mut self.state_save_failing) {
+                    (self.emit)(StoreEvent::StateSaveHealth { error: None });
+                }
                 Some(doc)
             }
             Err(err) => {
+                // Saves are frequent: report the failure once, not on every attempt.
+                if !std::mem::replace(&mut self.state_save_failing, true) {
+                    (self.emit)(StoreEvent::StateSaveHealth {
+                        error: Some(err.to_string()),
+                    });
+                }
                 let meta = json!({ "error": err.to_string() });
                 self.logger.write(
                     LocalLogFileName::Server,
@@ -3136,6 +3148,45 @@ mod tests {
             ctx.persistence.load_core_state().unwrap().feature_flags,
             saved.feature_flags
         );
+    }
+
+    #[test]
+    fn a_failing_state_save_is_reported_once_and_cleared_when_a_save_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data_dir = tmp.path().join("Cowork");
+        let env = HashMap::from([
+            (
+                "HOME".to_string(),
+                tmp.path().join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                persistence::DESKTOP_USER_DATA_DIR_ENV.to_string(),
+                user_data_dir.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let emit: Arc<dyn Fn(StoreEvent) + Send + Sync> = Arc::new(move |ev| {
+            if let StoreEvent::StateSaveHealth { error } = ev {
+                captured.lock().unwrap().push(error.is_some());
+            }
+        });
+        let mut ctx = NativeWorkerContext::initialize_with_env(emit, false, &env, false);
+        let snapshot = PersistedDesktopState::default();
+        ctx.save_persisted_state_with_env(&snapshot, &env);
+        assert!(events.lock().unwrap().is_empty());
+
+        // A file where the data folder belongs makes every write fail.
+        std::fs::rename(&user_data_dir, tmp.path().join("moved")).unwrap();
+        std::fs::write(&user_data_dir, b"").unwrap();
+        ctx.save_persisted_state_with_env(&snapshot, &env);
+        ctx.save_persisted_state_with_env(&snapshot, &env);
+        assert_eq!(*events.lock().unwrap(), [true]);
+
+        std::fs::remove_file(&user_data_dir).unwrap();
+        ctx.save_persisted_state_with_env(&snapshot, &env);
+        ctx.save_persisted_state_with_env(&snapshot, &env);
+        assert_eq!(*events.lock().unwrap(), [true, false]);
     }
 
     #[test]

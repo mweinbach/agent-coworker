@@ -3245,8 +3245,23 @@ fn manage_models_row_click_toggles_anywhere_without_triggering_delete() {
         2
     );
 
-    // 3. Clicking the custom model's trash button deletes without toggling enabled.
+    // 3. Clicking the custom model's trash button asks first, then deletes without toggling
+    // enabled.
     click_key(&mut rt, "manage-model-delete-gemini-custom-model");
+    assert_eq!(
+        count_method(&rt.state, "cowork/provider/customModel/delete"),
+        0
+    );
+    assert_eq!(
+        rt.state.settings_ui.manage_models_confirm,
+        Some(super::state::ManageModelsConfirm::RemoveCustomModel(
+            "gemini-custom-model".into()
+        ))
+    );
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "manage-models-confirm-dialog-confirm");
+    assert!(rt.state.settings_ui.manage_models_confirm.is_none());
     assert_eq!(
         count_method(&rt.state, "cowork/provider/model/setEnabled"),
         2
@@ -3268,6 +3283,74 @@ fn manage_models_row_click_toggles_anywhere_without_triggering_delete() {
     );
     assert!(rt.find("manage-model-compaction-auto").is_some());
 }
+#[test]
+fn choosing_a_retention_period_confirms_the_exact_number_of_chats_it_deletes() {
+    use super::chats::choose_retention_days;
+
+    let now_ms: i64 = 1_750_000_000_000;
+    let mut s = AppState {
+        now_secs: 1_750_000_000.0,
+        ..Default::default()
+    };
+    s.desktop_settings.archived_chats_auto_delete_days = 0;
+    for (id, days_ago) in [("a", 100), ("b", 40), ("c", 10)] {
+        s.threads.push(ThreadRecord {
+            id: id.into(),
+            workspace_id: "ws-1".into(),
+            archived: true,
+            archived_at: Some(now_ms - days_ago * 86_400_000),
+            ..Default::default()
+        });
+    }
+    s.threads.push(ThreadRecord {
+        id: "kept".into(),
+        workspace_id: "ws-1".into(),
+        updated_at: now_ms - 400 * 86_400_000,
+        ..Default::default()
+    });
+    assert_eq!(s.expired_archived_chat_count(30), 2);
+
+    choose_retention_days(&mut s, 30);
+    assert_eq!(s.settings_ui.chats_confirm_retention_days, Some(30));
+    assert_eq!(s.desktop_settings.archived_chats_auto_delete_days, 0);
+
+    fn render(s: &AppState, _cx: &mut rune::Cx<AppState>) -> rune::El {
+        let (kit, tokens) = crate::theme::build_kit(true, false, false);
+        let page = super::chats::view(s, &kit, &tokens);
+        rune::el()
+            .w_full()
+            .h_full()
+            .child(rune_kit::root(page.body, page.overlays))
+    }
+    let mut rt = rune::Runtime::new(s, render, (900.0, 700.0), rune::Env::new(true, 1.0));
+    for _ in 0..3 {
+        rt.frame(0.016);
+        rt.settle_all();
+    }
+    assert!(
+        rt.a11y_json()
+            .contains("2 chats were archived more than 30 days ago")
+    );
+    let (x, y) = rt.find("chats-confirm-retention-dialog-confirm").unwrap();
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.desktop_settings.archived_chats_auto_delete_days,
+        30
+    );
+    assert!(rt.state.settings_ui.chats_confirm_retention_days.is_none());
+
+    // Nothing to delete yet: applied without a question.
+    choose_retention_days(&mut rt.state, 365);
+    assert!(rt.state.settings_ui.chats_confirm_retention_days.is_none());
+    assert_eq!(
+        rt.state.desktop_settings.archived_chats_auto_delete_days,
+        365
+    );
+}
+
 #[test]
 fn antigravity_runtime_checks_on_expand_and_hides_download_when_system_cli_is_present() {
     use crate::ws::WsConnectionState;

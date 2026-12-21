@@ -62,6 +62,7 @@ Usage: cowork [OPTIONS] [PROMPT] [COMMAND]
 
 Commands:
   migrate-agent-config  Migrate legacy .agent configuration directories into .cowork
+  help                  Print this message or the help of the given subcommand(s)
 
 Arguments:
   [PROMPT]  Optional one-shot prompt executed non-interactively before exiting
@@ -136,6 +137,9 @@ pub struct CliArgs {
     pub prompt: Option<String>,
 }
 
+const DIR_FLAG: &str = "--dir <DIR>";
+const PORT_FLAG: &str = "--port <PORT>";
+
 fn os_strip_ascii_prefix(s: &OsStr, prefix: &str) -> Option<OsString> {
     debug_assert!(prefix.is_ascii());
     let rest = s.as_encoded_bytes().strip_prefix(prefix.as_bytes())?;
@@ -157,21 +161,52 @@ fn next_flag_value(
     iter: &mut impl Iterator<Item = OsString>,
     flag: &str,
 ) -> Result<OsString, CliParseError> {
-    iter.next().ok_or_else(|| {
-        CliParseError::Invalid(format!(
-            "a value is required for '{flag}' but none was supplied"
-        ))
-    })
+    let value = iter.next().ok_or_else(|| missing_flag_value(flag))?;
+    // `--dir --yolo` is a forgotten value, not a directory named `--yolo`.
+    if value.len() > 1 && value.as_encoded_bytes().starts_with(b"-") {
+        return Err(CliParseError::Invalid(format!(
+            "a value is required for '{flag}' but '{}' was found",
+            value.to_string_lossy()
+        )));
+    }
+    Ok(value)
+}
+
+fn missing_flag_value(flag: &str) -> CliParseError {
+    CliParseError::Invalid(format!(
+        "a value is required for '{flag}' but none was supplied"
+    ))
+}
+
+fn set_flag_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), CliParseError> {
+    if slot.replace(value).is_some() {
+        return Err(CliParseError::Invalid(format!(
+            "the argument '{flag}' cannot be used multiple times"
+        )));
+    }
+    Ok(())
 }
 
 fn parse_port(value: OsString) -> Result<u16, CliParseError> {
     let text = os_into_string(value)?;
     text.parse::<u16>().map_err(|err| {
-        CliParseError::Invalid(format!("invalid value '{text}' for '--port <PORT>': {err}"))
+        CliParseError::Invalid(format!("invalid value '{text}' for '{PORT_FLAG}': {err}"))
     })
 }
 
 impl CliArgs {
+    fn set_dir(&mut self, value: OsString) -> Result<(), CliParseError> {
+        // An empty path resolves to the current directory, so `--dir "$UNSET"` would run there.
+        if value.is_empty() {
+            return Err(missing_flag_value(DIR_FLAG));
+        }
+        set_flag_once(&mut self.dir, PathBuf::from(value), DIR_FLAG)
+    }
+
+    fn set_port(&mut self, value: OsString) -> Result<(), CliParseError> {
+        set_flag_once(&mut self.port, parse_port(value)?, PORT_FLAG)
+    }
+
     /// Parses CLI arguments from `std::env::args_os()`, exiting on `-h`, `-V`, or parse errors.
     pub fn parse() -> Self {
         match Self::try_parse_from(std::env::args_os()) {
@@ -219,19 +254,19 @@ impl CliArgs {
                     continue;
                 }
                 if arg == "--dir" {
-                    out.dir = Some(PathBuf::from(next_flag_value(&mut iter, "--dir <DIR>")?));
+                    out.set_dir(next_flag_value(&mut iter, DIR_FLAG)?)?;
                     continue;
                 }
                 if let Some(val) = os_strip_ascii_prefix(&arg, "--dir=") {
-                    out.dir = Some(PathBuf::from(val));
+                    out.set_dir(val)?;
                     continue;
                 }
                 if arg == "--port" {
-                    out.port = Some(parse_port(next_flag_value(&mut iter, "--port <PORT>")?)?);
+                    out.set_port(next_flag_value(&mut iter, PORT_FLAG)?)?;
                     continue;
                 }
                 if let Some(val) = os_strip_ascii_prefix(&arg, "--port=") {
-                    out.port = Some(parse_port(val)?);
+                    out.set_port(val)?;
                     continue;
                 }
                 if arg.as_encoded_bytes().starts_with(b"--") {
@@ -253,22 +288,20 @@ impl CliArgs {
                                 return Err(CliParseError::DisplayVersion(CLI_VERSION.to_owned()));
                             }
                             b'd' | b'p' => {
-                                let label = if flag == b'd' {
-                                    "--dir <DIR>"
-                                } else {
-                                    "--port <PORT>"
-                                };
+                                let label = if flag == b'd' { DIR_FLAG } else { PORT_FLAG };
                                 let val = if rest.is_empty() {
                                     next_flag_value(&mut iter, label)?
                                 } else {
-                                    // SAFETY: split immediately after ASCII flag byte `b'd'`/`b'p'`.
+                                    let rest = rest.strip_prefix(b"=").unwrap_or(rest);
+                                    // SAFETY: split immediately after ASCII flag byte `b'd'`/`b'p'`
+                                    // or the ASCII `=` that follows it.
                                     unsafe { OsStr::from_encoded_bytes_unchecked(rest) }
                                         .to_os_string()
                                 };
                                 if flag == b'd' {
-                                    out.dir = Some(PathBuf::from(val));
+                                    out.set_dir(val)?;
                                 } else {
-                                    out.port = Some(parse_port(val)?);
+                                    out.set_port(val)?;
                                 }
                                 break;
                             }
@@ -295,6 +328,21 @@ impl CliArgs {
                         }
                         out.subcommand = Some(CliSubcommand::SandboxExec { args });
                         break;
+                    }
+                    if arg == "help" {
+                        return Err(match iter.next() {
+                            None => CliParseError::DisplayHelp(CLI_HELP.to_owned()),
+                            Some(topic) if topic == "help" => {
+                                CliParseError::DisplayHelp(CLI_HELP.to_owned())
+                            }
+                            Some(topic) if topic == "migrate-agent-config" => {
+                                CliParseError::DisplayHelp(MIGRATE_HELP.to_owned())
+                            }
+                            Some(topic) => CliParseError::Invalid(format!(
+                                "unrecognized subcommand '{}'",
+                                topic.to_string_lossy()
+                            )),
+                        });
                     }
                     if arg == "migrate-agent-config" {
                         if let Some(extra) = iter.next() {
@@ -397,7 +445,7 @@ mod tests {
         assert!(REPL_SLASH_COMMANDS.contains(&"/help"));
         assert!(REPL_SLASH_COMMANDS.contains(&"/exit"));
         assert_eq!(REPL_SLASH_COMMANDS.len(), 12);
-        assert_eq!(cowork_protocol::WEBSOCKET_PROTOCOL_VERSION, "7.51");
+        assert_eq!(cowork_protocol::WEBSOCKET_PROTOCOL_VERSION, "7.52");
     }
 
     #[test]
@@ -487,5 +535,67 @@ mod tests {
             CliArgs::try_parse_from(["cowork", "one", "two"]),
             Err(CliParseError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn cli_args_reject_missing_swallowed_and_repeated_flag_values() {
+        let parse = |args: &[&str]| CliArgs::try_parse_from(["cowork"].iter().chain(args));
+        for args in [
+            &["--yolo", "--dir", ""][..],
+            &["--dir="],
+            &["-d", ""],
+            &["-d="],
+            &["-yd="],
+            &["--dir", "--yolo"],
+            &["--dir", "--"],
+            &["-d", "-y"],
+            &["--port", "--yolo"],
+            &["-p", "-5"],
+            &["-p="],
+            &["--dir", "/a", "-d", "/b"],
+            &["--port=1", "-p2"],
+        ] {
+            assert!(
+                matches!(parse(args), Err(CliParseError::Invalid(_))),
+                "{args:?}"
+            );
+        }
+
+        let short_eq = parse(&["-p=4321", "-yd=/tmp/a"]).unwrap();
+        assert_eq!(short_eq.port, Some(4321));
+        assert_eq!(short_eq.dir, Some(PathBuf::from("/tmp/a")));
+        assert!(short_eq.yolo);
+        assert_eq!(
+            parse(&["--dir", "-"]).unwrap().dir,
+            Some(PathBuf::from("-"))
+        );
+        assert_eq!(
+            parse(&["--dir=--odd"]).unwrap().dir,
+            Some(PathBuf::from("--odd"))
+        );
+    }
+
+    #[test]
+    fn cli_help_subcommand_prints_help_instead_of_becoming_a_prompt() {
+        let parse = |args: &[&str]| CliArgs::try_parse_from(["cowork"].iter().chain(args));
+        let help = Err(CliParseError::DisplayHelp(CLI_HELP.to_owned()));
+        assert_eq!(parse(&["help"]), help);
+        assert_eq!(parse(&["--yolo", "help"]), help);
+        assert_eq!(
+            parse(&["help", "migrate-agent-config"]),
+            Err(CliParseError::DisplayHelp(MIGRATE_HELP.to_owned()))
+        );
+        assert!(matches!(
+            parse(&["help", "me"]),
+            Err(CliParseError::Invalid(_))
+        ));
+        assert_eq!(
+            parse(&["--", "help"]).unwrap().prompt.as_deref(),
+            Some("help")
+        );
+        assert_eq!(
+            parse(&["help me"]).unwrap().prompt.as_deref(),
+            Some("help me")
+        );
     }
 }

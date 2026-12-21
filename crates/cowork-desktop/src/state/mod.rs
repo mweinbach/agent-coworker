@@ -28,10 +28,9 @@ use cowork_protocol::{
     ProviderModelSetEnabledParams, ProviderRuntimeStatusParams, ProviderRuntimeUpdateParams,
     ProviderStatusRefreshParams, RuntimeDiagnosticsReadParams, RuntimeDiagnosticsReadResult,
     RuntimeLibreOfficeCheckParams, RuntimeLibreOfficeCheckResult, SessionConfigSetParams,
-    SessionDefaultsApplyParams, SessionDeleteParams, SessionModelSetParams, SessionTitleSetParams,
-    ThreadArchivedSetParams, ThreadForkParams, ThreadHydrateParams, ThreadListParams,
-    ThreadPinnedSetParams, ThreadResumeParams, ThreadStartParams, TurnAttachmentInputPart,
-    TurnInput, TurnInterruptParams, TurnReference, TurnRetrySpec, TurnStartParams, TurnSteerParams,
+    SessionDefaultsApplyParams, SessionDeleteParams, SessionModelSetParams, ThreadHydrateParams,
+    ThreadListParams, ThreadResumeParams, ThreadStartParams, TurnAttachmentInputPart, TurnInput,
+    TurnInterruptParams, TurnReference, TurnRetrySpec, TurnStartParams, TurnSteerParams,
 };
 use rune::TextEdit;
 use rune_kit::PaneState;
@@ -61,6 +60,9 @@ mod reduce_chat;
 mod reduce_core;
 mod reduce_native;
 mod reduce_settings;
+mod server_interruption;
+mod thread_changes;
+mod toasts;
 mod transport;
 mod types;
 mod ws_events;
@@ -93,6 +95,8 @@ use parsers::{
     reconcile_steer_error, reconcile_thread_running_status, reconcile_usage_budget_status,
     request_id_key, upsert_pending_interaction, upsert_thread_agent,
 };
+use reduce_core::dispatch_unguarded;
+use thread_changes::{PendingThreadChange, ThreadChange};
 #[cfg(debug_assertions)]
 pub(crate) use types::DEV_RESTART_STATE_VERSION;
 #[cfg(debug_assertions)]

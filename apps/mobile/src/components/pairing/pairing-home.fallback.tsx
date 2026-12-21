@@ -1,5 +1,5 @@
 import { useRouter } from "expo-router";
-import { Text, View } from "react-native";
+import { Alert, Text, View } from "react-native";
 import {
   GroupedRow,
   GroupedScreen,
@@ -46,6 +46,21 @@ export function PairingHomeFallback() {
         ? statusLabel
         : null),
   );
+
+  const confirmForget = (macDeviceId: string, displayName: string) => {
+    Alert.alert(
+      "Delete saved Mac?",
+      `Remove "${displayName}" and its offline chats from this device? You will need to pair again to reconnect.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: () => void forgetTrustedMac(macDeviceId),
+        },
+      ],
+    );
+  };
 
   return (
     <GroupedScreen>
@@ -118,7 +133,7 @@ export function PairingHomeFallback() {
               label={desktop.displayName}
               detail={desktop.fingerprint}
               onPress={() => void reconnectTrusted(desktop.macDeviceId)}
-              onDelete={() => void forgetTrustedMac(desktop.macDeviceId)}
+              onDelete={() => confirmForget(desktop.macDeviceId, desktop.displayName)}
               isLast={index === trustedDesktops.length - 1}
             />
           ))}

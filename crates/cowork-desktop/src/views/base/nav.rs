@@ -310,12 +310,14 @@ impl NavHeader {
             header = header.child(a);
         }
         match self.on_toggle {
-            // Pointer only, as the kit's own section headers: in a sidebar list the arrows step
-            // through rows.
-            Some(h) => attach_press(k.interactive(header), Some(h))
-                .role("button")
-                .expanded(!self.collapsed.unwrap_or(false))
-                .focusable(false),
+            Some(h) => k.focus_ring(
+                attach_press(k.interactive(header), Some(h))
+                    .role("button")
+                    .expanded(!self.collapsed.unwrap_or(false))
+                    .focusable(true),
+                layout::RADIUS_MD,
+                0.0,
+            ),
             None => header.role("heading"),
         }
     }

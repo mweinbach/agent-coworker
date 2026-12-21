@@ -48,7 +48,7 @@ Names must use lowercase letters, digits, and hyphens, and the filename must mat
 `overwrite: true` is explicit.
 
 Catalog listing and saving strip TypeScript via `oxc` and evaluate only module
-metadata inside the same isolated `rquickjs` VM (`crates/cowork-js-vm/`) used for
+metadata inside the same isolated psychoscript VM (`crates/cowork-js-vm/`) used for
 execution. The default function is not invoked, so validation spends no agent
 budget. A full run remains the proof that live prompts, schemas, and external tools
 behave as intended.
@@ -157,9 +157,10 @@ extension such as `md`, `json`, `csv`, or `xml`.
 
 The script is untrusted input, so `crates/cowork-js-vm/` and `crates/cowork-tools/src/workflow/` enforce compile-time and runtime isolation across macOS, Linux, and Windows:
 
-- **Compile-time AST + module boundary (`crates/cowork-js-vm/src/transpile.rs`).** Workflow source is parsed and stripped from TypeScript to plain JavaScript via `oxc` (`SemanticBuilder` + `Transformer`). Any static or dynamic `import` statement is rejected before evaluation, and the `rquickjs` runtime installs a rejecting module loader so external modules cannot be loaded at runtime.
-- **Isolated `rquickjs` realm (`crates/cowork-js-vm/src/realm.rs` and `crates/cowork-js-vm/src/workflow_vm.rs`).** Each run executes in a dedicated QuickJS isolate with zero Node/Bun/OS globals, no filesystem or network capabilities, and SES-style frozen intrinsics. This keeps the script strictly less privileged than `bash` (`DEFAULT_SANDBOX_CONFIG.mode = "workspace-write"`).
-- **Resource & availability bounds.** Every isolate enforces a `64 MiB` heap ceiling (`rquickjs::Runtime::set_memory_limit`), bounded stack size (`Runtime::set_max_stack_size`), and a wall-clock interrupt handler (`Runtime::set_interrupt_handler`) so runaway allocations or `while(true){}` loops terminate deterministically without stalling `cowork-server`.
+- **Compile-time AST + module boundary (`crates/cowork-js-vm/src/transpile.rs`).** Workflow source is parsed and stripped from TypeScript to plain JavaScript via `oxc` (`SemanticBuilder` + `Transformer`). Any static or dynamic `import` statement is rejected before evaluation, and the module is lowered to a plain async function because the engine has no module loader. Syntax the engine does not support is also reported here, with its line, instead of when a run reaches it: `#private` class members, class static blocks, `new.target`, `using` declarations, `Symbol(...)` calls, the `Reflect` and `Proxy` globals, and `new` on a plain function.
+- **Isolated psychoscript realm (`crates/cowork-js-vm/src/realm.rs` and `crates/cowork-js-vm/src/workflow_vm.rs`).** Each run executes in a fresh VM of [psychoscript](https://github.com/anomalyco/psychoscript), a pure-Rust JavaScript bytecode interpreter, on its own thread, with zero Node/Bun/OS globals, no filesystem or network capabilities, and SES-style frozen intrinsics. This keeps the script strictly less privileged than `bash` (`DEFAULT_SANDBOX_CONFIG.mode = "workspace-write"`).
+- **Resource & availability bounds.** Every VM has a `64 MiB` cap on its reachable heap (`Limits::max_heap_bytes`). Recursion ends in a catchable `RangeError` from the engine's own call-depth and native-stack guards, and values crossing to the host may nest at most 256 levels. A run has a wall-clock deadline (one hour by default; two seconds for metadata inspection) and may compute for at most 30 seconds without waiting on the host; time spent waiting for agents does not count.
+- **Compute watchdog.** psychoscript checks its clock only between VM steps, so it cannot interrupt a single long built-in call such as a backtracking regex match. A host-side watchdog (`ComputeWatchdog` in `realm.rs`) ends the run with the same compute-limit error at most about a second late. The remaining gap: a thread cannot be killed, so the abandoned VM keeps its threads, one of them busy, until the built-in returns or `cowork-server` exits. Such a run is not retried automatically.
 
 `Date.now()`, zero-argument `new Date()`, and `Math.random()` throw inside the workflow realm because nondeterminism makes journal resume unsound. `new Date(0)` and deterministic `Math` operations continue to work, and `Date.prototype.constructor` is trapped alongside `Date` so `new (new Date(0).constructor)()` cannot read the wall clock.
 

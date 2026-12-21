@@ -1,20 +1,20 @@
 //! Background worker host and per-block session state for reactive GenUI (` ```ui `) JSX blocks.
 //!
-//! All OXC compilation, QuickJS evaluation, and `resvg` SVG rasterization run on a dedicated
+//! All OXC compilation, sandboxed JavaScript evaluation, and `resvg` SVG rasterization run on a dedicated
 //! background worker thread (`cowork-genui`). Each mounted block has at most one job in flight so
 //! sequential clicks always observe the preceding state, while continuous `onChange` updates (such
 //! as slider drags) and rapid streaming deltas coalesce cleanly onto the latest value/source.
 //!
 //! User hook state (`UiStateSnapshot`) is preserved across:
 //! - streaming updates (even when the model is still writing later lines),
-//! - transient mid-stream parse/eval errors (the last rendered tree stays visible), and
+//! - parse, evaluation and event-handler errors (the last rendered tree stays visible), and
 //! - theme switches (light/dark/accent palette changes).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, mpsc};
 use std::time::{Duration, Instant};
@@ -34,6 +34,7 @@ const MAX_SESSIONS: usize = 24;
 const MAX_PERSISTED_STATES: usize = 256;
 const MAX_PERSISTED_FILE_BYTES: usize = 512 * 1024;
 const PERSIST_DEBOUNCE: Duration = Duration::from_millis(500);
+const PERSIST_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 const PERSIST_SCHEMA_VERSION: u32 = 1;
 const PRIVATE_FILE_MODE: u32 = 0o600;
 const MAX_RETAINED_IMAGES_PER_SESSION: usize = 16;
@@ -114,6 +115,8 @@ pub(crate) enum BlockSnapshot {
         tree: Arc<UiNode>,
         svgs: Rc<HashMap<String, SvgSlot>>,
         streaming: bool,
+        /// Why the newest version or the last event handler failed, when `tree` is from before.
+        error: Option<String>,
     },
     Error(String),
 }
@@ -213,6 +216,65 @@ fn lookup_or_compile(
     res
 }
 
+/// One save of the persisted hook state, handed to the writer thread.
+struct PersistJob {
+    path: PathBuf,
+    records: Vec<PersistedRecord>,
+    done: Option<mpsc::Sender<()>>,
+}
+
+static PERSIST_WRITER: LazyLock<Option<mpsc::Sender<PersistJob>>> = LazyLock::new(|| {
+    let (send, receive) = mpsc::channel::<PersistJob>();
+    std::thread::Builder::new()
+        .name("cowork-genui-state".into())
+        .spawn(move || {
+            for job in receive {
+                write_persisted_records(&job.path, job.records);
+                if let Some(done) = job.done {
+                    let _ = done.send(());
+                }
+            }
+        })
+        .inspect_err(|err| tracing::warn!(error = %err, "GenUI state writer unavailable"))
+        .ok()
+        .map(|_| send)
+});
+
+/// Serializes `records`, dropping the least recently used ones to stay within the file limit,
+/// and replaces the file at `path`.
+fn write_persisted_records(path: &Path, mut records: Vec<PersistedRecord>) {
+    let payload = loop {
+        let file = PersistedFile {
+            version: PERSIST_SCHEMA_VERSION,
+            entries: std::mem::take(&mut records),
+        };
+        match serde_json::to_string(&file) {
+            Ok(json) if json.len() <= MAX_PERSISTED_FILE_BYTES || file.entries.is_empty() => {
+                break json;
+            }
+            Ok(_) => {
+                let mut trimmed = file.entries;
+                let drop_count = (trimmed.len() / 8).max(1);
+                trimmed.truncate(trimmed.len().saturating_sub(drop_count));
+                records = trimmed;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to serialize GenUI persisted state");
+                return;
+            }
+        }
+    };
+    if let Some(parent) = path.parent()
+        && let Err(err) = ensure_private_dir_sync(parent)
+    {
+        tracing::warn!(error = %err, "Failed to create directory for GenUI state");
+        return;
+    }
+    if let Err(err) = write_text_file_atomic(path, &payload, Some(PRIVATE_FILE_MODE)) {
+        tracing::warn!(error = %err, "Failed to persist GenUI state");
+    }
+}
+
 struct Session {
     source: Arc<str>,
     source_hash: String,
@@ -224,6 +286,11 @@ struct Session {
     svgs: Rc<HashMap<String, SvgSlot>>,
     retained_images: VecDeque<(String, Image)>,
     error: Option<String>,
+    /// The user has operated this block, now or before a restart. Until then its state is only
+    /// the defaults written in the source, which aren't worth one of the saved slots.
+    interacted: bool,
+    /// An evaluation landed since the state was last offered for saving.
+    fresh_state: bool,
     pending_events: VecDeque<UiEvent>,
     needs_eval: bool,
     response: Option<mpsc::Receiver<JobReply>>,
@@ -250,6 +317,8 @@ impl Session {
             svgs: Rc::new(HashMap::new()),
             retained_images: VecDeque::new(),
             error: None,
+            interacted: false,
+            fresh_state: false,
             pending_events: VecDeque::new(),
             needs_eval: true,
             response: None,
@@ -307,7 +376,13 @@ impl Session {
         });
     }
 
+    fn restore(&mut self, saved: UiStateSnapshot) {
+        self.state = saved;
+        self.interacted = true;
+    }
+
     fn enqueue_event(&mut self, event: UiEvent) {
+        self.interacted = true;
         // Coalesce continuous input changes (slider drags, range drags, rapid typing) for the same handler.
         let is_range_pair = matches!(
             &event.payload,
@@ -388,6 +463,7 @@ impl Session {
                     return false;
                 }
                 self.state = eval.state;
+                self.fresh_state = true;
                 let mut svgs_changed = false;
                 let mut next_svgs = HashMap::with_capacity(eval.svgs.len());
                 for (hash, entry) in eval.svgs {
@@ -484,17 +560,17 @@ impl Session {
     }
 
     fn snapshot(&self) -> BlockSnapshot {
-        if self.complete
-            && let Some(err) = &self.error
-        {
-            return BlockSnapshot::Error(err.clone());
-        }
+        let error = self.error.as_ref().filter(|_| self.complete);
         if let Some(tree) = &self.tree {
             return BlockSnapshot::Ready {
                 tree: Arc::clone(tree),
                 svgs: Rc::clone(&self.svgs),
                 streaming: !self.complete,
+                error: error.cloned(),
             };
+        }
+        if let Some(err) = error {
+            return BlockSnapshot::Error(err.clone());
         }
         BlockSnapshot::Pending
     }
@@ -565,16 +641,18 @@ impl HostInner {
         Some(snapshot)
     }
 
-    fn flush_persisted_state(&mut self) {
+    /// Hands pending changes to the writer thread. `wait` is for shutdown, when the process may
+    /// end before that thread gets to them.
+    fn flush_persisted_state(&mut self, wait: bool) {
         if !self.state_dirty {
             return;
         }
         self.state_dirty = false;
         self.dirty_since = None;
-        let Some(path) = self.store_path.as_ref() else {
+        let (Some(path), Some(writer)) = (self.store_path.clone(), PERSIST_WRITER.as_ref()) else {
             return;
         };
-        let mut records: Vec<PersistedRecord> = self
+        let records = self
             .persisted_states
             .iter()
             .map(|(key, entry)| PersistedRecord {
@@ -583,42 +661,21 @@ impl HostInner {
                 state: entry.state.clone(),
             })
             .collect();
-        let payload = loop {
-            let file = PersistedFile {
-                version: PERSIST_SCHEMA_VERSION,
-                entries: std::mem::take(&mut records),
-            };
-            match serde_json::to_string(&file) {
-                Ok(json) if json.len() <= MAX_PERSISTED_FILE_BYTES || file.entries.is_empty() => {
-                    break json;
-                }
-                Ok(_) => {
-                    let mut trimmed = file.entries;
-                    let drop_count = (trimmed.len() / 8).max(1);
-                    trimmed.truncate(trimmed.len().saturating_sub(drop_count));
-                    records = trimmed;
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "Failed to serialize GenUI persisted state");
-                    return;
-                }
-            }
+        let (done, finished) = mpsc::channel();
+        let job = PersistJob {
+            path,
+            records,
+            done: wait.then_some(done),
         };
-        if let Some(parent) = path.parent()
-            && let Err(err) = ensure_private_dir_sync(parent)
-        {
-            tracing::warn!(error = %err, "Failed to create directory for GenUI state");
-            return;
-        }
-        if let Err(err) = write_text_file_atomic(path, &payload, Some(PRIVATE_FILE_MODE)) {
-            tracing::warn!(error = %err, "Failed to persist GenUI state");
+        if writer.send(job).is_ok() && wait {
+            let _ = finished.recv_timeout(PERSIST_SHUTDOWN_WAIT);
         }
     }
 }
 
 impl Drop for HostInner {
     fn drop(&mut self) {
-        self.flush_persisted_state();
+        self.flush_persisted_state(true);
     }
 }
 
@@ -678,7 +735,7 @@ impl GenUiHost {
     /// Writes any pending persisted hook-state changes to disk immediately.
     #[cfg(test)]
     pub(crate) fn flush_persisted_state(&self) {
-        self.inner.borrow_mut().flush_persisted_state();
+        self.inner.borrow_mut().flush_persisted_state(true);
     }
 
     /// Registers the host waker and drains completed worker results. Returns `true` only when
@@ -699,12 +756,8 @@ impl GenUiHost {
             {
                 session.wake = Some(w.clone());
             }
-            let prev_state = session.response.as_ref().map(|_| session.state.clone());
             changed |= session.poll(tx);
-            if let Some(prev) = prev_state
-                && session.complete
-                && session.state != prev
-            {
+            if session.complete && session.interacted && std::mem::take(&mut session.fresh_state) {
                 state_updates.push((
                     key.clone(),
                     session.source_hash.clone(),
@@ -718,7 +771,7 @@ impl GenUiHost {
         if inner.state_dirty && inner.store_path.is_some() {
             let elapsed = inner.dirty_since.map_or(PERSIST_DEBOUNCE, |t| t.elapsed());
             if elapsed >= PERSIST_DEBOUNCE {
-                inner.flush_persisted_state();
+                inner.flush_persisted_state(false);
             } else {
                 tx.wake_after(PERSIST_DEBOUNCE - elapsed);
             }
@@ -755,7 +808,7 @@ impl GenUiHost {
                 && !s.complete
                 && let Some(saved) = inner.lookup_persisted_state(key, &source_hash)
             {
-                s.state = saved;
+                s.restore(saved);
             }
             s.apply_sync(
                 source,
@@ -782,7 +835,7 @@ impl GenUiHost {
                 effective_wake.clone(),
             );
             if let Some(saved) = restored {
-                s.state = saved;
+                s.restore(saved);
             }
             if !eval_inline {
                 s.submit();
@@ -791,11 +844,6 @@ impl GenUiHost {
         };
         if eval_inline {
             session.eval_synchronously_for_snapshot();
-            if session.complete && !session.state.is_empty() {
-                let hash = session.source_hash.clone();
-                let st = session.state.clone();
-                inner.record_persisted_state(key, &hash, &st);
-            }
         }
         let snap = session.snapshot();
         inner.sessions.push_front((key.to_owned(), session));
@@ -1109,6 +1157,89 @@ mod tests {
         assert!(!changed);
         assert!(session.state.is_empty(), "{:?}", session.state);
         assert!(session.tree.is_none());
+    }
+
+    fn apply(session: &mut Session, complete: bool, result: Result<EvaluatedUi, String>) -> bool {
+        session.apply_reply(JobReply {
+            source_hash: session.source_hash.clone(),
+            complete,
+            result,
+        })
+    }
+
+    fn evaluated(text: &str) -> EvaluatedUi {
+        EvaluatedUi {
+            tree: UiNode::Text { text: text.into() },
+            state: UiStateSnapshot::from([("0#0".into(), Value::from(text))]),
+            svgs: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_settled_error_keeps_the_last_tree_until_the_next_success() {
+        let mut session = Session::new(
+            Arc::from("src"),
+            "h1".into(),
+            true,
+            UiTheme::light_default(),
+            720.0,
+            None,
+        );
+        apply(&mut session, true, Err("no tree yet".into()));
+        assert!(matches!(session.snapshot(), BlockSnapshot::Error(e) if e == "no tree yet"));
+
+        apply(&mut session, true, Ok(evaluated("v1")));
+        assert!(apply(&mut session, true, Err("handler threw".into())));
+        match session.snapshot() {
+            BlockSnapshot::Ready { tree, error, .. } => {
+                assert_eq!(*tree, UiNode::Text { text: "v1".into() });
+                assert_eq!(error.as_deref(), Some("handler threw"));
+            }
+            _ => panic!("expected the last working tree"),
+        }
+        assert!(apply(&mut session, true, Ok(evaluated("v1"))));
+        assert!(matches!(
+            session.snapshot(),
+            BlockSnapshot::Ready { error: None, .. }
+        ));
+    }
+
+    #[test]
+    fn only_blocks_the_user_operated_are_saved() {
+        let theme = UiTheme::light_default();
+        let host = GenUiHost::default();
+        let src = "const [n, setN] = useState(1)\n<Button onClick={() => setN(n + 1)}>{n}</Button>";
+        let _ = host.sync_block("viewed", src, true, &theme, 720.0, None, false);
+        let _ = host.sync_block("used", src, true, &theme, 720.0, None, false);
+        host.dispatch("used", "0.c:onClick", Value::Null);
+
+        let mut host = host;
+        let mut tx = Tx::default();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            host.poll(None, &mut tx);
+            let inner = host.inner.borrow();
+            let busy = inner
+                .sessions
+                .iter()
+                .any(|(_, s)| s.response.is_some() || !s.pending_events.is_empty());
+            if !busy && inner.sessions.iter().all(|(_, s)| s.tree.is_some()) {
+                break;
+            }
+            drop(inner);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let inner = host.inner.borrow();
+        let saved: Vec<&str> = inner
+            .persisted_states
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(saved, ["used"]);
+        assert_eq!(
+            inner.persisted_states[0].1.state["0#0"],
+            serde_json::json!(2)
+        );
     }
 
     #[test]

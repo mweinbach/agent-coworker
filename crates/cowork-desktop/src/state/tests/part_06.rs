@@ -1310,7 +1310,12 @@ fn backup_reads_wait_for_workspace_opt_in_and_skip_late_disabled_errors() {
             data: None,
         }),
     });
-    assert!(state.settings_mutation_error.is_none());
+    assert!(
+        state
+            .toasts
+            .iter()
+            .all(|t| t.tone != NotificationTone::Error)
+    );
     assert!(
         !state
             .toasts
@@ -1327,7 +1332,12 @@ fn backup_reads_wait_for_workspace_opt_in_and_skip_late_disabled_errors() {
             data: None,
         }),
     );
-    assert!(state.settings_mutation_error.is_none());
+    assert!(
+        state
+            .toasts
+            .iter()
+            .all(|t| !t.key.starts_with("settings-error:"))
+    );
     let toast = state.toasts.last().unwrap();
     assert_eq!(toast.title, "Could not restore backup for Project A");
     assert_eq!(toast.description.as_deref(), Some("Busy workspace"));

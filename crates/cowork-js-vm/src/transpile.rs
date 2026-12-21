@@ -2,13 +2,14 @@ use std::path::Path;
 
 use data_encoding::HEXLOWER;
 use oxc_allocator::Allocator;
+use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, BindingPattern, Declaration, ExportDefaultDeclarationKind,
-    Expression, ModuleExportName, Statement, TSModuleReference, VariableDeclarationKind,
+    Expression, ModuleExportName, Program, Statement, TSModuleReference, VariableDeclarationKind,
 };
 use oxc_codegen::Codegen;
 use oxc_parser::Parser;
-use oxc_semantic::SemanticBuilder;
+use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
 use oxc_transformer::{TransformOptions, Transformer};
 use serde::{Deserialize, Serialize};
@@ -176,7 +177,8 @@ pub fn compile_code_mode_function(code: &str) -> Result<String, String> {
 /// 2. Enforces zero external imports (both static `import`/`export ... from` and dynamic `import(...)`).
 /// 3. Enforces exported `meta` and `default` value bindings.
 /// 4. Runs `oxc_semantic::SemanticBuilder` + `oxc_transformer::Transformer::build_with_scoping` + `oxc_codegen::Codegen`.
-/// 5. Lowers ES module `export` declarations into a namespace-returning async function for psychoscript.
+/// 5. Rejects syntax and globals psychoscript would only refuse once execution reaches them.
+/// 6. Lowers ES module `export` declarations into a namespace-returning async function for psychoscript.
 pub fn compile_workflow_source(source: &str) -> WorkflowCompileResult {
     let trimmed = source.trim();
     if trimmed.is_empty() {
@@ -323,6 +325,14 @@ pub fn compile_workflow_source(source: &str) -> WorkflowCompileResult {
         };
     }
 
+    let leading_lines = source[..source.len() - source.trim_start().len()]
+        .matches('\n')
+        .count();
+    let issues = unsupported_syntax_issues(&program, trimmed, leading_lines);
+    if !issues.is_empty() {
+        return WorkflowCompileResult::Err { issues };
+    }
+
     let transpiled = Codegen::new().build(&program).code;
     let js = match lower_es_module_to_function(&transpiled, WORKFLOW_IMPORT_DENY_MESSAGE) {
         Ok(lowered) => lowered,
@@ -340,6 +350,131 @@ pub fn compile_workflow_source(source: &str) -> WorkflowCompileResult {
     let source_hash = HEXLOWER.encode(&hasher.finalize());
 
     WorkflowCompileResult::Ok { js, source_hash }
+}
+
+/// What psychoscript 0.4.0 does not support in `program` (already stripped of TypeScript), one issue
+/// per kind, at its first line. psychoscript itself throws only when execution gets there, which in a
+/// workflow can be after its agents have run.
+///
+/// Only certain failures are reported: a shadowed `Symbol`, `Reflect` or `Proxy` is the program's
+/// own, `typeof Reflect` marks a program that checks before use, and `new f()` counts only when `f`
+/// is a function that is never reassigned. `using` is the exception that does not throw: psychoscript
+/// runs it as `const` and never disposes the value, so it is refused rather than silently ignored.
+fn unsupported_syntax_issues(
+    program: &Program<'_>,
+    source: &str,
+    leading_lines: usize,
+) -> Vec<CompileIssue> {
+    let semantic = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .build(program)
+        .semantic;
+    let global_name = |callee: &Expression<'_>| match callee.without_parentheses() {
+        Expression::Identifier(id) if semantic.is_reference_to_global_variable(id) => {
+            Some(id.name.as_str().to_owned())
+        }
+        _ => None,
+    };
+    let checked: Vec<String> = semantic
+        .nodes()
+        .iter()
+        .filter_map(|node| match node.kind() {
+            AstKind::UnaryExpression(unary) if unary.operator.is_typeof() => {
+                global_name(&unary.argument)
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut found: Vec<(u32, String)> = Vec::new();
+    for node in semantic.nodes().iter() {
+        let message = match node.kind() {
+            AstKind::PrivateIdentifier(_) => {
+                "private class members (#name) are not supported; use a regular property".to_owned()
+            }
+            AstKind::StaticBlock(_) => {
+                "class static blocks are not supported; assign static fields instead".to_owned()
+            }
+            AstKind::NewTarget(_) => "new.target is not supported".to_owned(),
+            AstKind::VariableDeclaration(decl) if decl.kind.is_using() => {
+                "`using` declarations are not supported (the value is never disposed); use try/finally"
+                    .to_owned()
+            }
+            AstKind::CallExpression(call)
+                if global_name(&call.callee).as_deref() == Some("Symbol") =>
+            {
+                "Symbol(...) is not supported; only built-in symbols such as Symbol.iterator exist"
+                    .to_owned()
+            }
+            AstKind::IdentifierReference(id)
+                if matches!(id.name.as_str(), "Reflect" | "Proxy")
+                    && semantic.is_reference_to_global_variable(id)
+                    && !checked.iter().any(|name| name == id.name.as_str()) =>
+            {
+                format!("{} is not available in workflow scripts", id.name)
+            }
+            AstKind::NewExpression(new) if is_never_a_class(&semantic, &new.callee) => {
+                let name = match new.callee.without_parentheses() {
+                    Expression::Identifier(id) => id.name.as_str(),
+                    _ => "function",
+                };
+                format!(
+                    "new {name}(...) is not supported because it is a plain function; use a class, or call it and return an object"
+                )
+            }
+            _ => continue,
+        };
+        found.push((node.kind().span().start, message));
+    }
+
+    found.sort();
+    let mut issues = Vec::<CompileIssue>::new();
+    let mut reported = Vec::<String>::new();
+    for (start, message) in found {
+        if reported.contains(&message) {
+            continue;
+        }
+        let line = leading_lines
+            + 1
+            + source.as_bytes()[..start as usize]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+        issues.push(CompileIssue {
+            path: "script".to_owned(),
+            message: format!("line {line}: {message}"),
+        });
+        reported.push(message);
+    }
+    issues
+}
+
+/// Whether `callee` is certainly a plain or arrow function, which psychoscript cannot construct.
+fn is_never_a_class(semantic: &Semantic<'_>, callee: &Expression<'_>) -> bool {
+    let is_function = |value: &Expression<'_>| {
+        matches!(
+            value.without_parentheses(),
+            Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+        )
+    };
+    let Expression::Identifier(id) = callee.without_parentheses() else {
+        return is_function(callee);
+    };
+    let scoping = semantic.scoping();
+    let Some(symbol) = scoping.get_reference(id.reference_id()).symbol_id() else {
+        return false;
+    };
+    if scoping.symbol_is_mutated(symbol) || !scoping.symbol_redeclarations(symbol).is_empty() {
+        return false;
+    }
+    match semantic.symbol_declaration(symbol).kind() {
+        AstKind::Function(_) => true,
+        AstKind::VariableDeclarator(declarator) => {
+            matches!(declarator.id, BindingPattern::BindingIdentifier(_))
+                && declarator.init.as_ref().is_some_and(is_function)
+        }
+        _ => false,
+    }
 }
 
 /// Name of the async function wrapping lowered ES modules for psychoscript execution.
@@ -745,6 +880,120 @@ mod tests {
         let forged = "const __cowork_module = ((c = evil()) => async function __cowork_module() { return c; })(Object.create);";
         let rewrapped = prepare_workflow_module_js(forged).expect("rewrap forged");
         assert_ne!(rewrapped, forged);
+    }
+
+    fn compile_issues(module: &str) -> Vec<String> {
+        let source = format!(
+            "\n\nexport const meta = {{ name: 'a', description: 'b', phases: ['c'] }};\n{module}"
+        );
+        match compile_workflow_source(&source) {
+            WorkflowCompileResult::Ok { .. } => Vec::new(),
+            WorkflowCompileResult::Err { issues } => {
+                issues.into_iter().map(|issue| issue.message).collect()
+            }
+        }
+    }
+
+    /// Each rejected program really fails in psychoscript (`using` fails by never disposing), so
+    /// an engine upgrade that adds support shows up here.
+    #[tokio::test]
+    async fn rejects_only_syntax_the_engine_cannot_run() {
+        let rejected = [
+            (
+                "class A { #x = 1; get() { return this.#x; } } return new A().get();",
+                "#name",
+            ),
+            (
+                "class A { #m() { return 1; } get() { return this.#m(); } } return new A().get();",
+                "#name",
+            ),
+            (
+                "class A { static has(o) { return #x in o; } #x = 1; } return A.has(1);",
+                "#name",
+            ),
+            (
+                "class A { static { this.x = 1; } } return A.x;",
+                "static blocks",
+            ),
+            (
+                "function f() { return new.target; } return f();",
+                "new.target",
+            ),
+            ("return typeof Symbol('x');", "Symbol(...)"),
+            ("return (Symbol)();", "Symbol(...)"),
+            ("return Reflect.ownKeys({ a: 1 });", "Reflect"),
+            ("return new Proxy({}, {});", "Proxy"),
+            (
+                "function P() { this.x = 1; } return new P().x;",
+                "new P(...)",
+            ),
+            (
+                "const P = function () { this.x = 1; }; return new P().x;",
+                "new P(...)",
+            ),
+            (
+                "const P: any = (() => {}) as any; return new P();",
+                "new P(...)",
+            ),
+            (
+                "return new (function () { this.x = 1; })().x;",
+                "new function(...)",
+            ),
+        ];
+        for (body, expected) in rejected {
+            let module = format!("export default async function run() {{\n{body}\n}}");
+            let issues = compile_issues(&module);
+            assert_eq!(issues.len(), 1, "{body}: {issues:?}");
+            assert!(issues[0].contains(expected), "{body}: {issues:?}");
+            assert!(issues[0].starts_with("line 5: "), "{body}: {issues:?}");
+            let run = crate::realm::eval_isolated_module(&module, Default::default()).await;
+            assert!(run.is_err(), "the engine now runs {body}: {run:?}");
+        }
+
+        let module = "export default async function run() {\nlet done = 0;\n{ using x = { [Symbol.dispose]() { done = 1; } }; }\nreturn done;\n}";
+        let issues = compile_issues(module);
+        assert!(
+            issues.len() == 1 && issues[0].contains("`using`"),
+            "{issues:?}"
+        );
+        let run = crate::realm::eval_isolated_module(module, Default::default())
+            .await
+            .expect("using runs as const");
+        assert_eq!(run.value, serde_json::json!(0), "the engine now disposes");
+    }
+
+    #[tokio::test]
+    async fn accepts_shadowed_names_guards_types_and_uncertain_constructors() {
+        for body in [
+            "const Symbol = (x) => x; return Symbol(1);",
+            "return ((Proxy, Reflect) => Proxy + Reflect.a)(0, { a: 1 });",
+            "return typeof Reflect === 'undefined' ? 1 : Reflect.ownKeys({}).length;",
+            "return [...{ *[Symbol.iterator]() { yield 1; } }][0];",
+            "class P { x = 1; static y = 2; } return new P().x;",
+            "const P = class { x = 1; }; return new P().x;",
+            "function make() { return class { x = 1; }; } const P = make(); return new P().x;",
+            "let P: any = function () {}; P = class { x = 1; }; return new P().x;",
+            "function f() { return 9; } { class f { x = 1; } return new f().x; }",
+            "class P { private x = 1; get() { return this.x; } } return new P().get();",
+            "type T = Reflect; let t: Proxy | undefined; return 1;",
+            "return { using: 1 }.using;",
+        ] {
+            let module = format!("export default async function run() {{\n{body}\n}}");
+            assert_eq!(compile_issues(&module), Vec::<String>::new(), "{body}");
+            let run = crate::realm::eval_isolated_module(&module, Default::default()).await;
+            assert_eq!(
+                run.unwrap_or_else(|e| panic!("{body}: {e}")).value,
+                serde_json::json!(1),
+                "{body}"
+            );
+        }
+        // Declared for the type checker only, so nothing of it is left to run.
+        assert_eq!(
+            compile_issues(
+                "declare class A { #x: number }\nexport default async function run() {}"
+            ),
+            Vec::<String>::new()
+        );
     }
 
     #[tokio::test]

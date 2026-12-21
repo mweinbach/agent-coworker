@@ -121,6 +121,13 @@ fn start_provider_auth_and_set_provider_config_respect_method_specs() {
     );
 }
 
+/// Clears the previous retry, as its answer and the end of its turn would.
+fn settle_retry(state: &mut AppState) {
+    let rt = state.thread_runtime_by_id.get_mut("th-1").unwrap();
+    rt.composer_submission = None;
+    rt.pending_turn_count = 0;
+}
+
 #[test]
 fn retry_failed_turn_preserves_attachments_references_and_tool_retry_lineage() {
     let mut state = AppState::default();
@@ -201,6 +208,7 @@ fn retry_failed_turn_preserves_attachments_references_and_tool_retry_lineage() {
             completed_at_ms: Some(4),
             output_truncated: false,
         });
+    settle_retry(&mut state);
     state.dispatch(Action::Chat(ChatAction::RetryFailedTurn {
         thread_id: "th-1".to_string(),
     }));
@@ -282,6 +290,7 @@ fn retry_failed_turn_preserves_attachments_references_and_tool_retry_lineage() {
         completed_at_ms: Some(8),
         output_truncated: false,
     });
+    settle_retry(&mut state);
     state.dispatch(Action::Chat(ChatAction::RetryFailedTurn {
         thread_id: "th-1".to_string(),
     }));

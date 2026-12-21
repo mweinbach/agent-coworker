@@ -303,6 +303,11 @@ pub struct PersistedSessionRecord {
     pub cost_tracker: Option<Value>,
 }
 
+/// Journal event naming the process that runs a turn, so startup recovery in another process
+/// sharing `sessions.db` can tell a turn that is still running from one its process abandoned.
+/// `internal/` events are never replayed to clients.
+pub(crate) const TURN_OWNER_EVENT: &str = "internal/turnOwner";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadJournalEventInput {
@@ -313,6 +318,22 @@ pub struct ThreadJournalEventInput {
     pub item_id: Option<String>,
     pub request_id: Option<String>,
     pub payload: Value,
+}
+
+impl ThreadJournalEventInput {
+    /// Records this process as the owner of `turn_id` (see [`TURN_OWNER_EVENT`]). Journal it
+    /// before the turn's `turn/started`.
+    pub fn turn_owner(thread_id: &str, turn_id: &str, ts: String) -> Self {
+        Self {
+            thread_id: thread_id.to_owned(),
+            ts,
+            event_type: TURN_OWNER_EVENT.to_owned(),
+            turn_id: Some(turn_id.to_owned()),
+            item_id: None,
+            request_id: None,
+            payload: serde_json::json!({ "ownerPid": std::process::id() }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

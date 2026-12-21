@@ -170,7 +170,6 @@ fn apply_ws_initialized_impl(state: &mut AppState, workspace_id: &str, result: I
     state.flush_pending_workspace_defaults(workspace_id, true);
     state.refresh_visible_backups_for(workspace_id);
     state.flush_memory_generation(workspace_id);
-    state.flush_pending_expired_archived_deletes(workspace_id);
     let list_params = ThreadListParams {
         cwd: cwd.clone(),
         project_id: Some(workspace_id.to_string()),
@@ -604,14 +603,13 @@ fn apply_ws_notification_inner_impl(
                             .filter(|text| !text.is_empty())
                             .unwrap_or("A task is waiting for your input.")
                             .to_string();
-                        state.toasts.push(NotificationRecord {
+                        state.push_toast(NotificationRecord {
                             key: dedup_key
                                 .unwrap_or_else(|| format!("task-input:{task_id}:{now_ms}")),
                             title: title.clone(),
                             description: Some(body.clone()),
                             tone: NotificationTone::Info,
-                            created_at_secs: (now_ms.max(0) as u64) / 1000,
-                            link: None,
+                            ..NotificationRecord::default()
                         });
                         state.send_native(NativeCommand::ShowDesktopNotification { title, body });
                     }

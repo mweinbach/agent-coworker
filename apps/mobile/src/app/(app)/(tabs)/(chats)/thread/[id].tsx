@@ -27,6 +27,7 @@ import {
 import {
   buildChatRenderItems,
   latestRetryableActivityGroupId,
+  streamingAssistantMessageId,
 } from "@/features/cowork/activityGroups";
 import {
   type ComposerSubmission,
@@ -386,6 +387,10 @@ export default function ThreadDetailScreen() {
     }
     return null;
   }, [activeTurnStartedAt, renderItems]);
+  const streamingMessageId = useMemo(
+    () => (turnActive ? streamingAssistantMessageId(renderItems) : null),
+    [renderItems, turnActive],
+  );
 
   const listData = useMemo(
     () => buildThreadDetailList(renderItems, isConnected ? pendingRequest : null),
@@ -1067,7 +1072,11 @@ export default function ThreadDetailScreen() {
               <ThreadRenderItem
                 renderItem={item.data}
                 showDebugMessages={showDebugMessages}
-                live={item.data.kind === "activity-group" && item.data.id === liveActivityGroupId}
+                live={
+                  item.data.kind === "activity-group"
+                    ? item.data.id === liveActivityGroupId
+                    : item.data.item.id === streamingMessageId
+                }
                 liveStartedAt={activeTurnStartedAt}
                 revision={item.revision}
                 onRetryToolCalls={

@@ -80,5 +80,7 @@ const stablePct = 100 - canaryPct
       { name: "Baseline", values: [3100, 2940, 2720, 2410, 2090] },
     ]}
   />
+
+  <Button variant="primary" prompt={`Start the canary at ${canaryPct}% across ${batch} regional batches.`} send>Start canary at {canaryPct}%</Button>
 </Stack>
 ```

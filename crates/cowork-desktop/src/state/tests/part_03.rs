@@ -1471,7 +1471,12 @@ fn load_presentation_preview_routes_via_rpc_handles_stale_and_file_changed() {
         pres.error_message.as_deref(),
         Some("Workspace socket offline")
     );
-    assert!(state.settings_mutation_error.is_none());
+    assert!(
+        state
+            .toasts
+            .iter()
+            .all(|t| t.tone != NotificationTone::Error)
+    );
     assert!(
         state
             .workspace_runtime_by_id

@@ -1,6 +1,7 @@
 //! Startup reconciliation must only fail a working/planning task when its *primary*
 //! thread (first thread by `created_at, thread_id`) errored. A previously failed
 //! secondary thread must leave the task, its work-item claims, and in-progress items intact.
+//! Root chats have no execution state, so their crashed turns are found through the journal.
 
 use std::fs;
 use std::path::PathBuf;
@@ -9,8 +10,8 @@ use cowork_config::{ProviderName, canonicalize_sync};
 use cowork_storage::{
     AgentExecutionState, CreateTaskInput, PersistedSessionMutation, PersistedSessionSnapshotData,
     SessionDb, SessionDbOptions, SessionKind, SessionPersistenceStatus, SessionTitleSource,
-    TaskActivityKind, TaskRecord, TaskStatus, TaskThread, TaskThreadInput, WorkItemInput,
-    WorkItemStatus,
+    TaskActivityKind, TaskRecord, TaskStatus, TaskThread, TaskThreadInput, ThreadJournalEventInput,
+    WorkItemInput, WorkItemStatus,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -444,5 +445,121 @@ async fn startup_reconciliation_abandons_active_revisions_and_logs_status_change
         .expect("startup failure logs a status_changed activity");
     assert_eq!(status_change.summary, "Task run failed");
     assert_eq!(status_change.thread_id.as_deref(), Some(PRIMARY_THREAD_ID));
+    db.close();
+}
+
+/// Journals a root chat's turn as run by `owner_pid` (`None`: written before turns recorded
+/// their owner), closed only when `completed`.
+async fn seed_root_turn(
+    db: &SessionDb,
+    session_id: &str,
+    workspace: &str,
+    owner_pid: Option<u32>,
+    completed: bool,
+) {
+    let mut session = session_mutation(session_id, workspace, AgentExecutionState::Completed);
+    session.snapshot.execution_state = None;
+    session.snapshot.has_pending_approval = !completed;
+    db.persist_session_mutation(session).await.unwrap();
+    db.persist_session_snapshot(session_id, &json!({ "hasPendingApproval": !completed }))
+        .await
+        .unwrap();
+    let turn_id = format!("turn-{session_id}");
+    let ts = "2026-04-17T12:00:00.000Z".to_owned();
+    let mut events = Vec::new();
+    if let Some(pid) = owner_pid {
+        let mut owner = ThreadJournalEventInput::turn_owner(session_id, &turn_id, ts.clone());
+        assert_eq!(owner.payload, json!({ "ownerPid": std::process::id() }));
+        owner.payload = json!({ "ownerPid": pid });
+        events.push(owner);
+    }
+    for event_type in ["turn/started", "turn/completed"] {
+        if event_type == "turn/completed" && !completed {
+            continue;
+        }
+        events.push(ThreadJournalEventInput {
+            thread_id: session_id.to_owned(),
+            ts: ts.clone(),
+            event_type: event_type.to_owned(),
+            turn_id: Some(turn_id.clone()),
+            item_id: None,
+            request_id: None,
+            payload: json!({ "turn": { "id": turn_id, "status": "completed" } }),
+        });
+    }
+    db.append_thread_journal_events(&events).await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_closes_root_turns_only_when_no_live_process_owns_them() {
+    let env = IsolatedStorageEnv::new("root-turns");
+    let ws = env.workspace();
+    let other_ws = env.root.join("other").to_string_lossy().into_owned();
+    let db = env.open_db().await;
+    const DEAD_PID: u32 = 999_999_991;
+    seed_root_turn(&db, "crashed", &ws, Some(DEAD_PID), false).await;
+    seed_root_turn(&db, "unowned", &ws, None, false).await;
+    seed_root_turn(&db, "finished", &ws, Some(DEAD_PID), true).await;
+    seed_root_turn(&db, "elsewhere", &other_ws, Some(DEAD_PID), false).await;
+    #[cfg(unix)]
+    let mut sibling = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    #[cfg(unix)]
+    seed_root_turn(&db, "sibling", &ws, Some(sibling.id()), false).await;
+
+    let report = db
+        .reconcile_stale_execution_states(Some(&ws))
+        .await
+        .unwrap();
+    assert_eq!(report.sessions_reconciled, 0);
+    assert_eq!(report.turns_interrupted, 2);
+
+    for id in ["crashed", "unowned"] {
+        let events = db.list_thread_journal_events(id, 0, None).unwrap();
+        let last = events.last().unwrap();
+        assert_eq!(last.event_type, "turn/completed", "{id}");
+        assert_eq!(last.turn_id.as_deref(), Some(format!("turn-{id}").as_str()));
+        assert_eq!(last.payload["turn"]["status"], "interrupted", "{id}");
+        let record = db.get_session_record(id).unwrap().unwrap();
+        assert!(!record.has_pending_approval, "{id}");
+        assert_eq!(record.execution_state, None, "{id}");
+        let snapshot = db.get_session_snapshot(id).unwrap().unwrap();
+        assert_eq!(snapshot["hasPendingApproval"], json!(false), "{id}");
+    }
+    let untouched = |id: &str, last_event: &str| {
+        let events = db.list_thread_journal_events(id, 0, None).unwrap();
+        assert_eq!(events.last().unwrap().event_type, last_event, "{id}");
+    };
+    untouched("elsewhere", "turn/started");
+    assert_eq!(
+        db.list_thread_journal_events("finished", 0, None)
+            .unwrap()
+            .len(),
+        3
+    );
+    #[cfg(unix)]
+    {
+        untouched("sibling", "turn/started");
+        assert!(
+            db.get_session_record("sibling")
+                .unwrap()
+                .unwrap()
+                .has_pending_approval
+        );
+        let _ = sibling.kill();
+        let _ = sibling.wait();
+    }
+
+    // Once closed, a turn is not closed again.
+    let second = db
+        .reconcile_stale_execution_states(Some(&ws))
+        .await
+        .unwrap();
+    #[cfg(unix)]
+    assert_eq!(second.turns_interrupted, 1, "the sibling has exited now");
+    #[cfg(not(unix))]
+    assert_eq!(second.turns_interrupted, 0);
     db.close();
 }

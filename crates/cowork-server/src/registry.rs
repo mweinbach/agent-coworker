@@ -335,6 +335,22 @@ impl ThreadEmitGate {
     fn all_persisted(&self) -> bool {
         self.unpersisted.load(std::sync::atomic::Ordering::SeqCst) == 0
     }
+
+    /// Waits (until `deadline`) for every emitted event to be durable in the journal.
+    async fn wait_until_persisted(&self, deadline: Instant) {
+        loop {
+            let persisted = self.persisted.notified();
+            tokio::pin!(persisted);
+            persisted.as_mut().enable();
+            if self.all_persisted()
+                || tokio::time::timeout_at(deadline.into(), persisted)
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+        }
+    }
 }
 
 /// Upper bound on how long `thread/resume` waits for in-flight journal writes before replaying
@@ -393,6 +409,11 @@ pub struct LiveSession {
     pub harness_context: Option<Value>,
     pub config_overrides: Map<String, Value>,
     pub messages: Vec<Value>,
+    /// The running turn's accepted user message, until that turn stores its own transcript.
+    /// Every persist meanwhile writes it after `messages`, so a server that dies mid-turn
+    /// leaves the request in the model's history. It stays out of `messages` because thread
+    /// reads show that turn from its journaled items.
+    pub pending_turn_message: Option<Value>,
     /// The stored system prompt of a non-root (child agent) session, carried so metadata
     /// persists (title, model, config, ...) write it back unchanged. Always empty for root
     /// sessions, which rebuild their prompt every turn (`AgentSessionFromPersisted.ts`
@@ -481,8 +502,19 @@ impl LiveSession {
             has_pending_ask: self.has_pending_ask,
             has_pending_approval: self.has_pending_approval,
             system_prompt: self.system_prompt.clone(),
-            messages: self.messages.clone(),
-            last_memory_generated_index: self.last_memory_generated_index,
+            messages: self
+                .messages
+                .iter()
+                .chain(&self.pending_turn_message)
+                .cloned()
+                .collect(),
+            // Storage defaults an absent cursor to the whole transcript, which must not count
+            // a request the memory generator has not seen answered.
+            last_memory_generated_index: self.last_memory_generated_index.or_else(|| {
+                self.pending_turn_message
+                    .is_some()
+                    .then_some(self.messages.len())
+            }),
             provider_state: self.provider_state.clone(),
             todos: self.todos.clone(),
             harness_context: self.harness_context.clone(),
@@ -558,6 +590,10 @@ impl LiveSession {
     fn refresh_root(&mut self, mut fresh: Self) {
         fresh.subscribers = std::mem::take(&mut self.subscribers);
         fresh.idle_since = self.idle_since;
+        // A running turn keeps its hold on the session and its accepted message.
+        fresh.busy = self.busy;
+        fresh.active_cost_tracker = self.active_cost_tracker.take();
+        fresh.pending_turn_message = self.pending_turn_message.take();
         for (key, value) in std::mem::take(&mut self.config_overrides) {
             if !matches!(
                 key.as_str(),
@@ -655,6 +691,7 @@ impl LiveSession {
             harness_context: record.harness_context,
             config_overrides,
             messages: record.messages,
+            pending_turn_message: None,
             system_prompt: if record.session_kind == SessionKind::Root {
                 String::new()
             } else {
@@ -845,6 +882,9 @@ pub struct ServerRuntimeState {
     /// reused, so a tombstone makes late writers (a cancelled turn's final persist, title or
     /// memory jobs) no-ops instead of resurrecting the deleted rows.
     deleted_sessions: RwLock<HashSet<String>>,
+    /// Set (under the `deleted_sessions` write lock) once shutdown starts; no turn is admitted
+    /// afterwards.
+    shutting_down: std::sync::atomic::AtomicBool,
     /// Per-thread advanced-memory generation queue (TS `AgentSession.memoryGenerationQueue`).
     /// An entry exists only while a generation holds or waits on it; the last guard to release
     /// removes it (see `MemoryGenerationGuard`).
@@ -909,9 +949,9 @@ impl ServerRuntimeState {
         network_exposed_listener: bool,
         max_pending_requests: usize,
     ) -> Self {
-        let sandbox_manager = cowork_sandbox::SandboxManager::with_cache(Arc::new(
-            cowork_sandbox::WorkspaceProtectedPathsCache::new(),
-        ));
+        // Shares the process-wide cache with shell commands: it waits only briefly for the OS to
+        // start watching a folder, so a busy host cannot stall a document preview.
+        let sandbox_manager = cowork_sandbox::SandboxManager::new();
         let soffice_runner = Arc::new(cowork_env::SofficeRunner::new(
             cowork_env::SofficeRunnerConfig {
                 max_concurrent: 2,
@@ -1060,6 +1100,7 @@ impl ServerRuntimeState {
             pending_codex_logins: RwLock::new(HashMap::new()),
             active_turns: RwLock::new(HashMap::new()),
             deleted_sessions: RwLock::new(HashSet::new()),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
             memory_generation_locks: RwLock::new(HashMap::new()),
             interaction_managers: RwLock::new(HashMap::new()),
             retired_interaction_managers: RwLock::new(HashMap::new()),
@@ -2282,9 +2323,15 @@ impl ServerRuntimeState {
             }
             self.build_session_snapshot_for_live(&live)
         };
-        self.session_db
+        // The session row above is the saved turn; the snapshot is a projection rebuilt by the
+        // next persist, so failing to write it must not report the turn as lost.
+        if let Err(error) = self
+            .session_db
             .persist_session_snapshot_at_revision(&session_id, &snapshot_json, Some(seq))
-            .await?;
+            .await
+        {
+            tracing::warn!(%session_id, %error, "Could not save the session snapshot");
+        }
         // A delete may have committed between the check above and these writes; undo them so
         // the deleted session cannot reappear.
         if self.is_session_deleted(&session_id) {
@@ -2339,6 +2386,12 @@ impl ServerRuntimeState {
             return Err(JsonRpcLiteError::new(
                 error_codes::INVALID_PARAMS,
                 format!("Unknown thread: {thread_id}"),
+            ));
+        }
+        if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(JsonRpcLiteError::new(
+                error_codes::INVALID_REQUEST,
+                "The server is shutting down.",
             ));
         }
         Ok(deleted)
@@ -2449,6 +2502,7 @@ impl ServerRuntimeState {
             harness_context: None,
             config_overrides: Map::new(),
             messages: Vec::new(),
+            pending_turn_message: None,
             system_prompt: String::new(),
             subscribers,
             idle_since: None,
@@ -4813,11 +4867,59 @@ impl ServerRuntimeState {
             if remaining.is_zero() {
                 tracing::warn!(
                     session_id = busy.as_str(),
-                    "active turn did not settle before chat delete; deleting anyway"
+                    "active turn did not settle in time; continuing without it"
                 );
                 return;
             }
             let _ = tokio::time::timeout(remaining.min(Duration::from_millis(50)), notified).await;
+        }
+    }
+
+    /// Stops admitting turns, interrupts every running turn and child agent, and waits (bounded)
+    /// until they have stored their transcripts and journal entries. A turn's messages are only
+    /// saved when it ends, so closing the database under one would lose its work. Later calls
+    /// return at once.
+    pub(crate) async fn settle_turns_for_shutdown(&self) {
+        const REASON: &str = "Server shutting down";
+        let already_settled = {
+            // Excludes a turn being published right now: it is either listed below or refused.
+            let _admissions = self.deleted_sessions.write();
+            self.shutting_down
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        };
+        if already_settled {
+            return;
+        }
+        let deadline = Instant::now() + SHUTDOWN_TURN_SETTLE_TIMEOUT;
+        let controls: Vec<_> = self.agent_controls.read().values().cloned().collect();
+        for ctrl in &controls {
+            ctrl.interrupt_running_children();
+        }
+        let mut turn_ids: HashSet<String> =
+            self.turn_setup_interrupts.read().keys().cloned().collect();
+        turn_ids.extend(self.active_turns.read().keys().cloned());
+        let turn_ids: Vec<String> = turn_ids.into_iter().collect();
+        for id in &turn_ids {
+            self.interrupt_session_for_quiesce(id, REASON);
+        }
+        // A child agent's approval waits on its parent's manager, which may have no active turn.
+        let managers: Vec<_> = self.interaction_managers.read().values().cloned().collect();
+        for im in managers {
+            im.cancel_all_pending(REASON);
+        }
+        self.wait_for_turns_to_settle(&turn_ids, deadline).await;
+        for ctrl in controls {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Err(error) = ctrl.quiesce_children(remaining).await {
+                tracing::warn!("{error} Shutting down anyway.");
+            }
+        }
+        // A settled turn's `turn/completed` may still be on its way to the journal.
+        for id in &turn_ids {
+            let gate = self.thread_emit_gates.read().get(id).cloned();
+            if let Some(gate) = gate {
+                gate.wait_until_persisted(deadline).await;
+            }
         }
     }
 
@@ -5512,6 +5614,7 @@ impl ServerRuntimeState {
     }
 
     pub async fn shutdown(&self) {
+        self.settle_turns_for_shutdown().await;
         let mobile_h3 = self.mobile_h3.write().take();
         if let Some(h3) = mobile_h3 {
             h3.stop().await;
@@ -5800,6 +5903,11 @@ pub fn expand_command_template(template: &str, arguments: &str) -> String {
 
 /// Upper bound on how long `cowork/session/delete` waits for a cancelled turn to settle.
 const DELETE_SESSION_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upper bound on how long shutdown waits for interrupted turns to save themselves. The desktop
+/// kills its server 4 s after closing stdin and the server gives up on itself after 9 s, so this
+/// leaves time to close the journal and database.
+const SHUTDOWN_TURN_SETTLE_TIMEOUT: Duration = Duration::from_millis(2_500);
 
 // `src/shared/openaiCompatibleOptions.ts` value sets for the editable provider options.
 const EDITABLE_REASONING_EFFORT_VALUES: [&str; 8] = [

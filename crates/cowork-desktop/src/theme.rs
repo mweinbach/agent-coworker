@@ -809,7 +809,8 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
             glass_border: srgba(0xff, 0xff, 0xff, 0.12),
             text_base,
             text_muted: srgb(0xb5, 0xb3, 0xab),
-            text_faint: srgb(0x9c, 0x9a, 0x92),
+            // Also the placeholder ink, so it has to read on a field's soft fill (>= 4.5:1).
+            text_faint: srgb(0xa9, 0xa7, 0x9f),
             primary_fg: set.accent_on,
             accent: set.accent,
             accent_hover: set.accent_hover,
@@ -825,8 +826,9 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
             send_on: set.send_on,
             accent_hover_overlay: set.hover_overlay,
             accent_pressed_overlay: set.pressed_overlay,
-            danger: srgb(0xe8, 0x60, 0x60),
-            danger_hover: srgb(0xf2, 0x70, 0x70),
+            // Light enough to read on a button's hover fill and on its own tint, not only on a panel.
+            danger: srgb(0xf9, 0x9e, 0x9a),
+            danger_hover: srgb(0xfb, 0xb0, 0xac),
             danger_fg: srgb(0x14, 0x14, 0x15),
             success: srgb(0x5e, 0xcc, 0x7e),
             warning: srgb(0xf3, 0xb0, 0x1d),
@@ -873,7 +875,7 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
             text_base,
             text_muted: srgb(0x66, 0x65, 0x5f),
             // Secondary ink stays below muted, but still readable as body text (>= 4.5:1).
-            text_faint: srgb(0x6b, 0x6a, 0x65),
+            text_faint: srgb(0x68, 0x67, 0x62),
             primary_fg: set.accent_on,
             accent: set.accent,
             accent_hover: set.accent_hover,
@@ -889,8 +891,8 @@ fn tokens_with_accent_uncached(dark: bool, accent_palette: AccentPalette) -> The
             send_on: set.send_on,
             accent_hover_overlay: set.hover_overlay,
             accent_pressed_overlay: set.pressed_overlay,
-            danger: srgb(0xbb, 0x3e, 0x3e),
-            danger_hover: srgb(0xa7, 0x35, 0x35),
+            danger: srgb(0xb0, 0x34, 0x34),
+            danger_hover: srgb(0x9c, 0x2c, 0x2c),
             danger_fg: Color::WHITE,
             // Status inks in light mode must clear 4.5:1 on the panel and on their own tint, so
             // keep these darker than the dark-mode seeds instead of reusing the vivid accents.
@@ -1513,6 +1515,7 @@ mod tests {
                 ("success", tok.success),
                 ("warning", tok.warning),
                 ("info", tok.info),
+                ("danger", tok.danger),
             ] {
                 let ratio = contrast_ratio(ink, tok.panel_bg);
                 assert!(
@@ -1537,6 +1540,31 @@ mod tests {
                     r >= 4.5,
                     "text_faint on {surface_name} in dark={dark}: {r:.2} < 4.5"
                 );
+            }
+
+            // Destructive buttons: danger ink on the soft fill, at rest and under the hover wash.
+            // Fields: placeholder ink on the same fill.
+            for (surface_name, surface) in [
+                ("panel_bg", tok.panel_bg),
+                ("elevated_bg", tok.elevated_bg),
+                ("card_bg", tok.card_bg),
+                ("app_bg", tok.app_bg),
+            ] {
+                let rest = composite_srgb_over(tok.fill_soft, surface);
+                let hovered = composite_srgb_over(tok.hover, rest);
+                for (role, ink, fill) in [
+                    ("danger button", tok.danger, rest),
+                    ("hovered danger button", tok.danger, hovered),
+                    ("placeholder", tok.text_faint, rest),
+                    ("danger_fg on danger", tok.danger_fg, tok.danger),
+                    ("danger_fg on danger_hover", tok.danger_fg, tok.danger_hover),
+                ] {
+                    let r = contrast_ratio(ink, fill);
+                    assert!(
+                        r >= 4.5,
+                        "{role} on {surface_name} in dark={dark}: {r:.2} < 4.5"
+                    );
+                }
             }
         }
     }

@@ -241,6 +241,41 @@ impl TurnStepRunner {
         }
     }
 
+    /// The events that open a turn: `TurnStarted`, then the user message that started it.
+    fn opening_events(&self) -> Vec<StreamEvent> {
+        let mut events = vec![StreamEvent::TurnStarted {
+            turn_id: self.cfg.turn_id.clone(),
+        }];
+        if let Some((text, client_message_id)) = &self.cfg.initial_user_message {
+            events.push(StreamEvent::UserMessage {
+                turn_id: self.cfg.turn_id.clone(),
+                text: text.clone(),
+                client_message_id: client_message_id.clone(),
+                steer_request_id: None,
+                annotations: tool_retry_turn_annotation(&self.tool_retry_targets)
+                    .into_iter()
+                    .collect(),
+            });
+        }
+        events
+    }
+
+    /// Emits the turn's opening events for a turn that fails before `run_turn` can, so the
+    /// request it accepted still reaches clients and the journal.
+    pub fn emit_opening_events(&self, sink: &dyn HarnessEventSink) {
+        let mut projector = StreamEventProjector::new(
+            &self.cfg.thread_id,
+            ProjectorCapabilities {
+                tool_retry_lineage: self.cfg.tool_retry_lineage,
+            },
+        );
+        for event in self.opening_events() {
+            for notif in projector.project(&event) {
+                sink.send_notification(&notif.method, notif.params);
+            }
+        }
+    }
+
     /// Installs this turn's cancellation receiver on `tool_ctx`. Call before cloning the context
     /// into a provider bridge (e.g. the Codex dynamic-tool handler) so nested tools observe Stop.
     pub fn install_cancellation(&self, tool_ctx: &mut ToolExecutionContext) {
@@ -800,25 +835,8 @@ impl TurnStepRunner {
             )
         };
 
-        emit_stream_event(
-            &mut projector.lock(),
-            &StreamEvent::TurnStarted {
-                turn_id: self.cfg.turn_id.clone(),
-            },
-        );
-        if let Some((ref user_text, ref client_msg_id)) = self.cfg.initial_user_message {
-            emit_stream_event(
-                &mut projector.lock(),
-                &StreamEvent::UserMessage {
-                    turn_id: self.cfg.turn_id.clone(),
-                    text: user_text.clone(),
-                    client_message_id: client_msg_id.clone(),
-                    steer_request_id: None,
-                    annotations: tool_retry_turn_annotation(&self.tool_retry_targets)
-                        .into_iter()
-                        .collect(),
-                },
-            );
+        for event in self.opening_events() {
+            emit_stream_event(&mut projector.lock(), &event);
         }
 
         let mut current_continuation = initial_continuation;
@@ -965,7 +983,18 @@ impl TurnStepRunner {
                         if let Some(cells) = &cells {
                             cells.extend_definitions(&mut defs);
                         }
-                        let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+                        // Deferral only hides schemas; it withholds nothing. Providers derive
+                        // their native tools and sandbox from this list, so it names every
+                        // permitted tool, not just the ones declared so far.
+                        let mut names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+                        for name in deferred_catalog.inner_tools().keys() {
+                            if !activated.contains(name) {
+                                names.push(name.clone());
+                            }
+                        }
+                        if enable_mcp && cowork_tools::mcp_access_enabled(teardown.tool_ctx) {
+                            names.push("mcpCall".to_owned());
+                        }
                         cached_deferred_tools = Some((act_len, defs.clone(), names.clone()));
                         (defs, names)
                     }
@@ -1754,6 +1783,20 @@ impl TurnStepRunner {
             );
         }
 
+        // Running out of steps otherwise looks exactly like the model finishing its work.
+        if steps_exhausted && status == "completed" {
+            emit_stream_event(
+                &mut projector.lock(),
+                &StreamEvent::Error {
+                    turn_id: self.cfg.turn_id.clone(),
+                    message: max_steps_notice(max_steps),
+                    code: Some("validation_failed".to_owned()),
+                    steer_request_id: None,
+                    client_message_id: None,
+                },
+            );
+        }
+
         interactions.cancel_all_pending("Turn ended.");
         teardown.finish();
 
@@ -1886,6 +1929,14 @@ const MAX_NESTED_TOOL_ARGS_BYTES: usize = 128 * 1024;
 const MAX_NESTED_TOOL_RESULT_BYTES: usize = 64 * 1024;
 const NESTED_TOOL_STRING_LIMITS: [usize; 5] = [60_000, 16_000, 4_000, 1_000, 250];
 const NESTED_TOOL_ARRAY_LIMITS: [usize; 3] = [64, 16, 4];
+
+/// What the user sees when a turn stops because it used up its step budget.
+fn max_steps_notice(max_steps: usize) -> String {
+    let steps = if max_steps == 1 { "step" } else { "steps" };
+    format!(
+        "Stopped after reaching the limit of {max_steps} {steps} for one turn, so the work may be unfinished. Send another message to continue."
+    )
+}
 
 fn project_and_send(
     proj: &mut StreamEventProjector,

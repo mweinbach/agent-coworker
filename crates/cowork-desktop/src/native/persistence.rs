@@ -1554,6 +1554,11 @@ pub fn merge_core_snapshot_into_document(base: Value, snapshot: &PersistedDeskto
             } else {
                 map.remove("archivedAt");
             }
+            if th.restore_unconfirmed {
+                map.insert("restoreUnconfirmed".to_string(), json!(true));
+            } else {
+                map.remove("restoreUnconfirmed");
+            }
             map.remove("draft");
             map.remove("updatedAt");
             map.insert(
@@ -3247,6 +3252,10 @@ fn core_thread_from_value(value: &Value) -> Option<ThreadRecord> {
         section_id: safe_id_from_value(map.get("sectionId")),
         unread: map.get("unread").and_then(Value::as_bool).unwrap_or(false),
         archived_at,
+        restore_unconfirmed: map
+            .get("restoreUnconfirmed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         draft: map.get("draft").and_then(Value::as_bool).unwrap_or(false),
         provider: non_empty_string(map.get("provider").or_else(|| map.get("modelProvider"))),
         model: non_empty_string(map.get("model")),
@@ -5024,6 +5033,7 @@ mod tests {
             section_id: Some("section-beta".to_string()),
             unread: true,
             archived_at: None,
+            restore_unconfirmed: true,
             draft: false,
             provider: Some("anthropic".to_string()),
             model: Some("claude-sonnet-4-6".to_string()),
@@ -5049,6 +5059,7 @@ mod tests {
             section_id: None,
             unread: false,
             archived_at: Some(1_700_000_050_000),
+            restore_unconfirmed: false,
             draft: false,
             provider: None,
             model: None,

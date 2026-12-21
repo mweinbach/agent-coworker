@@ -963,6 +963,9 @@ pub struct TurnSteerParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TurnInterruptParams {
     pub thread_id: String,
+    /// Interrupt only this turn: the request is ignored when the thread is on another turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
     pub include_subagents: Option<bool>,
 }
 

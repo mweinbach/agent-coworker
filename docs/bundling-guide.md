@@ -291,9 +291,9 @@ For native apps that spawn the server as a sidecar, you need to handle:
 
 **Health monitoring**: Poll `GET /cowork/health` or observe WebSocket connectivity.
 
-**Graceful shutdown**: Close child `stdin` (EOF) when `COWORK_DESKTOP_PARENT_MANAGED=1` is set (cross-platform, works identically on Windows, macOS, and Linux) or send `SIGTERM`/`SIGINT` on POSIX. The server flushes pending session snapshots, closes active WebSockets, and reaps child processes within `<10s`.
+**Graceful shutdown**: Close child `stdin` (EOF) when `COWORK_DESKTOP_PARENT_MANAGED=1` is set (cross-platform, works identically on Windows, macOS, and Linux) or send `SIGTERM`/`SIGINT` on POSIX. The server interrupts running turns and waits briefly for them to save their work, flushes pending session snapshots, closes active WebSockets, and reaps child processes within `<10s`.
 
-**Crash recovery**: If the server process exits unexpectedly, your app can restart it and reconnect clients via `thread/resume`. Sessions are persisted to SQLite, so state is not lost.
+**Crash recovery**: If the server process exits unexpectedly, your app can restart it and reconnect clients via `thread/resume`. Sessions are persisted to SQLite when a turn is accepted and again when it ends, so a crash mid-turn keeps the user's message but not that turn's unfinished work; the restarted server marks the turn `interrupted`.
 
 See `crates/cowork-desktop/src/native/server_manager.rs` for a complete reference implementation of sidecar lifecycle management.
 

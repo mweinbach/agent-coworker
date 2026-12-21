@@ -35,7 +35,9 @@ function ThreadRenderItemComponent({
     );
   }
 
-  return <ThreadFeedItem item={renderItem.item} showDebugMessages={showDebugMessages} />;
+  return (
+    <ThreadFeedItem item={renderItem.item} showDebugMessages={showDebugMessages} streaming={live} />
+  );
 }
 
 export const ThreadRenderItem = memo(

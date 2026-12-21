@@ -1470,6 +1470,8 @@ export function resolveDesktopBinariesDir(params: {
     : path.join(params.cargoTargetDir, params.rustTarget, "release");
 }
 
+// Omit `cowork-desktop`'s default `devtools` feature in release builds (already inert without
+// `tooling`/`hot`); callers passing `--features tooling` still opt into `rune/devtools`.
 export function buildDesktopCargoArgs(params: {
   rustTarget: string;
   includeServerSidecar: boolean;
@@ -1488,6 +1490,7 @@ export function buildDesktopCargoArgs(params: {
       "cowork-server",
       "--release",
       "--locked",
+      "--no-default-features",
       "--target",
       params.rustTarget,
     ];
@@ -1501,6 +1504,7 @@ export function buildDesktopCargoArgs(params: {
     "cowork-desktop",
     "--release",
     "--locked",
+    "--no-default-features",
     "--target",
     params.rustTarget,
   ];
@@ -1645,7 +1649,17 @@ export async function runRunePackage(
   });
 
   const updaterTargets = resolveUpdaterTargets(cli.platform, cli.arch, version, cli.formats);
-  const coworkRelease = options.coworkRelease ?? createCoworkReleaseRunner({ root, env: buildEnv });
+  const needsCoworkRelease = updaterTargets.some(
+    (target) => target.source === "pack-app" || target.source === "pack-install-dir",
+  );
+  const managedCoworkRelease = options.coworkRelease
+    ? undefined
+    : createCoworkReleaseRunner({
+        root,
+        env: buildEnv,
+        rustTarget: isCrossArch ? undefined : rustTarget,
+      });
+  const coworkRelease = options.coworkRelease ?? managedCoworkRelease!;
 
   const includeServerSidecar = !cli.skipResources;
   let prebuiltSidecarPath: string | undefined;
@@ -1716,6 +1730,7 @@ export async function runRunePackage(
   let windowsCleanup: (() => Promise<void>) | undefined;
   let windowsCertificateThumbprint: string | undefined;
   let windowsSignCommand: string | undefined;
+  let coworkReleaseWarmup: Promise<string> | undefined;
 
   try {
     if (!cli.skipSign && cli.platform === "darwin") {
@@ -1784,6 +1799,12 @@ export async function runRunePackage(
     if (cli.platform === "linux" && cli.formats.includes("appimage")) {
       await ensureLinuxAppRunExecutable({ arch: cli.arch, env: packagerEnv });
     }
+
+    // Start building `cowork-release` once the desktop/server Cargo build has released the target
+    // lock so its compile overlaps with `cargo-packager` (NSIS/DMG creation).
+    coworkReleaseWarmup =
+      needsCoworkRelease && managedCoworkRelease ? managedCoworkRelease.warmup() : undefined;
+    void coworkReleaseWarmup?.catch(() => undefined);
 
     console.log(
       `[package] Running cargo-packager (${platformKey}, formats: ${cli.formats.join(",")})...`,
@@ -1890,6 +1911,7 @@ export async function runRunePackage(
     }
     return summary;
   } finally {
+    await coworkReleaseWarmup?.catch(() => undefined);
     await windowsCleanup?.();
     for (const tempFile of macSigning.tempFilesToCleanup) {
       await fs.rm(tempFile, { recursive: true, force: true });

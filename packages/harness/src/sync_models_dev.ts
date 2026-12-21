@@ -231,6 +231,13 @@ async function main() {
     api = await response.json();
   }
   const rendered = renderSnapshot(api, providerIds, fetchedAt);
+  const existing = await fs.readFile(snapshotPath, "utf-8").catch(() => null);
+  if (existing === rendered) {
+    console.log(
+      `${MODELS_DEV_SNAPSHOT_REL} unchanged (${providerIds.length} providers, ${rendered.length} bytes).`,
+    );
+    return;
+  }
   await fs.writeFile(snapshotPath, rendered);
   console.log(
     `Wrote ${MODELS_DEV_SNAPSHOT_REL} (${providerIds.length} providers, ${rendered.length} bytes).`,

@@ -5,8 +5,7 @@ use std::process::Command;
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(cowork_has_apple_fm)");
     println!("cargo::rustc-check-cfg=cfg(cowork_has_wkwebview)");
-    println!("cargo:rerun-if-changed=native/apple_foundation_title.swift");
-    println!("cargo:rerun-if-changed=native/html_preview_macos.m");
+    println!("cargo:rerun-if-changed=build.rs");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -14,15 +13,18 @@ fn main() {
         return;
     }
 
-    build_wkwebview_preview(&target_arch);
-
-    if target_arch != "aarch64" {
-        return;
-    }
+    println!("cargo:rerun-if-changed=native/apple_foundation_title.swift");
+    println!("cargo:rerun-if-changed=native/html_preview_macos.m");
 
     let Some(sdk_path) = command_stdout("xcrun", &["--show-sdk-path"]) else {
         return;
     };
+
+    build_wkwebview_preview(&target_arch, &sdk_path);
+
+    if target_arch != "aarch64" {
+        return;
+    }
     let fm_framework =
         Path::new(&sdk_path).join("System/Library/Frameworks/FoundationModels.framework");
     if !fm_framework.exists() {
@@ -83,10 +85,7 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=Foundation");
 }
 
-fn build_wkwebview_preview(target_arch: &str) {
-    let Some(sdk_path) = command_stdout("xcrun", &["--show-sdk-path"]) else {
-        return;
-    };
+fn build_wkwebview_preview(target_arch: &str, sdk_path: &str) {
     let Some(clang) = command_stdout("xcrun", &["--find", "clang"]) else {
         return;
     };
@@ -104,7 +103,7 @@ fn build_wkwebview_preview(target_arch: &str) {
     };
     let status = Command::new(&clang)
         .args(["-fobjc-arc", "-O2", "-arch", arch, "-isysroot"])
-        .arg(&sdk_path)
+        .arg(sdk_path)
         .args(["-mmacosx-version-min=12.0", "-c"])
         .arg(src)
         .arg("-o")

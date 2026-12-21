@@ -77,7 +77,8 @@ describe("scripts/dev_desktop helpers", () => {
     expect(isPatchableDesktopRelPath("src/views/shell/sidebar.rs")).toBe(true);
     expect(isPatchableDesktopRelPath("src/views/mod.rs")).toBe(true);
     expect(isPatchableDesktopRelPath("src/theme.rs")).toBe(true);
-    expect(isPatchableDesktopRelPath("src/state.rs")).toBe(true);
+    expect(isPatchableDesktopRelPath("src/state/mod.rs")).toBe(true);
+    expect(isPatchableDesktopRelPath("src/state/reduce_settings.rs")).toBe(true);
     expect(isPatchableDesktopRelPath("src/views/base/activity/beam.wgsl")).toBe(false);
     expect(isPatchableDesktopRelPath("src/native/server_manager.rs")).toBe(false);
     expect(isPatchableDesktopRelPath("src/lib.rs")).toBe(false);
@@ -146,6 +147,7 @@ describe("scripts/dev_desktop helpers", () => {
     expect(binOnly).toContain("autolib = false");
     expect(binOnly).toContain('path = "src/lib.rs"');
     expect(binOnly).not.toContain('path = "src/main.rs"');
+    expect(binOnly).not.toContain("[lib]");
     expect(binOnly).not.toContain("[[bench]]");
 
     const libSrc = fs.readFileSync(

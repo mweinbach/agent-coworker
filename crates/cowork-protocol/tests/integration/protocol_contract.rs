@@ -866,7 +866,7 @@ fn thread_list_rejects_zero_limit_and_section_upsert_rejects_oversized_position(
 
 #[test]
 fn methods_registry_doc_comments_do_not_hardcode_counts() {
-    let methods_rs = include_str!("../src/methods.rs");
+    let methods_rs = include_str!("../../src/methods.rs");
     for (idx, line) in methods_rs.lines().enumerate() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("/// All ") {
@@ -882,7 +882,7 @@ fn methods_registry_doc_comments_do_not_hardcode_counts() {
 
 #[test]
 fn schemars_min_length_fields_have_serde_deserializer() {
-    let schemas_rs = include_str!("../src/schemas.rs");
+    let schemas_rs = include_str!("../../src/schemas.rs");
     let lines: Vec<&str> = schemas_rs.lines().collect();
     let mut violations = Vec::new();
     let mut attr_start: Option<usize> = None;

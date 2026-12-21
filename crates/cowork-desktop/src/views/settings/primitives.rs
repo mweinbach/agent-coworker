@@ -810,9 +810,17 @@ pub fn confirm_dialog(
     if !spec.open {
         return;
     }
-    let cancel_cb = Rc::new(on_cancel);
+    confirm_dialog_inner(spec, Rc::new(on_cancel), Rc::new(on_confirm), k, overlays);
+}
+
+fn confirm_dialog_inner(
+    spec: ConfirmDialogSpec,
+    cancel_cb: Rc<dyn Fn(&mut AppState)>,
+    confirm_cb: Rc<dyn Fn(&mut AppState)>,
+    k: &Kit,
+    overlays: &mut Vec<El>,
+) {
     let cancel_for_btn = cancel_cb.clone();
-    let confirm_cb = Rc::new(on_confirm);
 
     let confirm = if spec.danger {
         danger_button(spec.confirm_label)

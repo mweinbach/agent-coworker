@@ -6,6 +6,9 @@ license-file.workspace = true
 publish = false
 description = "Axum WebSocket/HTTP/Mobile-TLS sidecar server, SocketSendQueue, NDJSON startup handshake, and stdin-EOF shutdown."
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "cowork-server"
 path = "src/main.rs"
@@ -33,7 +36,6 @@ data-encoding.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 hyper-util.workspace = true
-libc.workspace = true
 notify.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
@@ -58,8 +60,11 @@ url.workspace = true
 uuid.workspace = true
 x509-parser.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+windows-sys.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true

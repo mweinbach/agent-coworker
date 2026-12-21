@@ -3015,7 +3015,7 @@ fn build_composer_status_hint(
             .truncate()
     };
     if let Some(rt) = runtime {
-        // `state.rs` increments `pending_turn_count` for the initial in-flight `turn/start`
+        // `state/` increments `pending_turn_count` for the initial in-flight `turn/start`
         // before `turn/started` arrives, so subtract that unstarted turn while idle to avoid
         // flashing "1 queued follow-up waiting" during normal turn submission.
         let queued = if rt.streaming {

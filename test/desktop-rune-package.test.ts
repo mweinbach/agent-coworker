@@ -171,6 +171,7 @@ describe("desktop_rune_package CLI and build config helpers", () => {
       "cowork-server",
       "--release",
       "--locked",
+      "--no-default-features",
       "--target",
       "x86_64-unknown-linux-gnu",
     ]);
@@ -189,6 +190,7 @@ describe("desktop_rune_package CLI and build config helpers", () => {
       "cowork-desktop",
       "--release",
       "--locked",
+      "--no-default-features",
       "--target",
       "x86_64-unknown-linux-gnu",
     ]);
@@ -1630,7 +1632,7 @@ describe("Windows Authenticode signing policy, Ed25519 key CLI checks, and legac
     expect(workflow).toContain('assemble_args+=("--require-windows-sign")');
     expect(workflow).toContain("bun install --cwd apps/mobile --frozen-lockfile");
     expect(workflow).toContain(
-      "cargo build -p cowork-server --bin cowork-server && cargo test -p cowork-desktop --test e2e_roundtrip -- --ignored",
+      "cargo build --workspace --bin cowork-server && cargo test --workspace --test e2e_roundtrip -- --ignored",
     );
     expect(workflow).toContain(
       'zip_path="$out_dir/Cowork_${EXPECTED_VERSION}_${LEGACY_MAC_ARCH}-mac.zip"',

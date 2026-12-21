@@ -66,12 +66,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Setup Linux desktop dependencies
-        uses: ./.github/actions/setup-linux-desktop
-
-      - name: Setup Linux sandbox
-        uses: ./.github/actions/setup-linux-sandbox
-
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
         with:
@@ -83,15 +77,6 @@ jobs:
             packages/*/package.json
             apps/mobile/bun.lock
             apps/mobile/package.json
-
-      - name: Install mobile dependencies
-        run: bun install --cwd apps/mobile --frozen-lockfile
-
-      - name: Setup Rust cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          cache-scope: linux-dev
-          save-cache: "false"
 
       - name: Resolve release metadata
         id: meta
@@ -216,8 +201,22 @@ jobs:
             fi
           fi
 
-      - name: Docs consistency check
-        run: bun run docs:check
+      - name: Install mobile dependencies
+        run: bun install --cwd apps/mobile --frozen-lockfile
+
+      - name: Setup Linux desktop dependencies
+        uses: ./.github/actions/setup-linux-desktop
+
+      - name: Setup Linux sandbox
+        uses: ./.github/actions/setup-linux-sandbox
+        with:
+          skip-apt-update: "true"
+
+      - name: Setup Rust cache
+        uses: ./.github/actions/setup-rust-cache
+        with:
+          cache-scope: linux-dev
+          save-cache: "false"
 
       - name: TypeScript typecheck
         run: bun run typecheck
@@ -228,11 +227,30 @@ jobs:
       - name: Unit & client tests
         run: bun run test
 
+      - name: Docs consistency check
+        env:
+          COWORK_PROTOCOL_MANIFEST_BINARY: ${{ github.workspace }}/target/debug/cowork-protocol-manifest
+        run: bun run docs:check
+
       - name: Rune desktop crate tests
-        run: cargo test -p cowork-desktop -- --test-threads=4
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Compile with `cowork-desktop` + `cowork-server` feature unification (0 Linux feature diff
+          # vs `linux-dev` and `bun run test`, since `cowork-desktop` dev-deps already enable
+          # `rune-update/packaging`) so Cargo does not recompile ~133 shared dependencies, then
+          # execute only `cowork-desktop`'s own test binaries.
+          bins="$(
+            cargo test -p cowork-desktop -p cowork-server --lib --tests --no-run --message-format=json-render-diagnostics \
+              | bun -e 'for (const line of (await Bun.stdin.text()).split("\n")) { if (!line.startsWith("{")) continue; const e = JSON.parse(line); if (e.reason === "compiler-artifact" && e.manifest_path?.endsWith("/crates/cowork-desktop/Cargo.toml") && e.profile?.test && e.executable) console.log(e.executable); }'
+          )"
+          test -n "$bins"
+          while IFS= read -r bin; do
+            (cd crates/cowork-desktop && "$bin" --test-threads=4)
+          done <<< "$bins"
 
       - name: Desktop server e2e roundtrip
-        run: cargo build -p cowork-server --bin cowork-server && cargo test -p cowork-desktop --test e2e_roundtrip -- --ignored
+        run: cargo build --workspace --bin cowork-server && cargo test --workspace --test e2e_roundtrip -- --ignored
 
   package:
     name: Package (${{ matrix.platform_key }})
@@ -293,7 +311,15 @@ jobs:
       - name: Install Linux packaging dependencies
         if: matrix.platform == 'linux'
         run: |
+          set -euo pipefail
           sudo apt-get update
+          fuse_pkg=""
+          for candidate in libfuse2t64 libfuse2; do
+            if info="$(apt-cache show "$candidate" 2>/dev/null)" && grep -q '^Filename:' <<< "$info"; then
+              fuse_pkg="$candidate"
+              break
+            fi
+          done
           sudo apt-get install --yes --no-install-recommends \
             pkg-config \
             libgtk-3-dev \
@@ -304,11 +330,14 @@ jobs:
             libfontconfig1-dev \
             desktop-file-utils \
             patchelf \
-            file
-          sudo apt-get install --yes --no-install-recommends libfuse2t64 || sudo apt-get install --yes --no-install-recommends libfuse2 || true
+            file \
+            ${fuse_pkg:+"$fuse_pkg"}
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
+        with:
+          install-command: ""
+          save-cache: "false"
 
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
@@ -317,7 +346,12 @@ jobs:
 
       - name: Add Rust cross-compile target
         shell: bash
-        run: rustup target add "${{ matrix.rust_target }}"
+        run: |
+          set -euo pipefail
+          installed="$(rustup target list --installed | tr -d '\r')"
+          if ! grep -qx "${{ matrix.rust_target }}" <<< "$installed"; then
+            rustup target add "${{ matrix.rust_target }}"
+          fi
 
       - name: Cache cargo-packager CLI
         id: packager-cache
@@ -516,6 +550,9 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
+        with:
+          install-command: ""
+          save-cache: "false"
 
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
@@ -626,7 +663,11 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Setup dependencies
+        if: needs.validate.outputs.require_sign == 'true' || needs.validate.outputs.will_promote_latest == 'true'
         uses: ./.github/actions/setup-bun
+        with:
+          install-command: ""
+          save-cache: "false"
 
       - name: Setup Rust cache
         if: needs.validate.outputs.require_sign == 'true' || needs.validate.outputs.will_promote_latest == 'true'

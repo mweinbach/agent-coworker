@@ -2,7 +2,11 @@ import { execFileSync } from "node:child_process";
 import fsSync from "node:fs";
 import path from "node:path";
 
-import { binaryName, resolveSpawn, which } from "../../../src/platform/exec";
+import {
+  buildWorkspaceDevBinaries,
+  FULL_WORKSPACE_UNIFY_PACKAGES,
+} from "../../../scripts/workspaceRustBinary";
+import { binaryName, which } from "../../../src/platform/exec";
 import { home } from "../../../src/platform/paths";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..", "..", "..");
@@ -46,21 +50,12 @@ function invokeRustManifestExporter(): string {
 
   const cargoPath = which("cargo", { env });
   if (cargoPath) {
-    const plan = resolveSpawn(
+    const manifestBin = buildWorkspaceDevBinaries(REPO_ROOT, ["cowork-protocol-manifest"], env, {
+      unifyPackages: FULL_WORKSPACE_UNIFY_PACKAGES,
+      quiet: true,
       cargoPath,
-      [
-        "run",
-        "--quiet",
-        "-p",
-        "cowork-protocol",
-        "--bin",
-        "cowork-protocol-manifest",
-        "--",
-        "--manifest",
-      ],
-      { env, cwd: REPO_ROOT },
-    );
-    return execFileSync(plan.file, plan.args, {
+    })["cowork-protocol-manifest"];
+    return execFileSync(manifestBin, ["--manifest"], {
       cwd: REPO_ROOT,
       env,
       encoding: "utf-8",

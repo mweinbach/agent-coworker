@@ -18,9 +18,6 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
-// bwrap re-executes the current binary as `__sandbox-exec --linux-seccomp`; dispatch it pre-libtest.
-cowork_sandbox::install_sandbox_exec_test_hook!();
-
 /// Per-test scratch base: the canonical `/private/tmp` Seatbelt scratch root on macOS, the
 /// platform temp dir (`/tmp` on Linux) elsewhere.
 fn test_temp_base() -> PathBuf {
@@ -140,7 +137,7 @@ fn relocated_cli_does_not_load_project_files_as_bundled_resources() {
     assert!(output.status.success(), "{stderr}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let embedded: Value =
-        serde_json::from_str(include_str!("../../../config/defaults.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../config/defaults.json")).unwrap();
     let provider = embedded["provider"].as_str().unwrap();
     assert!(
         stdout.contains(&format!("connected ({provider} /")),

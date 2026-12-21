@@ -6,9 +6,11 @@ license-file.workspace = true
 publish = false
 description = "3-tier configuration merge, workspace security trust boundaries, feature flags, and auth/model stores."
 
+[lib]
+doctest = false
+
 [dependencies]
 chrono.workspace = true
-cowork-protocol.workspace = true
 dirs.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
@@ -25,4 +27,5 @@ uuid.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+cowork-protocol.workspace = true
 tempfile.workspace = true

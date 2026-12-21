@@ -6,6 +6,9 @@ license-file.workspace = true
 publish = false
 description = "Canonical multi-provider inference AST, model registry, tiered pricing/cost tracker, and reliability budgets."
 
+[lib]
+doctest = false
+
 [dependencies]
 chrono.workspace = true
 cowork-config.workspace = true

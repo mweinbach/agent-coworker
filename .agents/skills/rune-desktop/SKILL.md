@@ -25,7 +25,7 @@ Useful files inside `$RUNE_DIR`:
 
 ## 2. Keep architecture, pins, and platform `cfg` gates clean
 
-- **Executable invariants:** `crates/cowork-desktop/tests/ui_architecture_invariants.rs` already enforces the thin-client crate boundary (no `cowork-env`, `cowork-harness`, `cowork-server`, `cowork-tools`, `cowork-providers`, `cowork-inference`, `cowork-mcp`, `cowork-sandbox`, `cowork-storage`, or `cowork-js-vm`), forbids `ButtonVariant::Outline` (use `views::base` role helpers), and forbids literal `Color::rgb`/`rgba`/`hex`/`srgb` colors outside `views/preview/presentation.rs` (use `ThemeTokens` in `src/theme.rs`).
+- **Executable invariants:** `crates/cowork-desktop/tests/integration/ui_architecture_invariants.rs` already enforces the thin-client crate boundary (no `cowork-env`, `cowork-harness`, `cowork-server`, `cowork-tools`, `cowork-providers`, `cowork-inference`, `cowork-mcp`, `cowork-sandbox`, `cowork-storage`, or `cowork-js-vm`), forbids `ButtonVariant::Outline` (use `views::base` role helpers), and forbids literal `Color::rgb`/`rgba`/`hex`/`srgb` colors outside `views/preview/presentation.rs` (use `ThemeTokens` in `src/theme.rs`).
 - **Rune pins:** Keep every `rune*` dependency and all `[patch.crates-io]` entries in root `Cargo.toml` on the same URL and 40-char rev. Use `rune pins sync` (with `--rev <sha>` or `--rune-manifest <path>`) to update manifests, patches, `.rune-pin.json`, and `Cargo.lock` together, and verify with `rune check --pins-only`.
 - **Platform gating:** Gate OS-specific code cleanly so Linux/Windows/macOS all compile with `-D warnings`:
   - macOS `WKWebView`: `#[cfg(cowork_has_wkwebview)]` (set by `crates/cowork-desktop/build.rs`); `tray-icon` is also macOS-only.
@@ -45,10 +45,10 @@ Useful files inside `$RUNE_DIR`:
 
 ## 4. Build, run, and iterate
 
-Build server and desktop in **one** Cargo invocation so shared crates compile once and Rune's launch-time report is not skewed by `cargo run` compile time:
+Build server and desktop in **one** unified Cargo invocation so shared crates compile once (matching `cargo test --workspace` feature unification, including `cowork-release`) and Rune's launch-time report is not skewed by `cargo run` compile time:
 
 ```bash
-cargo build -p cowork-server -p cowork-desktop --bins
+cargo build --workspace --bin cowork-server --bin cowork-desktop
 ./target/debug/cowork-desktop
 ```
 
@@ -76,7 +76,7 @@ Useful scene env vars: `COWORK_SCENE_TRACE=collapsed|expanded|step|image|edit|li
 
 ```bash
 cargo test -p cowork-desktop
-cargo build -p cowork-server --bin cowork-server && cargo test -p cowork-desktop --test e2e_roundtrip -- --ignored
+cargo build --workspace --bin cowork-server && cargo test --workspace --test e2e_roundtrip -- --ignored
 cargo bench -p cowork-desktop --bench ui_perf -- typing scroll idle idle_with_bg_activity
 ```
 

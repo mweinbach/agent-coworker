@@ -6,6 +6,9 @@ license-file.workspace = true
 publish = false
 description = "JSON-RPC-lite wire protocol envelopes, 17 schema namespaces, item/* projectors, and schema codegen."
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "cowork-protocol-manifest"
 path = "src/bin/cowork-protocol-manifest.rs"

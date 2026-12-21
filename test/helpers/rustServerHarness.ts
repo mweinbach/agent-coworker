@@ -4,7 +4,10 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import { buildWorkspaceBinary } from "../../scripts/workspaceRustBinary";
+import {
+  buildWorkspaceDevBinaries,
+  FULL_WORKSPACE_UNIFY_PACKAGES,
+} from "../../scripts/workspaceRustBinary";
 import { scratchRoots } from "../../src/platform/scratchRoots";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
@@ -16,11 +19,16 @@ function resolvePrebuiltBinaryEnv(envVar: string): string | undefined {
   return fs.existsSync(resolved) ? resolved : undefined;
 }
 
+function buildUnifiedTestBinary(binName: "cowork-server" | "cowork"): string {
+  return buildWorkspaceDevBinaries(REPO_ROOT, [binName], process.env, {
+    unifyPackages: FULL_WORKSPACE_UNIFY_PACKAGES,
+  })[binName];
+}
+
 // Reuse binaries prebuilt by `scripts/run_tests.ts` without spawning Cargo;
 // otherwise compile `cowork-server` at suite load, outside per-test timeouts.
 const serverBinary =
-  resolvePrebuiltBinaryEnv("COWORK_TEST_SERVER_BINARY") ??
-  buildWorkspaceBinary(REPO_ROOT, "cowork-server");
+  resolvePrebuiltBinaryEnv("COWORK_TEST_SERVER_BINARY") ?? buildUnifiedTestBinary("cowork-server");
 let cliBinary: string | undefined = resolvePrebuiltBinaryEnv("COWORK_TEST_CLI_BINARY");
 
 export function resolveRustBinaryPath(binName: "cowork-server" | "cowork"): string {
@@ -29,7 +37,7 @@ export function resolveRustBinaryPath(binName: "cowork-server" | "cowork"): stri
   }
   return (
     resolvePrebuiltBinaryEnv("COWORK_TEST_CLI_BINARY") ??
-    (cliBinary ??= buildWorkspaceBinary(REPO_ROOT, binName))
+    (cliBinary ??= buildUnifiedTestBinary(binName))
   );
 }
 

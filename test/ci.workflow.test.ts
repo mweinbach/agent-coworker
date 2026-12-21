@@ -46,8 +46,12 @@ describe("main CI workflow", () => {
     expect(setupBunAction).toContain("save-cache:");
     expect(setupBunAction).toContain("uses: actions/cache@v4");
     expect(setupBunAction).toContain("uses: actions/cache/restore@v4");
-    expect(setupBunAction).toContain("if: ${{ inputs.save-cache == 'true' }}");
-    expect(setupBunAction).toContain("if: ${{ inputs.save-cache != 'true' }}");
+    expect(setupBunAction).toContain(
+      "if: ${{ inputs.install-command != '' && inputs.save-cache == 'true' }}",
+    );
+    expect(setupBunAction).toContain(
+      "if: ${{ inputs.install-command != '' && inputs.save-cache != 'true' }}",
+    );
     expect(setupBunAction).toContain("~/.bun/install/cache");
     expect(setupBunAction).not.toContain("~/.cache/electron");
     expect(setupBunAction).not.toContain("apps/desktop/package.json");
@@ -133,11 +137,12 @@ describe("main CI workflow", () => {
     expect(workflow).toContain("- name: Windows MXC sandbox enforcement");
     expect(windowsSmokeJob).toContain('MXC_TELEMETRY_COMPONENT_PATH: ""');
     expect(windowsSmokeJob).toContain(
-      "cargo test -p cowork-sandbox --test windows_mxc_live -- --nocapture",
+      "cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop --test windows_mxc_live -- --nocapture",
     );
     expect(windowsSmokeJob).toContain(
-      "cargo test -p cowork-tools --test bash_approval_parity_tests windows_bash_uses_host_sandbox -- --exact",
+      "cargo test --workspace --test bash_approval_parity_tests windows_bash_uses_host_sandbox -- --exact",
     );
+    expect(windowsSmokeJob).toContain("cargo build --workspace --bin cowork-server --bin cowork");
     expect(workflow).not.toContain("cowork-win-sandbox");
     expect(workflow).not.toContain("COWORK_WIN_SANDBOX_HELPER");
     expect(workflow).not.toContain("test/platform/sandbox");
@@ -147,7 +152,9 @@ describe("main CI workflow", () => {
     expect(workflow).toContain("test/rust-server.mobile-h3.integration.test.ts");
     expect(workflow).toContain("test/rust-server.jsonrpc-turns-and-tools.integration.test.ts");
     expect(workflow).toContain("test/rust-server.extensions-and-office.integration.test.ts");
-    expect(windowsSmokeJob).toContain("cargo test -p cowork-desktop -- --test-threads=4");
+    expect(windowsSmokeJob).toContain(
+      "cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-storage -p cowork-desktop -- --test-threads=4",
+    );
   });
 
   test("runs native macOS sandbox and runtime coverage on Apple Silicon", () => {
@@ -156,11 +163,13 @@ describe("main CI workflow", () => {
     expect(macJobs).toContain("test/mobile.native-transport-lifecycle.test.ts");
     expect(macJobs).toContain("test/mobile.native-permissions.test.ts");
     expect(macJobs).toContain("test/rust-server.mobile-h3.integration.test.ts");
-    expect(macJobs).toContain("cargo test -p cowork-desktop -- --test-threads=4");
+    expect(macJobs).toContain(
+      "cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm -p cowork-desktop -- --test-threads=4",
+    );
+    expect(macJobs).toContain("cargo build --workspace --bin cowork-server --bin cowork");
     expect(workflow).toContain("name: macOS ARM64 smoke");
     expect(workflow).toContain("runs-on: macos-15");
     expect(workflow).toContain("- name: macOS runtime and resource smoke");
-    expect(workflow).toContain("cargo test -p cowork-sandbox -p cowork-env -p cowork-js-vm");
     expect(workflow).toContain("test/cli-entrypoint.test.ts");
     expect(workflow).toContain("test/build-desktop-resources.test.ts");
     expect(workflow).not.toContain("electron-quality:");
@@ -195,7 +204,10 @@ describe("main CI workflow", () => {
   test("keeps remote MCP smoke opt-in via secrets-backed environment", () => {
     expect(workflow).toContain('RUN_REMOTE_MCP_TESTS: "1"');
     expect(workflow).toContain("OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}");
-    expect(workflow).toContain("run: cargo test -p cowork-mcp --test remote_grep_smoke");
+    expect(workflow).toContain("run: cargo test --workspace --test remote_grep_smoke");
+    expect(
+      jobs["remote-mcp-smoke"]?.steps.some((step) => step.uses === "./.github/actions/setup-bun"),
+    ).toBe(false);
     // The job must exercise a live remote server, not re-run the offline unit suite.
     const remoteSmoke = readFileSync(
       new URL("../crates/cowork-mcp/tests/remote_grep_smoke.rs", import.meta.url),
@@ -211,6 +223,12 @@ describe("main CI workflow", () => {
     );
   });
 
+  test("runs native shell differential tests with unified workspace features", () => {
+    expect(workflow).toContain(
+      "run: cargo test --workspace --test native_shell_differential -- --nocapture",
+    );
+  });
+
   test("runs Rust fmt, clippy, and workspace tests in dedicated jobs", () => {
     const stepRuns = (job: string) => jobs[job]?.steps.map((step) => step.run ?? "") ?? [];
     expect(stepRuns("rust-lint")).toContain("cargo fmt --all -- --check");
@@ -221,7 +239,7 @@ describe("main CI workflow", () => {
     expect(workflow).not.toContain("cargo check --workspace --all-targets");
     expect(stepRuns("rust-test")).toContain("cargo test --workspace --no-fail-fast");
     expect(stepRuns("rust-test")).toContain(
-      "cargo build -p cowork-server --bin cowork-server && cargo test -p cowork-desktop --test e2e_roundtrip -- --ignored",
+      "cargo build --workspace --bin cowork-server && cargo test --workspace --test e2e_roundtrip -- --ignored",
     );
     // A Rust failure must not hide JavaScript lint or test results (and vice versa).
     for (const job of ["lint", "test"]) {
@@ -248,12 +266,17 @@ describe("main CI workflow", () => {
   });
 
   test("installs Linux desktop linking and software Vulkan deps before cowork-desktop tests", () => {
-    for (const job of ["rust-test", "test"]) {
-      expect(
-        jobs[job]?.steps.some((step) => step.uses === "./.github/actions/setup-linux-desktop"),
-        job,
-      ).toBe(true);
-    }
+    expect(
+      jobs["rust-test"]?.steps.some(
+        (step) => step.uses === "./.github/actions/setup-linux-desktop",
+      ),
+      "rust-test",
+    ).toBe(true);
+    // `test` runs only TS tests and black-box server/CLI/manifest binaries, never cowork-desktop.
+    expect(
+      jobs.test?.steps.some((step) => step.uses === "./.github/actions/setup-linux-desktop"),
+      "test",
+    ).toBe(false);
     const desktopAction = readFileSync(
       new URL("../.github/actions/setup-linux-desktop/action.yml", import.meta.url),
       "utf8",
@@ -355,7 +378,7 @@ describe("main CI workflow", () => {
         relWorkflow,
       ).toBe(false);
       const sandbox = indexOf((step) => step.uses === "./.github/actions/setup-linux-sandbox");
-      const cargoTest = indexOf((step) => step.run?.startsWith("cargo test") ?? false);
+      const cargoTest = indexOf((step) => step.run?.includes("cargo test") ?? false);
       const bunSetup = steps.find((step) => step.uses === "./.github/actions/setup-bun");
       const mobileInstall = indexOf(
         (step) => step.run === "bun install --cwd apps/mobile --frozen-lockfile",
@@ -382,7 +405,11 @@ describe("main CI workflow", () => {
     expect(rustCacheWith("rust-test")?.["cache-scope"]).toBe("linux-dev");
     expect(rustCacheWith("rust-test")?.["save-cache"]).not.toBe("false");
 
-    for (const readerJob of ["lint", "test", "shell-differential", "remote-mcp-smoke"]) {
+    // `lint` only runs `cowork-protocol-manifest`, so it keeps its own small cache scope.
+    expect(rustCacheWith("lint")?.["cache-scope"]).toBe("protocol-manifest");
+    expect(rustCacheWith("lint")?.["save-cache"]).not.toBe("false");
+
+    for (const readerJob of ["test", "shell-differential", "remote-mcp-smoke"]) {
       const inputs = rustCacheWith(readerJob);
       expect(inputs?.["cache-scope"], readerJob).toBe("linux-dev");
       expect(inputs?.["save-cache"], readerJob).toBe("false");

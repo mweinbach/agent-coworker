@@ -39,6 +39,8 @@ jobs:
 
       - name: Setup Linux desktop dependencies
         uses: ./.github/actions/setup-linux-desktop
+        with:
+          skip-apt-update: "true"
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
@@ -71,6 +73,8 @@ jobs:
         run: bun run typecheck
 
       - name: Docs consistency check
+        env:
+          COWORK_PROTOCOL_MANIFEST_BINARY: ${{ github.workspace }}/target/debug/cowork-protocol-manifest
         run: bun run docs:check
 
   build:
@@ -109,6 +113,9 @@ jobs:
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
+        with:
+          install-command: ""
+          save-cache: "false"
 
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache

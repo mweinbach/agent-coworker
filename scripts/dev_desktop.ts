@@ -10,7 +10,7 @@ import { hostArch, hostPlatform } from "../src/platform/host";
 import { home, toPosixRelative } from "../src/platform/paths";
 import { killTree } from "../src/platform/processTree";
 import { scratchRoots } from "../src/platform/scratchRoots";
-import { buildWorkspaceDevBinaryArgs } from "./workspaceRustBinary";
+import { buildWorkspaceDevBinaryArgs, FULL_WORKSPACE_UNIFY_PACKAGES } from "./workspaceRustBinary";
 
 export const REQUIRED_DX_VERSION = "0.7.10";
 export const DEFAULT_HOT_PORT = 18745;
@@ -76,7 +76,7 @@ export const DEFAULT_PATCH_GLOBS = [
   "src/shortcuts.rs",
   "src/router.rs",
   "src/actions.rs",
-  "src/state.rs",
+  "src/state/**/*.rs",
 ] as const;
 
 export type RequestedMode = "auto" | "hot" | "restart";
@@ -396,6 +396,7 @@ export function rewriteDesktopCargoTomlBinOnly(source: string): string {
       `${match}autolib = false\nautobenches = false\nautotests = false\nautoexamples = false\n`,
   );
   out = out.replace(/(\[\[bin\]\][\s\S]*?\bpath[ \t]*=[ \t]*)"src\/main\.rs"/, '$1"src/lib.rs"');
+  out = out.replace(/\r?\n\[lib\][ \t]*(?:#[^\r\n]*)?[\s\S]*?(?=\r?\n\[|\s*$)/g, "\n");
   out = out.replace(/\r?\n\[\[bench\]\][\s\S]*?(?=\r?\n\[|\s*$)/g, "\n");
   return out;
 }
@@ -1109,10 +1110,10 @@ function startCargoBuild(
   names: readonly ("cowork-server" | "cowork-desktop")[],
   env: NodeJS.ProcessEnv,
 ): AsyncBuildHandle {
-  // Always unify features across cowork-server and cowork-desktop so building one never
-  // forces a recompile of shared dependencies (Tokio, Reqwest, Rustls, etc.).
+  // Unify features across the full workspace (matching `cargo test --workspace`) so building one
+  // dev binary never forces a recompile of shared dependencies or `cowork-desktop`.
   const args = buildWorkspaceDevBinaryArgs(names, {
-    unifyPackages: ["cowork-server", "cowork-desktop"],
+    unifyPackages: FULL_WORKSPACE_UNIFY_PACKAGES,
   });
   const detached = hostPlatform() !== "win32";
   const child = spawn("cargo", args, {

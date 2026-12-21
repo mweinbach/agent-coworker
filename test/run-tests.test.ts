@@ -7,6 +7,8 @@ import {
   formatFailureSummary,
   parseJUnitFailures,
   prepareFullSuiteRustEnv,
+  prepareRustBinariesEnv,
+  requiredRustBinariesForArgs,
   resolveTestWorkerCount,
 } from "../scripts/run_tests";
 import { scratchRoots } from "../src/platform/scratchRoots";
@@ -179,7 +181,13 @@ describe("project test runner", () => {
     expect(buildCalls).toEqual([
       {
         names: ["cowork-server", "cowork", "cowork-protocol-manifest"],
-        unifyPackages: ["cowork-server", "cowork-cli", "cowork-protocol", "cowork-desktop"],
+        unifyPackages: [
+          "cowork-server",
+          "cowork-cli",
+          "cowork-protocol",
+          "cowork-desktop",
+          "cowork-release",
+        ],
       },
     ]);
     expect(builtEnv).toEqual({
@@ -252,6 +260,41 @@ describe("project test runner", () => {
         },
       ),
     ).toEqual({});
+  });
+
+  test("detects and prebuilds only needed Rust binaries for targeted test invocations", () => {
+    expect(requiredRustBinariesForArgs(["test/paths.test.ts", "--timeout", "1000"])).toEqual([]);
+    expect(
+      requiredRustBinariesForArgs(["test/rust-server.http-and-rpc.integration.test.ts"]),
+    ).toEqual(["cowork-server"]);
+    expect(requiredRustBinariesForArgs(["test/cli-entrypoint.test.ts"])).toEqual([
+      "cowork-server",
+      "cowork",
+    ]);
+    expect(requiredRustBinariesForArgs(["test/docs.check.test.ts"])).toEqual([
+      "cowork-protocol-manifest",
+    ]);
+    expect(requiredRustBinariesForArgs(["test/shared/agent-spawn-context.test.ts"])).toEqual([
+      "cowork-server",
+    ]);
+    expect(requiredRustBinariesForArgs(["test\\shared"])).toEqual(["cowork-server"]);
+
+    const calls: string[][] = [];
+    const env = prepareRustBinariesEnv(
+      repoRoot,
+      ["cowork-protocol-manifest"],
+      {},
+      {
+        existsSyncImpl: () => false,
+        cargoAvailableImpl: () => true,
+        buildBinariesImpl: (_root, names) => {
+          calls.push([...names]);
+          return { "cowork-protocol-manifest": "/built/cowork-protocol-manifest" };
+        },
+      },
+    );
+    expect(calls).toEqual([["cowork-protocol-manifest"]]);
+    expect(env).toEqual({ COWORK_PROTOCOL_MANIFEST_BINARY: "/built/cowork-protocol-manifest" });
   });
 
   test("resolves worker count safely with bounded parallel default", () => {

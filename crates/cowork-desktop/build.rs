@@ -3,20 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
-    for var in [
-        "COWORK_APP_VERSION",
-        "COWORK_UPDATER_PUBKEY",
-        "COWORK_UPDATER_FEED_URL",
-        "COWORK_SENTRY_DSN",
-        "COWORK_SENTRY_ENVIRONMENT",
-        "SENTRY_ENVIRONMENT",
-        "COWORK_POSTHOG_KEY",
-        "COWORK_POSTHOG_HOST",
-        "COWORK_POSTHOG_ENVIRONMENT",
-        "COWORK_PRODUCT_ANALYTICS_ENV",
-    ] {
-        println!("cargo:rerun-if-env-changed={var}");
-    }
+    // Other build-time config vars are read solely via `option_env!` in `src/` and
+    // tracked automatically by rustc/Cargo dep-info; only `COWORK_APP_VERSION` is read here.
+    println!("cargo:rerun-if-env-changed=COWORK_APP_VERSION");
     println!("cargo::rustc-check-cfg=cfg(cowork_has_wkwebview)");
     println!("cargo::rustc-check-cfg=cfg(cowork_has_webview)");
     println!("cargo:rerun-if-changed=packaging/Packager.toml");

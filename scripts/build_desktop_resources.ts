@@ -188,7 +188,12 @@ function resolveRustCompilerIdentity(): string {
   return "rustc:unknown";
 }
 
-const SIDECAR_EXCLUDED_CRATES = new Set(["cowork-desktop", "cowork-cli"]);
+const SIDECAR_EXCLUDED_CRATES = new Set([
+  "cowork-desktop",
+  "cowork-cli",
+  "cowork-release",
+  "cowork-visualization",
+]);
 
 function resolveSidecarCrateDirs(root: string): string[] {
   const cratesDir = path.join(root, "crates");
@@ -244,7 +249,7 @@ async function main() {
 
   const cache = await loadCache(cachePath);
 
-  const sidecarInputs = resolveSidecarInputs(root);
+  const prebuiltSidecarPath = resolvePrebuiltSidecarBinary(argv, root);
   const promptsSrc = path.join(root, "prompts");
   const configSrc = path.join(root, "config");
   const skillsSrc = path.join(root, "skills");
@@ -260,7 +265,9 @@ async function main() {
     fingerprintInputs([configSrc], root),
     fingerprintInputs([skillsSrc], root),
     fingerprintInputs([workflowsSrc], root),
-    fingerprintInputs(sidecarInputs, root, resolveRustCompilerIdentity()),
+    prebuiltSidecarPath
+      ? ""
+      : fingerprintInputs(resolveSidecarInputs(root), root, resolveRustCompilerIdentity()),
   ]);
 
   const desktopBinariesDir = resolveStagedBinariesDir(root);
@@ -269,7 +276,6 @@ async function main() {
     resolvePackagedSidecarFilename(platform, arch),
   );
   const sidecarManifestPath = path.join(desktopBinariesDir, SIDECAR_MANIFEST_NAME);
-  const prebuiltSidecarPath = resolvePrebuiltSidecarBinary(argv, root);
   const sidecarNeedsBuild =
     Boolean(prebuiltSidecarPath) ||
     cache?.platform !== platform ||

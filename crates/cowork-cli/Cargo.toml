@@ -6,6 +6,9 @@ license-file.workspace = true
 publish = false
 description = "Standalone native Rust interactive terminal REPL (`cowork` binary) and headless CLI client."
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "cowork"
 path = "src/main.rs"

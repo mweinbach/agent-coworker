@@ -6,6 +6,9 @@ license-file.workspace = true
 publish = false
 description = "Sandboxed GenUI JSX compiler, QuickJS runtime, and sanitized SVG renderer."
 
+[lib]
+doctest = false
+
 [dependencies]
 cowork-protocol.workspace = true
 hex.workspace = true
@@ -18,7 +21,6 @@ oxc_span.workspace = true
 oxc_transformer.workspace = true
 resvg = { version = "0.45.1", default-features = false, features = ["text"] }
 rquickjs.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 svgtypes = "0.15.3"

@@ -306,7 +306,7 @@ The native Rune desktop app (`crates/cowork-desktop/`) is the canonical example 
 | Sidecar spawn & lifecycle | `crates/cowork-desktop/src/native/server_manager.rs` | Spawn Rust binary, parse startup NDJSON, stdin-EOF shutdown |
 | Sidecar binary resolution | `crates/cowork-desktop/src/native/sidecar.rs` | Resolve packaged sidecar manifest or Cargo workspace binary |
 | WebSocket JSON-RPC client | `crates/cowork-desktop/src/ws.rs` | Typed per-workspace and per-thread JSON-RPC sockets |
-| State & action dispatch | `crates/cowork-desktop/src/state.rs` | Thread feed reduction and acknowledged operation state |
+| State & action dispatch | `crates/cowork-desktop/src/state/` | Thread feed reduction and acknowledged operation state |
 | Persistence & migration | `crates/cowork-desktop/src/native/persistence.rs` | Atomic `state.json` + JSONL transcript cache + legacy profile import |
 | Packaging & release | `crates/cowork-desktop/packaging/Packager.toml` | `cargo-packager` bundle inputs + signed `rune-update` feed (`scripts/assemble_rune_release.ts`, `crates/cowork-release`) |
 

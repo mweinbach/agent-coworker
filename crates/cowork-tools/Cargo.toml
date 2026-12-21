@@ -6,6 +6,9 @@ license-file.workspace = true
 publish = false
 description = "Built-in agent tools (bash, read/write/edit, in-process glob/grep, SSRF-safe webFetch/webSearch, memory, threadManagement)."
 
+[lib]
+doctest = false
+
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
@@ -25,7 +28,6 @@ hex.workspace = true
 htmd.workspace = true
 ignore.workspace = true
 jsonschema.workspace = true
-libc.workspace = true
 parking_lot.workspace = true
 png = "0.18"
 reader-core.workspace = true
@@ -44,6 +46,9 @@ tokio-util.workspace = true
 url.workspace = true
 uuid.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 xattr = "1.7"
 
@@ -51,7 +56,7 @@ xattr = "1.7"
 xattr = "1.7"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem"] }
+windows-sys.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

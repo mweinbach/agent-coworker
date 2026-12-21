@@ -4,7 +4,11 @@ import path from "node:path";
 
 import { hostPlatform } from "../src/platform/host";
 import { scratchRoots } from "../src/platform/scratchRoots";
-import { buildWorkspaceDevBinaries, cargoAvailable } from "./workspaceRustBinary";
+import {
+  buildWorkspaceDevBinaries,
+  cargoAvailable,
+  FULL_WORKSPACE_UNIFY_PACKAGES,
+} from "./workspaceRustBinary";
 
 type TestInvocation = {
   command: string[];
@@ -30,15 +34,42 @@ const FULL_SUITE_RUST_BINARY_ENV: ReadonlyArray<readonly [FullSuiteRustBinary, s
   ["cowork-protocol-manifest", "COWORK_PROTOCOL_MANIFEST_BINARY"],
 ];
 
-// Passing all root packages keeps Cargo's feature unification identical to
-// `cargo test --workspace`, so CI jobs reading `rust-test`'s `linux-dev` cache
-// avoid recompiling Rune, Tokio, Reqwest, Rustls, and workspace crates.
-const FULL_WORKSPACE_UNIFY_PACKAGES = [
-  "cowork-server",
-  "cowork-cli",
-  "cowork-protocol",
-  "cowork-desktop",
-] as const;
+const SERVER_TEST_FILES = new Set([
+  "cli-entrypoint.test.ts",
+  "run_raw_agent_loops.test.ts",
+  "rust-server.extensions-and-office.integration.test.ts",
+  "rust-server.http-and-rpc.integration.test.ts",
+  "rust-server.jsonrpc-turns-and-tools.integration.test.ts",
+  "rust-server.mobile-h3.integration.test.ts",
+  "setup-cowork-runtime.test.ts",
+  "agent-spawn-context.test.ts",
+]);
+const CLI_TEST_FILES = new Set(["cli-entrypoint.test.ts"]);
+const MANIFEST_TEST_FILES = new Set(["docs.check.test.ts"]);
+
+/** Returns the Rust dev binaries needed by explicit `bun run test -- <args>` targets. */
+export function requiredRustBinariesForArgs(args: readonly string[]): FullSuiteRustBinary[] {
+  const needed = new Set<FullSuiteRustBinary>();
+  for (const arg of args) {
+    if (!arg || arg.startsWith("-")) continue;
+    const normalized = arg.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+    const base = normalized.slice(normalized.lastIndexOf("/") + 1);
+    if (normalized === "test" || normalized.endsWith("/test")) {
+      needed.add("cowork-server");
+      needed.add("cowork");
+      needed.add("cowork-protocol-manifest");
+      continue;
+    }
+    if (normalized === "test/shared" || normalized.endsWith("/test/shared")) {
+      needed.add("cowork-server");
+      continue;
+    }
+    if (SERVER_TEST_FILES.has(base)) needed.add("cowork-server");
+    if (CLI_TEST_FILES.has(base)) needed.add("cowork");
+    if (MANIFEST_TEST_FILES.has(base)) needed.add("cowork-protocol-manifest");
+  }
+  return FULL_SUITE_RUST_BINARY_ENV.map(([bin]) => bin).filter((bin) => needed.has(bin));
+}
 
 export function resolveTestWorkerCount(
   env: NodeJS.ProcessEnv = process.env,
@@ -55,20 +86,24 @@ export function resolveTestWorkerCount(
   return parsed;
 }
 
-export function prepareFullSuiteRustEnv(
+type PrepareRustEnvDeps = {
+  existsSyncImpl?: (target: string) => boolean;
+  cargoAvailableImpl?: (root: string, env: NodeJS.ProcessEnv) => boolean;
+  buildBinariesImpl?: (
+    root: string,
+    names: readonly FullSuiteRustBinary[],
+    env: NodeJS.ProcessEnv,
+    options?: { unifyPackages?: readonly string[] },
+  ) => Partial<Record<FullSuiteRustBinary, string>>;
+};
+
+export function prepareRustBinariesEnv(
   repoRoot: string,
+  binaries: readonly FullSuiteRustBinary[],
   env: NodeJS.ProcessEnv = process.env,
-  deps: {
-    existsSyncImpl?: (target: string) => boolean;
-    cargoAvailableImpl?: (root: string, env: NodeJS.ProcessEnv) => boolean;
-    buildBinariesImpl?: (
-      root: string,
-      names: readonly FullSuiteRustBinary[],
-      env: NodeJS.ProcessEnv,
-      options?: { unifyPackages?: readonly string[] },
-    ) => Partial<Record<FullSuiteRustBinary, string>>;
-  } = {},
+  deps: PrepareRustEnvDeps = {},
 ): Record<string, string> {
+  const requested = new Set(binaries);
   const exists = deps.existsSyncImpl ?? existsSync;
   const resolved: Record<string, string> = {};
   const missing: FullSuiteRustBinary[] = [];
@@ -81,6 +116,7 @@ export function prepareFullSuiteRustEnv(
   };
 
   for (const [binName, envVar] of FULL_SUITE_RUST_BINARY_ENV) {
+    if (!requested.has(binName)) continue;
     const existing = resolveExisting(env[envVar]);
     if (existing) {
       resolved[envVar] = existing;
@@ -103,6 +139,19 @@ export function prepareFullSuiteRustEnv(
     }
   }
   return resolved;
+}
+
+export function prepareFullSuiteRustEnv(
+  repoRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+  deps: PrepareRustEnvDeps = {},
+): Record<string, string> {
+  return prepareRustBinariesEnv(
+    repoRoot,
+    ["cowork-server", "cowork", "cowork-protocol-manifest"],
+    env,
+    deps,
+  );
 }
 
 export function buildTestInvocation(options: {
@@ -239,7 +288,9 @@ if (import.meta.main) {
   const args = process.argv.slice(2);
 
   if (args.length > 0) {
-    process.exit(await runTestInvocation(buildTestInvocation({ ...runner, args })));
+    const required = requiredRustBinariesForArgs(args);
+    const rustEnv = required.length > 0 ? prepareRustBinariesEnv(repoRoot, required) : undefined;
+    process.exit(await runTestInvocation(buildTestInvocation({ ...runner, args }), rustEnv));
   }
 
   const rustEnv = prepareFullSuiteRustEnv(repoRoot);

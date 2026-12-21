@@ -4,7 +4,7 @@
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
-  "packageManager": "bun@1.4.0",
+  "packageManager": "bun@1.5.0",
   "workspaces": [
     "packages/*"
   ],
@@ -56,7 +56,7 @@
     "@types/node": "^26.3.0",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.5",
-    "bun-types": "^1.4.0",
+    "bun-types": "^1.5.0",
     "jsdom": "^29.1.1",
     "knip": "^6.32.2",
     "react": "^19.2.8",

@@ -454,6 +454,24 @@ describe("join", () => {
     expect(join("win32", "\\\\srv", "share")).toBe("\\\\srv\\share\\");
   });
 
+  test("win32 guards against collapsing a relative join into a drive-prefixed path (CVE-2024-36139)", () => {
+    expect(join("win32", "./", "C:\\UPPER\\lower/", "lower")).toBe(".\\C:\\UPPER\\lower\\lower");
+    expect(join("win32", "a", "..", "C:\\b")).toBe(".\\C:\\b");
+    expect(join("win32", ".", "a:b")).toBe(".\\a:b");
+    expect(join("win32", "a", "C:\\b")).toBe(".\\a\\C:\\b");
+    expect(join("win32", "a", "c:")).toBe(".\\a\\c:");
+    expect(join("win32", "a", "1:\\b")).toBe(".\\a\\1:\\b");
+    expect(join("win32", "", ".\\B\\x..", "C:/...\\x..\\/")).toBe(".\\B\\x..\\C:\\...\\x..\\");
+    // Tail-only guard (matching Bun 1.5 node:path.win32): leading `..` tails and colon
+    // segments eliminated by `..` cannot name a drive and do not get a `.\` prefix.
+    expect(join("win32", "..", "C:\\b")).toBe("..\\C:\\b");
+    expect(join("win32", "...", "C:\\b")).toBe("...\\C:\\b");
+    expect(join("win32", "a", "C:\\..")).toBe("a");
+    // Ordinary relative paths and mid-segment colons stay unchanged.
+    expect(join("win32", "a", "b")).toBe("a\\b");
+    expect(join("win32", "a", "foo:bar")).toBe("a\\foo:bar");
+  });
+
   test("posix keeps backslashes as content", () => {
     expect(join("posix", "a\\b", "c")).toBe("a\\b/c");
   });

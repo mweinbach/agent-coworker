@@ -1,9 +1,8 @@
-import { create } from "zustand";
-
 import type {
   JsonRpcControlRequest,
   ProviderCapabilitiesCheckResult,
 } from "@/cowork-shared/jsonrpcControlSchemas";
+import { create } from "../../lib/createStore";
 import {
   callParsedControlMethod,
   captureWorkspaceRequest,

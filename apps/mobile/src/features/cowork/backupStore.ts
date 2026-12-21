@@ -1,9 +1,8 @@
-import { create } from "zustand";
-
 import type {
   JsonRpcControlResult,
   WorkspaceBackupEntry,
 } from "@/cowork-shared/jsonrpcControlSchemas";
+import { create } from "../../lib/createStore";
 import { callParsedControlMethod, isStaleWorkspaceRequestError } from "./controlRpc";
 import { saveToOfflineCache } from "./offlineCacheStorage";
 import { getActiveCoworkJsonRpcClient } from "./runtimeClient";

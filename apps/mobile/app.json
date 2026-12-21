@@ -47,7 +47,6 @@
       ["expo-camera", { "microphonePermission": false, "recordAudioAndroid": false }],
       ["expo-secure-store", { "faceIDPermission": false, "configureAndroidBackup": false }],
       "expo-font",
-      "expo-image",
       "./plugins/with-minimal-native-permissions",
       "./plugins/with-ios-scene-lifecycle",
       [

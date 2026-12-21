@@ -1,4 +1,5 @@
-import { Ionicons, MaterialCommunityIcons, MaterialIcons } from "@expo/vector-icons";
+import MaterialCommunityIcons from "@expo/vector-icons/MaterialCommunityIcons";
+import MaterialIcons from "@expo/vector-icons/MaterialIcons";
 import type { ColorValue, StyleProp, TextStyle } from "react-native";
 
 type SFSymbolProps = {
@@ -65,12 +66,9 @@ const ICON_MAP = {
   "square.grid.2x2": { family: "material", name: "grid-view" },
   "stop.fill": { family: "material", name: "stop" },
   touchid: { family: "material", name: "fingerprint" },
-  wifi: { family: "ionicons", name: "wifi" },
+  wifi: { family: "material", name: "wifi" },
   xmark: { family: "material", name: "close" },
-} as const satisfies Record<
-  string,
-  { family: "community" | "ionicons" | "material"; name: string }
->;
+} as const satisfies Record<string, { family: "community" | "material"; name: string }>;
 
 export function SFSymbol({ name, size = 20, color, style }: SFSymbolProps) {
   const icon = ICON_MAP[name as keyof typeof ICON_MAP] ?? {
@@ -84,19 +82,6 @@ export function SFSymbol({ name, size = 20, color, style }: SFSymbolProps) {
         accessibilityElementsHidden
         accessible={false}
         name={icon.name as keyof typeof MaterialCommunityIcons.glyphMap}
-        size={size}
-        color={color}
-        style={style}
-      />
-    );
-  }
-
-  if (icon.family === "ionicons") {
-    return (
-      <Ionicons
-        accessibilityElementsHidden
-        accessible={false}
-        name={icon.name as keyof typeof Ionicons.glyphMap}
         size={size}
         color={color}
         style={style}

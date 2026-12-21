@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { create } from "../../lib/createStore";
 import { clearLegacyOfflineCache } from "../cowork/offlineCacheStorage";
 import { flushThreadOfflineCache, forgetDesktopOfflineCache } from "../cowork/threadStore";
 import type { RelayTrustedDesktop } from "../relay/relayTypes";

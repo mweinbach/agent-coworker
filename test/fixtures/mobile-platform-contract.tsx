@@ -283,6 +283,11 @@ const reactNativeMockFactory = () => ({
   AppState: {
     addEventListener: () => ({ remove: () => undefined }),
   },
+  Image: ({ accessible, accessibilityLabel }: HostProps) =>
+    createElement("img", {
+      alt: accessible === false ? "" : String(accessibilityLabel ?? ""),
+      "aria-hidden": accessible === false ? "true" : undefined,
+    }),
   LayoutAnimation: {
     configureNext: () => {
       layoutAnimationCount += 1;
@@ -416,19 +421,6 @@ mockMobileModule("expo-glass-effect", () => ({
   GlassView: NativeView,
   isLiquidGlassAvailable: () => false,
 }));
-
-mockMobileModule("expo-image", () => ({
-  Image: ({ accessible, accessibilityLabel }: HostProps) =>
-    createElement("img", {
-      alt: accessible === false ? "" : String(accessibilityLabel ?? ""),
-      "aria-hidden": accessible === false ? "true" : undefined,
-    }),
-}));
-
-const swipeableMockFactory = () => ({
-  default: SwiftContainer,
-});
-mockMobileModule("react-native-gesture-handler/Swipeable", swipeableMockFactory);
 
 const NativeTabsTrigger = Object.assign(
   ({ children, name }: HostProps) =>

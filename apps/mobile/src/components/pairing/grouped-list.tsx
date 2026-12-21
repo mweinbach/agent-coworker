@@ -10,7 +10,6 @@ import {
   View,
   type ViewStyle,
 } from "react-native";
-import Swipeable from "react-native-gesture-handler/Swipeable";
 
 import {
   MAX_DYNAMIC_TYPE_MULTIPLIER,
@@ -191,26 +190,39 @@ export function GroupedRow({
   }
 
   return (
-    <Swipeable
-      overshootRight={false}
-      renderRightActions={() => (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`Delete ${label}`}
-          onPress={onDelete}
-          style={{
-            width: 88,
-            alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: theme.danger,
-          }}
-        >
-          <Text style={{ color: theme.primaryText, fontSize: 15, fontWeight: "600" }}>Delete</Text>
-        </Pressable>
-      )}
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "stretch",
+        backgroundColor: theme.surface,
+      }}
     >
-      {rowBody}
-    </Swipeable>
+      <View style={{ flex: 1, minWidth: 0 }}>{rowBody}</View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Delete ${label}`}
+        onPress={onDelete}
+        style={({ pressed }) => ({
+          minHeight: minimumTouchTarget(),
+          minWidth: 72,
+          paddingHorizontal: 16,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: theme.danger,
+          opacity: pressed ? 0.85 : 1,
+          borderBottomWidth: isLast ? 0 : StyleSheet.hairlineWidth,
+          borderBottomColor: theme.borderMuted,
+        })}
+      >
+        <Text
+          allowFontScaling
+          maxFontSizeMultiplier={MAX_DYNAMIC_TYPE_MULTIPLIER}
+          style={{ color: theme.primaryText, fontSize: 15, fontWeight: "600" }}
+        >
+          Delete
+        </Text>
+      </Pressable>
+    </View>
   );
 }
 

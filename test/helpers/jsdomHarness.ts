@@ -1,4 +1,8 @@
-import { JSDOM } from "jsdom";
+import { Window } from "happy-dom";
+
+type DomContainer = {
+  window: Window;
+};
 
 type JsdomGlobalKey =
   | "window"
@@ -36,7 +40,7 @@ type SavedGlobalDescriptor = {
 };
 
 export type JsdomHarness = {
-  dom: JSDOM;
+  dom: DomContainer;
   restore: () => void;
 };
 
@@ -48,15 +52,19 @@ export type SetupJsdomOptions = {
         cancelAnimationFrame?: (handle: number) => void;
       };
   extraGlobals?: Record<string, unknown>;
-  setupWindow?: (dom: JSDOM) => void;
+  setupWindow?: (dom: DomContainer) => void;
 };
 
-function setGlobalProperty(key: SavedGlobalDescriptor["key"], value: unknown) {
-  Object.defineProperty(globalThis, key, {
+function setProperty(target: object, key: string, value: unknown) {
+  Object.defineProperty(target, key, {
     configurable: true,
     writable: true,
     value,
   });
+}
+
+function setGlobalProperty(key: SavedGlobalDescriptor["key"], value: unknown) {
+  setProperty(globalThis, key, value);
 }
 
 function restoreGlobalProperty({ key, descriptor }: SavedGlobalDescriptor) {
@@ -89,9 +97,11 @@ function cssEscape(value: string): string {
 }
 
 export function setupJsdom(options: SetupJsdomOptions = {}): JsdomHarness {
-  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
-    url: "http://localhost",
-  });
+  const window = new Window({ url: "http://localhost" });
+  window.happyDOM.settings.disableCSSFileLoading = true;
+  window.happyDOM.settings.disableJavaScriptFileLoading = true;
+  window.document.body.innerHTML = "<div id='root'></div>";
+  const dom: DomContainer = { window };
   const cssShim = { escape: cssEscape };
   const saved: SavedGlobalDescriptor[] = [
     "window",
@@ -262,15 +272,14 @@ export function setupJsdom(options: SetupJsdomOptions = {}): JsdomHarness {
 
   setGlobalProperty("setTimeout", customSetTimeout);
   setGlobalProperty("clearTimeout", customClearTimeout);
-  dom.window.setTimeout = customSetTimeout as any;
-  dom.window.clearTimeout = customClearTimeout as any;
+  setProperty(dom.window, "setTimeout", customSetTimeout);
+  setProperty(dom.window, "clearTimeout", customClearTimeout);
 
   const requestAnimationFrame =
     typeof options.includeAnimationFrame === "object" &&
     options.includeAnimationFrame.requestAnimationFrame
       ? options.includeAnimationFrame.requestAnimationFrame
-      : (dom.window.requestAnimationFrame?.bind(dom.window) ??
-        ((callback: FrameRequestCallback) => {
+      : (callback: FrameRequestCallback) => {
           const id = nextAnimationFrameId++;
           const timer = nativeSetTimeout(() => {
             activeAnimationFrames.delete(id);
@@ -278,19 +287,18 @@ export function setupJsdom(options: SetupJsdomOptions = {}): JsdomHarness {
           }, 0);
           activeAnimationFrames.set(id, timer);
           return id;
-        }));
+        };
   const cancelAnimationFrame =
     typeof options.includeAnimationFrame === "object" &&
     options.includeAnimationFrame.cancelAnimationFrame
       ? options.includeAnimationFrame.cancelAnimationFrame
-      : (dom.window.cancelAnimationFrame?.bind(dom.window) ??
-        ((handle: number) => {
+      : (handle: number) => {
           const timer = activeAnimationFrames.get(handle);
           if (timer !== undefined) {
             activeAnimationFrames.delete(handle);
             nativeClearTimeout(timer);
           }
-        }));
+        };
 
   saved.push(
     {
@@ -305,8 +313,8 @@ export function setupJsdom(options: SetupJsdomOptions = {}): JsdomHarness {
 
   setGlobalProperty("requestAnimationFrame", requestAnimationFrame);
   setGlobalProperty("cancelAnimationFrame", cancelAnimationFrame);
-  dom.window.requestAnimationFrame = requestAnimationFrame;
-  dom.window.cancelAnimationFrame = cancelAnimationFrame;
+  setProperty(dom.window, "requestAnimationFrame", requestAnimationFrame);
+  setProperty(dom.window, "cancelAnimationFrame", cancelAnimationFrame);
 
   if (options.extraGlobals) {
     for (const [key, value] of Object.entries(options.extraGlobals)) {
@@ -335,7 +343,7 @@ export function setupJsdom(options: SetupJsdomOptions = {}): JsdomHarness {
       for (const entry of saved.reverse()) {
         restoreGlobalProperty(entry);
       }
-      dom.window.close();
+      void dom.window.happyDOM.close().catch(() => {});
     },
   };
 }

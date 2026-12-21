@@ -1,5 +1,3 @@
-import { create } from "zustand";
-
 import type {
   JsonRpcControlResult,
   SkillCatalogSnapshot,
@@ -8,6 +6,7 @@ import type {
   SkillInstallPreview,
   SkillUpdateCheckResult,
 } from "@/cowork-shared/jsonrpcControlSchemas";
+import { create } from "../../lib/createStore";
 import { callParsedControlMethod, isStaleWorkspaceRequestError } from "./controlRpc";
 import type { CoworkJsonRpcClient } from "./jsonRpcClient";
 import { saveToOfflineCache } from "./offlineCacheStorage";

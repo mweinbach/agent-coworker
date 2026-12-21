@@ -1,14 +1,13 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { createContext, createElement, type ReactNode, useContext } from "react";
+import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 const mobileRequire = createRequire(path.resolve("apps/mobile/package.json"));
 let colorScheme: "light" | "dark" = "light";
 let fontsLoaded = true;
 let fontError: Error | null = null;
-const GestureRootContext = createContext(false);
 
 function mockMobileModule(alias: string, factory: () => unknown) {
   mock.module(alias, factory);
@@ -26,30 +25,17 @@ function Container({ children }: { children?: ReactNode }) {
 
 mockMobileModule("react-native", () => ({
   useColorScheme: () => colorScheme,
-  View: Container,
+  View: ({ children, style }: { children?: ReactNode; style?: { flex?: number } }) =>
+    createElement("div", { "data-view-flex": style?.flex }, children),
   StatusBar: ({ barStyle }: { barStyle: string }) =>
     createElement("span", { "data-status-bar-style": barStyle }),
 }));
 mockMobileModule("react-native-safe-area-context", () => ({ SafeAreaProvider: Container }));
-mockMobileModule("react-native-gesture-handler", () => ({
-  GestureHandlerRootView: ({
-    children,
-    style,
-  }: {
-    children?: ReactNode;
-    style: { flex: number };
-  }) =>
-    createElement(
-      GestureRootContext.Provider,
-      { value: true },
-      createElement("div", { "data-gesture-root-flex": style.flex }, children),
-    ),
-}));
 mockMobileModule("expo-font", () => ({ useFonts: () => [fontsLoaded, fontError] }));
 mockMobileModule("expo-router", () => ({
   Stack: Object.assign(
     ({ children }: { children?: ReactNode }) =>
-      createElement("div", { "data-gestures-enabled": useContext(GestureRootContext) }, children),
+      createElement("div", { "data-stack-mounted": "true" }, children),
     { Screen: () => null },
   ),
 }));
@@ -95,16 +81,16 @@ test("keeps navigation reachable when a bundled font fails to load", () => {
 
   const html = renderToStaticMarkup(createElement(RootLayout));
 
-  expect(html).toContain('data-gestures-enabled="true"');
+  expect(html).toContain('data-stack-mounted="true"');
 });
 
-test("keeps every app route inside a full-size gesture root", () => {
+test("keeps every app route inside a full-size root view", () => {
   fontsLoaded = true;
 
   const html = renderToStaticMarkup(createElement(RootLayout));
 
-  expect(html).toContain('data-gestures-enabled="true"');
-  expect(html).toContain('data-gesture-root-flex="1"');
+  expect(html).toContain('data-stack-mounted="true"');
+  expect(html).toContain('data-view-flex="1"');
 });
 
 describe("mobile status bar contrast", () => {

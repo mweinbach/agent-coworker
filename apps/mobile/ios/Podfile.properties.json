@@ -2,6 +2,5 @@
   "expo.jsEngine": "hermes",
   "EX_DEV_CLIENT_NETWORK_INSPECTOR": "true",
   "expo.inlineModules.watchedDirectories": "[]",
-  "expo.inlineModules.xcodeProjectTargets": "{\"mainTarget\":\"CoworkMobile\",\"targets\":[]}",
-  "expo-image.disable-libdav1d": "false"
+  "expo.inlineModules.xcodeProjectTargets": "{\"mainTarget\":\"CoworkMobile\",\"targets\":[]}"
 }

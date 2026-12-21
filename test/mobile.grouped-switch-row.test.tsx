@@ -50,11 +50,6 @@ mockLocalModule("react-native", "apps/mobile/node_modules/react-native", () => (
   ScrollView: ({ children }: { children: ReactNode }) => createElement("div", null, children),
 }));
 mockLocalModule(
-  "react-native-gesture-handler/Swipeable",
-  "apps/mobile/node_modules/react-native-gesture-handler/Swipeable",
-  () => ({ default: () => null }),
-);
-mockLocalModule(
   "@/features/accessibility/mobile-accessibility",
   "apps/mobile/src/features/accessibility/mobile-accessibility",
   () => ({ MAX_DYNAMIC_TYPE_MULTIPLIER: 2, minimumTouchTarget: () => 48 }),

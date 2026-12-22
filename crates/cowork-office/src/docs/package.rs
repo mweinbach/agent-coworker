@@ -223,6 +223,87 @@ impl Package {
         Ok(name)
     }
 
+    /// Copies a part of another package, and the parts that it needs. Returns its name here.
+    pub fn import(&mut self, from: &Self, name: &str) -> Result<String, String> {
+        const MAX_PARTS: usize = 200;
+        let types = from.read_xml(TYPES)?;
+        let type_of = |name: &str| {
+            let path = format!("/{name}");
+            let extension = name.rsplit_once('.').map_or("", |(_, e)| e);
+            let mut own = types.elements(types.root());
+            let own = own.find(|n| {
+                let part = types.attr(*n, "PartName");
+                part.is_some_and(|p| p.eq_ignore_ascii_case(&path))
+            });
+            let mut all = types.elements(types.root());
+            let found = own.or_else(|| {
+                all.find(|n| {
+                    let of = types.attr(*n, "Extension");
+                    of.is_some_and(|e| e.eq_ignore_ascii_case(extension))
+                })
+            });
+            Some(types.attr(found?, "ContentType")?.into_owned())
+        };
+        let mut names: HashMap<String, String> = HashMap::new();
+        let mut queue = vec![name.to_owned()];
+        names.insert(name.to_owned(), self.free_copy(name));
+        while let Some(old) = queue.pop() {
+            let new = names[&old].clone();
+            let bytes = from.read(&old)?;
+            self.put(&new, bytes);
+            let content_type = type_of(&old).unwrap_or_else(|| "application/octet-stream".into());
+            self.edit_types(|types| {
+                let path = format!("/{new}");
+                let known = types
+                    .elements(types.root())
+                    .any(|n| types.attr(n, "PartName").as_deref() == Some(&path));
+                (!known).then(|| {
+                    format!(
+                        r#"<Override PartName="{}" ContentType="{}"/>"#,
+                        escape(&path),
+                        escape(&content_type)
+                    )
+                })
+            })?;
+            let rels = relationship_part_path(&old);
+            if !from.has(&rels) {
+                continue;
+            }
+            let mut xml = from.read_xml(&rels)?;
+            for node in xml.elements(xml.root()).collect::<Vec<_>>() {
+                if xml.attr(node, "TargetMode").as_deref() == Some("External") {
+                    continue;
+                }
+                let target = xml.attr(node, "Target").unwrap_or_default().into_owned();
+                let target = resolve_relationship_target(&old, &target);
+                if !from.has(&target) {
+                    continue;
+                }
+                if !names.contains_key(&target) {
+                    if names.len() >= MAX_PARTS {
+                        return Err("What you copied is made of too many parts.".into());
+                    }
+                    names.insert(target.clone(), self.free_copy(&target));
+                    queue.push(target.clone());
+                }
+                xml.set_attr(node, "Target", &format!("/{}", names[&target]));
+            }
+            self.put(&relationship_part_path(&new), xml.write()?.into_bytes());
+        }
+        Ok(names[name].clone())
+    }
+
+    /// A name for a copy of a part, which is taken from then on.
+    fn free_copy(&mut self, name: &str) -> String {
+        let (stem, extension) = name.rsplit_once('.').unwrap_or((name, "bin"));
+        let new = std::iter::once(name.to_owned())
+            .chain((2..).map(|n| format!("{stem}-{n}.{extension}")))
+            .find(|n| !self.has(n))
+            .unwrap_or_default();
+        self.names.insert(new.clone());
+        new
+    }
+
     /// A part name that is not taken, such as `word/header3.xml`.
     pub fn free_name(&self, stem: &str) -> String {
         (1..)

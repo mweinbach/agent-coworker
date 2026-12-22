@@ -12,7 +12,10 @@ use super::text::{mark_paragraph, mark_run_text, prune, remove_property, runs_of
 use super::{At, Editor};
 
 /// Largest table an operation can add.
-const MAX_CELLS: usize = 20_000;
+pub(super) const MAX_CELLS: usize = 20_000;
+
+/// A paragraph that is a line across the page.
+pub(super) const DIVIDER: &str = r#"<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="1" w:color="BFC5CD"/></w:pBdr><w:spacing w:before="60" w:after="200"/></w:pPr></w:p>"#;
 
 /// Where new blocks go: before or after a block.
 #[derive(Debug, Clone)]
@@ -241,12 +244,7 @@ impl Editor {
                 vec![self.paragraph(part, Some("Callout"), &content)?.into()]
             }
             BlockSpec::Divider {} => vec![
-                self.docx
-                    .xml_mut(part)
-                    .fragment(
-                        r#"<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="1" w:color="BFC5CD"/></w:pBdr><w:spacing w:before="60" w:after="200"/></w:pPr></w:p>"#,
-                    )?
-                    .into(),
+self.docx.xml_mut(part).fragment(DIVIDER)?.into(),
             ],
             BlockSpec::PageBreak {} => vec![
                 self.docx
@@ -439,7 +437,21 @@ impl Editor {
         size: (Option<f32>, Option<f32>),
         alt: Option<&str>,
     ) -> Result<NodeId, String> {
-        let (id, natural) = self.store_picture(part, path)?;
+        let bytes = self.loaded_picture(path)?;
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        self.picture_run(part, room, (&bytes, name), size, alt.unwrap_or_default())
+    }
+
+    /// A run with an inline picture, from its bytes and name.
+    pub(super) fn picture_run(
+        &mut self,
+        part: &str,
+        room: f32,
+        (bytes, name): (&[u8], &str),
+        size: (Option<f32>, Option<f32>),
+        alt: &str,
+    ) -> Result<NodeId, String> {
+        let (id, natural) = self.store_bytes(part, bytes, name)?;
         let ratio = natural.1 / natural.0;
         let (width, height) = match size {
             (Some(w), Some(h)) => (w, h),
@@ -455,11 +467,10 @@ impl Editor {
         }
         let emu = |points: f32| (points * 12_700.0).round() as i64;
         let number = self.next_drawing();
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
         let (cx, cy) = (emu(width), emu(height));
         self.docx.xml_mut(part).fragment(&format!(
             r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{number}" name="Picture {number}" descr="{}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{number}" name="{}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#,
-            escape(alt.unwrap_or_default()),
+            escape(alt),
             escape(name),
         ))
     }
@@ -470,15 +481,24 @@ impl Editor {
         part: &str,
         path: &str,
     ) -> Result<(String, (f32, f32)), String> {
-        let bytes = self
-            .options
-            .pictures
-            .get(path)
-            .cloned()
-            .ok_or_else(|| format!("The picture {path} was not loaded."))?;
-        let (width, height) = image_size(&bytes)
-            .ok_or_else(|| format!("{path} is not a PNG, JPEG, or GIF picture."))?;
-        let name = self.docx.package.add_image(&bytes)?;
+        let bytes = self.loaded_picture(path)?;
+        self.store_bytes(part, &bytes, path)
+    }
+
+    fn loaded_picture(&self, path: &str) -> Result<std::sync::Arc<[u8]>, String> {
+        let picture = self.options.pictures.get(path).cloned();
+        picture.ok_or_else(|| format!("The picture {path} was not loaded."))
+    }
+
+    fn store_bytes(
+        &mut self,
+        part: &str,
+        bytes: &[u8],
+        source: &str,
+    ) -> Result<(String, (f32, f32)), String> {
+        let (width, height) = image_size(bytes)
+            .ok_or_else(|| format!("{source} is not a PNG, JPEG, or GIF picture."))?;
+        let name = self.docx.package.add_image(bytes)?;
         let id = self.docx.package.relate(part, "image", &name, false)?;
         Ok((id, (width as f32 * 0.75, height as f32 * 0.75)))
     }
@@ -1095,7 +1115,7 @@ impl Editor {
 }
 
 /// Column widths from how much text each column has.
-fn natural_widths(rows: &[Vec<CellSpec>], columns: usize) -> Vec<f32> {
+pub(super) fn natural_widths(rows: &[Vec<CellSpec>], columns: usize) -> Vec<f32> {
     let mut widths = vec![4.0f32; columns];
     for row in rows {
         let mut column = 0;

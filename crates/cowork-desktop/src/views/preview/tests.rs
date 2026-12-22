@@ -7,8 +7,10 @@ use rune::render::write_png;
 use rune::{Cx, El, el, row};
 
 use super::render_spreadsheet_preview;
-use crate::state::AppState;
+use crate::actions::{Action, NativeAction, NavAction, ShellAction, StoreEvent};
+use crate::state::{AppState, FilePreviewState, WorkspaceRecord};
 use crate::theme;
+use crate::views::shell::side_tabs::{SideTab, open_file_tab};
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -121,4 +123,120 @@ pub(super) fn encode_png_slide_data_url(width: u32, height: u32, top_rgb: [u8; 3
         "data:image/png;base64,{}",
         data_encoding::BASE64.encode(&png_bytes)
     )
+}
+
+/// Tries every way to take the open file out of the preview pane while its editor has changes that
+/// are not saved. `holds` tells whether they are still there.
+pub(super) fn try_every_way_out(s: &mut AppState, holds: impl Fn(&AppState) -> bool) {
+    let open = s.active_file_preview.clone().unwrap();
+    let home = open.workspace_id.clone();
+    let text = |workspace: &str, name: &str| FilePreviewState {
+        workspace_id: workspace.into(),
+        path: format!("/files/{name}"),
+        title: name.into(),
+        content: Some("words".into()),
+        ..Default::default()
+    };
+    let tab_of = |p: &FilePreviewState| SideTab::File {
+        path: p.path.clone(),
+        title: p.title.clone(),
+    };
+    let readme = text(&home, "readme.txt");
+    let has_tab = open.spreadsheet.is_none() && open.presentation.is_none();
+    for preview in [Some(&readme), has_tab.then_some(&open)]
+        .into_iter()
+        .flatten()
+    {
+        let key = (preview.workspace_id.clone(), preview.path.clone());
+        s.shell_ui.open_file_previews.insert(key, preview.clone());
+        open_file_tab(s, preview.path.clone(), preview.title.clone());
+    }
+    s.workspaces
+        .push(WorkspaceRecord::new("other", "Other", "/other", 2));
+    let assert_held = |s: &AppState, what: &str| {
+        let now = s.active_file_preview.as_ref().map(|p| p.path.clone());
+        assert_eq!(now.as_ref(), Some(&open.path), "{what}");
+        assert!(holds(s), "{what}");
+    };
+
+    let shell = |action| Action::Shell(action);
+    let load = NativeAction::LoadFilePreview {
+        workspace_id: home.clone(),
+        path: "/files/readme.txt".into(),
+    };
+    for (what, action) in [
+        ("close", shell(ShellAction::CloseFilePreview)),
+        (
+            "choose a tab",
+            shell(ShellAction::SelectSideTab(tab_of(&readme))),
+        ),
+        (
+            "open",
+            shell(ShellAction::OpenFilePreview(Box::new(readme.clone()))),
+        ),
+        ("load", Action::Native(load)),
+        (
+            "remove the workspace",
+            Action::Native(NativeAction::RemoveWorkspace(home.clone())),
+        ),
+    ] {
+        s.dispatch(action);
+        assert_held(s, what);
+    }
+    if has_tab {
+        // The question is behind this tab, so it comes to the front.
+        s.dispatch(shell(ShellAction::SelectSideTab(SideTab::Files)));
+        assert_held(s, "show the files");
+        s.dispatch(shell(ShellAction::CloseSideTab(tab_of(&open))));
+        assert_held(s, "close the tab");
+        assert_eq!(s.shell_ui.active_side_tab, Some(tab_of(&open)));
+    }
+
+    // Closing another tab can move on to a file.
+    s.dispatch(shell(ShellAction::SelectSideTab(SideTab::Files)));
+    s.dispatch(shell(ShellAction::CloseSideTab(SideTab::Files)));
+    assert_held(s, "close another tab");
+
+    // Another file can finish loading after more was typed.
+    s.active_file_preview_request_id = Some("late".into());
+    s.apply_store_event(StoreEvent::FilePreviewLoaded {
+        request_id: "late".into(),
+        workspace_id: home.clone(),
+        path: readme.path.clone(),
+        result: Ok(readme.clone()),
+    });
+    assert_held(s, "another file loads");
+
+    s.dispatch(Action::Navigate(NavAction::OpenNewChat {
+        workspace_id: Some(home.clone()),
+    }));
+    assert_held(s, "another chat");
+    s.dispatch(Action::Navigate(NavAction::SelectWorkspace("other".into())));
+    s.active_workspace_id = Some("other".into());
+    assert_held(s, "another workspace");
+    s.toasts.clear();
+    s.dispatch(shell(ShellAction::OpenFilePreview(Box::new(text(
+        "other", "b.txt",
+    )))));
+    assert_held(s, "open a file of another workspace");
+    // The tab with the question is not shown here.
+    assert_eq!(s.toasts.iter().any(|t| t.key == "unsaved-file"), has_tab);
+    s.active_workspace_id = Some(home.clone());
+
+    let renamed = open.path.replace('.', "-2.");
+    s.apply_store_event(StoreEvent::WorkspaceEntryRenamed {
+        workspace_id: home,
+        old_path: open.path.clone(),
+        new_path: renamed.clone(),
+    });
+    let now = s.active_file_preview.as_ref().map(|p| p.path.clone());
+    assert_eq!(now, Some(renamed.clone()), "rename");
+    assert!(holds(s), "rename");
+    if has_tab {
+        let has = |path: &str| {
+            let mut tabs = s.shell_ui.side_tabs.iter();
+            tabs.any(|t| matches!(t, SideTab::File { path: p, .. } if p == path))
+        };
+        assert!(has(&renamed) && !has(&open.path));
+    }
 }

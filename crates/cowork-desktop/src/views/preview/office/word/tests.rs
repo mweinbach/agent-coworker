@@ -495,3 +495,16 @@ fn a_preview_selects_copies_and_searches_but_never_changes() {
         "a closed preview is let go"
     );
 }
+
+#[test]
+fn an_edited_document_stays_open_whatever_takes_its_place() {
+    let mut rt = open("Read these words.");
+    write(&mut rt, "More. ");
+    assert!(editor(&rt).dirty());
+    crate::views::preview::tests::try_every_way_out(&mut rt.state, |s| {
+        let office = s.preview_ui.office.as_deref();
+        office.is_some_and(|e| {
+            e.dirty() && Some(&e.path) == s.active_file_preview.as_ref().map(|p| &p.path)
+        })
+    });
+}

@@ -1349,9 +1349,21 @@ impl AppState {
     }
 
     /// Goes on with an action once the open sheet is saved.
-    pub(crate) fn after_sheet_is_saved(&mut self, action: &Action) {
-        if let Some(v) = view_mut(self).filter(|v| v.is_ready() && !v.is_refused) {
-            v.next = Some(action.clone());
+    /// False when it cannot be saved without help.
+    pub(crate) fn after_sheet_is_saved(&mut self, action: &Action) -> bool {
+        let Some(v) = view_mut(self).filter(|v| v.is_ready() && !v.is_refused) else {
+            return false;
+        };
+        v.next = Some(action.clone());
+        true
+    }
+
+    pub(crate) fn rename_sheet_file(&mut self, new_path: &str) {
+        let Some(v) = view_mut(self) else { return };
+        v.path = new_path.to_owned();
+        let name = Path::new(new_path).file_name().unwrap_or_default();
+        if Path::new(name).extension() == Path::new(&v.name).extension() {
+            v.name = name.to_string_lossy().into_owned();
         }
     }
 
@@ -1403,6 +1415,15 @@ impl AppState {
             return;
         }
         v.revision += 1;
+        let is_same = v.name == data.file_name
+            && v.is_read_only == data.is_read_only
+            && v.bytes == data.bytes;
+        if is_same && !v.saves() && !v.is_loading {
+            // Only the version is new, such as after the file got another name.
+            v.version = version.cloned();
+            v.missed = None;
+            return;
+        }
         if v.has_edits() {
             // This can be the change that is being saved, so the answer decides what it means.
             v.missed = Some(version.cloned().unwrap_or_default());

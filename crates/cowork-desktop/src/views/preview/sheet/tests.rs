@@ -6,9 +6,10 @@ use rune::{Key, KeyEvent, Mods, Runtime};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::actions::{NativeCommand, ShellAction};
+use crate::actions::{NativeCommand, ShellAction, StoreEvent};
 use crate::state::WorkspaceRecord;
 use crate::views::preview::tests::render_preview_root;
+use crate::views::shell::side_tabs::SideTab;
 use crate::ws::WsCommand;
 
 type Rt = Runtime<AppState>;
@@ -138,6 +139,12 @@ fn answer(rt: &mut Rt, result: Result<Value, &str>) {
         assert!(s.handle_spreadsheet_response("ws", id, PATCH, result));
     });
     settle(rt);
+}
+
+/// Like `saved`, for the last save before the sheet closes.
+fn saved_and_closed(rt: &mut Rt, version: &str) {
+    saved(rt, version);
+    assert!(view(&rt.state).is_none());
 }
 
 fn saved(rt: &mut Rt, version: &str) {
@@ -1000,4 +1007,97 @@ fn sorting_from_one_cell_takes_the_whole_table_and_reads_it_once() {
     assert_eq!(menus::region(sheet(&rt)).to_string(), "A1:B30001");
     // This takes some milliseconds, and several seconds when each step reads every row.
     assert!(start.elapsed().as_secs() < 1);
+}
+
+/// A sheet with one value sent, one waiting for that, and one being typed.
+fn half_saved() -> Rt {
+    let mut rt = workbook(json!([[null]]));
+    click(&mut rt, "A1");
+    for text in ["one", "two"] {
+        write_text(&mut rt, text);
+        key(&mut rt, Key::Enter, NONE);
+    }
+    write_text(&mut rt, "three");
+    rt
+}
+
+#[test]
+fn an_edited_sheet_stays_open_whatever_takes_its_place() {
+    let mut rt = half_saved();
+    crate::views::preview::tests::try_every_way_out(&mut rt.state, |s| {
+        let path = s.active_file_preview.as_ref().map(|p| &p.path);
+        view(s).is_some_and(|v| Some(&v.path) == path && !v.unsent.is_empty())
+    });
+}
+
+#[test]
+fn another_file_opens_once_the_sheet_is_saved() {
+    let readme = FilePreviewState {
+        workspace_id: "ws".into(),
+        path: "/ws/readme.txt".into(),
+        title: "readme.txt".into(),
+        ..Default::default()
+    };
+    for is_tab in [true, false] {
+        let mut rt = half_saved();
+        let preview = readme.clone();
+        rt.update(move |s, _| {
+            if is_tab {
+                let key = (preview.workspace_id.clone(), preview.path.clone());
+                s.shell_ui.open_file_previews.insert(key, preview.clone());
+                s.dispatch(Action::Shell(ShellAction::SelectSideTab(SideTab::File {
+                    path: preview.path.clone(),
+                    title: preview.title.clone(),
+                })));
+            } else {
+                s.active_file_preview_request_id = Some("r1".into());
+                s.apply_store_event(StoreEvent::FilePreviewLoaded {
+                    request_id: "r1".into(),
+                    workspace_id: "ws".into(),
+                    path: preview.path.clone(),
+                    result: Ok(preview.clone()),
+                });
+            }
+        });
+        settle(&mut rt);
+        saved(&mut rt, "v1");
+        let values = |ops: &Value| {
+            let ops = ops["operations"].as_array().unwrap().iter();
+            ops.map(|op| op["operation"]["values"][0][0].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(sent(&rt).last().unwrap()), ["two", "three"]);
+        saved_and_closed(&mut rt, "v2");
+        let open = rt.state.active_file_preview.as_ref().unwrap();
+        assert_eq!(open.path, readme.path);
+    }
+}
+
+#[test]
+fn a_renamed_sheet_goes_on_with_its_new_version() {
+    let mut rt = workbook(json!([["a"]]));
+    click(&mut rt, "B1");
+    write_text(&mut rt, "typed");
+    rt.update(|s, _| {
+        s.apply_store_event(StoreEvent::WorkspaceEntryRenamed {
+            workspace_id: "ws".into(),
+            old_path: "/ws/book.xlsx".into(),
+            new_path: "/ws/plan.xlsx".into(),
+        });
+    });
+    assert_eq!(reads(&rt), 1);
+    let bytes = sheet(&rt).bytes.to_vec();
+    rt.update(move |s, _| {
+        let mut data = read_spreadsheet(Path::new("plan.xlsx"), bytes, false).unwrap();
+        data.file_version = Some(json!("v1"));
+        s.active_file_preview.as_mut().unwrap().spreadsheet = Some(data);
+        s.sync_preview_ui();
+    });
+    settle(&mut rt);
+    key(&mut rt, Key::Enter, NONE);
+    let last = sent(&rt).pop().unwrap();
+    assert_eq!(
+        (&last["path"], &last["expectedFileVersion"]),
+        (&json!("/ws/plan.xlsx"), &json!("v1"))
+    );
 }

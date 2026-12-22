@@ -21,9 +21,13 @@ use serde_json::{Value, json};
 
 use crate::actions::{Action, ChatAction, NativeAction, ShellAction};
 use crate::native::dialogs::build_save_canvas_dialog;
-use crate::state::{AppState, FilePreviewState, is_presentation_preview_path};
+use crate::router::ViewId;
+use crate::state::{
+    AppState, FilePreviewState, NotificationRecord, NotificationTone, is_presentation_preview_path,
+};
 use crate::theme::ThemeTokens;
 use crate::views::preview::pdf::waker_for;
+use crate::views::shell::side_tabs::{self, SideTab};
 
 pub(crate) use view::render;
 
@@ -372,28 +376,80 @@ impl AppState {
             .is_some_and(OfficeEditor::has_edits)
     }
 
+    /// Holds back an action that would close or replace the open file while an editor has changes
+    /// that are not saved. Everything that takes a file out of the preview pane has to go through
+    /// here, or the changes are lost.
     pub(crate) fn defer_editor_navigation(&mut self, action: &Action) -> bool {
-        if !matches!(
-            action,
+        // An edited PDF stays with its side tab, and only closing that loses its changes.
+        let (drops_file, drops_pdf) = match action {
             Action::Shell(ShellAction::CloseFilePreview | ShellAction::OpenFilePreview(_))
-                | Action::Native(NativeAction::LoadFilePreview { .. })
-                | Action::Chat(ChatAction::OpenCanvasDocument { .. })
-        ) {
-            return false;
-        }
-        if !self.can_leave_sheet() {
-            self.after_sheet_is_saved(action);
+            | Action::Native(NativeAction::LoadFilePreview { .. })
+            | Action::Chat(ChatAction::OpenCanvasDocument { .. }) => (true, true),
+            Action::Shell(ShellAction::SelectSideTab(tab)) => {
+                (side_tabs::replaces_open_file(self, tab), false)
+            }
+            Action::Shell(ShellAction::CloseSideTab(tab)) => (
+                side_tabs::is_open_file(self, tab),
+                matches!(tab, SideTab::File { .. }),
+            ),
+            Action::Native(NativeAction::RemoveWorkspace(id)) => {
+                let open = self.active_file_preview.as_ref();
+                let is_inside = open.is_some_and(|p| p.workspace_id == *id);
+                (is_inside, is_inside)
+            }
+            _ => return false,
+        };
+        if drops_file && !self.can_leave_sheet() {
+            if !self.after_sheet_is_saved(action) {
+                self.show_unsaved_file();
+            }
             return true;
         }
-        if self.defer_pdf_navigation(action) {
+        if drops_pdf && self.defer_pdf_navigation(action) {
+            if drops_file {
+                self.show_unsaved_file();
+            }
             return true;
         }
-        if self.office_has_edits() {
-            request_leave(self, Leave::Navigate(Box::new(action.clone())));
-            return true;
+        if drops_file {
+            if self.office_has_edits() {
+                request_leave(self, Leave::Navigate(Box::new(action.clone())));
+                self.show_unsaved_file();
+                return true;
+            }
+            self.preview_ui.office = None;
         }
-        self.preview_ui.office = None;
         false
+    }
+
+    /// Brings the file that has unsaved changes into view, or says where it is.
+    fn show_unsaved_file(&mut self) {
+        let is_shown = side_tabs::show_open_file(self);
+        if is_shown && self.nav.current().view != ViewId::Settings {
+            return;
+        }
+        let Some(open) = self.active_file_preview.as_ref() else {
+            return;
+        };
+        let name = open.path.rsplit(['/', '\\']).next().unwrap_or(&open.path);
+        let workspace = self.workspaces.iter().find(|w| w.id == open.workspace_id);
+        let place = workspace.map_or(String::new(), |w| format!(" It is open in {}.", w.name));
+        self.push_toast(NotificationRecord {
+            key: "unsaved-file".into(),
+            title: format!("{name} has changes that are not saved"),
+            description: Some(format!("Save or discard them first.{place}")),
+            tone: NotificationTone::Warning,
+            ..Default::default()
+        });
+    }
+
+    /// Keeps the open editor when its file gets another name.
+    pub(crate) fn rename_open_file(&mut self, new_path: &str) {
+        if let Some(e) = self.preview_ui.office.as_deref_mut() {
+            e.path = new_path.to_owned();
+        }
+        self.rename_sheet_file(new_path);
+        self.preview_ui.active_path = new_path.to_owned();
     }
 
     pub(crate) fn handle_office_response(

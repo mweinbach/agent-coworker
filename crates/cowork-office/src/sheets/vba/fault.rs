@@ -26,6 +26,10 @@ pub enum FaultKind {
     Invalid,
     /// The End statement, which finishes the macro without an error.
     End,
+    /// An error inside of a form, which the code that showed the form does not handle.
+    Unhandled,
+    /// The code in the file is another one than the person said yes to.
+    Changed,
 }
 
 /// A line of a module, counted from 1.
@@ -91,7 +95,7 @@ impl fmt::Display for Fault {
             write!(f, "{}, line {}: ", place.module, place.line)?;
         }
         f.write_str(&self.text)?;
-        if self.kind == FaultKind::Error {
+        if matches!(self.kind, FaultKind::Error | FaultKind::Unhandled) {
             write!(f, " (error {})", self.number)?;
         }
         Ok(())

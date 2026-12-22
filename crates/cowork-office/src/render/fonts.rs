@@ -264,7 +264,7 @@ struct Cache {
 }
 
 pub struct FontBook {
-    db: Database,
+    db: Arc<Database>,
     cache: Mutex<Cache>,
 }
 
@@ -291,6 +291,10 @@ impl FontBook {
         Self::from_database(db)
     }
 
+    pub(super) fn database(&self) -> Arc<Database> {
+        self.db.clone()
+    }
+
     /// Only the bundled faces, for output that is the same on every machine.
     pub fn bundled_only() -> Self {
         Self::from_database(Database::new())
@@ -306,7 +310,7 @@ impl FontBook {
             db.load_font_source(Source::Binary(Arc::new(bytes)));
         }
         Self {
-            db,
+            db: Arc::new(db),
             cache: Mutex::default(),
         }
     }

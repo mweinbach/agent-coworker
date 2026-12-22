@@ -77,20 +77,22 @@ pub fn rasterize(page: &Page, options: RasterOptions) -> Result<RasterPage, Stri
     let rgba = if page.background.a == 255 {
         pixmap.take()
     } else {
-        pixmap
-            .pixels()
-            .iter()
-            .flat_map(|p| {
-                let c = p.demultiply();
-                [c.red(), c.green(), c.blue(), c.alpha()]
-            })
-            .collect()
+        straight_alpha(&pixmap)
     };
     Ok(RasterPage {
         width,
         height,
         rgba,
     })
+}
+
+pub(super) fn straight_alpha(pixmap: &Pixmap) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(pixmap.data().len());
+    for p in pixmap.pixels() {
+        let c = p.demultiply();
+        rgba.extend([c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    rgba
 }
 
 pub fn encode_png(page: &RasterPage) -> Result<Vec<u8>, String> {
@@ -844,7 +846,10 @@ fn stroke_path(pixmap: &mut Pixmap, path: &Path, s: &Stroke, ts: Transform, mask
     if s.width < 0.0 || !s.width.is_finite() {
         return;
     }
-    let dash = (s.dash.len() >= 2 && s.dash.len().is_multiple_of(2))
+    // Drawings from a file can ask for more dashes than anyone could see.
+    let bounds = path.bounds();
+    let dashes = (bounds.width() + bounds.height()) / s.dash.iter().sum::<f32>();
+    let dash = (s.dash.len() >= 2 && s.dash.len().is_multiple_of(2) && dashes < 20_000.0)
         .then(|| StrokeDash::new(s.dash.clone(), 0.0))
         .flatten();
     let stroke = tiny_skia::Stroke {

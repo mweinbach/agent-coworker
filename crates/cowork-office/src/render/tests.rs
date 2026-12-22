@@ -402,6 +402,26 @@ fn parses_colors() {
     assert_eq!(Color::from_hex("red"), None);
 }
 
+/// Draws the picture file `COWORK_RENDER_PICTURE` to `COWORK_RENDER_SAMPLE`.
+#[test]
+#[ignore = "writes a picture for manual review"]
+fn sample_picture() {
+    let (Ok(from), Ok(to)) = (
+        std::env::var("COWORK_RENDER_PICTURE"),
+        std::env::var("COWORK_RENDER_SAMPLE"),
+    ) else {
+        return;
+    };
+    let image = ImageData::decode(&std::fs::read(from).unwrap()).unwrap();
+    println!("{image:?}");
+    let page = RasterPage {
+        width: image.width,
+        height: image.height,
+        rgba: image.rgba,
+    };
+    std::fs::write(to, encode_png(&page).unwrap()).unwrap();
+}
+
 /// Prints how long a page of text takes. Run it with `--ignored --nocapture`.
 #[test]
 #[ignore = "prints timings for manual review"]

@@ -1,7 +1,7 @@
 //! Embedded picture decoding and recoloring, with size limits.
 
 use std::fmt;
-use std::io::Cursor;
+use std::io::{Cursor, Read as _};
 
 use image::ImageFormat;
 use zune_jpeg::JpegDecoder;
@@ -9,10 +9,23 @@ use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
-use super::Color;
+use super::raster::straight_alpha;
+use super::{Color, RasterOptions, metafile, rasterize, svg};
 
 /// Pixels in one picture. A larger one is skipped rather than decoded.
 const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+
+const MAX_VECTOR_BYTES: u64 = 64 * 1024 * 1024;
+/// Longest side in pixels of a drawn SVG, EMF, or WMF.
+const MAX_VECTOR_SIDE: f32 = 2000.0;
+const MIN_VECTOR_SIDE: f32 = 512.0;
+
+/// Pixels per point for a picture made of shapes with this size in points: about 200 dpi, more for
+/// a small one that may be shown larger.
+pub(super) fn vector_scale(width: f32, height: f32) -> f32 {
+    let longest = width.max(height).max(0.01);
+    (longest * 200.0 / 72.0).clamp(MIN_VECTOR_SIDE, MAX_VECTOR_SIDE) / longest
+}
 
 /// A decoded picture with straight (not premultiplied) alpha.
 #[derive(Clone, PartialEq)]
@@ -39,8 +52,21 @@ fn check(width: u32, height: u32) -> Result<(), String> {
 
 impl ImageData {
     /// Decodes a picture, chosen by content rather than file name: PNG, JPEG, GIF (first frame),
-    /// BMP, WebP, or TIFF (first page).
+    /// BMP, WebP, TIFF (first page), SVG, EMF, or WMF. The last three have no pixels of their own
+    /// and are drawn large enough to look sharp on a page.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.starts_with(&[0x1f, 0x8b]) {
+            // Compressed metafiles (.emz and .wmz)
+            let mut inner = Vec::new();
+            flate2::read::GzDecoder::new(bytes)
+                .take(MAX_VECTOR_BYTES + 1)
+                .read_to_end(&mut inner)
+                .map_err(|e| e.to_string())?;
+            if inner.len() as u64 > MAX_VECTOR_BYTES || inner.starts_with(&[0x1f, 0x8b]) {
+                return Err("The compressed picture is not supported.".into());
+            }
+            return Self::decode(&inner);
+        }
         if bytes.starts_with(b"\x89PNG") {
             Self::decode_png(bytes)
         } else if bytes.starts_with(&[0xff, 0xd8]) {
@@ -53,8 +79,30 @@ impl ImageData {
             Self::decode_other(bytes, ImageFormat::WebP)
         } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
             Self::decode_other(bytes, ImageFormat::Tiff)
+        } else if metafile::is_emf(bytes) || metafile::is_wmf(bytes) {
+            let page = metafile::to_page(bytes)?;
+            let options = RasterOptions {
+                scale: vector_scale(page.width, page.height),
+                max_side: MAX_VECTOR_SIDE as u32,
+            };
+            let drawn = rasterize(&page, options)?;
+            Ok(Self {
+                width: drawn.width,
+                height: drawn.height,
+                rgba: drawn.rgba,
+            })
+        } else if svg::is_svg(bytes) {
+            svg::decode(bytes)
         } else {
             Err("The picture format is not supported.".into())
+        }
+    }
+
+    pub(super) fn from_pixmap(pixmap: &tiny_skia::Pixmap) -> Self {
+        Self {
+            width: pixmap.width(),
+            height: pixmap.height(),
+            rgba: straight_alpha(pixmap),
         }
     }
 

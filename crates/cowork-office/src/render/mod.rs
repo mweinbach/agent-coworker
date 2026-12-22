@@ -11,8 +11,10 @@
 
 pub mod fonts;
 pub mod image;
+mod metafile;
 pub mod pattern;
 mod raster;
+mod svg;
 pub mod symbols;
 pub mod text;
 

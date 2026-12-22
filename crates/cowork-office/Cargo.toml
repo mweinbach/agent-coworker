@@ -14,6 +14,7 @@ chrono.workspace = true
 cowork-config.workspace = true
 cowork-protocol.workspace = true
 data-encoding.workspace = true
+flate2 = "1"
 fontdb = "0.24"
 harfrust = "0.15"
 image.workspace = true
@@ -21,6 +22,7 @@ memmap2 = "0.9"
 png.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
+resvg = { version = "0.50", default-features = false, features = ["raster-images", "text"] }
 roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -117,7 +117,7 @@ pub fn now_serial(date1904: bool) -> f64 {
         .signed_duration_since(chrono::NaiveDate::default())
         .num_days()
         + 25_569;
-    let days = days as f64 - if date1904 { DAYS_1904 as f64 } else { 0.0 };
+    let days = days as f64 - if date1904 { DAYS_1904 } else { 0.0 };
     days + f64::from(now.num_seconds_from_midnight()) / 86_400.0
 }
 
@@ -755,7 +755,7 @@ fn takes_one(name: &str, index: usize) -> bool {
             index == 1
         }
         "COUNTIFS" => index % 2 == 1,
-        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => index > 0 && index % 2 == 0,
+        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => index > 0 && index.is_multiple_of(2),
         _ => false,
     }
 }

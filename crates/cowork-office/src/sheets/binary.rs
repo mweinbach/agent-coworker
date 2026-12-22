@@ -326,8 +326,10 @@ fn read_text(body: &[u8], count: usize) -> Option<String> {
     }
     let units: Vec<u16> = rest
         .get(..count * 2)?
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     Some(String::from_utf16_lossy(&units))
 }
@@ -374,8 +376,8 @@ impl Globals {
                     }
                 }
                 PALETTE => {
-                    let colors = body.get(2..).unwrap_or_default().chunks_exact(4);
-                    globals.palette = colors.map(|c| [c[0], c[1], c[2]]).collect();
+                    let (colors, _) = body.get(2..).unwrap_or_default().as_chunks();
+                    globals.palette = colors.iter().map(|[r, g, b, _]| [*r, *g, *b]).collect();
                 }
                 CELL_FORMAT if is_new && body.len() >= 20 => {
                     globals.cell_formats.push(body.to_vec())
@@ -654,7 +656,7 @@ fn read_look(stream: &[u8], start: usize, formats: usize) -> (SheetLook, usize) 
                 sheet.default_col_width = u16_at(body, 0).map(|w| f64::from(w) / 256.0)
             }
             MERGED_CELLS => {
-                for range in body.get(2..).unwrap_or_default().chunks_exact(8) {
+                for range in body.get(2..).unwrap_or_default().as_chunks::<8>().0 {
                     let field = |i: usize| u32::from(u16_at(range, i * 2).unwrap_or(0));
                     sheet
                         .merges

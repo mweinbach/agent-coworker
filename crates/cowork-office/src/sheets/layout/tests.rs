@@ -1,0 +1,172 @@
+use serde_json::json;
+
+use super::*;
+use crate::sheets::edit::{edit_xlsx, parse_ops};
+use crate::sheets::write::blank_xlsx;
+
+fn made(ops: serde_json::Value) -> Vec<u8> {
+    let blank = blank_xlsx(&["Data".to_owned()]).unwrap();
+    edit_xlsx(&blank, &parse_ops(&ops).unwrap()).unwrap().bytes
+}
+
+fn drawn(bytes: &[u8]) -> LaidOut {
+    pages(bytes, "book.xlsx", PageSelection::ALL).unwrap()
+}
+
+fn pixel(page: &Page, x: f32, y: f32) -> [u8; 3] {
+    let picture = crate::render::rasterize(
+        page,
+        crate::render::RasterOptions {
+            scale: 1.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let at = (y as usize * picture.width as usize + x as usize) * 4;
+    [picture.rgba[at], picture.rgba[at + 1], picture.rgba[at + 2]]
+}
+
+fn numbers(rows: u32, cols: u32) -> serde_json::Value {
+    (0..rows)
+        .map(|r| {
+            (0..cols)
+                .map(|c| json!(format!("r{}c{}", r + 1, c + 1)))
+                .collect()
+        })
+        .collect::<Vec<serde_json::Value>>()
+        .into()
+}
+
+#[test]
+fn long_sheets_are_cut_into_pages_that_repeat_their_titles() {
+    let bytes = made(json!([
+        {"op": "set", "range": "Data!A1", "values": numbers(120, 3)},
+        {"op": "page_setup", "sheet": "Data", "repeat_rows": "1:1", "header": "&L&A&R&P/&N"},
+    ]));
+    let all = drawn(&bytes);
+    assert_eq!((all.pages.len(), all.total), (3, 3));
+    assert_eq!(all.pages[0].label, "Data, page 1 (A1:C45)");
+    let second = all.pages[1].page.text();
+    assert!(second.contains("r1c1") && second.contains("r46c1") && !second.contains("r45c1"));
+    assert!(second.contains("Data") && second.contains("2/3"));
+    // Choosing a page gives the same page.
+    let one = pages(&bytes, "book.xlsx", PageSelection::one(1)).unwrap();
+    assert_eq!((one.total, one.pages[0].index), (3, 1));
+    assert_eq!(one.pages[0].page.text(), second);
+}
+
+#[test]
+fn a_wide_sheet_can_be_fitted_to_one_page() {
+    let set = json!({"op": "set", "range": "Data!A1", "values": numbers(5, 20)});
+    assert_eq!(drawn(&made(json!([set]))).total, 2);
+    let fit = json!({"op": "page_setup", "sheet": "Data", "fit_width": 1, "fit_height": 0});
+    let all = drawn(&made(json!([set, fit])));
+    assert_eq!(all.total, 1);
+    assert!(all.pages[0].page.text().contains("r5c20"));
+}
+
+#[test]
+fn print_areas_hidden_rows_and_hidden_sheets_are_respected() {
+    let all = drawn(&made(json!([
+        {"op": "set", "range": "Data!A1", "values": numbers(6, 4)},
+        {"op": "page_setup", "sheet": "Data", "print_area": "A1:B4"},
+        {"op": "rows", "rows": "Data!2:2", "hidden": true},
+        {"op": "add_sheet", "name": "Secret"},
+        {"op": "set", "range": "Secret!A1", "value": "secret"},
+        {"op": "sheet_view", "sheet": "Secret", "hidden": true},
+    ])));
+    let text: String = all.pages.iter().map(|p| p.page.text()).collect();
+    assert!(text.contains("r4c2"));
+    for hidden in ["r2c1", "r5c1", "r1c3", "secret"] {
+        assert!(!text.contains(hidden), "{hidden}");
+    }
+    assert_eq!(all.notes, ["1 hidden sheet(s) are not drawn."]);
+}
+
+#[test]
+fn numbers_that_do_not_fit_never_look_like_other_numbers() {
+    let all = drawn(&made(json!([
+        {"op": "set", "range": "Data!A1", "values": [[1234567.891], [1234567.891]]},
+        {"op": "format", "range": "Data!A2", "number_format": "#,##0.00"},
+        {"op": "columns", "columns": "Data!A:A", "width": 8},
+    ])));
+    let text = all.pages[0].page.text();
+    let mut words = text.split_whitespace();
+    assert_eq!(words.next(), Some("1234568"));
+    assert!(words.next().unwrap().chars().all(|c| c == '#'), "{text}");
+}
+
+#[test]
+fn fills_borders_and_merged_cells_are_where_they_belong() {
+    let bytes = made(json!([
+        {"op": "set", "range": "Data!B2", "value": "x"},
+        {"op": "merge", "range": "Data!B2:C3"},
+        {"op": "format", "range": "Data!B2:C3", "fill": "#00FF00", "borders": {"outline": "thick #FF0000"}},
+    ]));
+    let laid = range(
+        &bytes,
+        "b.xlsx",
+        Some("data"),
+        Area::parse("A1:D5"),
+        PageSelection::ALL,
+    )
+    .unwrap();
+    assert_eq!(laid.pages[0].label, "Data!A1:D5");
+    let page = &laid.pages[0].page;
+    let (left, top) = heading_size(4);
+    let (left, top) = (left as f32, top as f32);
+    let width = crate::sheets::model::chars_to_points(9.140_625);
+    // The middle of the merged cells, where a line would be if they were not merged.
+    assert_eq!(pixel(page, left + width * 2.0, top + 20.0), [0, 255, 0]);
+    assert_eq!(pixel(page, left + width, top + 30.0), [255, 0, 0]);
+    assert_eq!(pixel(page, left + width / 2.0, top + 7.0), [255, 255, 255]);
+}
+
+#[test]
+fn ranges_are_bounded_and_wrong_ones_are_explained() {
+    let bytes = made(json!([{"op": "set", "range": "Data!A1", "values": numbers(3, 3)}]));
+    let draw = |sheet: Option<&str>, area: &str| {
+        range(
+            &bytes,
+            "b.xlsx",
+            sheet,
+            Area::parse(area),
+            PageSelection::ALL,
+        )
+    };
+    assert_eq!(draw(None, "A:B").unwrap().pages[0].label, "Data!A1:B3");
+    assert_eq!(
+        draw(None, "A1:AZ900").unwrap().pages[0].label,
+        "Data!A1:W43"
+    );
+    assert_eq!(
+        draw(None, "Z:Z").err().unwrap(),
+        "That part of the sheet is empty."
+    );
+    assert!(
+        draw(Some("Dat"), "A1")
+            .err()
+            .unwrap()
+            .contains("The sheets are \"Data\"")
+    );
+}
+
+#[test]
+fn charts_show_what_their_cells_have_now() {
+    let bytes = made(json!([
+        {"op": "set", "range": "Data!A1", "values": [["Kind", "Sales"], ["Tea", 4], ["Milk", 9]]},
+        {"op": "add_chart", "sheet": "Data", "type": "column", "title": "Drinks", "labels": true,
+         "categories": "Data!A2:A3", "series": [{"name": "Data!B1", "values": "Data!B2:B3"}], "at": "D1"},
+        {"op": "set", "range": "Data!B3", "value": 77},
+    ]));
+    let all = range(&bytes, "b.xlsx", None, None, PageSelection::ALL).unwrap();
+    let text = all.pages[0].page.text();
+    assert!(text.contains("Drinks") && text.contains("Milk"));
+    assert_eq!(text.matches("77").count(), 2, "{text}");
+}
+
+#[test]
+fn an_empty_workbook_still_has_a_page() {
+    let all = drawn(&blank_xlsx(&["One".to_owned()]).unwrap());
+    assert_eq!((all.pages.len(), all.total), (1, 1));
+}

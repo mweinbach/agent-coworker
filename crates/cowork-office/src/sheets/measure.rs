@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::model::{Area, Font, HAlign, Workbook};
+use super::model::{Area, Cell, CondKind, Font, HAlign, Value, Workbook};
 use crate::render::Color;
 use crate::render::fonts::FontBook;
 use crate::render::text::{TextStyle, measure};
@@ -31,9 +31,17 @@ pub fn fitting_widths(book: &Workbook, sheet: usize, area: Area) -> BTreeMap<u32
     let sheet = &book.sheets[sheet];
     let fonts = FontBook::shared();
     let mut widest: BTreeMap<u32, f32> = BTreeMap::new();
+    let mut titles: Vec<(u32, &Cell)> = Vec::new();
     let mut count = 0;
     for (&row, data) in sheet.rows.range(area.top..=area.bottom) {
+        // A title runs over the empty cells next to it, so it does not make its column wide.
+        let is_title = data.cells.iter().filter(|c| c.1.has_content()).count() == 1;
         for (col, cell) in data.cells_in(area.left, area.right) {
+            let is_title = is_title && matches!(cell.value, Value::Text(_));
+            if is_title {
+                titles.push((*col, cell));
+                continue;
+            }
             let style = book.style(cell.style);
             // Wrapped text fits any width, and merged cells have more than one column.
             if cell.value.is_empty() || style.align.wrap || sheet.merge_at(row, *col).is_some() {
@@ -62,10 +70,26 @@ pub fn fitting_widths(book: &Workbook, sheet: usize, area: Area) -> BTreeMap<u32
             if has_button {
                 width += 13.0;
             }
+            let has_icon = sheet.conditional.iter().any(|r| {
+                matches!(r.kind, CondKind::IconSet { .. })
+                    && r.areas.iter().any(|a| a.contains(row, *col))
+            });
+            if has_icon {
+                width += style.font.size + 2.0;
+            }
             let entry = widest.entry(*col).or_default();
             *entry = entry.max(width);
         }
     }
+    // A column with nothing but such text still needs to show it.
+    let mut alone: BTreeMap<u32, f32> = BTreeMap::new();
+    for (col, cell) in titles.into_iter().filter(|t| !widest.contains_key(&t.0)) {
+        let look = text_style(&book.style(cell.style).font);
+        let width = measure(fonts, &book.shown(cell).text, &look);
+        let entry = alone.entry(col).or_default();
+        *entry = entry.max(width);
+    }
+    widest.append(&mut alone);
     widest
         .into_iter()
         .map(|(col, points)| {

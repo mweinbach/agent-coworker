@@ -868,7 +868,7 @@ fn format_digits(tokens: &[Token], value: f64, negative: bool) -> Formatted {
     let mut decimal = 0;
     let push_grouped = |text: &mut String, c: char, position: usize| {
         text.push(c);
-        if grouped && position > 0 && position % 3 == 0 {
+        if grouped && position > 0 && position.is_multiple_of(3) {
             text.push(',');
         }
     };
@@ -1276,7 +1276,7 @@ mod tests {
         for (code, value, expected) in [
             ("0", 2.5, "3"),
             ("0.00", 1.005, "1.01"),
-            ("0.00", -3.14159, "-3.14"),
+            ("0.00", -3.1449, "-3.14"),
             ("#,##0", 1234567.0, "1,234,567"),
             ("#,##0", 0.0, "0"),
             ("#,###", 0.0, ""),
@@ -1361,7 +1361,7 @@ mod tests {
     fn fractions_use_the_closest_denominator() {
         assert_eq!(show("# ?/?", 1.5), "1 1/2");
         assert_eq!(show("# ?/?", 0.333), " 1/3");
-        assert_eq!(show("# ??/??", 3.14159), "3 14/99");
+        assert_eq!(show("# ??/??", 3.1414), "3 14/99");
         assert_eq!(show("?/?", 1.25), "5/4");
         assert_eq!(show("# ?/8", 2.4), "2 3/8");
         assert_eq!(show("# ?/?", 2.0), "2    ");

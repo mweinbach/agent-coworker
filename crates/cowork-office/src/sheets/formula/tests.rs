@@ -1,4 +1,6 @@
 //! Expected values come from Excel's documentation and from working the formulas out by hand.
+//! LibreOffice agrees with them, apart from functions it does not have and the places where it
+//! works differently from Excel.
 
 use super::*;
 use crate::sheets::model::{Area, DefinedName, ErrorKind, FileKind, Sheet, Table, Value, Workbook};
@@ -450,7 +452,7 @@ fn text() {
         ("RIGHT(\"Quarter\",3)", "\"ter\""),
         ("MID(\"Quarter\",2,3)", "\"uar\""),
         ("LEN(\"héllo😀\")", "7"),
-        ("UPPER(\"straße\")", "\"STRASSE\""),
+        ("UPPER(\"straße\")", "\"STRAßE\""),
         ("PROPER(\"hELLO wORLD-wide\")", "\"Hello World-Wide\""),
         ("TRIM(\"  a   b \")", "\"a b\""),
         ("SUBSTITUTE(\"a-b-c\",\"-\",\"+\",2)", "\"a-b+c\""),

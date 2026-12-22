@@ -500,7 +500,7 @@ fn percent_rank(env: &Env<'_>, args: &[Operand]) -> Res {
 }
 
 fn count_ifs(env: &Env<'_>, args: &[Operand]) -> Res {
-    if args.len() % 2 != 0 {
+    if !args.len().is_multiple_of(2) {
         return Err(ErrorKind::Value.into());
     }
     let ranges = args

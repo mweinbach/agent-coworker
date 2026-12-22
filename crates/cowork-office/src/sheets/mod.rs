@@ -10,6 +10,8 @@ mod drawings;
 pub mod edit;
 pub mod formula;
 pub mod input;
+pub mod layout;
+pub mod looks;
 mod measure;
 pub mod model;
 pub mod numfmt;
@@ -80,6 +82,6 @@ pub fn to_text(bytes: &[u8], file_name: &str) -> Result<String, String> {
 }
 
 /// Lays out the selected pages for drawing.
-pub fn layout(_bytes: &[u8], _file_name: &str, _pages: PageSelection) -> Result<LaidOut, String> {
-    Err("Spreadsheets cannot be drawn yet.".into())
+pub fn layout(bytes: &[u8], file_name: &str, pages: PageSelection) -> Result<LaidOut, String> {
+    layout::pages(bytes, file_name, pages)
 }

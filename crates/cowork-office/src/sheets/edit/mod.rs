@@ -62,6 +62,9 @@ pub fn edit_xlsx(bytes: &[u8], ops: &[EditOp]) -> Result<Edited, String> {
     super::formula::on_large_stack(|| Editor::open(bytes)?.run(ops))
 }
 
+/// An area filled by one formula, and the cell that holds the formula.
+type FormulaArea = (Area, (u32, u32));
+
 struct Editor<'a> {
     file: XlsxFile<'a>,
     /// Sheets whose XML changed.
@@ -72,7 +75,7 @@ struct Editor<'a> {
     typed: BTreeSet<(usize, u32, u32)>,
     workbook_changed: bool,
     strings: cells::NewStrings,
-    formula_areas: HashMap<usize, Vec<(Area, (u32, u32))>>,
+    formula_areas: HashMap<usize, Vec<FormulaArea>>,
     /// Where each group of shared formulas was written, by sheet and group.
     shared: HashMap<usize, HashMap<String, (u32, u32, String)>>,
     merge_areas: HashMap<usize, Vec<Area>>,
@@ -173,17 +176,7 @@ impl<'a> Editor<'a> {
             .iter()
             .position(|s| s.name == name)
             .or_else(|| sheets.iter().position(|s| s.name.to_lowercase() == lower))
-            .ok_or_else(|| {
-                let names: Vec<_> = sheets
-                    .iter()
-                    .take(30)
-                    .map(|s| format!("\"{}\"", s.name))
-                    .collect();
-                format!(
-                    "There is no sheet \"{name}\". The sheets are {}.",
-                    names.join(", ")
-                )
-            })
+            .ok_or_else(|| unknown_sheet(name, sheets.iter().map(|s| s.name.as_str())))
     }
 
     /// The sheet an operation means when it does not have to name a range.
@@ -467,6 +460,14 @@ impl<'a> Editor<'a> {
             .document(part)?
             .ok_or_else(|| format!("The file is missing its part {part}."))
     }
+}
+
+pub fn unknown_sheet<'a>(name: &str, sheets: impl Iterator<Item = &'a str>) -> String {
+    let names: Vec<String> = sheets.take(30).map(|s| format!("\"{s}\"")).collect();
+    format!(
+        "There is no sheet \"{name}\". The sheets are {}.",
+        names.join(", ")
+    )
 }
 
 /// Splits `'My Sheet'!A1` into the sheet's name and the address.

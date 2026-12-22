@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::Value as Json;
 
 use super::ops::{Action, BorderSpec, Column, Look, SortKey, What};
-use super::{EditOp, Editor, element, format_number};
+use super::{EditOp, Editor, FormulaArea, element, format_number};
 use crate::sheets::formula::parse::parse;
 use crate::sheets::formula::rewrite::{copy_shift, from_file, to_file};
 use crate::sheets::input::{Input, MAX_CELL_CHARS, parse_date_time, parse_input};
@@ -303,7 +303,7 @@ impl Editor<'_> {
 
     /// Areas filled by one formula: arrays and what-if tables. They are few, and kept between
     /// operations on cells.
-    pub fn formula_areas(&mut self, sheet: usize) -> Result<Vec<(Area, (u32, u32))>, String> {
+    pub fn formula_areas(&mut self, sheet: usize) -> Result<Vec<FormulaArea>, String> {
         if let Some(known) = self.formula_areas.get(&sheet) {
             return Ok(known.clone());
         }
@@ -566,7 +566,7 @@ impl Editor<'_> {
         };
         self.limited(source)?;
         let tiles = |target: u32, source: u32| {
-            if target % source == 0 {
+            if target.is_multiple_of(source) {
                 target / source
             } else {
                 1

@@ -63,14 +63,14 @@ pub const FUNCTIONS: &[Function] = &[
         if let Value::Error(e) = value {
             return Err(e.into());
         }
-        let mut pairs = args[1..].chunks_exact(2);
-        for pair in &mut pairs {
-            let candidate = env.single(&env.evaluate(&pair[0])?)?;
+        let (pairs, rest) = args[1..].as_chunks();
+        for [wanted, result] in pairs {
+            let candidate = env.single(&env.evaluate(wanted)?)?;
             if same_type(&value, &candidate) && compare(&value, &candidate).is_eq() {
-                return env.evaluate(&pair[1]);
+                return env.evaluate(result);
             }
         }
-        match pairs.remainder() {
+        match rest {
             [default] => env.evaluate(default),
             _ => Err(ErrorKind::Na.into()),
         }
@@ -173,9 +173,9 @@ pub const FUNCTIONS: &[Function] = &[
             return Err(ErrorKind::Value.into());
         }
         let mut env = env.clone();
-        for pair in args.chunks_exact(2) {
-            let value = env.evaluate(&pair[1])?;
-            env = env.with_variable(variable(&pair[0])?, value);
+        for [name, value] in args.as_chunks().0 {
+            let value = env.evaluate(value)?;
+            env = env.with_variable(variable(name)?, value);
         }
         env.evaluate(&args[args.len() - 1])
     }),

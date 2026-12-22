@@ -33,7 +33,18 @@ pub const FUNCTIONS: &[Function] = &[
         part(&to_text(&v[0])?, start - 1, whole_at(v, 2, 0.0)?)
     }),
     scalar("UPPER", 1, 1, |_, v| {
-        Ok(Value::text(to_text(&v[0])?.to_uppercase()))
+        // Excel keeps letters that need two others to be written large, such as ß.
+        let upper = |c: char| {
+            let mut large = c.to_uppercase();
+            if large.len() == 1 {
+                large.next().unwrap_or(c)
+            } else {
+                c
+            }
+        };
+        Ok(Value::text(
+            to_text(&v[0])?.chars().map(upper).collect::<String>(),
+        ))
     }),
     scalar("LOWER", 1, 1, |_, v| {
         Ok(Value::text(to_text(&v[0])?.to_lowercase()))

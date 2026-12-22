@@ -27,6 +27,17 @@ pub struct Relationship {
     pub external: bool,
 }
 
+/// The characters of UTF-16 text, when the bytes start with its byte order mark.
+pub fn utf16_units(bytes: &[u8]) -> Option<Vec<u16>> {
+    let (mark, rest) = bytes.split_first_chunk::<2>()?;
+    let read = match mark {
+        [0xFF, 0xFE] => u16::from_le_bytes,
+        [0xFE, 0xFF] => u16::from_be_bytes,
+        _ => return None,
+    };
+    Some(rest.as_chunks().0.iter().map(|c| read(*c)).collect())
+}
+
 pub struct Package<'a> {
     source: &'a [u8],
     archive: Option<BoundedZipArchive<'a>>,
@@ -89,17 +100,11 @@ impl<'a> Package<'a> {
             return Ok(None);
         };
         // A few programs write UTF-16, which starts with a byte order mark.
-        let wide = |read: fn([u8; 2]) -> u16| {
-            let units: Vec<u16> = bytes[2..]
-                .chunks_exact(2)
-                .map(|c| read([c[0], c[1]]))
-                .collect();
-            String::from_utf16(&units).map_err(|_| format!("{part} is not valid text."))
-        };
-        match bytes.get(..2) {
-            Some([0xFF, 0xFE]) => wide(u16::from_le_bytes).map(Some),
-            Some([0xFE, 0xFF]) => wide(u16::from_be_bytes).map(Some),
-            _ => decode_utf8(&bytes).map(Some),
+        match utf16_units(&bytes) {
+            Some(units) => String::from_utf16(&units)
+                .map(Some)
+                .map_err(|_| format!("{part} is not valid text.")),
+            None => decode_utf8(&bytes).map(Some),
         }
     }
 

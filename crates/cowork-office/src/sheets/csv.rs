@@ -3,25 +3,18 @@
 use cowork_protocol::spreadsheet_csv::{read_csv_dialect, visit_rows};
 
 use super::model::{FileKind, MAX_COLS, MAX_ROWS, Row, Sheet, Value, Workbook};
+use super::package::utf16_units;
 use super::xlsx::MAX_CELLS;
 
 /// Text files come in many encodings. The usual ones are told apart by their first bytes, and
 /// anything that is not Unicode is read as Western European.
 pub fn decode(bytes: &[u8]) -> String {
-    let wide = |read: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| read([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&units)
-    };
-    match bytes {
-        [0xFF, 0xFE, ..] => wide(u16::from_le_bytes),
-        [0xFE, 0xFF, ..] => wide(u16::from_be_bytes),
-        _ => match std::str::from_utf8(bytes) {
-            Ok(text) => text.to_owned(),
-            Err(_) => bytes.iter().map(|b| char::from(*b)).collect(),
-        },
+    if let Some(units) = utf16_units(bytes) {
+        return String::from_utf16_lossy(&units);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => bytes.iter().map(|b| char::from(*b)).collect(),
     }
 }
 

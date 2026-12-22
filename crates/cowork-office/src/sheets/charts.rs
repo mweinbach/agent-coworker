@@ -42,6 +42,8 @@ pub struct Series {
     pub point_colors: Vec<(usize, Rgb)>,
     pub markers: bool,
     pub labels: bool,
+    /// Whether the labels show the part of the whole instead of the value.
+    pub percent_labels: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -213,11 +215,13 @@ fn read_series(e: &Element, palette: &Palette, by_line: bool) -> Series {
         .child("marker")
         .and_then(|m| m.child_val("symbol"))
         .is_none_or(|s| s != "none");
-    series.labels = e.child("dLbls").is_some_and(|l| {
-        ["showVal", "showPercent"]
-            .iter()
-            .any(|n| l.child(n).is_some_and(|c| c.flag("val", true)))
-    });
+    let shows = |name: &str| {
+        e.child("dLbls")
+            .and_then(|l| l.child(name))
+            .is_some_and(|c| c.flag("val", true))
+    };
+    series.percent_labels = shows("showPercent");
+    series.labels = series.percent_labels || shows("showVal");
     series
 }
 
@@ -303,10 +307,15 @@ pub fn read_chart(root: &Element, part: &str, palette: &Palette) -> Chart {
             .take(255)
             .map(|s| read_series(s, palette, by_line))
             .collect();
-        if e.child("dLbls")
-            .is_some_and(|l| l.child("showVal").is_some_and(|c| c.flag("val", true)))
-        {
-            series.iter_mut().for_each(|s| s.labels = true);
+        let shows = |name: &str| {
+            e.child("dLbls")
+                .and_then(|l| l.child(name))
+                .is_some_and(|c| c.flag("val", true))
+        };
+        let (value, percent) = (shows("showVal"), shows("showPercent"));
+        for series in series.iter_mut().filter(|_| value || percent) {
+            series.labels = true;
+            series.percent_labels |= percent;
         }
         let axes = ids(e);
         let secondary = first_axes.as_ref().is_some_and(|f| *f != axes) && !axes.is_empty();

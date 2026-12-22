@@ -12,8 +12,8 @@ use crate::views::base::{
     FilledField, FilledInput, LinkButton, ToolbarButton, content_card, filled_text_area,
     ghost_button, hairline, icons, primary_button, secondary_button, soft_badge, vertical_hairline,
 };
-use crate::views::preview::office::OfficeEditor;
 use crate::views::preview::office::view::{notice, save_buttons};
+use crate::views::preview::office::{OfficeEditor, older};
 
 /// Narrower than this, the comments go below the pages.
 const SIDE_BY_SIDE: f32 = 700.;
@@ -40,6 +40,8 @@ pub(in crate::views::preview::office) fn editor(
         .child(hairline(t));
     if e.leave.is_some() || e.error.is_some() {
         pane = pane.child(notice(e, k, t));
+    } else if older::is_older(&e.path) {
+        pane = pane.child(older::banner(e, t));
     }
     if let Some(problem) = &word.problem {
         pane = pane.child(problem_row(problem, Slot::Editor, k, t));

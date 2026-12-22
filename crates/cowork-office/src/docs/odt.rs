@@ -9,7 +9,7 @@ use crate::html::{
     Align, Block, Cell, Inline, Kind, ListMark, Look, Paragraph, Picture, Rich, Span, Table,
     VerticalAlign,
 };
-use crate::zip_guard::{open_bounded_zip, read_zip_bytes, read_zip_text};
+use crate::zip_guard::{BoundedZipArchive, open_bounded_zip, read_zip_bytes, read_zip_text};
 
 use super::convert::{Source, page_length};
 use super::package::image_size;
@@ -325,15 +325,22 @@ struct Around {
     style: Option<String>,
 }
 
-pub(super) fn read(bytes: &[u8]) -> Option<Result<Source, String>> {
+/// The archive, when it holds an OpenDocument text.
+fn open(bytes: &[u8]) -> Option<BoundedZipArchive<'_>> {
     let mut zip = open_bounded_zip(bytes).ok()?;
     if zip.contains_part("word/document.xml") || !zip.contains_part("mimetype") {
         return None;
     }
     let kind = read_zip_text(&mut zip, "mimetype").ok()?;
-    if !kind.contains("opendocument.text") {
-        return None;
-    }
+    kind.contains("opendocument.text").then_some(zip)
+}
+
+pub(super) fn is_odt(bytes: &[u8]) -> bool {
+    open(bytes).is_some()
+}
+
+pub(super) fn read(bytes: &[u8]) -> Option<Result<Source, String>> {
+    let mut zip = open(bytes)?;
     let content = match read_zip_text(&mut zip, "content.xml") {
         Ok(content) => content,
         Err(error) => return Some(Err(error)),

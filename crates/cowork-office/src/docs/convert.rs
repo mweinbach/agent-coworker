@@ -24,9 +24,16 @@ pub struct Converted {
     pub notes: Vec<String>,
 }
 
+const RTF: &[u8] = b"{\\rtf";
+
 /// A page setting in points, if it makes sense.
 pub(super) fn page_length(points: f32, least: f32) -> Option<f32> {
     (least..=1584.0).contains(&points).then_some(points)
+}
+
+/// Whether [`to_docx`] has something to do, going by the contents.
+pub fn is_convertible(bytes: &[u8]) -> bool {
+    doc::is_doc(bytes) || bytes.starts_with(RTF) || odt::is_odt(bytes)
 }
 
 /// The file as a Word document, when it is an .rtf or .odt file going by its contents. Text,
@@ -41,7 +48,7 @@ pub fn to_docx(bytes: &[u8]) -> Option<Result<Converted, String>> {
             })
         }));
     }
-    let source = if bytes.starts_with(b"{\\rtf") {
+    let source = if bytes.starts_with(RTF) {
         Ok(rtf::read(bytes))
     } else {
         odt::read(bytes)?

@@ -984,7 +984,8 @@ mod tests {
                 json!({ "file": "old.doc", "output": "doc.pdf" }),
             )
             .await;
-        has(&refused, &["error", "doc_read", "doc_create"]);
+        has(&refused, &["error"]);
+        assert!(!bench.path("doc.pdf").exists());
     }
 
     #[tokio::test]

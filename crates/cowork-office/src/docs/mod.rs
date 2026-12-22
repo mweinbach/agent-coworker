@@ -25,7 +25,7 @@ mod theme;
 mod wml;
 mod xml;
 
-pub use self::convert::{Converted, to_docx};
+pub use self::convert::{Converted, is_convertible, to_docx};
 pub use self::document::Docx;
 
 use self::layout::{Cache, Options};

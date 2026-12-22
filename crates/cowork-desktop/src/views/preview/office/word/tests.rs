@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::state::{FilePreviewState, PreviewImage, WorkspaceRecord};
 use crate::views::preview::office::{BASE64, OPEN, OfficeEditor, SAVE, poll, save, start};
+use crate::ws::WsCommand;
 
 const SIZE: (f32, f32) = (640., 760.);
 
@@ -375,6 +376,81 @@ fn typing_goes_on_during_a_save() {
     assert!(editor(&rt).dirty(), "the file still has what was undone");
     click(&mut rt, "office-Redo");
     assert!(!editor(&rt).dirty());
+}
+
+/// Where the last save was sent to.
+fn save_as(rt: &mut Runtime<AppState>) -> Option<String> {
+    let sent = rt.state.services.emitted_ws_commands.pop();
+    let Some(WsCommand::SendRequest { method, params, .. }) = sent else {
+        panic!("no request");
+    };
+    assert_eq!(
+        (method.as_str(), &params["path"]),
+        (SAVE, &json!("/demo/Plan.rtf"))
+    );
+    params["saveAs"].as_str().map(Into::into)
+}
+
+#[test]
+fn an_older_file_is_edited_and_saved_as_a_docx_next_to_it() {
+    let source = br"{\rtf1{\b Budget} for March{\pict\wmetafile8 00}\par}";
+    let mut s = state();
+    let open = s.active_file_preview.as_mut().unwrap();
+    open.path = "/demo/Plan.rtf".into();
+    open.title = "Plan.rtf".into();
+    let pages = WordPreview::open_converted(source).unwrap().unwrap();
+    open.image = Some(PreviewImage::Word(pages));
+    s.sync_preview_ui();
+    let mut rt = Runtime::new(s, root, SIZE, Env::new(false, 1.));
+    rt.frame(0.);
+    rt.frame(0.016);
+    click(&mut rt, "file-preview-edit");
+    let mut opened = reply("one", Some(source));
+    opened["path"] = "/demo/Plan.rtf".into();
+    answer(&mut rt, OPEN, &opened);
+    let banner = |rt: &Runtime<AppState>| {
+        let all = rt.elements().into_iter().filter_map(|e| e.text);
+        all.into_iter().find(|t| t.contains("stays as it is"))
+    };
+    let words = banner(&rt).expect("words about saving");
+    assert!(
+        words.contains("Plan.docx") && words.contains("1 picture is left out"),
+        "{words}"
+    );
+
+    write(&mut rt, "New ");
+    command(&mut rt, 's');
+    assert_eq!(save_as(&mut rt).as_deref(), Some("/demo/Plan.docx"));
+    // Another file has that name already. It stays, and nobody has to think of a name.
+    let taken = json!({"ok": false, "error": {"kind": "conflict", "message": "It exists."}});
+    answer(&mut rt, SAVE, &taken);
+    assert_eq!(save_as(&mut rt).as_deref(), Some("/demo/Plan 2.docx"));
+    assert!(editor(&rt).error.is_none() && editor(&rt).dirty());
+    let mut saved = reply("two", None);
+    saved["path"] = "/demo/Plan 2.docx".into();
+    answer(&mut rt, SAVE, &saved);
+    let e = editor(&rt);
+    assert!(!e.dirty() && e.path == "/demo/Plan 2.docx" && e.outcome == "Saved as a new Word file");
+    let open = rt.state.active_file_preview.as_ref().unwrap();
+    assert_eq!(
+        (open.path.as_str(), open.title.as_str()),
+        ("/demo/Plan 2.docx", "Plan 2.docx")
+    );
+    // The words fade away.
+    rt.frame(1.);
+    rt.frame(1.);
+    assert_eq!(banner(&rt), None);
+
+    // From now on it is a file like any other.
+    rt.state.services.emitted_ws_commands.clear();
+    write(&mut rt, "more ");
+    command(&mut rt, 's');
+    let sent = rt.state.services.emitted_ws_commands.pop();
+    let Some(WsCommand::SendRequest { params, .. }) = sent else {
+        panic!("no request");
+    };
+    assert_eq!(params["path"], "/demo/Plan 2.docx");
+    assert!(params["saveAs"].is_null());
 }
 
 #[test]

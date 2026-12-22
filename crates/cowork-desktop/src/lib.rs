@@ -201,6 +201,7 @@ static SCENES: &[SceneEntry] = &[
     ("handoff", scene_handoff),
     ("comparison", scene_comparison),
     ("comparison-csv", scene_comparison_csv),
+    ("sheet-editor", scene_sheet_editor),
     ("slides-editor", scene_slides_editor),
     ("file-starters", scene_file_starters),
     ("quick-chat", scene_quick_chat),
@@ -491,6 +492,30 @@ fn scene_comparison_csv(state: &mut AppState) {
         )))),
         Err(err) => eprintln!("Could not load the sample spreadsheet: {err}"),
     }
+}
+
+/// The spreadsheet editor with a small workbook. `COWORK_SCENE_SHEET` poses it: `select`, `type`,
+/// `menu`, `numbers`, or `fill`.
+fn scene_sheet_editor(state: &mut AppState) {
+    scene_comparison(state);
+    let book = match views::preview::sheet::sample_book() {
+        Ok(book) => book,
+        Err(err) => return eprintln!("Could not build the sample workbook: {err}"),
+    };
+    let preview = state::FilePreviewState {
+        workspace_id: "ws-demo".into(),
+        path: "Budget.xlsx".into(),
+        title: "Budget.xlsx".into(),
+        is_binary: true,
+        spreadsheet: Some(book),
+        ..Default::default()
+    };
+    state.dispatch(Action::Shell(ShellAction::OpenFilePreview(Box::new(
+        preview,
+    ))));
+    state.shell_ui.preview_maximized = true;
+    let pose = std::env::var("COWORK_SCENE_SHEET").unwrap_or_default();
+    views::preview::sheet::pose_sample(state, &pose);
 }
 
 /// The slide editor with a small deck. `COWORK_SCENE_SLIDES` poses it: `select`, `type`,

@@ -12,6 +12,7 @@ mod icons;
 mod keys;
 mod menus;
 mod raw;
+mod sample;
 mod select;
 #[cfg(test)]
 mod tests;
@@ -37,6 +38,7 @@ use grid::Tiles;
 use select::Cell;
 
 pub(crate) use menus::push_menus;
+pub(crate) use sample::{pose_sample, sample_book};
 
 const PATCH: &str = "cowork/workspace/spreadsheet/patch";
 /// The field that has the keyboard while the grid is used.

@@ -12,7 +12,7 @@ use super::{
 };
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
-use crate::views::base::{self, FilledInput, ToolbarButton};
+use crate::views::base::{self, FilledInput, ToolbarButton, icons as base_icons};
 use crate::views::chat::icons as chat_icons;
 use crate::views::shell::icons as shell_icons;
 
@@ -206,7 +206,16 @@ fn looks(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
     let wraps = style.align.wrap;
     let numbers = menus::format_name(&style.number_format);
     vec![
-        base::disclosure_button(numbers, is_open(&Menu::Numbers), true, k)
+        base::quiet_button(numbers)
+            .control_size(ControlSize::Small)
+            .expanded(is_open(&Menu::Numbers))
+            .label_with(move |font, ink| {
+                row()
+                    .center_y()
+                    .gap(layout::SPACE_XS)
+                    .child(text(numbers).font(font).color(ink))
+                    .child(icon(&base_icons::CHEVRON_DOWN, 14.0).color(ink))
+            })
             .on_press(|s: &mut AppState| open(s, Menu::Numbers))
             .build(k)
             .key(NUMBERS)

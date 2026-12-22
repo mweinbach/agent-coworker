@@ -10,6 +10,8 @@ use crate::render::text::{TextStyle, measure};
 /// The widest a column gets from its content alone, in characters.
 const MAX_FIT: f64 = 60.0;
 const MAX_MEASURED: usize = 200_000;
+/// More than this is wider than any column gets, even in the narrowest letters.
+const MAX_LINE_CHARS: usize = 1_000;
 
 pub fn text_style(font: &Font) -> TextStyle {
     TextStyle {
@@ -55,7 +57,10 @@ pub fn fitting_widths(book: &Workbook, sheet: usize, area: Area) -> BTreeMap<u32
             let text = book.shown(cell).text;
             let mut width = text
                 .lines()
-                .map(|line| measure(fonts, line, &look))
+                .map(|line| {
+                    let end = line.char_indices().nth(MAX_LINE_CHARS).map(|c| c.0);
+                    measure(fonts, &line[..end.unwrap_or(line.len())], &look)
+                })
                 .fold(0.0, f32::max);
             if style.align.horizontal != HAlign::Center {
                 width += f32::from(style.align.indent) * 6.75;

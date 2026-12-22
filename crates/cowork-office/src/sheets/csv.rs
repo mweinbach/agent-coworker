@@ -4,9 +4,15 @@ use std::collections::HashMap;
 
 use cowork_protocol::spreadsheet_csv::{CsvDialect, read_csv_dialect, visit_rows};
 
-use super::model::{FileKind, MAX_COLS, MAX_ROWS, Row, Sheet, Style, Value, Workbook};
+use super::measure::fitting_widths;
+use super::model::{
+    Area, ColumnSpan, DEFAULT_COLUMN_CHARS, FileKind, MAX_COLS, MAX_ROWS, Row, Sheet, Style, Value,
+    Workbook,
+};
 use super::package::utf16_units;
 use super::xlsx::MAX_CELLS;
+
+const ROWS_TO_FIT: u32 = 500;
 
 /// Text files come in many encodings. The usual ones are told apart by their first bytes, and
 /// anything that is not Unicode is read as Western European.
@@ -105,7 +111,24 @@ pub fn read_csv(bytes: &[u8], file_name: &str) -> Workbook {
             .push("The file is too large, so its end was not read.".into());
     }
     book.sheets.push(sheet);
+    fit_columns(&mut book);
     book
+}
+
+/// The file has no widths, so columns get the room that their first rows need.
+fn fit_columns(book: &mut Workbook) {
+    let area = Area::new((0, 0), (ROWS_TO_FIT - 1, MAX_COLS - 1));
+    let widths = fitting_widths(book, 0, area).into_iter();
+    book.sheets[0].columns = widths
+        .filter(|w| w.1 > DEFAULT_COLUMN_CHARS)
+        .map(|(col, width)| ColumnSpan {
+            first: col,
+            last: col,
+            width: Some(width),
+            hidden: false,
+            style: None,
+        })
+        .collect();
 }
 
 /// A file name as a sheet name, which has fewer characters to choose from.
@@ -311,6 +334,17 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn columns_are_as_wide_as_their_text() {
+        let long = "x".repeat(100_000);
+        let source = format!("Name,Note,n\nAlder Studio and Sons,{long},1\n");
+        let book = read_csv(source.as_bytes(), "a.csv");
+        let columns = &book.sheets[0].columns;
+        assert_eq!(columns.len(), 2, "a short column keeps the usual width");
+        assert!(columns[0].width.unwrap() > 15.0);
+        assert!(columns[1].width.unwrap() <= 60.0);
     }
 
     #[test]

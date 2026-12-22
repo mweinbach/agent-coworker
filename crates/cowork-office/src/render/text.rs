@@ -8,7 +8,7 @@ use unicode_bidi::{BidiInfo, Level};
 use unicode_linebreak::{BreakOpportunity, linebreaks};
 
 use super::fonts::{Face, FontBook};
-use super::{Color, Op, Rect, Stroke};
+use super::{Color, Op, Rect, Stroke, symbols};
 
 /// Stands for an inline object in run text. Give the run an [`InlineObject`] with its size.
 pub const OBJECT_CHAR: char = '\u{FFFC}';
@@ -376,6 +376,18 @@ fn joins_previous(c: char) -> bool {
         | 0x1f3fb..=0x1f3ff | 0xe0100..=0xe01ef)
 }
 
+/// The character to draw for one written in a symbol font: its private code when `face` is that
+/// font, or the real character it stands for.
+fn drawn_symbol(face: &Face, style: &TextStyle, c: char) -> char {
+    if face.family.eq_ignore_ascii_case(style.family.trim())
+        && let Some(private) = symbols::private(c)
+        && face.has_char(private)
+    {
+        return private;
+    }
+    symbols::unicode(&style.family, c).unwrap_or(c)
+}
+
 fn shape_segment(
     book: &FontBook,
     joined: &StyledText<'_>,
@@ -401,8 +413,14 @@ fn shape_segment(
             Some(family) if is_east_asian(c) => family,
             _ => &style.family,
         };
+        let symbols = symbols::is_symbol_family(&style.family);
         let pick = |c: char| {
             let main = book.face(family(c), style.bold, style.italic);
+            let c = if symbols {
+                drawn_symbol(&main, style, c)
+            } else {
+                c
+            };
             if main.has_char(c) || c.is_control() || c.is_whitespace() {
                 main
             } else {
@@ -481,7 +499,13 @@ fn shape_item(
     clusters: &mut Vec<Cluster>,
 ) {
     let mut buffer = Buffer::new();
-    buffer.push_str(text);
+    if symbols::is_symbol_family(&style.family) {
+        for (at, c) in text.char_indices() {
+            buffer.push(drawn_symbol(&face, style, c).into(), at as u32);
+        }
+    } else {
+        buffer.push_str(text);
+    }
     buffer.set_direction(if level.is_rtl() {
         Direction::RightToLeft
     } else {
@@ -842,9 +866,13 @@ fn place_line(
                         pen += glyph.advance;
                     }
                     run.glyphs.width = x + cluster.advance + extra - run.glyphs.x;
-                    run.glyphs
-                        .text
-                        .push_str(&joined.text[cluster.range.clone()]);
+                    let source = &joined.text[cluster.range.clone()];
+                    if symbols::is_symbol_family(&style.family) {
+                        let real = |c| symbols::unicode(&style.family, c).unwrap_or(c);
+                        run.glyphs.text.extend(source.chars().map(real));
+                    } else {
+                        run.glyphs.text.push_str(source);
+                    }
                 }
                 x += extra;
             }

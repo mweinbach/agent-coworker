@@ -359,6 +359,26 @@ fn decodes_common_picture_formats() {
 }
 
 #[test]
+fn symbol_fonts_are_drawn_without_the_font() {
+    let book = FontBook::bundled_only();
+    let symbol = TextStyle {
+        family: "Symbol".into(),
+        ..style()
+    };
+    // Bundled Noto Sans has the bullet and the Greek letter, but no private codes.
+    let runs = [TextRun::new("\u{f0b7}a", symbol)];
+    let layout = layout_paragraph(&book, &runs, &ParagraphOptions::default());
+    assert_eq!(layout.lines[0].range, 0..4);
+    let mut page = Page::new(10.0, 10.0);
+    layout.draw(0.0, 0.0, &mut page.ops);
+    assert_eq!(page.text(), "\u{2022}\u{3b1}");
+    let Op::Glyphs(run) = &page.ops[0] else {
+        panic!("text expected");
+    };
+    assert!(run.glyphs.iter().all(|g| g.id != 0));
+}
+
+#[test]
 fn an_emoji_leaves_no_wide_gap() {
     let book = FontBook::shared();
     let run = [TextRun::new("\u{1f680}a", style())];

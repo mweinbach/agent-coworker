@@ -13,6 +13,7 @@ pub mod fonts;
 pub mod image;
 pub mod pattern;
 mod raster;
+pub mod symbols;
 pub mod text;
 
 use std::sync::Arc;

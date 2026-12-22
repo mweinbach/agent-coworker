@@ -690,6 +690,9 @@ impl ApprovalHandler for InteractionManager {
         params_map.insert("command".to_owned(), Value::String(req.command));
         params_map.insert("dangerous".to_owned(), Value::Bool(true));
         params_map.insert("reason".to_owned(), Value::String(reason));
+        if let Some(title) = req.title.filter(|s| !s.trim().is_empty()) {
+            params_map.insert("title".to_owned(), Value::String(title));
+        }
         if let Some(detail) = req.detail.filter(|s| !s.trim().is_empty()) {
             params_map.insert("detail".to_owned(), Value::String(detail));
         }
@@ -851,6 +854,7 @@ mod tests {
 
     fn command_request() -> ApprovalDecisionRequest {
         ApprovalDecisionRequest {
+            title: None,
             command: "rm -rf build".to_owned(),
             reason: String::new(),
             detail: None,

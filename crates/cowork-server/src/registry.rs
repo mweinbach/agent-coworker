@@ -7142,6 +7142,7 @@ mod tests {
         let (_tmp, ws, runtime) = make_test_runtime().await;
         let sink: Arc<dyn HarnessEventSink> = Arc::new(NoopSink);
         let cmd_req = || ApprovalDecisionRequest {
+            title: None,
             command: "rm -rf build".to_owned(),
             reason: String::new(),
             detail: None,

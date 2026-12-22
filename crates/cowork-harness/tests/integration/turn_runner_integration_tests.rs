@@ -910,6 +910,7 @@ async fn canonical_interactions_sequential_ask_budget_events_and_strict_steer_co
     let cmd_fut = tokio::spawn(async move {
         im_cmd
             .approve_command(ApprovalDecisionRequest {
+                title: None,
                 command: "rm -rf build".to_owned(),
                 reason: "matches_dangerous_pattern".to_owned(),
                 category: None,

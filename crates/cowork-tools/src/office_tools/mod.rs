@@ -6,6 +6,7 @@
 //! so that text and pictures taken from a file are always marked as untrusted.
 
 mod docs;
+mod macro_forms;
 mod macros;
 mod sheet_files;
 mod sheets;

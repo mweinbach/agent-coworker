@@ -1109,6 +1109,9 @@ pub struct CommandExecutionRequestApprovalParams {
     pub turn_id: Option<String>,
     pub request_id: String,
     pub item_id: String,
+    /// What is asked, for something that is no command of a shell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub command: String,
     pub dangerous: bool,
     pub reason: String,

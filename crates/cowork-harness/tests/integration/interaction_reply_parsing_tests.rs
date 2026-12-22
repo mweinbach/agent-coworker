@@ -36,6 +36,7 @@ fn manager() -> (Arc<RecordingSink>, Arc<InteractionManager>) {
 
 fn command_request() -> ApprovalDecisionRequest {
     ApprovalDecisionRequest {
+        title: None,
         command: "rm -rf build".to_owned(),
         reason: String::new(),
         detail: None,
@@ -69,6 +70,30 @@ async fn approval_outcome(reply: Value) -> Result<bool, String> {
         json!({ "kind": "approval", "approved": outcome.clone().unwrap() })
     );
     outcome
+}
+
+#[tokio::test]
+async fn a_title_goes_to_the_clients_only_when_there_is_one() {
+    for title in [None, Some("Run the macro Fill in book.xlsm?".to_owned())] {
+        let (sink, im) = manager();
+        let request = ApprovalDecisionRequest {
+            title: title.clone(),
+            ..command_request()
+        };
+        let waiter = tokio::spawn({
+            let im = Arc::clone(&im);
+            async move { im.approve_command(request).await }
+        });
+        let id = next_request_id(&sink, 0).await;
+        let params = sink.requests.lock()[0].2.clone();
+        assert_eq!(
+            params.get("title").and_then(Value::as_str),
+            title.as_deref()
+        );
+        im.resolve_client_response(&id, &json!({ "approved": true }))
+            .unwrap();
+        assert_eq!(waiter.await.unwrap(), Ok(true));
+    }
 }
 
 #[tokio::test]

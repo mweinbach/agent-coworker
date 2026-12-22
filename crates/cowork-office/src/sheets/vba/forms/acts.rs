@@ -532,7 +532,9 @@ impl Machine<'_> {
         {
             let mut parts = state.parts.borrow_mut();
             let part = &mut parts[at as usize];
-            let ControlKind::ScrollBar(range) = &mut part.control.kind else {
+            let (ControlKind::ScrollBar(range) | ControlKind::SpinButton(range)) =
+                &mut part.control.kind
+            else {
                 return Ok(());
             };
             range.value = value.clamp(range.min.min(range.max), range.min.max(range.max));

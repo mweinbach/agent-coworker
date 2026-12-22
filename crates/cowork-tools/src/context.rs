@@ -112,6 +112,10 @@ impl ToolOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalDecisionRequest {
+    /// What is asked, for something that is no command of a shell. Only Cowork itself writes
+    /// this, so the heading of the question can be trusted.
+    #[serde(default)]
+    pub title: Option<String>,
     pub command: String,
     pub reason: String,
     pub category: Option<String>,

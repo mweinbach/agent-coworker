@@ -6,8 +6,8 @@ use serde_json::json;
 
 use super::select::{Cell, Way, cycle, jump, step};
 use super::{
-    Mode, SheetView, clear_contents, commit, commit_with, copy, drawings, fill_selection, find,
-    format, paste, redo, settle_up, undo, view, view_mut,
+    Mode, SheetView, clear_contents, clips, commit, commit_with, copy, drawings, fill_selection,
+    find, format, paste, redo, settle_up, undo, view, view_mut,
 };
 use crate::state::AppState;
 
@@ -234,12 +234,14 @@ pub(super) fn paste_values(tx: &mut Tx) {
 
 /// Handles text pasted into the field. False leaves it to the field.
 pub(super) fn handle_paste(s: &mut AppState, content: &ClipboardContent, tx: &mut Tx) -> bool {
-    if view(s).is_some_and(|v| v.picked.is_some()) {
-        return true;
-    }
+    let is_picked = view(s).is_some_and(|v| v.picked.is_some());
     let is_ready = view(s).is_some_and(|v| v.is_ready() && v.can_edit);
     if !is_ready {
-        return false;
+        return is_picked;
+    }
+    if is_picked || content.text().is_empty() {
+        clips::paste(tx);
+        return true;
     }
     paste(s, content, false);
     tx.settle();

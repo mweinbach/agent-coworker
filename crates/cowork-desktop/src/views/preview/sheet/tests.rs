@@ -13,6 +13,7 @@ use crate::views::preview::tests::render_preview_root;
 use crate::views::shell::side_tabs::SideTab;
 use crate::ws::WsCommand;
 
+mod clips;
 mod find;
 mod large;
 

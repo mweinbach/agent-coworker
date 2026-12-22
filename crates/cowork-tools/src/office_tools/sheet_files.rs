@@ -82,7 +82,8 @@ fn pasted(bytes: &[u8], source: &Path, output: &Path, op: &Value) -> Result<Valu
     };
     let clip = DrawingClip::read(bytes, &book, &which)
         .map_err(|e| format!("copy_drawing from {file_name}: {e}"))?;
-    let clip = clip.from_file(&link_address(source, output), &book);
+    let sheets = book.sheets.iter().map(|s| s.name.clone()).collect();
+    let clip = clip.from_file(&link_address(source, output), sheets);
     let mut pasted = json!({ "op": "paste_drawing", "at": to, "clip": clip });
     for field in ["dx", "dy"] {
         if op[field].is_number() {

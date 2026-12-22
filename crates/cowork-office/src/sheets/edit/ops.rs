@@ -608,7 +608,7 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "add_picture",
         r#"{"op":"add_picture","sheet":"Budget","path":"logo.png","at":"H2","width":120,"alt_text":"Company logo"}"#,
-        r#"PNG, JPEG, GIF, BMP, TIFF, EMF, or WMF. Sizes are in points; with only one of "width" and "height" the other follows. Optional: "name", "dx", "dy"."#,
+        r#"PNG, JPEG, GIF, BMP, TIFF, WebP, EMF, or WMF. Sizes are in points; with only one of "width" and "height" the other follows. Optional: "name", "dx", "dy"."#,
     ),
     (
         "delete_drawing",

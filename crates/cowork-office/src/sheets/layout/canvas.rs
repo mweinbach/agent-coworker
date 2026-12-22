@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::grid::{Metrics, Options, Painter, Pictures};
-use crate::render::{Op, Page, RasterOptions, RasterPage, Transform, rasterize};
+use super::grid::{Metrics, Options, Painter, Pictures, drawing_rect};
+use crate::render::{Color, Op, Page, RasterOptions, RasterPage, Rect, Transform, rasterize};
 use crate::sheets::looks::{Looks, SheetFacts};
 use crate::sheets::model::{Area, DrawingKind, FileKind, MAX_COLS, MAX_ROWS, Workbook};
 use crate::sheets::package::Package;
@@ -76,28 +76,13 @@ impl SheetCanvas {
             bottom: last_row,
             right: last_col.min(MAX_COLS - 1),
         };
-        let sheet = &self.book.sheets[self.index];
-        let has_pictures = sheet
-            .drawings
-            .iter()
-            .any(|d| matches!(d.kind, DrawingKind::Picture { .. }));
-        let mut package = (self.book.kind == FileKind::Xlsx && has_pictures)
-            .then(|| Package::open(&self.bytes))
-            .transpose()?;
-        let mut painter = Painter {
-            looks: Looks::with_facts(&self.book, self.index, self.facts.clone()),
-            metrics: metrics.clone(),
-            package: package.as_mut(),
-            pictures: &mut self.pictures,
-            notes: &mut self.notes,
-        };
         let options = Options {
-            gridlines: !sheet.hide_gridlines,
+            gridlines: !self.book.sheets[self.index].hide_gridlines,
             comments: true,
             pixel: Some(1.0 / scale),
         };
         let mut ops = Vec::new();
-        painter.draw(area, options, &mut ops);
+        self.paint(|painter| painter.draw(area, options, &mut ops))?;
         let mut page = Page::new(width as f32, height as f32);
         page.ops.push(Op::Group {
             transform: Transform::from_translate(
@@ -113,5 +98,50 @@ impl SheetCanvas {
             max_side: 4096,
         };
         rasterize(&page, options)
+    }
+
+    /// Draws one chart, picture, or shape by itself, no wider or higher than `max_side` pixels.
+    pub fn draw_drawing(
+        &mut self,
+        index: usize,
+        scale: f64,
+        max_side: u32,
+    ) -> Result<RasterPage, String> {
+        let book = self.book.clone();
+        let drawing = book.sheets[self.index].drawings.get(index);
+        let drawing = drawing.ok_or("The drawing is missing.")?;
+        let (_, _, width, height) = drawing_rect(&self.metrics, &drawing.anchor);
+        let (width, height) = (width as f32, height as f32);
+        let rect = Rect::new(0.0, 0.0, width, height);
+        let mut page = Page::new(width, height);
+        page.background = Color {
+            a: 0,
+            ..Color::WHITE
+        };
+        page.ops = self.paint(|painter| painter.drawing(drawing, rect))?;
+        if page.ops.is_empty() {
+            return Err("This drawing cannot be shown as a picture.".into());
+        }
+        let options = RasterOptions {
+            scale: scale as f32,
+            max_side,
+        };
+        rasterize(&page, options)
+    }
+
+    fn paint<T>(&mut self, work: impl FnOnce(&mut Painter) -> T) -> Result<T, String> {
+        let mut drawings = self.book.sheets[self.index].drawings.iter();
+        let has_pictures = drawings.any(|d| matches!(d.kind, DrawingKind::Picture { .. }));
+        let mut package = (self.book.kind == FileKind::Xlsx && has_pictures)
+            .then(|| Package::open(&self.bytes))
+            .transpose()?;
+        let mut painter = Painter {
+            looks: Looks::with_facts(&self.book, self.index, self.facts.clone()),
+            metrics: self.metrics.clone(),
+            package: package.as_mut(),
+            pictures: &mut self.pictures,
+            notes: &mut self.notes,
+        };
+        Ok(work(&mut painter))
     }
 }

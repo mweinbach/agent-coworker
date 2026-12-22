@@ -14,8 +14,8 @@ use crate::render::{Color, Fill, GradientStop, Op, PathBuilder, Rect, Stroke, Tr
 use crate::sheets::looks::{Bar, CellLook, Icon, IconShape, Looks};
 use crate::sheets::measure::text_style;
 use crate::sheets::model::{
-    Area, Cell, CellFill, DrawingKind, Edge, HAlign, LineStyle, MAX_COLS, MAX_ROWS, Rgb, Sheet,
-    VAlign, Value, Workbook,
+    Area, Cell, CellFill, Drawing, DrawingKind, Edge, HAlign, LineStyle, MAX_COLS, MAX_ROWS, Rgb,
+    Sheet, VAlign, Value, Workbook,
 };
 use crate::sheets::{numfmt, package::Package};
 
@@ -871,83 +871,7 @@ impl<'a> Painter<'a, '_> {
             if !is_seen || rect.w <= 0.0 || rect.h <= 0.0 {
                 continue;
             }
-            let name = || {
-                let place = crate::sheets::model::cell_name(
-                    drawing.anchor.from.row,
-                    drawing.anchor.from.col,
-                );
-                format!("{}!{place}", sheet.name)
-            };
-            let mut ops = Vec::new();
-            match &drawing.kind {
-                DrawingKind::Picture { part, crop } => {
-                    match self.pictures.get(self.package.as_deref_mut(), part) {
-                        Some(image) => ops.push(Op::Image {
-                            image,
-                            rect,
-                            crop: crop.map(|[l, t, r, b]| {
-                                Rect::new(l, t, (1.0 - l - r).max(0.01), (1.0 - t - b).max(0.01))
-                            }),
-                            opacity: 1.0,
-                        }),
-                        None => {
-                            self.notes
-                                .insert(format!("The picture at {} cannot be drawn.", name()));
-                        }
-                    }
-                }
-                DrawingKind::Chart(source) => {
-                    for missing in &source.missing {
-                        self.notes
-                            .insert(format!("Not drawn at {}: {missing}.", name()));
-                    }
-                    let live = chart::resolve(source, self.looks.book);
-                    chart::draw(&live, &self.looks.book.theme, rect, &mut ops);
-                }
-                DrawingKind::Shape {
-                    text,
-                    fill,
-                    line,
-                    ellipse,
-                    color,
-                } => {
-                    let mut path = PathBuilder::new();
-                    if let Some(bounds) = tiny_skia::Rect::from_xywh(rect.x, rect.y, rect.w, rect.h)
-                    {
-                        if *ellipse {
-                            path.push_oval(bounds)
-                        } else {
-                            path.push_rect(bounds)
-                        }
-                    }
-                    ops.extend(path.finish().map(|path| Op::Path {
-                        path,
-                        fill: fill.map(|c| Fill::Solid(rgb(c))),
-                        even_odd: false,
-                        stroke: line.map(|c| Stroke::solid(rgb(c), 1.0)),
-                    }));
-                    if !text.trim().is_empty() {
-                        let style = TextStyle {
-                            family: self.looks.book.theme.minor_font.to_string(),
-                            color: color.map_or(Color::BLACK, rgb),
-                            ..TextStyle::default()
-                        };
-                        let options = ParagraphOptions {
-                            width: (rect.w - 14.4).max(1.0),
-                            ..ParagraphOptions::default()
-                        };
-                        let runs = [TextRun::new(text.as_str(), style)];
-                        let layout = layout_paragraph(FontBook::shared(), &runs, &options);
-                        let mut inner = Vec::new();
-                        layout.draw(rect.x + 7.2, rect.y + 3.6, &mut inner);
-                        ops.push(clipped(rect, inner));
-                    }
-                }
-                DrawingKind::Other(what) => {
-                    self.notes
-                        .insert(format!("Not drawn at {}: {what}.", name()));
-                }
-            }
+            let mut ops = self.drawing(drawing, rect);
             let fits = area_covers((width, height), rect);
             if fits {
                 out.append(&mut ops);
@@ -962,6 +886,86 @@ impl<'a> Painter<'a, '_> {
                 });
             }
         }
+    }
+
+    /// One drawing with its frame at `rect`.
+    pub fn drawing(&mut self, drawing: &Drawing, rect: Rect) -> Vec<Op> {
+        let sheet = self.sheet();
+        let name = || {
+            let place =
+                crate::sheets::model::cell_name(drawing.anchor.from.row, drawing.anchor.from.col);
+            format!("{}!{place}", sheet.name)
+        };
+        let mut ops = Vec::new();
+        match &drawing.kind {
+            DrawingKind::Picture { part, crop } => {
+                match self.pictures.get(self.package.as_deref_mut(), part) {
+                    Some(image) => ops.push(Op::Image {
+                        image,
+                        rect,
+                        crop: crop.map(|[l, t, r, b]| {
+                            Rect::new(l, t, (1.0 - l - r).max(0.01), (1.0 - t - b).max(0.01))
+                        }),
+                        opacity: 1.0,
+                    }),
+                    None => {
+                        self.notes
+                            .insert(format!("The picture at {} cannot be drawn.", name()));
+                    }
+                }
+            }
+            DrawingKind::Chart(source) => {
+                for missing in &source.missing {
+                    self.notes
+                        .insert(format!("Not drawn at {}: {missing}.", name()));
+                }
+                let live = chart::resolve(source, self.looks.book);
+                chart::draw(&live, &self.looks.book.theme, rect, &mut ops);
+            }
+            DrawingKind::Shape {
+                text,
+                fill,
+                line,
+                ellipse,
+                color,
+            } => {
+                let mut path = PathBuilder::new();
+                if let Some(bounds) = tiny_skia::Rect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
+                    if *ellipse {
+                        path.push_oval(bounds)
+                    } else {
+                        path.push_rect(bounds)
+                    }
+                }
+                ops.extend(path.finish().map(|path| Op::Path {
+                    path,
+                    fill: fill.map(|c| Fill::Solid(rgb(c))),
+                    even_odd: false,
+                    stroke: line.map(|c| Stroke::solid(rgb(c), 1.0)),
+                }));
+                if !text.trim().is_empty() {
+                    let style = TextStyle {
+                        family: self.looks.book.theme.minor_font.to_string(),
+                        color: color.map_or(Color::BLACK, rgb),
+                        ..TextStyle::default()
+                    };
+                    let options = ParagraphOptions {
+                        width: (rect.w - 14.4).max(1.0),
+                        ..ParagraphOptions::default()
+                    };
+                    let runs = [TextRun::new(text.as_str(), style)];
+                    let layout = layout_paragraph(FontBook::shared(), &runs, &options);
+                    let mut inner = Vec::new();
+                    layout.draw(rect.x + 7.2, rect.y + 3.6, &mut inner);
+                    ops.push(clipped(rect, inner));
+                }
+            }
+            DrawingKind::Other(what) => {
+                self.notes
+                    .insert(format!("Not drawn at {}: {what}.", name()));
+            }
+        }
+        ops
     }
 }
 

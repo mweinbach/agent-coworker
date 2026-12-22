@@ -12,6 +12,7 @@ use super::drawings::{self, Place};
 use super::objects::{CHART_SPACE, DRAWING_MAIN, EMU_PER_POINT};
 use super::{Editor, element};
 use crate::render::image::{ImageData, picture_type};
+use crate::render::{RasterPage, encode_png};
 use crate::sheets::formula::token::{Tok, tokenize};
 use crate::sheets::layout::{Metrics, drawing_rect};
 use crate::sheets::model::{Area, Workbook};
@@ -291,11 +292,12 @@ impl DrawingClip {
     }
 
     /// Says where the drawing comes from, for a workbook in another file. Its formulas lead back
-    /// there. `address` is a file name, or a full address that starts with file:///.
-    pub fn from_file(mut self, address: &str, book: &Workbook) -> Self {
+    /// there. `address` is a file name, or a full address that starts with file:///, and `sheets`
+    /// has the names of all its sheets.
+    pub fn from_file(mut self, address: &str, sheets: Vec<String>) -> Self {
         self.source = Some(Source {
             address: address.to_owned(),
-            sheets: book.sheets.iter().map(|s| s.name.clone()).collect(),
+            sheets,
         });
         self
     }
@@ -566,9 +568,18 @@ impl Editor<'_> {
         }
         let image =
             ImageData::decode(&bytes).map_err(|e| format!("The picture cannot be used: {e}"))?;
-        let (extension, content_type) = picture_type(&bytes).ok_or(
-            "Excel cannot show this kind of picture. Use PNG, JPEG, GIF, BMP, TIFF, EMF, or WMF.",
-        )?;
+        let (bytes, (extension, content_type)) = match picture_type(&bytes) {
+            Some(kind) => (bytes, kind),
+            // Excel cannot show this one, such as WebP, so it gets the same picture as PNG.
+            None => {
+                let page = RasterPage {
+                    width: image.width,
+                    height: image.height,
+                    rgba: image.rgba,
+                };
+                (encode_png(&page)?, ("png", "image/png"))
+            }
+        };
         let (width, height) = drawings::picture_size(
             (f64::from(image.width), f64::from(image.height)),
             (*width, *height),

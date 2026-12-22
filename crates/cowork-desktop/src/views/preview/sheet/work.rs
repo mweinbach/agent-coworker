@@ -16,6 +16,7 @@ use crate::state::AppState;
 
 /// Larger files are not sent to the server. It takes them from a folder instead.
 const MAX_SENT_BYTES: usize = 1024 * 1024;
+const MAX_PICTURE_BYTES: u64 = 50 * 1024 * 1024;
 
 pub(super) enum Make {
     Edit(Vec<Value>),
@@ -43,6 +44,8 @@ pub(super) struct Changed {
     pub canvas: SheetCanvas,
     pub before: Stored,
     pub raw: Option<raw::Lines>,
+    /// The changes with the contents of the files that they name.
+    pub ops: Vec<Value>,
     /// The operation that puts the whole file in place, when that is how it is saved.
     pub whole: Option<Value>,
 }
@@ -52,29 +55,64 @@ pub(super) type Outcome = Result<Changed, String>;
 impl Work {
     pub fn run(self) -> Outcome {
         let before = Stored::new(self.file.bytes(), &self.near);
-        let is_restored = matches!(self.make, Make::Restore(_));
-        let file = match self.make {
-            Make::Edit(ops) => self.file.edit(&parse_ops(&Value::Array(ops))?)?.file,
-            Make::Restore(stored) => OpenFile::read(stored.bytes(), &self.name)?,
+        let (file, ops) = match self.make {
+            Make::Edit(mut ops) => {
+                load_pictures(&mut ops)?;
+                let list = Value::Array(ops);
+                let file = self.file.edit(&parse_ops(&list)?)?.file;
+                let Value::Array(ops) = list else {
+                    return Err("The change could not be made.".into());
+                };
+                (file, Some(ops))
+            }
+            Make::Restore(stored) => (OpenFile::read(stored.bytes(), &self.name)?, None),
         };
         let bytes = file.bytes();
-        let whole = if bytes.len() > MAX_SENT_BYTES {
+        let whole = if bytes.len() > MAX_SENT_BYTES || ops.as_ref().is_some_and(|o| is_large(o)) {
             let path = stage(&self.home, bytes)
                 .map_err(|e| format!("The change could not be saved. {e}"))?;
             Some(json!({"type": "replace", "path": path, "size": bytes.len()}))
         } else {
-            is_restored
+            ops.is_none()
                 .then(|| json!({"type": "restore", "content": data_encoding::BASE64.encode(bytes)}))
         };
         let index = file.book().sheet_index(&self.show).unwrap_or(self.shown);
         Ok(Changed {
             canvas: canvas_of(&file, index),
             before,
+            ops: ops.unwrap_or_default(),
             raw: self.is_raw.then(|| raw::Lines::of(bytes)),
             whole,
             file,
         })
     }
+}
+
+/// Puts the pictures into the operations that name their files.
+fn load_pictures(ops: &mut [Value]) -> Result<(), String> {
+    for op in ops.iter_mut().filter(|op| op["op"] == "add_picture") {
+        let Some(path) = op["path"].as_str().map(PathBuf::from) else {
+            continue;
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+        if size > MAX_PICTURE_BYTES {
+            return Err(format!(
+                "{name} is over 50 MB, which is too large to paste."
+            ));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("{name} could not be read. {e}"))?;
+        op["data"] = json!(data_encoding::BASE64.encode(&bytes));
+        // The file is nobody else's business.
+        op.as_object_mut().map(|op| op.remove("path"));
+    }
+    Ok(())
+}
+
+/// Whether operations are too large to send.
+fn is_large(ops: &[Value]) -> bool {
+    let size = |op: &Value| serde_json::to_string(op).map_or(0, |text| text.len());
+    ops.iter().map(size).sum::<usize>() > MAX_SENT_BYTES
 }
 
 /// Whether an operation replaces the whole file, so that nothing before it counts.

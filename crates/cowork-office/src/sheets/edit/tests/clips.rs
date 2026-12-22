@@ -10,6 +10,10 @@ use crate::sheets::layout::{Metrics, drawing_rect};
 const STYLE: &str = "application/vnd.ms-office.chartstyle+xml";
 const SHAPES: &str = r#"<xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>8</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>12</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:grpSp macro="[0]!Run"><xdr:nvGrpSpPr><xdr:cNvPr id="7" name="Flow"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr/><xdr:sp macro="" textlink="Budget!$A$1"><xdr:nvSpPr><xdr:cNvPr id="8" name="A"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr/></xdr:sp><xdr:cxnSp macro=""><xdr:nvCxnSpPr><xdr:cNvPr id="9" name="Line"/><xdr:cNvCxnSpPr><a:stCxn id="8" idx="1"/></xdr:cNvCxnSpPr></xdr:nvCxnSpPr><xdr:spPr/></xdr:cxnSp></xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor>"#;
 
+fn sheet_names(book: &Workbook) -> Vec<String> {
+    book.sheets.iter().map(|s| s.name.clone()).collect()
+}
+
 pub(super) fn picture(red: u8) -> Vec<u8> {
     let page = RasterPage {
         width: 8,
@@ -238,7 +242,8 @@ fn a_chart_from_another_workbook_keeps_its_values_and_leads_back() {
     )
     .bytes;
     let book = read(&source);
-    let taken = clip(&source, "Chart 1").from_file("file:///Users/Shared/My%20costs.xlsx", &book);
+    let taken = clip(&source, "Chart 1")
+        .from_file("file:///Users/Shared/My%20costs.xlsx", sheet_names(&book));
     assert!(taken.has_formulas());
     let target = edit(
         &new_book(&["Report"]),
@@ -273,7 +278,8 @@ fn a_chart_from_another_workbook_keeps_its_values_and_leads_back() {
     assert!(text(&new.bytes, "xl/workbook.xml").contains("<externalReference "));
 
     // The second one uses the same link, and changes elsewhere leave the values alone.
-    let shapes = clip(&source, "Flow").from_file("file:///Users/Shared/My%20costs.xlsx", &book);
+    let shapes =
+        clip(&source, "Flow").from_file("file:///Users/Shared/My%20costs.xlsx", sheet_names(&book));
     let again = paste(
         &paste(&new.bytes, "Report!B30", &taken).bytes,
         "Report!H3",
@@ -337,8 +343,10 @@ fn objects_that_need_more_than_their_entry_are_refused() {
 fn broken_clips_are_refused_or_leave_a_sound_file() {
     let bytes = full();
     let target = new_book(&["S"]);
-    let whole =
-        serde_json::to_string(&clip(&bytes, "Chart 1").from_file("b.xlsx", &read(&bytes))).unwrap();
+    let whole = serde_json::to_string(
+        &clip(&bytes, "Chart 1").from_file("b.xlsx", sheet_names(&read(&bytes))),
+    )
+    .unwrap();
     for (from, to) in [
         ("xl/charts/style1.xml", "xl/worksheets/sheet1.xml"),
         ("xl/charts/style1.xml", "xl/charts/../../evil.xml"),

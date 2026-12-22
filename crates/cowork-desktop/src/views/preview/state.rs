@@ -181,6 +181,8 @@ pub struct PreviewUiState {
     pub(crate) word: Vec<super::office::word::Word>,
     /// Shapes or slides to paste, also into another deck.
     pub(super) copied_slides: Option<super::office::CopiedSlides>,
+    /// The chart or picture that was copied last in a spreadsheet.
+    pub(super) copied_drawing: Option<super::sheet::CopiedDrawing>,
     /// What was last copied from a Word document, with everything in it, for this or another one.
     pub(crate) word_clip: Option<cowork_office::docs::session::Clip>,
     pub(crate) pdf: super::pdf::PdfViewerState,
@@ -201,6 +203,7 @@ impl Default for PreviewUiState {
             office: None,
             word: Vec::new(),
             copied_slides: None,
+            copied_drawing: None,
             word_clip: None,
             pdf: super::pdf::PdfViewerState::default(),
             retired_field: rune::TextEdit::default(),

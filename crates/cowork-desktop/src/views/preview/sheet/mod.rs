@@ -6,6 +6,7 @@
 
 mod bars;
 mod clipboard;
+mod clips;
 mod drawings;
 mod fill;
 mod find;
@@ -45,6 +46,7 @@ use history::{Step, Stored, add_step};
 use select::Cell;
 use work::{Changed, Make, Outcome, Work, give_up, is_whole};
 
+pub(crate) use clips::Copied as CopiedDrawing;
 pub(crate) use menus::push_menus;
 pub(crate) use sample::{pose_sample, sample_book};
 
@@ -230,8 +232,10 @@ struct Change {
     typed: Option<Typed>,
     /// Whether the cells that were copied stay the same.
     keeps_copy: bool,
-    /// Whether this adds a chart, which is chosen then.
+    /// Whether this adds a chart or picture, which is chosen then.
     picks_new: bool,
+    /// What to tell the person when it is done.
+    note: Option<String>,
 }
 
 impl Change {
@@ -244,11 +248,22 @@ impl Change {
             typed: None,
             keeps_copy: false,
             picks_new: false,
+            note: None,
         }
     }
 
     fn edit(ops: Vec<Value>) -> Self {
         Self::of(What::Edit(ops))
+    }
+
+    /// Whether it brings pictures or whole charts along, which take a while to read.
+    fn has_files(&self) -> bool {
+        let What::Edit(ops) = &self.what else {
+            return false;
+        };
+        let fields = ["path", "data", "clip"];
+        ops.iter()
+            .any(|op| fields.iter().any(|f| op.get(f).is_some()))
     }
 
     fn choosing(self, area: Area) -> Self {
@@ -470,6 +485,11 @@ impl SheetView {
     /// The name of an area on the current sheet, as formulas and operations write it.
     fn named(&self, area: Area) -> String {
         full_name(&self.sheet().name, area)
+    }
+
+    /// The same for a cell that is known by its address.
+    fn full(&self, cell: &str) -> String {
+        self.named(Area::parse(cell).unwrap_or_default())
     }
 
     fn style(&self) -> &Style {
@@ -752,7 +772,8 @@ fn change(s: &mut AppState, mut change: Change) -> bool {
         is_raw: v.raw.is_some(),
         home,
     };
-    let Some(wake) = v.wake.clone().filter(|_| !v.is_small()) else {
+    let is_quick = v.is_small() && !change.has_files();
+    let Some(wake) = v.wake.clone().filter(|_| !is_quick) else {
         return finish(s, change, work.run());
     };
     let result = work::spawn(wake, move || work.run());
@@ -791,11 +812,11 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
     };
     let mut choose = change.choose;
     match change.what {
-        What::Edit(ops) => {
+        What::Edit(_) => {
             add_step(&mut v.undo, before);
             v.redo.clear();
             if changed.whole.is_none() {
-                let ops = ops.into_iter();
+                let ops = std::mem::take(&mut changed.ops).into_iter();
                 v.unsent
                     .extend(ops.map(|op| json!({"type": "edit", "operation": op})));
             }
@@ -840,6 +861,9 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
         let last = v.sheet().drawings.len().saturating_sub(1);
         v.pick(last);
         v.reveal_drawing(last);
+    }
+    if v.error.is_none() {
+        v.error = change.note;
     }
     v.look_for_matches();
     send(s);
@@ -1094,7 +1118,13 @@ fn copy(s: &mut AppState, is_cut: bool, tx: &mut Tx) {
 /// Puts copied cells, or the content of another program, where the chosen cells are. A plain paste
 /// leaves out looks and formulas.
 fn paste(s: &mut AppState, content: &ClipboardContent, is_plain: bool) {
-    let Some(v) = view_mut(s) else { return };
+    if !is_plain && clips::paste_pictures(s, content) {
+        return;
+    }
+    // A chosen drawing hides which cells are chosen.
+    let Some(v) = view_mut(s).filter(|v| v.picked.is_none()) else {
+        return;
+    };
     let text = content.text();
     let area = v.area();
     let own = v.copied.take_if(|c| {
@@ -1129,10 +1159,11 @@ fn paste(s: &mut AppState, content: &ClipboardContent, is_plain: bool) {
             });
         let mut ops = vec![v.set(to, values)];
         ops.extend(formatted.iter().flat_map(|cells| cells.looks(v, to)));
-        let is_made = change(s, Change::edit(ops).choosing(to));
-        if let Some(v) = view_mut(s).filter(|_| is_made && is_lost) {
-            v.error = Some("Values that belong under merged cells were not pasted.".into());
-        }
+        let paste = Change {
+            note: is_lost.then(|| "Values that belong under merged cells were not pasted.".into()),
+            ..Change::edit(ops).choosing(to)
+        };
+        change(s, paste);
         return;
     };
     let from = copied.area;

@@ -7,8 +7,8 @@ use rune_kit::Kit;
 use serde_json::{Value as Json, json};
 
 use super::{
-    Change, INPUT, Menu, SheetView, ask, bars, change, clear_contents, copy, drawings, format,
-    icons, paste, rgb, view, view_mut,
+    Change, INPUT, Menu, SheetView, ask, bars, change, clear_contents, clips, copy, drawings,
+    format, icons, rgb, view, view_mut,
 };
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
@@ -103,6 +103,10 @@ fn item(label: impl Into<String>, act: impl Fn(&mut AppState, &mut Tx) + 'static
         tx.focus(INPUT, false);
         act(s, tx);
     })
+}
+
+fn shortcut(row: MenuRow, keys: &str) -> MenuRow {
+    row.trailing(Trailing::Shortcut(keys.into()))
 }
 
 fn look(label: &str, look: Json) -> MenuRow {
@@ -245,7 +249,6 @@ fn sort(s: &mut AppState, descending: bool) {
 }
 
 fn cell_rows(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
-    let shortcut = |row: MenuRow, keys: &str| row.trailing(Trailing::Shortcut(keys.into()));
     let copy_row = |label: &str, keys: &str, is_cut: bool| {
         let row = item(label, move |s, tx| copy(s, is_cut, tx));
         shortcut(row, keys).build(k, t)
@@ -260,11 +263,7 @@ fn cell_rows(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         rows.extend([base::menu_separator(t), ask_row]);
         return rows;
     }
-    let paste_row = item("Paste", |_, tx| {
-        tx.read_clipboard(|s: &mut AppState, content, _| {
-            paste(s, content, false);
-        });
-    });
+    let paste_row = item("Paste", |_, tx| clips::paste(tx));
     rows.push(shortcut(paste_row, "cmd+v").build(k, t));
     let values_row = item("Paste values", |_, tx| super::keys::paste_values(tx));
     rows.push(shortcut(values_row, "cmd+shift+v").build(k, t));
@@ -430,12 +429,28 @@ pub(crate) fn push_menus(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec
         }
         Menu::Drawing { x, y } => {
             let mut rows = Vec::new();
-            if drawings::has_picked_chart(v) {
+            if drawings::has_picked_chart(v) && v.can_edit {
                 rows = kind_rows(v, k, t);
                 rows.push(base::menu_separator(t));
             }
-            let delete = item("Delete", |s, _| drawings::delete(s)).danger(true);
-            rows.push(delete.build(k, t));
+            let copy = item("Copy", |s, tx| clips::copy(s, false, tx));
+            let copy = shortcut(copy, "cmd+c").build(k, t);
+            if v.can_edit {
+                let cut = item("Cut", |s, tx| clips::copy(s, true, tx));
+                let paste = item("Paste", |_, tx| clips::paste(tx));
+                let duplicate = item("Duplicate", |s, _| clips::duplicate(s));
+                let delete = item("Delete", |s, _| drawings::delete(s)).danger(true);
+                rows.extend([
+                    shortcut(cut, "cmd+x").build(k, t),
+                    copy,
+                    shortcut(paste, "cmd+v").build(k, t),
+                    shortcut(duplicate, "cmd+d").build(k, t),
+                    base::menu_separator(t),
+                    delete.build(k, t),
+                ]);
+            } else {
+                rows.push(copy);
+            }
             base::push_context_menu_at(
                 "sheet-drawing-menu",
                 *x,

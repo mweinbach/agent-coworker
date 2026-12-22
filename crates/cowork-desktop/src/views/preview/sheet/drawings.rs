@@ -9,7 +9,9 @@ use rune_kit::{ControlSize, Kit, TextInput};
 use serde_json::{Value, json};
 
 use super::grid::{Geometry, Pane};
-use super::{Change, Drag, INPUT, Menu, SheetView, change, commit, icons, rgb, view, view_mut};
+use super::{
+    Change, Drag, INPUT, Menu, SheetView, change, clips, commit, icons, rgb, view, view_mut,
+};
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{self, FilledInput, ToolbarButton, icons as base_icons};
@@ -159,12 +161,16 @@ fn title_of(drawing: &Drawing) -> String {
     }
 }
 
+fn round(points: f64) -> f64 {
+    (points * 100.0).round() / 100.0
+}
+
 fn field(content: &str) -> TextEdit {
     TextEdit::new(content.to_owned())
 }
 
 impl SheetView {
-    fn frame(&self, index: usize) -> Option<Frame> {
+    pub(super) fn frame(&self, index: usize) -> Option<Frame> {
         let drawing = self.sheet().drawings.get(index)?;
         Some(drawing_rect(self.canvas.metrics(), &drawing.anchor))
     }
@@ -258,7 +264,7 @@ impl SheetView {
     }
 
     /// The start of an operation on a drawing, which says which one it is about.
-    fn drawing_op(&self, op: &str, index: usize) -> Option<Value> {
+    pub(super) fn drawing_op(&self, op: &str, index: usize) -> Option<Value> {
         let drawings = &self.sheet().drawings;
         let name = &drawings.get(index)?.name;
         let mut op = json!({"op": op, "sheet": self.sheet().name, "name": name});
@@ -269,17 +275,23 @@ impl SheetView {
         Some(op)
     }
 
+    /// A point of the sheet as a cell and how far it is from its corner, as operations name it.
+    pub(super) fn spot_at(&self, x: f64, y: f64) -> (String, f64, f64) {
+        let metrics = self.canvas.metrics();
+        let row = metrics.row_at(y).min(MAX_ROWS - 1);
+        let col = metrics.col_at(x).min(MAX_COLS - 1);
+        let at = Area::cell(row, col).to_string();
+        (at, round(x - metrics.x(col)), round(y - metrics.y(row)))
+    }
+
     fn place_op(&self, index: usize, new: Frame) -> Option<Value> {
         let old = self.frame(index)?;
-        let metrics = self.canvas.metrics();
         let mut op = self.drawing_op("place_drawing", index)?;
-        let round = |v: f64| (v * 100.0).round() / 100.0;
         if (new.0, new.1) != (old.0, old.1) {
-            let row = metrics.row_at(new.1).min(MAX_ROWS - 1);
-            let col = metrics.col_at(new.0).min(MAX_COLS - 1);
-            op["at"] = json!(Area::cell(row, col).to_string());
-            op["dx"] = json!(round(new.0 - metrics.x(col)));
-            op["dy"] = json!(round(new.1 - metrics.y(row)));
+            let (at, dx, dy) = self.spot_at(new.0, new.1);
+            op["at"] = json!(at);
+            op["dx"] = json!(dx);
+            op["dy"] = json!(dy);
         }
         if (new.2, new.3) != (old.2, old.3) {
             op["width"] = json!(round(new.2.max(5.0)));
@@ -324,9 +336,6 @@ impl SheetView {
         number: usize,
         t: &ThemeTokens,
     ) -> Vec<El> {
-        if !self.can_edit {
-            return Vec::new();
-        }
         let mut parts = Vec::new();
         for (index, drawing) in self.sheet().drawings.iter().enumerate() {
             let Some([x, y, w, h]) = self
@@ -343,7 +352,11 @@ impl SheetView {
                     .checked(is_picked)
                     .absolute(x, y)
                     .size(w, h)
-                    .cursor(WHOLE.cursor())
+                    .cursor(if self.can_edit {
+                        WHOLE.cursor()
+                    } else {
+                        Cursor::Default
+                    })
                     .focusable(true)
                     .on_key_preview(move |s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
                         let is_press = ev.key == Key::Enter || ev.key == Key::Text(" ".into());
@@ -385,7 +398,7 @@ impl SheetView {
                 .outline(1.5, 0.0, t.accent)
                 .inert(),
         );
-        for grip in Grip::all() {
+        for grip in Grip::all().filter(|_| self.can_edit) {
             let at = |side: i8, start: f32, size: f32| {
                 start + size * f32::from(side + 1) / 2.0 - GRIP / 2.0
             };
@@ -406,7 +419,7 @@ impl SheetView {
 
     /// The settings of the chosen drawing, next to it.
     pub(super) fn drawing_card(&self, g: &Geometry, k: &Kit, t: &ThemeTokens) -> Option<El> {
-        if self.drag.is_some() {
+        if self.drag.is_some() || !self.can_edit {
             return None;
         }
         let picked = self.picked.as_ref()?;
@@ -562,7 +575,7 @@ fn drag(s: &mut AppState, index: usize, grip: Grip, d: &mut rune::Drag, tx: &mut
     match d.phase {
         Phase::Down => {
             if press(s, index, tx)
-                && let Some(v) = view_mut(s)
+                && let Some(v) = view_mut(s).filter(|v| v.can_edit)
                 && let Some(from) = v.frame(index)
             {
                 v.drag = Some(Drag::Drawing { from, now: from });
@@ -691,27 +704,30 @@ pub(super) fn insert(s: &mut AppState, kind: &str) {
 /// Handles a key while a drawing is chosen. None leaves it to the cells. What would change them does
 /// nothing, because the drawing hides which ones they are.
 pub(super) fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
-    let v = view_mut(s).filter(|v| v.is_ready() && v.can_edit)?;
+    let v = view_mut(s).filter(|v| v.is_ready())?;
     let index = v.picked.as_ref()?.index;
+    let can_edit = v.can_edit;
     let is_command = ev.mods.cmd || ev.mods.ctrl;
     if is_command {
-        if ev.is_command('c') || ev.is_command('x') {
-            v.error = Some("Charts and pictures cannot be copied here yet.".into());
-            return Some(true);
+        match ev.key {
+            // The field gets it and hands it on.
+            _ if ev.is_command('v') && !ev.mods.shift => return Some(false),
+            _ if ev.is_command('c') => clips::copy(s, false, tx),
+            _ if ev.is_command('x') && can_edit => clips::copy(s, true, tx),
+            _ if ev.is_command('d') && can_edit => clips::duplicate(s),
+            _ => {
+                let changes_cells = ev.key == Key::Enter
+                    || ['v', 'x', 'd', 'r', 'b', 'i', 'u']
+                        .iter()
+                        .any(|c| ev.is_command(*c));
+                return changes_cells.then_some(true);
+            }
         }
-        let changes_cells = ev.key == Key::Enter
-            || ['v', 'd', 'r', 'b', 'i', 'u']
-                .iter()
-                .any(|c| ev.is_command(*c));
-        return changes_cells.then_some(true);
+        return Some(true);
     }
     let by = match ev.key {
         Key::Escape => {
             v.unpick();
-            return Some(true);
-        }
-        Key::Backspace | Key::Delete => {
-            delete(s);
             return Some(true);
         }
         Key::Tab => {
@@ -720,6 +736,15 @@ pub(super) fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<boo
             let next = (index + step) % count.max(1);
             v.pick(next);
             v.reveal_drawing(next);
+            return Some(true);
+        }
+        Key::PageUp | Key::PageDown | Key::Home => {
+            v.unpick();
+            return None;
+        }
+        _ if !can_edit => return Some(true),
+        Key::Backspace | Key::Delete => {
+            delete(s);
             return Some(true);
         }
         Key::Left => (-STEP, 0.0),
@@ -731,10 +756,6 @@ pub(super) fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<boo
                 tx.focus(TITLE, false);
             }
             return Some(true);
-        }
-        Key::PageUp | Key::PageDown | Key::Home => {
-            v.unpick();
-            return None;
         }
         _ => return Some(matches!(ev.key, Key::Text(_))),
     };

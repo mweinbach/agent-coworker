@@ -49,7 +49,7 @@ Use **Settings → Desktop → Optional features** in development and packaged b
 
 Open a .docx or .pptx and choose **Edit** in the preview header. Use **Save** or Cmd/Ctrl+S to write changes, **Save As** to create a separate file, and **Done** to return to the preview. To edit a .csv or .xlsx, select a cell and type.
 
-Use **Settings → Chats** to preview and import local conversation history. **Settings → Backups** manages workspace checkpoints. **Tool Access** handles plugin and skill installation, updates, and imports. **Profile & Memory** holds advanced memory and skill improvement controls, including backups of changed skills. The [document preview guide](../../docs/harness/office-conversion.md) covers file formats and rendering limits.
+Use **Settings → Chats** to preview and import local conversation history. **Settings → Backups** manages workspace checkpoints. **Tool Access** handles plugin and skill installation, updates, and imports. **Profile & Memory** holds advanced memory and skill improvement controls, including backups of changed skills. The [document preview guide](../../docs/harness/office-files.md) covers file formats and rendering limits.
 
 ## Headless Scenes & Tooling
 

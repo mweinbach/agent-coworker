@@ -5,7 +5,7 @@
 //! - a huge single line is streamed through a bounded window;
 //! - invalid UTF-8 decodes lossily, NULs after the leading sniff window are text, and
 //!   `columnOffset` applies to the first returned line only;
-//! - PDF/audio/video are refused and images are gated on model image support;
+//! - audio/video are refused and images are gated on model image support;
 //! - write/edit size caps.
 
 use std::fs;
@@ -263,11 +263,10 @@ async fn more_lines_footer_and_empty_file() {
 }
 
 #[tokio::test]
-async fn pdf_audio_and_video_are_refused_with_the_ts_message() {
+async fn audio_and_video_are_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let (ws, ctx) = ctx_for(tmp.path());
     for (name, mime) in [
-        ("doc.pdf", "application/pdf"),
         ("clip.mp3", "audio/mpeg"),
         ("song.flac", "audio/flac"),
         ("movie.mkv", "video/x-matroska"),
@@ -277,7 +276,7 @@ async fn pdf_audio_and_video_are_refused_with_the_ts_message() {
         assert_eq!(
             out,
             format!(
-                "Cannot read {name} as text ({mime}). This file is binary media (image, audio, video, or PDF). The read tool does not return audio, video, or PDF bytes because large tool results can exceed provider response limits. If the file was attached to the turn, use the already-attached media content; otherwise use a dedicated transcription or extraction workflow and write large output to a workspace file."
+                "Cannot read {name} as text ({mime}). This file is binary media (image, audio, or video). The read tool does not return audio or video bytes because large tool results can exceed provider response limits. If the file was attached to the turn, use the already-attached media content; otherwise use a dedicated transcription or extraction workflow and write large output to a workspace file."
             )
         );
     }

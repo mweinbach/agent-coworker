@@ -18,6 +18,7 @@ use cowork_mcp::plugin_overrides::{
     plugin_skill_override_key, read_plugin_overrides,
 };
 use cowork_storage::safe_open::{open_no_follow, restore_blocking_mode};
+use cowork_tools::replaced_skills::{global_skill_replacement, plugin_skill_replacement};
 use cowork_tools::{
     DiscoveredSkill, SkillScope, discover_skills_for_config, parse_and_validate_skill_md,
     read_confined_text_file, read_skill_md_confined, resolve_scoped_skill_dir,
@@ -526,9 +527,25 @@ impl ExtensionManager {
             }
         }
 
+        // Entries that a built-in skill replaces, with its name
+        let mut replaced: BTreeMap<usize, &'static str> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.scope != SkillScope::Bundled.as_str())
+            .filter_map(|(i, e)| {
+                let dir = Path::new(&e.root_dir);
+                Some((i, global_skill_replacement(cfg, dir, &e.name)?))
+            })
+            .collect();
+
         // User plugins then workspace plugins
-        self.scan_plugin_skill_installations(cfg, PluginScope::User, &mut entries);
-        self.scan_plugin_skill_installations(cfg, PluginScope::Workspace, &mut entries);
+        self.scan_plugin_skill_installations(cfg, PluginScope::User, &mut entries, &mut replaced);
+        self.scan_plugin_skill_installations(
+            cfg,
+            PluginScope::Workspace,
+            &mut entries,
+            &mut replaced,
+        );
 
         // Workspace standalone layers
         for (active_dir, disabled_dir) in [
@@ -566,7 +583,7 @@ impl ExtensionManager {
         // Last enabled valid entry per skill name wins!
         let mut winner_by_name: BTreeMap<String, usize> = BTreeMap::new();
         for (idx, item) in entries.iter().enumerate() {
-            if item.enabled && item.state != "invalid" {
+            if item.enabled && item.state != "invalid" && !replaced.contains_key(&idx) {
                 winner_by_name.insert(item.name.clone(), idx);
             }
         }
@@ -592,6 +609,13 @@ impl ExtensionManager {
             if !item.enabled {
                 item.state = "disabled".to_owned();
                 item.effective = false;
+                continue;
+            }
+            if let Some(built_in) = replaced.get(&idx) {
+                item.state = "shadowed".to_owned();
+                item.effective = false;
+                item.shadowed_by_installation_id = Some(format!("built-in:{built_in}"));
+                item.shadowed_by_scope = Some(SkillScope::Bundled.as_str().to_owned());
                 continue;
             }
             if winner_by_name.get(&item.name).copied() == Some(idx) {
@@ -863,6 +887,7 @@ impl ExtensionManager {
         cfg: &AgentConfig,
         plugin_scope: PluginScope,
         out: &mut Vec<SkillInstallationEntry>,
+        replaced: &mut BTreeMap<usize, &'static str>,
     ) {
         let (plugins, _) = discover_installed_plugin_roots(cfg);
         let overrides = read_plugin_overrides(cfg, plugin_scope);
@@ -899,6 +924,11 @@ impl ExtensionManager {
                         .or_else(|| overrides.skills.get(&qualified_name))
                         .map(|o| o.enabled)
                         .unwrap_or(true);
+                if let Some(built_in) =
+                    plugin_skill_replacement(cfg, &plugin, &overrides, &parsed.name)
+                {
+                    replaced.insert(out.len(), built_in);
+                }
                 let skill_md_str = skill_md.to_string_lossy().into_owned();
                 out.push(SkillInstallationEntry {
                     installation_id: format!(

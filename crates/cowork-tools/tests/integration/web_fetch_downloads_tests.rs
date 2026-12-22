@@ -154,6 +154,7 @@ async fn web_fetch_saves_binary_downloads_exactly_and_enforces_permissions_and_s
     let saved = dirs.ws.join("Downloads/report.pdf");
     assert!(out.starts_with("File downloaded "), "{out}");
     assert!(out.contains(saved.to_str().unwrap()), "{out}");
+    assert!(out.contains("pdf_text"), "{out}");
     assert!(
         !out.contains('\u{FFFD}'),
         "binary body leaked inline: {out}"

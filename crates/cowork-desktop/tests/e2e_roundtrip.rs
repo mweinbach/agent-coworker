@@ -235,7 +235,6 @@ fn set_isolated_env(home_dir: &Path, user_data_dir: &Path, openai_base_url: &str
         std::env::set_var("COWORK_TELEMETRY_DISABLED", "1");
         std::env::set_var("COWORK_DISABLE_RUNTIME", "1");
         std::env::set_var("COWORK_RUNTIME_ALLOW_NETWORK", "0");
-        std::env::set_var("COWORK_SKIP_DEFAULT_SKILLS_BOOTSTRAP", "1");
     }
 }
 

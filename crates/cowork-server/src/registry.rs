@@ -5425,14 +5425,6 @@ impl ServerRuntimeState {
             st.ready || st.error.is_some()
         };
         if already_settled {
-            // A disabled runtime starts ready; the default plugin bootstrap still runs, just
-            // without gating readiness (TS awaited it alongside runtime setup).
-            if crate::default_global_skills::should_bootstrap_default_global_skills(&self.env) {
-                let this = Arc::clone(self);
-                *self.bootstrap_task.lock() = Some(tokio::spawn(async move {
-                    this.ensure_default_global_skills_ready().await;
-                }));
-            }
             self.startup_notify.notify_waiters();
             return;
         }
@@ -5461,17 +5453,14 @@ impl ServerRuntimeState {
                 }
             });
 
-            // Startup becomes ready once both the runtime and the default user plugins settle
-            // (TS `runStartupReadinessWork`); a default plugin failure never blocks readiness.
-            let (outcome, ()) = tokio::join!(
+            let outcome =
                 cowork_env::ensure_leased_cowork_runtime_ready(cowork_env::EnsureRuntimeOptions {
                     homedir: this.homedir.clone(),
                     env: this.env.clone(),
                     trusted_keys,
                     on_progress: Some(on_progress),
-                }),
-                this.ensure_default_global_skills_ready(),
-            );
+                })
+                .await;
 
             match outcome {
                 Ok((prepared, lease)) => {
@@ -5508,33 +5497,6 @@ impl ServerRuntimeState {
         });
 
         *self.bootstrap_task.lock() = Some(handle);
-    }
-
-    /// Installs the default user-scope marketplace plugins on a clean home
-    /// ([`crate::default_global_skills`]); failures are logged and recorded, never propagated.
-    async fn ensure_default_global_skills_ready(&self) {
-        if !crate::default_global_skills::should_bootstrap_default_global_skills(&self.env) {
-            return;
-        }
-        match self.load_workspace_config(&self.working_directory) {
-            Ok(cfg) => {
-                if let Some(outcome) =
-                    crate::default_global_skills::ensure_default_global_skills_ready(
-                        &cfg, &self.env,
-                    )
-                    .await
-                    && !outcome.installed.is_empty()
-                {
-                    tracing::info!(
-                        installed = ?outcome.installed,
-                        "[default-skills] Installed default marketplace plugins"
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "[default-skills] Default skill bootstrap skipped: config failed to load");
-            }
-        }
     }
 
     pub async fn handle_runtime_libreoffice_check(

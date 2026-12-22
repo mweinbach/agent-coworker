@@ -374,6 +374,30 @@ fn a_fast_saved_file_reads_in_the_order_of_its_pieces() {
     has(&after[..second - first], "<w:b/>");
 }
 
+#[test]
+fn left_to_right_is_said_only_over_a_style_from_right_to_left() {
+    let hebrew = StyleSpec {
+        known: 0x0ffe,
+        is_para: true,
+        base: 0,
+        name: "Hebrew",
+        para: b1(0x2441, 1),
+        chars: Vec::new(),
+    };
+    let make = |list: &[StyleSpec<'_>]| {
+        let mut doc = Maker::new();
+        doc.styles = styles(list, [0, 0, 0]);
+        let last = list.len() as u16 - 1;
+        doc.para(BODY, last, &b1(0x2441, 0), &[("Left", &[])]);
+        doc.para(BODY, 0, &b1(0x2441, 1), &[("Right", &[])]);
+        body(&convert(doc))
+    };
+    let plain = make(&[normal()]);
+    assert!(!plain.contains(r#"<w:bidi w:val="0"/>"#), "{plain}");
+    has(&plain, "<w:bidi/>");
+    has(&make(&[normal(), hebrew]), r#"<w:bidi w:val="0"/>"#);
+}
+
 /// macOS made this file. Its container has a mistake that stricter readers refuse.
 #[test]
 fn a_file_from_another_program_opens() {
@@ -387,6 +411,9 @@ fn a_file_from_another_program_opens() {
     );
     has(&xml, r#"<w:vMerge w:val="restart"/>"#);
     has(&xml, r#"w:ascii="Georgia""#);
+    // It says of every paragraph that it is not right to left. Repeating that would make other
+    // programs of Apple show it from right to left.
+    assert!(!xml.contains("<w:bidi"), "{xml}");
     let read = to_markdown(&Docx::open(&docx).unwrap());
     has(&read, "| Merged across |");
 }

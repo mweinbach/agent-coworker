@@ -134,10 +134,17 @@ struct Files {
     parts: Vec<(String, Vec<u8>)>,
     types: String,
     relationships: String,
+    /// Elements that say nothing in this document.
+    idle: Vec<&'static str>,
 }
 
 impl Files {
-    fn part(&mut self, name: &str, content_type: &str, text: String) {
+    fn part(&mut self, name: &str, content_type: &str, mut text: String) {
+        for idle in &self.idle {
+            if text.contains(idle) {
+                text = text.replace(idle, "");
+            }
+        }
         let _ = write!(
             self.types,
             r#"<Override PartName="/{name}" ContentType="{content_type}"/>"#
@@ -200,6 +207,14 @@ impl Parts {
             return Err(TOO_LONG.into());
         }
         let mut files = Files::default();
+        // Left to right is what counts without a word about it. The readers of Apple take these
+        // elements for right to left, whatever their value is, so they are only there when needed.
+        if !self.styles.iter().any(|s| s.para.rtl == Some(true)) {
+            files.idle.push(r#"<w:bidi w:val="0"/>"#);
+        }
+        if !self.styles.iter().any(|s| s.chars.rtl == Some(true)) {
+            files.idle.push(r#"<w:rtl w:val="0"/>"#);
+        }
         files.part(
             "word/document.xml",
             &format!("{WORD}.document.main+xml"),

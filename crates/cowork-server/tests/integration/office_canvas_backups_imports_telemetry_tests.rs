@@ -373,6 +373,55 @@ async fn office_docx_save_validates_the_version_and_notifies_after_the_response(
 }
 
 #[tokio::test]
+async fn a_whole_word_file_is_checked_before_it_replaces_the_original() {
+    let iso = IsolatedServerEnv::new("cowork-office-whole-");
+    let source = iso.workspace.join("Review.docx");
+    fs::write(&source, office_test_docx()).unwrap();
+    let server = start_server(iso.server_options(false)).await.unwrap();
+    let mut ws = connect_ready_ws(server.ws_url()).await;
+    let mut events = Vec::new();
+    let open = ws_call_collecting(
+        &mut ws,
+        "a",
+        OFFICE_OPEN,
+        json!({"path":source, "includeFile":true}),
+        &mut events,
+    )
+    .await;
+    let doc = &open["result"];
+    let base64 = data_encoding::BASE64;
+    assert_eq!(doc["file"], base64.encode(&office_test_docx()), "{open}");
+    assert_eq!(doc["blocks"], json!([]));
+
+    let save = |file: &[u8], changes: Value| {
+        json!({
+            "path":source, "expectedFileVersion":doc["version"],
+            "changes":changes, "file":base64.encode(file)
+        })
+    };
+    let broken = save(b"not a document", json!([]));
+    let broken = ws_call_collecting(&mut ws, "b", OFFICE_SAVE, broken, &mut events).await;
+    assert_eq!(broken["result"]["error"]["kind"], "parse_error", "{broken}");
+    let both = save(&office_test_docx(), json!([{"id":"x","text":"y"}]));
+    let both = ws_call_collecting(&mut ws, "c", OFFICE_SAVE, both, &mut events).await;
+    let kind = &both["result"]["error"]["kind"];
+    assert_eq!(kind, "unsupported_format", "{both}");
+    assert_eq!(fs::read(&source).unwrap(), office_test_docx());
+
+    let edited = build_zip(&[(
+        "word/document.xml",
+        br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Edited</w:t></w:r></w:p></w:body></w:document>"#,
+    )]);
+    let request = save(&edited, json!([]));
+    let saved = ws_call_collecting(&mut ws, "d", OFFICE_SAVE, request.clone(), &mut events).await;
+    assert_eq!(saved["result"]["ok"], true, "{saved}");
+    assert_eq!(fs::read(&source).unwrap(), edited);
+    let stale = ws_call_collecting(&mut ws, "e", OFFICE_SAVE, request, &mut events).await;
+    assert_eq!(stale["result"]["error"]["kind"], "conflict", "{stale}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn office_save_as_is_confined_and_never_clobbers_existing_files() {
     let iso = IsolatedServerEnv::new("cowork-office-copy-");
     let original = office_test_docx();

@@ -1410,7 +1410,7 @@ pub struct WorkspaceFileEntry {
 pub enum PreviewImage {
     Raster(rune::Image),
     Pdf(crate::views::preview::pdf::PdfPreview),
-    Word(crate::views::preview::documents::WordImages),
+    Word(crate::views::preview::office::word::WordPreview),
 }
 
 impl PartialEq for PreviewImage {

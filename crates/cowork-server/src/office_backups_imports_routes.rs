@@ -789,8 +789,8 @@ impl ServerRuntimeState {
                                 .filter(|req| {
                                     !req.changes.is_empty()
                                         || req.slide_order.is_some()
-                                        || req.save_as.is_some()
                                         || req.file.is_some()
+                                        || req.save_as.is_some()
                                 })
                                 .map(|_| (PathBuf::from(&snapshot.path), snapshot.version.clone()));
                             (serde_json::to_value(snapshot), changed)

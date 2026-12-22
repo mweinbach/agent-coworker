@@ -123,10 +123,16 @@ pub fn score_and_paginate_tools_with_options(
 
         let mut score = if exact { 1_000usize } else { 0usize };
         let mut position = 0usize;
+        let mut whole_words = 0;
         for qt in &query_tokens {
+            whole_words += usize::from(name_tokens.contains(qt) || desc_tokens.contains(qt));
             if name_tokens.iter().any(|nt| nt == qt) {
                 score += 20;
-            } else if name_lc.contains(qt) || name_tokens.iter().any(|nt| nt.contains(qt)) {
+            } else if name_lc.contains(qt)
+                || name_tokens.iter().any(|nt| nt.contains(qt))
+                // A name such as doc_read shortens the word.
+                || name_tokens.iter().any(|nt| nt.len() >= 3 && qt.starts_with(nt.as_str()))
+            {
                 score += 10;
             }
             if let Some(at) = desc_tokens.iter().position(|dt| dt == qt) {
@@ -135,6 +141,10 @@ pub fn score_and_paginate_tools_with_options(
             } else if desc_tokens.iter().any(|dt| dt.contains(qt)) {
                 score += 1;
             }
+        }
+        // A tool about all of the request comes before one that shares a single word with it.
+        if query_tokens.len() > 1 && whole_words == query_tokens.len() {
+            score += 8 * whole_words;
         }
         if score > 0 {
             matches.push((exact, score, position, item));

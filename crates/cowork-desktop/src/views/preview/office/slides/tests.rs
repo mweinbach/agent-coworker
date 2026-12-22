@@ -164,7 +164,7 @@ fn slides_drawn_in_the_background_arrive_once() {
     };
     assert!(!is_new(&rt));
     for _ in 0..500 {
-        super::super::poll(&mut rt.state);
+        poll(&mut rt.state);
         if is_new(&rt) {
             break;
         }
@@ -172,8 +172,8 @@ fn slides_drawn_in_the_background_arrive_once() {
     }
     assert!(is_new(&rt));
     std::thread::sleep(std::time::Duration::from_millis(200));
-    super::super::poll(&mut rt.state);
-    assert!(!super::super::poll(&mut rt.state));
+    poll(&mut rt.state);
+    assert!(!poll(&mut rt.state));
 }
 
 #[test]

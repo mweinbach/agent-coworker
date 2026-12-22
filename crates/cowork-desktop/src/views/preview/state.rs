@@ -177,6 +177,8 @@ impl PresentationPreviewData {
 /// Ephemeral UI state owned by `views/preview` and attached once on `AppState`.
 pub struct PreviewUiState {
     pub(crate) office: Option<Box<super::office::OfficeEditor>>,
+    /// Word documents shown read-only.
+    pub(crate) word: Vec<super::office::word::Word>,
     pub(crate) pdf: super::pdf::PdfViewerState,
     // Rune can finish a focus change just after a preview has been replaced.
     pub(super) retired_field: rune::TextEdit,
@@ -193,6 +195,7 @@ impl Default for PreviewUiState {
     fn default() -> Self {
         Self {
             office: None,
+            word: Vec::new(),
             pdf: super::pdf::PdfViewerState::default(),
             retired_field: rune::TextEdit::default(),
             sheet: None,

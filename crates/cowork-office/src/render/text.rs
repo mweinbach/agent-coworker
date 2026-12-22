@@ -30,6 +30,8 @@ pub struct TextStyle {
     pub baseline_shift: f32,
     /// Extra points after every character.
     pub letter_spacing: f32,
+    /// Pair kerning. Word leaves it off unless the file asks for it.
+    pub kerning: bool,
     pub link: Option<String>,
 }
 
@@ -47,6 +49,7 @@ impl Default for TextStyle {
             highlight: None,
             baseline_shift: 0.0,
             letter_spacing: 0.0,
+            kerning: true,
             link: None,
         }
     }
@@ -194,6 +197,16 @@ pub struct PlacedObject {
     pub rect: Rect,
 }
 
+/// A character, or a few that share a glyph, placed on a line. For carets and hit testing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedCluster {
+    /// Byte range in the joined run text.
+    pub range: Range<usize>,
+    pub x: f32,
+    pub width: f32,
+    pub right_to_left: bool,
+}
+
 /// One laid-out line. Positions are relative to the paragraph's top left corner.
 #[derive(Debug, Clone)]
 pub struct Line {
@@ -206,6 +219,8 @@ pub struct Line {
     /// Width without trailing spaces.
     pub width: f32,
     pub objects: Vec<PlacedObject>,
+    /// In reading order.
+    pub clusters: Vec<PlacedCluster>,
     runs: Vec<PlacedRun>,
 }
 
@@ -515,11 +530,13 @@ fn shape_item(
     });
     buffer.guess_segment_properties();
     // Spaced text must not form ligatures, or the space inside them would be lost.
-    let features = if style.letter_spacing == 0.0 {
-        Vec::new()
-    } else {
-        vec![Feature::new(Tag::new(b"liga"), 0, ..)]
-    };
+    let mut features = Vec::new();
+    if style.letter_spacing != 0.0 {
+        features.push(Feature::new(Tag::new(b"liga"), 0, ..));
+    }
+    if !style.kerning {
+        features.push(Feature::new(Tag::new(b"kern"), 0, ..));
+    }
     let shaper = ShaperFont::new(&face.font);
     let shaped = harfrust::shape(
         &shaper,
@@ -808,8 +825,18 @@ fn place_line(
     let mut runs: Vec<PlacedRun> = Vec::new();
     let mut objects = Vec::new();
     let mut open: Option<usize> = None;
+    let mut placed: Vec<PlacedCluster> = clusters
+        .iter()
+        .map(|c| PlacedCluster {
+            range: c.range.clone(),
+            x: 0.0,
+            width: c.advance,
+            right_to_left: c.level.is_rtl(),
+        })
+        .collect();
     for index in order {
         let cluster = &clusters[index];
+        placed[index].x = x;
         let item = &items[cluster.item];
         let style = &layout.styles[item.style];
         match cluster.kind {
@@ -878,6 +905,7 @@ fn place_line(
                         run.glyphs.text.push_str(source);
                     }
                 }
+                placed[index].width += extra;
                 x += extra;
             }
         }
@@ -897,6 +925,7 @@ fn place_line(
         x: left + offset,
         width: width + stretch * spaces as f32,
         objects,
+        clusters: placed,
         runs,
     });
 }

@@ -1,0 +1,711 @@
+//! Comments, tracked changes, and footnotes.
+
+use std::collections::HashMap;
+
+use crate::docs::document::Docx;
+use crate::docs::layout::each_para;
+use crate::docs::styles::StyleKind;
+use crate::docs::xml::{NodeId, Xml, escape};
+
+use super::blocks::paragraphs_in;
+use super::text::mark_run_text;
+use super::{At, Editor, MAIN_NS};
+
+/// A comment and where it is.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Comment {
+    pub id: String,
+    pub author: String,
+    pub date: String,
+    pub text: String,
+    pub resolved: bool,
+    /// The comment this one answers.
+    pub parent: Option<String>,
+    /// The first block it is on, and the text it is about.
+    pub block: Option<String>,
+    pub quote: String,
+}
+
+/// A tracked change.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tracked {
+    pub id: String,
+    /// insertion, deletion, paragraph insertion, paragraph deletion, row insertion, row deletion,
+    /// or formatting.
+    pub kind: &'static str,
+    pub author: String,
+    pub date: String,
+    pub block: Option<String>,
+    pub text: String,
+}
+
+fn last_para(xml: &Xml, comment: NodeId) -> Option<NodeId> {
+    xml.all(comment, "p").last()
+}
+
+/// Every comment in the order of the comments part.
+pub fn comments(docx: &Docx) -> Vec<Comment> {
+    let Some(part) = docx.related("comments") else {
+        return Vec::new();
+    };
+    let xml = docx.xml(&part);
+    // Threads and their state are kept by the id of each comment's last paragraph.
+    let mut threads: HashMap<String, (Option<String>, bool)> = HashMap::new();
+    if let Some(extended) = docx.related("commentsExtended") {
+        let xml = docx.xml(&extended);
+        for item in xml.elements(xml.root()) {
+            let get = |name: &str| xml.attr(item, name).map(|v| v.to_ascii_uppercase());
+            if let Some(id) = get("paraId") {
+                let done = matches!(get("done").as_deref(), Some("1" | "TRUE"));
+                threads.insert(id, (get("paraIdParent"), done));
+            }
+        }
+    }
+    let mut spots: HashMap<String, (String, String)> = HashMap::new();
+    each_para(&docx.body_blocks(), &mut |p| {
+        for (id, start, end) in &p.comments {
+            let quote = p.text.get(*start..*end).unwrap_or_default();
+            spots
+                .entry(id.clone())
+                .and_modify(|s| {
+                    s.1.push(' ');
+                    s.1.push_str(quote);
+                })
+                .or_insert_with(|| (p.id.clone(), quote.to_owned()));
+        }
+    });
+    let mut out: Vec<Comment> = Vec::new();
+    let mut by_para: HashMap<String, String> = HashMap::new();
+    for node in xml.all(xml.root(), "comment") {
+        let attr = |name: &str| xml.attr(node, name).unwrap_or_default().into_owned();
+        let id = attr("id");
+        let blocks = docx.reader(&part).blocks(node, None);
+        let mut lines = Vec::new();
+        each_para(&blocks, &mut |p| {
+            lines.push(
+                p.text
+                    .replace(crate::render::text::OBJECT_CHAR, "")
+                    .trim()
+                    .to_owned(),
+            );
+        });
+        let key = last_para(xml, node)
+            .and_then(|p| xml.attr(p, "paraId"))
+            .map(|v| v.to_ascii_uppercase());
+        let thread = key
+            .as_ref()
+            .and_then(|k| threads.get(k))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(key) = key {
+            by_para.insert(key, id.clone());
+        }
+        let spot = spots.get(&id);
+        out.push(Comment {
+            author: attr("author"),
+            date: attr("date"),
+            text: lines.join("\n").trim().to_owned(),
+            resolved: thread.1,
+            parent: thread.0,
+            block: spot.map(|s| s.0.clone()),
+            quote: spot.map(|s| s.1.clone()).unwrap_or_default(),
+            id,
+        });
+    }
+    for comment in &mut out {
+        comment.parent = comment.parent.take().and_then(|p| by_para.get(&p).cloned());
+    }
+    // A reply is resolved with its thread.
+    let resolved: Vec<String> = out
+        .iter()
+        .filter(|c| c.resolved)
+        .map(|c| c.id.clone())
+        .collect();
+    for comment in &mut out {
+        if comment
+            .parent
+            .as_ref()
+            .is_some_and(|p| resolved.contains(p))
+        {
+            comment.resolved = true;
+        }
+    }
+    out
+}
+
+/// Every tracked change in the body, headers, footers, and notes.
+pub fn changes(docx: &Docx) -> Vec<Tracked> {
+    let mut out = Vec::new();
+    for part in docx.parts.values() {
+        let xml = &part.xml;
+        for node in xml.descendants(xml.root()) {
+            let Some(kind) = change_kind(xml, node) else {
+                continue;
+            };
+            let para = std::iter::once(node)
+                .chain(xml.ancestors(node))
+                .find(|a| xml.is(*a, "p"));
+            let row = || xml.ancestors(node).find(|a| xml.is(*a, "tr"));
+            let para = para.or_else(|| paragraphs_in(xml, row()?).first().copied());
+            let mut text = String::new();
+            if matches!(kind, "insertion" | "deletion") {
+                for inner in xml.descendants(node) {
+                    match xml.tag(inner) {
+                        "t" | "delText" => text.push_str(&xml.text(inner)),
+                        "tab" => text.push('\t'),
+                        _ => {}
+                    }
+                }
+            } else if kind.starts_with("row")
+                && let Some(row) = row()
+            {
+                for inner in xml.descendants(row) {
+                    if matches!(xml.tag(inner), "t" | "delText") {
+                        text.push_str(&xml.text(inner));
+                        text.push(' ');
+                    }
+                }
+            }
+            let attr = |name: &str| xml.attr(node, name).unwrap_or_default().into_owned();
+            out.push(Tracked {
+                id: attr("id"),
+                kind,
+                author: attr("author"),
+                date: attr("date"),
+                block: para.and_then(|p| part.ids.get(&p).cloned()),
+                text,
+            });
+        }
+    }
+    out
+}
+
+fn change_kind(xml: &Xml, node: NodeId) -> Option<&'static str> {
+    let added = match xml.tag(node) {
+        "ins" | "moveTo" => true,
+        "del" | "moveFrom" => false,
+        "rPrChange" | "pPrChange" | "tblPrChange" | "trPrChange" | "tcPrChange"
+        | "sectPrChange" | "tblGridChange" | "tblPrExChange" => return Some("formatting"),
+        "cellIns" => return Some("cell insertion"),
+        "cellDel" => return Some("cell deletion"),
+        _ => return None,
+    };
+    let parent = xml.parent(node)?;
+    Some(match (xml.tag(parent), added) {
+        ("rPr", true) => "paragraph insertion",
+        ("rPr", false) => "paragraph deletion",
+        ("trPr", true) => "row insertion",
+        ("trPr", false) => "row deletion",
+        ("numPr", _) => "formatting",
+        (_, true) => "insertion",
+        (_, false) => "deletion",
+    })
+}
+
+impl Editor {
+    /// Accepts or rejects tracked changes. Returns how many.
+    pub(super) fn settle(
+        &mut self,
+        accept: bool,
+        ids: &[String],
+        author: Option<&str>,
+    ) -> Result<usize, String> {
+        let known = changes(&self.docx);
+        if let Some(missing) = ids.iter().find(|id| !known.iter().any(|c| c.id == **id)) {
+            return Err(format!(
+                "There is no tracked change {missing}. Read the document with changes to see them."
+            ));
+        }
+        let mut done = 0;
+        let parts: Vec<String> = self.docx.parts.keys().cloned().collect();
+        for part in parts {
+            let xml = self.docx.xml(&part);
+            let wanted: Vec<(NodeId, &'static str)> = xml
+                .descendants(xml.root())
+                .into_iter()
+                .filter_map(|n| Some((n, change_kind(xml, n)?)))
+                .filter(|(n, _)| {
+                    (ids.is_empty()
+                        || xml
+                            .attr(*n, "id")
+                            .is_some_and(|id| ids.iter().any(|i| *i == *id)))
+                        && author.is_none_or(|a| xml.attr(*n, "author").as_deref() == Some(a))
+                })
+                .collect();
+            // Paragraph marks last: joining paragraphs moves what is in them.
+            let (marks, rest): (Vec<_>, Vec<_>) = wanted
+                .into_iter()
+                .partition(|(_, kind)| kind.starts_with("paragraph"));
+            for (node, kind) in rest {
+                if self.docx.xml(&part).attached(node) {
+                    self.settle_one(&part, node, kind, accept)?;
+                }
+                done += 1;
+            }
+            for (node, kind) in marks.into_iter().rev() {
+                done += 1;
+                let xml = self.docx.xml_mut(&part);
+                let Some(para) = xml.ancestors(node).find(|a| xml.is(*a, "p")) else {
+                    continue;
+                };
+                let props = xml.parent(node);
+                xml.detach(node);
+                if let Some(props) = props.filter(|p| xml.elements(*p).next().is_none()) {
+                    xml.detach(props);
+                }
+                if (kind == "paragraph deletion") == accept {
+                    self.remove_mark(&At {
+                        part: part.clone(),
+                        node: para,
+                    })?;
+                }
+            }
+            if !accept || done > 0 {
+                self.drop_empty_wrappers(&part);
+            }
+        }
+        if done == 0 {
+            return Err("There are no matching tracked changes.".into());
+        }
+        self.docx.refresh_formats();
+        Ok(done)
+    }
+
+    fn settle_one(
+        &mut self,
+        part: &str,
+        node: NodeId,
+        kind: &str,
+        accept: bool,
+    ) -> Result<(), String> {
+        let xml = self.docx.xml_mut(part);
+        match kind {
+            "insertion" | "deletion" => {
+                if (kind == "insertion") == accept {
+                    for run in xml.descendants(node) {
+                        if xml.is(run, "r") && kind == "deletion" {
+                            mark_run_text(xml, run, false);
+                        }
+                    }
+                    xml.unwrap(node);
+                } else {
+                    xml.detach(node);
+                }
+            }
+            "row insertion" | "row deletion" => {
+                let row = xml.ancestors(node).find(|a| xml.is(*a, "tr"));
+                xml.detach(node);
+                if (kind == "row insertion") != accept
+                    && let Some(row) = row
+                {
+                    let table = xml.ancestors(row).find(|a| xml.is(*a, "tbl"));
+                    xml.detach(row);
+                    if let Some(table) = table
+                        && xml.child(table, "tr").is_none()
+                    {
+                        let parent = xml.parent(table);
+                        xml.detach(table);
+                        if let Some(parent) = parent {
+                            self.close(part, parent)?;
+                        }
+                    }
+                }
+            }
+            "cell insertion" | "cell deletion" => {
+                let cell = xml.ancestors(node).find(|a| xml.is(*a, "tc"));
+                xml.detach(node);
+                if (kind == "cell insertion") != accept
+                    && let Some(cell) = cell
+                {
+                    xml.detach(cell);
+                }
+            }
+            _ => {
+                let Some(props) = xml.parent(node) else {
+                    return Ok(());
+                };
+                xml.detach(node);
+                if accept || xml.is(props, "numPr") {
+                    return Ok(());
+                }
+                // Put the old properties back, keeping what the change does not describe.
+                let old = xml.elements(node).next();
+                for child in xml.elements(props).collect::<Vec<_>>() {
+                    let stays = matches!(
+                        xml.tag(child),
+                        "sectPr"
+                            | "ins"
+                            | "del"
+                            | "moveFrom"
+                            | "moveTo"
+                            | "headerReference"
+                            | "footerReference"
+                    ) || (xml.is(props, "pPr") && xml.is(child, "rPr"));
+                    if !stays {
+                        xml.detach(child);
+                    }
+                }
+                if let Some(old) = old {
+                    let first = xml.elements(props).next();
+                    for child in xml.elements(old).collect::<Vec<_>>() {
+                        match first {
+                            Some(first) if !matches!(xml.tag(first), "ins" | "del") => {
+                                xml.insert_before(first, child);
+                            }
+                            _ => xml.append(props, child),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes away a paragraph's end, so that it runs into the next paragraph.
+    fn remove_mark(&mut self, at: &At) -> Result<(), String> {
+        let empty = {
+            let xml = self.docx.xml(&at.part);
+            xml.path(at.node, &["pPr", "sectPr"]).is_none()
+                && xml
+                    .elements(at.node)
+                    .all(|n| matches!(xml.tag(n), "pPr" | "bookmarkStart" | "bookmarkEnd"))
+        };
+        if empty {
+            let parent = self.docx.xml(&at.part).parent(at.node);
+            self.docx.xml_mut(&at.part).detach(at.node);
+            if let Some(parent) = parent {
+                self.close(&at.part, parent)?;
+            }
+            return Ok(());
+        }
+        let track = std::mem::replace(&mut self.track, false);
+        // A table or section break after it leaves the paragraph as it is.
+        let _ = self.join(at);
+        self.track = track;
+        Ok(())
+    }
+
+    fn drop_empty_wrappers(&mut self, part: &str) {
+        let xml = self.docx.xml_mut(part);
+        for node in xml.descendants(xml.root()) {
+            let marker = matches!(
+                xml.tag(node),
+                "moveFromRangeStart" | "moveFromRangeEnd" | "moveToRangeStart" | "moveToRangeEnd"
+            );
+            if marker || (xml.is(node, "hyperlink") && xml.elements(node).next().is_none()) {
+                xml.detach(node);
+            }
+        }
+    }
+
+    // --- Comments ---------------------------------------------------------------------------
+
+    fn comments_part(&mut self) -> Result<String, String> {
+        self.ensure_part(
+            "comments",
+            "word/comments.xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml",
+            &format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments {MAIN_NS}/>"#
+            ),
+        )
+    }
+
+    /// Adds a comment to the comments part. Returns its id.
+    fn new_comment(&mut self, text: &str) -> Result<String, String> {
+        if text.trim().is_empty() {
+            return Err("A comment needs text.".into());
+        }
+        let part = self.comments_part()?;
+        let body = self.style_id("annotation text", StyleKind::Paragraph)?;
+        let mark = self.style_id("annotation reference", StyleKind::Character)?;
+        let xml = self.docx.xml_mut(&part);
+        let root = xml.root();
+        let id = xml
+            .all(root, "comment")
+            .filter_map(|c| xml.attr(c, "id")?.parse::<i64>().ok())
+            .max()
+            .map_or(0, |id| id + 1)
+            .to_string();
+        let author = &self.options.author;
+        let initials: String = author
+            .split_whitespace()
+            .filter_map(|w| w.chars().next())
+            .take(3)
+            .collect();
+        let paras: String = text
+            .trim()
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                let reference = if index == 0 {
+                    format!(
+                        r#"<w:r><w:rPr><w:rStyle w:val="{}"/></w:rPr><w:annotationRef/></w:r>"#,
+                        escape(&mark)
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    r#"<w:p><w:pPr><w:pStyle w:val="{}"/></w:pPr>{reference}<w:r>{}</w:r></w:p>"#,
+                    escape(&body),
+                    super::text::run_content(line)
+                )
+            })
+            .collect();
+        let node = xml.fragment(&format!(
+            r#"<w:comment w:id="{id}" w:author="{}" w:date="{}" w:initials="{}">{paras}</w:comment>"#,
+            escape(author),
+            escape(&self.options.date),
+            escape(&initials)
+        ))?;
+        xml.append(root, node);
+        self.docx.name_new_paragraphs(&part, node);
+        Ok(id)
+    }
+
+    fn comment_node(&self, id: &str) -> Result<(String, NodeId), String> {
+        let missing =
+            || format!("There is no comment {id}. Read the document with comments to see them.");
+        let part = self.docx.related("comments").ok_or_else(missing)?;
+        let xml = self.docx.xml(&part);
+        let node = xml
+            .all(xml.root(), "comment")
+            .find(|c| xml.attr(*c, "id").as_deref() == Some(id))
+            .ok_or_else(missing)?;
+        Ok((part, node))
+    }
+
+    /// The id a comment's thread entry goes by.
+    fn comment_key(&mut self, id: &str) -> Result<String, String> {
+        let (part, node) = self.comment_node(id)?;
+        let last = last_para(self.docx.xml(&part), node).ok_or("The comment is damaged.")?;
+        let key = self.docx.parts[&part]
+            .ids
+            .get(&last)
+            .cloned()
+            .unwrap_or_default();
+        self.docx.xml_mut(&part).set_attr(last, "w14:paraId", &key);
+        Ok(key)
+    }
+
+    /// The thread entry of a comment.
+    fn thread(&mut self, id: &str) -> Result<(String, NodeId), String> {
+        let key = self.comment_key(id)?;
+        let part = self.ensure_part(
+            "commentsExtended",
+            "word/commentsExtended.xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"/>"#,
+        )?;
+        let xml = self.docx.xml_mut(&part);
+        let root = xml.root();
+        let found = xml.elements(root).find(|n| {
+            xml.attr(*n, "paraId")
+                .is_some_and(|p| p.eq_ignore_ascii_case(&key))
+        });
+        let node = match found {
+            Some(node) => node,
+            None => {
+                let node = xml.fragment(&format!(
+                    r#"<w15:commentEx w15:paraId="{key}" w15:done="0"/>"#
+                ))?;
+                xml.append(root, node);
+                node
+            }
+        };
+        Ok((part, node))
+    }
+
+    pub(super) fn add_comment(
+        &mut self,
+        at: &At,
+        start: usize,
+        end: usize,
+        text: &str,
+    ) -> Result<String, String> {
+        if at.part != self.docx.main {
+            return Err(
+                "Comments go on the body of the document, not on headers, footers, or notes."
+                    .into(),
+            );
+        }
+        let id = self.new_comment(text)?;
+        self.thread(&id)?;
+        let mark = self.style_id("annotation reference", StyleKind::Character)?;
+        let first = self
+            .docx
+            .xml_mut(&at.part)
+            .fragment(&format!(r#"<w:commentRangeStart w:id="{id}"/>"#))?;
+        let last = self
+            .docx
+            .xml_mut(&at.part)
+            .fragment(&format!(r#"<w:commentRangeEnd w:id="{id}"/>"#))?;
+        let reference = self.docx.xml_mut(&at.part).fragment(&format!(
+            r#"<w:r><w:rPr><w:rStyle w:val="{}"/></w:rPr><w:commentReference w:id="{id}"/></w:r>"#,
+            escape(&mark)
+        ))?;
+        // The end first, so that the start's offset still holds.
+        self.insert_nodes(at, end, &[last, reference], false)?;
+        self.insert_nodes(at, start, &[first], true)?;
+        Ok(id)
+    }
+
+    pub(super) fn reply(&mut self, to: &str, text: &str) -> Result<String, String> {
+        // Threads are one level deep: a reply to a reply joins the same thread.
+        let parent = comments(&self.docx)
+            .into_iter()
+            .find(|c| c.id == to)
+            .ok_or_else(|| {
+                format!("There is no comment {to}. Read the document with comments to see them.")
+            })?;
+        let root = parent.parent.unwrap_or(parent.id);
+        let key = self.comment_key(&root)?;
+        self.thread(&root)?;
+        let id = self.new_comment(text)?;
+        let (part, entry) = self.thread(&id)?;
+        self.docx
+            .xml_mut(&part)
+            .set_attr(entry, "w15:paraIdParent", &key);
+        // The reply marks the same text as the comment it answers.
+        let main = self.docx.main.clone();
+        let xml = self.docx.xml_mut(&main);
+        for node in xml.descendants(xml.root()) {
+            if !matches!(
+                xml.tag(node),
+                "commentRangeStart" | "commentRangeEnd" | "commentReference"
+            ) || xml.attr(node, "id").as_deref() != Some(&*root)
+            {
+                continue;
+            }
+            let source = if xml.is(node, "commentReference") {
+                xml.parent(node).unwrap_or(node)
+            } else {
+                node
+            };
+            let copy = xml.clone_subtree(source)?;
+            let target = if source == node {
+                copy
+            } else {
+                xml.child(copy, "commentReference").unwrap_or(copy)
+            };
+            xml.set_attr(target, "w:id", &id);
+            xml.insert_after(source, copy);
+        }
+        Ok(id)
+    }
+
+    pub(super) fn resolve_comment(&mut self, id: &str, resolved: bool) -> Result<(), String> {
+        let (part, entry) = self.thread(id)?;
+        let value = if resolved { "1" } else { "0" };
+        self.docx.xml_mut(&part).set_attr(entry, "w15:done", value);
+        Ok(())
+    }
+
+    /// Deletes a comment and its replies.
+    pub(super) fn delete_comment(&mut self, id: &str) -> Result<(), String> {
+        self.comment_node(id)?;
+        let going: Vec<String> = comments(&self.docx)
+            .into_iter()
+            .filter(|c| c.id == id || c.parent.as_deref() == Some(id))
+            .map(|c| c.id)
+            .collect();
+        let main = self.docx.main.clone();
+        let xml = self.docx.xml_mut(&main);
+        for node in xml.descendants(xml.root()) {
+            let ours = matches!(
+                xml.tag(node),
+                "commentRangeStart" | "commentRangeEnd" | "commentReference"
+            ) && xml
+                .attr(node, "id")
+                .is_some_and(|i| going.iter().any(|g| *g == *i));
+            if !ours {
+                continue;
+            }
+            let parent = xml.parent(node);
+            xml.detach(node);
+            if let Some(run) = parent.filter(|p| xml.is(*p, "r"))
+                && xml.elements(run).all(|n| xml.is(n, "rPr"))
+            {
+                xml.detach(run);
+            }
+        }
+        for id in going {
+            self.drop_comment(&id)?;
+        }
+        Ok(())
+    }
+
+    /// Takes a comment out of the comments part.
+    pub(super) fn drop_comment(&mut self, id: &str) -> Result<(), String> {
+        let Ok((part, node)) = self.comment_node(id) else {
+            return Ok(());
+        };
+        let key = self.comment_key(id)?;
+        self.docx.xml_mut(&part).detach(node);
+        if let Some(extended) = self.docx.related("commentsExtended") {
+            let xml = self.docx.xml_mut(&extended);
+            for entry in xml.elements(xml.root()).collect::<Vec<_>>() {
+                if xml
+                    .attr(entry, "paraId")
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&key))
+                {
+                    xml.detach(entry);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // --- Footnotes --------------------------------------------------------------------------
+
+    pub(super) fn add_footnote(
+        &mut self,
+        at: &At,
+        offset: usize,
+        text: &str,
+    ) -> Result<(), String> {
+        if at.part != self.docx.main {
+            return Err("Footnotes go in the body of the document.".into());
+        }
+        let part = self.ensure_part(
+            "footnotes",
+            "word/footnotes.xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml",
+            &format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:footnotes {MAIN_NS}><w:footnote w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:footnote></w:footnotes>"#
+            ),
+        )?;
+        let style = self.style_id("footnote text", StyleKind::Paragraph)?;
+        let mark = self.style_id("footnote reference", StyleKind::Character)?;
+        let xml = self.docx.xml_mut(&part);
+        let root = xml.root();
+        let id = xml
+            .all(root, "footnote")
+            .filter_map(|n| xml.attr(n, "id")?.parse::<i64>().ok())
+            .max()
+            .unwrap_or(0)
+            .max(0)
+            + 1;
+        let node = xml.fragment(&format!(
+            r#"<w:footnote w:id="{id}"><w:p><w:pPr><w:pStyle w:val="{}"/></w:pPr><w:r><w:rPr><w:rStyle w:val="{mark}"/></w:rPr><w:footnoteRef/></w:r><w:r>{}</w:r></w:p></w:footnote>"#,
+            escape(&style),
+            super::text::run_content(&format!(" {}", text.trim())),
+            mark = escape(&mark),
+        ))?;
+        xml.append(root, node);
+        self.docx.name_new_paragraphs(&part, node);
+        let mut run = self.docx.xml_mut(&at.part).fragment(&format!(
+            r#"<w:r><w:rPr><w:rStyle w:val="{}"/></w:rPr><w:footnoteReference w:id="{id}"/></w:r>"#,
+            escape(&mark)
+        ))?;
+        if self.track {
+            let tag = self.change_tag("ins");
+            let xml = self.docx.xml_mut(&at.part);
+            let wrapper = xml.fragment(&tag)?;
+            xml.append(wrapper, run);
+            run = wrapper;
+        }
+        self.insert_nodes(at, offset, &[run], false)
+    }
+}

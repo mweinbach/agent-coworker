@@ -246,3 +246,134 @@ async fn spreadsheet_skill_examples_run() {
         assert!(reference.contains(example), "{name}");
     }
 }
+
+/// Every example in the documents skill, with its made-up ids replaced by real ones.
+#[tokio::test]
+async fn documents_skill_examples_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let (home, ws) = (base.join("home"), base.join("ws"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    let mut picture = Vec::new();
+    let mut encoder = png::Encoder::new(&mut picture, 8, 4);
+    encoder.set_color(png::ColorType::Grayscale);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&[90; 32])
+        .unwrap();
+    fs::write(ws.join("chart.png"), picture).unwrap();
+    let ctx =
+        ToolExecutionContext::new_for_tests(home, ws.clone(), ProviderName::Openai, "gpt-5.4");
+    let tools = create_builtin_tools(&ctx);
+    let run = async |tool: &str, args: Value| {
+        let tool = &tools[tool];
+        let args = normalize_and_validate_args(&tool.input_schema(), args.as_object().unwrap())
+            .unwrap_or_else(|e| panic!("{} {args}: {e}", tool.name()));
+        let shown = format!("{} {}", tool.name(), Value::Object(args.clone()));
+        let answer = tool.execute(args, &ctx).await;
+        let output = answer.unwrap_or_else(|e| panic!("{shown}: {e}"));
+        output.as_text().unwrap_or_default()
+    };
+
+    // The document that the examples are about
+    run("doc_create", json!({
+        "output": "report.docx",
+        "markdown": "Demand grew 12% last year. Acme expects 5 percent in 2025.\n\nSecond.\n\nThird.\n\nFourth.\n\n## Key findings\n\n| Region | Growth |\n|---|---|\n| North | 14% |\n| South | 9% |\n\n![Chart](chart.png)"
+    }))
+    .await;
+    let read = run("doc_read", json!({ "file": "report.docx" })).await;
+    let ids = |after: &str| -> String {
+        let at = read
+            .find(after)
+            .unwrap_or_else(|| panic!("no {after} in {read}"));
+        let line = read[..at].rfind('\n').unwrap();
+        let start = line + read[line..].find('[').unwrap() + 1;
+        read[start..].split(']').next().unwrap().to_owned()
+    };
+    let picture = read
+        .split("[picture ")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap();
+    let names = [
+        ("3C1F0A21", ids("Demand grew")),
+        ("3C1F0A22", ids("Second.")),
+        ("3C1F0A23", ids("Third.")),
+        ("t5D20B7E4", ids("table, 3 rows")),
+        ("7E9A1C05#1", picture.to_owned()),
+    ];
+    let real = |example: &str| {
+        names
+            .iter()
+            .fold(example.to_owned(), |text, (made_up, id)| {
+                text.replace(made_up, id)
+            })
+    };
+    run(
+        "doc_edit",
+        json!({
+            "file": "report.docx", "in_place": true,
+            "operations": [{ "op": "add_comment", "block": names[0].1, "text": "Check." },
+            { "op": "insert", "before": ids("Key findings"), "blocks": [{ "type": "page_break" }] }]
+        }),
+    )
+    .await;
+
+    run(
+        "doc_edit",
+        json!({
+            "file": "report.docx", "in_place": true, "track_changes": true, "author": "Ada Example",
+            "operations": [{ "op": "replace_text", "find": "Fourth", "replace": "Last" }]
+        }),
+    )
+    .await;
+
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills/documents/SKILL.md");
+    let skill = fs::read_to_string(path).unwrap();
+    let mut shown = std::collections::BTreeSet::new();
+    let mut before = Value::Null;
+    for (index, line) in skill
+        .lines()
+        .filter(|l| l.starts_with("{\"op\""))
+        .enumerate()
+    {
+        let op: Value = serde_json::from_str(&real(line)).unwrap_or_else(|e| panic!("{line}: {e}"));
+        shown.insert(op["op"].as_str().unwrap().to_owned());
+        // Only a merged cell can be unmerged.
+        let operations = if op["op"] == "unmerge_cells" {
+            vec![before, op.clone()]
+        } else {
+            vec![op.clone()]
+        };
+        run("doc_edit", json!({
+            "file": "report.docx", "output": format!("op-{index}.docx"), "operations": operations
+        }))
+        .await;
+        before = op;
+    }
+    shown.insert("update_table_of_contents".into());
+    shown.insert("add_comment".into());
+    let schema = tools["doc_edit"].input_schema();
+    let known = &schema["properties"]["operations"]["items"]["properties"]["op"]["enum"];
+    for op in known.as_array().unwrap() {
+        assert!(shown.contains(op.as_str().unwrap()), "{op} has no example");
+    }
+
+    let calls = examples("documents");
+    assert!(calls.len() >= 9, "{}", calls.len());
+    for (tool, args) in calls {
+        let args: Value = serde_json::from_str(&real(&Value::Object(args).to_string())).unwrap();
+        run(&tool, args).await;
+    }
+    let reviewed = run(
+        "doc_read",
+        json!({ "file": "report-reviewed.docx", "comments": true, "changes": true }),
+    )
+    .await;
+    assert!(reviewed.contains("in 2025") && reviewed.contains("Which source"));
+    assert!(reviewed.contains("by Cowork"), "{reviewed}");
+}

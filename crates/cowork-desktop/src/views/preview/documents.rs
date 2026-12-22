@@ -1,45 +1,14 @@
-//! Inline document previews (Word media, Markdown, and source text).
-//! PDF previews live in `views::preview::pdf`.
+//! Inline document previews (Markdown and source text).
+//! PDF previews live in `views::preview::pdf`, and Word previews in `views::preview::office::word`.
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 
 use crate::actions::{Action, NativeAction, ShellAction};
-use crate::state::{AppState, FilePreviewState, PreviewImage};
+use crate::state::{AppState, FilePreviewState};
 use crate::theme::ThemeTokens;
 use crate::views::chat::{attachments, markdown::markdown_style};
 use rune::{El, col, memo, row, text};
 use rune_kit::{Kit, Markdown};
-
-/// Embedded Word images are resolved on the same worker as the checked ZIP.
-#[derive(Clone, Debug)]
-pub struct WordImages(
-    Arc<std::collections::HashMap<String, rune::Image>>,
-    Arc<std::collections::HashMap<String, Vec<String>>>,
-);
-
-impl WordImages {
-    pub(crate) fn new(
-        images: std::collections::HashMap<String, rune::Image>,
-        anchors: std::collections::HashMap<String, Vec<String>>,
-    ) -> Self {
-        Self(Arc::new(images), Arc::new(anchors))
-    }
-    pub(super) fn for_block(&self, id: &str) -> impl Iterator<Item = &rune::Image> {
-        self.1
-            .get(id)
-            .into_iter()
-            .flatten()
-            .filter_map(|key| self.0.get(key))
-    }
-}
-
-impl PartialEq for WordImages {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-impl Eq for WordImages {}
 
 /// Use Rune's language table and cached, size-limited lexers in both the
 /// read-only preview and Canvas editor. Preserve source text byte for byte.
@@ -148,16 +117,7 @@ pub(crate) fn text_view(
         s.route().active_thread_id.is_some(),
     )
         .hash(&mut hash);
-    let word = match &preview.image {
-        Some(PreviewImage::Word(pictures)) => {
-            for (uri, image) in pictures.0.iter() {
-                (uri, image.id()).hash(&mut hash);
-            }
-            Some(pictures.clone())
-        }
-        _ => None,
-    };
-    let cache = if preview.is_markdown && word.is_none() && src.contains("![") {
+    let cache = if preview.is_markdown && src.contains("![") {
         attachments::image_decode_generation().hash(&mut hash);
         attachments::shared_waker_image_cache(s.services.waker.as_ref())
     } else {
@@ -182,14 +142,11 @@ pub(crate) fn text_view(
                 .selectable(true)
                 .missing_image(rune_kit::MissingImage::AltText)
                 .images(move |uri| {
-                    let image = match &word {
-                        Some(pictures) => pictures.0.get(uri).cloned(),
-                        None => attachments::decode_image_from_uri(
-                            &document_reference(image_origin.as_ref(), uri),
-                            image_root.as_deref(),
-                            cache.as_deref(),
-                        ),
-                    }?;
+                    let image = attachments::decode_image_from_uri(
+                        &document_reference(image_origin.as_ref(), uri),
+                        image_root.as_deref(),
+                        cache.as_deref(),
+                    )?;
                     if image.size().is_none() {
                         decoding.borrow_mut().push(image.clone());
                     }
@@ -297,7 +254,7 @@ mod tests {
         let r = rt
             .elements()
             .into_iter()
-            .find(|e| e.key.as_deref() == Some(key))
+            .find(|e| e.key.as_deref().is_some_and(|k| k.ends_with(key)))
             .unwrap_or_else(|| panic!("missing {key}"))
             .rect;
         assert!(r[2] > 0. && r[3] > 0., "empty {key}: {r:?}");
@@ -305,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn docx_renders_headings_tables_and_embedded_pictures() {
+    fn docx_shows_its_pages_with_a_header_and_no_deleted_text() {
         let doc =
             br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
              xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -317,7 +274,7 @@ mod tests {
                  <w:tr><w:tc><w:p><w:r><w:t>123</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
           <w:p><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>
           <w:p><w:r><w:drawing><a:blip r:embed="rId2"/></w:drawing></w:r></w:p>
-          <w:sectPr><w:headerReference r:id="rHead"/><w:footerReference r:id="rFoot"/></w:sectPr>
+          <w:sectPr><w:headerReference w:type="default" r:id="rHead"/><w:footerReference w:type="default" r:id="rFoot"/></w:sectPr>
         </w:body></w:document>"#;
         let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
           <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
@@ -335,35 +292,34 @@ mod tests {
             ("word/media/image1.png", &png),
             (
                 "word/header2.xml",
-                b"<hdr><p><r><t>Finance</t></r></p></hdr>",
+                b"<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:p><w:r><w:t>Finance</w:t></w:r></w:p></w:hdr>",
             ),
             (
                 "word/footer1.xml",
-                b"<ftr><p><r><t>Confidential</t></r></p></ftr>",
+                b"<w:ftr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:p><w:r><w:t>Confidential</w:t></w:r></w:p></w:ftr>",
             ),
         ]);
         let preview = read_file("budget.docx", &bytes, DEFAULT_PREVIEW_MAX_BYTES);
         assert_eq!(preview.error, None);
-        let content = preview.content.as_deref().unwrap();
-        assert!(content.starts_with("Finance") && content.contains("# Budget"));
-        assert!(content.trim().ends_with("Confidential"));
-        assert!(content.contains("**Profit**") && !content.contains("removed"));
-        assert!(content.contains("| Amount |\n| --- |\n| 123 |"));
-        let Some(PreviewImage::Word(images)) = &preview.image else {
-            panic!("missing Word media")
-        };
-        assert_eq!(images.0.len(), 1);
-        assert_eq!(images.0["word-image-0"].size(), Some([64, 64]));
-        let rt = runtime(preview);
-        rect(&rt, "file-preview-markdown");
+        assert!(matches!(
+            preview.image,
+            Some(crate::state::PreviewImage::Word(_))
+        ));
+        let mut rt = runtime(preview);
+        rt.frame(0.016);
+        rt.frame(0.032);
+        rect(&rt, "file-preview-word");
+        let [_, _, w, h] = rect(&rt, "page-0");
         assert!(
-            rt.elements()
-                .iter()
-                .any(|e| e.label.as_deref() == Some("Embedded picture")
-                    && e.rect[2] == 64.
-                    && e.rect[3] == 64.),
-            "Word image should be drawn at its intrinsic size"
+            (h / w - 11. / 8.5).abs() < 0.01,
+            "a letter page, not {w} by {h}"
         );
+        let word = &rt.state.preview_ui.word[0];
+        let text = word.text();
+        for words in ["Finance", "Budget", "Confidential"] {
+            assert!(text.contains(words), "no {words} in {text}");
+        }
+        assert!(text.contains("123") && !text.contains("removed"), "{text}");
         let capped = read_file("budget.docx", &bytes, 20);
         assert!(capped.truncated && capped.error.is_some() && capped.image.is_none());
     }

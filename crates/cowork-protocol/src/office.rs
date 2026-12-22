@@ -78,7 +78,7 @@ pub struct OfficeOpenParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     pub path: String,
-    /// Asks for the whole presentation in `file` in place of its text blocks.
+    /// Asks for the whole file in `file` in place of its blocks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_file: bool,
 }
@@ -95,7 +95,7 @@ pub struct OfficeSaveParams {
     pub slide_order: Option<Vec<usize>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_as: Option<String>,
-    /// The edited presentation as base64, in place of `changes` and `slide_order`.
+    /// The whole edited file as base64, in place of `changes` and `slide_order`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 }

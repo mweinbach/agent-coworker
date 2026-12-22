@@ -123,7 +123,7 @@ pub use workflow::{
 pub use worktree::{CreatedWorktree, WorktreeCreateOptions, WorktreeService};
 
 /// Canonical built-in tool identifiers registered by the harness.
-pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 52] = [
+pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 56] = [
     "bash",
     "read",
     "write",
@@ -144,6 +144,10 @@ pub const CANONICAL_BUILTIN_TOOL_IDS: [&str; 52] = [
     "sheet_edit",
     "sheet_create",
     "sheet_render",
+    "doc_read",
+    "doc_edit",
+    "doc_create",
+    "doc_render",
     "slides_read",
     "slides_edit",
     "slides_create",

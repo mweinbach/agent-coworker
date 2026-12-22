@@ -56,6 +56,7 @@ pub fn build_overlays(
     let scene = scene_shell_overlay(s);
     let scene = scene.as_deref();
     crate::views::preview::sheet::push_menus(s, k, t, &mut subview_overlays);
+    crate::views::preview::office::word::push_overlays(s, k, t, &mut subview_overlays);
     if s.window_mode == WindowMode::Main {
         crate::views::preview::office::push_overlays(s, k, t, &mut subview_overlays);
         palette::push_command_palette(s, k, t, scene == Some("palette"), &mut subview_overlays);

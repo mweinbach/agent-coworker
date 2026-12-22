@@ -12,7 +12,7 @@ pub use cowork_protocol::file_change::{
 
 use super::validation::assert_path_within_roots;
 use crate::state::{FilePreviewState, PreviewImage};
-use crate::views::preview::{pdf::PdfPreview, word};
+use crate::views::preview::{office::word::WordPreview, pdf::PdfPreview};
 
 pub const DEFAULT_PREVIEW_MAX_BYTES: usize = 15 * 1024 * 1024;
 
@@ -23,6 +23,8 @@ pub enum FilePreviewKind {
     Pdf,
     Image,
     Docx,
+    /// A Word format that shows as text.
+    WordText,
     Csv,
     Xlsx,
     Pptx,
@@ -57,8 +59,8 @@ pub fn classify_file_preview_kind(file_path: &Path) -> FilePreviewKind {
     match ext.as_str() {
         ".pdf" => FilePreviewKind::Pdf,
         ".md" | ".mdx" | ".markdown" => FilePreviewKind::Markdown,
-        ".docx" => FilePreviewKind::Docx,
-        ".doc" | ".odt" | ".rtf" => FilePreviewKind::Unsupported,
+        ".docx" | ".docm" => FilePreviewKind::Docx,
+        ".doc" | ".odt" | ".rtf" => FilePreviewKind::WordText,
         ".csv" | ".tsv" => FilePreviewKind::Csv,
         ".xlsx" | ".xlsm" | ".xltx" | ".xltm" | ".xlam" | ".xlsb" | ".xls" | ".xla" | ".ods" => {
             FilePreviewKind::Xlsx
@@ -314,7 +316,10 @@ pub fn load_file_preview_state(
         };
     }
 
-    if matches!(kind, FilePreviewKind::Pdf | FilePreviewKind::Docx) {
+    if matches!(
+        kind,
+        FilePreviewKind::Pdf | FilePreviewKind::Docx | FilePreviewKind::WordText
+    ) {
         let read = read_authorized_preview_bytes(workspace_roots, &safe_path, max_bytes)?;
         let mut preview = FilePreviewState {
             workspace_id: workspace_id.into(),
@@ -333,17 +338,17 @@ pub fn load_file_preview_state(
                 Err(err) => preview.error = Some(format!("Cannot preview this PDF. {err}")),
             }
         } else {
-            match word::decode_docx(read.bytes) {
-                Ok((markdown, pictures, truncated)) => {
-                    preview.content = Some(markdown);
-                    preview.image = Some(PreviewImage::Word(pictures));
-                    preview.truncated = truncated;
-                    preview.is_markdown = true;
+            let opened = if kind == FilePreviewKind::Docx {
+                WordPreview::open(&read.bytes)
+                    .map(|pages| preview.image = Some(PreviewImage::Word(pages)))
+            } else {
+                cowork_office::docs::to_text(&read.bytes, &preview.title).map(|text| {
+                    preview.content = Some(text);
                     preview.is_binary = false;
-                }
-                Err(err) => {
-                    preview.error = Some(format!("Cannot preview this Word document. {err}"))
-                }
+                })
+            };
+            if let Err(err) = opened {
+                preview.error = Some(format!("Cannot preview this Word document. {err}"));
             }
         }
         return Ok(preview);
@@ -461,6 +466,16 @@ pub fn read_authorized_preview_bytes(
         file_size: capped.version.size,
         version: capped.version,
     })
+}
+
+/// Reads a picture the user picked in the system's file dialog.
+pub(crate) fn read_picked_picture(path: &Path) -> Result<Vec<u8>> {
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
+    let read = read_capped_file_preview(path, MAX_BYTES, None)?;
+    if read.truncated {
+        bail!("It is larger than 32 MB.");
+    }
+    Ok(read.bytes)
 }
 
 /// Atomically replaces an authorized workspace PDF using Darkline's durable temp-file writer,

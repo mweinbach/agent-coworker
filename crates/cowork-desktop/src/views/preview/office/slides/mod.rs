@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use self::canvas::Gesture;
 use self::view::Menu;
 use self::worker::{Picture, Want, Worker};
-use super::OfficeEditor;
+use super::{MAX_FILE_BYTES, OfficeEditor};
 use crate::state::AppState;
 
 pub(super) use keys::{escape, handle_key};
@@ -30,8 +30,6 @@ pub(super) use show::show;
 pub(super) use view::{menus, render};
 
 const MAX_UNDO: usize = 100;
-/// The file travels as base64 in one WebSocket frame.
-const MAX_FILE_BYTES: usize = 28 * 1024 * 1024;
 const THUMB_PIXELS: u32 = 264;
 
 /// The presentation at one moment. Undo keeps these, and they share everything unchanged.

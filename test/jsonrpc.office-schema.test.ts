@@ -42,6 +42,26 @@ describe("Native Office editor protocol", () => {
       expect(schema.safeParse(invalid).success).toBe(false);
   });
 
+  test("a Word file can be sent whole", () => {
+    const opening = { path, includeFile: true };
+    expect(jsonRpcControlRequestSchemas[open].parse(opening)).toEqual(opening);
+    const saving = { path, expectedFileVersion: version, changes: [], file: "UEsDBA==" };
+    expect(jsonRpcControlRequestSchemas[save].parse(saving)).toEqual(saving);
+    const opened = {
+      ok: true,
+      path,
+      kind: "word",
+      version,
+      pageCount: 1,
+      blocks: [],
+      file: "UEsDBA==",
+    };
+    expect(jsonRpcControlResultSchemas[open].parse(opened)).toEqual(opened);
+    expect(
+      jsonRpcControlRequestSchemas[save].safeParse({ ...saving, includeFile: true }).success,
+    ).toBe(false);
+  });
+
   test("open and save return the same snapshot or a structured conflict", () => {
     const snapshot = {
       ok: true,

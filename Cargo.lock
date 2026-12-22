@@ -1269,6 +1269,7 @@ dependencies = [
  "libc",
  "memmap2",
  "png",
+ "pulldown-cmark",
  "quick-xml",
  "regex",
  "resvg",
@@ -1283,6 +1284,7 @@ dependencies = [
  "ttf-noto-sans",
  "unicode-bidi",
  "unicode-linebreak",
+ "unicode-segmentation",
  "uuid",
  "zip",
  "zune-jpeg",
@@ -4317,6 +4319,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6936,6 +6949,12 @@ name = "tz-rs"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4fc6c929ffa10fb34f4a3c7e9a73620a83ef2e85e47f9ec3381b8289e6762f42"
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-bidi"

@@ -5,6 +5,7 @@
 
 pub mod docs;
 pub mod docx;
+pub mod html;
 pub mod office_edit;
 pub mod pptx;
 pub mod render;

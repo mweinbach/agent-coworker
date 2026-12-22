@@ -6,6 +6,7 @@
 
 pub mod appearance;
 pub mod apply_desktop_state;
+pub mod bundled_media;
 pub mod cloud_sync;
 pub mod crash_reporting;
 pub mod diagnostics;

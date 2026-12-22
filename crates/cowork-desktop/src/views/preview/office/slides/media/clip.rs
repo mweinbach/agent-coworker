@@ -219,9 +219,9 @@ impl Clip {
             return false;
         };
         let state = player.state();
-        if matches!(state, PlayerState::Failed(_)) {
+        if let PlayerState::Failed(message) = &state {
             let was_on = self.is_on();
-            self.source = Err(Problem::Unplayable);
+            self.source = Err(Problem::of_failure(message));
             self.player = None;
             self.state = State::Stopped;
             return was_on;

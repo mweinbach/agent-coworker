@@ -2072,6 +2072,8 @@ fn restore_dev_state(state: &mut AppState, bytes: Vec<u8>) {
 
 /// Launches the native Cowork desktop app.
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    native::bundled_media::use_bundled_media();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init()

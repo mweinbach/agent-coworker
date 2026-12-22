@@ -31,9 +31,9 @@ use cowork_harness::importers::{
 };
 use cowork_harness::ooxml::{
     FileChangeVersion, MAX_BATCH_PATCH_OPERATIONS, SpreadsheetBatchPatchOperation,
-    SpreadsheetBatchPatchRequest, SpreadsheetEditResult, SpreadsheetFileVersionResult,
-    SpreadsheetWorkbookRequest, patch_spreadsheet_batch, read_file_change_version,
-    read_spreadsheet_file_version, read_spreadsheet_workbook_snapshot, resolve_workspace_file_path,
+    SpreadsheetBatchPatchRequest, SpreadsheetEditResult, SpreadsheetWorkbookRequest,
+    patch_spreadsheet_batch, read_file_change_version, read_spreadsheet_file_version,
+    read_spreadsheet_workbook_snapshot, resolve_workspace_file_path,
 };
 use cowork_harness::presentation::{PresentationPreviewRequest, preview_presentation_file};
 use cowork_harness::skill_improvement::{
@@ -723,12 +723,13 @@ impl ServerRuntimeState {
                     JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, format!("{method}: {e}"))
                 })?;
 
-                if matches!(res, SpreadsheetEditResult::Ok { ok: true })
-                    && let SpreadsheetFileVersionResult::Ok { ok: true, version } =
-                        read_spreadsheet_file_version(&cwd, &file_path)
+                if let SpreadsheetEditResult::Ok {
+                    version: Some(version),
+                    ..
+                } = &res
                     && let Ok(resolved_file) = resolve_workspace_file_path(&cwd, &file_path)
                 {
-                    defer_workspace_file_changed(conn, &cwd, &resolved_file, version);
+                    defer_workspace_file_changed(conn, &cwd, &resolved_file, version.clone());
                 }
 
                 serde_json::to_value(res).map_err(|e| {
@@ -1848,6 +1849,9 @@ fn validate_spreadsheet_patch_ops(
 ) -> Result<(), JsonRpcLiteError> {
     for op in ops {
         match op {
+            // The sheet engine checks these and explains what is wrong with them.
+            SpreadsheetBatchPatchOperation::Edit { .. }
+            | SpreadsheetBatchPatchOperation::Restore { .. } => {}
             SpreadsheetBatchPatchOperation::Cell {
                 sheet_name,
                 address,

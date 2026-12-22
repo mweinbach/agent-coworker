@@ -428,6 +428,9 @@ impl<'a> Editor<'a> {
                 self.file.package.remove_relationship(&owner, &link.id)?;
             }
         }
+        if self.file.package.contains("xl/calcChain.xml") {
+            self.file.package.remove("xl/calcChain.xml");
+        }
         if self.workbook_changed {
             self.file.package.set(&owner, self.file.workbook.to_xml());
         }

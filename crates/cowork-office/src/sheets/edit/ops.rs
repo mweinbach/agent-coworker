@@ -446,7 +446,7 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "columns",
         r#"{"op":"columns","columns":"Budget!A:C","width":"auto"}"#,
-        r#""width" in characters or "auto". Optional: "hidden"."#,
+        r#""width" in characters, "auto", or "default". Optional: "hidden"."#,
     ),
     (
         "rows",

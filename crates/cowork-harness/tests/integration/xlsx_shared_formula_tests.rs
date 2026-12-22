@@ -6,9 +6,8 @@
 use std::io::{Cursor, Read, Write};
 
 use cowork_harness::ooxml::{
-    SpreadsheetBatchPatchOperation, SpreadsheetBatchPatchRequest, SpreadsheetEditResult,
-    SpreadsheetWorkbookRequest, SpreadsheetWorkbookSnapshotResult, patch_spreadsheet_batch,
-    read_spreadsheet_workbook_snapshot,
+    SpreadsheetBatchPatchOperation, SpreadsheetBatchPatchRequest, SpreadsheetWorkbookRequest,
+    SpreadsheetWorkbookSnapshotResult, patch_spreadsheet_batch, read_spreadsheet_workbook_snapshot,
 };
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
@@ -189,7 +188,7 @@ fn editing_a_shared_formula_master_keeps_followers_valid() {
         ],
         expected_file_version: None,
     });
-    assert_eq!(result, SpreadsheetEditResult::Ok { ok: true });
+    assert!(result.is_ok(), "{result:?}");
 
     let cells = read_cells(&w);
     assert_eq!(formula_of(&cells, "C1"), None);
@@ -228,7 +227,7 @@ fn editing_a_shared_formula_follower_writes_a_plain_formula() {
         }],
         expected_file_version: None,
     });
-    assert_eq!(result, SpreadsheetEditResult::Ok { ok: true });
+    assert!(result.is_ok(), "{result:?}");
     let cells = read_cells(&w);
     assert_eq!(formula_of(&cells, "C1").as_deref(), Some("A1*$B$1"));
     assert_eq!(formula_of(&cells, "C2").as_deref(), Some("A2*$B$1+1"));

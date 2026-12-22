@@ -8,8 +8,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use super::xml::{Document, Element};
 use crate::zip_guard::{
-    BoundedZipArchive, decode_utf8, open_bounded_zip, read_zip_bytes, relationship_part_path,
-    resolve_relationship_target,
+    BoundedZipArchive, decode_utf8, max_text_bytes, open_bounded_zip, read_zip_bytes,
+    relationship_part_path, resolve_relationship_target,
 };
 
 pub const RELATIONSHIPS: &str =
@@ -279,6 +279,14 @@ impl<'a> Package<'a> {
     /// Writes the package. Parts that did not change are copied as they are.
     pub fn save(&self) -> Result<Vec<u8>, String> {
         let failed = |e: zip::result::ZipError| format!("The file could not be written: {e}");
+        let too_large = |(name, content): (&String, &Option<Vec<u8>>)| {
+            content
+                .as_ref()
+                .is_some_and(|c| c.len() > max_text_bytes(name))
+        };
+        if self.changed.iter().any(too_large) {
+            return Err("The workbook would become too large to open again.".into());
+        }
         let mut writer = ZipWriter::new(Cursor::new(Vec::with_capacity(self.source.len())));
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         let mut written = HashSet::new();

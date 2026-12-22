@@ -726,9 +726,13 @@ impl Editor<'_> {
             None if hidden.is_none() => return Err("Give \"width\" or \"hidden\".".into()),
             None => false,
             Some(Size::Word(word)) if word == "auto" => true,
+            Some(Size::Word(word)) if word == "default" => false,
             Some(Size::Number(n)) if (0.0..=255.0).contains(n) => false,
             Some(_) => {
-                return Err("\"width\" is a number of characters up to 255, or \"auto\".".into());
+                return Err(
+                    "\"width\" is a number of characters up to 255, \"auto\", or \"default\"."
+                        .into(),
+                );
             }
         };
         if auto {
@@ -740,6 +744,13 @@ impl Editor<'_> {
             if let Some(Size::Number(n)) = width {
                 e.set_attr("width", &n.to_string());
                 e.set_attr("customWidth", "1");
+            }
+            if width
+                .as_ref()
+                .is_some_and(|w| matches!(w, Size::Word(w) if w == "default"))
+            {
+                e.remove_attr("width");
+                e.remove_attr("customWidth");
             }
             if e.attr("width").is_none() {
                 e.set_attr("width", &default.to_string());

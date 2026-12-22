@@ -92,7 +92,7 @@ New rows go before row 5. Formulas, charts, and names follow.
 {"op":"columns","columns":"Budget!A:C","width":"auto"}
 ```
 
-"width" in characters or "auto". Optional: "hidden".
+"width" in characters, "auto", or "default". Optional: "hidden".
 
 ## Sheets
 

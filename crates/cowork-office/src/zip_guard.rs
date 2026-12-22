@@ -78,6 +78,16 @@ impl BoundedZipArchive<'_> {
     }
 }
 
+/// Largest size of a text part. The cells of a workbook are data more than markup, and a sheet
+/// with 100,000 rows is common.
+pub fn max_text_bytes(part: &str) -> usize {
+    if part.starts_with("xl/worksheets/sheet") || part == "xl/sharedStrings.xml" {
+        MAX_OOXML_ENTRY_BYTES
+    } else {
+        MAX_OOXML_TEXT_CHARS
+    }
+}
+
 /// Validates and opens an OOXML ZIP archive, enforcing entry count, path confinement,
 /// cumulative uncompressed size, per-entry byte limits, and XML/rels text limits before extraction.
 pub fn open_bounded_zip(bytes: &[u8]) -> Result<BoundedZipArchive<'_>, String> {
@@ -118,9 +128,10 @@ pub fn open_bounded_zip(bytes: &[u8]) -> Result<BoundedZipArchive<'_>, String> {
                 "Office package part {raw_name} exceeds the {MAX_OOXML_ENTRY_BYTES}-byte limit."
             ));
         }
-        if is_xml_or_rels_part(&raw_name) && declared > MAX_OOXML_TEXT_CHARS as u64 {
+        if is_xml_or_rels_part(&raw_name) && declared > max_text_bytes(&raw_name) as u64 {
             return Err(format!(
-                "Office package XML part {raw_name} exceeds the {MAX_OOXML_TEXT_CHARS}-character text limit."
+                "Office package XML part {raw_name} exceeds the {}-character text limit.",
+                max_text_bytes(&raw_name)
             ));
         }
         total_uncompressed = total_uncompressed.saturating_add(declared);

@@ -612,7 +612,7 @@ fn spreadsheet_csv_and_lossless_xlsx_batch_patching_enforce_versions_and_preserv
         }],
         expected_file_version: Some(wb.file_version.clone()),
     });
-    assert_eq!(patch_ok, SpreadsheetEditResult::Ok { ok: true });
+    assert!(patch_ok.is_ok(), "{patch_ok:?}");
     let updated_csv = std::fs::read_to_string(&csv_path).unwrap();
     assert_eq!(updated_csv, "sep=;\r\nName;Score\r\nAlice;99\r\n");
 
@@ -714,7 +714,7 @@ fn spreadsheet_csv_and_lossless_xlsx_batch_patching_enforce_versions_and_preserv
         ],
         expected_file_version: None,
     });
-    assert_eq!(patch_xlsx, SpreadsheetEditResult::Ok { ok: true });
+    assert!(patch_xlsx.is_ok(), "{patch_xlsx:?}");
 
     let patched_bytes = std::fs::read(&xlsx_path).unwrap();
     let patched_zip = open_bounded_zip(&patched_bytes).unwrap();

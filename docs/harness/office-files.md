@@ -12,7 +12,7 @@ Open a file from the workspace explorer or a link in chat. Cowork can display a 
 | Word (`.docx`, `.docm`) | Read real pages with headers, footers, pictures, tables, footnotes, and comments. Zoom, select and copy text, search, and follow links. Edit in the page. | Cowork lays out the pages itself. Line and page breaks can differ from Word when a font is missing or a feature is not drawn. `.rtf` and `.odt` files open read-only as pages with their basic formatting: text looks, headings, lists, tables, links, and pictures, but no headers, footers, comments, or exact spacing. `.doc` files show their text only. |
 | Excel (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`), CSV, and TSV | Edit cells, formulas, and ranges, change formats, rows, columns, and sheets, and send a range to chat. | Sheets are drawn by Cowork with their formats, conditional formats, charts, and pictures. Each change is saved right away through the workspace server, which checks the version of the file. CSV and TSV files hold values only. |
 | Other Excel and OpenDocument spreadsheets (`.xlsb`, `.xls`, `.xlam`, `.xla`, `.ods`) | Browse the sheets and cells, copy a range, or send it to chat. | These files are read-only here. The agent can save one as `.xlsx`. Password-protected workbooks open in the default app. |
-| PowerPoint (`.pptx`, `.pptm`, `.ppsx`, `.potx`, `.ppt`) | Browse slides in the grid or filmstrip. Edit slides, shapes, text, tables, and notes, and present full screen. Legacy .ppt is preview-only. | Slides are drawn by Cowork with their theme, layouts, shapes, tables, and charts. No Office application is needed. |
+| PowerPoint (`.pptx`, `.pptm`, `.ppsx`, `.potx`, `.ppt`, `.pps`, `.pot`) | Browse slides in the grid or filmstrip. Edit slides, shapes, text, tables, and notes, and present full screen. Old files are [saved as new ones](#old-powerpoint-files). | Slides are drawn by Cowork with their theme, layouts, shapes, tables, and charts. No Office application is needed. |
 | Markdown and source files                          | Switch between editing and previewing supported text files.                                                                                                                                                                    | Choose **Edit** in the preview. Turn on **Canvas** in **Settings → Desktop → Optional features** to open supported files in Canvas automatically.                                                                                                                                                                                                                                                                                                     |
 
 ### Edit a Word document or PowerPoint deck
@@ -77,6 +77,16 @@ Each Office format has four tools. `<format>_read` returns structure and text, `
 - The general tools know these formats too. `read` returns the text of an Office or PDF file, `grep` searches in it, and `webFetch` names the right tools for one that it downloads. `write` and `edit` refuse these formats and name the right tool.
 - The Office and PDF tools mark text and pictures from a file as untrusted before a model sees them. Reads and writes go through the same sandbox rules, approvals, and locks as other files.
 - The tools are deferred, so a model finds them with tool search or through the skill. See [tool calling](tool-calling.md).
+
+### Old PowerPoint files
+
+Cowork opens the format of PowerPoint 97-2003 (`.ppt`, `.pps`, and `.pot`) by converting it to the current one in memory. The preview, the editor, and the agent tools all work on that converted deck, so shapes, text, tables, masters, notes, comments, links, sounds, and transitions can be edited like in any other deck.
+
+- Cowork does not write the old format. **Save as new file** puts the deck into a `.pptx` next to the original (`.ppsx` for `.pps`, `.potx` for `.pot`), and editing goes on in the new file. The old file is never changed. When the name is taken, choose another one with **Save a copy**.
+- `slides_edit` takes an old file with an `output` that ends in `.pptx`, `.ppsx`, or `.potx`. It refuses `in_place`.
+- A line above the slide, and `left_out` in the answers of the tools, name what the new file does not keep. Macros are always left out. Charts and other embedded objects show the picture that the old file has of them, and can be opened in PowerPoint.
+- Files with a password are refused. Remove the password in PowerPoint first.
+- A `.pot` file can also be a list of translations. Cowork looks at the contents to tell them apart, and `read`, `write`, and `edit` treat it as text.
 
 ### Skills that the built-in ones replace
 

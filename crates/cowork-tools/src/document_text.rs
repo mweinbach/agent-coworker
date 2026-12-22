@@ -25,10 +25,9 @@ impl DocumentKind {
         Some(match ext.as_str() {
             "docx" | "docm" | "dotx" | "dotm" | "doc" | "odt" => Self::Word,
             "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xls" | "xlsb" | "ods" => Self::Excel,
-            "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" | "ppt" | "pps" | "pot" => {
-                Self::PowerPoint
-            }
+            "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" | "ppt" | "pps" => Self::PowerPoint,
             "pdf" => Self::Pdf,
+            // A `.pot` file is more often a list of translations than a PowerPoint template.
             _ => return None,
         })
     }

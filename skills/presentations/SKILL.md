@@ -1,6 +1,6 @@
 ---
 name: presentations
-description: Use when a PowerPoint deck is the input or the result (.pptx, .pptm, .ppsx, .potx, .ppt). Read or summarize slides and speaker notes; build a new presentation or pitch deck; change text, layouts, pictures, tables, charts, or theme; add, copy, reorder, or delete slides; or check a deck for overflow and overlap.
+description: Use when a PowerPoint deck is the input or the result (.pptx, .pptm, .ppsx, .potx, .ppt, .pps). Read or summarize slides and speaker notes; build a new presentation or pitch deck; change text, layouts, pictures, tables, charts, or theme; add, copy, reorder, or delete slides; or check a deck for overflow and overlap.
 ---
 
 # Presentations
@@ -29,7 +29,7 @@ slides_render {"file": "review.pptx", "slides": "1-4", "dpi": 60}
 
 - The first form lists slide ids, titles, layouts, and the theme. The second lists each shape with its id, position, and text.
 - Slide ids such as `s257` stay the same when slides move. Positions do not.
-- An old `.ppt` file can be read and drawn, but not edited. Rebuild it with `slides_create` or ask for a .pptx.
+- Old files (`.ppt`, `.pps`, `.pot`) work like new ones, but `slides_edit` needs an `output` that ends in `.pptx` (`.ppsx` for a show, `.potx` for a template). The old file stays as it is. Tell the user what `left_out` names, and where the new file is.
 
 ## Create
 

@@ -640,6 +640,8 @@ pub(in super::super) fn render(
         .child(hairline(t));
     if office.leave.is_some() || office.error.is_some() {
         pane = pane.child(notice(office, k, t));
+    } else if let Some(old) = &office.old {
+        pane = pane.children(super::super::old::banner(old, &office.path, k, t));
     }
     if let Some(message) = &e.error {
         pane = pane.child(

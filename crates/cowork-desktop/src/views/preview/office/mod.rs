@@ -1,5 +1,6 @@
 //! Word and PowerPoint editing in the preview pane. The workspace owns the file. It sends the whole
 //! file, the editor changes it in this process, and the workspace takes the edited file back.
+mod old;
 mod slides;
 #[cfg(test)]
 mod tests;
@@ -47,7 +48,7 @@ const MAX_FILE_BYTES: usize = 28 * 1024 * 1024;
 /// A file that was opened in the background.
 enum Opened {
     Word(Box<Session>),
-    Slides(Deck, Vec<SlideRef>),
+    Slides(Deck, Vec<SlideRef>, Option<old::Old>),
 }
 
 /// An edited file being packed for saving.
@@ -62,6 +63,8 @@ pub(crate) struct OfficeEditor {
     path: String,
     slides: bool,
     deck: Option<Box<slides::DeckEditor>>,
+    /// Set while the open file has an old format, so that saving makes a new one.
+    old: Option<old::Old>,
     version: Option<FileChangeVersion>,
     word: Option<Box<word::Word>>,
     opening: Option<Receiver<Result<Opened, String>>>,
@@ -157,14 +160,15 @@ fn is_word(path: &str) -> bool {
     lower.ends_with(".docx") || lower.ends_with(".docm")
 }
 
-/// Whether the slide editor can open the file. The old .ppt format can only be read.
-fn is_deck(path: &str) -> bool {
-    is_presentation_preview_path(path) && !path.to_ascii_lowercase().ends_with(".ppt")
+/// Whether the slide editor can open the file. Some names are only known to be a presentation's
+/// once the file was looked at.
+fn is_deck(p: &FilePreviewState) -> bool {
+    is_presentation_preview_path(&p.path) || p.presentation.is_some()
 }
 
 pub(crate) fn editable(p: &FilePreviewState) -> bool {
     is_word(&p.path)
-        || is_deck(&p.path)
+        || is_deck(p)
         || (!p.is_binary
             && p.content.is_some()
             && !p.truncated
@@ -177,7 +181,7 @@ pub(crate) fn start(s: &mut AppState) {
     };
     let workspace_id = p.workspace_id.clone();
     let path = p.path.clone();
-    let slides = is_deck(&path);
+    let slides = is_deck(p);
     if !is_word(&path) && !slides {
         s.dispatch(Action::Chat(ChatAction::OpenCanvasDocument {
             workspace_id,
@@ -217,6 +221,7 @@ fn save(s: &mut AppState, save_as: Option<String>) {
         return;
     };
     let dirty = e.dirty();
+    let save_as = save_as.or_else(|| e.old.as_ref().map(|_| old::new_path(&e.path)));
     if e.busy() || e.version.is_none() || (save_as.is_none() && !dirty) {
         return;
     }
@@ -317,8 +322,9 @@ fn renew(s: &mut AppState, tx: &mut Tx) -> bool {
     let opened = opened.unwrap_or_else(|()| Err("Could not open this document.".into()));
     let shown = match (opened, e.word.as_deref_mut(), e.deck.as_deref_mut()) {
         (Ok(Opened::Word(session)), Some(word), _) => word.renew(*session),
-        (Ok(Opened::Slides(deck, slides)), _, Some(open)) => {
+        (Ok(Opened::Slides(deck, slides, old)), _, Some(open)) => {
             open.renew(deck, slides);
+            e.old = old;
             Ok(())
         }
         (Ok(_), ..) => return false,
@@ -340,14 +346,14 @@ fn renew(s: &mut AppState, tx: &mut Tx) -> bool {
 }
 
 /// Opens an Office file. Slow for a long one.
-fn open_file(file: &str, is_deck: bool) -> Result<Opened, String> {
+fn open_file(file: &str, path: &str, is_deck: bool) -> Result<Opened, String> {
     let bytes = BASE64
         .decode(file.as_bytes())
         .map_err(|_| "Could not read this document from the workspace.")?;
     if is_deck {
-        let deck = Deck::open(&bytes)?;
+        let (deck, old) = old::open(&bytes, path)?;
         let slides = deck.slides()?;
-        return Ok(Opened::Slides(deck, slides));
+        return Ok(Opened::Slides(deck, slides, old));
     }
     // Comments and changes carry the name of whoever is signed in to this computer.
     let author = ["USER", "USERNAME"]
@@ -367,7 +373,8 @@ fn finish_opening(s: &mut AppState) -> bool {
     };
     match opened.unwrap_or_else(|()| Err("Could not open this document.".into())) {
         Ok(Opened::Word(session)) => e.word = Some(word::Word::editor(*session)),
-        Ok(Opened::Slides(deck, slides)) => {
+        Ok(Opened::Slides(deck, slides, old)) => {
+            e.old = old;
             e.deck = Some(Box::new(slides::DeckEditor::new(deck, slides, e.page)));
             slides::start(s);
         }
@@ -416,7 +423,11 @@ fn save_as(s: &mut AppState, tx: &mut Tx) {
     }
     let source = e.path.clone();
     let workspace = e.workspace.clone();
-    let mut opts = build_save_canvas_dialog(Path::new(&source));
+    let suggested = match e.old {
+        Some(_) => old::new_path(&source),
+        None => source.clone(),
+    };
+    let mut opts = build_save_canvas_dialog(Path::new(&suggested));
     opts.title = "Save a copy in this workspace".into();
     tx.save_file(opts, move |s: &mut AppState, result, _| {
         let Some(e) = s
@@ -575,7 +586,9 @@ impl AppState {
         let parsed = result.and_then(|v| {
             if v["ok"] != true {
                 if let Some(kind) = v["error"]["kind"].as_str() {
-                    e.stale |= matches!(kind, "conflict" | "file_changed" | "version_conflict");
+                    // A new file for an old one only conflicts with the name it wants.
+                    e.stale |= e.old.is_none()
+                        && matches!(kind, "conflict" | "file_changed" | "version_conflict");
                 }
                 return Err(v["error"]["message"]
                     .as_str()
@@ -597,8 +610,10 @@ impl AppState {
         };
         let saved = method == SAVE;
         let path = snapshot.path.clone();
+        let mut replaced = None;
         if saved && path != e.path {
-            e.path = path.clone();
+            let before = std::mem::replace(&mut e.path, path.clone());
+            replaced = e.old.take().map(|_| before);
             if let Some(p) = self.active_file_preview.as_mut() {
                 p.path = path.clone();
                 p.title = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
@@ -614,7 +629,9 @@ impl AppState {
         if !saved {
             let file = snapshot.file.unwrap_or_default();
             let is_deck = e.slides;
-            e.opening = Some(background(now, waker, move || open_file(&file, is_deck)));
+            e.opening = Some(background(now, waker, move || {
+                open_file(&file, &path, is_deck)
+            }));
             return true;
         }
         e.outcome = "Saved";
@@ -638,6 +655,9 @@ impl AppState {
         }
         if let Some(exit) = next {
             finish(self, exit);
+        }
+        if let Some(before) = replaced {
+            old::tell_saved(self, &before, &path);
         }
         look(self);
         true
@@ -677,7 +697,8 @@ impl AppState {
             } else {
                 let file = new.file.unwrap_or_default();
                 let is_deck = e.slides;
-                let work = move || open_file(&file, is_deck);
+                let path = e.path.clone();
+                let work = move || open_file(&file, &path, is_deck);
                 e.newer = Some((new.version, background(now, waker, work)));
             }
         }

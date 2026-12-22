@@ -1449,9 +1449,12 @@ pub struct FilePreviewState {
 /// Returns `true` for PowerPoint deck paths backed by `cowork/workspace/presentation/preview`.
 pub fn is_presentation_preview_path(path: &str) -> bool {
     let lower = path.trim().to_ascii_lowercase();
-    [".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".ppt"]
-        .iter()
-        .any(|extension| lower.ends_with(extension))
+    // A .pot file can also be a list of translations, so [`crate::native`] looks into it.
+    [
+        ".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".ppt", ".pps",
+    ]
+    .iter()
+    .any(|extension| lower.ends_with(extension))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

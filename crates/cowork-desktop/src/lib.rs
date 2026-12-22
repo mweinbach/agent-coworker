@@ -539,8 +539,16 @@ fn show_sample_document(state: &mut AppState, edit: bool) {
 
 /// The slide editor with a small deck. `COWORK_SCENE_SLIDES` poses it: `select`, `type`,
 /// `insert`, `layout`, `fill`, `arrange`, `shape-menu`, `slides`, or `show` for the slide show.
+/// `COWORK_SCENE_FILE` names a presentation to open instead.
 fn scene_slides_editor(state: &mut AppState) {
     scene_comparison(state);
+    if let Ok(path) = std::env::var("COWORK_SCENE_FILE") {
+        match std::fs::read(&path) {
+            Ok(deck) => open_slides_scene(state, &path, &deck),
+            Err(err) => eprintln!("Could not read {path}: {err}"),
+        }
+        return;
+    }
     let spec = serde_json::json!({
         "theme": "clean",
         "title": "Third quarter review",
@@ -566,10 +574,15 @@ fn scene_slides_editor(state: &mut AppState) {
         Ok(deck) => deck,
         Err(err) => return eprintln!("Could not build the sample deck: {err}"),
     };
+    open_slides_scene(state, "Quarterly review.pptx", &deck);
+}
+
+fn open_slides_scene(state: &mut AppState, path: &str, deck: &[u8]) {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let preview = state::FilePreviewState {
         workspace_id: "ws-demo".into(),
-        path: "Quarterly review.pptx".into(),
-        title: "Quarterly review.pptx".into(),
+        path: name.into(),
+        title: name.into(),
         is_binary: true,
         presentation: Some(Box::default()),
         ..Default::default()
@@ -579,7 +592,7 @@ fn scene_slides_editor(state: &mut AppState) {
     ))));
     state.shell_ui.preview_maximized = true;
     state.preview_ui.active_slide = 1;
-    views::preview::office::open_sample(state, &deck);
+    views::preview::office::open_sample(state, deck);
 }
 
 fn seed_vendor_handoff(state: &mut AppState, open: bool) {

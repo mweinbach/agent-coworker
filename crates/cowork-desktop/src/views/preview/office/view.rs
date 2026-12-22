@@ -131,12 +131,16 @@ pub(super) fn save_buttons(e: &OfficeEditor, k: &Kit) -> El {
                 .key("office-save-as"),
         )
         .child(
-            primary_button(if e.busy() { "Saving…" } else { "Save" })
-                .control_size(ControlSize::Small)
-                .disabled(!e.dirty() || e.busy())
-                .on_press(|s: &mut AppState| save(s, None))
-                .build(k)
-                .key("office-save"),
+            primary_button(match e.old {
+                _ if e.busy() => "Saving…",
+                Some(_) => "Save as new file",
+                None => "Save",
+            })
+            .control_size(ControlSize::Small)
+            .disabled((!e.dirty() && e.old.is_none()) || e.busy())
+            .on_press(|s: &mut AppState| save(s, None))
+            .build(k)
+            .key("office-save"),
         )
 }
 

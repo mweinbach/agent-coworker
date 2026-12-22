@@ -68,6 +68,7 @@ impl BuiltinTool for OfficeToPdfTool {
             let layout = match DocumentKind::from_path(&source) {
                 _ if matches!(&*extension, "csv" | "tsv") => sheets::layout,
                 _ if matches!(&*extension, "rtf" | "odt") => docs::layout,
+                _ if extension == "pot" => slides::layout,
                 _ if extension == "doc" => {
                     return Err(
                         "Only the text of a .doc file can be read, not its pages. Read it with doc_read, make a .docx with doc_create, and convert that."

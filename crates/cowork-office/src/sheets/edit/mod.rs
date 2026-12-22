@@ -6,6 +6,7 @@
 mod cells;
 mod chart;
 mod drawings;
+pub mod live;
 mod objects;
 mod ops;
 mod relocate;

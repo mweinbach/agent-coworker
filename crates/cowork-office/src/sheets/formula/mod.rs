@@ -12,5 +12,5 @@ pub mod token;
 pub use eval::compare;
 pub use functions::is_supported;
 pub use recalc::{
-    ArrayNeed, Calculator, Kept, Outcome, Scope, array_need, on_large_stack, recalculate,
+    Answer, ArrayNeed, Calculator, Kept, Outcome, Scope, array_need, on_large_stack, recalculate,
 };

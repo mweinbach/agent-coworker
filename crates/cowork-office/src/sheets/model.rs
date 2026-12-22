@@ -719,6 +719,17 @@ pub struct Drawing {
     pub kind: DrawingKind,
 }
 
+/// A shape or a button on a sheet that runs a macro.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MacroButton {
+    /// The macro as the file names it, such as `Module1.Update`.
+    pub macro_name: String,
+    pub text: String,
+    pub anchor: Anchor,
+    /// Whether it is also one of the drawings, or else a plain button.
+    pub is_drawing: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageSetup {
     pub landscape: bool,
@@ -772,6 +783,8 @@ pub struct Comment {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Sheet {
     pub name: String,
+    /// The name of the sheet's module in the macros of the workbook.
+    pub code_name: Option<String>,
     pub visibility: Visibility,
     /// The part of the file that holds the sheet, when it has one.
     pub part: String,
@@ -791,6 +804,7 @@ pub struct Sheet {
     pub conditional: Vec<CondRule>,
     pub validations: Vec<Validation>,
     pub drawings: Vec<Drawing>,
+    pub buttons: Vec<MacroButton>,
     pub links: Vec<(Area, String)>,
     pub comments: Vec<Comment>,
     pub page: PageSetup,
@@ -924,6 +938,8 @@ pub struct Workbook {
     pub sheets: Vec<Sheet>,
     /// The sheet shown when the file opens.
     pub active: usize,
+    /// The name of the workbook's own module in its macros.
+    pub code_name: Option<String>,
     /// Never empty. The first one is the default.
     pub styles: Vec<Style>,
     pub names: Vec<DefinedName>,
@@ -939,6 +955,7 @@ impl Workbook {
             date1904: false,
             sheets: Vec::new(),
             active: 0,
+            code_name: None,
             styles: vec![Style::default()],
             names: Vec::new(),
             theme: Theme::default(),

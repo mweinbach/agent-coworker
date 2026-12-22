@@ -113,6 +113,7 @@ fn handle_command(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ if ev.is_command('a') => v.choose_all(),
         _ if ev.is_command('c') && !shift => copy(s, false, tx),
         _ if ev.is_command('x') && !shift => copy(s, true, tx),
+        _ if ev.is_command('v') && shift && v.can_edit => paste_values(tx),
         _ if ev.is_command('z') && !shift => undo(s),
         _ if ev.is_command('z') || ev.is_command('y') => redo(s),
         _ if ev.is_command('d') && v.can_edit => fill_selection(s, true),
@@ -216,14 +217,21 @@ fn fill_with_typed(s: &mut AppState) -> bool {
     true
 }
 
+/// Pastes what cells show, without their look and formulas.
+pub(super) fn paste_values(tx: &mut Tx) {
+    tx.read_clipboard(|s: &mut AppState, content, tx| {
+        paste(s, content, true);
+        tx.settle();
+    });
+}
+
 /// Handles text pasted into the field. False leaves it to the field.
 pub(super) fn handle_paste(s: &mut AppState, content: &ClipboardContent, tx: &mut Tx) -> bool {
     let is_ready = view(s).is_some_and(|v| v.is_ready() && v.can_edit);
     if !is_ready {
         return false;
     }
-    let text = content.text().to_owned();
-    paste(s, &text);
+    paste(s, content, false);
     tx.settle();
     true
 }

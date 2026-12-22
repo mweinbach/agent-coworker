@@ -262,11 +262,12 @@ fn cell_rows(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
     }
     let paste_row = item("Paste", |_, tx| {
         tx.read_clipboard(|s: &mut AppState, content, _| {
-            let text = content.text().to_owned();
-            paste(s, &text);
+            paste(s, content, false);
         });
     });
     rows.push(shortcut(paste_row, "cmd+v").build(k, t));
+    let values_row = item("Paste values", |_, tx| super::keys::paste_values(tx));
+    rows.push(shortcut(values_row, "cmd+shift+v").build(k, t));
     let area = v.area();
     let sheet = v.sheet().name.clone();
     let (is_rows, is_cols) = (area.is_all_cols(), area.is_all_rows());

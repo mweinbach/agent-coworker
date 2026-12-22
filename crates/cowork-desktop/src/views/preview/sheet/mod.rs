@@ -12,6 +12,7 @@ mod icons;
 mod keys;
 mod menus;
 mod raw;
+mod rich;
 mod sample;
 mod select;
 #[cfg(test)]
@@ -26,7 +27,7 @@ use cowork_office::sheets::layout::SheetCanvas;
 use cowork_office::sheets::model::{Area, FileKind, Sheet, Style, Visibility, Workbook};
 use cowork_office::sheets::{self, convert::edit_file, edit::full_name, edit::parse_ops};
 use data_encoding::BASE64;
-use rune::{Color, El, TextEdit, Tx, col};
+use rune::{ClipboardContent, Color, El, TextEdit, Tx, col};
 use rune_kit::Kit;
 use serde_json::{Value, json};
 
@@ -1013,18 +1014,24 @@ fn copy(s: &mut AppState, is_cut: bool, tx: &mut Tx) {
     }
 }
 
-/// Puts copied cells, or text from another program, where the chosen cells are.
-fn paste(s: &mut AppState, text: &str) {
+/// Puts copied cells, or the content of another program, where the chosen cells are. A plain paste
+/// leaves out looks and formulas.
+fn paste(s: &mut AppState, content: &ClipboardContent, is_plain: bool) {
     let Some(v) = view_mut(s) else { return };
-    if text.is_empty() {
-        return;
-    }
+    let text = content.text();
     let area = v.area();
     let own = v.copied.take_if(|c| {
         c.text == text.replace("\r\n", "\n") && v.book.sheet_index(&c.sheet).is_some()
     });
     let Some(copied) = own else {
-        let mut rows = clipboard::from_text(text);
+        let formatted = content.html().filter(|_| !is_plain).and_then(rich::read);
+        if text.is_empty() && formatted.is_none() {
+            return;
+        }
+        let mut rows = match &formatted {
+            Some(cells) => cells.rows.clone(),
+            None => clipboard::from_text(text),
+        };
         let cols = rows.iter().map(Vec::len).max().unwrap_or(1);
         for row in &mut rows {
             row.resize(cols, String::new());
@@ -1043,17 +1050,23 @@ fn paste(s: &mut AppState, text: &str) {
             && v.covered(to).iter().any(|(row, col)| {
                 !values[(row - to.top) as usize][(col - to.left) as usize].is_empty()
             });
-        let op = v.set(to, values);
-        let is_made = change(s, Change::edit(vec![op]).choosing(to));
+        let mut ops = vec![v.set(to, values)];
+        ops.extend(formatted.iter().flat_map(|cells| cells.looks(v, to)));
+        let is_made = change(s, Change::edit(ops).choosing(to));
         if let Some(v) = view_mut(s).filter(|_| is_made && is_lost) {
             v.error = Some("Values that belong under merged cells were not pasted.".into());
         }
         return;
     };
     let from = copied.area;
-    let what = if v.is_text_file() { "values" } else { "all" };
+    let is_cut = copied.is_cut && !is_plain;
+    let what = if is_plain || v.is_text_file() {
+        "values"
+    } else {
+        "all"
+    };
     let source = full_name(&copied.sheet, from);
-    let (to, ops) = if copied.is_cut {
+    let (to, ops) = if is_cut {
         let to = target(Area::cell(area.top, area.left), from.rows(), from.cols());
         let index = v.book.sheet_index(&copied.sheet).unwrap_or_default();
         let moved = moved(v, index, from, to, &source);
@@ -1065,7 +1078,7 @@ fn paste(s: &mut AppState, text: &str) {
     };
     // What was copied can be pasted again, unless this paste changes it.
     let keeps_copy =
-        !copied.is_cut && (copied.sheet != v.sheet().name || copied.area.intersect(to).is_none());
+        !is_cut && (copied.sheet != v.sheet().name || copied.area.intersect(to).is_none());
     let paste = Change {
         keeps_copy,
         ..Change::edit(ops).choosing(to)

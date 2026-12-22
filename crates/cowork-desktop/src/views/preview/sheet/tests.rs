@@ -1121,3 +1121,63 @@ fn a_renamed_sheet_goes_on_with_its_new_version() {
         (&json!("/ws/plan.xlsx"), &json!("v1"))
     );
 }
+
+fn copied(html: &str, text: &str) -> ClipboardContent {
+    ClipboardContent::new(text).with_html(html)
+}
+
+#[test]
+fn a_table_from_a_web_page_keeps_its_look() {
+    let mut rt = workbook(json!([[null]]));
+    click(&mut rt, "B2");
+    let page = copied(
+        "<p>Costs</p><table border=1><tr><th colspan=2 style='background:#1f3864;color:#fff'>2026</th></tr>\
+         <tr><td>Rent</td><td align=right>$1,200.50</td></tr>\
+         <tr><td><a href='https://example.com/x'>Travel</a></td><td align=right>12%</td></tr></table>",
+        "Costs\n2026\nRent\t$1,200.50\nTravel\t12%",
+    );
+    rt.update(move |s, _| paste(s, &page, false));
+    settle(&mut rt);
+    assert_eq!(chosen(&rt), "B2:C5");
+    for (cell, value) in [
+        ("B2", "Costs"),
+        ("B3", "2026"),
+        ("B4", "Rent"),
+        ("C4", "1200.5"),
+    ] {
+        assert_eq!(input(&rt, cell), value, "{cell}");
+    }
+    let v = sheet(&rt);
+    let style = |name: &str| {
+        let at = Area::parse(name).unwrap();
+        v.book.style(v.sheet().style_at(at.top, at.left)).clone()
+    };
+    assert_eq!(v.sheet().merges, [Area::parse("B3:C3").unwrap()]);
+    assert!(style("B3").font.bold && !style("B4").font.bold);
+    assert_ne!(style("B3").fill, style("B4").fill);
+    assert_ne!(style("C4").number_format, style("B4").number_format);
+    // One undo takes all of it back.
+    press_key(&mut rt, Key::Command('z'), CMD);
+    assert_eq!(input(&rt, "B4"), "");
+    assert!(sheet(&rt).sheet().merges.is_empty());
+}
+
+#[test]
+fn pasted_values_leave_formulas_and_looks_behind() {
+    let mut rt = workbook(json!([[2, "=A1*3"]]));
+    click(&mut rt, "B1");
+    rt.update(|s, _| format(s, json!({"bold": true})));
+    settle(&mut rt);
+    let mut text = String::new();
+    rt.update(|s, tx| copy(s, true, tx));
+    text.push_str(&sheet(&rt).copied.as_ref().unwrap().text);
+    click(&mut rt, "D4");
+    rt.update(move |s, _| paste(s, &ClipboardContent::new(text), true));
+    settle(&mut rt);
+    assert_eq!(
+        (input(&rt, "D4").as_str(), input(&rt, "B1").as_str()),
+        ("6", "=A1*3")
+    );
+    let v = sheet(&rt);
+    assert!(!v.book.style(v.sheet().style_at(3, 3)).font.bold);
+}

@@ -1,4 +1,4 @@
-//! Makes long documents and times the engine on them.
+//! Makes long documents and presentations, and times the engine on them.
 //!
 //!     cargo run --release -p cowork-office --example long_documents -- make <folder> [pages]
 //!     cargo run --release -p cowork-office --example long_documents -- time <file>...
@@ -7,6 +7,9 @@
 //! `time` does what the app does with an open document: shows it, finds a word, types, and undoes.
 //! `sum` prints a checksum of all that is drawn, to compare two versions of the engine. Run `time`
 //! with one file under `/usr/bin/time -l` to see the memory of the whole process.
+//!
+//! `make` also writes a presentation with a quarter as many slides, which `time` opens, draws, and
+//! edits.
 //!
 //! macOS can make a .doc file from the .rtf file: `textutil -convert doc long-2000.rtf`.
 
@@ -20,6 +23,8 @@ use std::time::Instant;
 use cowork_office::docs::session::{Session, Toggle, save};
 use cowork_office::docs::to_docx;
 use cowork_office::render::PageSelection;
+use cowork_office::slides::{self, Deck, DrawOptions, Files};
+use serde_json::{Value, json};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
@@ -351,19 +356,94 @@ fn make(folder: &Path, pages: usize) -> Outcome {
     let report = report(pages);
     docx(&folder.join(format!("long-{pages}.docx")), &report)?;
     rtf(&folder.join(format!("long-{pages}.rtf")), &report)?;
-    odt(&folder.join(format!("long-{pages}.odt")), &report)
+    odt(&folder.join(format!("long-{pages}.odt")), &report)?;
+    pptx(&folder.join(format!("long-{}.pptx", pages / 4)), pages / 4)
+}
+
+fn pptx(path: &Path, count: usize) -> Outcome {
+    let slides: Vec<Value> = (0..count)
+        .map(|i| match i % 4 {
+            0 => json!({"layout": "section", "title": format!("Part {}", i / 4 + 1)}),
+            1 => json!({"layout": "table", "title": format!("Table {i}"), "table": {"rows": [
+                ["Region", "Units", "Price"], ["North", i, i * 3], ["South", i + 1, i * 5]]}}),
+            2 => json!({"layout": "chart", "title": format!("Chart {i}"), "chart": {
+                "type": "column", "categories": ["A", "B", "C"],
+                "series": [{"name": "Units", "values": [i, i + 4, i + 2]}]}}),
+            _ => json!({"layout": "content", "title": format!("Slide {i}"),
+                "body": WORDS.map(|w| format!("- The {w} region in this quarter")).join("\n")}),
+        })
+        .collect();
+    let spec = json!({"title": "Long", "slides": slides});
+    let (deck, _) = slides::create(spec.as_object().ok_or("no outline")?, &Files::default())?;
+    fs::write(path, deck.save()?)?;
+    Ok(())
+}
+
+fn took(what: &str, start: Instant) {
+    println!(
+        "  {what:<28} {:8.1} ms",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+}
+
+fn time_slides(bytes: &[u8]) -> Outcome {
+    let start = Instant::now();
+    let mut deck = Deck::open(bytes)?;
+    let list = deck.slides()?;
+    took(&format!("opened {} slides", list.len()), start);
+    let draw = |deck: &Deck, index: usize| {
+        let options = DrawOptions {
+            prompts: true,
+            ..DrawOptions::default()
+        };
+        deck.draw(&list[index].part, index + 1, options)
+    };
+    let start = Instant::now();
+    draw(&deck, 0)?;
+    took("drew the first slide", start);
+    let start = Instant::now();
+    for index in 0..list.len() {
+        draw(&deck, index)?;
+    }
+    took("drew all slides", start);
+    let mut versions = Vec::new();
+    for index in [0, list.len() / 2, list.len() - 1] {
+        let slide = &list[index].id;
+        for (what, op) in [
+            (
+                "changed notes",
+                json!({"op": "set_notes", "slide": slide, "text": "New"}),
+            ),
+            (
+                "copied a slide",
+                json!({"op": "duplicate_slide", "slide": slide}),
+            ),
+            (
+                "moved a slide",
+                json!({"op": "move_slide", "slide": slide, "position": 2}),
+            ),
+        ] {
+            let start = Instant::now();
+            versions.push(deck.clone());
+            deck.edit(&[op], &Files::default())?;
+            deck.slides()?;
+            draw(&deck, index)?;
+            took(&format!("{what} at {}", index + 1), start);
+        }
+    }
+    let start = Instant::now();
+    let bytes = deck.save()?;
+    took(&format!("saved {} bytes", bytes.len()), start);
+    Ok(())
 }
 
 fn time(path: &str) -> Outcome {
     let bytes = fs::read(path)?;
     println!("{path} ({:.1} MB)", bytes.len() as f64 / 1e6);
+    if path.ends_with(".pptx") || path.ends_with(".ppt") {
+        return time_slides(&bytes);
+    }
     let start = Instant::now();
-    let took = |what: &str, start: Instant| {
-        println!(
-            "  {what:<28} {:>8.1} ms",
-            start.elapsed().as_secs_f64() * 1e3
-        );
-    };
     let bytes = match to_docx(&bytes) {
         Some(converted) => converted?.bytes,
         None => bytes,

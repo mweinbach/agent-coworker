@@ -15,13 +15,20 @@ use crate::state::{FilePreviewState, PreviewImage};
 use crate::views::preview::{PresentationPreviewData, office::word::WordPreview, pdf::PdfPreview};
 
 pub const DEFAULT_PREVIEW_MAX_BYTES: usize = 15 * 1024 * 1024;
-/// Spreadsheets show only what is in view, so they can be as large as the engine reads.
-pub const SPREADSHEET_MAX_BYTES: usize = cowork_office::MAX_OOXML_COMPRESSED_BYTES;
+/// Spreadsheets and documents draw only what is in view, so they can be as large as the engine
+/// reads.
+pub const OFFICE_MAX_BYTES: usize = cowork_office::MAX_OOXML_COMPRESSED_BYTES;
+/// Scanned pages make long PDFs large.
+pub const PDF_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// How much of a file is read for its preview.
 pub fn preview_max_bytes(path: &Path) -> usize {
     match classify_file_preview_kind(path) {
-        FilePreviewKind::Csv | FilePreviewKind::Xlsx => SPREADSHEET_MAX_BYTES,
+        FilePreviewKind::Csv
+        | FilePreviewKind::Xlsx
+        | FilePreviewKind::Docx
+        | FilePreviewKind::WordText => OFFICE_MAX_BYTES,
+        FilePreviewKind::Pdf => PDF_MAX_BYTES,
         _ => DEFAULT_PREVIEW_MAX_BYTES,
     }
 }
@@ -718,6 +725,28 @@ mod tests {
         );
         let cost = sp.book.sheets[0].cell(1, 1).expect("a value in B2");
         assert_eq!(sp.book.shown(cost).text, "120.50");
+    }
+
+    #[test]
+    fn long_documents_open_past_the_limit_for_other_files() {
+        let tmp = tempdir().unwrap();
+        let root = vec![tmp.path().to_path_buf()];
+        let filler = "x".repeat(DEFAULT_PREVIEW_MAX_BYTES);
+        for (name, text) in [
+            ("a.rtf", format!(r"{{\rtf1 Hello{{\*\unknown {filler}}}}}")),
+            ("a.txt", filler.clone() + "x"),
+        ] {
+            let path = tmp.path().join(name);
+            fs::write(&path, text).unwrap();
+            let limit = preview_max_bytes(&path);
+            let preview = load_file_preview_state(&root, "ws-1", &path, limit).unwrap();
+            let is_pages = matches!(preview.image, Some(PreviewImage::Word(_)));
+            assert_eq!(
+                (is_pages, preview.truncated),
+                (name == "a.rtf", name == "a.txt")
+            );
+            assert_eq!(preview.error, None);
+        }
     }
 
     #[test]

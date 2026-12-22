@@ -4273,6 +4273,99 @@ pub(super) mod tests {
         assert!(!tp.range_rects(0..tp.chars.len()).is_empty());
     }
 
+    /// Prints how long the slow parts take, for comparing versions.
+    #[test]
+    fn a_long_pdf_opens_searches_and_changes_without_reading_every_page() {
+        const PAGES: usize = 3000;
+        let mut data = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        let kids: String = (0..PAGES).map(|i| format!("{} 0 R ", 4 + 2 * i)).collect();
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!("<< /Type /Pages /Kids [{kids}] /Count {PAGES} >>"),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        for i in 0..PAGES {
+            let line = |l| {
+                format!(
+                    "1 0 0 1 72 {} Tm (Line {l} of page {i} for the plan) Tj\n",
+                    720 - l * 14
+                )
+            };
+            let text: String = (0..45).map(line).collect();
+            let stream = format!("BT /F1 11 Tf\n{text}ET\n");
+            objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>", 5 + 2 * i));
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{stream}endstream",
+                stream.len()
+            ));
+        }
+        for object in objects {
+            offsets.push(data.len());
+            data.push_str(&format!("{} 0 obj\n{object}\nendobj\n", offsets.len()));
+        }
+        let (xref, size) = (data.len(), offsets.len() + 1);
+        data.push_str(&format!("xref\n0 {size}\n0000000000 65535 f \n"));
+        for offset in offsets {
+            data.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        data.push_str(&format!(
+            "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+        ));
+
+        let took = |what: &str, start: Instant| {
+            eprintln!("{what}: {:.1} ms", start.elapsed().as_secs_f64() * 1000.);
+        };
+        let start = Instant::now();
+        let mut rt = runtime(read_pdf(data.as_bytes()));
+        took("opened", start);
+        let doc_id = pdf_handle(&rt).doc_id();
+        assert_eq!(pdf_handle(&rt).page_count(), PAGES);
+
+        let start = Instant::now();
+        rt.update(|s, tx| jump_to_page(s, doc_id, PAGES - 1, None, tx));
+        rt.frame(0.016);
+        rt.frame(0.016);
+        took("went to the last page", start);
+        assert_eq!(doc_view(&rt).current_page, PAGES - 1);
+        rect(&rt, &format!("pdf-page-{}", PAGES - 1));
+
+        let start = Instant::now();
+        rt.update(|s, _| {
+            s.preview_ui.pdf.find_edit.text = "plan".into();
+            update_find_query(s, doc_id);
+        });
+        let mut slowest = 0.0_f64;
+        while !doc_view(&rt).search.done {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "search timed out"
+            );
+            let turn = Instant::now();
+            rt.update(|s, tx| {
+                poll(s, tx);
+            });
+            rt.frame(0.016);
+            slowest = slowest.max(turn.elapsed().as_secs_f64() * 1000.);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        took("found all", start);
+        eprintln!("slowest turn while searching: {slowest:.1} ms");
+        assert_eq!(doc_view(&rt).search.total_hits, PAGES * 45);
+
+        for turn in ["first", "second"] {
+            let start = Instant::now();
+            rt.update(|s, tx| rotate_current_page(s, doc_id, tx));
+            rt.frame(0.016);
+            took(&format!("{turn} rotation"), start);
+        }
+        assert!(doc_view(&rt).dirty());
+        let start = Instant::now();
+        rt.update(|s, tx| undo_or_redo(s, doc_id, false, tx));
+        rt.frame(0.016);
+        took("undid it", start);
+    }
+
     #[test]
     fn pdf_annotations_rotate_undo_and_durable_save_roundtrip() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,5 +1,6 @@
 //! Signed runtimes published with LibreOffice and Poppler stay installable and usable: their files
-//! are verified and kept on disk, but Cowork never runs them or exposes their paths.
+//! are verified and kept on disk, but Cowork never runs them or exposes their paths. Later runtimes
+//! do not have these files at all.
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -18,8 +19,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::runtime_packs_and_uv::{
-    build_exact_published_ts_v1_zip, canonical_temp_dir, populate_full_runtime_staging,
-    test_keypair,
+    build_exact_published_ts_v1_zip, build_published_v1_zip, canonical_temp_dir,
+    populate_full_runtime_staging, test_keypair,
 };
 
 const VERSION: &str = "2026-06-22";
@@ -267,6 +268,25 @@ fn published_v1_runtime_with_libreoffice_installs_without_running_or_exposing_it
     rewrite_sealed(&soffice, b"#!/bin/bash\nexit 0\n");
     verify_installed_runtime(&installed.root_dir, &fx.trusted_keys, true)
         .expect_err("a changed LibreOffice file must be rejected");
+}
+
+#[test]
+fn published_v1_runtime_without_libreoffice_installs() {
+    let fx = Fixture::new();
+    let (key_id, signing_key, _) = test_keypair();
+    let zip = fx.root.join("cowork-runtime.zip");
+    build_published_v1_zip(
+        &zip,
+        VERSION,
+        &resolve_host_asset().unwrap(),
+        &key_id,
+        &signing_key,
+        false,
+    );
+    let installed = install_v1_zip_runtime(&zip, &fx.opts()).unwrap();
+    assert_libreoffice_is_not_exposed(&installed);
+    assert!(!installed.root_dir.join("dependencies/bin/soffice").exists());
+    verify_installed_runtime(&installed.root_dir, &fx.trusted_keys, true).unwrap();
 }
 
 #[test]

@@ -1,8 +1,9 @@
 //! Older skills for Office files and PDFs that the built-in ones replace.
 //!
-//! They came from the `workspace-tools` marketplace plugin, or from the runtime before that, and
-//! rely on LibreOffice and Python. Nothing is deleted: a replaced skill is only left out while its
-//! built-in successor is available. An explicit `true` for one in `plugins.json` brings it back, and
+//! They came from the `workspace-tools` marketplace plugin, or from the runtime before that. That
+//! plugin stays in the marketplace for older Cowork versions, which run its scripts with LibreOffice
+//! and Python. Nothing is deleted: a replaced skill is only left out while its built-in successor is
+//! available. An explicit `true` for one in `plugins.json` brings it back, and
 //! skills that a user wrote or installed from elsewhere are never affected.
 
 use std::path::Path;
@@ -75,6 +76,15 @@ pub fn plugin_skill_replacement(
             .is_some_and(|repo| repo.eq_ignore_ascii_case(MARKETPLACE_REPO));
     let from_runtime = install["bootstrap"]["name"] == RUNTIME_BOOTSTRAP;
     (from_marketplace || from_runtime).then_some(new)
+}
+
+/// Whether the built-in skills cover everything in a plugin that a marketplace offers.
+pub fn marketplace_plugin_is_built_in(config: &AgentConfig, repo: &str, plugin: &str) -> bool {
+    plugin == PLUGIN
+        && repo.eq_ignore_ascii_case(MARKETPLACE_REPO)
+        && REPLACED
+            .iter()
+            .all(|(old, _)| built_in(config, old).is_some())
 }
 
 /// The built-in skill that replaces one the app itself once put in `~/.cowork/skills`.

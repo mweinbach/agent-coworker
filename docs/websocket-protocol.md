@@ -1137,6 +1137,7 @@ Changes in `7.53`:
 - `cowork/workspace/spreadsheet/patch` accepts `saveAs` for a new file next to the original, and the engine operation `change_macros`.
 - `cowork/workspace/spreadsheet/patch` with `saveAs` also takes `.xls`, `.xlt`, `.xla`, `.xlsb`, and `.ods` files, and `restore` or `replace` for the whole new file. `workbook` and `version` read these files too.
 - Removed the LibreOffice runtime check. Cowork draws and converts Office files itself.
+- A skill of an installed plugin has `replacedBy` when Cowork uses a built-in skill instead of it. A plugin in `cowork/marketplaces/detail` has `builtIn: true` when the built-in skills cover it, and `availablePlugins` leaves it out.
 
 Changes in `7.52`:
 

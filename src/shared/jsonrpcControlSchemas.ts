@@ -1051,6 +1051,7 @@ const pluginSkillSummarySchema = z
     skillPath: z.string(),
     triggers: z.array(z.string()),
     interface: skillInterfaceSchema.optional(),
+    replacedBy: z.string().optional(),
   })
   .passthrough();
 
@@ -1379,6 +1380,7 @@ const marketplaceDetailPluginEntrySchema = z
     installSource: z.string().optional(),
     skills: z.array(z.string()),
     mcpServers: z.array(z.string()),
+    builtIn: z.boolean().optional(),
   })
   .passthrough();
 

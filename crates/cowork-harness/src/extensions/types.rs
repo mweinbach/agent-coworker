@@ -272,6 +272,9 @@ pub struct PluginSkillSummaryWire {
     pub triggers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface: Option<SkillInterfaceMetadata>,
+    /// The built-in skill that Cowork uses instead of this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +354,9 @@ pub struct MarketplacePluginCatalogEntry {
     pub marketplace: MarketplaceMetadataWire,
     pub install_source: String,
     pub warnings: Vec<String>,
+    /// The built-in skills cover this plugin, so there is no reason to install it.
+    #[serde(skip)]
+    pub built_in: bool,
 }
 
 /// Strict snapshot matching `pluginCatalogSnapshotSchema` (`.strict()`).
@@ -450,6 +456,9 @@ pub struct MarketplaceDetailPluginEntry {
     pub install_source: Option<String>,
     pub skills: Vec<String>,
     pub mcp_servers: Vec<String>,
+    /// Set when the built-in skills cover this plugin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub built_in: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

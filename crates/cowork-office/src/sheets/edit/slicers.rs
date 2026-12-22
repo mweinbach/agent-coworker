@@ -11,6 +11,7 @@ use crate::sheets::formula::token::same_name;
 use crate::sheets::layout::{Metrics, drawing_rect};
 use crate::sheets::model::{Area, DrawingKind, Workbook};
 use crate::sheets::numfmt::{date_parts, serial_from_date};
+use crate::sheets::pivot::api::find as find_pivot;
 use crate::sheets::pivot::cache::Data;
 use crate::sheets::pivot::change::{FieldWish, Label, Wish, choose_like, let_go};
 use crate::sheets::pivot::compute::items_with_data;
@@ -642,7 +643,7 @@ impl Editor<'_> {
             Targets::Pivots(pivots) => {
                 let first = &pivots[0];
                 let sheet = self.find_sheet(&first.sheet)?;
-                let own = Self::find_pivot(&book, &first.name, Some(sheet))?;
+                let own = find_pivot(&book, &first.name, Some(sheet))?;
                 let mut wishes = Wish::default();
                 wishes.fields.insert(slicer.field.clone(), wish);
                 self.revise_pivot(&book, own, None, *overwrite, &wishes, |_| {})?;
@@ -675,7 +676,7 @@ impl Editor<'_> {
         let mut filtered = None;
         let (place, area, kind, field, cache) = match (pivot, table) {
             (Some(name), None) => {
-                let (place, pivot) = Self::find_pivot(&book, name, own_sheet)?;
+                let (place, pivot) = find_pivot(&book, name, own_sheet)?;
                 if let Some(reason) = pivot.why_fixed() {
                     return Err(format!(
                         "This pivot table cannot have a slicer here. {reason}"
@@ -793,7 +794,7 @@ impl Editor<'_> {
     /// Works out a pivot table once more after what it is connected to changed.
     fn revise_again(&mut self, sheet: usize, name: &str) -> Result<(), String> {
         let book = self.settled_book()?;
-        let own = Self::find_pivot(&book, name, Some(sheet))?;
+        let own = find_pivot(&book, name, Some(sheet))?;
         self.revise_pivot(&book, own, None, false, &Wish::default(), |_| {})?;
         Ok(())
     }
@@ -1050,9 +1051,9 @@ impl Editor<'_> {
         if let Some((sheet, own)) = name.rsplit_once('!')
             && let Ok(sheet) = self.find_sheet(sheet)
         {
-            return Self::find_pivot(book, own, Some(sheet));
+            return find_pivot(book, own, Some(sheet));
         }
-        Self::find_pivot(book, name, None)
+        find_pivot(book, name, None)
     }
 
     /// Makes a slicer filter exactly these pivot tables, which have to share their data.
@@ -1069,7 +1070,7 @@ impl Editor<'_> {
             return Err("Name at least one pivot table, or delete the slicer.".into());
         }
         let first = self.find_sheet(&old[0].sheet)?;
-        let (_, own) = Self::find_pivot(book, &old[0].name, Some(first))?;
+        let (_, own) = find_pivot(book, &old[0].name, Some(first))?;
         let mut new: Vec<(usize, PivotName)> = Vec::new();
         for name in names {
             let (sheet, pivot) = self.pivot_called(book, name)?;
@@ -1089,7 +1090,7 @@ impl Editor<'_> {
             new.push((sheet, entry));
             // Those that joined before may use the same data by now.
             let book = self.settled_book()?;
-            let joining = Self::find_pivot(&book, &pivot.name, Some(sheet))?;
+            let joining = find_pivot(&book, &pivot.name, Some(sheet))?;
             self.share_data(&book, joining, &own)?;
         }
         let gone = old.iter().filter(|o| !new.iter().any(|n| n.1 == **o));

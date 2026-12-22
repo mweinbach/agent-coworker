@@ -7,9 +7,8 @@ use super::slicers::follow;
 use super::{Editor, element};
 use crate::sheets::formula::token::same_name;
 use crate::sheets::formula::{Scope, now_serial, recalculate};
-use crate::sheets::model::{
-    Area, HAlign, MAX_COLS, MAX_ROWS, Sheet, VAlign, Value, Workbook, cell_name,
-};
+use crate::sheets::model::{Area, HAlign, MAX_COLS, MAX_ROWS, VAlign, Value, Workbook, cell_name};
+use crate::sheets::pivot::api::{all, find as find_pivot};
 use crate::sheets::pivot::cache::{Data, Moves, from_records, from_source, moves, source_area};
 use crate::sheets::pivot::change::{Wish, apply, rebase};
 use crate::sheets::pivot::compute::{Layout, Placed, Role, lay_out};
@@ -128,6 +127,12 @@ impl Update {
     fn moves(&self) -> Moves {
         moves(&self.old, &self.cache, &self.origin)
     }
+}
+
+/// The pivot tables that use the same data as one of them, with that one.
+fn with_data_of(book: &Workbook, pivot: &Pivot) -> Vec<Arc<Pivot>> {
+    let same = all(book).filter(|(_, p)| p.cache.part == pivot.cache.part);
+    same.map(|(_, p)| p.clone()).collect()
 }
 
 /// A file that somebody chose for the data of a pivot table.
@@ -387,39 +392,6 @@ impl Editor<'_> {
             recalculate(&mut book, Scope::Changed(&self.touched));
         }
         Ok(book)
-    }
-
-    pub fn find_pivot(
-        book: &Workbook,
-        name: &str,
-        sheet: Option<usize>,
-    ) -> Result<(usize, Arc<Pivot>), String> {
-        let all = || {
-            let sheets = book.sheets.iter().enumerate();
-            sheets.flat_map(|(i, s): (usize, &Sheet)| s.pivots.iter().map(move |p| (i, p)))
-        };
-        let mut found =
-            all().filter(|(i, p)| same_name(&p.name, name) && sheet.is_none_or(|s| s == *i));
-        let Some((index, pivot)) = found.next() else {
-            let names: Vec<String> = all()
-                .take(40)
-                .map(|(i, p)| format!("\"{}\" on \"{}\"", p.name, book.sheets[i].name))
-                .collect();
-            return Err(if names.is_empty() {
-                "The workbook has no pivot tables.".into()
-            } else {
-                format!(
-                    "There is no pivot table \"{name}\" there. There are {}.",
-                    names.join(", ")
-                )
-            });
-        };
-        if found.next().is_some() {
-            return Err(format!(
-                "Several pivot tables have the name \"{name}\". Say which sheet with \"sheet\"."
-            ));
-        }
-        Ok((index, pivot.clone()))
     }
 
     /// The data of a cache: the file's own copy, or the source when that is wanted or needed.
@@ -735,20 +707,15 @@ impl Editor<'_> {
     ) -> Result<String, String> {
         let wanted = sheet.as_ref().map(|s| self.find_sheet(s)).transpose()?;
         let book = self.settled_book()?;
-        let (sheet, old) = Self::find_pivot(&book, name, wanted)?;
+        let (sheet, old) = find_pivot(&book, name, wanted)?;
         if let Some(reason) = &old.obstacle {
             return Err(format!("This pivot table cannot be changed here. {reason}"));
         }
         let source = source.map(|s| self.read_source(&book, s)).transpose()?;
         let mut name = old.name.clone();
         if let Some(new) = new_name.filter(|n| *n != old.name) {
-            let taken: Vec<String> = book
-                .sheets
-                .iter()
-                .flat_map(|s| s.pivots.iter())
-                .filter(|p| p.part != old.part)
-                .map(|p| p.name.clone())
-                .collect();
+            let others = all(&book).filter(|(_, p)| p.part != old.part);
+            let taken: Vec<String> = others.map(|(_, p)| p.name.clone()).collect();
             name = check_pivot_name(new, &taken)?;
             self.repoint_slicers(sheet, &old.name, sheet, &name)?;
         }
@@ -805,11 +772,10 @@ impl Editor<'_> {
         let wanted = sheet.as_ref().map(|s| self.find_sheet(s)).transpose()?;
         let mut book = self.settled_book()?;
         let targets: Vec<Arc<Pivot>> = match name {
-            Some(name) => vec![Self::find_pivot(&book, name, wanted)?.1],
+            Some(name) => vec![find_pivot(&book, name, wanted)?.1],
             None => {
-                let sheets = book.sheets.iter().enumerate();
-                let sheets = sheets.filter(|(i, _)| wanted.is_none_or(|w| w == *i));
-                sheets.flat_map(|(_, s)| s.pivots.iter().cloned()).collect()
+                let own = all(&book).filter(|(i, _)| wanted.is_none_or(|w| w == *i));
+                own.map(|(_, p)| p.clone()).collect()
             }
         };
         if targets.is_empty() {
@@ -823,11 +789,7 @@ impl Editor<'_> {
             if !caches.insert(pivot.cache.part.clone()) {
                 continue;
             }
-            let own = |s: &Sheet| -> Vec<Arc<Pivot>> {
-                let same = s.pivots.iter().filter(|p| p.cache.part == pivot.cache.part);
-                same.cloned().collect()
-            };
-            let pivots: Vec<Arc<Pivot>> = book.sheets.iter().flat_map(own).collect();
+            let pivots = with_data_of(&book, &pivot);
             let reason = pivots.iter().find_map(|p| p.why_only_excel());
             let reason = reason.map(str::to_owned);
             if let Some(reason) = reason.or_else(|| pivot.cache.source.why_unread()) {
@@ -882,12 +844,10 @@ impl Editor<'_> {
         let book = self.settled_book()?;
         let file = chosen.file;
         let pivot = match name {
-            Some(name) => Self::find_pivot(&book, name, wanted)?.1,
+            Some(name) => find_pivot(&book, name, wanted)?.1,
             None => {
-                let sheets = book.sheets.iter().enumerate();
-                let sheets = sheets.filter(|(i, _)| wanted.is_none_or(|w| w == *i));
-                let own = sheets.flat_map(|(_, s)| s.pivots.iter());
-                let mut own = own.filter(|p| p.cache.source.is_outside());
+                let own = all(&book).filter(|(i, _)| wanted.is_none_or(|w| w == *i));
+                let mut own = own.map(|(_, p)| p).filter(|p| p.cache.source.is_outside());
                 let first = own.next().cloned();
                 let first =
                     first.ok_or("No pivot table there has its data outside the workbook.")?;
@@ -905,12 +865,7 @@ impl Editor<'_> {
                 pivot.name
             ));
         }
-        let same = |p: &&Arc<Pivot>| p.cache.part == pivot.cache.part;
-        let pivots: Vec<Arc<Pivot>> = book
-            .sheets
-            .iter()
-            .flat_map(|s| s.pivots.iter().filter(same).cloned())
-            .collect();
+        let pivots = with_data_of(&book, &pivot);
         if let Some(reason) = pivots.iter().find_map(|p| p.why_only_excel()) {
             return Err(format!(
                 "The pivot table \"{}\" cannot be refreshed here. {reason}",

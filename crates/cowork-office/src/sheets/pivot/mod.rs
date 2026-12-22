@@ -3,8 +3,9 @@
 //! [`read`] turns the parts of a file into the model below. [`cache`] holds the rows a pivot table
 //! summarizes, [`compute`] adds them up and lays them out, and [`write`] stores the result in the
 //! parts. [`change`] turns a wish such as "Region in the rows" into a new layout. Nothing here
-//! touches cells; that is the work of `edit::pivots`.
+//! touches cells; that is the work of `edit::pivots`. Other code starts at [`api`].
 
+pub mod api;
 pub mod cache;
 pub mod change;
 pub mod compute;

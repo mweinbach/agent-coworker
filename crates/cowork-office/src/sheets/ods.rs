@@ -801,7 +801,7 @@ fn read_cell_value(e: &Element) -> (Value, Option<String>) {
     let value = match stored("office:value-type").as_deref() {
         Some("float" | "percentage" | "currency") => number("office:value").map(Value::Number),
         Some("date") => stored("office:date-value")
-            .and_then(|d| parse_date_time(&d.replace('T', " ")))
+            .and_then(|d| parse_date_time(&d.replace('T', " "), false))
             .map(|d| Value::Number(d.0)),
         Some("time") => stored("office:time-value")
             .and_then(|t| duration(&t))

@@ -65,6 +65,39 @@ pub fn edit_xlsx(bytes: &[u8], ops: &[EditOp]) -> Result<Edited, String> {
 /// An area filled by one formula, and the cell that holds the formula.
 type FormulaArea = (Area, (u32, u32));
 
+/// The areas of a sheet that are filled by one formula. Most formulas marked that way fill only
+/// their own cell, so those are kept apart and found at once.
+#[derive(Default)]
+struct FormulaAreas {
+    single: BTreeSet<(u32, u32)>,
+    large: Vec<FormulaArea>,
+}
+
+impl FormulaAreas {
+    fn at(&self, row: u32, col: u32) -> Option<FormulaArea> {
+        if self.single.contains(&(row, col)) {
+            return Some((Area::cell(row, col), (row, col)));
+        }
+        let mut large = self.large.iter();
+        large.find(|(area, _)| area.contains(row, col)).copied()
+    }
+
+    fn all(&self) -> Vec<FormulaArea> {
+        let single = self.single.iter().map(|&(r, c)| (Area::cell(r, c), (r, c)));
+        single.chain(self.large.iter().copied()).collect()
+    }
+
+    /// Forgets the formula in a cell.
+    fn remove(&mut self, at: (u32, u32)) {
+        if !self.single.remove(&at) {
+            self.large.retain(|(_, first)| *first != at);
+        }
+    }
+}
+
+/// The cells of each group of shared formulas on a sheet.
+type SharedCells = HashMap<Option<String>, Vec<(u32, u32)>>;
+
 struct Editor<'a> {
     file: XlsxFile<'a>,
     /// Sheets whose XML changed.
@@ -75,9 +108,12 @@ struct Editor<'a> {
     typed: BTreeSet<(usize, u32, u32)>,
     workbook_changed: bool,
     strings: cells::NewStrings,
-    formula_areas: HashMap<usize, Vec<FormulaArea>>,
+    formula_areas: HashMap<usize, FormulaAreas>,
     /// Where each group of shared formulas was written, by sheet and group.
     shared: HashMap<usize, HashMap<String, (u32, u32, String)>>,
+    shared_cells: HashMap<usize, SharedCells>,
+    /// The number formats of cell styles.
+    formats: HashMap<u32, std::sync::Arc<str>>,
     merge_areas: HashMap<usize, Vec<Area>>,
     tables: HashMap<usize, Vec<TableFile>>,
     /// Columns that take the width of their content once that is calculated.
@@ -106,6 +142,8 @@ impl<'a> Editor<'a> {
             strings: cells::NewStrings::default(),
             formula_areas: HashMap::new(),
             shared: HashMap::new(),
+            shared_cells: HashMap::new(),
+            formats: HashMap::new(),
             merge_areas: HashMap::new(),
             tables: HashMap::new(),
             fit: Vec::new(),
@@ -142,6 +180,7 @@ impl<'a> Editor<'a> {
     fn forget(&mut self) {
         self.formula_areas.clear();
         self.shared.clear();
+        self.shared_cells.clear();
         self.merge_areas.clear();
         self.tables.clear();
     }

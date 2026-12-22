@@ -304,12 +304,12 @@ pub const FUNCTIONS: &[Function] = &[
         )
     }),
     scalar("DATEVALUE", 1, 1, |env, v| {
-        let (serial, _) = parse_date_time(&to_text(&v[0])?).ok_or(ErrorKind::Value)?;
-        let shift = if env.book().date1904 { 1462.0 } else { 0.0 };
-        Ok(number(serial.floor() - shift))
+        let date1904 = env.book().date1904;
+        let found = parse_date_time(&to_text(&v[0])?, date1904);
+        Ok(number(found.ok_or(ErrorKind::Value)?.0.floor()))
     }),
     scalar("TIMEVALUE", 1, 1, |_, v| {
-        let (serial, _) = parse_date_time(&to_text(&v[0])?).ok_or(ErrorKind::Value)?;
+        let (serial, _) = parse_date_time(&to_text(&v[0])?, false).ok_or(ErrorKind::Value)?;
         Ok(number(serial.fract()))
     }),
 ];

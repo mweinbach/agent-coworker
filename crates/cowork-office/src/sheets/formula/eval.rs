@@ -861,7 +861,7 @@ pub fn to_number(value: &Value) -> Res<f64> {
 pub fn text_to_number(text: &str) -> Option<f64> {
     parse_number(text)
         .map(|n| n.0)
-        .or_else(|| parse_date_time(text).map(|d| d.0))
+        .or_else(|| parse_date_time(text, false).map(|d| d.0))
 }
 
 pub fn to_text(value: &Value) -> Res<String> {

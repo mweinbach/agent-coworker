@@ -72,8 +72,8 @@ fn is_name(name: &str) -> bool {
 }
 
 /// The value of a rule as a formula.
-fn rule_value(value: &Json) -> Result<String, String> {
-    Ok(match read_content(value, false)? {
+fn rule_value(value: &Json, date1904: bool) -> Result<String, String> {
+    Ok(match read_content(value, false, "General", date1904)? {
         Content::Formula(formula) => {
             parse(&formula)?;
             to_file(&formula)
@@ -310,11 +310,15 @@ impl Editor<'_> {
         let name = self.sheet_name(sheet).to_owned();
         if remove {
             let xml = self.xml_mut(sheet)?;
-            xml.doc.root.remove_all("autoFilter");
-            for data in xml.rows.values_mut() {
-                // Rows a filter hid would stay out of sight for good.
-                data.element.remove_attr("hidden");
+            let filter = xml.doc.root.child("autoFilter");
+            let area = filter.and_then(|f| Area::parse(&f.attr("ref")?));
+            if let Some(area) = area.filter(|a| a.top < a.bottom) {
+                for (_, data) in xml.rows.range_mut(area.top + 1..=area.bottom) {
+                    // Rows a filter hid would stay out of sight for good.
+                    data.element.remove_attr("hidden");
+                }
             }
+            xml.doc.root.remove_all("autoFilter");
             self.set_name("_xlnm._FilterDatabase", Some(sheet), None)?;
             return Ok(format!("Removed the filter of sheet \"{name}\"."));
         }
@@ -686,6 +690,7 @@ impl Editor<'_> {
         let formula = |text: &str| e("formula").with_text(text);
         let mut item = e("cfRule");
         let mut needs_look = true;
+        let date1904 = self.file.date1904();
         match rule {
             Rule::Cell {
                 operator,
@@ -696,12 +701,12 @@ impl Editor<'_> {
                 item = item
                     .with("type", "cellIs")
                     .with("operator", operator)
-                    .with_child(formula(&rule_value(value)?));
+                    .with_child(formula(&rule_value(value, date1904)?));
                 if operator.ends_with("etween") {
                     let value2 = value2
                         .as_ref()
                         .ok_or("This operator needs \"value2\" as well.")?;
-                    item.push(formula(&rule_value(value2)?));
+                    item.push(formula(&rule_value(value2, date1904)?));
                 }
             }
             Rule::Formula { formula: text } => {
@@ -918,6 +923,7 @@ impl Editor<'_> {
         let (sheet, area) = self.place(range, sheet)?;
         let prefix = self.xml(sheet)?.prefix().to_owned();
         let formula = |name: &str, text: &str| element(&prefix, name).with_text(text);
+        let date1904 = self.file.date1904();
         let mut item = element(&prefix, "dataValidation");
         let stored = match kind.as_str() {
             "list" | "whole" | "decimal" | "date" | "time" | "custom" => kind.as_str(),
@@ -997,16 +1003,16 @@ impl Editor<'_> {
                 let value = value
                     .as_ref()
                     .ok_or("Give a formula that is true for allowed input as \"value\".")?;
-                item.push(formula("formula1", &rule_value(value)?));
+                item.push(formula("formula1", &rule_value(value, date1904)?));
             }
             _ => {
                 let value = value.as_ref().ok_or("Give the limit as \"value\".")?;
-                item.push(formula("formula1", &rule_value(value)?));
+                item.push(formula("formula1", &rule_value(value, date1904)?));
                 if item.attr("operator").is_none_or(|o| o == "notBetween") {
                     let value2 = value2
                         .as_ref()
                         .ok_or("Give the upper limit as \"value2\".")?;
-                    item.push(formula("formula2", &rule_value(value2)?));
+                    item.push(formula("formula2", &rule_value(value2, date1904)?));
                 }
             }
         }

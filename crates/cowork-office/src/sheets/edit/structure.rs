@@ -1,8 +1,10 @@
 //! Inserting and deleting rows and columns, and everything that has to follow.
 
+use std::collections::{BTreeMap, HashSet};
+
 use super::ops::Action;
 use super::{Editor, element};
-use crate::sheets::formula::rewrite::{Shift, rename_sheet, structure_shift};
+use crate::sheets::formula::rewrite::{Shift, copy_shift, rename_sheet, structure_shift};
 use crate::sheets::formula::token::same_name;
 use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, cell_name, col_name};
 use crate::sheets::xml::Element;
@@ -243,7 +245,7 @@ impl Editor<'_> {
             let Some(xml) = &self.file.sheets[i].xml else {
                 continue;
             };
-            let mut wanted = std::collections::HashSet::new();
+            let mut wanted = HashSet::new();
             for (row, col) in xml.formula_cells() {
                 let Some(e) = xml.cell(row, col) else {
                     continue;
@@ -533,9 +535,11 @@ impl Editor<'_> {
                     }
                     root.retain_elements(|e| !e.name.is_empty());
                 })?,
-                "vmlDrawing" => {
-                    self.shift_document(&link.target, |root| shift_notes(root, shift))?
-                }
+                "vmlDrawing" => self.shift_document(&link.target, |root| {
+                    move_notes(root, shift.columns, |row, col| {
+                        shift.position(if shift.columns { col } else { row })
+                    });
+                })?,
                 "drawing" => self.shift_document(&link.target, |root| {
                     root.elements_mut()
                         .for_each(|anchor| shift_anchor(anchor, shift));
@@ -557,8 +561,108 @@ impl Editor<'_> {
         change: impl FnOnce(&mut Element),
     ) -> Result<(), String> {
         let mut doc = self.document(part)?;
+        let before = doc.to_xml();
         change(&mut doc.root);
-        self.file.package.set(part, doc.to_xml());
+        let after = doc.to_xml();
+        if after != before {
+            self.file.package.set(part, after);
+        }
+        Ok(())
+    }
+
+    /// Moves rows inside an area, `moved` from old to new, with what belongs to their cells:
+    /// looks, rich text, links, notes, and comments.
+    pub fn reorder_rows(
+        &mut self,
+        sheet: usize,
+        area: Area,
+        moved: &BTreeMap<u32, u32>,
+    ) -> Result<(), String> {
+        let place = |row: u32, col: u32| match moved.get(&row) {
+            Some(&to) if (area.left..=area.right).contains(&col) => to,
+            _ => row,
+        };
+        let links = self.xml_mut(sheet)?.doc.root.child_mut("hyperlinks");
+        for link in links.into_iter().flat_map(Element::elements_mut) {
+            let Some(own) = link.attr("ref").and_then(|r| Area::parse(&r)) else {
+                continue;
+            };
+            if own.intersect(area).is_none() {
+                continue;
+            }
+            if own.rows() > 1 || !area.covers(own) {
+                return Err(format!(
+                    "The link on {own} covers several rows or reaches out of {area}, so it cannot move with a row. Remove it with the link operation and link each cell on its own, or sort a range that has all of it."
+                ));
+            }
+            let row = place(own.top, own.left);
+            let new = Area::new((row, own.left), (row, own.right));
+            link.set_attr("ref", &new.to_string());
+        }
+        let mut cells = self.stored_cells(sheet, area)?;
+        cells.retain(|(row, _)| moved.contains_key(row));
+        let mut groups = HashSet::new();
+        let xml = self.xml(sheet)?;
+        for &(row, col) in &cells {
+            let formula = xml.cell(row, col).and_then(|e| e.child("f").cloned());
+            if let Some(f) = formula.filter(|f| f.attr("t").as_deref() == Some("shared")) {
+                groups.insert(f.attr("si"));
+            }
+        }
+        if !groups.is_empty() {
+            self.expand_shared(sheet, |id| groups.contains(&id.map(str::to_owned)))?;
+        }
+        let xml = self.xml_mut(sheet)?;
+        let taken: Vec<(u32, u32, Element)> = cells
+            .into_iter()
+            .filter_map(|(row, col)| {
+                let e = xml.cell(row, col)?;
+                xml.remove_cell(row, col);
+                Some((row, col, e))
+            })
+            .collect();
+        for (from, col, mut e) in taken {
+            let to = moved[&from];
+            if let Some(f) = e.child_mut("f") {
+                let text = copy_shift(&f.text(), i64::from(to) - i64::from(from), 0);
+                f.set_text(&text);
+            }
+            xml.set_cell(to, col, e);
+        }
+        let typed = self.typed.iter().map(|&(s, row, col)| match s == sheet {
+            true => (s, place(row, col), col),
+            false => (s, row, col),
+        });
+        self.typed = typed.collect();
+        for &row in moved.keys() {
+            let row = Area::new((row, area.left), (row, area.right));
+            self.touch(sheet, row);
+        }
+        let move_ref = |e: &mut Element| {
+            if let Some(at) = e.attr("ref").and_then(|r| Area::parse(&r)) {
+                e.set_attr("ref", &cell_name(place(at.top, at.left), at.left));
+            }
+        };
+        let part = self.file.sheets[sheet].part.clone();
+        for link in self.file.package.relationships(&part)? {
+            if link.external || !self.file.package.contains(&link.target) {
+                continue;
+            }
+            match link.kind.as_str() {
+                "comments" => self.shift_document(&link.target, |root| {
+                    let list = root.child_mut("commentList");
+                    let comments = list.into_iter().flat_map(Element::elements_mut);
+                    comments.for_each(move_ref);
+                })?,
+                "threadedComment" => self.shift_document(&link.target, |root| {
+                    root.elements_mut().for_each(move_ref);
+                })?,
+                "vmlDrawing" => self.shift_document(&link.target, |root| {
+                    move_notes(root, false, |row, col| Some(place(row, col)));
+                })?,
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -717,20 +821,21 @@ fn shift_anchor(anchor: &mut Element, shift: Shift) {
     }
 }
 
-/// Moves the boxes that show comments.
-fn shift_notes(root: &mut Element, shift: Shift) {
-    let own = if shift.columns { "Column" } else { "Row" };
+/// Moves the boxes that show comments to the row, or the column, that `place` gives for their cell.
+fn move_notes(root: &mut Element, columns: bool, place: impl Fn(u32, u32) -> Option<u32>) {
+    let own = if columns { "Column" } else { "Row" };
     // Left, top, right, and bottom, each followed by an offset.
-    let (first, last) = if shift.columns { (0, 4) } else { (2, 6) };
+    let (first, last) = if columns { (0, 4) } else { (2, 6) };
     for shape in root.elements_mut() {
         let Some(data) = shape.child_mut("ClientData") else {
             continue;
         };
-        let cell = data
-            .child(own)
-            .and_then(|e| e.text().trim().parse::<u32>().ok());
-        let Some(cell) = cell else { continue };
-        let Some(new) = shift.position(cell) else {
+        let read = |name: &str| data.child(name)?.text().trim().parse::<u32>().ok();
+        let (row, col) = (read("Row"), read("Column"));
+        let Some(cell) = (if columns { col } else { row }) else {
+            continue;
+        };
+        let Some(new) = place(row.unwrap_or(0), col.unwrap_or(0)) else {
             shape.name.clear();
             continue;
         };

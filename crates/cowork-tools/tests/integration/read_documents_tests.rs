@@ -187,12 +187,13 @@ async fn read_returns_office_text_with_paging_and_names_the_richer_tools() {
         "{err}"
     );
 
-    fs::write(f.ws.join("old.doc"), "x").unwrap();
+    // Word saves RTF under this name too. The file's contents decide how it is read.
+    fs::write(f.ws.join("old.doc"), r"{\rtf1\ansi Old words\par}").unwrap();
     let old = f
         .run("read", json!({ "filePath": "old.doc" }))
         .await
         .unwrap();
-    assert!(old.contains(".docx"), "{old}");
+    assert!(old.contains("Old words"), "{old}");
 }
 
 #[tokio::test]

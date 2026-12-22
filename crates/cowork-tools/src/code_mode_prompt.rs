@@ -11,13 +11,15 @@ const MAX_SCHEMA_DEPTH: usize = 3;
 const MAX_DESCRIPTION_CHARS: usize = 160;
 /// Characters of signatures listed in the description before the rest are named only.
 const CATALOG_BUDGET_CHARS: usize = 16_000;
+/// Longest signature in a catalog, where nested objects can shrink to `object` to keep to it.
+const MAX_LISTED_SIGNATURE_CHARS: usize = 700;
 
 /// A JSON Schema as a compact TypeScript type.
 pub fn schema_to_typescript(schema: &Value) -> String {
-    render_schema(schema, 0)
+    render_schema(schema, MAX_SCHEMA_DEPTH)
 }
 
-fn render_schema(schema: &Value, depth: usize) -> String {
+fn render_schema(schema: &Value, levels: usize) -> String {
     let Some(obj) = schema.as_object() else {
         return if schema == &Value::Bool(false) {
             "never".to_owned()
@@ -36,7 +38,7 @@ fn render_schema(schema: &Value, depth: usize) -> String {
             return union(
                 options
                     .iter()
-                    .map(|option| render_schema(option, depth))
+                    .map(|option| render_schema(option, levels))
                     .collect(),
             );
         }
@@ -44,24 +46,24 @@ fn render_schema(schema: &Value, depth: usize) -> String {
     if let Some(Value::Array(all)) = obj.get("allOf")
         && let [only] = all.as_slice()
     {
-        return render_schema(only, depth);
+        return render_schema(only, levels);
     }
     match obj.get("type") {
         Some(Value::Array(types)) => union(
             types
                 .iter()
                 .filter_map(Value::as_str)
-                .map(|ty| render_type(ty, obj, depth))
+                .map(|ty| render_type(ty, obj, levels))
                 .collect(),
         ),
-        Some(Value::String(ty)) => render_type(ty, obj, depth),
-        _ if obj.contains_key("properties") => render_type("object", obj, depth),
-        _ if obj.contains_key("items") => render_type("array", obj, depth),
+        Some(Value::String(ty)) => render_type(ty, obj, levels),
+        _ if obj.contains_key("properties") => render_type("object", obj, levels),
+        _ if obj.contains_key("items") => render_type("array", obj, levels),
         _ => "unknown".to_owned(),
     }
 }
 
-fn render_type(ty: &str, obj: &serde_json::Map<String, Value>, depth: usize) -> String {
+fn render_type(ty: &str, obj: &serde_json::Map<String, Value>, levels: usize) -> String {
     match ty {
         "string" => "string".to_owned(),
         "integer" | "number" => "number".to_owned(),
@@ -70,7 +72,7 @@ fn render_type(ty: &str, obj: &serde_json::Map<String, Value>, depth: usize) -> 
         "array" => {
             let item = obj.get("items").map_or_else(
                 || "unknown".to_owned(),
-                |items| render_schema(items, depth + 1),
+                |items| render_schema(items, levels.saturating_sub(1)),
             );
             if item.contains(' ') && !item.starts_with('{') {
                 format!("({item})[]")
@@ -78,14 +80,14 @@ fn render_type(ty: &str, obj: &serde_json::Map<String, Value>, depth: usize) -> 
                 format!("{item}[]")
             }
         }
-        "object" => render_object(obj, depth),
+        "object" => render_object(obj, levels),
         _ => "unknown".to_owned(),
     }
 }
 
-fn render_object(obj: &serde_json::Map<String, Value>, depth: usize) -> String {
+fn render_object(obj: &serde_json::Map<String, Value>, levels: usize) -> String {
     let properties = obj.get("properties").and_then(Value::as_object);
-    if depth >= MAX_SCHEMA_DEPTH {
+    if levels == 0 {
         return "object".to_owned();
     }
     match properties {
@@ -106,7 +108,7 @@ fn render_object(obj: &serde_json::Map<String, Value>, depth: usize) -> String {
                     format!(
                         "{}{optional}: {}",
                         property_key(name),
-                        render_schema(property, depth + 1)
+                        render_schema(property, levels.saturating_sub(1))
                     )
                 })
                 .collect();
@@ -115,7 +117,10 @@ fn render_object(obj: &serde_json::Map<String, Value>, depth: usize) -> String {
         _ => match obj.get("additionalProperties") {
             Some(Value::Bool(false)) => "{}".to_owned(),
             Some(extra @ Value::Object(_)) => {
-                format!("Record<string, {}>", render_schema(extra, depth + 1))
+                format!(
+                    "Record<string, {}>",
+                    render_schema(extra, levels.saturating_sub(1))
+                )
             }
             _ => "Record<string, unknown>".to_owned(),
         },
@@ -163,17 +168,33 @@ fn takes_no_input(schema: &Value) -> bool {
 
 /// The callable signature of a tool: `tools.read({ filePath: string; limit?: number })`.
 pub fn tool_signature(name: &str, input_schema: &Value) -> String {
+    signature_with_levels(name, input_schema, MAX_SCHEMA_DEPTH)
+}
+
+fn signature_with_levels(name: &str, input_schema: &Value, levels: usize) -> String {
     let expression = code_mode_tool_expression(name);
     if takes_no_input(input_schema) {
         format!("{expression}()")
     } else {
-        format!("{expression}({})", schema_to_typescript(input_schema))
+        format!("{expression}({})", render_schema(input_schema, levels))
     }
+}
+
+/// The signature for a catalog. A long one shows fewer levels of nested objects.
+fn listed_signature(name: &str, input_schema: &Value) -> String {
+    let mut signature = tool_signature(name, input_schema);
+    for levels in (1..MAX_SCHEMA_DEPTH).rev() {
+        if signature.len() <= MAX_LISTED_SIGNATURE_CHARS {
+            break;
+        }
+        signature = signature_with_levels(name, input_schema, levels);
+    }
+    signature
 }
 
 /// One catalog line: the signature, then the first line of the description as a comment.
 pub fn tool_listing(name: &str, description: &str, input_schema: &Value) -> String {
-    let signature = tool_signature(name, input_schema);
+    let signature = listed_signature(name, input_schema);
     let first_line = description.lines().next().unwrap_or("").trim();
     if first_line.is_empty() {
         return format!("- {signature}");
@@ -197,7 +218,7 @@ fn code_mode_preamble(limits: &CodeModeLimits, deferred: bool, has_mcp: bool) ->
     let search_line = if deferred {
         "Use `await tools.search({ query?, namespace?, limit?, offset?, includeSchema: false })` for compact signatures. Omit includeSchema for full inputSchema."
     } else {
-        "Use `await tools.search(query)` for signatures and inputSchema."
+        "Use `await tools.search(query)` for full signatures and inputSchema, also where a signature below only says `object`."
     };
     let mcp_line = if has_mcp {
         " Call exact MCP names, e.g. `tools.mcp__server__tool(input)`. A nested MCP execute tool takes code as a string and has its own tools."
@@ -230,16 +251,28 @@ pub fn render_code_mode_description<'a>(
     let has_mcp = entries.iter().any(|(name, _, _)| name.starts_with("mcp__"));
     let mut out = code_mode_preamble(limits, false, has_mcp);
 
+    let lines: Vec<String> = entries
+        .iter()
+        .map(|(name, description, schema)| tool_listing(name, description, schema))
+        .collect();
+    // The core tools get their room first, wherever they come in the list.
+    let is_core = |i: &usize| CODE_MODE_CORE_EAGER_TOOLS.contains(&entries[*i].0);
+    let (core, rest): (Vec<usize>, Vec<usize>) = (0..entries.len()).partition(is_core);
+    let mut fits = vec![false; entries.len()];
+    let mut used = 0usize;
+    for i in core.into_iter().chain(rest) {
+        if used + lines[i].len() <= CATALOG_BUDGET_CHARS {
+            used += lines[i].len() + 1;
+            fits[i] = true;
+        }
+    }
     let mut listed = Vec::new();
     let mut unlisted = Vec::new();
-    let mut used = 0usize;
-    for (name, description, schema) in entries {
-        let line = tool_listing(name, description, &schema);
-        if used + line.len() <= CATALOG_BUDGET_CHARS {
-            used += line.len() + 1;
+    for (i, line) in lines.into_iter().enumerate() {
+        if fits[i] {
             listed.push(line);
         } else {
-            unlisted.push(code_mode_tool_expression(name));
+            unlisted.push(code_mode_tool_expression(entries[i].0));
         }
     }
 
@@ -385,6 +418,46 @@ mod tests {
         assert!(description.contains("- tools.tool_0({ q?: string }) // Does a thing."));
         assert!(description.contains("more, not shown in full"));
         assert!(description.contains("tools.tool_1999"));
+    }
+
+    #[test]
+    fn long_signatures_shrink_and_core_tools_are_always_listed() {
+        let fields: serde_json::Map<String, Value> = (0..40)
+            .map(|i| {
+                (
+                    format!("a_long_field_name_{i}"),
+                    json!({ "type": "string" }),
+                )
+            })
+            .collect();
+        let big = json!({
+            "type": "object",
+            "properties": {
+                "file": { "type": "string" },
+                "operations": { "type": "array", "items": { "type": "object", "properties": fields.clone() } }
+            }
+        });
+        assert_eq!(
+            tool_listing("doc_edit", "", &big),
+            "- tools.doc_edit({ file?: string; operations?: object[] })"
+        );
+        assert!(tool_signature("doc_edit", &big).contains("a_long_field_name_39"));
+
+        // These cannot shrink, and alone they take more than the whole budget.
+        let flat = json!({ "type": "object", "properties": fields });
+        let mut names: Vec<String> = (0..30).map(|i| format!("a_tool_{i}")).collect();
+        names.extend(CODE_MODE_CORE_EAGER_TOOLS.iter().map(|n| (*n).to_owned()));
+        let description = render_code_mode_description(
+            names.iter().map(|n| (n.as_str(), "", flat.clone())),
+            &CodeModeLimits::default(),
+        );
+        for core in CODE_MODE_CORE_EAGER_TOOLS {
+            assert!(
+                description.contains(&format!("- tools.{core}({{")),
+                "{core}"
+            );
+        }
+        assert!(description.contains("more, not shown in full"));
     }
 
     #[test]

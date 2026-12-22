@@ -239,7 +239,7 @@ impl Editor {
         if loaded.xml.is(node, "tbl") {
             return table_id(&loaded.xml, &loaded.ids, node);
         }
-        loaded.ids.get(&node).cloned().unwrap_or_default()
+        loaded.ids.get(node).unwrap_or_default()
     }
 
     fn ids(&self, part: &str, nodes: &[NodeId]) -> Vec<String> {

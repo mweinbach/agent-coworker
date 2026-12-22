@@ -12,12 +12,15 @@ use std::sync::Arc;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use crate::zip_guard::MAX_OOXML_TEXT_CHARS;
+use super::shared::Shared;
+use crate::zip_guard::MAX_DOCUMENT_TEXT;
 
-const MAX_NODES: usize = 2_000_000;
+const MAX_NODES: usize = 10_000_000;
 const MAX_DEPTH: usize = 400;
+/// A node with its names, values, and text, on average.
+const BYTES_PER_NODE: usize = 160;
 /// Largest part this module parses or writes.
-const MAX_PART_BYTES: usize = MAX_OOXML_TEXT_CHARS * 4;
+const MAX_PART_BYTES: usize = 2 * MAX_DOCUMENT_TEXT;
 
 /// Namespaces with a fixed short name here. The second URI is the ISO "strict" one.
 const NAMESPACES: &[(&str, &str, &str)] = &[
@@ -96,7 +99,7 @@ const NAMESPACES: &[(&str, &str, &str)] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(u32);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Element {
     /// The name with this module's prefix; none for WordprocessingML.
     tag: Arc<str>,
@@ -108,7 +111,7 @@ struct Element {
     source: Option<(u32, u32)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Kind {
     Element(Element),
     /// Escaped text.
@@ -117,7 +120,7 @@ enum Kind {
     Other(Box<str>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Node {
     parent: Option<NodeId>,
     children: Vec<NodeId>,
@@ -127,7 +130,7 @@ struct Node {
 #[derive(Debug, Clone)]
 pub struct Xml {
     source: Arc<str>,
-    nodes: Vec<Node>,
+    nodes: Shared<Node>,
     root: NodeId,
     prolog: String,
     epilog: String,
@@ -201,7 +204,7 @@ impl Xml {
         }
         let mut xml = Self {
             source: source.clone(),
-            nodes: Vec::new(),
+            nodes: Shared::default(),
             root: NodeId(0),
             prolog: String::new(),
             epilog: String::new(),
@@ -434,6 +437,22 @@ impl Xml {
         }
         let full = format!("{actual}:{plain}");
         self.intern(&full)
+    }
+
+    /// The nodes of this tree that are not the same in an earlier or later version of it. `None`
+    /// for a tree of another file.
+    pub fn differences(&self, other: &Self) -> Option<Vec<NodeId>> {
+        let is_version = Arc::ptr_eq(&self.source, &other.source);
+        is_version.then(|| {
+            let places = self.nodes.differences(&other.nodes).into_iter();
+            let own = places.filter(|i| *i < self.nodes.len());
+            own.map(|i| NodeId(i as u32)).collect()
+        })
+    }
+
+    /// Roughly the memory that this version needs on top of another one.
+    pub fn not_shared_with(&self, other: &Self) -> usize {
+        self.nodes.not_shared_with(&other.nodes) * BYTES_PER_NODE
     }
 
     pub fn root(&self) -> NodeId {

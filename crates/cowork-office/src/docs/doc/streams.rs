@@ -28,7 +28,7 @@ pub struct Streams<'a> {
     entries: HashMap<String, (u32, usize)>,
 }
 
-/// The sectors of a chain, which ends when it leaves the file or has come around.
+/// The sectors of a chain, which ends when it leaves the table or has come around.
 fn chain(next: &[u32], first: u32) -> impl Iterator<Item = usize> {
     let mut at = first;
     let mut left = next.len();
@@ -37,7 +37,7 @@ fn chain(next: &[u32], first: u32) -> impl Iterator<Item = usize> {
             return None;
         }
         let here = at as usize;
-        at = *next.get(here)?;
+        at = next.get(here).copied().unwrap_or(LAST_SECTOR);
         left -= 1;
         Some(here)
     })
@@ -77,8 +77,18 @@ impl<'a> Streams<'a> {
             more = places.pop().unwrap_or(LAST_SECTOR);
             tables.extend(places);
         }
-        let tables = tables.into_iter().filter(|t| *t < LAST_SECTOR);
-        for table in tables.take(sectors) {
+        tables.retain(|t| *t < LAST_SECTOR);
+        // Files over 7 MB that macOS writes do not say where the rest of the table is. They have it
+        // all in one place, so it goes on after the last known sector. It can miss the last sectors
+        // of the file, which are read on their own then.
+        let count = (u32_at(bytes, 44)? as usize).min(sectors);
+        if u32_at(bytes, 72) == Some(0)
+            && let (Some(first), Some(last)) = (tables.first().copied(), tables.last().copied())
+            && last as usize == first as usize + tables.len() - 1
+        {
+            tables.extend((first..).take(count).skip(tables.len()));
+        }
+        for table in tables.into_iter().take(sectors) {
             out.next.extend(numbers(out.sector(table as usize)));
             if out.next.len() >= sectors {
                 break;
@@ -154,5 +164,63 @@ impl<'a> Streams<'a> {
         }
         out.truncate(size);
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file over 7 MB the way macOS writes it: the sectors of the table are in a row, the head
+    /// does not say where those that it has no room for are, and the last sectors are in no table.
+    #[test]
+    fn a_large_file_from_a_mac_opens() {
+        const DATA: usize = 14_200;
+        const TABLES: usize = DATA / 128 + 1;
+        let folder = DATA + TABLES;
+        let mut bytes = vec![0; (folder + 2) * 512];
+        let put = |bytes: &mut [u8], at: usize, value: usize| {
+            bytes[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
+        };
+        bytes[..8].copy_from_slice(OLE);
+        bytes[30] = 9;
+        put(&mut bytes, 44, TABLES);
+        put(&mut bytes, 48, folder.max(TABLES * 128));
+        put(&mut bytes, 56, 4096);
+        put(&mut bytes, 60, 0xffff_fffe);
+        put(&mut bytes, 68, 0xffff_fffe);
+        for index in 0..109 {
+            put(&mut bytes, 76 + index * 4, DATA + index);
+        }
+        for sector in 0..TABLES * 128 {
+            let next = if sector + 1 < DATA {
+                sector + 1
+            } else {
+                0xffff_fffe
+            };
+            put(&mut bytes, (DATA + 1) * 512 + sector * 4, next);
+            if sector < DATA {
+                put(&mut bytes, (sector + 1) * 512, sector);
+            }
+        }
+        let folder = folder.max(TABLES * 128);
+        bytes.resize((folder + 2) * 512, 0);
+        let root = (folder + 1) * 512;
+        put(&mut bytes, root + 76, 1);
+        put(&mut bytes, root + 116, 0xffff_fffe);
+        let entry = root + ENTRY;
+        for (index, unit) in "Text".encode_utf16().enumerate() {
+            bytes[entry + index * 2..][..2].copy_from_slice(&unit.to_le_bytes());
+        }
+        bytes[entry + 64] = 10;
+        bytes[entry + 66] = 2;
+        put(&mut bytes, entry + 68, 0xffff_ffff);
+        put(&mut bytes, entry + 72, 0xffff_ffff);
+        put(&mut bytes, entry + 120, DATA * 512);
+
+        let text = Streams::open(&bytes).unwrap().read("Text").unwrap();
+        assert_eq!(text.len(), DATA * 512);
+        let last = u32_at(&text, (DATA - 1) * 512);
+        assert_eq!(last, Some(DATA as u32 - 1));
     }
 }

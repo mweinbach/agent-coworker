@@ -10,7 +10,7 @@ Open a file from the workspace explorer or a link in chat. Cowork can display a 
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | PDF                                                | Change pages, zoom, select and copy text, search (`Cmd/Ctrl+F`), follow links, run OCR on scans, highlight/underline/strike through text, add or edit sticky notes, rotate or delete pages, and undo/redo/save (`Cmd/Ctrl+S`). | Darkline's `reader-core`, `reader-ocr`, and `reader-ops` read the opened snapshot, render progressively with 512 px CPU tiles, recognize scanned text with Apple Vision / Windows OCR / PP-OCR, and save standard PDF annotations atomically. Saved annotations and edits are also visible and editable by the agent via `pdf_*` tools (`reader-mcp`). |
 | Word (`.docx`, `.docm`) | Read real pages with headers, footers, pictures, tables, footnotes, and comments. Zoom, select and copy text, search, and follow links. Edit in the page. | Cowork lays out the pages itself. Line and page breaks can differ from Word when a font is missing or a feature is not drawn. |
-| Older Word formats (`.doc`, `.rtf`, `.odt`) | The same as a `.docx`, including editing. Saving makes a new `.docx` next to the file, which is never changed. | Cowork makes a `.docx` from the file in memory and works on that. A note says what it leaves out, such as a picture that can't be read. Headers, footers, notes, comments, and tracked changes come along. Equations in a `.rtf` file become plain text, and embedded objects become pictures. The macros of a `.doc` [can come along](#macros-of-older-files). Files with a password are refused. A document that is too long for this shows as text and can't be edited. |
+| Older Word formats (`.doc`, `.rtf`, `.odt`) | The same as a `.docx`, including editing. Saving makes a new `.docx` next to the file, which is never changed. | Cowork makes a `.docx` from the file in memory and works on that. A note says what it leaves out, such as a picture that can't be read. Headers, footers, notes, comments, and tracked changes come along. Equations in a `.rtf` file become plain text, and embedded objects become pictures. The macros of a `.doc` [can come along](#macros-of-older-files). Files with a password are refused. A document over the [limits](#long-documents) shows as text and can't be edited. |
 | Excel (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`), CSV, and TSV | Edit cells, formulas, and ranges, change formats, rows, columns, and sheets, and send a range to chat. | Sheets are drawn by Cowork with their formats, conditional formats, charts, and pictures. Each change is saved right away through the workspace server, which checks the version of the file. CSV and TSV files hold values only. |
 | Other Excel and OpenDocument spreadsheets (`.xlsb`, `.xls`, `.xlam`, `.xla`, `.ods`) | Browse the sheets and cells, copy a range, or send it to chat. | These files are read-only here. The agent can save one as `.xlsx`. Password-protected workbooks open in the default app. |
 | PowerPoint (`.pptx`, `.pptm`, `.ppsx`, `.potx`, `.ppt`, `.pps`, `.pot`) | Browse slides in the grid or filmstrip. Edit slides, shapes, text, tables, notes, animations, transitions, video, and sound, and present full screen. Old files are [saved as new ones](#old-powerpoint-files). | Slides are drawn by Cowork with their theme, layouts, shapes, tables, and charts. No Office application is needed. |
@@ -36,6 +36,23 @@ Open the file and choose **Edit**. Changes stay in the editor until you save the
 - Playing video and sound uses what the system has: AVFoundation on macOS, Media Foundation on Windows, and GStreamer on Linux. On Linux, install GStreamer and its plugins, including the one for H.264 and AAC. Without it everything else works, and a message says what is missing.
 - Files over 28 MB and digitally signed files can be viewed but not edited. Any change would break the signature, so remove it in Word or PowerPoint first.
 - Cowork keeps the other contents of the Office file as they were, including parts that it does not draw. An edit that it cannot make is refused with a reason. In Word documents, use the original application to move graphics or to change text boxes, protected controls, and dynamic fields.
+
+### Long documents
+
+Documents, presentations, and PDFs with thousands of pages open with all of their formatting. The first pages of a long document show at once, and the rest are laid out in the background. Until that is done, the page count has a plus sign, as in **Page 1 of 136+**. You can read, search, and type in the meantime. After an edit, Cowork lays out again only what changed. Page numbers, the total number of pages, and references to pages are right once the plus sign is gone.
+
+These limits protect the computer from damaged and hostile files. Ordinary files stay far below them.
+
+| What | Limit |
+| ---- | ----- |
+| Size of a Word document | 100 MB to view, 28 MB to edit |
+| Text of a Word document, with its markup | 128 MB, and 1,000,000 paragraphs |
+| Pages of a Word document | 20,000. Later pages are left out. |
+| Size of a presentation | 100 MB to view, 28 MB to edit |
+| Slides of a presentation | 10,000, or 1,000 in a new one that the agent makes |
+| Size of a PDF | 256 MB |
+
+A document of 2,000 pages takes about 1 GB of memory while it is open. Undo keeps up to 300 steps, and fewer when they need more than about 256 MB, but always at least 10.
 
 ### Edit Markdown and code
 
@@ -160,7 +177,9 @@ The [`cowork-office`](../../crates/cowork-office/) crate reads and writes the fo
 - [Spreadsheet editor](../../crates/cowork-desktop/src/views/preview/sheet/) draws the visible part of a sheet and sends each change to the workspace server.
 - [Older Word formats](../../crates/cowork-office/src/docs/convert.rs) become a `.docx` in memory. After that, everything that works on a `.docx` works on them.
 - [Macros](../../crates/cowork-office/src/sheets/vba/) reads VBA projects and runs macros on a copy of the workbook. The result is a list of the same operations that other edits use.
+- [Word layout](../../crates/cowork-office/src/docs/layout/) first decides what goes on each page and paints a page only when someone looks at it. It keeps every paragraph and table that it has laid out, so after an edit only the changed ones are done again. [Reading](../../crates/cowork-office/src/docs/reading.rs) does the same with the content of the file.
 - [Word editing](../../crates/cowork-office/src/docs/session/) holds the caret, the selection, undo, and every edit, without any user interface. The [desktop editor](../../crates/cowork-desktop/src/views/preview/office/word/) draws its pages and sends it keys and clicks. It gets the whole file from the workspace server, and sends the whole edited file back, which the server checks before it replaces the original.
 - [Slide editor](../../crates/cowork-desktop/src/views/preview/office/slides/) keeps the whole presentation in the app and saves it through the workspace server. [Animations and media](../../crates/cowork-office/src/slides/motion/) are read and timed in `cowork-office`. The editor only draws each moment and plays the files.
 - [Workspace RPC handlers](../../crates/cowork-server/src/office_backups_imports_routes.rs) handle document saves, spreadsheet patches, and presentation rendering.
+- Two examples measure large files: `cargo run --release -p cowork-office --example long_documents` for documents and presentations, and `--example big_workbooks` for spreadsheets. Each can make its own test files. Run one without arguments to see how to use it.
 - The [task artifact service](../../crates/cowork-harness/src/tasks/preview_diff.rs) separately previews and compares saved artifact versions.

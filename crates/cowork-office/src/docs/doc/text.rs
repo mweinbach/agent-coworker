@@ -6,7 +6,7 @@ use super::bytes::{Plc, part, u8_at, u16_at, u32_at};
 use super::file::{DAMAGED, File, Table};
 
 /// Characters read from one file, all inner documents together.
-const MAX_CHARS: usize = 8 * 1024 * 1024;
+const MAX_CHARS: usize = 32 * 1024 * 1024;
 const PAGE: usize = 512;
 
 /// A stretch of bytes in the main stream with the same formatting.

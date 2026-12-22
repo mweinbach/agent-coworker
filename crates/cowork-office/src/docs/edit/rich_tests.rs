@@ -376,7 +376,8 @@ fn a_style_of_the_same_name_is_the_one_of_the_document() {
     end(&mut to);
     to.enter().unwrap();
     to.paste(&all(&mut from)).unwrap();
-    let styles = saved(&to).0.formats.styles;
+    let docx = saved(&to).0;
+    let styles = &docx.formats.styles;
     let fancy: Vec<_> = styles.list.iter().filter(|s| s.name == "Fancy").collect();
     assert_eq!(fancy.len(), 1);
     assert_eq!(fancy[0].run.size, Some(30.0));

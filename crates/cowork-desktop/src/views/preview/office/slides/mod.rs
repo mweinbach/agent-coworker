@@ -1,6 +1,7 @@
 //! The slide editor. It holds the whole presentation, so every change, undo step, and picture
 //! comes from `cowork_office` in this process. The workspace only opens and saves the file.
 mod canvas;
+mod clipboard;
 mod keys;
 mod show;
 #[cfg(test)]
@@ -25,6 +26,7 @@ use super::OfficeEditor;
 use crate::state::AppState;
 use crate::views::preview::pdf::waker_for;
 
+pub(crate) use clipboard::Copied;
 pub(super) use keys::{escape, handle_key};
 pub(super) use show::show;
 pub(super) use view::{menus, render};
@@ -76,6 +78,8 @@ pub(super) struct DeckEditor {
     sent: Option<u64>,
     last_stamp: u64,
     slide: String,
+    /// Several slides chosen in the list. They count while the open slide is one of them.
+    picked: Vec<String>,
     selected: Vec<String>,
     typing: Option<Typing>,
     notes: TextEdit,
@@ -215,6 +219,7 @@ impl DeckEditor {
             sent: None,
             last_stamp: 1,
             slide: String::new(),
+            picked: Vec::new(),
             selected: Vec::new(),
             typing: None,
             notes: TextEdit::default(),
@@ -433,29 +438,128 @@ impl DeckEditor {
         self.open_new_slide(op);
     }
 
-    fn duplicate_slide(&mut self) {
+    /// The slides that a command from the list applies to, in their order.
+    fn chosen_slides(&self) -> Vec<String> {
+        if !self.picked.contains(&self.slide) {
+            return vec![self.slide.clone()];
+        }
+        let slides = self.now.slides.iter().map(|s| &s.id);
+        slides
+            .filter(|id| self.picked.contains(id))
+            .cloned()
+            .collect()
+    }
+
+    fn is_picked(&self, id: &str) -> bool {
+        self.picked.contains(&self.slide) && self.picked.iter().any(|own| own == id)
+    }
+
+    /// Opens one slide from the list, and nothing on it.
+    fn choose_slide(&mut self, index: usize) {
+        self.go_to(index);
         if self.finish_editing() {
-            self.open_new_slide(json!({ "op": "duplicate_slide", "slide": self.slide }));
+            self.picked.clear();
+            self.selected.clear();
         }
     }
 
-    fn open_new_slide(&mut self, op: Value) {
-        if let Some(done) = self.edit(Reach::Slide, vec![op])
-            && let Some(id) = done[0]["slide"].as_str()
-        {
-            self.show_slide(id.to_owned());
+    /// Adds a slide to the chosen ones or takes it out again. `through` adds all up to it.
+    fn pick_slide(&mut self, index: usize, through: bool) {
+        let Some(id) = self.id_at(index).filter(|_| self.finish_editing()) else {
+            return;
+        };
+        self.selected.clear();
+        if through {
+            let here = self.index();
+            let range = here.min(index)..=here.max(index);
+            self.picked = range.filter_map(|i| self.id_at(i)).collect();
+            return;
+        }
+        self.picked = self.chosen_slides();
+        if !self.picked.contains(&id) {
+            self.picked.push(id);
+        } else if self.picked.len() > 1 {
+            self.picked.retain(|own| *own != id);
+            if id == self.slide {
+                self.show_slide(self.picked[0].clone());
+            }
         }
     }
 
-    fn delete_slide(&mut self) {
-        // Undo brings the slide back with the last words typed on it.
+    /// Goes to the slide before or after and keeps the ones on the way chosen.
+    fn extend_slides(&mut self, back: bool) {
+        let to = if back {
+            self.index().checked_sub(1)
+        } else {
+            Some(self.index() + 1)
+        };
+        let Some(id) = to.and_then(|to| self.id_at(to)) else {
+            return;
+        };
+        let from = self.slide.clone();
+        let mut picked = self.chosen_slides();
+        self.go_to(to.unwrap_or_default());
+        if self.slide != id {
+            return;
+        }
+        if picked.contains(&id) {
+            picked.retain(|own| *own != from);
+        } else {
+            picked.push(id);
+        }
+        self.picked = picked;
+    }
+
+    fn duplicate_slide(&mut self) {
         if !self.finish_editing() {
             return;
         }
-        self.edit(
-            Reach::Slide,
-            vec![json!({ "op": "delete_slide", "slide": self.slide })],
-        );
+        let chosen = self.chosen_slides();
+        let [one] = chosen.as_slice() else {
+            let last = chosen.last().and_then(|id| self.position(id));
+            let position = last.map_or(self.count(), |i| i + 1) + 1;
+            let op = json!({ "op": "copy_slides", "slides": chosen, "position": position });
+            return self.open_new_slide(op);
+        };
+        self.open_new_slide(json!({ "op": "duplicate_slide", "slide": one }));
+    }
+
+    fn open_new_slide(&mut self, op: Value) {
+        let Some(done) = self.edit(Reach::Slide, vec![op]) else {
+            return;
+        };
+        let one = done[0]["slide"].as_str().map(str::to_owned);
+        let many = done[0]["slides"].as_array().into_iter().flatten();
+        let many = many.filter_map(|new| new["slide"].as_str().map(str::to_owned));
+        self.open_new_slides(one.into_iter().chain(many).collect());
+    }
+
+    /// Shows the last of some new slides, so that the next ones come after it.
+    fn open_new_slides(&mut self, ids: Vec<String>) {
+        if let Some(last) = ids.last() {
+            self.show_slide(last.clone());
+            self.picked = ids;
+        }
+    }
+
+    fn delete_slide(&mut self) -> bool {
+        // Undo brings the slides back with the last words typed on them.
+        if !self.finish_editing() {
+            return false;
+        }
+        let op = json!({ "op": "delete_slide", "slides": self.chosen_slides() });
+        self.edit(Reach::Slide, vec![op]).is_some()
+    }
+
+    fn hide_slide(&mut self, hidden: bool) {
+        if !self.finish_editing() {
+            return;
+        }
+        let chosen = self.chosen_slides().into_iter();
+        let operations = chosen
+            .map(|id| json!({ "op": "hide_slide", "slide": id, "hidden": hidden }))
+            .collect();
+        self.edit(Reach::Slide, operations);
     }
 
     fn move_slide(&mut self, offset: isize) {
@@ -886,6 +990,29 @@ pub(super) fn pose(s: &mut AppState, pose: &str) {
                 }
             }
             "insert" => e.menu = Some(Menu::Insert),
+            "arrange" => {
+                let shapes = [("rect", 480.0), ("ellipse", 640.0), ("chevron", 700.0)];
+                let operations = shapes.map(|(geometry, x)| {
+                    json!({
+                        "op": "add_shape", "slide": e.slide, "geometry": geometry,
+                        "x": x, "y": x / 2.0, "width": 110.0, "height": 80.0
+                    })
+                });
+                e.select_new(operations.to_vec());
+                let first = e.selected.clone();
+                e.duplicate_selected();
+                e.selected.extend(first);
+                e.menu = Some(Menu::Arrange);
+            }
+            "shape-menu" => {
+                e.selected.extend(text);
+                e.menu = Some(Menu::Shape(620.0, 330.0));
+            }
+            "slides" => {
+                e.pick_slide(3, true);
+                e.duplicate_slide();
+                e.menu = Some(Menu::Slide(150.0, 420.0));
+            }
             "layout" => e.menu = Some(Menu::Layout),
             "fill" => {
                 e.add_shape("roundRect");

@@ -29,6 +29,7 @@ use crate::theme::ThemeTokens;
 use crate::views::preview::pdf::waker_for;
 use crate::views::shell::side_tabs::{self, SideTab};
 
+pub(crate) use slides::Copied as CopiedSlides;
 pub(crate) use view::render;
 
 const OPEN: &str = "cowork/workspace/office/open";

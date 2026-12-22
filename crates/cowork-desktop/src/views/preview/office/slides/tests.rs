@@ -1,3 +1,5 @@
+mod copying;
+
 use super::super::{open_sample, push_overlays};
 use super::*;
 use crate::state::{FilePreviewState, WorkspaceRecord};

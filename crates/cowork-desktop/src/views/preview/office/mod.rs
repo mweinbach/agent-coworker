@@ -706,9 +706,10 @@ impl AppState {
         };
         let saved = method == SAVE;
         let path = snapshot.path.clone();
-        let mut replaced = None;
+        let (mut moved, mut replaced) = (None, None);
         if saved && path != e.path {
             let before = std::mem::replace(&mut e.path, path.clone());
+            moved = Some(before.clone());
             replaced = e.old.take().map(|_| before);
             if let Some(p) = self.active_file_preview.as_mut() {
                 p.path = path.clone();
@@ -753,11 +754,26 @@ impl AppState {
         if let Some(exit) = next {
             finish(self, exit);
         }
+        if let Some(before) = moved {
+            self.follow_in_tabs(&before, &path);
+        }
         if let Some(before) = replaced {
             older::tell_saved(self, &before, &path);
         }
         look(self);
         true
+    }
+
+    /// Shows the tab of a file that was saved under a new name. The tab of the old one would show
+    /// the editor beside the main area, where it is already.
+    fn follow_in_tabs(&mut self, before: &str, path: &str) {
+        let active = self.shell_ui.active_side_tab.as_ref();
+        if active.is_some_and(|tab| matches!(tab, SideTab::File { path, .. } if path == before))
+            && let Some(open) = self.active_file_preview.as_ref().filter(|p| p.path == path)
+        {
+            let title = open.title.clone();
+            side_tabs::open_file_tab(self, path.to_owned(), title);
+        }
     }
 
     /// Takes the answer to [`look`]. False when the answer is to another request.

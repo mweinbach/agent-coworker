@@ -137,7 +137,7 @@ pub(super) fn banner(old: &Old, path: &str, k: &Kit, t: &ThemeTokens) -> Option<
         return None;
     }
     let intro = format!(
-        "This file has an older format. Save puts your changes into a new file, {}. The old file stays as it is.{}",
+        "This file has an older format. Save puts your changes into a new file next to it, such as {}. The old file stays as it is.{}",
         name(&old.new_path(path, 1)),
         if old.has_macros {
             " When you save, you can choose to leave out its macros."

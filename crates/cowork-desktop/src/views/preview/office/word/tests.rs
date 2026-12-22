@@ -454,6 +454,56 @@ fn an_older_file_is_edited_and_saved_as_a_docx_next_to_it() {
 }
 
 #[test]
+fn a_file_saved_under_a_new_name_keeps_the_width_of_the_main_area() {
+    use crate::views::shell::side_tabs;
+    let source = br"{\rtf1 Budget for March\par}";
+    let mut s = state();
+    s.onboarding.completed = true;
+    s.shell_ui.viewport_width = 1280.;
+    let open = s.active_file_preview.as_mut().unwrap();
+    open.path = "/demo/Plan.rtf".into();
+    open.title = "Plan.rtf".into();
+    let pages = WordPreview::open_converted(source).unwrap().unwrap();
+    open.image = Some(PreviewImage::Word(pages));
+    let open = open.clone();
+    let place = ("ws".to_owned(), open.path.clone());
+    s.shell_ui.open_file_previews.insert(place, open);
+    side_tabs::open_file_tab(&mut s, "/demo/Plan.rtf".into(), "Plan.rtf".into());
+    s.shell_ui.preview_maximized = true;
+    s.sync_preview_ui();
+    let shell = |s: &AppState, cx: &mut Cx<AppState>| {
+        let (kit, t) = crate::theme::build_kit(false, false, false);
+        crate::views::shell::view(s, cx, &kit, &t)
+    };
+    let mut rt = Runtime::new(s, shell, (1280., 820.), Env::new(false, 1.));
+    rt.frame(0.);
+    rt.frame(0.016);
+    click(&mut rt, "file-preview-edit");
+    let mut opened = reply("one", Some(source));
+    opened["path"] = "/demo/Plan.rtf".into();
+    answer(&mut rt, OPEN, &opened);
+    let before = rt.presented("office-page-0").unwrap().0[2];
+
+    write(&mut rt, "New ");
+    command(&mut rt, 's');
+    assert_eq!(save_as(&mut rt).as_deref(), Some("/demo/Plan.docx"));
+    let mut saved = reply("two", None);
+    saved["path"] = "/demo/Plan.docx".into();
+    answer(&mut rt, SAVE, &saved);
+    let is_shown_once = |rt: &Runtime<AppState>| {
+        let all = rt.elements().into_iter();
+        all.filter(|e| e.key.as_deref() == Some("office-pane"))
+            .count()
+            == 1
+    };
+    assert!(is_shown_once(&rt));
+    rt.frame(1.);
+    assert_eq!(rt.presented("office-page-0").unwrap().0[2], before);
+    let active = side_tabs::effective_side_tabs(&rt.state).1.unwrap();
+    assert!(side_tabs::is_open_file(&rt.state, &active));
+}
+
+#[test]
 fn an_older_file_with_macros_becomes_a_docm_or_leaves_them_out() {
     let source = include_bytes!("../../../../../../cowork-office/tests/fixtures/macros.doc");
     for (answer_key, path) in [

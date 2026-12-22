@@ -744,3 +744,21 @@ fn part_names_may_differ_in_case() {
     assert_eq!(deck.package.part_names().len(), count);
     assert_sound(&deck);
 }
+
+#[test]
+fn a_file_may_allow_macros_and_have_none() {
+    let mut deck = build(json!([{ "title": "T" }]));
+    let error = deck.set_file_kind("Deck.pptm").unwrap_err();
+    assert!(error.contains("no macros"), "{error}");
+    let kind = "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml";
+    let main = deck.main.clone();
+    deck.package.set_content_type(&main, kind).unwrap();
+    let mut deck = Deck::open(&deck.save().unwrap()).unwrap();
+    deck.set_file_kind("Deck.PPTM").unwrap();
+    assert_eq!(deck.package.content_type(&main).as_deref(), Some(kind));
+    // Macros never go into a file whose name says there are none.
+    deck.package
+        .put_bytes("ppt/vbaProject.bin", b"code".to_vec());
+    let error = deck.set_file_kind("Deck.pptx").unwrap_err();
+    assert!(error.contains("has macros"), "{error}");
+}

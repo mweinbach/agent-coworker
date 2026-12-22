@@ -91,6 +91,11 @@ impl Deck {
             .find(|(own, _)| *own == extension)
             .ok_or("Presentations end in .pptx, .pptm, .ppsx, .ppsm, .potx, or .potm.")?
             .1;
+        let main = self.main.clone();
+        // A file may allow macros and have none. It stays what it is.
+        if self.package.content_type(&main).as_deref() == Some(kind) {
+            return Ok(());
+        }
         let has_macros = self.package.has("ppt/vbaProject.bin");
         if has_macros != extension.ends_with('m') {
             return Err(if has_macros {
@@ -99,7 +104,6 @@ impl Deck {
                 "This deck has no macros. Use a name that ends in .pptx, .ppsx, or .potx.".into()
             });
         }
-        let main = self.main.clone();
         self.package.set_content_type(&main, kind)
     }
 

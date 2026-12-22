@@ -106,6 +106,14 @@ impl Slides {
         }))
     }
 
+    /// The deck behind the slides, unless the file has the old format.
+    pub fn deck(&self) -> Option<&Deck> {
+        match &self.0 {
+            Source::Deck { deck, .. } => Some(deck),
+            Source::Legacy(_) => None,
+        }
+    }
+
     pub fn len(&self) -> usize {
         match &self.0 {
             Source::Deck { slides, .. } => slides.len(),
@@ -155,12 +163,18 @@ impl Slides {
     }
 
     pub fn layout(&self, pages: PageSelection) -> Result<LaidOut, String> {
+        let chosen: Vec<usize> = (0..self.len()).filter(|i| pages.contains(*i)).collect();
+        self.layout_slides(&chosen)
+    }
+
+    /// Draws the listed slides, in the listed order.
+    pub fn layout_slides(&self, chosen: &[usize]) -> Result<LaidOut, String> {
         let mut out = LaidOut {
             total: self.len(),
             ..LaidOut::default()
         };
         let shared = paint::Shared::default();
-        for index in (0..self.len()).filter(|i| pages.contains(*i)) {
+        for index in chosen.iter().copied().filter(|i| *i < self.len()) {
             let (page, hidden) = match &self.0 {
                 Source::Deck { deck, slides } => {
                     let chain = deck.chain(&slides[index].part)?;

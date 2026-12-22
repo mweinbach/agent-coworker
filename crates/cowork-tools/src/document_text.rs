@@ -25,7 +25,7 @@ impl DocumentKind {
         Some(match ext.as_str() {
             "docx" | "docm" | "dotx" | "dotm" => Self::Word,
             "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xls" | "xlsb" | "ods" => Self::Excel,
-            "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => Self::PowerPoint,
+            "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" | "ppt" => Self::PowerPoint,
             "pdf" => Self::Pdf,
             _ => return None,
         })

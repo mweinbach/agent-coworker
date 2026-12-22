@@ -35,6 +35,33 @@ pub struct Chain {
     pub main: Arc<XmlDoc>,
 }
 
+const FILE_KINDS: [(&str, &str); 6] = [
+    (
+        "pptx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+    ),
+    (
+        "ppsx",
+        "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
+    ),
+    (
+        "potx",
+        "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml",
+    ),
+    (
+        "pptm",
+        "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
+    ),
+    (
+        "ppsm",
+        "application/vnd.ms-powerpoint.slideshow.macroEnabled.main+xml",
+    ),
+    (
+        "potm",
+        "application/vnd.ms-powerpoint.template.macroEnabled.main+xml",
+    ),
+];
+
 impl Deck {
     pub fn open(bytes: &[u8]) -> Result<Self, String> {
         Self::of(Package::open(bytes)?)
@@ -54,6 +81,26 @@ impl Deck {
     /// The deck as a file.
     pub fn save(&self) -> Result<Vec<u8>, String> {
         self.package.save()
+    }
+
+    /// Marks the deck as the kind of file that `name` ends with, such as a template or a show.
+    pub fn set_file_kind(&mut self, name: &str) -> Result<(), String> {
+        let extension = name.rsplit('.').next().unwrap_or_default().to_lowercase();
+        let kind = FILE_KINDS
+            .iter()
+            .find(|(own, _)| *own == extension)
+            .ok_or("Presentations end in .pptx, .pptm, .ppsx, .ppsm, .potx, or .potm.")?
+            .1;
+        let has_macros = self.package.has("ppt/vbaProject.bin");
+        if has_macros != extension.ends_with('m') {
+            return Err(if has_macros {
+                "This deck has macros. Use a name that ends in .pptm, .ppsm, or .potm.".into()
+            } else {
+                "This deck has no macros. Use a name that ends in .pptx, .ppsx, or .potx.".into()
+            });
+        }
+        let main = self.main.clone();
+        self.package.set_content_type(&main, kind)
     }
 
     pub fn main_xml(&self) -> Result<Arc<XmlDoc>, String> {

@@ -10,6 +10,7 @@ use crate::render::Rect;
 use crate::render::image::ImageData;
 use crate::slides::deck::Placeholder;
 use crate::slides::geometry::{is_preset, preset_names};
+use crate::slides::theme::contrast;
 use crate::slides::xml::{Element, Node, escape, snippet};
 
 const MAX_PICTURE_BYTES: usize = 50 * 1024 * 1024;
@@ -645,7 +646,44 @@ impl Editor<'_> {
         );
         let id = self.add_named(&slide.part, &source, args)?;
         self.fill_new(&slide.part, &id, args, false)?;
+        if args.get("color").is_none() {
+            self.use_dark_text(&slide.part, &id)?;
+        }
         self.placed(&slide.part, &id)
+    }
+
+    /// Light text on a light fill cannot be read, so such a shape gets the page's text color.
+    fn use_dark_text(&mut self, part: &str, id: &str) -> Result<(), String> {
+        let own = self.drawn(part, id)?;
+        let (Some(fill), Some(color)) = (own.fill, own.text.and_then(|t| t.color)) else {
+            return Ok(());
+        };
+        if contrast(fill, color) >= 3.0 {
+            return Ok(());
+        }
+        self.change(part, id, |shape| {
+            let color = shape
+                .path_mut(&["style", "fontRef"])
+                .and_then(|e| e.child_mut("schemeClr"));
+            if let Some(color) = color {
+                color.set("val", "tx1");
+            }
+            Ok(())
+        })?;
+        // On a dark page the text color is light as well.
+        let turned = self.drawn(part, id)?.text.and_then(|t| t.color);
+        if turned.is_none_or(|now| contrast(fill, now) < contrast(fill, color)) {
+            self.change(part, id, |shape| {
+                let color = shape
+                    .path_mut(&["style", "fontRef"])
+                    .and_then(|e| e.child_mut("schemeClr"));
+                if let Some(color) = color {
+                    color.set("val", "lt1");
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     pub(super) fn add_line(&mut self, args: &Args<'_>) -> Result<Value, String> {

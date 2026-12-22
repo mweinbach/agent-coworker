@@ -62,6 +62,7 @@ fn filled_list() -> List {
     List {
         is_drop_down_list: false,
         match_required: true,
+        recalls_selection: true,
         max_length: 12,
         list_style: ListStyle::Option,
         match_entry: MatchEntry::FirstLetter,
@@ -152,6 +153,7 @@ fn all_kinds() -> Vec<Control> {
         max_length: 70_000,
         scroll_bars: ScrollBars::Both,
         enter_makes_line: true,
+        recalls_selection: true,
         tab_types_tab: true,
         auto_tab: true,
         hide_selection: false,

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::super::convert::to_text;
-use super::super::designer::{ControlKind, List, MultiSelect};
+use super::super::designer::{ControlKind, List, MatchEntry, MultiSelect};
 use super::super::fault::{Fault, Res};
 use super::super::value::{Array, Dimension, Value, check_memory};
 use super::Part;
@@ -184,6 +184,15 @@ fn rows_of(array: &Array, is_turned: bool) -> Res<Vec<Vec<Value>>> {
     }
 }
 
+/// Whether a text starts with a shorter one, in capital letters or not.
+fn starts_with(text: &str, start: &str) -> bool {
+    let mut letters = text.chars();
+    let is_same = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
+    start
+        .chars()
+        .all(|wanted| letters.next().is_some_and(|own| is_same(own, wanted)))
+}
+
 impl Part {
     pub fn list(&self) -> Option<&List> {
         match &self.control.kind {
@@ -256,6 +265,41 @@ impl Part {
                 .ok()
                 .filter(|row| *row < self.rows.cells.len()),
         }
+    }
+
+    /// The text of the first row that starts with what was typed, for a combo box that completes.
+    pub fn completed(&self, typed: &str) -> Option<String> {
+        let completes = matches!(&self.control.kind, ControlKind::ComboBox(list)
+            if list.match_entry == MatchEntry::Complete);
+        if !completes || typed.is_empty() {
+            return None;
+        }
+        let rows = 0..self.rows.cells.len();
+        let mut texts = rows.map(|row| self.row_text(row));
+        texts.find(|text| starts_with(text, typed))
+    }
+
+    /// The next row that starts with a letter. After the last one it goes on with the first.
+    pub fn next_with(&self, letter: char) -> Option<usize> {
+        let count = self.rows.cells.len();
+        let start = self.row.map_or(0, |row| row + 1);
+        let letter = letter.to_string();
+        let mut rows = (start..count).chain(0..start.min(count));
+        rows.find(|row| starts_with(&self.row_text(*row), &letter))
+    }
+
+    /// Selects the whole text of a box unless it keeps its selection. Returns the old selection.
+    pub fn select_all(&mut self) -> (usize, usize) {
+        let old = self.selection;
+        let keeps = match &self.control.kind {
+            ControlKind::TextBox(text) => text.recalls_selection,
+            ControlKind::ComboBox(list) => list.recalls_selection,
+            _ => true,
+        };
+        if !keeps {
+            self.selection = (0, self.control.value.chars().count());
+        }
+        old
     }
 
     /// Chooses a row, and shows its text in a combo box.

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use super::designer::{Control, ControlKind, Form};
+use super::designer::{Control, ControlKind, Form, REF_EDIT, TextBox};
 use super::lexer::Name;
 use super::objects::Object;
 use lists::Rows;
@@ -132,7 +132,11 @@ impl FormState {
     }
 
     /// Puts a control on the form, in front of the others.
-    fn add(&self, control: Control, parent: Option<u32>) -> Option<u32> {
+    fn add(&self, mut control: Control, parent: Option<u32>) -> Option<u32> {
+        if matches!(&control.kind, ControlKind::Unknown(class) if class == REF_EDIT) {
+            // The box for a range works like a text box: its address is typed in.
+            control.kind = ControlKind::TextBox(TextBox::default());
+        }
         let mut parts = self.parts.borrow_mut();
         if parts.len() >= MAX_CONTROLS {
             return None;

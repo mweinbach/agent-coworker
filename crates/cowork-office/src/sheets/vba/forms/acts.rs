@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use super::super::ast::ProcedureKind;
 use super::super::convert::to_long;
-use super::super::designer::{ControlKind, MultiSelect, Range};
+use super::super::designer::{ControlKind, MatchEntry, MultiSelect, Range};
 use super::super::fault::Res;
 use super::super::host::{Button, Message, MessageIcon};
 use super::super::machine::Machine;
@@ -463,6 +463,7 @@ impl Machine<'_> {
         let is_full = {
             let mut parts = state.parts.borrow_mut();
             let part = &mut parts[at as usize];
+            let old_start = part.selection.0;
             let (limit, goes_on) = match &part.control.kind {
                 ControlKind::TextBox(text) => (text.max_length, text.auto_tab),
                 ControlKind::ComboBox(list) if !list.is_drop_down_list => (list.max_length, false),
@@ -476,9 +477,19 @@ impl Machine<'_> {
             } else {
                 limit as usize
             };
-            let text: String = text.chars().take(limit).collect();
-            let count = text.chars().count();
+            let mut text: String = text.chars().take(limit).collect();
+            let mut count = text.chars().count();
             part.selection = (selection.0.min(count), selection.1.min(count));
+            // Deleting does not bring back what was deleted.
+            let is_longer = count > old_start;
+            if is_longer
+                && part.selection == (count, 0)
+                && let Some(whole) = part.completed(&text)
+            {
+                part.selection = (count, whole.chars().count() - count);
+                text = whole;
+                count += part.selection.1;
+            }
             if text == part.control.value {
                 return Ok(());
             }
@@ -580,7 +591,18 @@ impl Machine<'_> {
             None if is_forward => 0,
             None => count - 1,
         };
-        self.move_focus(state, order[next])
+        self.enter_field(state, order[next])
+    }
+
+    /// Goes to a control with the keyboard, which selects the text of a box.
+    fn enter_field(&mut self, state: &Rc<FormState>, to: u32) -> Res<bool> {
+        // Code for the event of this can choose another selection.
+        let old = state.parts.borrow_mut()[to as usize].select_all();
+        let is_there = self.move_focus(state, to)?;
+        if !is_there {
+            state.parts.borrow_mut()[to as usize].selection = old;
+        }
+        Ok(is_there)
     }
 
     /// A letter with Alt presses the control that shows it, or goes to the one after a label.
@@ -608,7 +630,7 @@ impl Machine<'_> {
                 after.min_by_key(|(p, _)| p.control.tab_index).map(|n| n.1)
             };
             if let Some(next) = next {
-                self.move_focus(state, next)?;
+                self.enter_field(state, next)?;
             }
             return Ok(());
         }
@@ -745,6 +767,18 @@ impl Machine<'_> {
                     self.choose_row(state, at, Some(next))?;
                 }
                 Ok(())
+            }
+            (Some(ControlKind::ListBox(list) | ControlKind::ComboBox(list)), _)
+                if list.match_entry != MatchEntry::None && !has_control =>
+            {
+                let found = press.letter.and_then(|letter| {
+                    let parts = state.parts.borrow();
+                    parts[at as usize].next_with(letter)
+                });
+                match found {
+                    Some(row) => self.choose_row(state, at, Some(row)),
+                    None => Ok(()),
+                }
             }
             (Some(ControlKind::ScrollBar(_)), code @ (UP | DOWN | LEFT | RIGHT)) => {
                 // Down goes forward in a scroll bar, and back in a spin button.

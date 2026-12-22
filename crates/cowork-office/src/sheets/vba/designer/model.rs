@@ -238,6 +238,9 @@ pub struct TextBox {
     pub scroll_bars: ScrollBars,
     /// Whether Return makes a new line instead of going to the next control.
     pub enter_makes_line: bool,
+    /// Whether going to the box with the keyboard keeps what was selected in it, instead of
+    /// selecting all of its text.
+    pub recalls_selection: bool,
     /// Whether Tab types a tab instead of going to the next control.
     pub tab_types_tab: bool,
     /// Whether a full box goes on to the next control.
@@ -256,6 +259,7 @@ impl Default for TextBox {
             max_length: 0,
             scroll_bars: ScrollBars::None,
             enter_makes_line: false,
+            recalls_selection: false,
             tab_types_tab: false,
             auto_tab: false,
             hide_selection: true,
@@ -271,6 +275,8 @@ pub struct List {
     pub is_drop_down_list: bool,
     /// Whether text that is typed into a combo box must be in its list to be kept.
     pub match_required: bool,
+    /// The same as for text boxes.
+    pub recalls_selection: bool,
     /// The longest text for a combo box, 0 for no limit.
     pub max_length: u32,
     pub list_style: ListStyle,
@@ -299,6 +305,7 @@ impl Default for List {
         Self {
             is_drop_down_list: false,
             match_required: false,
+            recalls_selection: false,
             max_length: 0,
             list_style: ListStyle::Plain,
             match_entry: MatchEntry::None,

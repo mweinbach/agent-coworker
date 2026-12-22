@@ -320,6 +320,33 @@ Sub Finish()\nEnd\nEnd Sub";
 }
 
 #[test]
+fn code_that_nobody_said_yes_to_never_runs() {
+    let old = "Private Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)
+Debug.Print \"old\"\nEnd Sub";
+    let mut book = open(true, &[("ThisWorkbook", Document, old)]);
+    book.edit(json!({"op": "set", "range": "Data!A1", "values": [[1]]}));
+    assert_eq!(book.lines(), "old");
+    // Someone puts other code into the open file.
+    let new = open(true, &[("ThisWorkbook", Document, &old.replace("old", "new"))]);
+    book.bytes = new.bytes;
+    let fault = book.run("Main").result.unwrap_err();
+    assert_eq!(fault.kind, FaultKind::Changed);
+    assert_eq!(book.lines(), "");
+}
+
+#[test]
+fn turning_macros_on_says_which_code_cannot_run() {
+    let code = [
+        ("Module1", Standard, "Sub Broken()\nIf Then\nEnd Sub"),
+        ("Module2", Standard, "Sub Fine()\nEnd Sub"),
+    ];
+    let mut book = open(true, &code);
+    let notes = book.event(Event::Open).result.unwrap().notes;
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("Module1") && !notes[0].contains("Module2"), "{notes:?}");
+}
+
+#[test]
 fn macros_start_with_a_time_or_a_key() {
     let code = "Dim ticks As Long
 Sub Plan()

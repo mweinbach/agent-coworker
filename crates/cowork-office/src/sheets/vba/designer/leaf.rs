@@ -20,6 +20,7 @@ pub(super) mod bits {
     pub const CAPTION_LEFT: u32 = 1 << 13;
     pub const EDITABLE: u32 = 1 << 14;
     pub const ENTER_MAKES_LINE: u32 = 1 << 20;
+    pub const RECALLS_SELECTION: u32 = 1 << 21;
     pub const TAB_TYPES_TAB: u32 = 1 << 22;
     pub const WORD_WRAP: u32 = 1 << 23;
     pub const AUTO_SIZE: u32 = 1 << 28;
@@ -72,6 +73,7 @@ fn set_bits(control: &mut Control, number: Option<u32>) {
         ControlKind::TextBox(text) => {
             text.is_multi_line = has(bits::MULTI_LINE);
             text.enter_makes_line = has(bits::ENTER_MAKES_LINE);
+            text.recalls_selection = has(bits::RECALLS_SELECTION);
             text.tab_types_tab = has(bits::TAB_TYPES_TAB);
             text.auto_tab = has(bits::AUTO_TAB);
             text.hide_selection = has(bits::HIDE_SELECTION);
@@ -80,6 +82,7 @@ fn set_bits(control: &mut Control, number: Option<u32>) {
         ControlKind::ComboBox(list) | ControlKind::ListBox(list) => {
             list.column_heads = has(bits::COLUMN_HEADS);
             list.match_required = has(bits::MATCH_REQUIRED);
+            list.recalls_selection = has(bits::RECALLS_SELECTION);
             list.integral_height = has(bits::INTEGRAL_HEIGHT);
         }
         ControlKind::CheckBox(choice)

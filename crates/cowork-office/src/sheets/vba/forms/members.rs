@@ -278,6 +278,7 @@ fn kind_get(part: &Part, name: &str) -> Option<Value> {
             "maxlength" => long(own.max_length as i32),
             "scrollbars" => long(own.scroll_bars.number()),
             "enterkeybehavior" => truth(own.enter_makes_line),
+            "enterfieldbehavior" => long(own.recalls_selection.into()),
             "tabkeybehavior" => truth(own.tab_types_tab),
             "autotab" => truth(own.auto_tab),
             "hideselection" => truth(own.hide_selection),
@@ -293,6 +294,7 @@ fn kind_get(part: &Part, name: &str) -> Option<Value> {
             // 0 for a box to type into, 2 for one with only the list.
             "style" => long(if own.is_drop_down_list { 2 } else { 0 }),
             "matchrequired" => truth(own.match_required),
+            "enterfieldbehavior" => long(own.recalls_selection.into()),
             "maxlength" => long(own.max_length as i32),
             "liststyle" => long(own.list_style.number()),
             "matchentry" => long(own.match_entry.number()),
@@ -366,6 +368,7 @@ fn kind_put(kind: &mut ControlKind, name: &str, value: &Value) -> Res<bool> {
             "maxlength" => own.max_length = count(name, value)?,
             "scrollbars" => own.scroll_bars = choice(name, value, ScrollBars::from_number)?,
             "enterkeybehavior" => own.enter_makes_line = to_bool(value)?,
+            "enterfieldbehavior" => own.recalls_selection = to_long(value)? == 1,
             "tabkeybehavior" => own.tab_types_tab = to_bool(value)?,
             "autotab" => own.auto_tab = to_bool(value)?,
             "hideselection" => own.hide_selection = to_bool(value)?,
@@ -375,6 +378,7 @@ fn kind_put(kind: &mut ControlKind, name: &str, value: &Value) -> Res<bool> {
         ControlKind::ComboBox(own) | ControlKind::ListBox(own) => match name {
             "style" => own.is_drop_down_list = to_long(value)? == 2,
             "matchrequired" => own.match_required = to_bool(value)?,
+            "enterfieldbehavior" => own.recalls_selection = to_long(value)? == 1,
             "maxlength" => own.max_length = count(name, value)?,
             "liststyle" => own.list_style = choice(name, value, ListStyle::from_number)?,
             "matchentry" => own.match_entry = choice(name, value, MatchEntry::from_number)?,

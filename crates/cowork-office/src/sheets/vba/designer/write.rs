@@ -217,6 +217,7 @@ fn settings(control: &Control) -> u32 {
             set(bits::EDITABLE, true);
             set(bits::MULTI_LINE, text.is_multi_line);
             set(bits::ENTER_MAKES_LINE, text.enter_makes_line);
+            set(bits::RECALLS_SELECTION, text.recalls_selection);
             set(bits::TAB_TYPES_TAB, text.tab_types_tab);
             set(bits::AUTO_TAB, text.auto_tab);
             set(bits::HIDE_SELECTION, text.hide_selection);
@@ -227,6 +228,7 @@ fn settings(control: &Control) -> u32 {
             set(bits::EDITABLE, is_combo && !list.is_drop_down_list);
             set(bits::COLUMN_HEADS, list.column_heads);
             set(bits::MATCH_REQUIRED, list.match_required);
+            set(bits::RECALLS_SELECTION, list.recalls_selection);
             set(bits::HIDE_SELECTION, true);
             set(bits::INTEGRAL_HEIGHT, list.integral_height);
         }

@@ -287,7 +287,11 @@ impl Machine<'_> {
         }
         state.stage.set(Stage::Shown { is_modal });
         if state.focus.get().is_none() {
-            state.focus.set(state.tab_order().first().copied());
+            let first = state.tab_order().first().copied();
+            state.focus.set(first);
+            if let Some(first) = first {
+                state.parts.borrow_mut()[first as usize].select_all();
+            }
         }
         if let Some(before) = before {
             self.form_event(&before, None, "deactivate", &[])?;

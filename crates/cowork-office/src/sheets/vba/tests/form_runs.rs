@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use super::super::ModuleKind::{Class, Document, Form as FormCode, Standard};
 use super::super::designer::{
-    Choice, CommandButton, List, MultiPage, MultiSelect, Page, Range, Surface, Tab, TabStrip,
+    Choice, CommandButton, List, MatchEntry, MultiPage, MultiSelect, Page, REF_EDIT, Range, Surface, Tab, TabStrip,
     TextBox,
 };
 use super::super::*;
@@ -428,6 +428,47 @@ End Sub";
     );
     // The chosen price went to its cell when the focus left the box.
     assert_eq!(shown.cell("F1"), "3");
+}
+
+#[test]
+fn typing_finds_rows_and_going_to_a_box_selects_its_text() {
+    let mut city = combo("City", 0);
+    if let ControlKind::ComboBox(list) = &mut city.kind {
+        list.match_entry = MatchEntry::Complete;
+    }
+    let mut names = list_box("Names", 1);
+    if let ControlKind::ListBox(list) = &mut names.kind {
+        list.match_entry = MatchEntry::FirstLetter;
+    }
+    let mut note = text_box("Note", 2);
+    note.value = "old".into();
+    let area = control("Area", ControlKind::Unknown(REF_EDIT.into()), 3);
+    let form = form(vec![city, names, note, area, button("OK", 4)]);
+    let code = "Private Sub UserForm_Initialize()
+    City.List = Array(\"Oslo\", \"Paris\", \"Porto\")
+    Names.List = Array(\"Ada\", \"Bob\", \"Bea\")
+End Sub
+Private Sub City_Change()\nDebug.Print City.Text & City.SelStart & City.SelLength\nEnd Sub
+Private Sub Names_Change()\nDebug.Print Names.Text\nEnd Sub
+Private Sub OK_Click()\nDebug.Print Note.Text, Area.Text\nEnd Sub";
+    let deeds = vec![
+        ("City", key(80, Some('p'))),
+        ("City", key(79, Some('o'))),
+        // This takes the letters away that were not typed, and they do not come back.
+        ("City", key(8, None)),
+        ("City", key(9, None)),
+        ("Names", key(66, Some('b'))),
+        ("Names", key(66, Some('b'))),
+        ("Names", key(66, Some('b'))),
+        ("Names", key(9, None)),
+        ("Note", key(78, Some('n'))),
+        ("Area", typed("$A$1:$B$2")),
+        ("OK", Act::Click),
+        ("", Act::Close),
+    ];
+    let shown = show(&form, code, deeds);
+    let words: Vec<_> = shown.lines.split_whitespace().collect();
+    assert_eq!(words.join(" "), "Paris14 Porto23 Po20 Bob Bea Bob n $A$1:$B$2");
 }
 
 #[test]

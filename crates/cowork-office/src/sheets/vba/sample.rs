@@ -4,6 +4,9 @@ use std::io::{Cursor, Write as _};
 
 use super::project::ModuleKind;
 use crate::sheets::package::Package;
+use crate::vba::Storage;
+use crate::vba::lock::protection;
+use crate::vba::pack::pack;
 
 const PART: &str = "xl/vbaProject.bin";
 
@@ -11,21 +14,6 @@ fn record(out: &mut Vec<u8>, id: u16, data: &[u8]) {
     out.extend_from_slice(&id.to_le_bytes());
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     out.extend_from_slice(data);
-}
-
-/// Packs text without looking for repeats, which every reader accepts.
-fn pack(bytes: &[u8]) -> Vec<u8> {
-    let mut out = vec![1];
-    for chunk in bytes.chunks(3600) {
-        let mut packed = Vec::new();
-        for group in chunk.chunks(8) {
-            packed.push(0);
-            packed.extend_from_slice(group);
-        }
-        out.extend_from_slice(&(0xB000 | (packed.len() as u16 - 1)).to_le_bytes());
-        out.extend(packed);
-    }
-    out
 }
 
 /// The bytes of a project with these modules: name, kind, and source text.
@@ -77,5 +65,33 @@ pub fn with_macros(xlsx: &[u8], modules: &[(&str, ModuleKind, &str)]) -> Result<
     package.add_relationship("xl/workbook.xml", kind, PART)?;
     let main = "application/vnd.ms-excel.sheet.macroEnabled.main+xml";
     package.set_content_type("xl/workbook.xml", main)?;
+    package.save()
+}
+
+/// The same workbook with its code protected by a password.
+pub fn with_password(xlsm: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    let mut package = Package::open(xlsm)?;
+    let project = package.bytes(PART)?.unwrap_or_default();
+    let mut storage = Storage::read(&project)?.ok_or("There are no macros.")?;
+    let id = "{917DED54-440B-4FD1-A5C1-74ACF261E600}";
+    let lock = protection(id, 1, Some(password), true);
+    let list = storage.stream("PROJECT").unwrap_or_default();
+    let list = [format!("ID=\"{id}\"\r\n{lock}").as_bytes(), list].concat();
+    storage.set("PROJECT", list);
+    package.set(PART, storage.write()?);
+    package.save()
+}
+
+/// The same workbook with a part where Office keeps the signature of the code.
+pub fn with_signature(xlsm: &[u8]) -> Result<Vec<u8>, String> {
+    let mut package = Package::open(xlsm)?;
+    let (part, kind) = ("xl/vbaProjectSignature.bin", "vbaProjectSignature");
+    package.add_part(
+        part,
+        &format!("application/vnd.ms-office.{kind}"),
+        b"signed",
+    )?;
+    let link = format!("http://schemas.microsoft.com/office/2006/relationships/{kind}");
+    package.add_relationship(PART, &link, part)?;
     package.save()
 }

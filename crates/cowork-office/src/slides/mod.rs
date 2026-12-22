@@ -7,6 +7,7 @@ mod deck;
 mod draw;
 mod edit;
 mod geometry;
+mod macros;
 mod motion;
 mod number;
 mod package;

@@ -239,6 +239,43 @@ async fn an_older_word_file_is_edited_into_a_new_docx() {
     assert!(fs::read(f.ws.join("old.pdf")).unwrap().starts_with(b"%PDF"));
 }
 
+/// The name of the new file decides whether it keeps the macros of the old one.
+#[tokio::test]
+async fn macros_of_older_files_come_along_when_the_new_name_allows_them() {
+    let f = fixture();
+    let doc = include_bytes!("../../../cowork-office/tests/fixtures/macros.doc");
+    let deck = include_bytes!("../../../cowork-office/tests/fixtures/macros.ppt");
+    fs::write(f.ws.join("old.doc"), doc).unwrap();
+    fs::write(f.ws.join("old.ppt"), deck).unwrap();
+    let read = f.run("doc_read", json!({ "file": "old.doc" })).await;
+    assert!(read.unwrap().contains("ends in .docm keeps them"));
+    let read = f.run("slides_read", json!({ "file": "old.ppt" })).await;
+    assert!(read.unwrap().contains("ends in .pptm"));
+    let has_macros = |name: &str| {
+        let bytes = fs::read(f.ws.join(name)).unwrap();
+        memchr::memmem::find(&bytes, b"vbaProject.bin").is_some()
+    };
+    let replace = json!([{ "op": "replace_text", "find": "plan", "replace": "budget" }]);
+    let copy = json!([{ "op": "duplicate_slide", "slide": 1 }]);
+    for (tool, file, operations, names) in [
+        ("doc_edit", "old.doc", replace, ["new.docm", "new.docx"]),
+        ("slides_edit", "old.ppt", copy, ["new.ppsm", "new.pptx"]),
+    ] {
+        for (name, keeps) in names.into_iter().zip([true, false]) {
+            let args = json!({ "file": file, "operations": operations, "output": name });
+            f.run(tool, args).await.unwrap();
+            assert_eq!(has_macros(name), keeps, "{name}");
+        }
+        // The new file is edited like any other, and keeps them.
+        let mut args = json!({ "file": names[0], "operations": operations, "in_place": true });
+        if tool == "doc_edit" {
+            args["operations"][0]["find"] = "budget".into();
+        }
+        f.run(tool, args).await.unwrap();
+        assert!(has_macros(names[0]));
+    }
+}
+
 #[tokio::test]
 async fn read_returns_pdf_text_by_page_and_points_scans_to_ocr() {
     let f = fixture();

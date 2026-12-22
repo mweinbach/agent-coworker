@@ -15,6 +15,8 @@ use super::story::{Finished, Stamp};
 
 const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
 const WORD: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+const MACRO_DOCUMENT: &str = "application/vnd.ms-word.document.macroEnabled.main+xml";
+const MACRO_REL: &str = "http://schemas.microsoft.com/office/2006/relationships";
 const NAMESPACES: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" mc:Ignorable="w14""#;
 /// All pictures of a document together.
 const MAX_MEDIA: usize = 200 * 1024 * 1024;
@@ -101,6 +103,17 @@ pub struct Properties {
     pub keywords: String,
 }
 
+/// The VBA project of a document and what goes with it.
+#[derive(Debug, Default)]
+pub struct Macros {
+    /// The content of `vbaProject.bin`.
+    pub project: Vec<u8>,
+    /// The names of the macros and the events with code, as a part.
+    pub data: String,
+    /// Keyboard shortcuts, as a part.
+    pub keys: Option<String>,
+}
+
 /// Everything a document is made of.
 #[derive(Debug, Default)]
 pub struct Parts {
@@ -126,6 +139,7 @@ pub struct Parts {
     /// Number formats of all footnotes and all endnotes.
     pub note_formats: [Option<&'static str>; 2],
     pub properties: Properties,
+    pub macros: Option<Macros>,
 }
 
 /// The parts written so far with their content types and relationships.
@@ -166,6 +180,49 @@ impl Files {
     }
 }
 
+/// Adds the macros of a document. Their parts are not among those that `Files::related` knows.
+fn add_macros(files: &mut Files, macros: Macros) {
+    let mut add = |id: &str, kind: &str, name: &str, content: &str, bytes: Vec<u8>| {
+        let _ = write!(
+            files.relationships,
+            r#"<Relationship Id="{id}" Type="{MACRO_REL}/{kind}" Target="{name}"/>"#
+        );
+        let _ = write!(
+            files.types,
+            r#"<Override PartName="/word/{name}" ContentType="application/{content}"/>"#
+        );
+        files.parts.push((format!("word/{name}"), bytes));
+    };
+    add(
+        "rIdMacros",
+        "vbaProject",
+        "vbaProject.bin",
+        "vnd.ms-office.vbaProject",
+        macros.project,
+    );
+    if let Some(keys) = macros.keys {
+        add(
+            "rIdKeys",
+            "keyMapCustomizations",
+            "customizations.xml",
+            "vnd.ms-word.keyMapCustomizations+xml",
+            keys.into_bytes(),
+        );
+    }
+    // This one belongs to the project rather than to the document.
+    let link =
+        format!(r#"<Relationship Id="rId1" Type="{MACRO_REL}/wordVbaData" Target="vbaData.xml"/>"#);
+    files.parts.push((
+        "word/_rels/vbaProject.bin.rels".into(),
+        relationships(&link).into_bytes(),
+    ));
+    files.part(
+        "word/vbaData.xml",
+        "application/vnd.ms-word.vbaData+xml",
+        macros.data,
+    );
+}
+
 fn pictures(used: &BTreeSet<usize>, media: &Media) -> String {
     let items = used.iter().filter_map(|index| {
         let kind = media.items.get(*index)?.1;
@@ -201,8 +258,8 @@ fn notes(tag: &str, notes: &[Note]) -> (String, BTreeSet<usize>) {
 }
 
 impl Parts {
-    /// The document as a .docx file.
-    pub fn build(self) -> Result<Vec<u8>, String> {
+    /// The document as a .docx file, or as a .docm when it has macros.
+    pub fn build(mut self) -> Result<Vec<u8>, String> {
         if self.body.xml.len() > MAX_OOXML_TEXT_CHARS - 10_000 {
             return Err(TOO_LONG.into());
         }
@@ -215,9 +272,14 @@ impl Parts {
         if !self.styles.iter().any(|s| s.chars.rtl == Some(true)) {
             files.idle.push(r#"<w:rtl w:val="0"/>"#);
         }
+        let macros = self.macros.take();
+        let main_type = match macros {
+            Some(_) => MACRO_DOCUMENT.to_owned(),
+            None => format!("{WORD}.document.main+xml"),
+        };
         files.part(
             "word/document.xml",
-            &format!("{WORD}.document.main+xml"),
+            &main_type,
             format!(
                 "{HEAD}<w:document {NAMESPACES}><w:body>{}{}</w:body></w:document>",
                 self.body.xml, self.section
@@ -239,6 +301,9 @@ impl Parts {
                 "numbering",
                 format!("{HEAD}{text}"),
             );
+        }
+        if let Some(macros) = macros {
+            add_macros(&mut files, macros);
         }
         let mut own = Vec::new();
         for (index, (header, band)) in self.bands.iter().enumerate() {

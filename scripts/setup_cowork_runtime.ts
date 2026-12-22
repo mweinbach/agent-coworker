@@ -134,11 +134,19 @@ try {
       const trimmed = line.trim();
       if (!trimmed.startsWith("{")) return;
       try {
-        const evt = JSON.parse(trimmed) as { type?: string; wsUrl?: string };
+        const evt = JSON.parse(trimmed) as {
+          type?: string;
+          wsUrl?: string;
+          browserAccessToken?: string | null;
+        };
         if (evt.type === "server_listening" && evt.wsUrl) {
           clearTimeout(startupTimer);
           rl.close();
-          resolve(evt.wsUrl);
+          const url = new URL(evt.wsUrl);
+          if (evt.browserAccessToken) {
+            url.searchParams.set("coworkBrowserToken", evt.browserAccessToken);
+          }
+          resolve(url.toString());
         }
       } catch {
         // Ignore non-event stdout lines before server_listening.

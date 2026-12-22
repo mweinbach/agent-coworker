@@ -10,7 +10,7 @@ Open a file from the workspace explorer or a link in chat. Cowork can display a 
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | PDF                                                | Change pages, zoom, select and copy text, search (`Cmd/Ctrl+F`), follow links, run OCR on scans, highlight/underline/strike through text, add or edit sticky notes, rotate or delete pages, and undo/redo/save (`Cmd/Ctrl+S`). | Darkline's `reader-core`, `reader-ocr`, and `reader-ops` read the opened snapshot, render progressively with 512 px CPU tiles, recognize scanned text with Apple Vision / Windows OCR / PP-OCR, and save standard PDF annotations atomically. Saved annotations and edits are also visible and editable by the agent via `pdf_*` tools (`reader-mcp`). |
 | Word (`.docx`, `.docm`) | Read real pages with headers, footers, pictures, tables, footnotes, and comments. Zoom, select and copy text, search, and follow links. Edit in the page. | Cowork lays out the pages itself. Line and page breaks can differ from Word when a font is missing or a feature is not drawn. |
-| Older Word formats (`.doc`, `.rtf`, `.odt`) | The same as a `.docx`, including editing. Saving makes a new `.docx` next to the file, which is never changed. | Cowork makes a `.docx` from the file in memory and works on that. A note says what it leaves out, such as a picture that can't be read. Headers, footers, notes, comments, and tracked changes come along. Equations in a `.rtf` file become plain text, embedded objects become pictures, and macros are not carried over. Files with a password are refused. A document that is too long for this shows as text and can't be edited. |
+| Older Word formats (`.doc`, `.rtf`, `.odt`) | The same as a `.docx`, including editing. Saving makes a new `.docx` next to the file, which is never changed. | Cowork makes a `.docx` from the file in memory and works on that. A note says what it leaves out, such as a picture that can't be read. Headers, footers, notes, comments, and tracked changes come along. Equations in a `.rtf` file become plain text, and embedded objects become pictures. The macros of a `.doc` [can come along](#macros-of-older-files). Files with a password are refused. A document that is too long for this shows as text and can't be edited. |
 | Excel (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`), CSV, and TSV | Edit cells, formulas, and ranges, change formats, rows, columns, and sheets, and send a range to chat. | Sheets are drawn by Cowork with their formats, conditional formats, charts, and pictures. Each change is saved right away through the workspace server, which checks the version of the file. CSV and TSV files hold values only. |
 | Other Excel and OpenDocument spreadsheets (`.xlsb`, `.xls`, `.xlam`, `.xla`, `.ods`) | Browse the sheets and cells, copy a range, or send it to chat. | These files are read-only here. The agent can save one as `.xlsx`. Password-protected workbooks open in the default app. |
 | PowerPoint (`.pptx`, `.pptm`, `.ppsx`, `.potx`, `.ppt`, `.pps`, `.pot`) | Browse slides in the grid or filmstrip. Edit slides, shapes, text, tables, notes, animations, transitions, video, and sound, and present full screen. Old files are [saved as new ones](#old-powerpoint-files). | Slides are drawn by Cowork with their theme, layouts, shapes, tables, and charts. No Office application is needed. |
@@ -18,7 +18,7 @@ Open a file from the workspace explorer or a link in chat. Cowork can display a 
 
 ### Edit a Word document or PowerPoint deck
 
-Open the file and choose **Edit**. Changes stay in the editor until you save them. Use **Save** or Cmd/Ctrl+S, then **Done** to return to the preview. In Word, you can go on typing during a save. **Save As** creates a new file with the same extension in this workspace, or a `.docx` when the original is a `.doc`, `.rtf`, or `.odt` file. For those files, and for [old PowerPoint files](#old-powerpoint-files), **Save as new file** picks a free name next to the original. Choose a name that is not already in use. If the original changed on disk, the server blocks the save and keeps your draft open. **Save a copy** writes your edits under a new name, also when the original was moved or deleted. **Reload** discards them.
+Open the file and choose **Edit**. Changes stay in the editor until you save them. Use **Save** or Cmd/Ctrl+S, then **Done** to return to the preview. In Word, you can go on typing during a save. **Save As** creates a new file with the same extension in this workspace, or a `.docx` or `.docm` when the original is a `.doc`, `.rtf`, or `.odt` file. For those files, and for [old PowerPoint files](#old-powerpoint-files), **Save as new file** picks a free name next to the original. Choose a name that is not already in use. If the original changed on disk, the server blocks the save and keeps your draft open. **Save a copy** writes your edits under a new name, also when the original was moved or deleted. **Reload** discards them.
 
 - In Word, click in the page and type. The toolbar sets the paragraph style, font, size, bold, italic, underline, strikethrough, colors, lists, alignment, and indents. **Insert** adds a table, a picture, a link, a comment, or a page break. When the caret is in a table, **Table** adds and deletes rows and columns, and Tab goes to the next cell. Undo and redo cover the whole document. Cmd/Ctrl+F opens find and replace.
 - In Word, **Review** turns on change tracking, shows or hides tracked changes, and accepts or rejects all of them. Comments and tracked changes are listed beside the pages, or below them in a narrow window, where each change can be accepted or rejected by itself. They carry the name of the account that is signed in to the computer. The two halves of a tracked move are accepted or rejected together.
@@ -70,7 +70,19 @@ Cowork runs VBA macros with its own interpreter, so Excel is not needed. A macro
 - The macro works on a copy. When it finishes, all its changes are saved as one change that a single undo takes back. When it fails or is stopped, nothing changes, and a message names the module, the line, and the reason.
 - A macro can use its own workbook only. Files, other workbooks, programs, the network, the registry, the environment, `Declare` calls, and every `CreateObject` class except `Scripting.Dictionary` are refused with an error that says so. Time, steps, memory, call depth, and output are limited.
 - The VBA language and the usual objects of Excel work: ranges, formats, sorting, filters, find and replace, names, tables, sheets, and charts. Forms, pivot tables, shapes, comments, and events do not. The error names what is missing.
-- Macros in `.xls`, `.xlsb`, and `.xla` files can be read but not run. The code of a macro cannot be edited here, and it stays in the file unchanged.
+- Macros in `.xls`, `.xlsb`, and `.xla` files can be read but not run or changed.
+
+### Edit macro code
+
+Choose **Macros** and **Edit code** to see the modules of an `.xlsm` or `.xltm` file: those of the workbook and its sheets, modules, classes, and forms. You can change their code, and add, rename, and delete modules and classes. Find is **Cmd+F** or **Ctrl+F**.
+
+- A mistake in the code is shown with its line. You can save anyway, as in Excel.
+- **Save** puts all changed code into the workbook as one change. Undo in the workbook takes it back. If something else changed the file, the code is not saved and stays on screen.
+- **Run** saves the code first and then asks as described in [Run a macro](#run-a-macro). It takes the macro that the cursor is in.
+- An `.xlsx` file cannot hold macros. For its first macro, right-click a sheet tab and choose **Add a macro**. Cowork saves a copy with the same name as an `.xlsm` next to it and opens that. The `.xlsx` stays as it is.
+- Protected code is closed until you enter its password. Cowork compares the password with what the file stores, and does not guess or remove it. Changed code stays protected. The macros can be listed and run without the password, as in Excel. Projects that are closed without a password, or whose protection is damaged, stay closed.
+- A digital signature is only valid for the code that was signed. Cowork says so before the first change, and removes the signature when the code changes. Sign the macros again in Excel if you need that.
+- Cowork writes the source text and leaves out the compiled copy that Office keeps next to it. Office makes that again when it opens the file. References, forms, and settings of the project stay as they are. The design of a form cannot be changed here.
 
 ### Troubleshoot slide rendering
 
@@ -85,15 +97,15 @@ Each Office format has four tools. `<format>_read` returns structure and text, `
 | Files | Tools | Skill |
 | ----- | ----- | ----- |
 | Word | `doc_read`, `doc_edit`, `doc_create`, `doc_render` | `documents` |
-| Excel and CSV | `sheet_read`, `sheet_edit`, `sheet_create`, `sheet_render`, `sheet_macros`, `sheet_run_macro` | [`spreadsheets`](../../skills/spreadsheets/SKILL.md) |
+| Excel and CSV | `sheet_read`, `sheet_edit`, `sheet_create`, `sheet_render`, `sheet_macros`, `sheet_edit_macros`, `sheet_run_macro` | [`spreadsheets`](../../skills/spreadsheets/SKILL.md) |
 | PowerPoint | `slides_read`, `slides_edit`, `slides_create`, `slides_render` | `presentations` |
 | PDF | `pdf_text`, `pdf_render`, `pdf_find`, `pdf_pages`, `pdf_annotations`, `pdf_forms`, `pdf_content`, `pdf_redact`, `pdf_document`, `pdf_export` | [`pdfs`](../../skills/pdfs/SKILL.md) |
 | Word, Excel, CSV, and PowerPoint to PDF | `office_to_pdf` | [`pdfs`](../../skills/pdfs/SKILL.md) |
 
 - An edit writes to a new `output`, or to the file itself with `in_place: true`. What an edit does not understand stays in the file as it was. An operation that is not supported fails with a reason and changes nothing.
-- The `doc_*` tools also open `.doc`, `.rtf`, and `.odt` files. `doc_edit` saves those as a new `.docx`.
+- The `doc_*` tools also open `.doc`, `.rtf`, and `.odt` files. `doc_edit` saves those as a new `.docx`, or as a `.docm` to keep the macros of a `.doc`. For old presentations, `slides_edit` does the same with `.pptx` and `.pptm`.
 - One render call returns at most 8 pictures. The answer names anything that the drawing leaves out.
-- `sheet_macros` lists macros and reads their code. `sheet_run_macro` runs one with the limits described in [Run a macro](#run-a-macro). Each run needs the same approval as a risky command, and the question names the macro, the file, and where the result goes. The result is saved only when the file is still the one that was approved.
+- `sheet_macros` lists macros and reads their code. `sheet_edit_macros` changes the code as described in [Edit macro code](#edit-macro-code), and its question shows the new code. `sheet_edit` refuses such changes. `sheet_run_macro` runs one with the limits described in [Run a macro](#run-a-macro). Each run and each change of code needs the same approval as a risky command, and the question names the macro, the file, and where the result goes. The result is saved only when the file is still the one that was approved.
 - `office_to_pdf` keeps text selectable and embeds the fonts. It never replaces an existing file.
 - The general tools know these formats too. `read` returns the text of an Office or PDF file, `grep` searches in it, and `webFetch` names the right tools for one that it downloads. `write` and `edit` refuse these formats and name the right tool.
 - `slides_read` lists the animations, transition, video, and sound of a slide. `slides_edit` can add and change all of them. `slides_render` draws slides without motion.
@@ -106,9 +118,18 @@ Cowork opens the format of PowerPoint 97-2003 (`.ppt`, `.pps`, and `.pot`) by co
 
 - Cowork does not write the old format. **Save as new file** puts the deck into a `.pptx` next to the original (`.ppsx` for `.pps`, `.potx` for `.pot`), and editing goes on in the new file. The old file is never changed. When the name is taken, the new file gets a number, such as `Plan 2.pptx`.
 - `slides_edit` takes an old file with an `output` that ends in `.pptx`, `.ppsx`, or `.potx`. It refuses `in_place`.
-- A note above the slide, and `left_out` in the answers of the tools, name what the new file does not keep. Macros are always left out, and so are animations that shapes only take over from a master in files from PowerPoint 97 and 2000. Charts and other embedded objects show the picture that the old file has of them, and can be opened in PowerPoint.
+- A note above the slide, and `left_out` in the answers of the tools, name what the new file does not keep. [Macros](#macros-of-older-files) can come along. Animations are left out when shapes only take them over from a master in files from PowerPoint 97 and 2000. Charts and other embedded objects show the picture that the old file has of them, and can be opened in PowerPoint.
 - Files with a password are refused. Remove the password in PowerPoint first.
 - A `.pot` file can also be a list of translations. Cowork looks at the contents to tell them apart, and `read`, `write`, and `edit` treat it as text.
+
+### Macros of older files
+
+A `.doc` or `.ppt` file can have macros. The new file keeps them only when its type allows macros.
+
+- **Save as new file** asks. **Keep macros** makes a `.docm` (or `.pptm`, `.ppsm`, `.potm`), and **Leave out macros** makes a `.docx` (or `.pptx`, `.ppsx`, `.potx`). With **Save As**, and with the `output` of the agent tools, the extension decides.
+- The whole VBA project comes along, with its forms, references, and password. So do the keyboard shortcuts that run macros in Word, and the buttons that run them in PowerPoint. A digital signature does not, and neither do custom toolbars. A note says so.
+- Cowork keeps these macros and never runs them. Only macros in workbooks [can be run](#run-a-macro). Editing a `.docm`, `.dotm`, `.pptm`, `.ppsm`, or `.potm` file leaves its macros as they are.
+- Damaged macros are left out with a note, and the rest of the file still opens.
 
 ### Skills that the built-in ones replace
 

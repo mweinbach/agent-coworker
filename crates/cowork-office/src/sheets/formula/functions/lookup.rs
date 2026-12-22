@@ -135,24 +135,13 @@ pub const FUNCTIONS: &[Function] = &[
         Ok(v.get(1).unwrap_or(&v[0]).clone())
     }),
     operands("FORMULATEXT", 1, 1, |env, args| {
-        let place = reference(&args[0])?;
-        let formula = env
-            .book()
-            .sheets
-            .get(place.sheet)
-            .and_then(|s| s.cell(place.area.top, place.area.left))
-            .and_then(|c| c.formula.as_ref())
-            .ok_or(ErrorKind::Na)?;
-        Ok(Value::text(format!("={formula}")).into())
+        each_formula(env, &args[0], |formula| match formula {
+            Some(formula) => Value::text(format!("={formula}")),
+            None => Value::Error(ErrorKind::Na),
+        })
     }),
     operands("ISFORMULA", 1, 1, |env, args| {
-        let place = reference(&args[0])?;
-        let cell = env
-            .book()
-            .sheets
-            .get(place.sheet)
-            .and_then(|s| s.cell(place.area.top, place.area.left));
-        Ok(Value::Bool(cell.is_some_and(|c| c.formula.is_some())).into())
+        each_formula(env, &args[0], |formula| Value::Bool(formula.is_some()))
     }),
     operands("SHEET", 0, 1, |env, args| {
         let sheet = match args.first() {
@@ -507,6 +496,24 @@ impl Line {
             }
             _ => Err(ErrorKind::Value.into()),
         }
+    }
+}
+
+/// Answers something about the formula of each cell.
+fn each_formula(env: &Env<'_>, arg: &Operand, answer: impl Fn(Option<&str>) -> Value) -> Res {
+    let place = reference(arg)?;
+    let area = env.clip_if_whole(place);
+    let sheet = env.book().sheets.get(place.sheet).ok_or(ErrorKind::Ref)?;
+    let of = |row: u32, col: u32| {
+        let cell = sheet.cell(area.top + row, area.left + col);
+        answer(cell.and_then(|c| c.formula.as_deref()))
+    };
+    if env.arrays && area.cells() > 1 {
+        return Ok(Array::build(area.rows(), area.cols(), of)?.into());
+    }
+    match of(0, 0) {
+        Value::Error(error) => Err(error.into()),
+        value => Ok(value.into()),
     }
 }
 

@@ -425,7 +425,7 @@ async fn model_switch_drops_reasoning_and_turns_emit_usage() {
     let mut iso = Iso::new("cowork-model-usage-");
     let mock = start_mock(&mut iso).await;
     let server = start_server(iso.options()).await.unwrap();
-    let mut ws = connect(server.ws_url()).await;
+    let mut ws = connect(&crate::client_url(&server)).await;
     let cwd = iso.workspace.to_string_lossy().into_owned();
     let thread_id = start_thread(&mut ws, &cwd, "openai", "gpt-5.4").await;
 
@@ -512,7 +512,7 @@ async fn model_switch_drops_reasoning_and_turns_emit_usage() {
 async fn fork_model_refs_preserve_slashes() {
     let iso = Iso::new("cowork-fork-ref-");
     let server = start_server(iso.options()).await.unwrap();
-    let mut ws = connect(server.ws_url()).await;
+    let mut ws = connect(&crate::client_url(&server)).await;
     let cwd = iso.workspace.to_string_lossy().into_owned();
     let source = start_thread(&mut ws, &cwd, "nvidia", "moonshotai/kimi-k2-instruct").await;
     let mut ignored = Vec::new();
@@ -583,7 +583,7 @@ async fn discovered_skill_reference_files_are_readable() {
         text_sse("resp_3", "Read it."),
     ]);
     let server = start_server(iso.options()).await.unwrap();
-    let mut ws = connect(server.ws_url()).await;
+    let mut ws = connect(&crate::client_url(&server)).await;
     let cwd = iso.workspace.to_string_lossy().into_owned();
     let thread_id = start_thread(&mut ws, &cwd, "openai", "gpt-5.4").await;
     run_turn(&mut ws, &thread_id, "read the skill guide", "turn-skill").await;
@@ -638,7 +638,7 @@ async fn task_routes_require_authorized_canonical_cwd() {
             }]
         }))
         .unwrap();
-    let mut ws = connect(server.ws_url()).await;
+    let mut ws = connect(&crate::client_url(&server)).await;
     let mut ignored = Vec::new();
 
     let mut list = async |id: &str, cwd: Value| {
@@ -706,7 +706,7 @@ async fn direct_turn_on_persisted_child_keeps_restrictions() {
     ]);
     let server = start_server(iso.options()).await.unwrap();
     let cwd = iso.workspace.to_string_lossy().into_owned();
-    let mut ws = connect(server.ws_url()).await;
+    let mut ws = connect(&crate::client_url(&server)).await;
     let parent = start_thread(&mut ws, &cwd, "openai", "gpt-5.4").await;
 
     let db = &server.runtime().session_db;
@@ -972,7 +972,7 @@ async fn forked_thread_keeps_seed_conversation_after_follow_up_turn() {
     start_mock(&mut iso).await;
     let server = start_server(iso.options()).await.unwrap();
     let cwd = iso.workspace.to_string_lossy().into_owned();
-    let mut ws = connect(server.ws_url()).await;
+    let mut ws = connect(&crate::client_url(&server)).await;
     let source = start_thread(&mut ws, &cwd, "openai", "gpt-5.4").await;
     run_turn(&mut ws, &source, "hello seed", "seed-turn").await;
 
@@ -1102,7 +1102,7 @@ async fn imported_thread_keeps_prior_messages_after_resumed_turns() {
             .is_empty()
     );
 
-    let mut ws = connect(server.ws_url()).await;
+    let mut ws = connect(&crate::client_url(&server)).await;
     run_turn(&mut ws, "imported-1", "resumed one", "resume-turn-1").await;
     run_turn(&mut ws, "imported-1", "resumed two", "resume-turn-2").await;
 
@@ -1191,7 +1191,7 @@ async fn new_thread_turns_do_not_duplicate_as_seed_messages() {
     start_mock(&mut iso).await;
     let server = start_server(iso.options()).await.unwrap();
     let cwd = iso.workspace.to_string_lossy().into_owned();
-    let mut ws = connect(server.ws_url()).await;
+    let mut ws = connect(&crate::client_url(&server)).await;
     let thread_id = start_thread(&mut ws, &cwd, "openai", "gpt-5.4").await;
     run_turn(&mut ws, &thread_id, "first", "turn-1").await;
     run_turn(&mut ws, &thread_id, "second", "turn-2").await;
@@ -1238,7 +1238,7 @@ async fn session_child_routing_overrides_apply_to_agent_spawns() {
     iso.env.insert("ANTHROPIC_BASE_URL".into(), mock_root);
     let server = start_server(iso.options()).await.unwrap();
     let cwd = iso.workspace.to_string_lossy().into_owned();
-    let mut ws = connect(server.ws_url()).await;
+    let mut ws = connect(&crate::client_url(&server)).await;
     let thread_id = start_thread(&mut ws, &cwd, "openai", "gpt-5.4").await;
     let child_ref = "anthropic:claude-sonnet-4-6";
     let mut ignored = Vec::new();
@@ -1465,7 +1465,7 @@ async fn task_list_rpc_scopes_aliases_symlinks_counts_order_and_empty_workspaces
     conn.execute_batch("COMMIT;").unwrap();
     drop(conn);
 
-    let mut ws = connect(server.ws_url()).await;
+    let mut ws = connect(&crate::client_url(&server)).await;
     let mut ignored = Vec::new();
 
     // 1. Default workspace returns canonical + alias + symlink in descending updatedAt order.

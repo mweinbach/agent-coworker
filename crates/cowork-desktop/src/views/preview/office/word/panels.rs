@@ -668,6 +668,8 @@ fn describe(change: &Tracked) -> (&'static str, String) {
     let what = match change.kind {
         "insertion" => "Added",
         "deletion" => "Removed",
+        "moved from here" => "Moved from here",
+        "moved here" => "Moved here",
         "paragraph insertion" => "Added a paragraph break",
         "paragraph deletion" => "Removed a paragraph break",
         "row insertion" => "Added a table row",

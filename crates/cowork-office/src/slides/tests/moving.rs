@@ -270,6 +270,20 @@ fn copies_bring_their_animations() {
 }
 
 #[test]
+fn only_files_are_asked_for_and_not_the_path_of_an_animation() {
+    let operations = json!([
+        { "op": "add_animation", "shape": "2", "effect": "custom_path", "path": "M 0 0 L 0.1 0" },
+        { "op": "change_animation", "animation": 1, "path": "M 0 0 L 0.2 0" },
+        { "op": "add_media", "path": "talk.mp4", "poster": "talk.png" },
+        { "op": "add_media", "link": "long.mp4" },
+    ]);
+    assert_eq!(
+        crate::slides::file_paths(&operations),
+        ["talk.mp4", "talk.png"]
+    );
+}
+
+#[test]
 fn sound_is_stored_once_and_plays_as_asked() {
     let (deck, shape) = deck();
     let (deck, done) = with_media(

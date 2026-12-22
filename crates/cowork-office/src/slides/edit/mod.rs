@@ -122,6 +122,12 @@ pub fn file_paths(value: &Value) -> Vec<String> {
     fn collect(value: &Value, out: &mut Vec<String>) {
         match value {
             Value::Array(list) => list.iter().for_each(|v| collect(v, out)),
+            // The path of an animation is a line on the slide.
+            Value::Object(map)
+                if matches!(
+                    map.get("op").and_then(Value::as_str),
+                    Some("add_animation" | "change_animation")
+                ) => {}
             Value::Object(map) => {
                 for (key, value) in map {
                     match value.as_str() {

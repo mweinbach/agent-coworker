@@ -1,6 +1,6 @@
 ---
 name: presentations
-description: Use when a PowerPoint deck is the input or the result (.pptx, .pptm, .ppsx, .potx, .ppt). Read or summarize slides and speaker notes; build a new presentation or pitch deck; change text, layouts, pictures, tables, charts, or theme; add, copy, reorder, or delete slides; or check a deck for overflow and overlap.
+description: Use when a PowerPoint deck is the input or the result (.pptx, .pptm, .ppsx, .potx, .ppt). Read or summarize slides and speaker notes; build a new presentation or pitch deck; change text, layouts, pictures, tables, charts, or theme; add animations, transitions, video, or sound; add, copy, reorder, or delete slides; or check a deck for overflow and overlap.
 ---
 
 # Presentations
@@ -27,7 +27,7 @@ slides_read {"file": "review.pptx", "check": true}
 slides_render {"file": "review.pptx", "slides": "1-4", "dpi": 60}
 ```
 
-- The first form lists slide ids, titles, layouts, and the theme. The second lists each shape with its id, position, and text.
+- The first form lists slide ids, titles, layouts, and the theme. The second lists each shape with its id, position, and text, and the slide's transition, animations, and media.
 - Slide ids such as `s257` stay the same when slides move. Positions do not.
 - An old `.ppt` file can be read and drawn, but not edited. Rebuild it with `slides_create` or ask for a .pptx.
 
@@ -55,6 +55,8 @@ slides_edit {"file": "review.pptx", "output": "review-new.pptx", "operations": [
 - `set_text` keeps the font, size, and bullets of the old text. Set formatting only where it should differ.
 - `fill`, `color`, and `line` take theme colors such as `accent1` or `accent1 lighter 60%`. Prefer them to fixed colors, so the slide follows the theme.
 
+- Animations, transitions, video, and sound have their own operations. Add them when the user asks, or when they help to tell the story in steps.
+
 See [references/operations.md](references/operations.md) for an example of every operation.
 
 ## Quality
@@ -67,6 +69,7 @@ See [references/operations.md](references/operations.md) for an example of every
 - **Line things up.** Keep the same margins as the layout (about 54 points at the sides). Give neighbors equal sizes and equal gaps.
 - **Few colors.** One accent color for what matters, gray for the rest. Do not rely on color alone.
 - **Pictures** keep their proportions. Use `cover` to fill a space and `contain` when nothing may be cut off. Give each an `alt_text`.
+- **Little motion.** Use one quiet transition for the whole deck and one or two effects, such as `fade` or `wipe`. A slide must make sense without them, since a PDF or a printout shows everything at once.
 - **Charts** need a clear title or slide title, few series, and labels with units. Remove a legend with one entry.
 - **True to the source.** Do not invent numbers, quotes, or names. Mark placeholders clearly and tell the user about them.
 - **When you edit someone's deck,** match its style. Change what was asked and leave the rest.

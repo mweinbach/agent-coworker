@@ -15,6 +15,7 @@ Each line is one entry of `operations`. Shape ids come from `slides_read`.
 {"op": "set_notes", "slide": "s257", "text": "Mention the pilot."}
 {"op": "set_background", "slide": "next", "fill": {"colors": ["background1", "accent1 lighter 80%"], "angle": 90}}
 {"op": "set_transition", "all": true, "type": "fade"}
+{"op": "set_transition", "slide": "next", "type": "push", "direction": "from_right", "duration": 0.8, "advance_after_seconds": 10}
 {"op": "set_footer", "slide_numbers": true, "footer": "Confidential"}
 ```
 
@@ -61,6 +62,40 @@ Each line is one entry of `operations`. Shape ids come from `slides_read`.
 - A single shape is aligned to the slide, and several to each other. Set `relative_to` to `slide` or `selection` to choose. `distribute_shapes` makes the gaps equal: between the outer two shapes, or over the whole slide.
 - Placeholders and tables cannot be grouped, as in PowerPoint. A shape inside a group keeps its id, also after `ungroup_shapes`. Grouping and ungrouping remove the animations of what they change.
 - In some files several shapes share an id. When an operation has to give such shapes new ids, its answer lists them as `new_ids`, from old to new. Use the new ids from then on.
+
+## Animations
+
+```text
+{"op": "add_slide", "layout": "Title Only", "title": "Two steps to launch", "ref": "steps"}
+{"op": "add_shape", "slide": "steps", "x": 80, "y": 160, "width": 220, "height": 80, "text": "Test", "fill": "accent1", "ref": "one"}
+{"op": "add_shape", "slide": "steps", "x": 380, "y": 160, "width": 220, "height": 80, "text": "Ship", "fill": "accent1", "ref": "two"}
+{"op": "add_animation", "shape": "one", "effect": "fade"}
+{"op": "add_animation", "shape": "two", "effect": "fly", "direction": "from_left", "start": "after_previous", "delay": 0.3, "duration": 0.6}
+{"op": "add_animation", "shape": "one", "effect": "fade", "kind": "exit"}
+{"op": "add_animation", "shape": "two", "effect": "fill_color", "color": "accent2", "trigger": "one"}
+{"op": "add_animation", "slide": "s257", "shape": "3", "effect": "wipe", "by_paragraph": true}
+{"op": "change_animation", "slide": "steps", "animation": 2, "effect": "wipe", "start": "on_click"}
+{"op": "move_animation", "slide": "steps", "animation": 3, "position": 2}
+{"op": "remove_animation", "slide": "steps", "animation": 2}
+```
+
+- `slides_read` lists the animations of a slide in the order they play. An animation's number is its place in that list, so read it again after a change. An answer gives the number of the animation it added or changed.
+- `start` is `on_click`, `with_previous`, or `after_previous`. With `by_paragraph` and `on_click`, each paragraph waits for its own click.
+- An effect named `other` was made in PowerPoint and has no name here. It plays, and can be timed, moved, or removed.
+- `slides_render` draws a slide with everything on it, as it looks before any animation.
+
+## Video and sound
+
+```text
+{"op": "add_media", "slide": "steps", "path": "welcome.wav", "x": 860, "y": 440, "start": "automatic", "volume": 60, "across_slides": true}
+{"op": "add_media", "slide": "steps", "link": "clips/demo.mp4", "x": 80, "y": 280, "width": 320, "poster": "office.png", "length": 95, "ref": "demo"}
+{"op": "set_media", "shape": "demo", "start": "in_sequence", "loop": true, "full_screen": false}
+```
+
+- `path` puts the file in the deck. Use MP4 (H.264 and AAC) for video, and M4A, MP3, or WAV for sound. Those play everywhere.
+- `link` leaves the file where it is, as seen from the deck's folder. The deck stays small, but the file must travel with it. A deck over 28 MB cannot be edited in the Cowork app, so link to large videos. Linked files cannot be trimmed or faded.
+- Web addresses cannot be used. Put a text link on the slide for a video that is online.
+- Give a video a `poster`, since otherwise it shows a plain dark frame until it plays.
 
 ## Tables and charts
 

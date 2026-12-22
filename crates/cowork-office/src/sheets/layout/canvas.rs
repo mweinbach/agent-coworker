@@ -49,6 +49,11 @@ impl SheetCanvas {
         &self.metrics
     }
 
+    /// The cells as they look, with the rules of the sheet already worked out.
+    pub fn looks(&self) -> Looks<'_> {
+        Looks::with_facts(&self.book, self.index, self.facts.clone())
+    }
+
     /// What the pieces drawn so far leave out, in plain words.
     pub fn notes(&self) -> &BTreeSet<String> {
         &self.notes

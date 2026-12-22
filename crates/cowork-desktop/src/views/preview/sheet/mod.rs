@@ -23,11 +23,12 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use cowork_office::sheets::html;
 use cowork_office::sheets::layout::SheetCanvas;
 use cowork_office::sheets::model::{Area, FileKind, Sheet, Style, Visibility, Workbook};
 use cowork_office::sheets::{self, convert::edit_file, edit::full_name, edit::parse_ops};
 use data_encoding::BASE64;
-use rune::{Color, El, TextEdit, Tx, col};
+use rune::{ClipboardContent, Color, El, TextEdit, Tx, col};
 use rune_kit::Kit;
 use serde_json::{Value, json};
 
@@ -1021,7 +1022,11 @@ fn copy(s: &mut AppState, is_cut: bool, tx: &mut Tx) {
     let area = v.area();
     match clipboard::to_text(&v.book, v.sheet(), area) {
         Ok(text) => {
-            tx.copy(text.clone());
+            let mut content = ClipboardContent::new(text.clone());
+            if let Some(table) = html::table(&v.canvas.looks(), v.canvas.metrics(), area) {
+                content = content.with_html(table);
+            }
+            tx.copy_rich(content);
             v.error = None;
             // A change on its way can still move these cells, and then only the text is right.
             v.copied = (!v.is_changing()).then(|| Copied {

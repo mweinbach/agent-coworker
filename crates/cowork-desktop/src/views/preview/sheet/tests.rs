@@ -419,6 +419,33 @@ fn cells_paste_from_other_programs_and_copies_adjust_formulas() {
 }
 
 #[test]
+fn copied_cells_keep_their_look_in_other_programs() {
+    let mut rt = workbook(json!([["Name", "Cost"], ["Desk", 1200]]));
+    edit(
+        &mut rt,
+        json!({"op": "format", "range": "Data!B1:B2", "bold": true, "number_format": "#,##0"}),
+    );
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+    choose(&mut rt, "A1:B2");
+    key(&mut rt, Key::Command('c'), CMD);
+    let content = board.content().unwrap();
+    assert_eq!(content.text(), "Name\tCost\nDesk\t1,200");
+    let html = content.html().unwrap();
+    assert!(html.contains("<table") && html.contains("font-weight:bold;"));
+    assert!(html.contains(">1,200</td>"));
+
+    // The app still knows its own cells, and pastes them with all they have.
+    click(&mut rt, "D4");
+    rt.paste(content.text().to_owned());
+    settle(&mut rt);
+    assert_eq!(
+        (input(&rt, "E5"), shown(&rt, "E5")),
+        ("1200".into(), "1,200".into())
+    );
+}
+
+#[test]
 fn cut_cells_take_their_references_along_in_one_step() {
     let mut rt = workbook(json!([[1, "=A1*2", "=SUM(A1:A2)"], [5, null, null]]));
     let cut = |rt: &mut Rt, from: (&str, &str), to: &str| {

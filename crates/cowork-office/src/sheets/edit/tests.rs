@@ -6,6 +6,7 @@ use crate::sheets::package::Package;
 use crate::sheets::write::blank_xlsx;
 
 mod charts;
+mod html;
 mod moving;
 
 fn new_book(sheets: &[&str]) -> Vec<u8> {

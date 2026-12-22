@@ -12,6 +12,7 @@ pub mod describe;
 mod drawings;
 pub mod edit;
 pub mod formula;
+pub mod html;
 pub mod input;
 pub mod layout;
 pub mod looks;

@@ -1,4 +1,5 @@
 mod macros;
+mod pivot_forms;
 mod pivots;
 
 use std::path::Path;

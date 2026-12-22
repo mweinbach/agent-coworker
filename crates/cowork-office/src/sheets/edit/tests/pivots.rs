@@ -546,6 +546,44 @@ fn pivot_tables_that_share_data_follow_a_new_group_together() {
 }
 
 #[test]
+fn calculated_fields_can_be_changed_and_removed() {
+    let bytes = with_pivot(json!({
+        "rows": ["Region"], "calculated": {"Each": "=Sales/Units", "Twice": "Each*2"},
+        "values": ["Each", "Units"], "fields": {"Day": {"group": {"by": ["years", "months"]}}}
+    }));
+    let bytes = change(&bytes, json!({"calculated": {"each": "Sales-Units"}}));
+    assert_eq!(whole(&bytes)[1..2], ["North|171|9"]);
+    for (formula, expected) in [
+        (json!(null), "\"Twice\" uses \"Each\""),
+        (json!("Each+1"), "calculat"),
+        (json!("Nothing"), "Nothing"),
+    ] {
+        let op =
+            json!({"op": "change_pivot", "name": "PivotTable1", "calculated": {"Each": formula}});
+        let message = error(&bytes, op);
+        assert!(message.contains(expected), "{message}");
+    }
+    let gone = json!({"calculated": {"Each": null, "Twice": null}});
+    let bytes = change(&bytes, gone);
+    assert_eq!(whole(&bytes)[..2], ["Row Labels|Sum of Units", "North|9"]);
+    assert!(!text(&bytes, CACHE).contains("formula="));
+    // The groups still know the field that they were made for.
+    let bytes = apply(&bytes, json!({"op": "refresh_pivot"}));
+    let bytes = change(&bytes, json!({"rows": ["Years (Day)"]}));
+    assert_eq!(whole(&bytes)[1..], ["2024|10", "2025|5", "Grand Total|15"]);
+}
+
+#[test]
+fn dates_are_grouped_between_two_days() {
+    let bytes = with_pivot(json!({"rows": ["Day"], "columns": [], "values": ["Units"],
+        "fields": {"Day": {"group": {"by": "years", "start": "2024-01-01", "end": "2025-01-01"}}}}));
+    assert_eq!(
+        whole(&bytes)[1..],
+        ["2024|10", ">1/1/2025|5", "Grand Total|15"]
+    );
+}
+
+#[test]
 fn a_calculated_field_works_with_the_sums() {
     let bytes = change(
         &simple(),

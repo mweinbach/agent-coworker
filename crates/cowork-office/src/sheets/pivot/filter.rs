@@ -1,13 +1,14 @@
 //! Filters by name, date, value, and rank: how the file stores them, how they are asked for, and
 //! which items they keep.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::change::Label;
 use super::{Axis, Compare, Filter, FilterKind, Pivot};
 use crate::sheets::edit::format_number;
 use crate::sheets::input::parse_date_time;
-use crate::sheets::numfmt::{date_parts, serial_from_date};
+use crate::sheets::model::Value;
+use crate::sheets::numfmt::{date_parts, format_value, serial_from_date};
 use crate::sheets::read_cells::unescape_text;
 use crate::sheets::sheet_xml::escape_text;
 use crate::sheets::xml::Element;
@@ -97,6 +98,10 @@ impl Period {
         (Self::Month(11), "M11", "november", "November"),
         (Self::Month(12), "M12", "december", "December"),
     ];
+
+    pub fn all() -> impl Iterator<Item = Self> {
+        Self::NAMES.iter().map(|n| n.0)
+    }
 
     fn row(self) -> &'static (Self, &'static str, &'static str, &'static str) {
         let own = Self::NAMES.iter().find(|n| n.0 == self);
@@ -271,6 +276,10 @@ impl Compare {
 
     pub fn words(self) -> &'static str {
         self.row().4
+    }
+
+    pub fn all() -> impl Iterator<Item = Self> {
+        Self::NAMES.iter().map(|n| n.0)
     }
 
     /// Whether it needs a second value.
@@ -498,7 +507,7 @@ pub fn write(prefix: &str, filter: &Filter, id: usize, today: f64, date1904: boo
 }
 
 /// A filter as a person or a model asks for it.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilterWish {
     /// "label", "date", "value", "top", or "bottom".
@@ -515,7 +524,77 @@ pub struct FilterWish {
     pub sum: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+impl FilterWish {
+    /// What to ask for to get a filter that is there.
+    pub fn of(pivot: &Pivot, filter: &Filter) -> Self {
+        let value = |kind: &str| {
+            let own = pivot.data.get(filter.measure);
+            Self {
+                by: kind.into(),
+                of: own.map(|d| d.name.to_string()),
+                ..Self::default()
+            }
+        };
+        let compared = |own: Self, compare: Compare, first: Label, second: Label| Self {
+            is: Some(compare.op_name().into()),
+            value: Some(first),
+            and: compare.is_range().then_some(second),
+            ..own
+        };
+        let plain = |kind: &str| Self {
+            by: kind.into(),
+            ..Self::default()
+        };
+        let end = |top: &bool| if *top { "top" } else { "bottom" };
+        match &filter.kind {
+            FilterKind::Name(compare, first, second) => {
+                let label = |text: &String| Label::Text(text.clone());
+                compared(plain("label"), *compare, label(first), label(second))
+            }
+            FilterKind::Date {
+                compare,
+                first,
+                second,
+                ..
+            } => {
+                let date = |v: &f64| date_text(*v, pivot.date1904);
+                compared(plain("date"), *compare, date(first), date(second))
+            }
+            FilterKind::Period(period) => Self {
+                is: Some(period.op_name().into()),
+                ..plain("date")
+            },
+            FilterKind::Value(compare, first, second) => {
+                let (first, second) = (Label::Number(*first), Label::Number(*second));
+                compared(value("value"), *compare, first, second)
+            }
+            FilterKind::Top { count, top } => Self {
+                count: Some(*count),
+                ..value(end(top))
+            },
+            FilterKind::TopPercent { percent, top } => Self {
+                percent: Some(*percent),
+                ..value(end(top))
+            },
+            FilterKind::TopSum { sum, top } => Self {
+                sum: Some(*sum),
+                ..value(end(top))
+            },
+        }
+    }
+}
+
+/// A date as operations write it.
+pub fn date_text(serial: f64, date1904: bool) -> Label {
+    let format = if serial.fract() == 0.0 {
+        "yyyy-mm-dd"
+    } else {
+        "yyyy-mm-dd hh:mm:ss"
+    };
+    Label::Text(format_value(format, &Value::Number(serial), date1904).text)
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum FilterWishes {
     One(Box<FilterWish>),
@@ -563,7 +642,7 @@ pub fn value_named(pivot: &Pivot, name: Option<&str>) -> Result<usize, String> {
     }
 }
 
-fn number(label: &Label) -> Result<f64, String> {
+pub fn number(label: &Label) -> Result<f64, String> {
     let number = match label {
         Label::Number(v) => Some(*v),
         other => other.text().trim().parse().ok(),
@@ -573,7 +652,7 @@ fn number(label: &Label) -> Result<f64, String> {
         .ok_or_else(|| format!("\"{}\" is not a number.", label.text()))
 }
 
-fn date(label: &Label, date1904: bool) -> Result<f64, String> {
+pub fn date(label: &Label, date1904: bool) -> Result<f64, String> {
     if let Label::Number(v) = label {
         return Ok(*v);
     }

@@ -1,5 +1,6 @@
 //! Pivot tables in the spreadsheet editor: the panel with their fields, and what it asks for.
 
+mod form;
 mod menus;
 mod panel;
 
@@ -19,6 +20,7 @@ use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::base::ToolbarButton;
 
+use form::Form;
 pub(super) use menus::rows as menu_rows;
 pub(super) use panel::beside;
 
@@ -65,6 +67,8 @@ pub(super) enum Choice {
     Group(Place, usize),
     Function(usize),
     ShowAs(usize),
+    /// The answers to a question of the open form.
+    Answer(usize),
     More,
 }
 
@@ -84,6 +88,8 @@ enum Task {
         query: TextEdit,
         hidden: HashSet<usize>,
     },
+    /// Settings that need several answers.
+    Form(Box<Form>),
 }
 
 /// The state of the panel.
@@ -110,10 +116,24 @@ impl SheetView {
     fn task(&self) -> Option<&Task> {
         self.pivots.task.as_ref().filter(|task| match task {
             Task::New { .. } => true,
-            Task::Source { pivot, .. } | Task::Items { pivot, .. } => {
-                self.pivot().is_some_and(|own| Arc::ptr_eq(own, pivot))
-            }
+            Task::Source { pivot, .. } | Task::Items { pivot, .. } => self.is_in(pivot),
+            Task::Form(form) => self.is_in(&form.pivot),
         })
+    }
+
+    /// Opens the filter of the first row field, for a picture.
+    pub(super) fn pose_filter(&mut self) {
+        let pivot = self.pivot().cloned();
+        let field = pivot.as_ref().and_then(|p| field_at(p, Place::Rows, 0));
+        self.pivots.task = pivot.zip(field).map(|(pivot, field)| {
+            let form = Form::new(pivot, form::Kind::Filter, field);
+            Task::Form(Box::new(form))
+        });
+    }
+
+    /// Whether a pivot table is the one in use, unchanged.
+    fn is_in(&self, pivot: &Arc<Pivot>) -> bool {
+        self.pivot().is_some_and(|own| Arc::ptr_eq(own, pivot))
     }
 
     pub(super) fn shows_panel(&self) -> bool {
@@ -338,12 +358,15 @@ fn put(s: &mut AppState, place: Place, at: usize, to: Option<Place>) {
 
 /// Changes one of the values and leaves the others as they are.
 fn set_value(s: &mut AppState, at: usize, settings: Value) {
-    let Some(pivot) = view(s).and_then(|v| v.pivot()) else {
-        return;
-    };
-    let Some(own) = pivot.data.get(at) else {
-        return;
-    };
+    let pivot = view(s).and_then(|v| v.pivot());
+    if let Some(own) = pivot.and_then(|p| value_wish(p, at, settings)) {
+        wish(s, own);
+    }
+}
+
+/// The list of values with other settings for one of them.
+fn value_wish(pivot: &Pivot, at: usize, settings: Value) -> Option<Value> {
+    let own = pivot.data.get(at)?;
     let field = pivot.field_name(own.field);
     let mut value = json!({"field": &*field});
     // A name that says the function follows it, and one that a person gave stays.
@@ -361,7 +384,7 @@ fn set_value(s: &mut AppState, at: usize, settings: Value) {
         .map(Value::from)
         .collect();
     list[at] = value;
-    wish(s, json!({"values": list}));
+    Some(json!({"values": list}))
 }
 
 /// Opens the list of a field's items.
@@ -511,8 +534,22 @@ fn finish_form(s: &mut AppState, tx: &mut Tx) {
         Some(Task::Source { source, .. }) => {
             op(v, "change_pivot", json!({"source": source.text.trim()}))
         }
+        Some(Task::Form(form)) => match form.wish() {
+            Ok(wish) => op(v, "change_pivot", wish),
+            Err(message) => {
+                if let Some(v) = view_mut(s) {
+                    v.error = Some(message);
+                }
+                return;
+            }
+        },
         _ => None,
     };
+    finish(s, op, tx);
+}
+
+/// Makes the change of a form, and closes the form when that works.
+fn finish(s: &mut AppState, op: Option<Value>, tx: &mut Tx) {
     let Some(op) = op else { return };
     if make(s, vec![op])
         && let Some(v) = view_mut(s)

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::cache::{Interner, refill};
 use super::filter::{self, FilterWishes};
@@ -47,7 +47,7 @@ pub struct FullValue {
 }
 
 /// The name of an item, which may be written as a number.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Label {
     Bool(bool),
@@ -91,8 +91,9 @@ pub enum GroupSize {
 #[serde(deny_unknown_fields)]
 pub struct GroupWish {
     pub by: Option<GroupSize>,
-    pub start: Option<f64>,
-    pub end: Option<f64>,
+    /// Where the steps start and end, as numbers or dates. Values from the end on are not grouped.
+    pub start: Option<Label>,
+    pub end: Option<Label>,
     /// Groups by name with their items.
     pub groups: Option<BTreeMap<String, Vec<Label>>>,
 }
@@ -135,7 +136,8 @@ pub struct Wish {
     pub values: Option<Vec<ValueWish>>,
     pub fields: BTreeMap<String, FieldWish>,
     /// New fields that calculate with others.
-    pub calculated: BTreeMap<String, String>,
+    /// Fields that calculate with others, by name. None as the formula removes one.
+    pub calculated: BTreeMap<String, Option<String>>,
     pub layout: Option<String>,
     pub total_row: Option<bool>,
     pub total_column: Option<bool>,
@@ -909,10 +911,21 @@ fn group(pivot: &mut Pivot, name: &str, wish: Option<&GroupWish>) -> Result<(), 
     };
     let is_date = of_kind(|i| matches!(i, Item::Date(_)));
     let is_number = of_kind(|i| matches!(i, Item::Number(_)));
+    let end = |label: &Option<Label>| {
+        let read = |label: &Label| {
+            if is_date {
+                super::filter::date(label, pivot.date1904)
+            } else {
+                super::filter::number(label)
+            }
+        };
+        label.as_ref().map(read).transpose()
+    };
+    let (start, stop) = (end(&wish.start)?, end(&wish.end)?);
     let steps = |by: GroupBy, interval: f64| Steps {
         by,
-        start: wish.start.unwrap_or(0.0),
-        end: wish.end.unwrap_or(0.0),
+        start: start.unwrap_or(0.0),
+        end: stop.unwrap_or(0.0),
         interval,
         auto_start: wish.start.is_none(),
         auto_end: wish.end.is_none(),
@@ -1069,7 +1082,9 @@ fn pick_groups(
 }
 
 fn add_calculated(pivot: &mut Pivot, name: &str, formula: &str) -> Result<(), String> {
-    if name.trim().is_empty() || pivot.field(name).is_some() {
+    let known = pivot.field(name);
+    let own = known.filter(|f| pivot.cache.fields[*f].formula.is_some());
+    if name.trim().is_empty() || known.is_some() && own.is_none() {
         return Err(format!(
             "There already is a field \"{name}\", or the name is empty."
         ));
@@ -1080,6 +1095,11 @@ fn add_calculated(pivot: &mut Pivot, name: &str, formula: &str) -> Result<(), St
     }
     if let Some(unknown) = super::values::unknown_name(&pivot.cache, formula) {
         return Err(unknown_field(pivot, &unknown));
+    }
+    if let Some(own) = own {
+        let fields = &mut Arc::make_mut(&mut pivot.cache).fields;
+        fields[own].formula = Some(formula.to_owned());
+        return Ok(());
     }
     add_field(
         pivot,
@@ -1099,7 +1119,10 @@ fn add_calculated(pivot: &mut Pivot, name: &str, formula: &str) -> Result<(), St
 /// Applies a wish. Fields may be added to the cache, always at the end.
 pub fn apply(pivot: &mut Pivot, wish: &Wish) -> Result<(), String> {
     for (name, formula) in &wish.calculated {
-        add_calculated(pivot, name, formula)?;
+        // Those that go are taken out of the shared data before this.
+        if let Some(formula) = formula {
+            add_calculated(pivot, name, formula)?;
+        }
     }
     if let Some(layout) = &wish.layout {
         let (compact, outline) = match layout.as_str() {

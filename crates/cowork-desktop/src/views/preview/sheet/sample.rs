@@ -199,9 +199,12 @@ pub(crate) fn pose_sample(s: &mut AppState, pose: &str) {
         "chart-insert" => v.menu = Some(Menu::Chart),
         "numbers" => v.menu = Some(Menu::Numbers),
         "fill" => v.menu = Some(Menu::FillColor),
-        "pivot" | "pivot-field" | "pivot-value" => {
+        "pivot" | "pivot-field" | "pivot-value" | "pivot-filter" => {
             v.show_sheet(2);
             v.choose((4, 6), (4, 6));
+            if pose == "pivot-filter" {
+                v.pose_filter();
+            }
             v.menu = match pose {
                 "pivot-field" => Some(Menu::Pivot(Choice::Field(Place::Rows, 0))),
                 "pivot-value" => Some(Menu::Pivot(Choice::ShowAs(0))),

@@ -7,10 +7,11 @@ use cowork_office::sheets::pivot::{Pivot, words};
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
 use rune_kit::{ControlSize, Kit, SegmentedControl};
 
+use super::form::{self, Form};
 use super::menus::{MORE, chip_key};
 use super::{
-    Choice, Place, SOURCE, Task, apply_items, end_task, field_at, finish_form, names, open,
-    refresh, view_mut,
+    Choice, Place, SOURCE, Task, apply_items, end_task, field_at, finish, finish_form, names, op,
+    open, refresh, view, view_mut,
 };
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
@@ -91,6 +92,7 @@ fn panel(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Option<El> {
             query,
             hidden,
         }) => items_form(pivot, *field, query, hidden, k, t),
+        Some(Task::Form(form)) => question_form(v, form, k, t),
         None => fields(v, v.pivot()?, k, t),
     };
     let panel = col().min_h(0.0).children(parts);
@@ -116,7 +118,7 @@ fn body() -> El {
         .gap(layout::SPACE_MD)
 }
 
-fn hint(words: impl Into<String>, t: &ThemeTokens) -> El {
+pub(super) fn hint(words: impl Into<String>, t: &ThemeTokens) -> El {
     let hint = text(words.into()).font(t.ui_small).color(t.text_muted);
     hint.wrap().w_full()
 }
@@ -264,7 +266,7 @@ fn form_header(title: &str, k: &Kit, t: &ThemeTokens) -> El {
         .build(k, t)
 }
 
-fn labeled(label: &str, field: El, t: &ThemeTokens) -> El {
+pub(super) fn labeled(label: &str, field: El, t: &ThemeTokens) -> El {
     col()
         .w_full()
         .gap(layout::SPACE_XS)
@@ -295,6 +297,23 @@ fn submit(label: &str, k: &Kit) -> El {
         .on_press(finish_form)
         .build(k)
         .key("sheet-pivot-submit")
+}
+
+fn question_form(v: &SheetView, form: &Form, k: &Kit, t: &ThemeTokens) -> Vec<El> {
+    let mut buttons = row().gap(layout::SPACE_SM).child(submit("Apply", k));
+    if let Some((label, wish)) = form.removal() {
+        let remove = secondary_button(label)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                let op = view(s).and_then(|v| op(v, "change_pivot", wish.clone()));
+                finish(s, op, tx);
+            })
+            .build(k)
+            .key("sheet-pivot-remove");
+        buttons = buttons.child(remove);
+    }
+    let body = body().children(form::lines(form, v.menu.as_ref(), k, t));
+    vec![form_header(&form.title(), k, t), body.child(buttons)]
 }
 
 fn source_form(source: &TextEdit, k: &Kit, t: &ThemeTokens) -> Vec<El> {

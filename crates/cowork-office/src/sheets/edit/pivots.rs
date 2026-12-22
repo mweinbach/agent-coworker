@@ -12,6 +12,7 @@ use crate::sheets::model::{
 use crate::sheets::pivot::cache::{Data, Moves, from_records, from_source, moves, source_area};
 use crate::sheets::pivot::change::{Wish, apply, rebase};
 use crate::sheets::pivot::compute::{Layout, Placed, Role, lay_out};
+use crate::sheets::pivot::values::unknown_name;
 use crate::sheets::pivot::write::{self as pivot_xml, Changes};
 use crate::sheets::pivot::{
     Axis, Cache, Captions, Frame, GroupKind, Line, LineKind, Pivot, PivotField, PivotStyle, Source,
@@ -72,6 +73,44 @@ impl Update {
         let count = self.cache.fields.len();
         self.origin.resize(count, None);
         self.data.columns.resize(count, Vec::new());
+    }
+
+    /// Takes out calculated fields that are no longer wanted.
+    fn drop_fields(&mut self, wish: &Wish) -> Result<(), String> {
+        let gone = wish
+            .calculated
+            .iter()
+            .filter(|(_, formula)| formula.is_none());
+        for (name, _) in gone {
+            let own = self.cache.field(name);
+            let Some(at) = own.filter(|f| self.cache.fields[*f].formula.is_some()) else {
+                return Err(format!("There is no calculated field \"{name}\"."));
+            };
+            self.cache.fields.remove(at);
+            self.data.columns.remove(at);
+            self.origin.remove(at);
+            for group in self
+                .cache
+                .fields
+                .iter_mut()
+                .filter_map(|f| f.group.as_mut())
+            {
+                group.base -= usize::from(group.base > at);
+            }
+            for item in &mut self.cache.calculated {
+                item.field -= usize::from(item.field > at);
+            }
+        }
+        for field in &self.cache.fields {
+            let formula = field.formula.as_deref().unwrap_or_default();
+            if let Some(name) = unknown_name(&self.cache, formula) {
+                return Err(format!(
+                    "The calculated field \"{}\" uses \"{name}\", so change or remove it as well.",
+                    field.name
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn moves(&self) -> Moves {
@@ -612,6 +651,7 @@ impl Editor<'_> {
         }
         let source = source.map(|s| self.read_source(&book, s)).transpose()?;
         let mut update = self.load(&book, &old.cache, source, false)?;
+        update.drop_fields(wish)?;
         let (mut pivot, gone) = rebase(
             &old,
             Arc::new(update.cache.clone()),

@@ -140,11 +140,15 @@ fn read_metafile(record: Record<'_>, skip: usize) -> Option<Stored> {
                 bytes: with_size(bytes, edges, width),
             })
         }
-        _ => Some(Stored {
-            extension: "pict",
-            kind: "image/pict",
-            bytes,
-        }),
+        // Office no longer shows these, so they are drawn once and for all when that works.
+        _ => ImageData::decode(&bytes)
+            .ok()
+            .and_then(png_of)
+            .or(Some(Stored {
+                extension: "pict",
+                kind: "image/pict",
+                bytes,
+            })),
     }
 }
 

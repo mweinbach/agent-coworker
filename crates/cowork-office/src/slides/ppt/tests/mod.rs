@@ -1,5 +1,6 @@
 mod hostile;
 mod motion;
+mod rare;
 mod writer;
 
 use serde_json::{Value, json};

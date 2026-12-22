@@ -103,7 +103,7 @@ Cowork used to install the `workspace-tools` plugin, whose skills need LibreOffi
 The [`cowork-office`](../../crates/cowork-office/) crate reads and writes the formats. Each format turns a file into pages of simple drawing steps: paths, glyphs, pictures, groups, shadows, and links. [`render`](../../crates/cowork-office/src/render/) draws those steps as pixels, PNG, or PDF, so a preview, a picture for a model, and an exported PDF come from the same layout.
 
 - **Fonts:** Installed fonts are used first, then metric-compatible or similar ones, then the bundled Noto Sans. A missing font can move line and page breaks compared with Office.
-- **Pictures:** PNG, JPEG, GIF, BMP, WebP, TIFF, SVG, EMF, and WMF. EMF+ records, and metafile text that is stored as glyph numbers, are left out.
+- **Pictures:** PNG, JPEG, GIF, BMP, WebP, TIFF, SVG, EMF, WMF, and PICT. EMF+ records, and metafile text that is stored as glyph numbers, are left out.
 - **PDF:** Pictures are reduced to 220 dpi, and photos are stored as JPEG. Shadows become pictures. Links to web pages work, and so do links between slides when both are in the PDF. A font that cannot be embedded is drawn as shapes, so its text cannot be selected.
 - **Untrusted files:** Archive entries, picture sizes, nesting, and drawing steps are limited. Nothing in a file is run, and no external file or address is opened.
 

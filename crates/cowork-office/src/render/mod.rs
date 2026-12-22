@@ -15,6 +15,7 @@ pub mod image;
 mod metafile;
 pub mod pattern;
 mod pdf;
+mod pict;
 mod raster;
 mod svg;
 pub mod symbols;

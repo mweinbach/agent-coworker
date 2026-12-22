@@ -495,7 +495,7 @@ impl Pieces {
                 _ => {}
             }
         }
-        open.is_empty().then(|| Self { text, ends, tokens })
+        open.is_empty().then_some(Self { text, ends, tokens })
     }
 
     fn tok(&self, at: usize) -> Option<&Tok> {

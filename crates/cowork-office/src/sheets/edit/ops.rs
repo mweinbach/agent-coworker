@@ -379,7 +379,7 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "set",
         r#"{"op":"set","range":"Budget!B2:C3","values":[["Rent",1200],["Total","=SUM(C2:C2)"]]}"#,
-        r#""values" has one list for each row and may start from a single cell such as "Budget!B2". Use "value" to put one value in every cell of the range; formulas then adjust as when filling down. Or use "sheet" with "cells", such as {"B2": 5, "D9": "=B2*2"}. Text that starts with = is a formula, a date such as "2026-01-31" becomes a date, ' in front keeps text as text, and null empties a cell."#,
+        r#""values" has one list for each row and may start from a single cell such as "Budget!B2". Use "value" to put one value in every cell of the range; formulas then adjust as when filling down. Or use "sheet" with "cells", such as {"B2": 5, "D9": "=B2*2"}. Text that starts with = is a formula, a date such as "2026-01-31" becomes a date except in a cell with the format "@" (text), ' in front keeps text as text, and null empties a cell."#,
     ),
     (
         "clear",
@@ -394,12 +394,12 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "replace",
         r#"{"op":"replace","find":"2025","replace":"2026","range":"Budget!A1:F40"}"#,
-        r#"Optional: "whole_cell", "match_case". Without a range or sheet it covers the workbook."#,
+        r#"Optional: "whole_cell", "match_case". Without a range or sheet it covers the workbook. Dates, times, and percentages match as they are typed, such as 2026-01-31 or 25%. The answer names cells that were skipped because the new text is no longer such a value."#,
     ),
     (
         "sort",
         r#"{"op":"sort","range":"Budget!A1:F40","by":[{"column":"C","descending":true}],"header":true}"#,
-        "",
+        "Notes, comments, and links move with their row.",
     ),
     (
         "insert_rows",

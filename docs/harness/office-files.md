@@ -38,14 +38,14 @@ Choose **Edit** to work on the source and **Preview** to check the result. Use C
 There is no separate edit mode. Select cells and change them. Every change is saved when you make it, and the line below the grid says when a save is under way or did not work.
 
 - **Select:** Click a cell and drag, or Shift-click the opposite corner. Click a column letter or row number for all of it. Shift with the arrow keys extends the selection, and Cmd/Ctrl with an arrow key goes to the edge of the data. The line below the grid shows the sum, average, and count.
-- **Type:** Start typing to replace a value, or press F2 or double-click to change it. Enter moves down and Tab moves right. Shift reverses the direction, and Escape gives up the value. While you type a formula, click or drag over cells to put them in it. Cmd/Ctrl+Enter puts a value in all selected cells.
+- **Type:** Start typing to replace a value, or press F2 or double-click to change it. Enter moves down and Tab moves right. Shift reverses the direction, and Escape gives up the value. A cell with the Text format keeps what you type as text, and a plain number typed into a percent cell is a percentage. While you type a formula, click or drag over cells to put them in it. Cmd/Ctrl+Enter puts a value in all selected cells.
 - **Copy and fill:** Cut, copy, and paste ranges, also to and from other applications. Drag the corner of the selection to fill, or use Cmd/Ctrl+D to fill down and Cmd/Ctrl+R to fill right. Formulas adjust to their new place. Dates, and numbers with an even step, continue as a series.
 - **Format:** The toolbar has number formats, decimals, bold, italic, underline, colors, alignment, wrapping, merging, borders, and a sum. These need an Excel file.
 - **Rows, columns, and sheets:** Right-click cells or headings to insert, delete, hide, or sort, and to freeze rows and columns. Drag the edge of a heading to resize it, or double-click the edge to fit it. Right-click a sheet tab to rename or delete the sheet.
 - **Undo:** Undo and redo cover up to 100 changes since you opened the file, also after they are saved.
 - **Ask agent** adds the sheet name, cell addresses, and values to your chat draft. Review the draft before sending. Large selections include a notice when the values are cut short.
 
-Formulas that depend on a change are calculated again. A formula with a function that Cowork does not know keeps its last value, and Excel calculates it when it opens the file. If something else changed the file, your change is not saved and stays on screen. Load the file to see the other changes. A CSV file over 15 MB shows only its first part and is read-only. A larger workbook does not open here.
+Formulas that depend on a change are calculated again. A formula with a function that Cowork does not know, or one that takes too much work, keeps its last value, and Excel calculates it when it opens the file. If something else changed the file, your change is not saved and stays on screen. Load the file to see the other changes. A CSV file over 15 MB shows only its first part and is read-only. A larger workbook does not open here.
 
 Moving cells with cut and paste does not update formulas elsewhere that refer to them. Pivot tables and macros stay in the file but do not run. Charts are shown here and are added or changed through the agent.
 

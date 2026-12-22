@@ -62,7 +62,7 @@ sheet_edit {"file": "contacts.csv", "in_place": true, "operations": [{"op": "set
 - Operations run in order, so later ones see rows that earlier ones inserted. When one fails, the file stays as it was.
 - Inserting and deleting moves formulas, charts, names, and formats along. Never move cells by writing them again.
 - Charts and tables do not grow on their own when you add rows below them. Insert rows inside their range, or use `resize_table`.
-- Formulas that this app cannot calculate keep their last value until Excel opens the file. The answer names them. Tell the user.
+- Formulas that this app cannot calculate, or that take too much work, keep their last value until Excel opens the file. The answer names them. Tell the user.
 - CSV and TSV files take values only. Save as `.xlsx` for formats, formulas that stay, or several sheets.
 
 ## Look

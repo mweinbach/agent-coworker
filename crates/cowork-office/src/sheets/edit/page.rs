@@ -11,7 +11,7 @@ use crate::sheets::xml::Element;
 
 const MAX_BREAKS: usize = 1_000;
 /// The papers of the format that have a name here, with their number in the file.
-const PAPERS: [(&str, u32); 16] = [
+pub const PAPERS: [(&str, u32); 16] = [
     ("letter", 1),
     ("tabloid", 3),
     ("ledger", 4),

@@ -121,7 +121,7 @@ fn legend_of(number: i32) -> &'static str {
 }
 
 /// The cell at a distance from the corner of the sheet, and how far into it that is.
-fn cell_at(sheet: &Sheet, left: f64, top: f64) -> (u32, u32, f64, f64) {
+pub(super) fn cell_at(sheet: &Sheet, left: f64, top: f64) -> (u32, u32, f64, f64) {
     let (mut col, mut x) = (0, left);
     while col + 1 < MAX_COLS && x >= f64::from(sheet.column_points(col)) {
         x -= f64::from(sheet.column_points(col));
@@ -135,16 +135,16 @@ fn cell_at(sheet: &Sheet, left: f64, top: f64) -> (u32, u32, f64, f64) {
     (row, col, x, y)
 }
 
-fn left_of(sheet: &Sheet, col: u32) -> f64 {
+pub(super) fn left_of(sheet: &Sheet, col: u32) -> f64 {
     (0..col).map(|c| f64::from(sheet.column_points(c))).sum()
 }
 
-fn top_of(sheet: &Sheet, row: u32) -> f64 {
+pub(super) fn top_of(sheet: &Sheet, row: u32) -> f64 {
     (0..row).map(|r| row_height(sheet, r)).sum()
 }
 
 /// Left, top, width, and height of a drawing in points.
-fn place_of(sheet: &Sheet, drawing: &Drawing) -> [f64; 4] {
+pub(super) fn place_of(sheet: &Sheet, drawing: &Drawing) -> [f64; 4] {
     let from = drawing.anchor.from;
     let left = left_of(sheet, from.col) + f64::from(from.dx);
     let top = top_of(sheet, from.row) + f64::from(from.dy);
@@ -188,13 +188,45 @@ impl Machine<'_> {
     fn old_drawings(&mut self, sheet: u32) -> Res<Vec<Drawing>> {
         // Rows that were added or removed move drawings.
         self.excel.book.refresh()?;
-        let count = self.excel.old_drawings.get(&sheet).copied().unwrap_or(0);
+        // Only charts of the macro have to be told from what was there before.
+        let count = match self.has_new_chart(sheet) {
+            true => self.excel.old_drawings.get(&sheet).copied().unwrap_or(0),
+            false => usize::MAX,
+        };
         let drawings = &self.excel.book.sheet(sheet)?.drawings;
         Ok(drawings.iter().take(count).cloned().collect())
     }
 
+    fn has_new_chart(&self, sheet: u32) -> bool {
+        let mut charts = self.excel.charts.iter();
+        charts.any(|c| c.sheet == sheet && !c.is_deleted)
+    }
+
+    /// Puts the charts of the macro in front again after shapes got another order, since their
+    /// place tells them from the others.
+    pub(super) fn settle_charts(&mut self, sheet: u32) -> Res<()> {
+        let charts = self.excel.charts.iter().enumerate();
+        let own = charts.filter(|(_, c)| c.sheet == sheet && !c.is_deleted);
+        let own: Vec<usize> = own.map(|(i, _)| i).collect();
+        if own.is_empty() {
+            return Ok(());
+        }
+        for at in &own {
+            self.store_chart(*at)?;
+        }
+        self.excel.book.refresh()?;
+        let count = self.excel.book.sheet(sheet)?.drawings.len();
+        let old = count.saturating_sub(own.len());
+        self.excel.old_drawings.insert(sheet, old);
+        Ok(())
+    }
+
     /// Everything on a sheet, or only its charts.
-    fn drawings_on(&mut self, sheet: u32, only_charts: bool) -> Res<Vec<(String, Thing)>> {
+    pub(super) fn drawings_on(
+        &mut self,
+        sheet: u32,
+        only_charts: bool,
+    ) -> Res<Vec<(String, Thing)>> {
         let mut seen = std::collections::HashMap::new();
         let mut out = Vec::new();
         for drawing in self.old_drawings(sheet)? {
@@ -312,6 +344,10 @@ impl Machine<'_> {
             };
         }
         let count = self.drawings_on(sheet, false)?.len();
+        if !self.has_new_chart(sheet) {
+            let old = self.excel.book.sheet(sheet)?.drawings.len();
+            self.excel.old_drawings.insert(sheet, old);
+        }
         let mut chart = NewChart {
             sheet,
             name: format!("Chart {}", count + 1),
@@ -506,7 +542,7 @@ impl Machine<'_> {
                     .book
                     .apply(json!({"op": "delete_drawing", "sheet": on, "name": own, "nth": nth}))?;
                 if let Some(count) = self.excel.old_drawings.get_mut(&sheet) {
-                    *count -= 1;
+                    *count = count.saturating_sub(1);
                 }
                 Ok(Value::Bool(true))
             }

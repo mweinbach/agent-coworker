@@ -20,6 +20,7 @@ mod fault;
 mod format;
 mod forms;
 mod functions;
+mod guard;
 mod host;
 mod interfaces;
 mod lexer;
@@ -40,15 +41,16 @@ mod value;
 mod tests;
 
 pub use buttons::read_buttons;
-pub use designer::{Control, ControlKind, Form, read_forms};
 pub use changes::changed_cells;
+pub use designer::{Control, ControlKind, Form, read_forms};
 pub use excel::events::{ChartEvent, Event, is_heard};
 pub use excel::schedule::Key;
 pub use fault::{Fault, FaultKind, Place};
 pub use forms::{Act, Action, FormView, Mouse, PartView, Press};
 pub use host::{Button, Host, Message, MessageIcon, Question};
 pub use project::{
-    Module, ModuleKind, Project, extract_project, has_project, is_editable, parse_project, read_project,
+    Module, ModuleKind, Project, extract_project, has_project, is_editable, parse_project,
+    read_project,
 };
 pub use run::{Limits, Macro, Outcome, find_macro, heard_events, macros, run_macro};
 pub use session::{Reply, Session, Task, What};

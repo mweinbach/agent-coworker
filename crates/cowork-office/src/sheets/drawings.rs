@@ -140,7 +140,7 @@ pub fn read_drawings(
             name,
             anchor: place,
             kind,
-            setup: read_setup(anchor, content),
+            setup: read_setup(anchor, content, &links),
         });
     }
     Ok(())

@@ -113,7 +113,9 @@ impl Machine<'_> {
         let mut number = tables().count() + 1;
         loop {
             let name = format!("Table{number}");
-            if !tables().any(|t| t.name.eq_ignore_ascii_case(&name)) {
+            // A name that a table had before still finds that one.
+            let was_used = self.excel.table_name(&name) != name;
+            if !was_used && !tables().any(|t| t.name.eq_ignore_ascii_case(&name)) {
                 return name;
             }
             number += 1;

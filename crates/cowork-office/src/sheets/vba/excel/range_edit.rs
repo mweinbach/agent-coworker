@@ -198,7 +198,9 @@ impl Machine<'_> {
             "show" | "dirty" => Ok(Value::Empty),
             "group" if self.group_pivot(range, Some(args))? => Ok(Value::Bool(true)),
             "ungroup" if self.group_pivot(range, None)? => Ok(Value::Bool(true)),
-            "group" | "ungroup" | "autooutline" | "clearoutline" => self.outline_do(range, name, args),
+            "group" | "ungroup" | "autooutline" | "clearoutline" => {
+                self.outline_do(range, name, args)
+            }
             "printout" | "printpreview" => self.refuse("print (Range.PrintOut)"),
             "exportasfixedformat" => self.refuse("write other files (Range.ExportAsFixedFormat)"),
             "speak" => self.refuse("speak (Range.Speak)"),
@@ -1075,7 +1077,6 @@ impl Machine<'_> {
         }
         Ok(Value::Bool(true))
     }
-
 }
 
 /// The rows of areas that are not hidden.

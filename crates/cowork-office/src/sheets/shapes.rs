@@ -1,6 +1,7 @@
 //! Reads shapes, text boxes, and lines, and what every drawing can have.
 
 use super::model::{DrawingKind, DrawingSetup, HAlign, Placement, Shape};
+use super::package::Relationship;
 use super::styles::Palette;
 use super::xml::Element;
 
@@ -127,7 +128,7 @@ fn read_text(body: &Element, palette: &Palette, shape: &mut Shape) {
 }
 
 /// What a drawing has besides its content.
-pub fn read_setup(anchor: &Element, content: &Element) -> DrawingSetup {
+pub fn read_setup(anchor: &Element, content: &Element, links: &[Relationship]) -> DrawingSetup {
     let properties = content.elements().find_map(|e| e.child("cNvPr"));
     let frame = content
         .child("spPr")
@@ -152,5 +153,18 @@ pub fn read_setup(anchor: &Element, content: &Element) -> DrawingSetup {
         placement,
         keeps_ratio,
         macro_name: content.attr("macro").filter(|m| !m.trim().is_empty()),
+        link: properties.and_then(|p| read_link(p, links)),
     }
+}
+
+fn read_link(properties: &Element, links: &[Relationship]) -> Option<(String, String)> {
+    let click = properties.child("hlinkClick")?;
+    let id = click.rel_id("id")?;
+    let link = links.iter().find(|l| l.id == id)?;
+    let target = match link.external {
+        true => link.target.clone(),
+        // A place in the workbook is written like a part of the file.
+        false => format!("#{}", link.target.split_once('#')?.1),
+    };
+    Some((target, click.attr("tooltip").unwrap_or_default()))
 }

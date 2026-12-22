@@ -133,7 +133,9 @@ impl Machine<'_> {
         if font_value(&Font::default(), name).is_none() {
             return no_member();
         }
-        self.common(range, |s, _| font_value(&s.font, name).unwrap_or(Value::Null))
+        self.common(range, |s, _| {
+            font_value(&s.font, name).unwrap_or(Value::Null)
+        })
     }
 
     pub(super) fn font_put(&mut self, range: &Range, name: &str, value: Value) -> Res<()> {
@@ -353,7 +355,11 @@ impl Machine<'_> {
                 let amount = self.number(&value)?;
                 let now = hex(&color_text(&Value::Long(old_color))?).unwrap_or_default();
                 let color = color_number(tint(now, amount));
-                if amount == 0.0 || self.borders_get(range, side, "linestyle", &Args::default())?.is_same(&Value::Long(NONE)) {
+                if amount == 0.0
+                    || self
+                        .borders_get(range, side, "linestyle", &Args::default())?
+                        .is_same(&Value::Long(NONE))
+                {
                     return Ok(());
                 }
                 (old_style, old_weight, to_long(&color)?)

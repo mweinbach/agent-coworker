@@ -738,7 +738,11 @@ impl StyleSheet {
             None => {}
             Some(0) => font.remove_all("vertAlign"),
             Some(script) => {
-                let name = if script > 0 { "superscript" } else { "subscript" };
+                let name = if script > 0 {
+                    "superscript"
+                } else {
+                    "subscript"
+                };
                 font.ensure_ordered("vertAlign", FONT_ORDER)
                     .set_attr("val", name);
             }

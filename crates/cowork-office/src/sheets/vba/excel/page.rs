@@ -2,20 +2,21 @@
 
 use serde_json::{Value as Json, json};
 
-use super::super::convert::{to_long, to_text};
+use super::super::convert::{to_bool, to_double, to_long, to_text};
+use super::super::eval::Args;
 use super::super::fault::{Fault, Res};
 use super::super::machine::Machine;
 use super::super::value::Value;
-use super::no_member;
+use super::{Thing, no_member, object};
+use crate::sheets::edit::page::PAPERS;
 use crate::sheets::model::Area;
 
-const PAPERS: [(i32, &str); 6] = [
-    (1, "letter"),
-    (3, "tabloid"),
-    (5, "legal"),
-    (8, "a3"),
-    (9, "a4"),
-    (11, "a5"),
+/// The margins in the order of the workbook in memory, and their names in operations.
+const MARGINS: [(&str, &str); 4] = [
+    ("leftmargin", "left"),
+    ("rightmargin", "right"),
+    ("topmargin", "top"),
+    ("bottommargin", "bottom"),
 ];
 const SECTIONS: [(&str, char); 3] = [("left", 'L'), ("center", 'C'), ("right", 'R')];
 
@@ -65,7 +66,18 @@ fn section_of(name: &str) -> Option<(bool, usize)> {
 }
 
 impl Machine<'_> {
-    pub(super) fn page_get(&mut self, sheet: u32, name: &str) -> Res {
+    pub(super) fn page_get(&mut self, sheet: u32, name: &str, args: &Args) -> Res {
+        if name == "parent" {
+            return object(Thing::Sheet(sheet));
+        }
+        if matches!(
+            name,
+            "leftheaderpicture" | "centerheaderpicture" | "rightheaderpicture"
+        ) || name.ends_with("footerpicture")
+        {
+            return self.refuse("use other files (pictures in headers and footers)");
+        }
+        args.all();
         self.excel.book.refresh()?;
         let index = self.excel.book.index(sheet)?;
         let page = &self.excel.book.model.sheets[index].page;
@@ -90,6 +102,9 @@ impl Machine<'_> {
             };
             return Ok(sections(text)[at].as_str().into());
         }
+        if let Some(at) = MARGINS.iter().position(|m| m.0 == name) {
+            return Ok(points(page.margins[at]));
+        }
         Ok(match name {
             "orientation" => Value::Long(if page.landscape { 2 } else { 1 }),
             "papersize" => Value::Long(page.paper as i32),
@@ -107,10 +122,19 @@ impl Machine<'_> {
             "printgridlines" => page.gridlines.into(),
             "printheadings" => page.headings.into(),
             "centerhorizontally" => page.center_horizontally.into(),
-            "leftmargin" => Value::Double(f64::from(page.margins[0]) * 72.0),
-            "rightmargin" => Value::Double(f64::from(page.margins[1]) * 72.0),
-            "topmargin" => Value::Double(f64::from(page.margins[2]) * 72.0),
-            "bottommargin" => Value::Double(f64::from(page.margins[3]) * 72.0),
+            "centervertically" => page.center_vertically.into(),
+            "blackandwhite" => page.black_and_white.into(),
+            "draft" => page.draft.into(),
+            "order" => Value::Long(if page.over_then_down { 2 } else { 1 }),
+            "firstpagenumber" => page.first_page.map_or(Value::Long(-4105), Value::from),
+            "headermargin" => points(page.edges[0]),
+            "footermargin" => points(page.edges[1]),
+            "printcomments" => Value::Long(-4142),
+            "printerrors" => Value::Long(0),
+            "printnotes" | "oddandevenpagesheaderfooter" | "differentfirstpageheaderfooter" => {
+                Value::Bool(false)
+            }
+            "scalewithdocheaderfooter" | "alignmarginsheaderfooter" => Value::Bool(true),
             "printarea" => stored("_xlnm.Print_Area").join(",").into(),
             "printtitlerows" | "printtitlecolumns" => {
                 let is_rows = name == "printtitlerows";
@@ -134,24 +158,34 @@ impl Machine<'_> {
     pub(super) fn page_put(&mut self, sheet: u32, name: &str, value: Value) -> Res<()> {
         let value = self.plain(value)?;
         if let Some((is_header, at)) = section_of(name) {
-            self.excel.book.refresh()?;
-            let page = &self.excel.book.sheet(sheet)?.page;
-            let old = if is_header {
-                &page.header
-            } else {
-                &page.footer
-            };
-            let mut parts = sections(old);
+            let key = if is_header { "header" } else { "footer" };
+            let mut parts = sections(&self.page_text(sheet, key)?);
             let text = to_text(&value)?;
             if *parts[at] == *text {
                 return Ok(());
             }
             parts[at] = text.to_string();
-            return self.set_page(
-                sheet,
-                if is_header { "header" } else { "footer" },
-                joined(&parts).into(),
-            );
+            return self.set_page(sheet, key, joined(&parts).into());
+        }
+        let margin = MARGINS.iter().find(|m| m.0 == name).map(|m| m.1);
+        let margin = margin.or(match name {
+            "headermargin" => Some("header"),
+            "footermargin" => Some("footer"),
+            _ => None,
+        });
+        if let Some(margin) = margin {
+            let inches = to_double(&value)? / 72.0;
+            if !(0.0..=20.0).contains(&inches) {
+                return Err(Fault::excel("This margin does not fit on a page."));
+            }
+            // Points such as 50.4 are not exact in inches.
+            let inches = (inches * 1e6).round() / 1e6;
+            let mut margins = self.waiting_page(sheet, "margins")?;
+            if margins.is_null() {
+                margins = json!({});
+            }
+            margins[margin] = inches.into();
+            return self.set_page(sheet, "margins", margins);
         }
         let is_off = matches!(value, Value::Bool(false));
         match name {
@@ -165,37 +199,42 @@ impl Machine<'_> {
             }
             "papersize" => {
                 let number = to_long(&value)?;
-                let paper = PAPERS.iter().find(|p| p.0 == number);
+                let paper = PAPERS.iter().find(|p| i64::from(p.1) == i64::from(number));
                 let paper = paper
                     .ok_or_else(|| Fault::excel("This size of paper cannot be chosen here."))?;
-                self.set_page(sheet, "paper", paper.1.into())
+                self.set_page(sheet, "paper", paper.0.into())
             }
-            // The number of pages is set next.
-            "zoom" if is_off => Ok(()),
-            "zoom" => self.set_page(sheet, "scale", to_long(&value)?.into()),
-            "fittopageswide" | "fittopagestall" => {
-                let count = if is_off { 0 } else { to_long(&value)?.max(0) };
-                self.excel.book.refresh()?;
-                let old = self.excel.book.sheet(sheet)?.page.fit.unwrap_or((1, 1));
-                let count = count as u32;
-                let (wide, tall) = if name == "fittopageswide" {
-                    (count, old.1)
+            "zoom" => {
+                let (wide, tall) = self.page_fit(sheet)?;
+                if is_off {
+                    self.set_fit(sheet, wide, tall)
                 } else {
-                    (old.0, count)
-                };
-                self.set_page(sheet, "fit_width", wide.into())?;
-                self.set_page(sheet, "fit_height", tall.into())
+                    self.start_page(sheet, &["fit_width", "fit_height"])?;
+                    self.set_page(sheet, "no_fit", true.into())?;
+                    self.set_page(sheet, "scale", to_long(&value)?.into())
+                }
             }
-            "printgridlines" => self.set_page(
-                sheet,
-                "gridlines",
-                super::super::convert::to_bool(&value)?.into(),
-            ),
-            "centerhorizontally" => self.set_page(
-                sheet,
-                "center",
-                super::super::convert::to_bool(&value)?.into(),
-            ),
+            "fittopageswide" | "fittopagestall" => {
+                let count = if is_off { 0 } else { to_long(&value)?.max(0) } as u32;
+                let (wide, tall) = self.page_fit(sheet)?;
+                match name {
+                    "fittopageswide" => self.set_fit(sheet, count, tall),
+                    _ => self.set_fit(sheet, wide, count),
+                }
+            }
+            "printgridlines" => self.set_page(sheet, "gridlines", to_bool(&value)?.into()),
+            "centerhorizontally" => self.set_page(sheet, "center", to_bool(&value)?.into()),
+            "centervertically" => {
+                self.set_page(sheet, "center_vertically", to_bool(&value)?.into())
+            }
+            "printheadings" => self.set_page(sheet, "headings", to_bool(&value)?.into()),
+            "blackandwhite" => self.set_page(sheet, "black_and_white", to_bool(&value)?.into()),
+            "draft" => self.set_page(sheet, "draft", to_bool(&value)?.into()),
+            "order" => self.set_page(sheet, "across_first", (to_long(&value)? == 2).into()),
+            "firstpagenumber" => {
+                let number = u32::try_from(to_long(&value)?).ok();
+                self.set_page(sheet, "first_page", number.into())
+            }
             "printarea" => {
                 let area = to_text(&value)?.replace('$', "");
                 let area = if area.is_empty() || is_off {
@@ -207,33 +246,29 @@ impl Machine<'_> {
             }
             "printtitlerows" | "printtitlecolumns" => {
                 let lines = to_text(&value)?.replace('$', "");
-                if lines.is_empty() || is_off {
-                    return Ok(());
+                let lines = match lines.is_empty() || is_off {
+                    true => "none".to_owned(),
+                    false => lines,
+                };
+                let is_rows = name == "printtitlerows";
+                // Both are one entry of the file, so the other one has to be said again.
+                let (key, other, other_name) = match is_rows {
+                    true => ("repeat_rows", "repeat_columns", "printtitlecolumns"),
+                    false => ("repeat_columns", "repeat_rows", "printtitlerows"),
+                };
+                if self.waiting_page(sheet, other)?.is_null() {
+                    let kept = self.page_get(sheet, other_name, &Args::default())?;
+                    let kept = to_text(&kept)?.replace('$', "");
+                    if !kept.is_empty() {
+                        self.set_page(sheet, other, kept.into())?;
+                    }
                 }
-                self.set_page(
-                    sheet,
-                    if name == "printtitlerows" {
-                        "repeat_rows"
-                    } else {
-                        "repeat_columns"
-                    },
-                    lines.into(),
-                )
+                self.set_page(sheet, key, lines.into())
             }
-            "leftmargin" | "rightmargin" | "topmargin" | "bottommargin" | "headermargin"
-            | "footermargin" => {
-                self.excel.note("The margins of pages stay as they are.");
-                Ok(())
-            }
-            "printheadings"
-            | "centervertically"
-            | "order"
-            | "blackandwhite"
-            | "draft"
-            | "printquality"
+            "printquality"
             | "printcomments"
             | "printerrors"
-            | "firstpagenumber"
+            | "printnotes"
             | "oddandevenpagesheaderfooter"
             | "differentfirstpageheaderfooter"
             | "scalewithdocheaderfooter"
@@ -242,23 +277,75 @@ impl Machine<'_> {
         }
     }
 
-    /// Adds a setting to the last operation when that is about the same sheet.
     fn set_page(&mut self, sheet: u32, key: &str, value: Json) -> Res<()> {
-        let name = self.excel.book.sheet(sheet)?.name.clone();
-        let last = self.excel.book.last_logged().filter(|at| {
-            let op = self.excel.book.logged(*at);
-            op["op"] == "page_setup" && op["sheet"] == name.as_str()
-        });
-        match last {
-            Some(at) => self.excel.book.revise(at, |op| op[key] = value),
-            None => {
-                let mut op = json!({"op": "page_setup", "sheet": name});
-                op[key] = value;
-                self.excel.book.note(op);
-                Ok(())
+        self.set_on_sheet("page_setup", sheet, key, value)
+    }
+
+    /// What the macro just said about a page and what is not in the workbook yet.
+    fn waiting_page(&self, sheet: u32, key: &str) -> Res<Json> {
+        let name = self.excel.book.sheet(sheet)?.name.as_str();
+        let last = self
+            .excel
+            .book
+            .last_logged()
+            .map(|at| self.excel.book.logged(at));
+        let own = last.filter(|op| op["op"] == "page_setup" && op["sheet"] == name);
+        Ok(own.and_then(|op| op.get(key)).cloned().unwrap_or_default())
+    }
+
+    /// Takes settings back that the last operation has, when others take their place.
+    fn start_page(&mut self, sheet: u32, without: &[&str]) -> Res<()> {
+        for key in without {
+            if self.waiting_page(sheet, key)?.is_null() {
+                continue;
+            }
+            if let Some(at) = self.excel.book.last_logged() {
+                self.excel.book.revise(at, |op| {
+                    if let Json::Object(op) = op {
+                        op.remove(*key);
+                    }
+                })?;
             }
         }
+        Ok(())
     }
+
+    /// The header or the footer with all three parts.
+    fn page_text(&mut self, sheet: u32, key: &str) -> Res<String> {
+        if let Json::String(text) = self.waiting_page(sheet, key)? {
+            return Ok(text);
+        }
+        self.excel.book.refresh()?;
+        let page = &self.excel.book.sheet(sheet)?.page;
+        Ok(if key == "header" {
+            page.header.clone()
+        } else {
+            page.footer.clone()
+        })
+    }
+
+    /// How many pages the sheet is fitted to, across and down.
+    fn page_fit(&mut self, sheet: u32) -> Res<(u32, u32)> {
+        let wide = self.waiting_page(sheet, "fit_width")?.as_u64();
+        let tall = self.waiting_page(sheet, "fit_height")?.as_u64();
+        if let (Some(wide), Some(tall)) = (wide, tall) {
+            return Ok((wide as u32, tall as u32));
+        }
+        self.excel.book.refresh()?;
+        Ok(self.excel.book.sheet(sheet)?.page.fit.unwrap_or((1, 1)))
+    }
+
+    fn set_fit(&mut self, sheet: u32, wide: u32, tall: u32) -> Res<()> {
+        self.start_page(sheet, &["scale", "no_fit"])?;
+        self.set_page(sheet, "fit_width", wide.into())?;
+        self.set_page(sheet, "fit_height", tall.into())
+    }
+}
+
+/// A length of the file, in the unit of macros.
+fn points(inches: f32) -> Value {
+    // The file has decimal numbers, which are not exact in memory.
+    Value::Double((f64::from(inches) * 72.0 * 1e3).round() / 1e3)
 }
 
 #[cfg(test)]

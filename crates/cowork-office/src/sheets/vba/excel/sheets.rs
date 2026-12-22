@@ -95,8 +95,13 @@ impl Machine<'_> {
 
     pub(super) fn workbook_put(&mut self, name: &str, value: Value) -> Res<()> {
         match name {
-            "saved" | "checkcompatibility" | "updatelinks" | "forcefullcalculation"
-            | "savelinkvalues" | "removepersonalinformation" | "showpivottablefieldlist" => Ok(()),
+            "saved"
+            | "checkcompatibility"
+            | "updatelinks"
+            | "forcefullcalculation"
+            | "savelinkvalues"
+            | "removepersonalinformation"
+            | "showpivottablefieldlist" => Ok(()),
             "title" | "subject" | "keywords" | "comments" => {
                 self.property_put(false, name, "", value)
             }
@@ -174,7 +179,9 @@ impl Machine<'_> {
                 let count = self.long(&count, 1)?;
                 match self.plain(kind)? {
                     Value::Missing => {}
-                    Value::Text(_) => return self.refuse("use other files (Sheets.Add with a template)"),
+                    Value::Text(_) => {
+                        return self.refuse("use other files (Sheets.Add with a template)");
+                    }
                     kind if to_long(&kind)? == -4167 => {}
                     _ => {
                         return Err(Fault::excel(
@@ -208,6 +215,11 @@ impl Machine<'_> {
                 _ => Ok(Value::Empty),
             },
             "fillacrosssheets" => self.fill_sheets(&sheets, args),
+            // The macro recorder writes page breaks this way.
+            "hpagebreaks" | "vpagebreaks" => match sheets.first() {
+                Some(first) => self.sheet_get(*first, name, args),
+                None => Err(Fault::new(9)),
+            },
             "delete" | "move" | "copy" | "printout" | "printpreview" => {
                 // Each one goes right after the given sheet, so the last one has to go first.
                 let is_after = matches!(name, "move" | "copy")
@@ -355,8 +367,9 @@ impl Machine<'_> {
             }
             "protect" => self.protect_sheet(id, args),
             "unprotect" => self.unprotect_sheet(id, args),
-            "protectcontents" | "protectdrawingobjects" | "protectscenarios"
-            | "protectionmode" => self.protection_get(id, name),
+            "protectcontents" | "protectdrawingobjects" | "protectscenarios" | "protectionmode" => {
+                self.protection_get(id, name)
+            }
             "protection" => object(Thing::Feature(Feature::Protection(id))),
             "enableselection" => {
                 let own = self.excel.settings.get(&selection_key(id)).cloned();
@@ -380,7 +393,11 @@ impl Machine<'_> {
                 Ok(Value::Bool(name != "displaypagebreaks"))
             }
             "scrollarea" => {
-                let own = self.excel.settings.get(&format!("scrollarea {id}")).cloned();
+                let own = self
+                    .excel
+                    .settings
+                    .get(&format!("scrollarea {id}"))
+                    .cloned();
                 Ok(own.unwrap_or_else(|| "".into()))
             }
             "setbackgroundpicture" => {
@@ -532,13 +549,19 @@ impl Machine<'_> {
             }
             "scrollarea" => {
                 let value = self.plain(value)?;
-                self.excel.settings.insert(format!("scrollarea {id}"), value);
+                self.excel
+                    .settings
+                    .insert(format!("scrollarea {id}"), value);
                 self.excel
                     .note("A sheet can be scrolled everywhere, whatever its ScrollArea is.");
                 Ok(())
             }
-            "displaypagebreaks" | "enablecalculation" | "enableautofilter" | "enableoutlining"
-            | "enableformatconditionscalculation" | "enablepivottable" => Ok(()),
+            "displaypagebreaks"
+            | "enablecalculation"
+            | "enableautofilter"
+            | "enableoutlining"
+            | "enableformatconditionscalculation"
+            | "enablepivottable" => Ok(()),
             _ => no_member(),
         }
     }
@@ -614,7 +637,9 @@ impl Machine<'_> {
         };
         for id in sheets.iter().filter(|id| **id != range.sheet) {
             for area in range.all()? {
-                self.excel.book.copy((range.sheet, area), (*id, area), what)?;
+                self.excel
+                    .book
+                    .copy((range.sheet, area), (*id, area), what)?;
             }
         }
         Ok(Value::Empty)

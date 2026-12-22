@@ -746,7 +746,11 @@ impl Machine<'_> {
             }
             "locked" | "formulahidden" => {
                 let is_on = self.truth(&value, false)?;
-                let key = if name == "locked" { "locked" } else { "hide_formula" };
+                let key = if name == "locked" {
+                    "locked"
+                } else {
+                    "hide_formula"
+                };
                 self.look(range, key, is_on.into())
             }
             "pagebreak" => self.page_break_put(range, &value),

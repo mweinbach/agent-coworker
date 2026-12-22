@@ -336,9 +336,7 @@ impl Machine<'_> {
                 let font = &self.excel.book.model.style(0).font;
                 Ok((&*font.name).into())
             }
-            "standardfontsize" => {
-                Ok(f64::from(self.excel.book.model.style(0).font.size).into())
-            }
+            "standardfontsize" => Ok(f64::from(self.excel.book.model.style(0).font.size).into()),
             "ismac" => Ok(Value::Bool(false)),
             // Every function of a sheet can also be called here. It gives errors as values.
             _ if is_supported(&name.to_uppercase()) => {

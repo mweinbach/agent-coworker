@@ -1,5 +1,6 @@
 //! Inline Word and PowerPoint editing. The workspace owns the archive and
 //! returns a versioned set of editable blocks. The UI only sends changed blocks.
+//! Presentations are edited whole instead, see [`slides`].
 mod rich;
 mod slides;
 #[cfg(test)]
@@ -11,13 +12,16 @@ use std::path::Path;
 
 use cowork_protocol::file_change::FileChangeVersion;
 use cowork_protocol::office::{OfficeBlock as Block, OfficeSaveParams, OfficeSnapshot};
-use rune::{Key, KeyEvent, TextEdit, Tx};
+use data_encoding::BASE64;
+use rune::{El, Key, KeyEvent, TextEdit, Tx};
+use rune_kit::Kit;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::actions::{Action, ChatAction, NativeAction, ShellAction};
 use crate::native::dialogs::build_save_canvas_dialog;
-use crate::state::{AppState, FilePreviewState};
+use crate::state::{AppState, FilePreviewState, is_presentation_preview_path};
+use crate::theme::ThemeTokens;
 
 pub(crate) use view::render;
 
@@ -35,6 +39,7 @@ pub(crate) struct OfficeEditor {
     workspace: String,
     path: String,
     slides: bool,
+    deck: Option<Box<slides::DeckEditor>>,
     version: Option<FileChangeVersion>,
     blocks: Vec<Block>,
     // Create text buffers (including undo history) only for visited blocks.
@@ -63,7 +68,12 @@ impl OfficeEditor {
         }
     }
     fn dirty(&self) -> bool {
-        self.reordered || !self.changed.is_empty()
+        self.reordered
+            || !self.changed.is_empty()
+            || self
+                .deck
+                .as_deref()
+                .is_some_and(slides::DeckEditor::is_dirty)
     }
     fn busy(&self) -> bool {
         self.pending.is_some()
@@ -186,6 +196,24 @@ impl OfficeEditor {
             }
         }
     }
+    /// Takes in a presentation that was opened, or remembers that it was saved.
+    fn apply_deck(&mut self, snapshot: OfficeSnapshot, saved: bool) -> Result<(), String> {
+        if let Some(file) = &snapshot.file {
+            let bytes = BASE64
+                .decode(file.as_bytes())
+                .map_err(|_| "The presentation did not arrive whole.")?;
+            self.deck = Some(Box::new(slides::DeckEditor::open(&bytes, self.page)?));
+        } else if let Some(deck) = self.deck.as_deref_mut().filter(|_| saved) {
+            deck.accept_saved();
+        } else {
+            return Err("This workspace cannot open presentations for editing.".into());
+        }
+        self.version = Some(snapshot.version);
+        self.stale = false;
+        self.error = None;
+        self.saved = saved;
+        Ok(())
+    }
     fn patch(&self, cwd: String, save_as: Option<String>) -> Option<OfficeSaveParams> {
         if self.busy() || (save_as.is_none() && !self.dirty()) {
             return None;
@@ -201,14 +229,20 @@ impl OfficeEditor {
                 .collect(),
             slide_order: self.reordered.then(|| self.order.clone()),
             save_as,
+            file: None,
         })
     }
+}
+
+/// Whether the slide editor can open the file. The old .ppt format can only be read.
+fn is_deck(path: &str) -> bool {
+    is_presentation_preview_path(path) && !path.to_ascii_lowercase().ends_with(".ppt")
 }
 
 pub(crate) fn editable(p: &FilePreviewState) -> bool {
     let lower = p.path.to_ascii_lowercase();
     lower.ends_with(".docx")
-        || lower.ends_with(".pptx")
+        || is_deck(&lower)
         || (!p.is_binary
             && p.content.is_some()
             && !p.truncated
@@ -222,7 +256,8 @@ pub(crate) fn start(s: &mut AppState) {
     let workspace_id = p.workspace_id.clone();
     let path = p.path.clone();
     let lower = path.to_ascii_lowercase();
-    if !lower.ends_with(".docx") && !lower.ends_with(".pptx") {
+    let slides = is_deck(&lower);
+    if !lower.ends_with(".docx") && !slides {
         s.dispatch(Action::Chat(ChatAction::OpenCanvasDocument {
             workspace_id,
             path,
@@ -234,7 +269,6 @@ pub(crate) fn start(s: &mut AppState) {
         return;
     }
     let page = s.preview_ui.active_slide;
-    let slides = lower.ends_with(".pptx");
     let Some(ws) = s.workspaces.iter().find(|w| w.id == workspace_id) else {
         return;
     };
@@ -243,7 +277,11 @@ pub(crate) fn start(s: &mut AppState) {
     let id = s.send_ws_request(
         &workspace_id,
         OPEN,
-        json!({"cwd":ws.path,"path":path}),
+        if slides {
+            json!({"cwd":ws.path,"path":path,"includeFile":true})
+        } else {
+            json!({"cwd":ws.path,"path":path})
+        },
         false,
     );
     s.preview_ui.office = Some(Box::new(OfficeEditor {
@@ -263,10 +301,21 @@ fn save(s: &mut AppState, save_as: Option<String>) {
     let Some(ws) = s.workspaces.iter().find(|w| w.id == e.workspace) else {
         return;
     };
-    let Some(patch) = e.patch(ws.path.clone(), save_as) else {
+    let Some(mut patch) = e.patch(ws.path.clone(), save_as) else {
         return;
     };
     let workspace = e.workspace.clone();
+    if let Some(e) = s.preview_ui.office.as_deref_mut()
+        && let Some(deck) = e.deck.as_deref_mut()
+    {
+        match deck.encode() {
+            Ok(file) => patch.file = Some(file),
+            Err(message) => {
+                e.error = Some(message);
+                return;
+            }
+        }
+    }
     let id = s.send_ws_typed(&workspace, SAVE, &patch, false);
     if let Some(e) = s.preview_ui.office.as_deref_mut() {
         e.pending = id;
@@ -421,8 +470,20 @@ impl AppState {
                 self.preview_ui.active_path = path.clone();
             }
         }
-        e.apply(snapshot, saved);
-        let next = e.leave.take();
+        if e.slides {
+            if let Err(message) = e.apply_deck(snapshot, saved) {
+                e.error = Some(message);
+                return true;
+            }
+            slides::start(self);
+        } else {
+            e.apply(snapshot, saved);
+        }
+        let next = self
+            .preview_ui
+            .office
+            .as_deref_mut()
+            .and_then(|e| e.leave.take());
         if saved && !matches!(next, Some(Leave::Navigate(_))) {
             self.refresh_editor_preview(workspace, &path);
         }
@@ -450,40 +511,18 @@ fn select_block(s: &mut AppState, index: usize, tx: &mut Tx) {
     tx.focus(format!("office-field-{index}"), false);
 }
 
-fn select_page(s: &mut AppState, index: usize, tx: &mut Tx) {
-    let Some(e) = s.preview_ui.office.as_deref_mut() else {
-        return;
-    };
-    if index >= e.order.len() {
-        return;
-    }
-    e.page = index;
-    e.selected = e.page_blocks().first().copied().unwrap_or(0);
-    tx.scroll_into_view_in("office-slide-list", format!("office-slide-thumb-{index}"));
-    tx.scroll_to_y("office-body", 0.);
-}
-
-fn move_page(s: &mut AppState, offset: isize, tx: &mut Tx) {
-    let Some(e) = s.preview_ui.office.as_deref_mut() else {
-        return;
-    };
-    let Some(next) = e.page.checked_add_signed(offset) else {
-        return;
-    };
-    if e.busy() || next >= e.order.len() {
-        return;
-    }
-    e.order.swap(e.page, next);
-    e.reordered = e.order.iter().enumerate().any(|(i, &x)| i != x);
-    e.saved = false;
-    e.page = next;
-    tx.scroll_into_view_in("office-slide-list", format!("office-slide-thumb-{next}"));
-}
-
 pub(crate) fn done(s: &mut AppState) {
     request_leave(s, Leave::Preview);
 }
 pub(crate) fn escape(s: &mut AppState) {
+    let is_asking = s
+        .preview_ui
+        .office
+        .as_deref()
+        .is_some_and(|e| e.leave.is_some());
+    if !is_asking && slides::escape(s) {
+        return;
+    }
     if let Some(e) = s.preview_ui.office.as_deref_mut()
         && e.leave.take().is_none()
     {
@@ -492,9 +531,9 @@ pub(crate) fn escape(s: &mut AppState) {
 }
 
 pub(crate) fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let Some(e) = s.preview_ui.office.as_deref() else {
+    if s.preview_ui.office.is_none() {
         return false;
-    };
+    }
     if ev.is_command('s') && !ev.mods.alt {
         if ev.mods.shift {
             save_as(s, tx);
@@ -507,14 +546,39 @@ pub(crate) fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         escape(s);
         return true;
     }
-    if e.slides && matches!(ev.key, Key::PageUp | Key::PageDown) {
-        let index = if ev.key == Key::PageUp {
-            e.page.saturating_sub(1)
-        } else {
-            e.page + 1
-        };
-        select_page(s, index, tx);
-        return true;
+    slides::handle_key(s, ev, tx)
+}
+
+/// Takes in slides drawn in the background.
+pub(crate) fn poll(s: &mut AppState) -> bool {
+    slides::poll(s)
+}
+
+/// Opens the previewed presentation in the editor without a workspace connection, for scenes.
+pub(crate) fn open_sample(s: &mut AppState, bytes: &[u8]) {
+    start(s);
+    let office = s.preview_ui.office.as_deref();
+    let Some((id, path, workspace)) =
+        office.and_then(|e| Some((e.pending?, e.path.clone(), e.workspace.clone())))
+    else {
+        return;
+    };
+    let snapshot = json!({
+        "ok": true, "kind": "slides", "pageCount": 1, "path": path, "blocks": [],
+        "version": {"fingerprint": "sample", "size": 1, "modifiedAtMs": 1, "changeTimeMs": 1},
+        "file": BASE64.encode(bytes)
+    });
+    s.handle_office_response(&workspace, id, OPEN, Ok(&snapshot));
+    if let Ok(pose) = std::env::var("COWORK_SCENE_SLIDES") {
+        slides::pose(s, &pose);
     }
-    false
+}
+
+/// Menus and the slide show, which cover more than the preview pane.
+pub(crate) fn push_overlays(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
+    let office = s.preview_ui.office.as_deref();
+    if let Some(deck) = office.and_then(|e| e.deck.as_deref()) {
+        slides::menus(s, deck, k, t, layer);
+        layer.extend(slides::show(deck));
+    }
 }

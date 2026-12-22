@@ -18,17 +18,17 @@ use crate::views::base::{
 };
 use crate::views::chat::icons;
 
-static UNDERLINE: Icon = Icon {
+pub(super) static UNDERLINE: Icon = Icon {
     name: "office-underline",
     view: 24.,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 3v7a6 6 0 0 0 12 0V3M4 21h16"/></g>"#,
 };
-static UNDO: Icon = Icon {
+pub(super) static UNDO: Icon = Icon {
     name: "office-undo",
     view: 24.,
     body: r#"<path d="m9 5-5 5 5 5M4 10h10a6 6 0 0 1 6 6v2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
-static REDO: Icon = Icon {
+pub(super) static REDO: Icon = Icon {
     name: "office-redo",
     view: 24.,
     body: r#"<path d="m15 5 5 5-5 5m5-5H10a6 6 0 0 0-6 6v2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -480,7 +480,7 @@ fn toolbar(e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {
         )
 }
 
-fn notice(e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {
+pub(super) fn notice(e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {
     let mut banner = col()
         .key("office-notice")
         .w_full()
@@ -571,6 +571,9 @@ pub(crate) fn render(s: &AppState, e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -
         .min_w(0.)
         .min_h(0.)
         .fill(t.panel_bg);
+    if let Some(deck) = e.deck.as_deref() {
+        return slides::render(s, e, deck, k, t);
+    }
     if e.version.is_none() {
         return if e.error.is_some() {
             pane.child(notice(e, k, t))
@@ -582,9 +585,6 @@ pub(crate) fn render(s: &AppState, e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -
     pane = pane.child(toolbar(e, k, t)).child(hairline(t));
     if e.leave.is_some() || e.error.is_some() {
         pane = pane.child(notice(e, k, t));
-    }
-    if e.slides {
-        pane = pane.child(slides::stage(s, e, k, t));
     }
     let status = if e.busy() {
         "Saving…"

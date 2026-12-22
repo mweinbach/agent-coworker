@@ -3,7 +3,9 @@
 use std::ops::Range;
 
 use super::paint::Ctx;
-use super::text::{Anchor, BodyProps, Bullet, Levels, ParaProps, RunProps, paragraph_props};
+use super::text::{
+    Anchor, BodyProps, Bullet, Levels, ParaProps, RunProps, Spacing, paragraph_props,
+};
 use super::xml::Element;
 use crate::render::text::Align;
 use crate::render::{Color, Rect};
@@ -37,7 +39,7 @@ pub struct ParagraphLook {
     /// From 1, as the tools count.
     pub level: usize,
     pub has_bullet: bool,
-    pub indent: f32,
+    pub is_numbered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +55,8 @@ pub struct Words {
     pub anchor: Anchor,
     /// How far the text is shrunk to fit.
     pub scale: f32,
+    /// The height of a line of the first paragraph, as a share of the text size.
+    pub line: f32,
 }
 
 /// A paragraph child that stands for text, and that text.
@@ -95,13 +99,14 @@ impl Words {
         let mut runs: Vec<(Range<usize>, Look)> = Vec::new();
         let mut paragraphs = Vec::new();
         let mut base = None;
+        let mut line = None;
         let mut add = |text: &str, from: usize, props: &ParaProps, level: usize| {
             paragraphs.push(ParagraphLook {
                 range: from..text.len(),
                 align: props.align,
                 level,
                 has_bullet: props.bullet != Bullet::None,
-                indent: props.left,
+                is_numbered: matches!(props.bullet, Bullet::Auto { .. }),
             });
         };
         for (i, p) in body.into_iter().flat_map(|b| b.named("p")).enumerate() {
@@ -110,6 +115,10 @@ impl Words {
             }
             let from = text.len();
             let props = paragraph_props(ctx, levels, p);
+            line.get_or_insert(match props.line {
+                Spacing::Percent(share) => share * 1.2,
+                Spacing::Points(points) => points / props.run.size.max(1.0),
+            });
             for e in p.elements() {
                 let Some(piece) = piece_text(e) else { continue };
                 let start = text.len();
@@ -146,7 +155,7 @@ impl Words {
                 align: Align::Center,
                 level: 1,
                 has_bullet: false,
-                indent: 0.0,
+                is_numbered: false,
             });
         }
         Self {
@@ -166,6 +175,7 @@ impl Words {
                 Anchor::Middle
             },
             scale: props.font_scale,
+            line: line.unwrap_or(1.2).clamp(0.8, 4.0),
         }
     }
 

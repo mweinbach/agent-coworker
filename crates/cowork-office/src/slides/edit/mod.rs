@@ -16,8 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Map, Value, json};
 
-pub(super) use self::args::Args;
-use self::args::color_element;
+pub(super) use self::args::{Args, color_element};
 pub(super) use self::pages::{THEME_TYPE, TREE_HEAD, XMLNS, part_with};
 pub(super) use self::shapes::to_emu;
 pub use self::typing::Source;

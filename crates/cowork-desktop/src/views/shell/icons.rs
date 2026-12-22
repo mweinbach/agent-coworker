@@ -340,7 +340,9 @@ pub fn file_type_icon(path: &str) -> (&'static Icon, FileIconTone) {
         "doc" | "docx" | "rtf" | "odt" | "pages" => (&FILE_DOC, FileIconTone::Info),
         "xls" | "xla" | "xlsx" | "xlsm" | "xlam" | "xlsb" | "csv" | "tsv" | "ods" | "numbers"
         | "parquet" => (&FILE_SPREADSHEET, FileIconTone::Success),
-        "ppt" | "pptx" | "key" | "odp" => (&FILE_PRESENTATION, FileIconTone::Warning),
+        "ppt" | "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "key" | "odp" => {
+            (&FILE_PRESENTATION, FileIconTone::Warning)
+        }
         "md" | "markdown" | "mdx" => (&FILE_MARKDOWN, FileIconTone::Info),
         "txt" | "log" => (&FILE_TEXT, FileIconTone::Muted),
         "json" | "jsonc" | "jsonl" | "yaml" | "yml" | "toml" | "xml" | "ini" | "env" | "lock" => {

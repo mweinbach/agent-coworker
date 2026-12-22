@@ -275,7 +275,7 @@ fn shape_json(
 }
 
 /// Whether a slide is left out of the slide show.
-fn is_hidden(doc: &XmlDoc) -> bool {
+pub(super) fn is_hidden(doc: &XmlDoc) -> bool {
     doc.root.flag("show") == Some(false)
 }
 

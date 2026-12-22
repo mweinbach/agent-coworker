@@ -140,8 +140,12 @@ fn parse_deck(bytes: &[u8]) -> Result<(Deck, OfficeContent), OfficeError> {
     Ok((deck, content))
 }
 
-/// The presentation a slide editor sends back. A copy gets the type that its new name asks for.
-fn received_deck(file: &str, copy: Option<&Path>) -> Result<(Vec<u8>, OfficeContent), OfficeError> {
+/// The presentation a slide editor sends back, with the type that its name asks for.
+fn received_deck(
+    file: &str,
+    destination: &Path,
+    is_copy: bool,
+) -> Result<(Vec<u8>, OfficeContent), OfficeError> {
     if file.len() / 4 * 3 > MAX_INLINE_FILE_BYTES {
         return Err(OfficeError::too_large());
     }
@@ -152,14 +156,15 @@ fn received_deck(file: &str, copy: Option<&Path>) -> Result<(Vec<u8>, OfficeCont
         )
     })?;
     let (mut deck, content) = parse_deck(&bytes)?;
-    let Some(copy) = copy else {
-        return Ok((bytes, content));
-    };
-    let renamed = deck
-        .set_file_kind(&copy.to_string_lossy())
-        .and_then(|()| deck.save())
-        .map_err(|message| OfficeError::new("unsupported_format", message))?;
-    Ok((renamed, content))
+    let named = deck
+        .set_file_kind(&destination.to_string_lossy())
+        .and_then(|()| deck.save());
+    match named {
+        Ok(bytes) => Ok((bytes, content)),
+        Err(message) if is_copy => Err(OfficeError::new("unsupported_format", message)),
+        // A file that already had the wrong name keeps it.
+        Err(_) => Ok((bytes, content)),
+    }
 }
 
 pub fn open(
@@ -230,7 +235,7 @@ pub fn save(
             }
             // A failed edit or an oversized result must never replace a valid file.
             let (edited, content) = if let Some(file) = &req.file {
-                received_deck(file, req.save_as.as_ref().map(|_| destination.as_path()))?
+                received_deck(file, &destination, req.save_as.is_some())?
             } else {
                 let edited = if has_blocks {
                     edit_office(&original, kind, &req.changes, req.slide_order.as_deref())

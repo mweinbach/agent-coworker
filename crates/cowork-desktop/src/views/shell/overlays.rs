@@ -56,6 +56,7 @@ pub fn build_overlays(
     let scene = scene_shell_overlay(s);
     let scene = scene.as_deref();
     if s.window_mode == WindowMode::Main {
+        crate::views::preview::office::push_overlays(s, k, t, &mut subview_overlays);
         palette::push_command_palette(s, k, t, scene == Some("palette"), &mut subview_overlays);
         push_sidebar_search_overlay(s, k, t, scene == Some("search"), &mut subview_overlays);
     }

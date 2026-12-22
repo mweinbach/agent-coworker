@@ -295,7 +295,8 @@ fn draw_pictures(
         let png = encode_png(&rasterize(page, options)?)?;
         Ok((Picture { png, width }, laid_out.notes))
     };
-    let results: Vec<Vec<Result<(Picture, Vec<String>), String>>> = std::thread::scope(|scope| {
+    type Drawn = Result<(Picture, Vec<String>), String>;
+    let results: Vec<Vec<Drawn>> = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..workers)
             .map(|worker| {
                 let deck = deck.clone();

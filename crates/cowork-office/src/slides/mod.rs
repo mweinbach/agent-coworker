@@ -21,7 +21,7 @@ mod themes;
 mod words;
 mod xml;
 
-use crate::render::{LaidOut, LaidOutPage, PageSelection};
+use crate::render::{Color, LaidOut, LaidOutPage, PageSelection};
 
 pub use check::Issue;
 pub use create::{THEMES, create};
@@ -219,5 +219,23 @@ impl Deck {
         let chain = self.chain(part)?;
         let shared = paint::Shared::default();
         Ok(draw::draw_slide(self, &chain, &shared, number, options))
+    }
+
+    /// What a color as the tools write it, such as `accent1 lighter 40%`, looks like on a slide.
+    pub fn color(&self, part: &str, name: &str) -> Option<Color> {
+        let color = edit::color_element(name).ok()?;
+        self.chain(part).ok()?.scheme.color(&color, None)
+    }
+
+    /// The part of the layout that a slide uses.
+    pub fn layout_of(&self, part: &str) -> Option<String> {
+        self.chain(part).ok()?.layout.map(|(name, _)| name)
+    }
+
+    /// Whether a slide is left out of the slide show.
+    pub fn is_hidden(&self, part: &str) -> bool {
+        self.package
+            .xml(part)
+            .is_ok_and(|doc| read::is_hidden(&doc))
     }
 }

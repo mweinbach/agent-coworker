@@ -2,7 +2,7 @@
 //!
 //! They came from the `workspace-tools` marketplace plugin, or from the runtime before that, and
 //! rely on LibreOffice and Python. Nothing is deleted: a replaced skill is only left out while its
-//! built-in successor is available. Turning one on by hand in its plugin brings it back, and
+//! built-in successor is available. An explicit `true` for one in `plugins.json` brings it back, and
 //! skills that a user wrote or installed from elsewhere are never affected.
 
 use std::path::Path;

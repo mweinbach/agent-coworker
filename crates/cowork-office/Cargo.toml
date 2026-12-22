@@ -14,29 +14,29 @@ chrono.workspace = true
 cowork-config.workspace = true
 cowork-protocol.workspace = true
 data-encoding.workspace = true
-flate2 = "1"
-fontdb = "0.24"
-harfrust = "0.15"
+flate2.workspace = true
+fontdb.workspace = true
+harfrust.workspace = true
 image.workspace = true
-krilla = { version = "0.8", default-features = false, features = ["raster-images"] }
-memmap2 = "0.9"
+krilla.workspace = true
+memmap2.workspace = true
 png.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
-resvg = { version = "0.50", default-features = false, features = ["raster-images", "text"] }
+resvg = { workspace = true, features = ["raster-images"] }
 roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 similar.workspace = true
-skrifa = "0.49"
-tiny-skia = "0.12"
-ttf-noto-sans = { version = "0.1.2", features = ["bold", "italic", "bold_italic"] }
-unicode-bidi = "0.3"
-unicode-linebreak = "0.1"
+skrifa.workspace = true
+tiny-skia.workspace = true
+ttf-noto-sans.workspace = true
+unicode-bidi.workspace = true
+unicode-linebreak.workspace = true
 uuid.workspace = true
 zip.workspace = true
-zune-jpeg = "0.5"
+zune-jpeg.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

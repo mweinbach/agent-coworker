@@ -356,7 +356,7 @@ pub(crate) fn preview(s: &AppState, file: &WordPreview, k: &Kit, t: &ThemeTokens
         return pane
             .key(slot.key("opening"))
             .center()
-            .on_layout_tx(move |s: &mut AppState, _, tx| {
+            .on_layout_tx(move |s: &mut AppState, [_, _, w, _], tx| {
                 let session = file
                     .session
                     .lock()
@@ -365,6 +365,9 @@ pub(crate) fn preview(s: &AppState, file: &WordPreview, k: &Kit, t: &ThemeTokens
                 if let Some(session) = session {
                     let mut word = Word::new(session, false);
                     word.preview = file.id;
+                    // Rune soon stops reporting layouts that follow from each other, so the
+                    // comments have to be in the right place from the start.
+                    word.wide = Some(w);
                     word.file = Arc::downgrade(&file);
                     word.problem.clone_from(&file.note);
                     s.preview_ui.word.push(word);

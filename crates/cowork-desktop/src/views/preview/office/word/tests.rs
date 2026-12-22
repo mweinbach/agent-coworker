@@ -694,3 +694,34 @@ fn a_change_during_a_save_is_looked_at_afterwards() {
     settle(&mut rt);
     assert!(word(&rt).text().contains("By an agent."));
 }
+
+/// The page, in the width that it has, and the comments of a preview that is this wide.
+fn preview_with_a_comment(size: (f32, f32)) -> ([f32; 4], [f32; 4]) {
+    let mut session = Session::open(&docx("Read these words."), "Reader").unwrap();
+    session.select_all();
+    session.comment("Is it right?").unwrap();
+    let bytes = cowork_office::docs::session::save(session.snapshot()).unwrap();
+    let mut s = state();
+    let file = WordPreview::open(&bytes).unwrap();
+    let slot = Slot::Preview(file.0.id);
+    s.active_file_preview.as_mut().unwrap().image = Some(PreviewImage::Word(file));
+    let mut rt = Runtime::new(s, root, size, Env::new(false, 1.));
+    // Nothing else happens in between. An update would let the layout settle for longer.
+    for _ in 0..8 {
+        rt.frame(0.1);
+    }
+    let at = |name: &str| rt.presented(&slot.key(name)).unwrap().0;
+    (at("page-0"), at("comments"))
+}
+
+#[test]
+fn a_preview_with_comments_fills_the_width_from_the_start() {
+    let (page, comments) = preview_with_a_comment((640., 760.));
+    assert!(page[2] > 560., "{page:?}");
+    assert!(comments[1] > page[1] && comments[3] < 150., "{comments:?}");
+    let (page, comments) = preview_with_a_comment((1000., 760.));
+    assert!(
+        page[2] > 640. && page[0] + page[2] < comments[0],
+        "{page:?} {comments:?}"
+    );
+}

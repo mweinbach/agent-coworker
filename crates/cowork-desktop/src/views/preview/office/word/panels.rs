@@ -120,7 +120,7 @@ pub(super) fn beside(s: &AppState, word: &Word, slot: Slot, k: &Kit, t: &ThemeTo
         } else {
             frame
                 .child(hairline(t))
-                .child(comments(word, slot, k, t).w_full().h(210.))
+                .child(comments(word, slot, k, t).w_full().max_h(210.))
         };
     }
     frame

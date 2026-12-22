@@ -90,6 +90,8 @@ export type SpawnedRustServer = {
   httpBaseUrl: string;
   wsUrl: string;
   rpcUrl: string;
+  /** Sends the server's access token. `wsUrl` already carries it. */
+  authHeaders: Record<string, string>;
   homeDir: string;
   coworkHomeDir: string;
   workspaceDir: string;
@@ -229,12 +231,14 @@ export async function startRustTestServer(opts?: {
     }
   };
 
+  const token = listening.browserAccessToken ?? "";
   return {
     proc,
     listening,
     httpBaseUrl: `http://127.0.0.1:${listening.port}`,
-    wsUrl: listening.wsUrl,
+    wsUrl: `${listening.wsUrl}?coworkBrowserToken=${encodeURIComponent(token)}`,
     rpcUrl: listening.rpcUrl,
+    authHeaders: { "X-Cowork-Browser-Token": token },
     homeDir,
     coworkHomeDir,
     workspaceDir,

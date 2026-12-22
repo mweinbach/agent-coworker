@@ -1954,8 +1954,7 @@ async fn websocket_external_importers_conversations_and_skill_improvement_e2e() 
         .insert("COWORK_BROWSER_ACCESS_TOKEN".into(), "imp-test-tok".into());
 
     let server = start_server(iso.server_options(true)).await.unwrap();
-    let ws_with_tok = format!("{}?token=imp-test-tok", server.ws_url());
-    let mut ws = connect_ready_ws(&ws_with_tok).await;
+    let mut ws = connect_ready_ws(&crate::client_url(&server)).await;
     let mut notifs = Vec::new();
     let cwd_str = iso.workspace.to_string_lossy().into_owned();
 

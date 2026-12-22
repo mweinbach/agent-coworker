@@ -10,11 +10,15 @@ Cowork supports one live WebSocket protocol on `/ws`: JSON-RPC-lite. The canonic
 - Current protocol version: `7.53`
 - WebSocket protocol mode: `jsonrpc`
 
-Loopback listeners (`127.0.0.1`, `localhost`, or `::1`) allow local non-browser clients to
-connect without an access token. Non-loopback listeners, including `0.0.0.0`, `::`, or a LAN
-address, require the startup `browserAccessToken` for `/ws`, `/rpc`, and `/cowork/*` even when the
-client does not send an `Origin` header. Send the token to `/ws` as `?coworkBrowserToken=<token>`;
-send it to `/rpc` and `/cowork/*` HTTP routes as `X-Cowork-Browser-Token`.
+Every client sends the access token of the server on `/ws`, `/rpc`, and `/cowork/*`, also on loopback
+(`127.0.0.1`, `localhost`, or `::1`), because every program and account on a computer can reach a
+loopback port. `cowork-server` creates a random token each time it starts and reports it once, as
+`browserAccessToken` in the `server_listening` event, or as printed text without `--json`.
+`COWORK_BROWSER_ACCESS_TOKEN` sets it instead. The desktop app and the CLI start their own server and
+pass the token on by themselves, so nobody has to enter it. Send the token to `/ws` as
+`?coworkBrowserToken=<token>`; send it to `/rpc` and `/cowork/*` HTTP routes as `X-Cowork-Browser-Token`.
+A request without it gets HTTP `401`. Phones and other computers don't use this token: they pair
+through the [mobile gateway](./quic-pairing.md).
 
 ### Desktop loopback HTTP JSON-RPC (`POST /rpc`)
 
@@ -224,13 +228,16 @@ Cowork negotiates JSON-RPC only. When multiple subprotocols are offered, the ser
 ### Example: implicit JSON-RPC mode
 
 ```ts
-const ws = new WebSocket("ws://127.0.0.1:7337/ws");
+const ws = new WebSocket(`ws://127.0.0.1:7337/ws?coworkBrowserToken=${token}`);
 ```
 
 ### Example: JSON-RPC subprotocol
 
 ```ts
-const ws = new WebSocket("ws://127.0.0.1:7337/ws", "cowork.jsonrpc.v1");
+const ws = new WebSocket(
+  `ws://127.0.0.1:7337/ws?coworkBrowserToken=${token}`,
+  "cowork.jsonrpc.v1",
+);
 ```
 
 ## JSON-RPC-lite overview
@@ -1121,6 +1128,7 @@ The remainder of this document describes the JSON-RPC method and notification pa
 
 Changes in `7.53`:
 
+- `cowork-server` asks for its access token on loopback too. A client that starts the server reads `browserAccessToken` from `server_listening` and sends it with every connection and request.
 - `cowork/workspace/office/open` accepts `includeFile` and returns the whole file in `file`. `cowork/workspace/office/save` accepts the edited file in `file`. For a presentation, `saveAs` can change between the PowerPoint types. `.doc`, `.rtf`, and `.odt` files open with `includeFile` and are saved as a new `.docx`.
 - `cowork/workspace/office/open` and `save` take old presentations (`.ppt`, `.pps`, and `.pot`). They are saved as new files.
 - `cowork/workspace/spreadsheet/patch` accepts the operations `edit`, `restore`, and `replace`, and returns the `version` of the written file.

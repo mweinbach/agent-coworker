@@ -38,8 +38,16 @@ pub struct ReplRpcClient {
 }
 
 impl ReplRpcClient {
-    pub async fn connect_and_handshake(ws_url: &str, version: &str) -> anyhow::Result<Self> {
+    pub async fn connect_and_handshake(
+        ws_url: &str,
+        access_token: Option<&str>,
+        version: &str,
+    ) -> anyhow::Result<Self> {
         let mut req = ws_url.into_client_request()?;
+        if let Some(token) = access_token {
+            let headers = req.headers_mut();
+            headers.insert("X-Cowork-Browser-Token", HeaderValue::from_str(token)?);
+        }
         req.headers_mut().insert(
             "Sec-WebSocket-Protocol",
             HeaderValue::from_static(WEBSOCKET_SUBPROTOCOL),
@@ -308,7 +316,7 @@ mod tests {
         })
         .await;
 
-        let mut client = ReplRpcClient::connect_and_handshake(&url, "0.1.0-test")
+        let mut client = ReplRpcClient::connect_and_handshake(&url, None, "0.1.0-test")
             .await
             .expect("connect");
 
@@ -365,7 +373,7 @@ mod tests {
         })
         .await;
 
-        let mut client = ReplRpcClient::connect_and_handshake(&url, "0.1.0-test")
+        let mut client = ReplRpcClient::connect_and_handshake(&url, None, "0.1.0-test")
             .await
             .expect("connect");
 

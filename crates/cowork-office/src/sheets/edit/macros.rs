@@ -1,6 +1,7 @@
 //! Changes to the code of the macros, and the first macro of a workbook.
 
 use super::{Editor, element};
+use crate::sheets::older::is_compound_file;
 use crate::sheets::package::Package;
 use crate::sheets::sheet_xml::ORDER;
 use crate::sheets::vba::{CodeChange, Owner, change_code, new_project, project_part};
@@ -45,6 +46,9 @@ pub fn allow_macros(xlsx: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Whether the macros of a workbook carry a digital signature.
 pub fn has_signed_macros(xlsx: &[u8]) -> bool {
+    if is_compound_file(xlsx) {
+        return crate::vba::is_signed(xlsx);
+    }
     let links = Package::open(xlsx).and_then(|mut package| match project_part(&mut package)? {
         Some(part) => package.relationships(&part),
         None => Ok(Vec::new()),

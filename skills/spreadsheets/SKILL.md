@@ -110,17 +110,18 @@ sheet_run_macro {"file": "orders.xlsm", "macro": "Module1.AddTotals", "answers":
 - An `.xlsx` cannot hold macros. Its first macro goes into a new `.xlsm`, and the `.xlsx` stays as it is.
 - Protected code can be run but not read or changed without its password. Pass `password` only when the user gave it to you for this file. Never guess it or look for another way to the code.
 - Changing signed macros removes their signature. Tell the user before you do it.
-- `.xls` and `.xlsb` macros can be read but not run or changed.
+- Macros of `.xls` and `.xlsb` files run and change too. The result goes into a new file: pass an `output` that ends in `.xlsm`.
 
 ## Convert
 
 ```text
 sheet_edit {"file": "old.xls", "operations": [], "output": "old-converted.xlsx"}
+sheet_edit {"file": "old.xls", "operations": [{"op": "format", "range": "Sales!A1:C1", "bold": true}], "output": "old-bold.xlsx"}
 sheet_edit {"file": "budget-may.xlsx", "operations": [], "sheet": "Budget", "output": "budget-may.csv"}
 office_to_pdf {"file": "budget-may.xlsx", "output": "budget-may.pdf"}
 ```
 
-- `.xls`, `.xlsb`, and `.ods` files cannot be changed in place. Save them as `.xlsx`, and pass on the notes about what was left out.
+- `.xls`, `.xlsb`, and `.ods` files take the same operations, but they are never changed themselves. Pass an `output` that ends in `.xlsx`, or in `.xlsm` to keep the macros. Put the conversion and the changes into one call, and pass on the notes about what was left out.
 
 ## Quality
 

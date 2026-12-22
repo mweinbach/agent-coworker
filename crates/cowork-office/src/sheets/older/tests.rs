@@ -122,8 +122,16 @@ pub fn run_and_save(file: &[u8], name: &str) {
 }
 
 #[test]
-fn macros_of_an_xls_run_and_go_into_the_new_file() {
+#[ignore = "writes tests/fixtures/macros.xls again"]
+fn writes_the_sample() {
     let plain = include_bytes!("../../../tests/fixtures/workbook.xls");
     let file = crate::vba::tests::add_project(plain, "/_VBA_PROJECT_CUR", &project());
-    run_and_save(&file, "Old.xls");
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    std::fs::write(format!("{folder}/macros.xls"), file).unwrap();
+}
+
+#[test]
+fn macros_of_an_xls_run_and_go_into_the_new_file() {
+    let file = include_bytes!("../../../tests/fixtures/macros.xls");
+    run_and_save(file, "Old.xls");
 }

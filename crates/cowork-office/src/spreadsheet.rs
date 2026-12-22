@@ -58,6 +58,12 @@ impl SpreadsheetFileKind {
             _ => None,
         }
     }
+
+    /// The same for reading, where an older workbook is like the .xlsx that it becomes.
+    fn to_read(path: &Path) -> Option<Self> {
+        let is_old = sheets::older::has_old_name(&path.to_string_lossy());
+        Self::from_path(path).or(is_old.then_some(Self::Xlsx))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -587,10 +593,10 @@ pub fn read_spreadsheet_file_version(cwd: &Path, file_path: &str) -> Spreadsheet
             return SpreadsheetFileVersionResult::err(kind, msg);
         }
     };
-    if SpreadsheetFileKind::from_path(&resolved).is_none() {
+    if SpreadsheetFileKind::to_read(&resolved).is_none() {
         return SpreadsheetFileVersionResult::err(
             "unsupported_format",
-            "Spreadsheet file versions support CSV and XLSX files.",
+            "Spreadsheet file versions support CSV and Excel files.",
         );
     }
     match fs::metadata(&resolved) {
@@ -616,10 +622,10 @@ pub fn read_spreadsheet_workbook_snapshot(
             return SpreadsheetWorkbookSnapshotResult::err(kind, msg);
         }
     };
-    let Some(kind) = SpreadsheetFileKind::from_path(&resolved) else {
+    let Some(kind) = SpreadsheetFileKind::to_read(&resolved) else {
         return SpreadsheetWorkbookSnapshotResult::err(
             "unsupported_format",
-            "Spreadsheet workbook snapshots support CSV and XLSX files.",
+            "Spreadsheet workbook snapshots support CSV and Excel files.",
         );
     };
     let max_bytes = match kind {
@@ -719,6 +725,10 @@ pub fn read_spreadsheet_workbook_snapshot(
             })
         }
         SpreadsheetFileKind::Xlsx => {
+            let (bytes, left_out) = match sheets::older::modern(&bytes, &filename) {
+                Ok(new) => new,
+                Err(msg) => return SpreadsheetWorkbookSnapshotResult::err("parse_error", msg),
+            };
             if let Err(msg) = validate_xlsx_zip_signature(&bytes) {
                 return SpreadsheetWorkbookSnapshotResult::err("parse_error", msg);
             }
@@ -761,7 +771,7 @@ pub fn read_spreadsheet_workbook_snapshot(
 
             let mut remaining = MAX_WORKBOOK_SNAPSHOT_CELLS;
             let mut viewports = BTreeMap::new();
-            let mut warnings = Vec::new();
+            let mut warnings = left_out;
             for (name, rc, cc) in prioritized.drain(..) {
                 let vp = build_bounded_viewport(*rc, *cc, remaining);
                 remaining = remaining.saturating_sub(vp.row_count.saturating_mul(vp.col_count));
@@ -1089,12 +1099,10 @@ fn execute_locked_ops(
     let source_id = stat_identity(&source_meta);
 
     let name = resolved_path.to_string_lossy();
-    let kind = match SpreadsheetFileKind::from_path(resolved_path) {
-        // Its changes go into a new workbook.
-        None if copy.is_some() && sheets::older::has_old_name(&name) => {
-            Some(SpreadsheetFileKind::Xlsx)
-        }
-        kind => kind,
+    // The changes to an older file go into a new one.
+    let kind = match copy {
+        Some(_) => SpreadsheetFileKind::to_read(resolved_path),
+        None => SpreadsheetFileKind::from_path(resolved_path),
     };
     match kind {
         Some(kind) => run_ops(
@@ -1735,6 +1743,19 @@ mod tests {
         }
         for name in ["a.xls", "b.xlsx"] {
             assert!(fs::read(root.join(name)).unwrap() == old);
+            let read = read_spreadsheet_workbook_snapshot(&SpreadsheetWorkbookRequest {
+                cwd: root.clone(),
+                file_path: name.into(),
+                sheet_name: None,
+            });
+            let SpreadsheetWorkbookSnapshotResult::Ok { workbook, .. } = read else {
+                panic!("{read:?}");
+            };
+            assert_eq!(workbook.sheets[0].name, "Sales");
+            assert!(matches!(
+                read_spreadsheet_file_version(&root, name),
+                SpreadsheetFileVersionResult::Ok { .. }
+            ));
         }
     }
 

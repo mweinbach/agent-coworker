@@ -11,8 +11,8 @@ Open a file from the workspace explorer or a link in chat. Cowork can display a 
 | PDF                                                | Change pages, zoom, select and copy text, search (`Cmd/Ctrl+F`), follow links, run OCR on scans, highlight/underline/strike through text, add or edit sticky notes, rotate or delete pages, and undo/redo/save (`Cmd/Ctrl+S`). | Darkline's `reader-core`, `reader-ocr`, and `reader-ops` read the opened snapshot, render progressively with 512 px CPU tiles, recognize scanned text with Apple Vision / Windows OCR / PP-OCR, and save standard PDF annotations atomically. Saved annotations and edits are also visible and editable by the agent via `pdf_*` tools (`reader-mcp`). |
 | Word (`.docx`, `.docm`) | Read real pages with headers, footers, pictures, tables, footnotes, and comments. Zoom, select and copy text, search, and follow links. Edit in the page. | Cowork lays out the pages itself. Line and page breaks can differ from Word when a font is missing or a feature is not drawn. |
 | Older Word formats (`.doc`, `.rtf`, `.odt`) | The same as a `.docx`, including editing. Saving makes a new `.docx` next to the file, which is never changed. | Cowork makes a `.docx` from the file in memory and works on that. A note says what it leaves out, such as a picture that can't be read. Headers, footers, notes, comments, and tracked changes come along. Equations in a `.rtf` file become plain text, and embedded objects become pictures. The macros of a `.doc` [can come along](#macros-of-older-files). Files with a password are refused. A document that is too long for this shows as text and can't be edited. |
-| Excel (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`), CSV, and TSV | Edit cells, formulas, and ranges, change formats, rows, columns, and sheets, and send a range to chat. | Sheets are drawn by Cowork with their formats, conditional formats, charts, and pictures. Each change is saved right away through the workspace server, which checks the version of the file. CSV and TSV files hold values only. |
-| Other Excel and OpenDocument spreadsheets (`.xlsb`, `.xls`, `.xlam`, `.xla`, `.ods`) | Browse the sheets and cells, copy a range, or send it to chat. | These files are read-only here. The agent can save one as `.xlsx`. Password-protected workbooks open in the default app. |
+| Excel (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam`), CSV, and TSV | Edit cells, formulas, and ranges, change formats, rows, columns, and sheets, and send a range to chat. | Sheets are drawn by Cowork with their formats, conditional formats, charts, and pictures. Each change is saved right away through the workspace server, which checks the version of the file. CSV and TSV files hold values only. |
+| Older Excel and OpenDocument spreadsheets (`.xls`, `.xlt`, `.xla`, `.xlsb`, `.ods`) | The same as an `.xlsx`, including editing and running macros. Saving makes a new file next to the old one, which is never changed. | Cowork makes an `.xlsx` from the file in memory and works on that. See [Older workbooks](#older-workbooks). Password-protected workbooks are refused. |
 | PowerPoint (`.pptx`, `.pptm`, `.ppsx`, `.potx`, `.ppt`, `.pps`, `.pot`) | Browse slides in the grid or filmstrip. Edit slides, shapes, text, tables, notes, animations, transitions, video, and sound, and present full screen. Old files are [saved as new ones](#old-powerpoint-files). | Slides are drawn by Cowork with their theme, layouts, shapes, tables, and charts. No Office application is needed. |
 | Markdown and source files                          | Switch between editing and previewing supported text files.                                                                                                                                                                    | Choose **Edit** in the preview. Turn on **Canvas** in **Settings → Desktop → Optional features** to open supported files in Canvas automatically.                                                                                                                                                                                                                                                                                                     |
 
@@ -62,6 +62,16 @@ Formulas that depend on a change are calculated again. A formula with a function
 
 Groups with names of your own and pivot table styles are changed through the agent. Diagrams, slicers, and form controls cannot be copied, except as a picture.
 
+### Older workbooks
+
+Cowork opens `.xls` (also from Excel 5 and 95), `.xlsb`, and `.ods` files by converting them to the current Excel format in memory. The editor, the drawing, and the agent tools all work on the converted workbook.
+
+- Your changes stay in the open copy until you choose **Save as new file** or press **Cmd+S** or **Ctrl+S**. That makes an `.xlsx` next to the original (`.xltx` for `.xlt`), and editing goes on in the new file, which saves each change right away. When the name is taken, the new file gets a number, such as `Plan 2.xlsx`. If you close the file first, Cowork asks what to do with your changes.
+- For a file with macros, saving asks. **Keep macros** makes an `.xlsm` (`.xltm` for `.xlt`, `.xlam` for `.xla`), and **Leave out macros** makes an `.xlsx`. A digital signature does not come along. Macros of LibreOffice are left out.
+- Values, formulas, number formats, fonts, fills, borders, sizes, merged cells, frozen panes, conditional formats, validation, names, links, comments, filters, print settings, protection, pictures, charts, and shapes come along. A formula that cannot be read keeps its value.
+- A note above the cells, and the answers of the agent tools, name what the new file of this workbook does not keep. Pivot tables become ordinary cells with their values, slicers are left out, and embedded objects become pictures. Form controls are left out or become plain shapes, and data connections do not come along. From files before Excel 97, pictures, shapes, and charts are left out.
+- Files with a password are refused. Remove the password in the program that made the file first.
+
 ### Run a macro
 
 Cowork runs VBA macros with its own interpreter, so Excel is not needed. A macro never starts by itself, also not when a file is opened, changed, or saved. Choose **Macros** in the toolbar and **Run**, or click a button on the sheet that has a macro. Cowork asks first and names the macro and the file.
@@ -70,7 +80,7 @@ Cowork runs VBA macros with its own interpreter, so Excel is not needed. A macro
 - The macro works on a copy. When it finishes, all its changes are saved as one change that a single undo takes back. When it fails or is stopped, nothing changes, and a message names the module, the line, and the reason.
 - A macro can use its own workbook only. Files, other workbooks, programs, the network, the registry, the environment, `Declare` calls, and every `CreateObject` class except `Scripting.Dictionary` are refused with an error that says so. Time, steps, memory, call depth, and output are limited.
 - The VBA language and the usual objects of Excel work: ranges, formats, sorting, filters, find and replace, names, tables, sheets, and charts. Forms, pivot tables, shapes, comments, and events do not. The error names what is missing.
-- Macros in `.xls`, `.xlsb`, and `.xla` files can be read but not run or changed.
+- Macros in `.xls`, `.xlsb`, and `.xla` files work the same way. What they change goes into the new file when you save.
 
 ### Edit macro code
 
@@ -103,7 +113,7 @@ Each Office format has four tools. `<format>_read` returns structure and text, `
 | Word, Excel, CSV, and PowerPoint to PDF | `office_to_pdf` | [`pdfs`](../../skills/pdfs/SKILL.md) |
 
 - An edit writes to a new `output`, or to the file itself with `in_place: true`. What an edit does not understand stays in the file as it was. An operation that is not supported fails with a reason and changes nothing.
-- The `doc_*` tools also open `.doc`, `.rtf`, and `.odt` files. `doc_edit` saves those as a new `.docx`, or as a `.docm` to keep the macros of a `.doc`. For old presentations, `slides_edit` does the same with `.pptx` and `.pptm`.
+- The `doc_*` tools also open `.doc`, `.rtf`, and `.odt` files. `doc_edit` saves those as a new `.docx`, or as a `.docm` to keep the macros of a `.doc`. For old presentations, `slides_edit` does the same with `.pptx` and `.pptm`. For `.xls`, `.xlsb`, and `.ods` files, `sheet_edit`, `sheet_edit_macros`, and `sheet_run_macro` need an `output` that ends in `.xlsx`, or in `.xlsm` to keep macros. They refuse `in_place`.
 - One render call returns at most 8 pictures. The answer names anything that the drawing leaves out.
 - `sheet_macros` lists macros and reads their code. `sheet_edit_macros` changes the code as described in [Edit macro code](#edit-macro-code), and its question shows the new code. `sheet_edit` refuses such changes. `sheet_run_macro` runs one with the limits described in [Run a macro](#run-a-macro). Each run and each change of code needs the same approval as a risky command, and the question names the macro, the file, and where the result goes. The result is saved only when the file is still the one that was approved.
 - `office_to_pdf` keeps text selectable and embeds the fonts. It never replaces an existing file.
@@ -158,6 +168,7 @@ The [`cowork-office`](../../crates/cowork-office/) crate reads and writes the fo
 - [Native preview components](../../crates/cowork-desktop/src/views/preview/) render documents, spreadsheets, and presentations.
 - [Spreadsheet engine](../../crates/cowork-office/src/sheets/) reads, calculates, changes, and draws workbooks for the app, the server, and the tools.
 - [Spreadsheet editor](../../crates/cowork-desktop/src/views/preview/sheet/) draws the visible part of a sheet and sends each change to the workspace server.
+- [Older workbooks](../../crates/cowork-office/src/sheets/older/) become an `.xlsx` in memory, with a reader for each format.
 - [Older Word formats](../../crates/cowork-office/src/docs/convert.rs) become a `.docx` in memory. After that, everything that works on a `.docx` works on them.
 - [Macros](../../crates/cowork-office/src/sheets/vba/) reads VBA projects and runs macros on a copy of the workbook. The result is a list of the same operations that other edits use.
 - [Word editing](../../crates/cowork-office/src/docs/session/) holds the caret, the selection, undo, and every edit, without any user interface. The [desktop editor](../../crates/cowork-desktop/src/views/preview/office/word/) draws its pages and sends it keys and clicks. It gets the whole file from the workspace server, and sends the whole edited file back, which the server checks before it replaces the original.

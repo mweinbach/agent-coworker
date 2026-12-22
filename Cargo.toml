@@ -152,6 +152,12 @@ opt-level = 3
 [profile.rune-hot.package.fdeflate]
 opt-level = 3
 
+# Optimized local builds that reuse unchanged code between rebuilds. Do not ship these: incremental
+# builds default to more codegen units than `release`, and their runtime speed is unmeasured.
+[profile.release-fast]
+inherits = "release"
+incremental = true
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

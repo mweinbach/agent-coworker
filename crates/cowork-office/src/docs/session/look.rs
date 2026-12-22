@@ -159,7 +159,7 @@ fn describe(table: &Table, row: usize, column: usize, span: usize, own: &[Block]
     }
 }
 
-fn is_text(piece: &Piece) -> bool {
+pub(super) fn is_text(piece: &Piece) -> bool {
     piece.start < piece.end && matches!(piece.kind, PieceKind::Text | PieceKind::Tab)
 }
 

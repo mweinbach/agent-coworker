@@ -127,7 +127,7 @@ pub fn find(name: &str) -> Result<&'static Look, String> {
         })
 }
 
-fn hex(color: Color) -> String {
+pub(super) fn hex(color: Color) -> String {
     format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b)
 }
 
@@ -374,7 +374,7 @@ impl Look {
                 "ListParagraph",
                 "List Paragraph",
                 r#"<w:uiPriority w:val="34"/><w:qFormat/>"#,
-                &format!(r#"<w:spacing w:after="{}"/><w:ind w:left="720"/>"#, tw(3.0)),
+                r#"<w:ind w:left="720"/><w:contextualSpacing/>"#,
                 "",
             ),
             "caption" => para(

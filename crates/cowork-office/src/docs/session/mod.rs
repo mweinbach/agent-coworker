@@ -4,6 +4,7 @@
 //! draws the pages, the caret, and the selection it describes.
 
 mod caret;
+mod clip;
 mod look;
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,7 @@ use serde_json::json;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 pub use self::caret::{Motion, PageRect, Side};
+pub use self::clip::Clip;
 pub use self::look::{Look, ParagraphStyle, TableSpot};
 
 use super::content::Para;
@@ -281,6 +283,11 @@ impl Session {
         } else {
             (self.focus.clone(), self.anchor.clone())
         }
+    }
+
+    /// The text of the paragraph the caret is in.
+    pub fn paragraph(&self) -> &str {
+        self.text(&self.focus.block)
     }
 
     pub fn has_selection(&self) -> bool {
@@ -564,6 +571,19 @@ impl Session {
             self.burst = None;
         }
         self.change(Some(Burst::Typing), |s| {
+            let (from, to) = s.range();
+            if s.tracking() && from.block == to.block && from.offset < to.offset && lines.len() == 1
+            {
+                // The new text goes after the text it replaces, which stays visible.
+                s.focus = to.clone();
+                s.anchor = to.clone();
+                s.put(&text)?;
+                s.delete_text(&from.block, from.offset, to.offset)?;
+                s.focus.offset -= to.offset - from.offset;
+                s.anchor = s.focus.clone();
+                s.pending = None;
+                return Ok(());
+            }
             s.remove_selection()?;
             for (i, line) in lines.iter().enumerate() {
                 if i > 0 {
@@ -644,10 +664,10 @@ impl Session {
         })
     }
 
-    pub fn cut(&mut self) -> Result<String, String> {
-        let text = self.selected_text();
+    pub fn cut(&mut self) -> Result<Option<Clip>, String> {
+        let clip = self.copy();
         self.delete_selection()?;
-        Ok(text)
+        Ok(clip)
     }
 
     pub fn delete_selection(&mut self) -> Result<(), String> {

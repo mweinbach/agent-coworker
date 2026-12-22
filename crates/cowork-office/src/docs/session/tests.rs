@@ -276,6 +276,49 @@ fn comments_mark_the_text_they_are_about() {
 }
 
 #[test]
+fn a_paste_keeps_the_look_of_copied_text() {
+    let mut s = open("Some **bold** and [linked](https://example.com) words.\n\nEnd");
+    s.go(Motion::Line(Side::Forward), true);
+    let clip = s.copy().unwrap();
+    assert_eq!(clip.text(), "Some bold and linked words.");
+    s.go(Motion::Document(Side::Forward), false);
+    s.insert(": ").unwrap();
+    s.paste(&clip).unwrap();
+    let line = "Some bold and linked words.";
+    assert_eq!(text(&s), format!("{line}\n\nEnd: {line}"));
+    let mut look = |words: &str| {
+        let found = s.matches(words).pop().unwrap();
+        s.select(&found);
+        s.look()
+    };
+    assert!(look("bold").bold && !look("Some").bold && !look("words").bold);
+    assert_eq!(look("linked").link.as_deref(), Some("https://example.com"));
+    assert_eq!(look("words").link, None);
+    s.undo().unwrap();
+    assert_eq!(text(&s), format!("{line}\n\nEnd:"));
+}
+
+#[test]
+fn whole_paragraphs_are_pasted_with_their_style_and_list() {
+    let source = "## Heading\n\n- one\n- two\n\nLast";
+    let mut s = open(source);
+    s.go(Motion::Down, false);
+    s.go(Motion::Down, false);
+    s.go(Motion::Line(Side::Forward), false);
+    s.go(Motion::Document(Side::Back), true);
+    let clip = s.cut().unwrap().unwrap();
+    assert_eq!(clip.text(), "Heading\none\ntwo");
+    s.go(Motion::Document(Side::Forward), false);
+    s.enter().unwrap();
+    s.paste(&clip).unwrap();
+    assert!(
+        text(&s).ends_with("Last\n\n## Heading\n\n- one\n- two"),
+        "{}",
+        text(&s)
+    );
+}
+
+#[test]
 fn tracked_edits_can_be_rejected() {
     let mut s = open("one two\n\nthree");
     s.set_tracking(true).unwrap();
@@ -283,6 +326,12 @@ fn tracked_edits_can_be_rejected() {
     s.insert("1").unwrap();
     s.insert("!").unwrap();
     assert_eq!(text(&s), "1! two\n\nthree");
+    let page = s.placed().pages[0].page.text();
+    let (old, new) = (page.find("one"), page.find("1!"));
+    assert!(
+        old.is_some() && old < new,
+        "new text goes after the text it replaces: {page}"
+    );
     s.settle_changes(false).unwrap();
     assert_eq!(text(&s), "one two\n\nthree");
 }

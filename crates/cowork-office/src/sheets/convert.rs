@@ -9,6 +9,7 @@ const TEXT_OPS: &[&str] = &[
     "set",
     "clear",
     "copy",
+    "move",
     "replace",
     "sort",
     "insert_rows",
@@ -259,6 +260,10 @@ mod tests {
                 json!([{"op": "set", "range": "a!A2", "values": [["Tea", 3], ["Rice", "5.125%"]], "as_typed": true}])
             ),
             "item,price\nTea,3.00\nRice,5.125%\n,\n\n"
+        );
+        assert_eq!(
+            after(json!([{"op": "move", "from": "a!B2:B3", "to": "C2"}])),
+            "item,price\nTea,,1.50\nRice,,2.25\n,\n\n"
         );
         // A row added at the end takes the place of a blank one, and moved rows do not use them up.
         assert_eq!(

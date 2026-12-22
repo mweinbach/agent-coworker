@@ -419,6 +419,47 @@ fn cells_paste_from_other_programs_and_copies_adjust_formulas() {
 }
 
 #[test]
+fn cut_cells_take_their_references_along_in_one_step() {
+    let mut rt = workbook(json!([[1, "=A1*2", "=SUM(A1:A2)"], [5, null, null]]));
+    let cut = |rt: &mut Rt, from: (&str, &str), to: &str| {
+        let area = (place(rt, from.0), place(rt, from.1));
+        drag(rt, area.0, area.1);
+        rt.update(|s, tx| copy(s, true, tx));
+        let text = sheet(rt).copied.as_ref().unwrap().text.clone();
+        click(rt, to);
+        rt.paste(text);
+        settle(rt);
+    };
+    cut(&mut rt, ("A1", "A2"), "E3");
+    assert_eq!(chosen(&rt), "E3:E4");
+    assert_eq!(
+        (input(&rt, "B1").as_str(), input(&rt, "C1").as_str()),
+        ("=E3*2", "=SUM(E3:E4)")
+    );
+    assert_eq!(
+        (input(&rt, "A1").as_str(), shown(&rt, "C1").as_str()),
+        ("", "6")
+    );
+    key(&mut rt, Key::Command('z'), CMD);
+    settle(&mut rt);
+    assert_eq!(
+        (input(&rt, "B1").as_str(), input(&rt, "C1").as_str()),
+        ("=A1*2", "=SUM(A1:A2)")
+    );
+    assert_eq!(
+        (input(&rt, "A2").as_str(), input(&rt, "E4").as_str()),
+        ("5", "")
+    );
+
+    // What cannot move stays, with the reason.
+    edit(&mut rt, json!({"op": "merge", "range": "Data!E3:F4"}));
+    cut(&mut rt, ("A1", "A1"), "F4");
+    assert_eq!(input(&rt, "A1"), "1");
+    let error = sheet(&rt).error.clone().unwrap_or_default();
+    assert!(error.contains("merged cells E3:F4"), "{error}");
+}
+
+#[test]
 fn clicking_cells_puts_them_into_the_formula() {
     let mut rt = workbook(json!([[1, 2], [3, 4]]));
     click(&mut rt, "D1");

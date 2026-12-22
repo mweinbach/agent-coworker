@@ -5,6 +5,8 @@ use crate::sheets::model::{CondKind, DrawingKind, HAlign, LineStyle, Sheet};
 use crate::sheets::package::Package;
 use crate::sheets::write::blank_xlsx;
 
+mod moving;
+
 fn new_book(sheets: &[&str]) -> Vec<u8> {
     let names: Vec<String> = sheets.iter().map(|s| (*s).to_owned()).collect();
     blank_xlsx(&names).unwrap()

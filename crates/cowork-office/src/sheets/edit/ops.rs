@@ -149,6 +149,11 @@ pub enum Action {
         #[serde(default)]
         what: What,
     },
+    Move {
+        from: String,
+        to: String,
+        sheet: Option<String>,
+    },
     Replace {
         find: String,
         replace: String,
@@ -390,6 +395,11 @@ pub const USAGE: &[(&str, &str, &str)] = &[
         "copy",
         r#"{"op":"copy","from":"Budget!C2:C2","to":"Budget!C3:C20","what":"all"}"#,
         r#"Fills the target and adjusts formulas. "what" as in clear."#,
+    ),
+    (
+        "move",
+        r#"{"op":"move","from":"Budget!C2:C20","to":"Budget!E2"}"#,
+        r#"Cuts and pastes, also to another sheet. Formulas, names, charts, and rules that use the cells follow them, and what was in the new place is replaced."#,
     ),
     (
         "replace",

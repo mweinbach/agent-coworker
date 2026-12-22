@@ -1051,15 +1051,14 @@ fn paste(s: &mut AppState, text: &str) {
         return;
     };
     let from = copied.area;
-    let what = if v.is_text_file() { "values" } else { "all" };
     let source = full_name(&copied.sheet, from);
     let (to, ops) = if copied.is_cut {
         let to = target(Area::cell(area.top, area.left), from.rows(), from.cols());
-        let index = v.book.sheet_index(&copied.sheet).unwrap_or_default();
-        let moved = moved(v, index, from, to, &source);
-        (to, moved)
+        let place = v.named(Area::cell(to.top, to.left));
+        (to, vec![json!({"op": "move", "from": source, "to": place})])
     } else {
         let to = target(area, from.rows(), from.cols());
+        let what = if v.is_text_file() { "values" } else { "all" };
         let op = json!({"op": "copy", "from": source, "to": v.named(to), "what": what});
         (to, vec![op])
     };
@@ -1097,61 +1096,6 @@ fn target(area: Area, rows: u32, cols: u32) -> Area {
         bottom: (area.top + height - 1).min(MAX_ROWS - 1),
         right: (area.left + width - 1).min(MAX_COLS - 1),
     }
-}
-
-/// Moves cells. Their formulas keep naming the same cells, unlike those of a copy.
-fn moved(v: &SheetView, sheet: usize, from: Area, to: Area, source: &str) -> Vec<Value> {
-    let source_sheet = &v.book.sheets[sheet];
-    let mut formulas = Vec::new();
-    for (row, data) in source_sheet.rows.range(from.top..=from.bottom) {
-        for (col, cell) in data.cells_in(from.left, from.right) {
-            if let Some(formula) = &cell.formula {
-                let place = Area::cell(row - from.top + to.top, col - from.left + to.left);
-                formulas.push((v.named(place), json!(format!("={formula}"))));
-            }
-        }
-    }
-    let what = if v.is_text_file() { "values" } else { "all" };
-    let mut ops = vec![json!({"op": "copy", "from": source, "to": v.named(to), "what": what})];
-    if !formulas.is_empty() {
-        let cells: serde_json::Map<String, Value> = formulas.into_iter().collect();
-        ops.push(json!({"op": "set", "cells": cells}));
-    }
-    let kept = (sheet == v.index()).then(|| from.intersect(to)).flatten();
-    let clear = |area: Area| {
-        json!({
-            "op": "clear",
-            "range": full_name(&source_sheet.name, area),
-            "what": if v.is_text_file() { "contents" } else { "all" },
-        })
-    };
-    match kept {
-        None => ops.push(clear(from)),
-        Some(kept) => {
-            let around = [
-                (from.top < kept.top).then(|| Area {
-                    bottom: kept.top - 1,
-                    ..from
-                }),
-                (from.bottom > kept.bottom).then(|| Area {
-                    top: kept.bottom + 1,
-                    ..from
-                }),
-                (from.left < kept.left).then(|| Area {
-                    right: kept.left - 1,
-                    left: from.left,
-                    ..kept
-                }),
-                (from.right > kept.right).then(|| Area {
-                    left: kept.right + 1,
-                    right: from.right,
-                    ..kept
-                }),
-            ];
-            ops.extend(around.into_iter().flatten().map(clear));
-        }
-    }
-    ops
 }
 
 fn clear_contents(s: &mut AppState) {

@@ -1,8 +1,8 @@
 //! Changes the references in a formula and leaves everything else as it was typed.
 
 use super::functions::prefix_of;
-use super::token::{Corner, Reference, SheetPrefix, Tok, Token, brackets_end, tokenize};
-use crate::sheets::model::{MAX_COLS, MAX_ROWS};
+use super::token::{Corner, Reference, SheetPrefix, Tok, Token, brackets_end, same_name, tokenize};
+use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS};
 
 const LOST: &str = "#REF!";
 
@@ -243,6 +243,191 @@ pub fn anchored_shift(
         result.get_or_insert(moved);
     }
     result.unwrap_or_default()
+}
+
+/// Cells that were cut from one place and put in another.
+pub struct Relocation<'a> {
+    pub from_sheet: &'a str,
+    pub to_sheet: &'a str,
+    pub from: Area,
+    pub to: Area,
+    /// Names that only the first sheet knows.
+    pub local_names: &'a [String],
+}
+
+/// Who reads the cells that move.
+#[derive(Clone, Copy, Default)]
+pub struct Reader<'a> {
+    /// The sheet of the formula before the move, which defined names and charts do not have.
+    pub sheet: Option<&'a str>,
+    /// Whether the formula is among the cells that move.
+    pub moves: bool,
+    /// The rows and columns after the first cell that share the formula, as in a rule.
+    pub spread: (u32, u32),
+}
+
+/// What happens to a reference when cells move.
+enum Fate {
+    Same,
+    /// It follows the cells to their new sheet.
+    Moved(Reference),
+    /// It gets longer, because its end moved away from it.
+    Grown(Reference),
+    Lost,
+}
+
+impl Relocation<'_> {
+    fn is_same_sheet(&self) -> bool {
+        same_name(self.from_sheet, self.to_sheet)
+    }
+
+    fn delta(&self) -> (i64, i64) {
+        let delta = |to: u32, from: u32| i64::from(to) - i64::from(from);
+        (
+            delta(self.to.top, self.from.top),
+            delta(self.to.left, self.from.left),
+        )
+    }
+
+    fn fate(&self, reference: Reference, sheet: &str, spread: (u32, u32)) -> Fate {
+        let area = swept(reference, spread);
+        let (rows, cols) = self.delta();
+        let is_source = same_name(sheet, self.from_sheet);
+        if is_source && self.from.covers(area) {
+            let add = |value: Option<u32>, delta: i64| {
+                value.map(|v| u32::try_from(i64::from(v) + delta).unwrap_or(v))
+            };
+            let corner = |c: Corner| Corner {
+                row: add(c.row, rows),
+                col: add(c.col, cols),
+                ..c
+            };
+            return Fate::Moved(Reference {
+                first: corner(reference.first),
+                last: reference.last.map(corner),
+            });
+        }
+        if is_source && self.is_same_sheet() && spread == (0, 0) {
+            if let Some(grown) = self.grow(reference, area) {
+                return Fate::Grown(grown);
+            }
+            if self.from.intersect(area).is_some() {
+                return Fate::Same;
+            }
+        }
+        if same_name(sheet, self.to_sheet) && self.to.covers(area) {
+            return Fate::Lost;
+        }
+        Fate::Same
+    }
+
+    /// An area whose first or last rows or columns moved away from the rest of it still ends there.
+    fn grow(&self, reference: Reference, area: Area) -> Option<Reference> {
+        reference.last?;
+        let (rows, cols) = self.delta();
+        let from = self.from;
+        let end = |(first, last): (u32, u32), (cut_first, cut_last): (u32, u32), delta: i64| {
+            let old = match delta {
+                1.. if cut_first > first && cut_first <= last && cut_last >= last => last,
+                ..=-1 if cut_first <= first && cut_last >= first && cut_last < last => first,
+                _ => return None,
+            };
+            Some((old, u32::try_from(i64::from(old) + delta).ok()?))
+        };
+        let edit = |change: &dyn Fn(Corner) -> Corner| Reference {
+            first: change(reference.first),
+            last: reference.last.map(change),
+        };
+        if cols == 0 && from.left <= area.left && from.right >= area.right {
+            let (old, new) = end((area.top, area.bottom), (from.top, from.bottom), rows)?;
+            return Some(edit(&|c| Corner {
+                row: c.row.map(|row| if row == old { new } else { row }),
+                ..c
+            }));
+        }
+        if rows == 0 && from.top <= area.top && from.bottom >= area.bottom {
+            let (old, new) = end((area.left, area.right), (from.left, from.right), cols)?;
+            return Some(edit(&|c| Corner {
+                col: c.col.map(|col| if col == old { new } else { col }),
+                ..c
+            }));
+        }
+        None
+    }
+
+    /// A formula, in the form files have it, after the cells moved. References to cells that others
+    /// were put on are lost.
+    pub fn follow(&self, formula: &str, reader: Reader<'_>) -> String {
+        let is_same_sheet = self.is_same_sheet();
+        let leaves = reader.moves && !is_same_sheet;
+        let own = |raw: &str| format!("{}!{raw}", quote_sheet(self.from_sheet));
+        replace(formula, |tok, raw| {
+            let (prefix, reference) = match tok {
+                Tok::Reference(prefix, reference) => (prefix, *reference),
+                Tok::Name(None, name)
+                    if leaves && self.local_names.iter().any(|n| same_name(n, name)) =>
+                {
+                    return Some(own(raw));
+                }
+                _ => return None,
+            };
+            let sheet = match prefix {
+                Some(prefix) if prefix.external || prefix.last.is_some() => return None,
+                Some(prefix) => prefix.name.as_str(),
+                None => reader.sheet?,
+            };
+            let before = prefix_text(raw, prefix);
+            match self.fate(reference, sheet, reader.spread) {
+                Fate::Same if leaves && prefix.is_none() => Some(own(raw)),
+                Fate::Same => None,
+                Fate::Grown(new) => Some(format!("{before}{new}")),
+                Fate::Lost => Some(format!("{before}{LOST}")),
+                Fate::Moved(new) if is_same_sheet => Some(format!("{before}{new}")),
+                Fate::Moved(new) => {
+                    let is_home =
+                        reader.moves || reader.sheet.is_some_and(|s| same_name(s, self.to_sheet));
+                    Some(if is_home && prefix.is_none() {
+                        new.to_string()
+                    } else {
+                        format!("{}!{new}", quote_sheet(self.to_sheet))
+                    })
+                }
+            }
+        })
+    }
+}
+
+/// The cells that a reference names from all cells that share its formula.
+fn swept(reference: Reference, spread: (u32, u32)) -> Area {
+    let mut area = reference.area();
+    for corner in [Some(reference.first), reference.last]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(row) = corner.row.filter(|_| !corner.row_fixed) {
+            area.bottom = area.bottom.max(row.saturating_add(spread.0));
+        }
+        if let Some(col) = corner.col.filter(|_| !corner.col_fixed) {
+            area.right = area.right.max(col.saturating_add(spread.1));
+        }
+    }
+    Area {
+        bottom: area.bottom.min(MAX_ROWS - 1),
+        right: area.right.min(MAX_COLS - 1),
+        ..area
+    }
+}
+
+/// Whether a formula has a reference that depends on the cell it is used in.
+pub fn has_relative(formula: &str) -> bool {
+    let is_loose =
+        |c: Corner| (c.row.is_some() && !c.row_fixed) || (c.col.is_some() && !c.col_fixed);
+    tokenize(formula).is_ok_and(|tokens| {
+        tokens.iter().any(|t| match &t.tok {
+            Tok::Reference(_, r) => is_loose(r.first) || r.last.is_some_and(is_loose),
+            _ => false,
+        })
+    })
 }
 
 /// A sheet name as it is written before an exclamation mark.
@@ -995,5 +1180,58 @@ mod tests {
         ] {
             assert_eq!(to_file(&from_file(stored), None), stored);
         }
+    }
+
+    #[test]
+    fn references_follow_cells_that_move() {
+        let area = |a: &str| Area::parse(a).unwrap();
+        let local_names = ["Rate".to_owned()];
+        let to_sheet = |to_sheet, from, to| Relocation {
+            from_sheet: "My data",
+            to_sheet,
+            from: area(from),
+            to: area(to),
+            local_names: &local_names,
+        };
+        let own = Reader {
+            sheet: Some("My data"),
+            ..Reader::default()
+        };
+        let other = Reader {
+            sheet: Some("Out"),
+            ..Reader::default()
+        };
+        let moves = Reader { moves: true, ..own };
+        let same = to_sheet("My data", "B2:C5", "E4:F7");
+        let away = to_sheet("Out", "B2:C5", "E4:F7");
+        for (relocation, reader, old, new) in [
+            (&same, own, "SUM($B$2:C5)+B1", "SUM($E$4:F7)+B1"),
+            (&same, own, "E4+E4:F9", "#REF!+E4:F9"),
+            (&same, other, "'My data'!B2+B2", "'My data'!E4+B2"),
+            (&same, own, "B:B+2:2+\"B2\"", "B:B+2:2+\"B2\""),
+            (
+                &same,
+                own,
+                "[1]Data!B2+'My data:Out'!B2",
+                "[1]Data!B2+'My data:Out'!B2",
+            ),
+            (&away, own, "B2+A1+Rate", "Out!E4+A1+Rate"),
+            (&away, other, "'My data'!B2+E4", "Out!E4+#REF!"),
+            (
+                &away,
+                moves,
+                "B2+A1+Rate+Out!A1",
+                "E4+'My data'!A1+'My data'!Rate+Out!A1",
+            ),
+        ] {
+            assert_eq!(relocation.follow(old, reader), new, "{old}");
+        }
+        // A rule for ten rows reads more than the cell in its text.
+        let rule = Reader {
+            spread: (9, 0),
+            ..own
+        };
+        assert_eq!(same.follow("B2+$B$2", rule), "B2+$E$4");
+        assert!(has_relative("A$1") && !has_relative("$A$1:$B$2+$C:$C"));
     }
 }

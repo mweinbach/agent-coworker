@@ -647,7 +647,7 @@ impl Editor<'_> {
     }
 
     /// The name of the attribute that links a sheet to other parts.
-    fn link_attribute(&mut self, sheet: usize) -> Result<String, String> {
+    pub fn link_attribute(&mut self, sheet: usize) -> Result<String, String> {
         let root = &mut self.xml_mut(sheet)?.doc.root;
         let known = root
             .attrs()
@@ -1687,7 +1687,7 @@ fn required_color(text: &str) -> Result<String, String> {
 }
 
 /// What is left of an area after another one is cut out.
-fn subtract(area: Area, cut: Area) -> Vec<Area> {
+pub fn subtract(area: Area, cut: Area) -> Vec<Area> {
     let Some(cut) = area.intersect(cut) else {
         return vec![area];
     };

@@ -28,6 +28,14 @@ Each of these goes into the `operations` list of `sheet_edit` or `sheet_create`.
 
 Fills the target and adjusts formulas. "what" as in clear.
 
+`move`
+
+```json
+{"op":"move","from":"Budget!C2:C20","to":"Budget!E2"}
+```
+
+Cuts and pastes, also to another sheet. Formulas, names, charts, and rules that use the cells follow them, and what was in the new place is replaced.
+
 `replace`
 
 ```json

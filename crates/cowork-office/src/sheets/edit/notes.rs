@@ -284,10 +284,10 @@ impl Editor<'_> {
         let known: HashSet<Option<String>> = new
             .root
             .all("shapetype")
-            .map(|outline| outline.attr("id").map(Into::into))
+            .map(|outline| outline.attr("id"))
             .collect();
         for outline in doc.root.all("shapetype") {
-            if !known.contains(&outline.attr("id").map(Into::into)) {
+            if !known.contains(&outline.attr("id")) {
                 let mut outline = outline.clone();
                 fit.apply(&mut outline);
                 new.root.push(outline);

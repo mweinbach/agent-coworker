@@ -526,8 +526,10 @@ pub(super) fn notice(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Option<El> {
 }
 
 /// The state of the file and the sum of the chosen cells.
-fn status(v: &SheetView) -> &'static str {
-    if v.is_refused {
+pub(super) fn status(v: &SheetView) -> &'static str {
+    if v.is_loading && !v.is_refused {
+        "Loading…"
+    } else if v.is_refused {
         "Not saved"
     } else if v.saves() {
         "Saving…"

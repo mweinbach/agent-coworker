@@ -43,8 +43,11 @@ pub(crate) use sample::{pose_sample, sample_book};
 const PATCH: &str = "cowork/workspace/spreadsheet/patch";
 /// The field that has the keyboard while the grid is used.
 const INPUT: &str = "spreadsheet-value";
-/// Files up to this size are changed while the person waits, which takes less than a frame or two.
-const MAX_IMMEDIATE_BYTES: usize = 256 * 1024;
+/// Files up to this size are changed while the person waits. At both limits a change takes 7 to 18 ms
+/// in a release build: about 3 µs for each cell of a workbook and 4 µs in a text file, whose long
+/// texts take another 0.3 ms for each KB.
+const MAX_IMMEDIATE_CELLS: usize = 4000;
+const MAX_IMMEDIATE_BYTES: usize = 64 * 1024;
 const MAX_UNDO_STEPS: usize = 100;
 const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONTEXT_CHARS: usize = 6000;
@@ -170,21 +173,50 @@ enum What {
     Redo,
 }
 
+/// What was in use when a change was asked for. A slow change must not take it away.
+#[derive(Clone, Debug, PartialEq)]
+struct Spot {
+    sheet: String,
+    anchor: Cell,
+    head: Cell,
+    cursor: Cell,
+    mode: Mode,
+}
+
+/// A value that was typed, and where.
+struct Typed {
+    spot: Spot,
+    input: TextEdit,
+}
+
 struct Change {
     what: What,
     /// The sheet to show afterwards, when it is not the current one.
     show: Option<String>,
     /// What to choose afterwards.
     choose: Option<(Cell, Cell)>,
+    /// Where the person was, who may have gone on since then.
+    from: Option<Spot>,
+    /// The typed value that this change puts into the sheet.
+    typed: Option<Typed>,
+    /// Whether the cells that were copied stay the same.
+    keeps_copy: bool,
 }
 
 impl Change {
-    fn edit(ops: Vec<Value>) -> Self {
+    fn of(what: What) -> Self {
         Self {
-            what: What::Edit(ops),
+            what,
             show: None,
             choose: None,
+            from: None,
+            typed: None,
+            keeps_copy: false,
         }
+    }
+
+    fn edit(ops: Vec<Value>) -> Self {
+        Self::of(What::Edit(ops))
     }
 
     fn choosing(self, area: Area) -> Self {
@@ -259,6 +291,8 @@ pub(crate) struct SheetView {
     redo: Vec<Step>,
     job: Option<Job>,
     waiting: VecDeque<Change>,
+    /// Typed values that could not be used, to be put back into their cells.
+    unused: VecDeque<(Typed, String)>,
 
     /// The workbook that was opened, to tell a new one from the same one.
     source: Arc<Workbook>,
@@ -273,6 +307,10 @@ pub(crate) struct SheetView {
     error: Option<String>,
     /// Whether changes are kept here because the server refused them.
     is_refused: bool,
+    /// The file as someone else changed it, which is read once nothing here is unsaved.
+    missed: Option<Value>,
+    /// Whether what is shown was given up, so that nothing can change until the file is read.
+    is_loading: bool,
     /// What to do when everything is saved, such as closing the preview.
     next: Option<Action>,
     /// Counts changes to what is shown.
@@ -365,6 +403,7 @@ impl SheetView {
             redo: Vec::new(),
             job: None,
             waiting: VecDeque::new(),
+            unused: VecDeque::new(),
             source: data.book.clone(),
             version: data.file_version.clone(),
             own_versions: VecDeque::new(),
@@ -373,6 +412,8 @@ impl SheetView {
             pending: None,
             error: None,
             is_refused: false,
+            missed: None,
+            is_loading: false,
             next: None,
             revision: 0,
         };
@@ -467,22 +508,75 @@ impl SheetView {
         self.choose(place.anchor, place.head);
     }
 
-    fn accept(&mut self, changed: Changed) {
+    fn spot(&self) -> Spot {
+        Spot {
+            sheet: self.sheet().name.clone(),
+            anchor: self.anchor,
+            head: self.head,
+            cursor: self.cursor,
+            mode: self.mode,
+        }
+    }
+
+    /// Shows the changed file. Someone who has gone on since then stays where they are.
+    fn accept(&mut self, changed: Changed, has_moved: bool) {
         let before = self.sheet().name.clone();
         self.keep_place(before.clone());
+        let same = changed.book.sheet_index(&before);
+        let is_gone = same.is_none() && changed.book.sheets.len() < self.book.sheets.len();
+        let stays = has_moved && !is_gone;
+        let index = self.index();
         self.bytes = changed.bytes;
         self.book = changed.book;
         self.canvas = changed.canvas;
+        if stays && self.index() != same.unwrap_or(index) {
+            self.canvas = canvas_of(&self.book, &self.bytes, same.unwrap_or(index));
+        }
         self.tiles.mark_old();
         self.raw = self.raw.take().map(|_| raw::Lines::of(&self.bytes));
-        if self.sheet().name != before {
+        if !stays && self.sheet().name != before {
             self.tiles.clear();
             self.go_to_place();
         }
     }
 
+    /// Puts a typed value that could not be used back into its cell, with the reason.
+    fn put_back(&mut self, typed: Typed, message: String) {
+        let Typed { spot, input } = typed;
+        if self.sheet().name != spot.sheet
+            && let Some(index) = self.book.sheet_index(&spot.sheet)
+        {
+            self.show_sheet(index);
+        }
+        self.choose(spot.anchor, spot.head);
+        self.cursor = spot.cursor;
+        let is_focused = self.input.focused;
+        self.input = input;
+        self.input.focused = is_focused;
+        self.mode = spot.mode;
+        self.reveal(spot.cursor);
+        self.error = Some(message);
+        self.revision += 1;
+    }
+
+    /// Whether a change is quick enough to wait for.
+    fn is_small(&self) -> bool {
+        let rows = self.book.sheets.iter().flat_map(|s| s.rows.values());
+        let mut cells = 0;
+        self.bytes.len() <= MAX_IMMEDIATE_BYTES
+            && rows.map(|r| r.cells.len()).all(|n| {
+                cells += n;
+                cells <= MAX_IMMEDIATE_CELLS
+            })
+    }
+
+    /// Whether changes are still being made, or could not be made yet.
+    fn is_changing(&self) -> bool {
+        self.job.is_some() || !self.waiting.is_empty() || !self.unused.is_empty()
+    }
+
     fn saves(&self) -> bool {
-        self.job.is_some() || self.pending.is_some() || !self.unsent.is_empty()
+        self.is_changing() || self.pending.is_some() || !self.unsent.is_empty()
     }
 
     fn has_edits(&self) -> bool {
@@ -537,7 +631,7 @@ fn view_mut(s: &mut AppState) -> Option<&mut SheetView> {
 }
 
 /// Makes a change, after any that are still being made. False when it cannot be made.
-fn change(s: &mut AppState, change: Change) -> bool {
+fn change(s: &mut AppState, mut change: Change) -> bool {
     let waker = s
         .services
         .poll_waker
@@ -545,8 +639,14 @@ fn change(s: &mut AppState, change: Change) -> bool {
         .or_else(|| s.services.waker.clone());
     let Some(v) = view_mut(s) else { return false };
     if !v.can_edit {
-        v.error = Some("This file can only be read here.".into());
+        if !v.is_loading {
+            v.error = Some("This file can only be read here.".into());
+        }
         return false;
+    }
+    change.from.get_or_insert_with(|| v.spot());
+    if !change.keeps_copy {
+        v.copied = None;
     }
     if v.job.is_some() {
         v.waiting.push_back(change);
@@ -574,7 +674,7 @@ fn change(s: &mut AppState, change: Change) -> bool {
             Box::new(move || open(bytes, &name, shown, &show))
         }
     };
-    if v.bytes.len() <= MAX_IMMEDIATE_BYTES || waker.is_none() {
+    if v.is_small() || waker.is_none() {
         let outcome = work();
         return finish(s, change, outcome);
     }
@@ -596,10 +696,21 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
     let changed = match outcome {
         Ok(changed) => changed,
         Err(message) => {
-            v.error = Some(message);
+            // Nothing may close or replace the file because of a change that was not made.
+            v.next = None;
+            match change.typed {
+                Some(typed) if v.is_ready() => v.put_back(typed, message),
+                Some(typed) => v.unused.push_back((typed, message)),
+                None => v.error = Some(message),
+            }
             return false;
         }
     };
+    let now = v.spot();
+    let has_moved = change.from.as_ref().is_some_and(|from| *from != now);
+    if !change.keeps_copy {
+        v.copied = None;
+    }
     let before = v.step();
     let mut choose = change.choose;
     match change.what {
@@ -624,13 +735,20 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
             v.unsent = vec![json!({"type": "restore", "content": BASE64.encode(&changed.bytes)})];
         }
     }
-    v.accept(changed);
-    if !v.is_refused {
+    v.accept(changed, has_moved);
+    if !v.is_refused && (!has_moved || v.is_ready()) {
         v.error = None;
     }
-    if let Some((anchor, head)) = choose {
+    if let Some((anchor, head)) = choose.filter(|_| !has_moved) {
         v.choose(anchor, head);
         v.reveal(head);
+        // The changes that wait were asked for at the same place, so they go on from here.
+        let there = v.spot();
+        for waiting in &mut v.waiting {
+            if waiting.from.as_ref() == Some(&now) {
+                waiting.from = Some(there.clone());
+            }
+        }
     } else if v.is_ready() {
         v.show_value();
     }
@@ -680,6 +798,10 @@ fn send(s: &mut AppState) {
 
 /// Tries again to save what the server refused.
 fn retry(s: &mut AppState) {
+    if view(s).is_some_and(|v| v.is_loading) {
+        reload(s);
+        return;
+    }
     if let Some(v) = view_mut(s) {
         v.is_refused = false;
         v.error = None;
@@ -694,16 +816,22 @@ fn reload(s: &mut AppState) {
     };
     v.unsent.clear();
     v.waiting.clear();
+    v.unused.clear();
+    v.job = None;
+    v.next = None;
     v.is_refused = false;
     v.error = None;
-    v.version = None;
-    v.own_versions.clear();
+    v.missed = None;
+    v.is_loading = true;
+    v.can_edit = false;
+    v.copied = None;
     v.show_value();
     let (workspace_id, path) = (v.workspace.clone(), v.path.clone());
     s.dispatch(Action::Native(NativeAction::LoadFilePreview {
         workspace_id,
         path,
     }));
+    s.sync_sheet();
 }
 
 /// Finishes the value that is being typed. False when it cannot be used, which keeps it there.
@@ -719,19 +847,24 @@ fn commit(s: &mut AppState) -> bool {
     }
     let (row, col) = v.cursor;
     let op = v.set(Area::cell(row, col), vec![vec![text]]);
-    commit_with(s, op)
+    commit_with(s, vec![op])
 }
 
-fn commit_with(s: &mut AppState, op: Value) -> bool {
+/// Makes the change that a typed value stands for. The value comes back when that fails.
+fn commit_with(s: &mut AppState, ops: Vec<Value>) -> bool {
     let Some(v) = view_mut(s) else { return true };
-    let (mode, input) = (v.mode, v.input.clone());
+    let typed = Typed {
+        spot: v.spot(),
+        input: v.input.clone(),
+    };
     v.mode = Mode::Ready;
-    let is_made = change(s, Change::edit(vec![op]));
-    if let Some(v) = view_mut(s).filter(|_| !is_made) {
-        v.mode = mode;
-        v.input = input;
-    }
-    is_made
+    change(
+        s,
+        Change {
+            typed: Some(typed),
+            ..Change::edit(ops)
+        },
+    )
 }
 
 impl SheetView {
@@ -773,28 +906,15 @@ fn format(s: &mut AppState, look: Value) {
 }
 
 fn undo(s: &mut AppState) {
-    if view(s).is_some_and(|v| !v.undo.is_empty()) {
-        change(
-            s,
-            Change {
-                what: What::Undo,
-                show: None,
-                choose: None,
-            },
-        );
+    // A change that is still being made becomes a step of its own.
+    if view(s).is_some_and(|v| !v.undo.is_empty() || v.is_changing()) {
+        change(s, Change::of(What::Undo));
     }
 }
 
 fn redo(s: &mut AppState) {
-    if view(s).is_some_and(|v| !v.redo.is_empty()) {
-        change(
-            s,
-            Change {
-                what: What::Redo,
-                show: None,
-                choose: None,
-            },
-        );
+    if view(s).is_some_and(|v| !v.redo.is_empty() || v.is_changing()) {
+        change(s, Change::of(What::Redo));
     }
 }
 
@@ -805,7 +925,8 @@ fn copy(s: &mut AppState, is_cut: bool, tx: &mut Tx) {
         Ok(text) => {
             tx.copy(text.clone());
             v.error = None;
-            v.copied = Some(Copied {
+            // A change on its way can still move these cells, and then only the text is right.
+            v.copied = (!v.is_changing()).then(|| Copied {
                 text,
                 sheet: v.sheet().name.clone(),
                 area,
@@ -858,10 +979,17 @@ fn paste(s: &mut AppState, text: &str) {
         let op = json!({"op": "copy", "from": source, "to": v.named(to), "what": what});
         (to, vec![op])
     };
-    if !copied.is_cut {
+    // What was copied can be pasted again, unless this paste changes it.
+    let keeps_copy =
+        !copied.is_cut && (copied.sheet != v.sheet().name || copied.area.intersect(to).is_none());
+    let paste = Change {
+        keeps_copy,
+        ..Change::edit(ops).choosing(to)
+    };
+    let is_made = change(s, paste);
+    if let Some(v) = view_mut(s).filter(|_| keeps_copy || !is_made) {
         v.copied = Some(copied);
     }
-    change(s, Change::edit(ops).choosing(to));
 }
 
 /// Where a block goes: over all chosen cells when it fits into them evenly, or else once.
@@ -1033,6 +1161,44 @@ fn ask(s: &mut AppState, tx: &mut Tx) {
     tx.focus("composer-input", false);
 }
 
+/// Does what had to wait for changes to be made or saved.
+fn settle_up(s: &mut AppState) -> bool {
+    let Some(v) = s.preview_ui.sheet.as_deref_mut() else {
+        return false;
+    };
+    if v.is_ready()
+        && let Some((typed, message)) = v.unused.pop_front()
+    {
+        v.next = None;
+        v.put_back(typed, message);
+        return true;
+    }
+    let is_known = |n: &Value| v.own_versions.contains(n) || v.version.as_ref() == Some(n);
+    if v.missed.as_ref().is_some_and(is_known) {
+        v.missed = None;
+    }
+    if v.has_edits() {
+        let is_new = v.missed.is_some() && !v.saves() && v.error.is_none();
+        if is_new {
+            v.error = Some(
+                "Someone else changed this file. Press Escape to give up this value and see it."
+                    .into(),
+            );
+            v.revision += 1;
+        }
+        return is_new;
+    }
+    if let Some(action) = v.next.take() {
+        s.dispatch(action);
+        return true;
+    }
+    if v.missed.take().is_some() {
+        let (workspace, path) = (v.workspace.clone(), v.path.clone());
+        s.refresh_editor_preview(&workspace, &path);
+    }
+    false
+}
+
 /// Takes the result of a change that was made in the background, and draws what is missing.
 pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
     let is_scene = s.scene_mode;
@@ -1053,11 +1219,15 @@ pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
         {
             is_changed = true;
             finish(s, job.change, outcome);
-            if let Some(next) = view_mut(s).and_then(|v| v.waiting.pop_front()) {
+            while let Some(next) = view_mut(s)
+                .filter(|v| v.job.is_none())
+                .and_then(|v| v.waiting.pop_front())
+            {
                 change(s, next);
             }
         }
     }
+    is_changed |= settle_up(s);
     let Some(v) = s.preview_ui.sheet.as_deref_mut() else {
         return is_changed;
     };
@@ -1084,14 +1254,14 @@ impl AppState {
             return false;
         }
         let Some(v) = view_mut(self) else { return true };
-        if v.is_refused {
+        if v.is_refused && !v.unsent.is_empty() {
             v.error = Some(
                 "Your last changes are not saved. Try again, or load the file to give them up."
                     .into(),
             );
         }
         // A request on its way finishes without the editor.
-        v.job.is_none() && v.unsent.is_empty()
+        !v.is_changing() && v.unsent.is_empty()
     }
 
     /// Goes on with an action once the open sheet is saved.
@@ -1104,6 +1274,15 @@ impl AppState {
     /// Whether a notice about a changed file is about a change that this editor made.
     pub(crate) fn is_own_sheet_version(&self, version: Option<&Value>) -> bool {
         view(self).is_some_and(|v| version.is_some_and(|n| v.own_versions.contains(n)))
+    }
+
+    /// Keeps a notice about a changed file for later while something here is not saved.
+    pub(crate) fn put_off_sheet_change(&mut self, version: Option<&Value>) -> bool {
+        let Some(v) = view_mut(self).filter(|v| v.has_edits()) else {
+            return false;
+        };
+        v.missed = Some(version.cloned().unwrap_or_default());
+        true
     }
 
     /// Opens, updates, or closes the editor to match the file preview.
@@ -1126,16 +1305,23 @@ impl AppState {
             return;
         };
         if Arc::ptr_eq(&v.source, &data.book) {
+            if v.is_loading && self.active_file_preview_request_id.is_none() {
+                // The load ended without the file, so what is shown stays out of date.
+                v.error = Some("This file could not be loaded.".into());
+                v.is_refused = true;
+                v.revision += 1;
+            }
             return;
         }
         v.source = data.book.clone();
-        if (data.file_version.as_ref()).is_some_and(|n| v.own_versions.contains(n)) {
+        let version = data.file_version.as_ref();
+        if !v.is_loading && version.is_some_and(|n| v.own_versions.contains(n)) {
             return;
         }
         v.revision += 1;
         if v.has_edits() {
-            v.error = Some("Someone else changed this file. Your changes are not saved.".into());
-            v.is_refused = true;
+            // This can be the change that is being saved, so the answer decides what it means.
+            v.missed = Some(version.cloned().unwrap_or_default());
             return;
         }
         // Someone else changed the file. Stay at the same place in it.
@@ -1213,12 +1399,7 @@ impl AppState {
             v.version = Some(version);
         }
         send(self);
-        if let Some(action) = view_mut(self)
-            .filter(|v| !v.has_edits())
-            .and_then(|v| v.next.take())
-        {
-            self.dispatch(action);
-        }
+        settle_up(self);
         true
     }
 }

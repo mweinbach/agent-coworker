@@ -7,7 +7,7 @@ use serde_json::json;
 use super::select::{Cell, Way, cycle, jump, step};
 use super::{
     Mode, SheetView, clear_contents, commit, commit_with, copy, fill_selection, format, paste,
-    redo, undo, view, view_mut,
+    redo, settle_up, undo, view, view_mut,
 };
 use crate::state::AppState;
 
@@ -82,6 +82,7 @@ pub(super) fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         handle_plain(s, ev)
     };
     if is_used {
+        settle_up(s);
         tx.settle();
     }
     is_used
@@ -216,7 +217,7 @@ fn fill_with_typed(s: &mut AppState) -> bool {
     {
         op.insert("value".into(), values[0][0].clone());
     }
-    commit_with(s, op);
+    commit_with(s, vec![op]);
     true
 }
 
@@ -235,7 +236,10 @@ pub(super) fn handle_paste(s: &mut AppState, content: &ClipboardContent, tx: &mu
 /// Follows what the field did with a key or other input.
 pub(super) fn typed(s: &mut AppState) {
     if let Some(v) = view_mut(s) {
-        if v.is_ready() {
+        // The field also reports a paste that went into the cells and not into the field.
+        let is_same =
+            v.input.range() == (0, v.input.text.len()) && v.input.text == v.content(v.cursor);
+        if v.is_ready() && !is_same {
             v.mode = Mode::Enter;
         }
         let end = v.input.range().1;

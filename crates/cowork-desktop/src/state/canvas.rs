@@ -186,7 +186,7 @@ impl AppState {
         refresh_editor_preview_impl(self, workspace_id, path)
     }
 
-    pub(super) fn apply_workspace_file_changed(&mut self, workspace_id: &str, params: &Value) {
+    pub(crate) fn apply_workspace_file_changed(&mut self, workspace_id: &str, params: &Value) {
         apply_workspace_file_changed_impl(self, workspace_id, params)
     }
 
@@ -1348,15 +1348,15 @@ fn apply_workspace_file_changed_impl(state: &mut AppState, workspace_id: &str, p
     if let Some(preview) = state.active_file_preview.as_ref()
         && preview.workspace_id == workspace_id
         && state.workspace_paths_match(workspace_id, changed_path, &preview.path)
-        && !state.sheet_has_edits()
         && !state.is_own_sheet_version(params.get("version"))
     {
+        let path = preview.path.clone();
+        let is_pdf = matches!(preview.image, Some(PreviewImage::Pdf(_)));
         // Office drafts keep the revision they opened. A subsequent save
         // checks it on the server, even if this notification arrived late.
         if let Some(editor) = state.preview_ui.office.as_deref_mut() {
             editor.preview_changed();
-        } else if matches!(preview.image, Some(PreviewImage::Pdf(_))) {
-            let path = preview.path.clone();
+        } else if is_pdf {
             let incoming_version = params.get("version").and_then(|v| {
                 serde_json::from_value::<cowork_protocol::file_change::FileChangeVersion>(v.clone())
                     .ok()
@@ -1368,8 +1368,8 @@ fn apply_workspace_file_changed_impl(state: &mut AppState, workspace_id: &str, p
             ) {
                 state.refresh_editor_preview(workspace_id, &path);
             }
-        } else {
-            state.refresh_editor_preview(workspace_id, &preview.path.clone());
+        } else if !state.put_off_sheet_change(params.get("version")) {
+            state.refresh_editor_preview(workspace_id, &path);
         }
     }
 

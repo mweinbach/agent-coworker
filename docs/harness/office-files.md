@@ -69,7 +69,19 @@ Cowork runs VBA macros with its own interpreter, so Excel is not needed. A macro
 - The macro works on a copy. When it finishes, all its changes are saved as one change that a single undo takes back. When it fails or is stopped, nothing changes, and a message names the module, the line, and the reason.
 - A macro can use its own workbook only. Files, other workbooks, programs, the network, the registry, the environment, `Declare` calls, and every `CreateObject` class except `Scripting.Dictionary` are refused with an error that says so. Time, steps, memory, call depth, and output are limited.
 - The VBA language and the usual objects of Excel work: ranges, formats, sorting, filters, find and replace, names, tables, sheets, and charts. Forms, pivot tables, shapes, comments, and events do not. The error names what is missing.
-- Macros in `.xls`, `.xlsb`, and `.xla` files can be read but not run. The code of a macro cannot be edited here, and it stays in the file unchanged.
+- Macros in `.xls`, `.xlsb`, and `.xla` files can be read but not run or changed.
+
+### Edit macro code
+
+Choose **Macros** and **Edit code** to see the modules of an `.xlsm` or `.xltm` file: those of the workbook and its sheets, modules, classes, and forms. You can change their code, and add, rename, and delete modules and classes. Find is **Cmd+F** or **Ctrl+F**.
+
+- A mistake in the code is shown with its line. You can save anyway, as in Excel.
+- **Save** puts all changed code into the workbook as one change. Undo in the workbook takes it back. If something else changed the file, the code is not saved and stays on screen.
+- **Run** saves the code first and then asks as described in [Run a macro](#run-a-macro). It takes the macro that the cursor is in.
+- An `.xlsx` file cannot hold macros. For its first macro, right-click a sheet tab and choose **Add a macro**. Cowork saves a copy with the same name as an `.xlsm` next to it and opens that. The `.xlsx` stays as it is.
+- Protected code is closed until you enter its password. Cowork compares the password with what the file stores, and does not guess or remove it. Changed code stays protected. The macros can be listed and run without the password, as in Excel. Projects that are closed without a password, or whose protection is damaged, stay closed.
+- A digital signature is only valid for the code that was signed. Cowork says so before the first change, and removes the signature when the code changes. Sign the macros again in Excel if you need that.
+- Cowork writes the source text and leaves out the compiled copy that Office keeps next to it. Office makes that again when it opens the file. References, forms, and settings of the project stay as they are. The design of a form cannot be changed here.
 
 ### Troubleshoot slide rendering
 
@@ -84,7 +96,7 @@ Each Office format has four tools. `<format>_read` returns structure and text, `
 | Files | Tools | Skill |
 | ----- | ----- | ----- |
 | Word | `doc_read`, `doc_edit`, `doc_create`, `doc_render` | `documents` |
-| Excel and CSV | `sheet_read`, `sheet_edit`, `sheet_create`, `sheet_render`, `sheet_macros`, `sheet_run_macro` | [`spreadsheets`](../../skills/spreadsheets/SKILL.md) |
+| Excel and CSV | `sheet_read`, `sheet_edit`, `sheet_create`, `sheet_render`, `sheet_macros`, `sheet_edit_macros`, `sheet_run_macro` | [`spreadsheets`](../../skills/spreadsheets/SKILL.md) |
 | PowerPoint | `slides_read`, `slides_edit`, `slides_create`, `slides_render` | `presentations` |
 | PDF | `pdf_text`, `pdf_render`, `pdf_find`, `pdf_pages`, `pdf_annotations`, `pdf_forms`, `pdf_content`, `pdf_redact`, `pdf_document`, `pdf_export` | [`pdfs`](../../skills/pdfs/SKILL.md) |
 | Word, Excel, CSV, and PowerPoint to PDF | `office_to_pdf` | [`pdfs`](../../skills/pdfs/SKILL.md) |
@@ -92,7 +104,7 @@ Each Office format has four tools. `<format>_read` returns structure and text, `
 - An edit writes to a new `output`, or to the file itself with `in_place: true`. What an edit does not understand stays in the file as it was. An operation that is not supported fails with a reason and changes nothing.
 - The `doc_*` tools also open `.doc`, `.rtf`, and `.odt` files. `doc_edit` saves those as a new `.docx`, or as a `.docm` to keep the macros of a `.doc`. For old presentations, `slides_edit` does the same with `.pptx` and `.pptm`.
 - One render call returns at most 8 pictures. The answer names anything that the drawing leaves out.
-- `sheet_macros` lists macros and reads their code. `sheet_run_macro` runs one with the limits described in [Run a macro](#run-a-macro). Each run needs the same approval as a risky command, and the question names the macro, the file, and where the result goes. The result is saved only when the file is still the one that was approved.
+- `sheet_macros` lists macros and reads their code. `sheet_edit_macros` changes the code as described in [Edit macro code](#edit-macro-code), and its question shows the new code. `sheet_edit` refuses such changes. `sheet_run_macro` runs one with the limits described in [Run a macro](#run-a-macro). Each run and each change of code needs the same approval as a risky command, and the question names the macro, the file, and where the result goes. The result is saved only when the file is still the one that was approved.
 - `office_to_pdf` keeps text selectable and embeds the fonts. It never replaces an existing file.
 - The general tools know these formats too. `read` returns the text of an Office or PDF file, `grep` searches in it, and `webFetch` names the right tools for one that it downloads. `write` and `edit` refuse these formats and name the right tool.
 - `slides_read` lists the animations, transition, video, and sound of a slide. `slides_edit` can add and change all of them. `slides_render` draws slides without motion.

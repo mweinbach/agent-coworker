@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use cowork_office::render::PageSelection;
 use cowork_office::sheets::convert::{Saved, edit_file};
 use cowork_office::sheets::edit::{
-    EditOp, EditReport, USAGE, parse_ops, split_range, unknown_sheet,
+    CHANGE_MACROS, EditOp, EditReport, USAGE, parse_ops, split_range, unknown_sheet,
 };
 use cowork_office::sheets::model::{Area, Workbook};
 use cowork_office::sheets::text::{Show, grid};
@@ -495,7 +495,16 @@ fn operations_schema() -> Value {
 
 fn operations(args: &Map<String, Value>) -> ToolResult<Vec<EditOp>> {
     match args.get("operations") {
-        Some(list) => parse_ops(list).map_err(ToolError::InvalidArguments),
+        Some(list) => {
+            let ops = parse_ops(list).map_err(ToolError::InvalidArguments)?;
+            // Code needs the approval that its own tool asks for.
+            if ops.iter().any(|op| op.name() == CHANGE_MACROS) {
+                return Err(ToolError::InvalidArguments(
+                    "Use sheet_edit_macros to change macros.".into(),
+                ));
+            }
+            Ok(ops)
+        }
         None => Ok(Vec::new()),
     }
 }

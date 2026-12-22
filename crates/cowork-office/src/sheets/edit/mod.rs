@@ -9,6 +9,7 @@ mod chart_look;
 mod clip;
 mod drawings;
 pub mod live;
+mod macros;
 mod notes;
 mod objects;
 mod ops;
@@ -30,8 +31,9 @@ use super::styles::StyleSheet;
 use super::xlsx::{KnownParts, XlsxFile};
 use super::xml::{Document, Element};
 pub use clip::{DrawingClip, Which, link_address};
+pub use macros::{allow_macros, gets_macros, has_signed_macros};
 use objects::TableFile;
-pub use ops::{EditOp, USAGE, parse_ops};
+pub use ops::{CHANGE_MACROS, EditOp, USAGE, parse_ops};
 pub use pivots::is_in_the_way;
 
 /// Operations in one call.

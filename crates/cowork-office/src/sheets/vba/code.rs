@@ -7,6 +7,8 @@
 mod attributes;
 mod create;
 
+use serde::Deserialize;
+
 pub use self::attributes::is_hidden;
 pub use self::create::{Owner, new_project};
 
@@ -26,17 +28,26 @@ const MAX_NAME: usize = 31;
 const NOT_COMPILED: [u8; 7] = [0xCC, 0x61, 0xFF, 0xFF, 0, 0, 0];
 
 /// One change to the code of a project.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CodeChange {
     /// Gives a module new text, without the lines that the VBA editor hides.
     Set {
         module: String,
         code: String,
     },
+    /// Changes a piece of text that is in a module once.
+    Replace {
+        module: String,
+        find: String,
+        replace: String,
+    },
     /// Adds a plain module or a class.
     Add {
         name: String,
+        #[serde(default)]
         kind: ModuleKind,
+        #[serde(default)]
         code: String,
     },
     Rename {
@@ -46,6 +57,20 @@ pub enum CodeChange {
     Remove {
         module: String,
     },
+}
+
+impl CodeChange {
+    /// What it did, for the report.
+    pub fn done(&self) -> String {
+        match self {
+            Self::Set { module, .. } | Self::Replace { module, .. } => {
+                format!("Changed the code of {module}.")
+            }
+            Self::Add { name, .. } => format!("Added the module {name}."),
+            Self::Rename { module, name } => format!("Renamed the module {module} to {name}."),
+            Self::Remove { module } => format!("Deleted the module {module}."),
+        }
+    }
 }
 
 /// Changes the code of a `vbaProject.bin`. None when nothing is different afterwards. A project
@@ -142,6 +167,11 @@ impl Coder {
     fn apply(&mut self, change: &CodeChange) -> Result<(), String> {
         match change {
             CodeChange::Set { module, code } => self.set(module, code),
+            CodeChange::Replace {
+                module,
+                find,
+                replace,
+            } => self.replace(module, find, replace),
             CodeChange::Add { name, kind, code } => self.add(name, *kind, code),
             CodeChange::Rename { module, name } => self.rename(module, name),
             CodeChange::Remove { module } => self.remove(module),
@@ -190,6 +220,23 @@ impl Coder {
             return Ok(());
         }
         self.store(&stream(&entry), &merge(&old, code))
+    }
+
+    fn replace(&mut self, module: &str, find: &str, with: &str) -> Result<(), String> {
+        let (_, entry) = self.find(module)?;
+        let code = shown(&self.parts.source(&entry, &mut self.left)?);
+        let find = find.replace("\r\n", "\n");
+        let count = match find.is_empty() {
+            true => 0,
+            false => code.matches(&find).count(),
+        };
+        if count != 1 {
+            return Err(format!(
+                "The text to replace is in “{}” {count} times. It has to be there exactly once.",
+                entry.name
+            ));
+        }
+        self.set(module, &code.replacen(&find, with, 1))
     }
 
     fn add(&mut self, name: &str, kind: ModuleKind, code: &str) -> Result<(), String> {

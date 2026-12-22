@@ -5,6 +5,8 @@
 
 use std::borrow::Cow;
 
+use serde::Deserialize;
+
 use super::code::is_hidden;
 use crate::sheets::binary::is_compound_file;
 use crate::sheets::package::Package;
@@ -17,8 +19,10 @@ use crate::vba::{DAMAGED, Storage};
 /// Text of all modules together, unpacked.
 pub(super) const MAX_SOURCE_BYTES: usize = 16 << 20;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ModuleKind {
+    #[default]
     Standard,
     Class,
     /// The code of the workbook or of one sheet.

@@ -1029,3 +1029,30 @@ fn a_file_may_allow_macros_and_have_none() {
     let error = deck.set_file_kind("Deck.pptx").unwrap_err();
     assert!(error.contains("has macros"), "{error}");
 }
+
+#[test]
+fn footers_are_not_titles() {
+    let shape = |kind: &str, text: &str| {
+        let ph = if kind.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<p:ph type="{kind}"/>"#)
+        };
+        format!(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="x"/><p:cNvSpPr/><p:nvPr>{ph}</p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"#
+        )
+    };
+    let slide = |shapes: &str| {
+        let xml = format!(
+            r#"<p:sld xmlns:p="p" xmlns:a="a"><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:sld>"#
+        );
+        crate::slides::xml::XmlDoc::parse(&xml).unwrap()
+    };
+    let footers = shape("sldNum", "‹#›") + &shape("ftr", "Acme");
+    let doc = slide(&(footers.clone() + &shape("", "Costs")));
+    assert_eq!(deck::slide_title(&doc).as_deref(), Some("Costs"));
+    assert_eq!(deck::slide_text(&doc), ["Acme", "Costs"]);
+    assert_eq!(deck::slide_title(&slide(&footers)), None);
+    let titled = slide(&(shape("", "Costs") + &shape("title", "Plan")));
+    assert_eq!(deck::slide_title(&titled).as_deref(), Some("Plan"));
+}

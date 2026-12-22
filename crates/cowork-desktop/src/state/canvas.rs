@@ -339,7 +339,10 @@ fn open_presentation_preview_impl(
         state.close_canvas_document();
     }
     state.shell_ui.right_overlay_open = false;
-    state.context_sidebar.set_open(false);
+    // This makes room for the chat, which a maximized preview covers.
+    if !state.shell_ui.preview_maximized {
+        state.context_sidebar.set_open(false);
+    }
     state.sync_watched_explorer_scope();
     let title = resolved_path
         .rsplit(['/', '\\'])

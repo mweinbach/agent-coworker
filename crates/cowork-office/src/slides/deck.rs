@@ -415,15 +415,22 @@ pub fn body_text(body: &Element) -> String {
     lines.join("\n")
 }
 
-/// The text of every shape that has any, in drawing order.
+/// The text of every shape that has any, in drawing order. The stored text of a slide number is
+/// not what the slide shows.
 pub fn slide_text(doc: &XmlDoc) -> Vec<String> {
-    fn collect(tree: &Element, depth: usize, out: &mut Vec<String>) {
+    text_without(doc, &["sldNum"])
+}
+
+/// The text of the shapes that are not one of the `skipped` placeholders.
+fn text_without(doc: &XmlDoc, skipped: &[&str]) -> Vec<String> {
+    fn collect(tree: &Element, skipped: &[&str], depth: usize, out: &mut Vec<String>) {
         if depth > 32 {
             return;
         }
         for e in tree.elements() {
             match e.local() {
-                "grpSp" => collect(e, depth + 1, out),
+                "grpSp" => collect(e, skipped, depth + 1, out),
+                "sp" if Placeholder::of(e).is_some_and(|p| skipped.contains(&p.kind.as_str())) => {}
                 "sp" | "cxnSp" => out.extend(e.child("txBody").map(body_text)),
                 "graphicFrame" => {
                     let table = e.path(&["graphic", "graphicData", "tbl"]);
@@ -442,17 +449,20 @@ pub fn slide_text(doc: &XmlDoc) -> Vec<String> {
     }
     let mut out = Vec::new();
     if let Some(tree) = shape_tree(doc) {
-        collect(tree, 0, &mut out);
+        collect(tree, skipped, 0, &mut out);
     }
     out.retain(|text| !text.trim().is_empty());
     out
 }
 
-/// The slide's title, or its first text when it has no title.
+/// The slide's title, or its first text when it has no title. Footers do not tell slides apart.
 pub fn slide_title(doc: &XmlDoc) -> Option<String> {
     let title = find_placeholder(doc, Placeholder::is_title)
         .and_then(|e| e.child("txBody"))
         .map(body_text)
         .filter(|t| !t.trim().is_empty());
-    title.or_else(|| slide_text(doc).into_iter().next())
+    title.or_else(|| {
+        let own = text_without(doc, &["sldNum", "dt", "ftr", "hdr"]);
+        own.into_iter().next()
+    })
 }

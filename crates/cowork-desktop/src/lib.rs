@@ -1422,6 +1422,7 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         state.shared_dirty = true;
     }
     changed |= views::preview::pdf::poll(state, tx);
+    changed |= views::preview::sheet::poll(state, tx);
     let (html_changed, html_actions) = state.chat_ui.html_renders.poll(
         state
             .services

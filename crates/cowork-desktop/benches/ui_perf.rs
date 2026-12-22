@@ -33,8 +33,7 @@ use cowork_desktop::state::{
 };
 use cowork_desktop::theme;
 use cowork_desktop::views::preview::{
-    PresentationLayoutMode, PresentationPreviewData, PresentationSlideData,
-    decode_spreadsheet_preview,
+    PresentationLayoutMode, PresentationPreviewData, PresentationSlideData, read_spreadsheet,
 };
 use cowork_desktop::ws::WsConnectionState;
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
@@ -1871,6 +1870,12 @@ fn scenario_overlays(items: usize, gpu: bool) -> Report {
     }
 }
 
+fn wheel_at(x: f32, y: f32, dx: f32, dy: f32) -> rune::WheelEvent {
+    let mut event = rune::WheelEvent::new(dx, dy);
+    (event.x, event.y) = (x, y);
+    event
+}
+
 /// Heavy preview surfaces: 500×20 Spreadsheet scroll and 20-slide base64 PNG/SVG Presentation
 /// Deck & Grid navigation.
 fn scenario_canvas_and_previews(items: usize, gpu: bool) -> Report {
@@ -1891,7 +1896,7 @@ fn scenario_canvas_and_previews(items: usize, gpu: bool) -> Report {
         .join("metrics_500x20.csv")
         .to_string_lossy()
         .into_owned();
-    let spreadsheet = decode_spreadsheet_preview(Path::new(&csv_path), csv.as_bytes(), false)
+    let spreadsheet = read_spreadsheet(Path::new(&csv_path), csv.clone().into_bytes(), false)
         .expect("decode 500x20 csv fixture");
     samples.time(&mut h, |h| {
         h.dispatch(Action::Shell(ShellAction::OpenFilePreview(Box::new(
@@ -1907,21 +1912,18 @@ fn scenario_canvas_and_previews(items: usize, gpu: bool) -> Report {
         h.frame();
     });
     h.settle();
-    if let Some((sx, sy)) =
-        h.rt.find("spreadsheet-table-scroll-0")
-            .or_else(|| h.rt.find("spreadsheet-preview-root"))
-    {
+    if let Some((sx, sy)) = h.rt.find("spreadsheet-grid") {
         for i in 0..16usize {
             let dy = if i < 8 { -180.0 } else { 180.0 };
             samples.time(&mut h, |h| {
-                h.rt.wheel(sx, sy, dy);
+                h.rt.wheel_event(wheel_at(sx, sy, 0.0, dy));
                 h.frame();
             });
         }
         for i in 0..8usize {
             let dx = if i < 4 { -240.0 } else { 240.0 };
             samples.time(&mut h, |h| {
-                h.rt.wheel_xy(sx, sy, dx, 0.0);
+                h.rt.wheel_event(wheel_at(sx, sy, dx, 0.0));
                 h.frame();
             });
         }

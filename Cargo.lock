@@ -1071,10 +1071,9 @@ name = "cowork-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "calamine",
- "cfb",
  "chrono",
  "cowork-config",
+ "cowork-office",
  "cowork-protocol",
  "cowork-visualization",
  "data-encoding",

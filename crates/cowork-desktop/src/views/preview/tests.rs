@@ -1,12 +1,12 @@
 //! Shared preview test helpers imported by sibling `#[cfg(test)]` modules
-//! (`documents`, `office::slides`, `spreadsheet::editor`).
+//! (`documents`, `office::slides`, `sheet`).
 //!
 //! The preview test suite itself lives in `tests/integration/preview_tests.rs`.
 
 use rune::render::write_png;
 use rune::{Cx, El, el, row};
 
-use super::spreadsheet::render_spreadsheet_preview;
+use super::render_spreadsheet_preview;
 use crate::state::AppState;
 use crate::theme;
 
@@ -92,20 +92,12 @@ pub(super) fn render_preview_root(state: &AppState, cx: &mut Cx<AppState>) -> El
     let (kit, tokens) = theme::build_kit(dark, false, false);
     cx.foreground(tokens.text_base);
     cx.focus_ring(2.0, 2.5, tokens.focus_ring);
-    let preview = state
-        .active_file_preview
-        .as_ref()
-        .expect("active preview present");
-    let data = preview
-        .spreadsheet
-        .as_ref()
-        .expect("spreadsheet preview present");
-    el().w_full()
-        .h_full()
-        .fill(tokens.panel_bg)
-        .child(row().w_full().h_full().child(render_spreadsheet_preview(
-            state, preview, data, &kit, &tokens,
-        )))
+    el().w_full().h_full().fill(tokens.panel_bg).child(
+        row()
+            .w_full()
+            .h_full()
+            .child(render_spreadsheet_preview(state, &kit, &tokens)),
+    )
 }
 
 pub(super) fn encode_png_slide_data_url(width: u32, height: u32, top_rgb: [u8; 3]) -> String {

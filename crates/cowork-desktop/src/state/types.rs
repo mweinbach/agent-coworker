@@ -1438,7 +1438,7 @@ pub struct FilePreviewState {
     pub is_markdown: bool,
     pub truncated: bool,
     pub error: Option<String>,
-    #[serde(default)]
+    #[serde(skip)]
     pub spreadsheet: Option<crate::views::preview::SpreadsheetPreviewData>,
     #[serde(skip)]
     pub image: Option<PreviewImage>,

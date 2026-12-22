@@ -59,8 +59,10 @@ pub fn classify_file_preview_kind(file_path: &Path) -> FilePreviewKind {
         ".md" | ".mdx" | ".markdown" => FilePreviewKind::Markdown,
         ".docx" => FilePreviewKind::Docx,
         ".doc" | ".odt" | ".rtf" => FilePreviewKind::Unsupported,
-        ".csv" => FilePreviewKind::Csv,
-        ".xlsx" | ".xlsm" | ".xlam" | ".xlsb" | ".xls" | ".xla" | ".ods" => FilePreviewKind::Xlsx,
+        ".csv" | ".tsv" => FilePreviewKind::Csv,
+        ".xlsx" | ".xlsm" | ".xltx" | ".xltm" | ".xlam" | ".xlsb" | ".xls" | ".xla" | ".ods" => {
+            FilePreviewKind::Xlsx
+        }
         ".pptx" | ".ppt" | ".odp" => FilePreviewKind::Pptx,
         ".png" | ".jpg" | ".jpeg" | ".webp" | ".gif" | ".bmp" | ".ico" | ".avif" | ".svg" => {
             FilePreviewKind::Image
@@ -264,9 +266,9 @@ pub fn load_file_preview_state(
             None
         };
         let path_str = read.safe_path.to_string_lossy().into_owned();
-        return match crate::views::preview::decode_spreadsheet_preview(
+        return match crate::views::preview::read_spreadsheet(
             &read.safe_path,
-            &read.bytes,
+            read.bytes,
             read.truncated,
         ) {
             Ok(mut spreadsheet) => {
@@ -653,13 +655,12 @@ mod tests {
             sp.file_version,
             Some(serde_json::to_value(expected).unwrap())
         );
-        assert_eq!(sp.format, "CSV");
-        assert_eq!(sp.sheets.len(), 1);
-        assert_eq!(sp.sheets[0].rows[1], vec!["Compute", "120.50"]);
+        let cost = sp.book.sheets[0].cell(1, 1).expect("a value in B2");
+        assert_eq!(sp.book.shown(cost).text, "120.50");
     }
 
     #[test]
-    fn older_workbooks_open_as_sheets_and_long_ones_are_not_cut_off_files() {
+    fn older_workbooks_open_as_sheets() {
         let tmp = tempdir().unwrap();
         let root = vec![tmp.path().to_path_buf()];
         let book = include_bytes!("../../tests/fixtures/spreadsheets/workbook.xls");
@@ -670,8 +671,8 @@ mod tests {
             load_file_preview_state(&root, "ws-1", &path, DEFAULT_PREVIEW_MAX_BYTES).unwrap();
         assert!(preview.is_binary && preview.error.is_none());
         assert!(!preview.truncated);
-        let sheets = &preview.spreadsheet.as_ref().unwrap().sheets;
-        assert!(!sheets[0].is_truncated() && sheets[2].is_truncated());
+        let sheets = &preview.spreadsheet.as_ref().unwrap().book.sheets;
+        assert!(sheets.iter().all(|s| !s.truncated) && sheets[2].rows.len() > 500);
 
         for name in ["a.xlsb", "a.ods", "a.xla", "a.xlam", "a.xlsm"] {
             assert_eq!(

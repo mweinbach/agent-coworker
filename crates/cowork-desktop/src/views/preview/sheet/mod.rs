@@ -1,0 +1,1249 @@
+//! The spreadsheet editor: a grid that draws what is visible from the file itself.
+//!
+//! A change is made to the open copy at once and then sent to the server, which makes the same change
+//! to the file. Each request names the version of the file it builds on, so a change by someone else
+//! is never overwritten.
+
+mod bars;
+mod clipboard;
+mod fill;
+mod grid;
+mod icons;
+mod keys;
+mod menus;
+mod raw;
+mod select;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use cowork_office::sheets::layout::SheetCanvas;
+use cowork_office::sheets::model::{Area, FileKind, Sheet, Style, Visibility, Workbook};
+use cowork_office::sheets::{self, convert::edit_file, edit::full_name, edit::parse_ops};
+use data_encoding::BASE64;
+use rune::{Color, El, TextEdit, Tx, col};
+use rune_kit::Kit;
+use serde_json::{Value, json};
+
+use crate::actions::{Action, ChatAction, NativeAction};
+use crate::state::{AppState, FilePreviewState, NotificationRecord, NotificationTone};
+use crate::theme::ThemeTokens;
+use crate::views::base;
+use grid::Tiles;
+use select::Cell;
+
+pub(crate) use menus::push_menus;
+
+const PATCH: &str = "cowork/workspace/spreadsheet/patch";
+/// The field that has the keyboard while the grid is used.
+const INPUT: &str = "spreadsheet-value";
+/// Files up to this size are changed while the person waits, which takes less than a frame or two.
+const MAX_IMMEDIATE_BYTES: usize = 256 * 1024;
+const MAX_UNDO_STEPS: usize = 100;
+const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CONTEXT_CHARS: usize = 6000;
+
+/// An opened spreadsheet file.
+#[derive(Clone, Debug)]
+pub struct SpreadsheetPreviewData {
+    pub file_version: Option<Value>,
+    pub file_name: String,
+    pub bytes: Arc<[u8]>,
+    pub book: Arc<Workbook>,
+    /// Whether only the start of the file was read.
+    pub is_partial: bool,
+}
+
+impl PartialEq for SpreadsheetPreviewData {
+    fn eq(&self, other: &Self) -> bool {
+        self.file_version == other.file_version && Arc::ptr_eq(&self.book, &other.book)
+    }
+}
+
+impl Eq for SpreadsheetPreviewData {}
+
+/// Reads a spreadsheet for the editor.
+pub fn read_spreadsheet(
+    path: &Path,
+    bytes: Vec<u8>,
+    is_partial: bool,
+) -> Result<SpreadsheetPreviewData, String> {
+    let file_name = path
+        .file_name()
+        .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    if is_partial && !matches!(sheets::kind(&bytes, &file_name), Ok(FileKind::Csv)) {
+        return Err("This workbook is too large to open here.".into());
+    }
+    let book = sheets::read(&bytes, &file_name)?;
+    Ok(SpreadsheetPreviewData {
+        file_version: None,
+        file_name,
+        bytes: bytes.into(),
+        book: Arc::new(book),
+        is_partial,
+    })
+}
+
+/// What typing does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Mode {
+    /// Keys move between cells, and typing replaces the chosen one.
+    #[default]
+    Ready,
+    /// A new value is being typed, and arrow keys finish it.
+    Enter,
+    /// A value is being corrected, and arrow keys move the caret.
+    Edit,
+}
+
+/// What the pointer is dragging.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Drag {
+    Cells,
+    Rows,
+    Columns,
+    /// A reference in the formula that is being typed.
+    Reference,
+    /// The corner of the chosen cells, from its place in the grid.
+    Fill {
+        from: (f32, f32),
+        to: Area,
+    },
+    Width {
+        col: u32,
+        points: f32,
+    },
+    Height {
+        row: u32,
+        points: f32,
+    },
+    /// A scroll bar, from where the sheet was scrolled to.
+    Bar {
+        is_vertical: bool,
+        from: f64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Menu {
+    Cells { x: f32, y: f32 },
+    Tab { index: usize, x: f32, y: f32 },
+    Numbers,
+    TextColor,
+    FillColor,
+    Borders,
+    Align,
+}
+
+struct Copied {
+    text: String,
+    sheet: String,
+    area: Area,
+    is_cut: bool,
+}
+
+/// The file before a change, and what was chosen then.
+struct Step {
+    bytes: Arc<[u8]>,
+    sheet: String,
+    anchor: Cell,
+    head: Cell,
+}
+
+/// Where a sheet was left.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    scroll: [f64; 2],
+    anchor: Cell,
+    head: Cell,
+}
+
+enum What {
+    Edit(Vec<Value>),
+    Undo,
+    Redo,
+}
+
+struct Change {
+    what: What,
+    /// The sheet to show afterwards, when it is not the current one.
+    show: Option<String>,
+    /// What to choose afterwards.
+    choose: Option<(Cell, Cell)>,
+}
+
+impl Change {
+    fn edit(ops: Vec<Value>) -> Self {
+        Self {
+            what: What::Edit(ops),
+            show: None,
+            choose: None,
+        }
+    }
+
+    fn choosing(self, area: Area) -> Self {
+        Self {
+            choose: Some(((area.top, area.left), (area.bottom, area.right))),
+            ..self
+        }
+    }
+
+    fn showing(self, sheet: impl Into<String>) -> Self {
+        Self {
+            show: Some(sheet.into()),
+            ..self
+        }
+    }
+}
+
+/// A changed file, ready to be shown.
+struct Changed {
+    bytes: Arc<[u8]>,
+    book: Arc<Workbook>,
+    canvas: SheetCanvas,
+}
+
+type Outcome = Result<Changed, String>;
+
+struct Job {
+    change: Change,
+    result: mpsc::Receiver<Outcome>,
+}
+
+/// An open spreadsheet with everything that is not saved in it.
+pub(crate) struct SheetView {
+    workspace: String,
+    path: String,
+    name: String,
+    bytes: Arc<[u8]>,
+    book: Arc<Workbook>,
+    canvas: SheetCanvas,
+    can_edit: bool,
+
+    /// Where the chosen cells start and end.
+    anchor: Cell,
+    head: Cell,
+    /// The chosen cell that typing goes to.
+    cursor: Cell,
+    /// The column where a row of values entered with Tab started.
+    row_start: Option<u32>,
+    places: HashMap<String, Place>,
+    scroll: [f64; 2],
+    zoom: f64,
+    size: [f32; 2],
+    drag: Option<Drag>,
+    /// The pointer in the grid while it drags beyond an edge.
+    beyond: Option<(f32, f32)>,
+    tiles: Tiles,
+
+    input: TextEdit,
+    mode: Mode,
+    /// The reference that clicking a cell last put into the formula, and the cells it names.
+    pointed: Option<(std::ops::Range<usize>, Cell, Cell)>,
+    renaming: Option<(usize, TextEdit)>,
+    menu: Option<Menu>,
+    copied: Option<Copied>,
+    /// The lines of a text file, while it is shown as text.
+    raw: Option<raw::Lines>,
+    /// The sum and more of the chosen cells.
+    summary: String,
+    hides_notes: bool,
+
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    job: Option<Job>,
+    waiting: VecDeque<Change>,
+
+    /// The workbook that was opened, to tell a new one from the same one.
+    source: Arc<Workbook>,
+    /// The version of the file that the next request builds on.
+    version: Option<Value>,
+    /// Versions this editor wrote, which are not changes by someone else.
+    own_versions: VecDeque<Value>,
+    unsent: Vec<Value>,
+    in_flight: Vec<Value>,
+    pending: Option<u64>,
+    /// Why the last change was not saved, or could not be made.
+    error: Option<String>,
+    /// Whether changes are kept here because the server refused them.
+    is_refused: bool,
+    /// What to do when everything is saved, such as closing the preview.
+    next: Option<Action>,
+    /// Counts changes to what is shown.
+    revision: u64,
+}
+
+fn canvas_of(book: &Arc<Workbook>, bytes: &Arc<[u8]>, sheet: usize) -> SheetCanvas {
+    let sheet = sheet.min(book.sheets.len().saturating_sub(1));
+    SheetCanvas::new(book.clone(), bytes.clone(), sheet)
+}
+
+fn first_shown(book: &Workbook) -> usize {
+    let is_shown = |i: &usize| {
+        book.sheets
+            .get(*i)
+            .is_some_and(|s| s.visibility == Visibility::Visible)
+    };
+    Some(book.active)
+        .filter(is_shown)
+        .or_else(|| (0..book.sheets.len()).find(is_shown))
+        .unwrap_or(0)
+}
+
+/// Makes a change to a copy of the file.
+fn run(bytes: &[u8], name: &str, ops: Vec<Value>, shown: usize, show: &str) -> Outcome {
+    let ops = parse_ops(&Value::Array(ops))?;
+    open(
+        edit_file(bytes, name, name, &ops, None)?.bytes.into(),
+        name,
+        shown,
+        show,
+    )
+}
+
+fn open(bytes: Arc<[u8]>, name: &str, shown: usize, show: &str) -> Outcome {
+    let book = Arc::new(sheets::read(&bytes, name)?);
+    let index = book.sheet_index(show).unwrap_or(shown);
+    let canvas = canvas_of(&book, &bytes, index);
+    Ok(Changed {
+        bytes,
+        book,
+        canvas,
+    })
+}
+
+impl SheetView {
+    fn new(preview: &FilePreviewState, data: &SpreadsheetPreviewData) -> Self {
+        let extension = data
+            .file_name
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let can_write = match data.book.kind {
+            FileKind::Xlsx => matches!(extension.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm"),
+            FileKind::Csv => matches!(extension.as_str(), "csv" | "tsv"),
+            _ => false,
+        };
+        let is_whole = !data.is_partial && !data.book.sheets.iter().any(|s| s.truncated);
+        let shown = first_shown(&data.book);
+        let mut view = Self {
+            workspace: preview.workspace_id.clone(),
+            path: preview.path.clone(),
+            name: data.file_name.clone(),
+            bytes: data.bytes.clone(),
+            book: data.book.clone(),
+            canvas: canvas_of(&data.book, &data.bytes, shown),
+            can_edit: can_write && is_whole && data.file_version.is_some(),
+            anchor: (0, 0),
+            head: (0, 0),
+            cursor: (0, 0),
+            row_start: None,
+            places: HashMap::new(),
+            scroll: [0.0; 2],
+            zoom: 1.0,
+            size: [0.0; 2],
+            drag: None,
+            beyond: None,
+            tiles: Tiles::default(),
+            input: TextEdit::default(),
+            mode: Mode::Ready,
+            pointed: None,
+            renaming: None,
+            menu: None,
+            copied: None,
+            raw: None,
+            summary: String::new(),
+            hides_notes: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            job: None,
+            waiting: VecDeque::new(),
+            source: data.book.clone(),
+            version: data.file_version.clone(),
+            own_versions: VecDeque::new(),
+            unsent: Vec::new(),
+            in_flight: Vec::new(),
+            pending: None,
+            error: None,
+            is_refused: false,
+            next: None,
+            revision: 0,
+        };
+        view.show_value();
+        view
+    }
+
+    fn index(&self) -> usize {
+        self.canvas.index()
+    }
+
+    fn sheet(&self) -> &Sheet {
+        &self.book.sheets[self.index()]
+    }
+
+    fn is_text_file(&self) -> bool {
+        self.book.kind == FileKind::Csv
+    }
+
+    fn area(&self) -> Area {
+        select::area(self.sheet(), self.anchor, self.head)
+    }
+
+    /// The name of an area on the current sheet, as formulas and operations write it.
+    fn named(&self, area: Area) -> String {
+        full_name(&self.sheet().name, area)
+    }
+
+    fn style(&self) -> &Style {
+        let (row, col) = self.cursor;
+        self.book.style(self.sheet().style_at(row, col))
+    }
+
+    /// What typing the cell's content would look like.
+    fn content(&self, (row, col): Cell) -> String {
+        let Some(cell) = self.sheet().cell(row, col) else {
+            return String::new();
+        };
+        if self.is_text_file() {
+            self.book.shown(cell).text
+        } else {
+            self.book.input(cell)
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.mode == Mode::Ready
+    }
+
+    /// Puts the chosen cell's content into the field, ready to be typed over.
+    fn show_value(&mut self) {
+        let content = self.content(self.cursor);
+        let mut input = TextEdit::new(&content);
+        input.set_selection(0, content.len());
+        input.focused = self.input.focused;
+        self.input = input;
+        self.mode = Mode::Ready;
+        self.pointed = None;
+        self.summary = bars::summary(&self.book, self.sheet(), self.area());
+        self.revision += 1;
+    }
+
+    fn choose(&mut self, anchor: Cell, head: Cell) {
+        self.anchor = select::owner(self.sheet(), anchor);
+        self.head = head;
+        self.cursor = self.anchor;
+        self.row_start = None;
+        self.show_value();
+    }
+
+    fn keep_place(&mut self, name: String) {
+        let place = Place {
+            scroll: self.scroll,
+            anchor: self.anchor,
+            head: self.head,
+        };
+        self.places.insert(name, place);
+    }
+
+    fn show_sheet(&mut self, index: usize) {
+        self.keep_place(self.sheet().name.clone());
+        self.canvas = canvas_of(&self.book, &self.bytes, index);
+        self.tiles.clear();
+        self.go_to_place();
+    }
+
+    fn go_to_place(&mut self) {
+        let name = &self.sheet().name;
+        let place = self.places.get(name).copied().unwrap_or_default();
+        self.scroll = place.scroll;
+        self.menu = None;
+        self.choose(place.anchor, place.head);
+    }
+
+    fn accept(&mut self, changed: Changed) {
+        let before = self.sheet().name.clone();
+        self.keep_place(before.clone());
+        self.bytes = changed.bytes;
+        self.book = changed.book;
+        self.canvas = changed.canvas;
+        self.tiles.mark_old();
+        self.raw = self.raw.take().map(|_| raw::Lines::of(&self.bytes));
+        if self.sheet().name != before {
+            self.tiles.clear();
+            self.go_to_place();
+        }
+    }
+
+    fn saves(&self) -> bool {
+        self.job.is_some() || self.pending.is_some() || !self.unsent.is_empty()
+    }
+
+    fn has_edits(&self) -> bool {
+        !self.is_ready() || self.saves()
+    }
+
+    fn step(&self) -> Step {
+        Step {
+            bytes: self.bytes.clone(),
+            sheet: self.sheet().name.clone(),
+            anchor: self.anchor,
+            head: self.head,
+        }
+    }
+}
+
+fn add_step(steps: &mut Vec<Step>, step: Step) {
+    steps.push(step);
+    let mut room = MAX_UNDO_BYTES;
+    let kept = steps
+        .iter()
+        .rev()
+        .take(MAX_UNDO_STEPS)
+        .take_while(|s| {
+            let fits = s.bytes.len() <= room;
+            room = room.saturating_sub(s.bytes.len());
+            fits
+        })
+        .count();
+    steps.drain(..steps.len() - kept);
+}
+
+fn rgb([r, g, b]: [u8; 3]) -> Color {
+    let part = |v: u8| rune::color::srgb_decode(f32::from(v) / 255.0);
+    Color {
+        r: part(r),
+        g: part(g),
+        b: part(b),
+        a: 1.0,
+    }
+}
+
+fn view(s: &AppState) -> Option<&SheetView> {
+    s.preview_ui.sheet.as_deref()
+}
+
+/// The open sheet, for a change to what is shown.
+fn view_mut(s: &mut AppState) -> Option<&mut SheetView> {
+    let view = s.preview_ui.sheet.as_deref_mut()?;
+    view.revision += 1;
+    Some(view)
+}
+
+/// Makes a change, after any that are still being made. False when it cannot be made.
+fn change(s: &mut AppState, change: Change) -> bool {
+    let waker = s
+        .services
+        .poll_waker
+        .clone()
+        .or_else(|| s.services.waker.clone());
+    let Some(v) = view_mut(s) else { return false };
+    if !v.can_edit {
+        v.error = Some("This file can only be read here.".into());
+        return false;
+    }
+    if v.job.is_some() {
+        v.waiting.push_back(change);
+        return true;
+    }
+    let (sheet, name) = (v.sheet().name.clone(), v.name.clone());
+    let shown = v.index();
+    let show = change.show.clone().unwrap_or(sheet);
+    let bytes = v.bytes.clone();
+    let work: Box<dyn FnOnce() -> Outcome + Send> = match &change.what {
+        What::Edit(ops) => {
+            let ops = ops.clone();
+            Box::new(move || run(&bytes, &name, ops, shown, &show))
+        }
+        What::Undo | What::Redo => {
+            let steps = if matches!(change.what, What::Undo) {
+                &v.undo
+            } else {
+                &v.redo
+            };
+            let Some(step) = steps.last() else {
+                return true;
+            };
+            let (bytes, show) = (step.bytes.clone(), step.sheet.clone());
+            Box::new(move || open(bytes, &name, shown, &show))
+        }
+    };
+    if v.bytes.len() <= MAX_IMMEDIATE_BYTES || waker.is_none() {
+        let outcome = work();
+        return finish(s, change, outcome);
+    }
+    let (send, result) = mpsc::channel();
+    v.job = Some(Job { change, result });
+    std::thread::spawn(move || {
+        // The editor may have closed in the meantime.
+        let _ = send.send(work());
+        if let Some(wake) = waker {
+            wake();
+        }
+    });
+    true
+}
+
+/// Shows a change that was made to the open copy and sends it to the server.
+fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
+    let Some(v) = view_mut(s) else { return false };
+    let changed = match outcome {
+        Ok(changed) => changed,
+        Err(message) => {
+            v.error = Some(message);
+            return false;
+        }
+    };
+    let before = v.step();
+    let mut choose = change.choose;
+    match change.what {
+        What::Edit(ops) => {
+            add_step(&mut v.undo, before);
+            v.redo.clear();
+            let ops = ops.into_iter();
+            v.unsent
+                .extend(ops.map(|op| json!({"type": "edit", "operation": op})));
+        }
+        What::Undo | What::Redo => {
+            let (from, to) = if matches!(change.what, What::Undo) {
+                (&mut v.undo, &mut v.redo)
+            } else {
+                (&mut v.redo, &mut v.undo)
+            };
+            if let Some(step) = from.pop() {
+                choose = Some((step.anchor, step.head));
+            }
+            add_step(to, before);
+            // The whole earlier file replaces everything that was not sent yet.
+            v.unsent = vec![json!({"type": "restore", "content": BASE64.encode(&changed.bytes)})];
+        }
+    }
+    v.accept(changed);
+    if !v.is_refused {
+        v.error = None;
+    }
+    if let Some((anchor, head)) = choose {
+        v.choose(anchor, head);
+        v.reveal(head);
+    } else if v.is_ready() {
+        v.show_value();
+    }
+    send(s);
+    true
+}
+
+/// Sends the next changes to the server, one request at a time.
+fn send(s: &mut AppState) {
+    let Some(v) = view_mut(s) else { return };
+    if v.pending.is_some() || v.unsent.is_empty() || v.is_refused {
+        return;
+    }
+    let is_restore = |op: &Value| op["type"] == "restore";
+    let count = if is_restore(&v.unsent[0]) {
+        1
+    } else {
+        let next = v.unsent.iter().position(is_restore);
+        next.unwrap_or(v.unsent.len())
+    };
+    let ops: Vec<Value> = v.unsent.drain(..count).collect();
+    let (workspace, path, version) = (v.workspace.clone(), v.path.clone(), v.version.clone());
+    let cwd = s
+        .workspaces
+        .iter()
+        .find(|w| w.id == workspace)
+        .map(|w| w.path.clone());
+    let id = cwd.map(|cwd| {
+        let params = json!({
+            "cwd": cwd,
+            "path": path,
+            "operations": ops,
+            "expectedFileVersion": version,
+        });
+        s.send_ws_request(&workspace, PATCH, params, false)
+    });
+    let Some(v) = view_mut(s) else { return };
+    if id.is_none() {
+        v.error = Some("This file's workspace is not open, so the change is not saved.".into());
+        v.is_refused = true;
+        v.unsent.splice(0..0, ops);
+        return;
+    }
+    v.in_flight = ops;
+    v.pending = id;
+}
+
+/// Tries again to save what the server refused.
+fn retry(s: &mut AppState) {
+    if let Some(v) = view_mut(s) {
+        v.is_refused = false;
+        v.error = None;
+    }
+    send(s);
+}
+
+/// Gives up changes that are not saved and shows the file as it is now.
+fn reload(s: &mut AppState) {
+    let Some(v) = s.preview_ui.sheet.as_deref_mut() else {
+        return;
+    };
+    v.unsent.clear();
+    v.waiting.clear();
+    v.is_refused = false;
+    v.error = None;
+    v.version = None;
+    v.own_versions.clear();
+    v.show_value();
+    let (workspace_id, path) = (v.workspace.clone(), v.path.clone());
+    s.dispatch(Action::Native(NativeAction::LoadFilePreview {
+        workspace_id,
+        path,
+    }));
+}
+
+/// Finishes the value that is being typed. False when it cannot be used, which keeps it there.
+fn commit(s: &mut AppState) -> bool {
+    let Some(v) = view_mut(s) else { return true };
+    if v.is_ready() {
+        return true;
+    }
+    let text = v.input.text.clone();
+    if text == v.content(v.cursor) {
+        v.show_value();
+        return true;
+    }
+    let (row, col) = v.cursor;
+    let op = v.set(Area::cell(row, col), vec![vec![text]]);
+    commit_with(s, op)
+}
+
+fn commit_with(s: &mut AppState, op: Value) -> bool {
+    let Some(v) = view_mut(s) else { return true };
+    let (mode, input) = (v.mode, v.input.clone());
+    v.mode = Mode::Ready;
+    let is_made = change(s, Change::edit(vec![op]));
+    if let Some(v) = view_mut(s).filter(|_| !is_made) {
+        v.mode = mode;
+        v.input = input;
+    }
+    is_made
+}
+
+impl SheetView {
+    /// The operation that types values into cells.
+    fn set(&self, area: Area, values: Vec<Vec<String>>) -> Value {
+        let rows = values.into_iter().map(|row| {
+            let cells = row.into_iter().map(|text| {
+                if text.is_empty() {
+                    Value::Null
+                } else if self.is_text_file() {
+                    // A text file keeps what was typed, letter for letter.
+                    json!(format!("'{text}"))
+                } else {
+                    json!(text)
+                }
+            });
+            cells.collect::<Value>()
+        });
+        json!({
+            "op": "set",
+            "range": self.named(area),
+            "values": rows.collect::<Value>(),
+            "as_typed": true,
+        })
+    }
+}
+
+/// Changes the look of the chosen cells.
+fn format(s: &mut AppState, look: Value) {
+    if !commit(s) {
+        return;
+    }
+    let Some(v) = view(s) else { return };
+    let mut op = json!({"op": "format", "range": v.named(v.area())});
+    if let (Some(op), Value::Object(look)) = (op.as_object_mut(), look) {
+        op.extend(look);
+    }
+    change(s, Change::edit(vec![op]));
+}
+
+fn undo(s: &mut AppState) {
+    if view(s).is_some_and(|v| !v.undo.is_empty()) {
+        change(
+            s,
+            Change {
+                what: What::Undo,
+                show: None,
+                choose: None,
+            },
+        );
+    }
+}
+
+fn redo(s: &mut AppState) {
+    if view(s).is_some_and(|v| !v.redo.is_empty()) {
+        change(
+            s,
+            Change {
+                what: What::Redo,
+                show: None,
+                choose: None,
+            },
+        );
+    }
+}
+
+fn copy(s: &mut AppState, is_cut: bool, tx: &mut Tx) {
+    let Some(v) = view_mut(s) else { return };
+    let area = v.area();
+    match clipboard::to_text(&v.book, v.sheet(), area) {
+        Ok(text) => {
+            tx.copy(text.clone());
+            v.error = None;
+            v.copied = Some(Copied {
+                text,
+                sheet: v.sheet().name.clone(),
+                area,
+                is_cut: is_cut && v.can_edit,
+            });
+        }
+        Err(message) => v.error = Some(message),
+    }
+}
+
+/// Puts copied cells, or text from another program, where the chosen cells are.
+fn paste(s: &mut AppState, text: &str) {
+    let Some(v) = view_mut(s) else { return };
+    if text.is_empty() {
+        return;
+    }
+    let area = v.area();
+    let own = v.copied.take_if(|c| {
+        c.text == text.replace("\r\n", "\n") && v.book.sheet_index(&c.sheet).is_some()
+    });
+    let Some(copied) = own else {
+        let mut rows = clipboard::from_text(text);
+        let cols = rows.iter().map(Vec::len).max().unwrap_or(1);
+        for row in &mut rows {
+            row.resize(cols, String::new());
+        }
+        let to = target(area, rows.len() as u32, cols as u32);
+        let values = (0..to.rows() as usize)
+            .map(|r| {
+                let row = &rows[r % rows.len()];
+                (0..to.cols() as usize)
+                    .map(|c| row[c % cols].clone())
+                    .collect()
+            })
+            .collect();
+        let op = v.set(to, values);
+        change(s, Change::edit(vec![op]).choosing(to));
+        return;
+    };
+    let from = copied.area;
+    let what = if v.is_text_file() { "values" } else { "all" };
+    let source = full_name(&copied.sheet, from);
+    let (to, ops) = if copied.is_cut {
+        let to = target(Area::cell(area.top, area.left), from.rows(), from.cols());
+        let index = v.book.sheet_index(&copied.sheet).unwrap_or_default();
+        let moved = moved(v, index, from, to, &source);
+        (to, moved)
+    } else {
+        let to = target(area, from.rows(), from.cols());
+        let op = json!({"op": "copy", "from": source, "to": v.named(to), "what": what});
+        (to, vec![op])
+    };
+    if !copied.is_cut {
+        v.copied = Some(copied);
+    }
+    change(s, Change::edit(ops).choosing(to));
+}
+
+/// Where a block goes: over all chosen cells when it fits into them evenly, or else once.
+fn target(area: Area, rows: u32, cols: u32) -> Area {
+    use cowork_office::sheets::model::{MAX_COLS, MAX_ROWS};
+    let times = |room: u32, size: u32| {
+        if room.is_multiple_of(size) {
+            room
+        } else {
+            size
+        }
+    };
+    let (height, width) = if area.rows().is_multiple_of(rows) && area.cols().is_multiple_of(cols) {
+        (times(area.rows(), rows), times(area.cols(), cols))
+    } else {
+        (rows, cols)
+    };
+    Area {
+        top: area.top,
+        left: area.left,
+        bottom: (area.top + height - 1).min(MAX_ROWS - 1),
+        right: (area.left + width - 1).min(MAX_COLS - 1),
+    }
+}
+
+/// Moves cells. Their formulas keep naming the same cells, unlike those of a copy.
+fn moved(v: &SheetView, sheet: usize, from: Area, to: Area, source: &str) -> Vec<Value> {
+    let source_sheet = &v.book.sheets[sheet];
+    let mut formulas = Vec::new();
+    for (row, data) in source_sheet.rows.range(from.top..=from.bottom) {
+        for (col, cell) in data.cells_in(from.left, from.right) {
+            if let Some(formula) = &cell.formula {
+                let place = Area::cell(row - from.top + to.top, col - from.left + to.left);
+                formulas.push((v.named(place), json!(format!("={formula}"))));
+            }
+        }
+    }
+    let what = if v.is_text_file() { "values" } else { "all" };
+    let mut ops = vec![json!({"op": "copy", "from": source, "to": v.named(to), "what": what})];
+    if !formulas.is_empty() {
+        let cells: serde_json::Map<String, Value> = formulas.into_iter().collect();
+        ops.push(json!({"op": "set", "cells": cells}));
+    }
+    let kept = (sheet == v.index()).then(|| from.intersect(to)).flatten();
+    let clear = |area: Area| {
+        json!({
+            "op": "clear",
+            "range": full_name(&source_sheet.name, area),
+            "what": if v.is_text_file() { "contents" } else { "all" },
+        })
+    };
+    match kept {
+        None => ops.push(clear(from)),
+        Some(kept) => {
+            let around = [
+                (from.top < kept.top).then(|| Area {
+                    bottom: kept.top - 1,
+                    ..from
+                }),
+                (from.bottom > kept.bottom).then(|| Area {
+                    top: kept.bottom + 1,
+                    ..from
+                }),
+                (from.left < kept.left).then(|| Area {
+                    right: kept.left - 1,
+                    left: from.left,
+                    ..kept
+                }),
+                (from.right > kept.right).then(|| Area {
+                    left: kept.right + 1,
+                    right: from.right,
+                    ..kept
+                }),
+            ];
+            ops.extend(around.into_iter().flatten().map(clear));
+        }
+    }
+    ops
+}
+
+fn clear_contents(s: &mut AppState) {
+    let Some(v) = view(s) else { return };
+    let op = json!({"op": "clear", "range": v.named(v.area())});
+    change(s, Change::edit(vec![op]));
+}
+
+/// Fills the chosen cells from their first row or column.
+fn fill_selection(s: &mut AppState, is_down: bool) {
+    let Some(v) = view(s) else { return };
+    let mut all = v.area();
+    let from = if is_down {
+        if all.rows() == 1 && all.top > 0 {
+            // One row takes what is above it.
+            all.top -= 1;
+        }
+        Area {
+            bottom: all.top,
+            ..all
+        }
+    } else {
+        if all.cols() == 1 && all.left > 0 {
+            all.left -= 1;
+        }
+        Area {
+            right: all.left,
+            ..all
+        }
+    };
+    if from == all {
+        return;
+    }
+    let rest = if is_down {
+        Area {
+            top: all.top + 1,
+            ..all
+        }
+    } else {
+        Area {
+            left: all.left + 1,
+            ..all
+        }
+    };
+    let op = json!({
+        "op": "copy",
+        "from": v.named(from),
+        "to": v.named(rest),
+        "what": if v.is_text_file() { "values" } else { "all" },
+    });
+    change(s, Change::edit(vec![op]));
+}
+
+/// Continues the chosen cells to the end of a larger area.
+fn fill_to(s: &mut AppState, all: Area) {
+    let Some(v) = view(s) else { return };
+    let from = v.area();
+    if all == from {
+        return;
+    }
+    let ops = fill::fill(&v.book, v.sheet(), from, all, v.is_text_file());
+    change(s, Change::edit(ops).choosing(all));
+}
+
+/// Adds the chosen cells to the message that is being written.
+fn ask(s: &mut AppState, tx: &mut Tx) {
+    let Some(v) = view(s) else { return };
+    if !s.active_workspace().is_some_and(|w| w.id == v.workspace) {
+        return;
+    }
+    let area = v.area();
+    let mut context = format!("In {:?}, look at {}:\n", v.path, v.named(area));
+    match clipboard::to_text(&v.book, v.sheet(), area) {
+        Ok(text) if text.chars().count() > MAX_CONTEXT_CHARS => {
+            context.extend(text.chars().take(MAX_CONTEXT_CHARS));
+            context.push_str("\n[The rest of the selection is left out.]");
+        }
+        Ok(text) => context.push_str(&text),
+        Err(_) => context.push_str("[The selection is too large to include.]"),
+    }
+    let mut draft = s.composer_edit.text.clone();
+    if !draft.trim().is_empty() {
+        draft.push_str("\n\n");
+    }
+    draft.push_str(&context);
+    s.dispatch(Action::Chat(ChatAction::SetComposerDraftText {
+        key: s.composer_key(),
+        text: draft,
+    }));
+    s.shell_ui.preview_maximized = false;
+    tx.focus("composer-input", false);
+}
+
+/// Takes the result of a change that was made in the background, and draws what is missing.
+pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
+    let is_scene = s.scene_mode;
+    let Some(v) = s.preview_ui.sheet.as_deref_mut() else {
+        return false;
+    };
+    let mut is_changed = false;
+    if let Some(job) = &v.job {
+        let outcome = match job.result.try_recv() {
+            Ok(outcome) => Some(outcome),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("The change could not be made.".into()))
+            }
+        };
+        if let Some(outcome) = outcome
+            && let Some(job) = v.job.take()
+        {
+            is_changed = true;
+            finish(s, job.change, outcome);
+            if let Some(next) = view_mut(s).and_then(|v| v.waiting.pop_front()) {
+                change(s, next);
+            }
+        }
+    }
+    let Some(v) = s.preview_ui.sheet.as_deref_mut() else {
+        return is_changed;
+    };
+    if v.follow_pointer() {
+        tx.wake_after(Duration::from_millis(16));
+        is_changed = true;
+    }
+    let (drew, is_done) = v.draw(f64::from(tx.scale()), !is_scene);
+    if !is_done {
+        tx.wake_after(Duration::ZERO);
+    }
+    is_changed | drew
+}
+
+impl AppState {
+    pub(crate) fn sheet_has_edits(&self) -> bool {
+        view(self).is_some_and(SheetView::has_edits)
+    }
+
+    /// Whether the open sheet can be left without losing a change. Finishes a value that is being
+    /// typed.
+    pub(crate) fn can_leave_sheet(&mut self) -> bool {
+        if !commit(self) {
+            return false;
+        }
+        let Some(v) = view_mut(self) else { return true };
+        if v.is_refused {
+            v.error = Some(
+                "Your last changes are not saved. Try again, or load the file to give them up."
+                    .into(),
+            );
+        }
+        // A request on its way finishes without the editor.
+        v.job.is_none() && v.unsent.is_empty()
+    }
+
+    /// Goes on with an action once the open sheet is saved.
+    pub(crate) fn after_sheet_is_saved(&mut self, action: &Action) {
+        if let Some(v) = view_mut(self).filter(|v| v.is_ready() && !v.is_refused) {
+            v.next = Some(action.clone());
+        }
+    }
+
+    /// Whether a notice about a changed file is about a change that this editor made.
+    pub(crate) fn is_own_sheet_version(&self, version: Option<&Value>) -> bool {
+        view(self).is_some_and(|v| version.is_some_and(|n| v.own_versions.contains(n)))
+    }
+
+    /// Opens, updates, or closes the editor to match the file preview.
+    pub(crate) fn sync_sheet(&mut self) {
+        let Some((preview, data)) = self
+            .active_file_preview
+            .as_ref()
+            .and_then(|p| Some((p, p.spreadsheet.as_ref()?)))
+        else {
+            self.preview_ui.sheet = None;
+            return;
+        };
+        let known = self
+            .preview_ui
+            .sheet
+            .as_deref_mut()
+            .filter(|v| v.workspace == preview.workspace_id && v.path == preview.path);
+        let Some(v) = known else {
+            self.preview_ui.sheet = Some(Box::new(SheetView::new(preview, data)));
+            return;
+        };
+        if Arc::ptr_eq(&v.source, &data.book) {
+            return;
+        }
+        v.source = data.book.clone();
+        if (data.file_version.as_ref()).is_some_and(|n| v.own_versions.contains(n)) {
+            return;
+        }
+        v.revision += 1;
+        if v.has_edits() {
+            v.error = Some("Someone else changed this file. Your changes are not saved.".into());
+            v.is_refused = true;
+            return;
+        }
+        // Someone else changed the file. Stay at the same place in it.
+        let mut fresh = SheetView::new(preview, data);
+        let name = v.sheet().name.clone();
+        v.keep_place(v.sheet().name.clone());
+        fresh.places = std::mem::take(&mut v.places);
+        fresh.size = v.size;
+        fresh.zoom = v.zoom;
+        fresh.raw = v.raw.take().map(|_| raw::Lines::of(&fresh.bytes));
+        fresh.input.focused = v.input.focused;
+        if let Some(index) = fresh.book.sheet_index(&name) {
+            fresh.canvas = canvas_of(&fresh.book, &fresh.bytes, index);
+            fresh.go_to_place();
+        }
+        fresh.revision = v.revision + 1;
+        *v = fresh;
+    }
+
+    pub(crate) fn handle_spreadsheet_response(
+        &mut self,
+        ws: &str,
+        id: u64,
+        method: &str,
+        result: Result<&Value, &str>,
+    ) -> bool {
+        if method != PATCH {
+            return false;
+        }
+        let error = match result {
+            Ok(v) if v["ok"] == true => None,
+            Ok(v) => Some(
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap_or("The change was not saved."),
+            ),
+            Err(message) => Some(message),
+        };
+        let error = error.map(|m| m.chars().take(400).collect::<String>());
+        let known = self
+            .preview_ui
+            .sheet
+            .as_deref_mut()
+            .filter(|v| v.workspace == ws && v.pending == Some(id));
+        let Some(v) = known else {
+            if let Some(message) = error {
+                self.push_toast(NotificationRecord {
+                    key: format!("sheet-save-{id}"),
+                    title: "A spreadsheet change was not saved".into(),
+                    description: Some(message),
+                    tone: NotificationTone::Error,
+                    ..Default::default()
+                });
+            }
+            return true;
+        };
+        v.revision += 1;
+        v.pending = None;
+        let sent = std::mem::take(&mut v.in_flight);
+        if let Some(message) = error {
+            // An undo that was made since then replaces the whole file, so nothing before it counts.
+            if !v.unsent.iter().any(|op| op["type"] == "restore") {
+                v.unsent.splice(0..0, sent);
+            }
+            v.error = Some(message);
+            v.is_refused = true;
+            v.next = None;
+            return true;
+        }
+        if let Some(version) = result.ok().and_then(|r| r.get("version")).cloned() {
+            if v.own_versions.len() >= 32 {
+                v.own_versions.pop_front();
+            }
+            v.own_versions.push_back(version.clone());
+            v.version = Some(version);
+        }
+        send(self);
+        if let Some(action) = view_mut(self)
+            .filter(|v| !v.has_edits())
+            .and_then(|v| v.next.take())
+        {
+            self.dispatch(action);
+        }
+        true
+    }
+}
+
+/// The editor inside the file preview pane.
+pub fn render_spreadsheet_preview(s: &AppState, k: &Kit, t: &ThemeTokens) -> El {
+    let root = col()
+        .key("spreadsheet-preview-root")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .grow(1.0)
+        .shrink();
+    let Some(v) = view(s) else { return root };
+    let mut root = root
+        .child(bars::toolbar(s, v, k, t))
+        .child(base::hairline(t));
+    if v.raw.is_some() {
+        root = root.child(raw::text_view(s, v, t));
+    } else {
+        root = root
+            .child(bars::formula_bar(v, k, t))
+            .child(base::hairline(t));
+        if let Some(notice) = bars::notice(v, k, t) {
+            root = root.child(notice);
+        }
+        root = root.child(grid::grid(v, t));
+    }
+    root.child(base::hairline(t)).child(bars::footer(v, k, t))
+}

@@ -24,10 +24,9 @@ hot = ["rune/hot"]
 
 [dependencies]
 anyhow.workspace = true
-calamine.workspace = true
-cfb.workspace = true
 chrono.workspace = true
 cowork-config.workspace = true
+cowork-office.workspace = true
 cowork-protocol.workspace = true
 cowork-visualization.workspace = true
 data-encoding.workspace = true

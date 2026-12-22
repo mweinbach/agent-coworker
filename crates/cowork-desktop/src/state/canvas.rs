@@ -289,19 +289,15 @@ fn tick_canvas_timers_impl(state: &mut AppState) -> bool {
 
 fn sync_preview_ui_impl(state: &mut AppState) {
     let preview_path = state.active_file_preview.as_ref().map(|p| p.path.as_str());
-    let spreadsheet = state
-        .active_file_preview
-        .as_ref()
-        .and_then(|p| p.spreadsheet.as_ref());
     let presentation = state
         .active_file_preview
         .as_ref()
         .and_then(|p| p.presentation.as_deref());
     state
         .preview_ui
-        .sync_for_all_previews(preview_path, spreadsheet, presentation);
+        .sync_for_presentation_data(preview_path, presentation);
     crate::views::preview::pdf::sync_open(state);
-    state.sync_sheet_selection();
+    state.sync_sheet();
 }
 
 fn workspace_paths_match_impl(state: &AppState, workspace_id: &str, lhs: &str, rhs: &str) -> bool {
@@ -1353,6 +1349,7 @@ fn apply_workspace_file_changed_impl(state: &mut AppState, workspace_id: &str, p
         && preview.workspace_id == workspace_id
         && state.workspace_paths_match(workspace_id, changed_path, &preview.path)
         && !state.sheet_has_edits()
+        && !state.is_own_sheet_version(params.get("version"))
     {
         // Office drafts keep the revision they opened. A subsequent save
         // checks it on the server, even if this notification arrived late.

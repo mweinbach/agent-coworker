@@ -58,7 +58,7 @@ impl Metrics {
         let columns = sheet
             .stored_area()
             .map_or(0, |a| a.right + 1)
-            .max(sheet.columns.iter().map(|c| c.first + 1).max().unwrap_or(0))
+            .max(sheet.columns.iter().map(|c| c.last + 1).max().unwrap_or(0))
             .min(MAX_COLS);
         let mut cols = vec![0.0];
         for col in 0..columns {

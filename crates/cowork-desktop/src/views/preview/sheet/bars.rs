@@ -743,11 +743,12 @@ fn tab(v: &SheetView, index: usize, k: &Kit, t: &ThemeTokens) -> El {
     }
     if let Some(color) = sheet.tab_color {
         tab = tab.child(
-            el().absolute(layout::SPACE_SM, 22.0)
-                .h(2.0)
+            row()
+                .absolute(0.0, 22.0)
                 .w_full()
-                .fill(rgb(color))
-                .inert(),
+                .px(layout::SPACE_SM)
+                .inert()
+                .child(el().h(2.0).grow(1.0).fill(rgb(color))),
         );
     }
     if is_shown {

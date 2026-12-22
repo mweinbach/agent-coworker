@@ -1,7 +1,5 @@
 //! The first macro of an .xlsx file. That type cannot hold macros, so they go into a copy.
 
-use std::path::Path;
-
 use rune::Tx;
 use rune_kit::Kit;
 use serde_json::{Value, json};
@@ -163,8 +161,9 @@ pub(in crate::views::preview::sheet) fn answer(
     }
     let new = new_name(&name, first.number).unwrap_or_default();
     v.shown_macros = None;
-    let path = Path::new(&path).with_file_name(new);
-    let path = path.to_string_lossy().into_owned();
+    // The separators stay as they are, so that the path is the same everywhere in the app.
+    let folder = path.rfind(['/', '\\']).map_or("", |at| &path[..=at]);
+    let path = format!("{folder}{new}");
     s.preview_ui.code_to_open = Some(path.clone());
     s.dispatch(Action::Native(NativeAction::LoadFilePreview {
         workspace_id: workspace.to_owned(),

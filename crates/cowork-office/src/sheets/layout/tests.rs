@@ -160,6 +160,22 @@ fn fills_borders_and_merged_cells_are_where_they_belong() {
 }
 
 #[test]
+fn a_width_for_many_columns_counts_beyond_the_last_filled_one() {
+    let bytes = made(json!([
+        {"op": "set", "range": "Data!A1", "value": "x"},
+        {"op": "columns", "columns": "Data!A:F", "width": 20},
+        {"op": "columns", "columns": "Data!H:XFD", "hidden": true},
+    ]));
+    let book = crate::sheets::read(&bytes, "b.xlsx").unwrap();
+    let metrics = Metrics::new(&book, &book.sheets[0]);
+    let width = |col: u32| metrics.x(col + 1) - metrics.x(col);
+    assert_eq!(width(5), width(0));
+    assert!(width(6) < width(5) && width(6) > 0.0);
+    assert_eq!((width(7), width(MAX_COLS - 1)), (0.0, 0.0));
+    assert_eq!(metrics.col_at(metrics.x(5) + 1.0), 5);
+}
+
+#[test]
 fn ranges_are_bounded_and_wrong_ones_are_explained() {
     let bytes = made(json!([{"op": "set", "range": "Data!A1", "values": numbers(3, 3)}]));
     let draw = |sheet: Option<&str>, area: &str| {

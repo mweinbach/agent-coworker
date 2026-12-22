@@ -6,9 +6,10 @@
 
 use std::collections::HashMap;
 
+use super::form::{close, open, timing_of};
 use super::presets::Wish;
 use super::read::{delay_of, sequences, trigger_of};
-use super::{Class, Effect, Part, Start};
+use super::{Cause, Class, Effect, Part, Start};
 use crate::slides::edit::Repeat;
 use crate::slides::xml::{Element, Node, snippet};
 
@@ -72,7 +73,7 @@ impl Entry {
 const ODD: &str = "The animations of this slide have an unusual form, so they can be played but not changed. Remove them all to start again.";
 
 /// How a sequence with this trigger is found: the main one has none.
-pub(crate) type Sequence<'a> = Option<&'a str>;
+pub(crate) type Sequence<'a> = Option<&'a Cause>;
 
 /// `p:par` with a time node that starts after a delay.
 fn group(delay: &str, children: Vec<Element>) -> Element {
@@ -207,7 +208,17 @@ fn event(kind: &str, name: &str, shape: Option<&str>) -> String {
     )
 }
 
-/// An empty sequence, for the main one or for clicks on a shape.
+/// The moment when a video or sound gets to a bookmark.
+fn passing(kind: &str, shape: &str, bookmark: &str) -> String {
+    use crate::slides::xml::escape;
+    format!(
+        r#"<p:{kind}><p:cond evt="onMediaBookmark" delay="0"><p:tgtEl><p14:bmkTgt spid="{}" bmkName="{}"/></p:tgtEl></p:cond></p:{kind}>"#,
+        escape(shape),
+        escape(bookmark)
+    )
+}
+
+/// An empty sequence, for the main one or for one that something else starts.
 fn new_sequence(trigger: Sequence<'_>) -> Result<Element, String> {
     let source = match trigger {
         None => format!(
@@ -215,18 +226,25 @@ fn new_sequence(trigger: Sequence<'_>) -> Result<Element, String> {
             event("prevCondLst", "onPrev", None),
             event("nextCondLst", "onNext", None)
         ),
-        Some(shape) => format!(
-            r#"<p:seq concurrent="1" nextAc="seek"><p:cTn id="0" restart="whenNotActive" fill="hold" evtFilter="cancelBubble" nodeType="interactiveSeq">{}<p:endSync evt="end" delay="0"><p:rtn val="all"/></p:endSync><p:childTnLst/></p:cTn>{}</p:seq>"#,
-            event("stCondLst", "onClick", Some(shape)),
-            event("nextCondLst", "onClick", Some(shape))
-        ),
+        Some(Cause { shape, bookmark }) => {
+            let at = |kind: &str| match bookmark {
+                Some(bookmark) => passing(kind, shape, bookmark),
+                None => event(kind, "onClick", Some(shape)),
+            };
+            format!(
+                r#"<p:seq concurrent="1" nextAc="seek"><p:cTn id="0" restart="whenNotActive" fill="hold" evtFilter="cancelBubble" nodeType="interactiveSeq">{}<p:endSync evt="end" delay="0"><p:rtn val="all"/></p:endSync><p:childTnLst/></p:cTn>{}</p:seq>"#,
+                at("stCondLst"),
+                at("nextCondLst")
+            )
+        }
     };
     snippet(&source)
 }
 
-/// The list that holds the sequences and the media, made when it is missing.
+/// The list that holds the sequences and the media, made when it is missing. [`tidy`] has to come
+/// after a change.
 pub(crate) fn root_list(slide: &mut Element) -> Result<&mut Element, String> {
-    if slide.child("timing").is_none() {
+    if open(slide).is_none() {
         let timing = snippet(
             r#"<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst/></p:cTn></p:par></p:tnLst></p:timing>"#,
         )?;
@@ -258,12 +276,12 @@ pub(crate) fn root_list(slide: &mut Element) -> Result<&mut Element, String> {
 fn is_sequence(e: &Element, trigger: Sequence<'_>) -> bool {
     e.is("seq")
         && e.child("cTn")
-            .is_some_and(|node| trigger_of(node) == trigger)
+            .is_some_and(|node| trigger_of(node).as_ref() == trigger)
 }
 
 /// The sequence with this trigger as it is now.
 pub(crate) fn sequence<'a>(slide: &'a Element, trigger: Sequence<'_>) -> Option<&'a Element> {
-    sequences(slide.child("timing")?).find(|node| trigger_of(node) == trigger)
+    sequences(timing_of(slide)?).find(|node| trigger_of(node).as_ref() == trigger)
 }
 
 /// Replaces the effects of a sequence.
@@ -317,12 +335,13 @@ pub(crate) fn put_entries(
 
 /// Numbers every time node again, renews the list of builds, and takes out timing that is empty.
 pub(crate) fn tidy(slide: &mut Element) {
-    let is_empty = slide
-        .path(&["timing", "tnLst", "par", "cTn"])
-        .is_some_and(|root| {
-            root.child("childTnLst")
-                .is_none_or(|list| list.elements().next().is_none())
-        });
+    let Some(timing) = open(slide) else {
+        return;
+    };
+    let is_empty = timing.path(&["tnLst", "par", "cTn"]).is_some_and(|root| {
+        root.child("childTnLst")
+            .is_none_or(|list| list.elements().next().is_none())
+    });
     if is_empty {
         slide.remove("timing");
         return;
@@ -393,6 +412,7 @@ pub(crate) fn tidy(slide: &mut Element) {
         }
     });
     list_builds(timing, &shapes);
+    close(slide);
 }
 
 /// The entries of `p:bldLst` say how the text of each animated shape is built up.
@@ -524,7 +544,7 @@ pub(crate) fn set_repeat(entry: &mut Entry, repeat: Repeat) {
 /// A number for a new list of builds of a shape.
 pub(crate) fn next_group(slide: &Element, shape: &str) -> u32 {
     let mut next = 0;
-    if let Some(timing) = slide.child("timing") {
+    if let Some(timing) = timing_of(slide) {
         timing.walk(&mut |e| {
             if e.is("cTn")
                 && let Some(group) = e.attr("grpId").and_then(|g| g.parse::<u32>().ok())
@@ -539,7 +559,7 @@ pub(crate) fn next_group(slide: &Element, shape: &str) -> u32 {
 
 /// Takes out every animation. Media stays, and still plays on a click.
 pub(crate) fn clear(slide: &mut Element) {
-    let list = slide.path_mut(&["timing", "tnLst", "par", "cTn", "childTnLst"]);
+    let list = open(slide).and_then(|t| t.path_mut(&["tnLst", "par", "cTn", "childTnLst"]));
     if let Some(list) = list {
         list.children.retain(|n| {
             let Node::Element(e) = n else {

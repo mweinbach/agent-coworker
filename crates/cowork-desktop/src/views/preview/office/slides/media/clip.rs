@@ -1,15 +1,21 @@
 //! One video or sound that plays, with the settings the presentation gives it.
 
-use cowork_office::slides::{Command, Media};
+use std::sync::Arc;
+
+use cowork_office::slides::{Caption, Command, Media};
 use rune::media::{MediaSource, Player, PlayerState};
 use rune::{El, SurfaceFit, Waker, el};
 
-use super::find::Problem;
+use super::find::{Film, Problem};
 
 /// How often the volume follows a fade, and the clock on screen the time.
 const FADE_STEP: f64 = 1.0 / 30.0;
 /// A clip is over this close to its end, since players stop a little before it.
 const NEAR: f64 = 0.02;
+/// How soon to look again for a bookmark or caption that is due.
+const MARK_STEP: f64 = 0.01;
+/// Captions that may be there at once. Of more, only the last ones are looked at.
+const MAX_OVERLAP: usize = 8;
 
 /// The piece of a file that plays, in seconds.
 #[derive(Clone, Copy, Debug)]
@@ -69,17 +75,90 @@ pub(in super::super) struct Clip {
     player: Option<Player>,
     state: State,
     waker: Option<Waker>,
+    captions: Arc<[Vec<Caption>]>,
+    /// The captions on screen, by track.
+    shown: Vec<Option<usize>>,
+    /// Bookmarks before this time of the file were passed.
+    seen: f64,
+    passed: Vec<String>,
+}
+
+/// The caption for a moment. The last one that started counts.
+fn caption_at(list: &[Caption], at: f64) -> Option<usize> {
+    let at = at as f32;
+    let next = list.partition_point(|own| own.from <= at);
+    let near = next.saturating_sub(MAX_OVERLAP)..next;
+    near.rev().find(|i| list[*i].to > at)
 }
 
 impl Clip {
-    pub fn new(media: Media, source: Result<MediaSource, Problem>, waker: Option<Waker>) -> Self {
+    pub fn new(film: Film, waker: Option<Waker>) -> Self {
         Self {
-            media,
-            source,
+            media: film.media,
+            source: film.source,
             player: None,
             state: State::Stopped,
             waker,
+            shown: vec![None; film.captions.len()],
+            captions: film.captions,
+            seen: 0.0,
+            passed: Vec::new(),
         }
+    }
+
+    /// Whether its captions go over its own picture.
+    pub fn has_captions_on_it(&self) -> bool {
+        self.media.is_video && !self.media.captions_on_slide && !self.media.full_screen
+    }
+
+    /// The words to show now, when there is this track.
+    pub fn caption(&self, track: usize) -> Option<&str> {
+        let own = (*self.shown.get(track)?)?;
+        let own = self.captions.get(track)?.get(own)?;
+        self.is_on().then_some(own.text.as_str())
+    }
+
+    /// The names of the bookmarks it came to since they were last taken.
+    pub fn passed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.passed)
+    }
+
+    /// The source, once more, for a picture of it.
+    pub fn source(&self) -> Option<&MediaSource> {
+        self.source.as_ref().ok()
+    }
+
+    /// Notes the bookmarks up to a time of the file.
+    fn pass(&mut self, to: f64) {
+        let own = self.media.bookmarks.iter();
+        let own = own.filter(|b| (self.seen..to).contains(&f64::from(b.at)));
+        self.passed.extend(own.map(|b| b.name.clone()));
+        self.seen = self.seen.max(to);
+    }
+
+    /// Finds the captions of a time of the file. Returns whether they changed.
+    fn follow_captions(&mut self, at: f64) -> bool {
+        let mut changed = false;
+        for (list, shown) in self.captions.iter().zip(&mut self.shown) {
+            let now = caption_at(list, at);
+            changed |= std::mem::replace(shown, now) != now;
+        }
+        changed
+    }
+
+    /// When the next bookmark or caption comes, as a time of the file.
+    fn next_mark(&self, at: f64) -> Option<f64> {
+        let marks = self.media.bookmarks.iter().map(|b| f64::from(b.at));
+        // A bookmark counts just after its time.
+        let marks = marks.filter(|b| *b >= self.seen).map(|b| b + 0.001);
+        let captions = self.captions.iter().zip(&self.shown);
+        let captions = captions.flat_map(|(list, shown)| {
+            let next = list.partition_point(|own| f64::from(own.from) <= at);
+            let next = list.get(next).map(|own| f64::from(own.from));
+            let end = shown.and_then(|i| list.get(i)).map(|own| f64::from(own.to));
+            [next, end].into_iter().flatten()
+        });
+        marks.chain(captions).reduce(f64::min)
     }
 
     /// Opens the file, so that it starts without a wait.
@@ -139,9 +218,11 @@ impl Clip {
         self.prepare();
         let start = f64::from(self.media.trim.0);
         let Some(player) = &self.player else { return };
-        player.seek(start + from.max(0.0));
+        let at = start + from.max(0.0);
+        player.seek(at);
         player.play();
         self.state = State::Playing;
+        self.seen = at;
         self.adjust();
     }
 
@@ -188,6 +269,8 @@ impl Clip {
         } else {
             player.seek_fast(to);
         }
+        self.seen = to;
+        self.follow_captions(to);
         if !self.is_on() {
             self.state = State::Paused;
         }
@@ -230,17 +313,22 @@ impl Clip {
             return false;
         }
         let end = self.span().end;
-        let is_over = end.is_some_and(|end| player.time() >= end - NEAR);
+        let at = player.time();
+        let is_over = end.is_some_and(|end| at >= end - NEAR);
         if !is_over && state != PlayerState::Ended {
             self.adjust();
-            return false;
+            self.pass(at);
+            return self.follow_captions(at);
         }
+        if !self.media.loops {
+            player.pause();
+            self.state = State::Over;
+        }
+        self.pass(end.unwrap_or(at).max(at));
         if self.media.loops {
             self.play(0.0);
-            return false;
+            return self.follow_captions(self.media.trim.0.into());
         }
-        player.pause();
-        self.state = State::Over;
         true
     }
 
@@ -248,7 +336,10 @@ impl Clip {
     /// loaded or ended.
     pub fn rest(&self) -> Option<f64> {
         let player = self.player.as_ref().filter(|_| self.is_playing())?;
-        self.span().rest(player.time())
+        let at = player.time();
+        let mark = self.next_mark(at).map(|next| (next - at).max(MARK_STEP));
+        let rest = self.span().rest(at);
+        rest.into_iter().chain(mark).reduce(f64::min)
     }
 
     /// Whether the slide shows it at all now.
@@ -268,6 +359,26 @@ impl Clip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_caption_that_started_last_is_shown() {
+        let own = |from: f32, to: f32| Caption {
+            from,
+            to,
+            text: "Hi".into(),
+        };
+        let list = [own(1.0, 5.0), own(2.0, 3.0), own(6.0, 7.0)];
+        for (at, found) in [
+            (0.5, None),
+            (1.0, Some(0)),
+            (2.5, Some(1)),
+            (3.0, Some(0)),
+            (5.5, None),
+            (6.9, Some(2)),
+        ] {
+            assert_eq!(caption_at(&list, at), found, "{at}");
+        }
+    }
 
     #[test]
     fn sound_comes_and_goes_within_the_piece_that_plays() {

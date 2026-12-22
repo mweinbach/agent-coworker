@@ -93,10 +93,14 @@ Each line is one entry of `operations`. Shape ids come from `slides_read`.
 {"op": "add_media", "slide": "steps", "path": "welcome.wav", "x": 860, "y": 440, "start": "automatic", "volume": 60, "across_slides": true}
 {"op": "add_media", "slide": "steps", "link": "clips/demo.mp4", "x": 80, "y": 280, "width": 320, "poster": "office.png", "length": 95, "ref": "demo"}
 {"op": "set_media", "shape": "demo", "start": "in_sequence", "loop": true, "full_screen": false}
+{"op": "set_media", "shape": "demo", "bookmarks": [{"name": "Result", "time": 42}], "trim_start": 3, "fade_out": 1}
+{"op": "add_animation", "shape": "two", "effect": "fade", "trigger": "demo", "bookmark": "Result"}
+{"op": "set_media", "shape": "demo", "captions": "demo.vtt", "captions_label": "English", "captions_language": "en-US"}
 ```
 
 - `path` puts the file in the deck. Use MP4 (H.264 and AAC) for video, and M4A, MP3, or WAV for sound. Those play everywhere.
-- `link` leaves the file where it is, as seen from the deck's folder. The deck stays small, but the file must travel with it. A deck over 28 MB cannot be edited in the Cowork app, so link to large videos. Linked files cannot be trimmed or faded.
+- `link` leaves the file where it is, as seen from the deck's folder. The deck stays small, but the file must travel with it. A deck over 28 MB cannot be edited in the Cowork app, so link to large videos.- `bookmarks` names moments of the file. An animation with `trigger` and `bookmark` starts when the video or sound gets there. The list replaces the one before, and its times count from the start of the whole file, also when it is trimmed.
+- `captions` takes a WebVTT file (`.vtt`) for one language. Another `captions_label` adds a language, the same one replaces it, and `none` removes all.
 - Web addresses cannot be used. Put a text link on the slide for a video that is online.
 - Give a video a `poster`, since otherwise it shows a plain dark frame until it plays.
 

@@ -4,17 +4,18 @@ use serde_json::{Value, json};
 
 use super::clip::{Brought, Origin};
 use super::{Args, Editor, Named, element_of, shape_paths};
+use crate::slides::motion::form::timing_of;
 use crate::slides::motion::presets::Wish;
 use crate::slides::motion::transition::{NewTransition, find as find_transition};
 use crate::slides::motion::write::{
     Entry, clear, entries, new_effect, next_group, put_entries, sequence, set_repeat, stretch,
 };
-use crate::slides::motion::{Class, Effect, EffectKind, Part, Row, Start, Timeline};
+use crate::slides::motion::{Cause, Class, Effect, EffectKind, Part, Row, Start, Timeline};
 use crate::slides::xml::Element;
 
 /// One line of the animation list, with where its effects are in their sequence.
 struct Place {
-    trigger: Option<String>,
+    trigger: Option<Cause>,
     from: usize,
     count: usize,
 }
@@ -191,7 +192,7 @@ impl Editor<'_> {
         &self,
         part: &str,
         timeline: &Timeline,
-        trigger: Option<&str>,
+        trigger: Option<&Cause>,
     ) -> Result<Vec<Entry>, String> {
         let doc = self.deck.package.xml(part)?;
         match sequence(&doc.root, trigger) {
@@ -285,23 +286,51 @@ impl Editor<'_> {
         }
         timing.start.get_or_insert(Start::Click);
         let parts = self.parts(&part, &id, args.flag("by_paragraph")? == Some(true))?;
-        let trigger = match args.get("trigger") {
-            Some(value) => Some(self.shape_at(args, value)?.1),
-            None => None,
-        };
+        let trigger = self.cause(args, &part, None)?;
         let mut new = self.effects(&part, &id, &wish, &parts, None)?;
         timing.write(&mut new, wish.seconds);
         self.give_sound(args, &part, &mut new)?;
         let timeline = self.timeline(&part)?;
-        let mut list = self.entries(&part, &timeline, trigger.as_deref())?;
+        let mut list = self.entries(&part, &timeline, trigger.as_ref())?;
         let at = match args.count("position")? {
             None => list.len(),
-            Some(position) => row_start(&timeline, trigger.as_deref(), position, list.len())?,
+            Some(position) => row_start(&timeline, trigger.as_ref(), position, list.len())?,
         };
         list.splice(at..at, new);
-        put_entries(self.root(&part)?, trigger.as_deref(), list)?;
+        put_entries(self.root(&part)?, trigger.as_ref(), list)?;
         self.remember(args, Named::Shape(part.clone(), id.clone()))?;
-        self.told(&part, trigger.as_deref(), at)
+        self.told(&part, trigger.as_ref(), at)
+    }
+
+    /// What starts an animation when it is not the next click. `old` is what did before.
+    fn cause(
+        &self,
+        args: &Args<'_>,
+        part: &str,
+        old: Option<&Cause>,
+    ) -> Result<Option<Cause>, String> {
+        let bookmark = args.text("bookmark")?;
+        let shape = match (args.get("trigger"), bookmark, old) {
+            (None, None, old) => return Ok(old.cloned()),
+            (Some(value), None, _) if value == "none" => return Ok(None),
+            (Some(value), ..) => self.shape_at(args, value)?.1,
+            (None, Some(_), Some(old)) => old.shape.clone(),
+            (None, Some(_), None) => {
+                return Err("Give the video or sound that has the bookmark in 'trigger'.".into());
+            }
+        };
+        if let Some(name) = bookmark {
+            let media = self.media_of(part, &shape)?;
+            if !media.bookmarks.iter().any(|own| own.name == name) {
+                return Err(format!(
+                    "This video or sound has no bookmark '{name}'. Set its bookmarks with set_media first."
+                ));
+            }
+        }
+        Ok(Some(Cause {
+            shape,
+            bookmark: bookmark.map(str::to_owned),
+        }))
     }
 
     pub(super) fn change_animation(&mut self, args: &Args<'_>) -> Result<Value, String> {
@@ -314,7 +343,7 @@ impl Editor<'_> {
 
     fn timing(&self, part: &str) -> Result<Option<Element>, String> {
         let doc = self.deck.package.xml(part)?;
-        Ok(doc.root.child("timing").cloned())
+        Ok(timing_of(&doc.root).cloned())
     }
 
     /// Takes the files of sounds out that no animation plays any more.
@@ -325,7 +354,7 @@ impl Editor<'_> {
     fn change_one(&mut self, args: &Args<'_>, part: &str) -> Result<Value, String> {
         let timeline = self.timeline(part)?;
         let (_, place) = self.animation(args, &timeline)?;
-        let trigger = place.trigger.as_deref();
+        let trigger = place.trigger.as_ref();
         let mut list = self.entries(part, &timeline, trigger)?;
         let effects = effects_of(&timeline, trigger);
         let mut range = place.from..place.from + place.count;
@@ -383,11 +412,7 @@ impl Editor<'_> {
             timing.write(&mut list[range.clone()], first.pace.duration);
         }
         self.give_sound(args, part, &mut list[range.clone()])?;
-        let other = match args.get("trigger") {
-            None => place.trigger.clone(),
-            Some(value) if value == "none" => None,
-            Some(value) => Some(self.shape_at(args, value)?.1),
-        };
+        let other = self.cause(args, part, trigger)?;
         if other == place.trigger {
             put_entries(self.root(part)?, trigger, list)?;
             return self.told(part, trigger, place.from);
@@ -396,11 +421,11 @@ impl Editor<'_> {
         let own: Vec<Entry> = list.drain(range).collect();
         put_entries(self.root(part)?, trigger, list)?;
         let timeline = self.timeline(part)?;
-        let mut list = self.entries(part, &timeline, other.as_deref())?;
+        let mut list = self.entries(part, &timeline, other.as_ref())?;
         let at = list.len();
         list.extend(own);
-        put_entries(self.root(part)?, other.as_deref(), list)?;
-        self.told(part, other.as_deref(), at)
+        put_entries(self.root(part)?, other.as_ref(), list)?;
+        self.told(part, other.as_ref(), at)
     }
 
     /// Sets or takes away the sound of new or changed effects.
@@ -424,7 +449,7 @@ impl Editor<'_> {
         let timeline = self.timeline(&part)?;
         let (_, place) = self.animation(args, &timeline)?;
         let to = args.count("position")?.ok_or("'position' is required.")?;
-        let trigger = place.trigger.as_deref();
+        let trigger = place.trigger.as_ref();
         let mut list = self.entries(&part, &timeline, trigger)?;
         // The place counts without the effect itself.
         let own: Vec<Entry> = list.drain(place.from..place.from + place.count).collect();
@@ -495,7 +520,7 @@ impl Editor<'_> {
         // From the last to the first, so that the others keep their places.
         for place in gone.iter().rev() {
             let timeline = self.timeline(&part)?;
-            let trigger = place.trigger.as_deref();
+            let trigger = place.trigger.as_ref();
             let mut list = self.entries(&part, &timeline, trigger)?;
             list.drain(place.from..place.from + place.count);
             put_entries(self.root(&part)?, trigger, list)?;
@@ -505,10 +530,10 @@ impl Editor<'_> {
     }
 
     /// Says which number the animation at a place of a sequence has now.
-    fn told(&self, part: &str, trigger: Option<&str>, at: usize) -> Result<Value, String> {
+    fn told(&self, part: &str, trigger: Option<&Cause>, at: usize) -> Result<Value, String> {
         let timeline = self.timeline(part)?;
         let own =
-            |p: &Place| p.trigger.as_deref() == trigger && (p.from..p.from + p.count).contains(&at);
+            |p: &Place| p.trigger.as_ref() == trigger && (p.from..p.from + p.count).contains(&at);
         let number = places(&timeline).iter().position(own).map(|i| i + 1);
         let shape = effects_of(&timeline, trigger)
             .get(at)
@@ -542,7 +567,7 @@ impl Editor<'_> {
     ) -> Result<(), String> {
         let chain = from.chain(source)?;
         let slide = &chain.slide.root;
-        if slide.child("timing").is_none() {
+        if timing_of(slide).is_none() {
             return Ok(());
         }
         let timeline = Timeline::read(slide, &chain.scheme);
@@ -552,14 +577,18 @@ impl Editor<'_> {
         };
         let mut brought = Brought::default();
         let mut triggers = vec![None];
-        triggers.extend(timeline.triggers.iter().map(|t| Some(t.shape.as_str())));
+        triggers.extend(timeline.triggers.iter().map(|t| Some(&t.cause)));
         for trigger in triggers {
-            let own_trigger = match trigger.map(|t| numbers.get(t)) {
-                // Clicks on a shape that did not come along start nothing.
-                Some(None) => continue,
-                Some(Some(new)) => Some(new.as_str()),
+            let own_trigger = match trigger.map(|t| (numbers.get(&t.shape), &t.bookmark)) {
+                // A shape that did not come along starts nothing.
+                Some((None, _)) => continue,
+                Some((Some(new), bookmark)) => Some(Cause {
+                    shape: new.clone(),
+                    bookmark: bookmark.clone(),
+                }),
                 None => None,
             };
+            let own_trigger = own_trigger.as_ref();
             // A list in an unusual form stays behind, and the shapes come without it.
             let effects = effects_of(&timeline, trigger);
             let Some(Ok(list)) = sequence(slide, trigger).map(|own| entries(own, &effects)) else {
@@ -680,10 +709,10 @@ fn point_at_paragraph(e: &mut Element, n: usize) {
 }
 
 /// The effects of a sequence in one list.
-pub(super) fn effects_of<'a>(timeline: &'a Timeline, trigger: Option<&str>) -> Vec<&'a Effect> {
+pub(super) fn effects_of<'a>(timeline: &'a Timeline, trigger: Option<&Cause>) -> Vec<&'a Effect> {
     let steps = match trigger {
         None => &timeline.steps,
-        Some(shape) => match timeline.triggers.iter().find(|t| t.shape == shape) {
+        Some(cause) => match timeline.triggers.iter().find(|t| t.cause == *cause) {
             Some(own) => &own.steps,
             None => return Vec::new(),
         },
@@ -695,11 +724,11 @@ fn places(timeline: &Timeline) -> Vec<Place> {
     let mut out: Vec<Place> = Vec::new();
     for Row { effects, trigger } in timeline.rows() {
         let from = match out.last() {
-            Some(last) if last.trigger.as_deref() == trigger => last.from + last.count,
+            Some(last) if last.trigger.as_ref() == trigger => last.from + last.count,
             _ => 0,
         };
         out.push(Place {
-            trigger: trigger.map(str::to_owned),
+            trigger: trigger.cloned(),
             from,
             count: effects.len(),
         });
@@ -710,7 +739,7 @@ fn places(timeline: &Timeline) -> Vec<Place> {
 /// Where in a sequence a new line has to go to get a number in the whole list.
 fn row_start(
     timeline: &Timeline,
-    trigger: Option<&str>,
+    trigger: Option<&Cause>,
     position: usize,
     end: usize,
 ) -> Result<usize, String> {
@@ -723,6 +752,6 @@ fn row_start(
     }
     let own = places
         .get(position - 1)
-        .filter(|p| p.trigger.as_deref() == trigger);
+        .filter(|p| p.trigger.as_ref() == trigger);
     Ok(own.map_or(end, |p| p.from))
 }

@@ -4,13 +4,13 @@ use std::hash::{BuildHasher as _, RandomState};
 
 use cowork_office::render::{Color, Page, RasterOptions, Rect, rasterize};
 use cowork_office::slides::{
-    Deck, Layer, Media, Paint, Part, Piece, ShapeBox, Sound, Stage, Timeline, Transition,
-    TransitionKind, View,
+    Deck, Layer, Paint, Part, Piece, ShapeBox, Sound, Stage, Timeline, Transition, TransitionKind,
+    View,
 };
 use rune::Pixels;
 use rune::media::MediaSource;
 
-use super::super::media::{Place, Problem};
+use super::super::media::{Film, Place, Problem};
 
 /// Pictures of one slide together, in areas of the slide. More are drawn less sharp.
 const MAX_AREA: f32 = 6.0;
@@ -103,7 +103,7 @@ pub(in super::super) struct Scene {
     pub timeline: Timeline,
     pub transition: Option<Transition>,
     /// Video and sound with their files.
-    pub media: Vec<(Media, Result<MediaSource, Problem>)>,
+    pub media: Vec<Film>,
     /// What transitions and animations let hear.
     pub sounds: Vec<(Sound, Result<MediaSource, Problem>)>,
     pub morph: Option<Morph>,
@@ -254,12 +254,7 @@ impl SceneWant {
             }
         }
         let media = std::mem::take(&mut stage.media).into_iter();
-        let media: Vec<_> = media
-            .map(|media| {
-                let source = self.place.find(deck, &media);
-                (media, source)
-            })
-            .collect();
+        let media: Vec<Film> = media.map(|media| self.place.film(deck, media)).collect();
         let sounds = self.sounds(deck, &stage);
         let scale = self.width as f32 / stage.width.max(1.0);
         let shade = shade.filter(|_| stage.transition.is_some());

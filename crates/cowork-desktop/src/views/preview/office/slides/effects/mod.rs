@@ -12,6 +12,7 @@ pub(super) use self::menus::{Choice, rows};
 pub(super) use self::panel::{beside, toggle};
 pub(super) use self::rehearsal::{Rehearsal, stage, stop, tick};
 use super::show::Moves;
+use super::worker::Cover;
 use super::{DeckEditor, Reach};
 
 /// The numbers of the panel that can be typed.
@@ -75,7 +76,7 @@ fn transition_fields(own: Option<&Transition>) -> Value {
 /// without saying, and its own settings say how it starts.
 fn is_listed(own: &Row<'_>) -> bool {
     let first = own.first();
-    first.class != Class::Media || own.trigger != Some(first.shape.as_str())
+    first.class != Class::Media || !own.trigger.is_some_and(|t| t.is_click_on(&first.shape))
 }
 
 impl DeckEditor {
@@ -293,14 +294,74 @@ impl DeckEditor {
         }
     }
 
-    fn change_media(&mut self, mut op: Value) {
-        let Some(shape) = self.chosen_media().map(|m| m.shape.clone()) else {
+    /// Where the editor plays a video or sound now, in seconds of what is left of it.
+    fn moment(&self, media: &Media) -> Option<f64> {
+        let open = self.preview.as_ref()?;
+        (open.of.slide == self.slide && open.of.media == *media).then(|| open.moment())?
+    }
+
+    fn change_bookmarks(&mut self, change: impl FnOnce(&mut Vec<Value>)) {
+        let Some(media) = self.chosen_media() else {
+            return;
+        };
+        let own = media.bookmarks.iter();
+        let own = own.map(|own| json!({ "name": own.name, "time": own.at }));
+        let mut own: Vec<Value> = own.collect();
+        change(&mut own);
+        self.change_media(json!({ "bookmarks": own }));
+    }
+
+    fn add_bookmark(&mut self) {
+        let Some(media) = self.chosen_media() else {
+            return;
+        };
+        let Some(at) = self.moment(media) else { return };
+        let at = at + f64::from(media.trim.0);
+        let is_free = |n: &usize| {
+            let name = format!("Bookmark {n}");
+            media.bookmarks.iter().all(|own| own.name != name)
+        };
+        let number = (1..).find(is_free).unwrap_or_default();
+        self.change_bookmarks(|own| {
+            own.push(json!({ "name": format!("Bookmark {number}"), "time": at }));
+        });
+    }
+
+    fn remove_bookmark(&mut self, name: &str) {
+        self.change_bookmarks(|own| own.retain(|own| own["name"] != name));
+    }
+
+    /// Asks for the picture of a video at the moment where it is.
+    fn choose_cover(&mut self) {
+        let Some((media, op)) = self.chosen_media().zip(self.media_op()) else {
+            return;
+        };
+        let source = self.preview.as_ref().and_then(|p| p.source());
+        let (Some(at), Some(source)) = (self.moment(media), source) else {
+            return;
+        };
+        let cover = Cover {
+            source: source.clone(),
+            at: at + f64::from(media.trim.0),
+            op,
+        };
+        self.worker.make_cover(cover);
+    }
+
+    /// The operation that changes the chosen video or sound.
+    fn media_op(&self) -> Option<Value> {
+        let shape = &self.chosen_media()?.shape;
+        Some(json!({ "op": "set_media", "slide": self.slide, "shape": shape }))
+    }
+
+    fn change_media(&mut self, fields: Value) {
+        let (Some(mut op), Value::Object(fields)) = (self.media_op(), fields) else {
             return;
         };
         if self.finish_editing() {
-            op["op"] = "set_media".into();
-            op["slide"] = self.slide.clone().into();
-            op["shape"] = shape.into();
+            for (name, value) in fields {
+                op[name] = value;
+            }
             self.edit(Reach::Slide, vec![op]);
         }
     }

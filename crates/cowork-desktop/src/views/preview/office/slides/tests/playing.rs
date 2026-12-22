@@ -72,6 +72,18 @@ mod with_a_player {
         deck(rt).preview.as_ref().map(Preview::clip)
     }
 
+    fn select(rt: &mut Runtime<AppState>, shape: &str) {
+        rt.update(|s, _| {
+            with(s, |e| e.selected = vec![shape.to_owned()]);
+        });
+        rt.frame(0.016);
+    }
+
+    fn scroll_to(rt: &mut Runtime<AppState>, control: &str) {
+        rt.update(|_, tx| tx.scroll_into_view_in("slides-motion-body", control));
+        rt.frame(1.0);
+    }
+
     fn show(rt: &mut Runtime<AppState>) {
         click(rt, "slides-present");
         assert!(deck(rt).is_showing());
@@ -130,6 +142,108 @@ mod with_a_player {
         wait(&mut rt, 0.1);
         assert_eq!(deck(&rt).index(), 0);
         assert!(!deck(&rt).sounds());
+    }
+
+    #[test]
+    fn a_bookmark_in_a_sound_starts_an_animation() {
+        let mut rt = open_sounds(json!({ "start": "automatic", "trim_start": 0.25 }), None);
+        let media = sound_shape(&rt);
+        let title = deck(&rt).shapes()[0].id.clone();
+        rt.update(|s, _| {
+            let operations = vec![
+                json!({ "op": "set_media", "slide": 1, "shape": media, "bookmarks": [{ "name": "Now", "time": 0.75 }] }),
+                json!({ "op": "add_animation", "slide": 1, "shape": title, "effect": "appear", "trigger": media, "bookmark": "Now" }),
+            ];
+            with(s, |e| e.edit(Reach::Slide, operations))
+                .unwrap()
+                .unwrap();
+        });
+        show(&mut rt);
+        assert_eq!(
+            deck(&rt).moving().as_deref(),
+            Some(&*format!("slides-show-{title}"))
+        );
+        let own = format!("slides-show-{title}");
+        wait(&mut rt, 0.2);
+        assert!(rt.presented(&own).is_none());
+        wait(&mut rt, 0.6);
+        assert!(rt.presented(&own).is_some());
+    }
+
+    #[test]
+    fn captions_are_shown_and_can_be_turned_off() {
+        let mut rt = open_sounds(json!({ "start": "automatic" }), None);
+        let op = json!({ "op": "set_media", "slide": 1, "shape": sound_shape(&rt) });
+        let words = b"WEBVTT\n\n00:00.300 --> 00:01.200\nHello\n".to_vec();
+        rt.update(|s, _| {
+            let path = std::path::Path::new("talk.en.vtt");
+            with(s, |e| e.place_captions(path, op, Ok(words)));
+        });
+        show(&mut rt);
+        wait(&mut rt, 0.1);
+        assert!(rt.presented("slides-show-caption").is_none());
+        wait(&mut rt, 0.4);
+        assert!(rt.presented("slides-show-caption").is_some());
+        let letter = |rt: &mut Runtime<AppState>| press_key(rt, Key::Text("c".into()));
+        letter(&mut rt);
+        assert!(rt.presented("slides-show-caption").is_none());
+        assert!(rt.presented("slides-show-notice").is_some());
+        letter(&mut rt);
+        assert!(rt.presented("slides-show-caption").is_some());
+        wait(&mut rt, 1.0);
+        assert!(rt.presented("slides-show-caption").is_none());
+        // What was switched is said for a moment only.
+        wait(&mut rt, 1.5);
+        assert!(rt.presented("slides-show-notice").is_none());
+    }
+
+    #[test]
+    fn bookmarks_are_set_where_the_sound_is_and_start_animations() {
+        let mut rt = open_sounds(json!({}), None);
+        let media = sound_shape(&rt);
+        let title = deck(&rt).shapes()[0].id.clone();
+        click(&mut rt, "slides-motion-toggle");
+        select(&mut rt, &media);
+        assert!(rt.presented("slides-motion-mark").is_none());
+        let button = format!("slides-media-{media}");
+        click(&mut rt, &button);
+        wait(&mut rt, 0.5);
+        click(&mut rt, &button);
+        let at = clip(&rt).unwrap().progress().0;
+        for _ in 0..2 {
+            scroll_to(&mut rt, "slides-motion-mark");
+            click(&mut rt, "slides-motion-mark");
+        }
+        // The sound stays open where it was.
+        assert!(clip(&rt).is_some());
+        let own = deck(&rt).motion.as_ref().unwrap().motion.media[0].clone();
+        assert_eq!(own.bookmarks.len(), 2);
+        assert!(
+            (f64::from(own.bookmarks[0].at) - at).abs() < 1e-3,
+            "{own:?}"
+        );
+        scroll_to(&mut rt, "slides-motion-unmark-Bookmark 2");
+        click(&mut rt, "slides-motion-unmark-Bookmark 2");
+        let own = deck(&rt).motion.as_ref().unwrap().motion.media[0].clone();
+        assert_eq!(own.bookmarks.len(), 1);
+
+        select(&mut rt, &title);
+        rt.update(|s, _| {
+            with(s, |e| e.add_animation("fade", "entrance", false));
+        });
+        rt.frame(0.016);
+        scroll_to(&mut rt, "slides-motion-Start");
+        click(&mut rt, "slides-motion-Start");
+        let mark = format!("slides-motion-mark-{media}-Bookmark 1");
+        rt.update(|_, tx| tx.scroll_into_view(mark.clone()));
+        rt.frame(1.0);
+        click(&mut rt, &mark);
+        let timeline = &deck(&rt).motion.as_ref().unwrap().motion.timeline;
+        let causes = timeline
+            .triggers
+            .iter()
+            .map(|t| t.cause.bookmark.as_deref());
+        assert_eq!(causes.flatten().collect::<Vec<_>>(), ["Bookmark 1"]);
     }
 
     #[test]

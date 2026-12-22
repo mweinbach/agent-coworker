@@ -265,7 +265,7 @@ const OPERATIONS: [(&str, &str); 48] = [
     ),
     (
         "add_animation",
-        "shape, effect, kind? (default: what the effect is for), direction?, start?, delay?, duration?, repeat?, by_paragraph?, trigger?, position?, ref?, color? (needed for fill_color, line_color, and font_color), size? (grow_shrink, percent), degrees? (spin), transparency? (percent), path? (custom_path), sound? (as in set_transition)",
+        "shape, effect, kind? (default: what the effect is for), direction?, start?, delay?, duration?, repeat?, by_paragraph?, trigger?, bookmark?, position?, ref?, color? (needed for fill_color, line_color, and font_color), size? (grow_shrink, percent), degrees? (spin), transparency? (percent), path? (custom_path), sound? (as in set_transition)",
     ),
     (
         "change_animation",
@@ -311,7 +311,7 @@ const OPERATIONS: [(&str, &str); 48] = [
     ("replace_picture", "shape, path: keeps position and size"),
     (
         "add_media",
-        "slide, path (a video or sound file to put in the deck) or link (to leave it outside, for large files), x?, y?, width?, height?, poster?, length?, start?, volume?, muted?, loop?, hide_when_stopped?, full_screen?, rewind?, across_slides?, trim_start?, trim_end?, fade_in?, fade_out?, ref?",
+        "slide, path (a video or sound file to put in the deck) or link (to leave it outside, for large files), x?, y?, width?, height?, poster?, length?, start?, volume?, muted?, loop?, hide_when_stopped?, full_screen?, rewind?, across_slides?, trim_start?, trim_end?, fade_in?, fade_out?, bookmarks?, captions?, captions_label?, captions_language?, ref?",
     ),
     (
         "set_media",
@@ -639,6 +639,11 @@ fn motion_fields() -> Map<String, Value> {
         "trigger": { "type": ["string", "integer"], "description": "A shape. The animation plays when that shape is clicked." },
         "degrees": { "type": "number" },
         "transparency": { "type": "number", "minimum": 0, "maximum": 100 },
+        "bookmark": { "type": "string", "description": "With 'trigger': the animation plays when this bookmark of that video or sound is reached, instead of at a click." },
+        "bookmarks": { "type": "array", "items": { "type": "object" }, "description": "All moments of a video or sound where animations can start, each with name and time in seconds of the whole file. A bookmark where an animation starts has to stay." },
+        "captions": { "type": "string", "description": "Path to a WebVTT file with what is said, or 'none' to remove all captions. Each captions_label is one track." },
+        "captions_label": { "type": "string", "description": "Such as English." },
+        "captions_language": { "type": "string", "description": "Such as en-US." },
         "poster": { "type": "string", "description": "Path to a picture that shows until the video plays." },
         "length": { "type": "number", "description": "How long the file is in seconds, for a linked file." },
         "volume": { "type": "number", "minimum": 0, "maximum": 100 },
@@ -650,7 +655,7 @@ fn motion_fields() -> Map<String, Value> {
         "full_screen": { "type": "boolean" },
         "rewind": { "type": "boolean", "description": "Go back to the start after playing." },
         "across_slides": { "type": "boolean", "description": "Go on playing on the slides that follow." },
-        "trim_start": { "type": "number", "minimum": 0, "description": "Seconds to leave out at the start. Not for linked files." },
+        "trim_start": { "type": "number", "minimum": 0, "description": "Seconds to leave out at the start." },
         "trim_end": { "type": "number", "minimum": 0, "description": "Seconds to leave out at the end." },
         "fade_in": { "type": "number", "minimum": 0, "description": "Seconds." },
         "fade_out": { "type": "number", "minimum": 0, "description": "Seconds." }

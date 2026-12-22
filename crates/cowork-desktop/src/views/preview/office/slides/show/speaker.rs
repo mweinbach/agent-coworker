@@ -4,7 +4,7 @@ use cowork_office::slides::Sound;
 use rune::Waker;
 use rune::media::MediaSource;
 
-use super::super::media::{Clip, Problem};
+use super::super::media::{Clip, Film, Problem};
 use super::scene::Scene;
 
 #[derive(Default)]
@@ -25,7 +25,7 @@ impl Speaker {
         self.clip = None;
         let media = sound.media()?;
         let (_, source) = self.ready.iter().find(|(own, _)| own == sound)?;
-        let mut clip = Clip::new(media, source.clone(), waker.cloned());
+        let mut clip = Clip::new(Film::new(media, source.clone()), waker.cloned());
         clip.play(0.0);
         let problem = clip.problem().map(Problem::message);
         self.clip = Some(clip);

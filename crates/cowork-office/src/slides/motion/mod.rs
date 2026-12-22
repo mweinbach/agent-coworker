@@ -4,7 +4,9 @@
 //! such as "change ppt_x from here to there", and those are what [`pose`] plays. So effects that
 //! have no name here still move as they should. [`write`] makes and changes effects.
 
+pub(super) mod captions;
 mod describe;
+pub(super) mod form;
 mod formula;
 mod mask;
 pub(super) mod media;
@@ -20,9 +22,10 @@ mod tests;
 pub(super) mod transition;
 pub(super) mod write;
 
+pub use self::captions::{Caption, CaptionTrack, captions};
 pub use self::describe::{MediaSpot, Motion};
 pub use self::mask::{Edge, Filter, Region};
-pub use self::media::{Media, MediaFile, MediaStart};
+pub use self::media::{Bookmark, Media, MediaFile, MediaStart};
 use self::path::MotionPath;
 pub(super) use self::path::clean as clean_path;
 pub(super) use self::pose::colors_of;
@@ -342,13 +345,33 @@ pub struct Timeline {
     pub steps: Vec<Step>,
     /// The first step starts with the slide rather than with a click.
     pub starts_itself: bool,
-    /// Steps that a click on a shape starts.
+    /// Steps that something else than the next click starts.
     pub triggers: Vec<Trigger>,
+}
+
+/// A click on a shape, or a moment of the video or sound in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cause {
+    pub shape: String,
+    pub bookmark: Option<String>,
+}
+
+impl Cause {
+    pub fn click(shape: impl Into<String>) -> Self {
+        Self {
+            shape: shape.into(),
+            bookmark: None,
+        }
+    }
+
+    pub fn is_click_on(&self, shape: &str) -> bool {
+        self.bookmark.is_none() && self.shape == shape
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trigger {
-    pub shape: String,
+    pub cause: Cause,
     pub steps: Vec<Step>,
 }
 
@@ -356,7 +379,7 @@ pub struct Trigger {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row<'a> {
     pub effects: Vec<&'a Effect>,
-    pub trigger: Option<&'a str>,
+    pub trigger: Option<&'a Cause>,
 }
 
 impl Timeline {
@@ -364,10 +387,10 @@ impl Timeline {
         self.steps.is_empty() && self.triggers.is_empty()
     }
 
-    fn all_steps(&self) -> impl Iterator<Item = (Option<&str>, &Step)> {
+    fn all_steps(&self) -> impl Iterator<Item = (Option<&Cause>, &Step)> {
         let own = self.steps.iter().map(|step| (None, step));
         let others = self.triggers.iter();
-        own.chain(others.flat_map(|t| t.steps.iter().map(|s| (Some(t.shape.as_str()), s))))
+        own.chain(others.flat_map(|t| t.steps.iter().map(|s| (Some(&t.cause), s))))
     }
 
     pub fn effects(&self) -> impl Iterator<Item = &Effect> {

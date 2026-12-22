@@ -1,10 +1,11 @@
 //! Reads `p:timing`.
 
+use super::form::timing_of;
 use super::formula::Formula;
 use super::mask::Filter;
 use super::path::MotionPath;
 use super::{
-    Act, Change, Class, Command, Effect, Key, MAX_EFFECTS, MAX_SECONDS, Pace, Paint, Part,
+    Act, Cause, Change, Class, Command, Effect, Key, MAX_EFFECTS, MAX_SECONDS, Pace, Paint, Part,
     Property, Sound, Start, Step, Timeline, Trigger,
 };
 use crate::render::Color;
@@ -487,19 +488,26 @@ pub(super) fn sequences(timing: &Element) -> impl Iterator<Item = &Element> {
         .filter_map(|seq| seq.child("cTn"))
 }
 
-/// The shape whose click starts an interactive sequence.
-pub(super) fn trigger_of(sequence: &Element) -> Option<&str> {
-    let list = sequence.child("stCondLst")?;
-    list.named("cond")
-        .find(|cond| cond.attr("evt") == Some("onClick"))?
-        .path(&["tgtEl", "spTgt"])?
-        .attr("spid")
+/// What starts an interactive sequence.
+pub(super) fn trigger_of(sequence: &Element) -> Option<Cause> {
+    let mut starts = sequence.child("stCondLst")?.named("cond");
+    starts.find_map(|cond| {
+        let target = cond.child("tgtEl")?;
+        if let Some(mark) = target.child("bmkTgt") {
+            return Some(Cause {
+                shape: mark.attr("spid")?.to_owned(),
+                bookmark: Some(mark.attr("bmkName")?.to_owned()),
+            });
+        }
+        let shape = target.child("spTgt")?.attr("spid")?;
+        (cond.attr("evt") == Some("onClick")).then(|| Cause::click(shape))
+    })
 }
 
 impl Timeline {
     pub(crate) fn read(slide: &Element, scheme: &Scheme) -> Self {
         let mut out = Self::default();
-        let Some(timing) = slide.child("timing") else {
+        let Some(timing) = timing_of(slide) else {
             return out;
         };
         let mut reader = Reader { scheme, count: 0 };
@@ -508,9 +516,8 @@ impl Timeline {
             if steps.is_empty() {
                 continue;
             }
-            if let Some(shape) = trigger_of(sequence) {
-                let shape = shape.to_owned();
-                out.triggers.push(Trigger { shape, steps });
+            if let Some(cause) = trigger_of(sequence) {
+                out.triggers.push(Trigger { cause, steps });
             } else if out.steps.is_empty() {
                 out.starts_itself = starts_itself(sequence);
                 out.steps = steps;

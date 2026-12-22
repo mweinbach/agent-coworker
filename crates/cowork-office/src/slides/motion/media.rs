@@ -1,16 +1,19 @@
 //! Video and sound on a slide: where they come from and how they play.
 
+use super::captions::{CaptionTrack, tracks};
+use super::form::{P14, timing_of};
 use super::write::{Entry, entries, put_entries, root_list, sequence, tidy};
-use super::{Class, Command, Effect, Start, Timeline};
+use super::{Cause, Class, Command, Effect, Start, Timeline};
 use crate::slides::package::Package;
 use crate::slides::theme::percent;
 use crate::slides::xml::{Element, Node, escape, snippet};
 
-const P14: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
 /// The extension of a picture that holds its media.
 const MEDIA_EXT: &str = "{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}";
 /// Media on one slide. More are shown as pictures only.
 const MAX_MEDIA: usize = 200;
+/// Bookmarks in one video or sound.
+pub(crate) const MAX_BOOKMARKS: usize = 500;
 /// PowerPoint writes this many slides for sound that never stops.
 const ALL_SLIDES: u32 = 999;
 
@@ -46,6 +49,14 @@ impl MediaStart {
     }
 }
 
+/// A moment of a video or sound with a name, which animations can start at.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bookmark {
+    pub name: String,
+    /// Seconds from the start of the file, also when that is cut off.
+    pub at: f32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Media {
     /// The number of the shape in the slide.
@@ -66,6 +77,11 @@ pub struct Media {
     pub trim: (f32, f32),
     /// Seconds over which the sound comes and goes.
     pub fade: (f32, f32),
+    /// In the order in which they come.
+    pub bookmarks: Vec<Bookmark>,
+    pub captions: Vec<CaptionTrack>,
+    /// Captions go to the bottom of the slide rather than of the video.
+    pub captions_on_slide: bool,
 }
 
 impl Media {
@@ -102,7 +118,17 @@ fn is_online(target: &str) -> bool {
 }
 
 fn file_of(package: &Package, part: &str, shape: &Element) -> MediaFile {
-    let ids = [new_form(shape), source_of(shape)].into_iter().flatten();
+    let forms = [new_form(shape), source_of(shape)];
+    find_file(package, part, forms.into_iter().flatten())
+}
+
+/// The file that the first of these elements with a good link leads to.
+pub(super) fn find_file<'a>(
+    package: &Package,
+    part: &str,
+    elements: impl IntoIterator<Item = &'a Element>,
+) -> MediaFile {
+    let ids = elements.into_iter();
     let ids = ids.flat_map(|e| ["embed", "link"].map(|name| e.prefixed(name)));
     let mut found = MediaFile::Missing;
     for id in ids.flatten() {
@@ -124,7 +150,7 @@ fn file_of(package: &Package, part: &str, shape: &Element) -> MediaFile {
 
 /// The `p:video` or `p:audio` of a shape in the timing.
 fn node_of<'a>(slide: &'a Element, shape: &str) -> Option<&'a Element> {
-    let list = slide.path(&["timing", "tnLst", "par", "cTn", "childTnLst"])?;
+    let list = timing_of(slide)?.path(&["tnLst", "par", "cTn", "childTnLst"])?;
     list.elements().find(|e| {
         let node = e.child("cMediaNode");
         let target = node.and_then(|n| n.path(&["tgtEl", "spTgt"]));
@@ -162,7 +188,22 @@ fn read_one(
     let own = node.and_then(|n| n.child("cTn"));
     let plays = |e: &&Effect| e.shape == id && matches!(e.command, Some(Command::Play { .. }));
     let first = timeline.steps.iter().flat_map(|s| &s.effects).find(plays);
+    let marks = new.and_then(|m| m.child("bmkLst")).into_iter();
+    let marks = marks.flat_map(|list| list.named("bmk")).take(MAX_BOOKMARKS);
+    let mut bookmarks: Vec<Bookmark> = marks
+        .filter_map(|mark| {
+            let name = mark.attr("name")?.to_owned();
+            let at = time(Some(mark), "time");
+            Some(Bookmark { name, at })
+        })
+        .collect();
+    bookmarks.sort_by(|a, b| a.at.total_cmp(&b.at));
+    let (captions, captions_on_slide) =
+        new.map_or_else(Default::default, |media| tracks(package, part, media));
     Some(Media {
+        bookmarks,
+        captions,
+        captions_on_slide,
         shape: id.to_owned(),
         is_video: matches!(source.local(), "videoFile" | "quickTimeFile"),
         file: file_of(package, part, shape),
@@ -240,6 +281,8 @@ pub(crate) struct MediaWish {
     pub across_slides: Option<bool>,
     pub trim: (Option<f32>, Option<f32>),
     pub fade: (Option<f32>, Option<f32>),
+    /// All of them.
+    pub bookmarks: Option<Vec<Bookmark>>,
     /// Seconds the file takes, which later animations wait for.
     pub length: Option<f32>,
 }
@@ -263,14 +306,15 @@ impl MediaWish {
     ) -> Result<(), String> {
         let shape = media.shape.as_str();
         self.write_node(slide, media)?;
-        if sequence(slide, Some(shape)).is_none() {
+        let own_click = Cause::click(shape);
+        if sequence(slide, Some(&own_click)).is_none() {
             let click = Entry {
                 start: Start::Click,
                 delay: 0.0,
                 length: 0.0,
                 node: command(shape, 2, "togglePause", 0.0)?,
             };
-            put_entries(slide, Some(shape), vec![click])?;
+            put_entries(slide, Some(&own_click), vec![click])?;
         }
         if let Some(start) = self.start.filter(|s| *s != media.start) {
             let effects: Vec<&Effect> = timeline.steps.iter().flat_map(|s| &s.effects).collect();
@@ -359,17 +403,19 @@ impl MediaWish {
         Ok(())
     }
 
-    /// Puts what is cut off, and how the sound comes and goes, into the shape itself.
+    /// Whether it changes something that is kept in the shape itself.
+    pub fn changes_shape(&self) -> bool {
+        self.trim != (None, None) || self.fade != (None, None) || self.bookmarks.is_some()
+    }
+
+    /// Puts what is cut off, how the sound comes and goes, and bookmarks into the shape itself.
     pub fn write_shape(&self, shape: &mut Element) -> Result<(), String> {
-        let is_empty = self.trim == (None, None) && self.fade == (None, None);
-        if is_empty {
+        if !self.changes_shape() {
             return Ok(());
         }
-        let properties = shape.elements_mut().find_map(|e| e.child_mut("nvPr"));
-        let media = properties
-            .and_then(|p| p.child_mut("extLst"))
-            .and_then(|list| list.elements_mut().find_map(|ext| ext.child_mut("media")))
-            .ok_or("This media was made by an older program, so it can't be cut or faded. Insert the file again.")?;
+        let media = new_form_mut(shape)?;
+        let prefix = media.name.split_once(':').map_or("p14", |(p, _)| p);
+        let prefix = prefix.to_owned();
         // The format fixes the order: trim, fade, then bookmarks.
         for (name, before, (first, last), values) in [
             ("trim", &[] as &[&str], ("st", "end"), self.trim),
@@ -378,11 +424,6 @@ impl MediaWish {
             if values == (None, None) {
                 continue;
             }
-            let prefix = media
-                .name
-                .split_once(':')
-                .map_or("p14", |(p, _)| p)
-                .to_owned();
             let e = media.ensure(&format!("{prefix}:{name}"), before);
             for (key, value) in [(first, values.0), (last, values.1)] {
                 match value {
@@ -397,8 +438,33 @@ impl MediaWish {
                 media.remove(name);
             }
         }
+        if let Some(bookmarks) = &self.bookmarks {
+            media.remove("bmkLst");
+            let mut list = Element::new(&format!("{prefix}:bmkLst"));
+            for own in bookmarks {
+                let time = format!("{:.0}", own.at * 1000.0);
+                let mark = Element::new(&format!("{prefix}:bmk"));
+                list.push(mark.with(&[("name", &own.name), ("time", &time)]));
+            }
+            if !bookmarks.is_empty() {
+                media.insert_after(&["trim", "fade"], list);
+            }
+        }
         Ok(())
     }
+}
+
+pub(crate) fn new_form_mut(shape: &mut Element) -> Result<&mut Element, String> {
+    let properties = shape.elements_mut().find_map(|e| e.child_mut("nvPr"));
+    let media = properties
+        .and_then(|p| p.child_mut("extLst"))
+        .and_then(|list| list.elements_mut().find_map(|ext| ext.child_mut("media")));
+    media.ok_or_else(|| "This shape has no video or sound.".into())
+}
+
+/// Whether the shape says what is cut off and has a place for bookmarks.
+pub(crate) fn has_new_form(shape: &Element) -> bool {
+    new_form(shape).is_some()
 }
 
 /// Makes a picture a video or sound. The ids are links of the slide.
@@ -406,7 +472,7 @@ pub(crate) fn mark(
     shape: &mut Element,
     is_video: bool,
     link: &str,
-    media: Option<&str>,
+    (way, media): (&str, &str),
 ) -> Result<(), String> {
     let properties = shape
         .elements_mut()
@@ -415,14 +481,28 @@ pub(crate) fn mark(
     let kind = if is_video { "videoFile" } else { "audioFile" };
     let source = snippet(&format!(r#"<a:{kind} r:link="{link}"/>"#))?;
     properties.insert_after(&["ph"], source);
-    let kept = media.map_or_else(
-        || format!(r#"r:link="{link}""#),
-        |id| format!(r#"r:embed="{id}""#),
-    );
+    add_new_form(shape, way, media)
+}
+
+/// Adds the newer form, with its link to the file. `way` is "embed" or "link".
+pub(crate) fn add_new_form(shape: &mut Element, way: &str, media: &str) -> Result<(), String> {
+    let properties = shape
+        .elements_mut()
+        .find_map(|e| e.child_mut("nvPr"))
+        .ok_or("This shape can't hold media.")?;
     let ext = snippet(&format!(
-        r#"<p:ext uri="{MEDIA_EXT}"><p14:media xmlns:p14="{P14}" {kept}/></p:ext>"#
+        r#"<p:ext uri="{MEDIA_EXT}"><p14:media xmlns:p14="{P14}" r:{way}="{media}"/></p:ext>"#
     ))?;
-    let list = properties.ensure("p:extLst", &["ph", kind, "custDataLst"]);
+    let before = [
+        "ph",
+        "videoFile",
+        "audioFile",
+        "quickTimeFile",
+        "wavAudioFile",
+        "audioCd",
+        "custDataLst",
+    ];
+    let list = properties.ensure("p:extLst", &before);
     list.children.push(Node::Element(ext));
     Ok(())
 }

@@ -11,6 +11,7 @@ use rune::{ClipboardContent, ClipboardOffer, Tx};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::worker::Goal;
 use super::{DeckEditor, Reach, keys, media, rich, with};
 use crate::state::AppState;
 use crate::views::preview::sheet::{DRAWING_TOKEN, copied_chart};
@@ -156,7 +157,7 @@ impl DeckEditor {
                 .is_none()
                 .then(|| "Only pictures, video, and sound can be pasted from files.".into());
             for path in files {
-                self.load(path.clone(), None);
+                self.load(path.clone(), Goal::Slide);
             }
         } else if from_web.is_some_and(|rich| self.paste_rich(&rich)) {
             // It is on the slide, or the reason why not is shown.

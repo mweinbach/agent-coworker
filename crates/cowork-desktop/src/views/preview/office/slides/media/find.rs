@@ -5,7 +5,7 @@ use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use cowork_office::slides::{Deck, Media, MediaFile, probe};
+use cowork_office::slides::{Caption, Deck, Media, MediaFile, captions, probe};
 use rune::media::{MediaSource, MediaStream};
 use url::Url;
 
@@ -20,6 +20,25 @@ pub(in super::super) struct Place {
     pub(super) workspace: String,
     /// The path of the presentation.
     pub(super) deck: String,
+}
+
+/// A video or sound with what it plays.
+#[derive(Clone)]
+pub(in super::super) struct Film {
+    pub media: Media,
+    pub source: Result<MediaSource, Problem>,
+    /// The words of every track, in the order of [`Media::captions`].
+    pub captions: Arc<[Vec<Caption>]>,
+}
+
+impl Film {
+    pub fn new(media: Media, source: Result<MediaSource, Problem>) -> Self {
+        Self {
+            media,
+            source,
+            captions: Arc::default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +109,25 @@ impl Place {
         Self {
             workspace: workspace.to_owned(),
             deck: deck.to_owned(),
+        }
+    }
+
+    /// Everything that a video or sound needs in a show. Only captions inside the presentation are
+    /// read.
+    pub fn film(&self, deck: &Deck, media: Media) -> Film {
+        let tracks = media.captions.iter().map(|track| match &track.file {
+            MediaFile::Inside(part) => {
+                let bytes = deck.media_bytes(part);
+                bytes.map_or_else(|_| Vec::new(), |bytes| captions(&bytes))
+            }
+            _ => Vec::new(),
+        });
+        let captions = tracks.collect();
+        let source = self.find(deck, &media);
+        Film {
+            media,
+            source,
+            captions,
         }
     }
 

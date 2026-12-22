@@ -5,10 +5,12 @@ mod clip;
 mod find;
 mod preview;
 
-pub(super) use self::add::{Added, choose, choose_sound, is_media, read, read_sound};
+pub(super) use self::add::{
+    Added, choose, choose_captions, choose_sound, is_media, poster, read, read_captions, read_sound,
+};
 pub(super) use self::clip::Clip;
-pub(super) use self::find::{Place, Problem};
-pub(super) use self::preview::{Finding, Preview, layer, tick};
+pub(super) use self::find::{Film, Place, Problem};
+pub(super) use self::preview::{Finding, Preview, clock, layer, tick};
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -47,6 +49,9 @@ pub(super) mod tests {
             slides: 1,
             trim: (0.0, 0.0),
             fade: (0.0, 0.0),
+            bookmarks: Vec::new(),
+            captions: Vec::new(),
+            captions_on_slide: false,
         }
     }
 }

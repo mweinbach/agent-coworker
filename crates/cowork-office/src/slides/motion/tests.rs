@@ -306,9 +306,13 @@ fn unknown_effects_still_do_what_their_steps_say() {
         half.is_visible && (half.opacity - 0.5).abs() < 1e-3,
         "{half:?}"
     );
-    let step = playing.trigger(&timeline, "7", 1.0).unwrap();
+    let step = playing.trigger(&timeline, &Cause::click("7"), 1.0).unwrap();
     assert_eq!(step.effects[0].command, Some(Command::Toggle));
-    assert!(playing.trigger(&timeline, "4", 1.0).is_none());
+    assert!(
+        playing
+            .trigger(&timeline, &Cause::click("4"), 1.0)
+            .is_none()
+    );
 }
 
 #[test]

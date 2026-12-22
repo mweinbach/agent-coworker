@@ -78,6 +78,9 @@ impl Sound {
             return None;
         };
         Some(Media {
+            bookmarks: Vec::new(),
+            captions: Vec::new(),
+            captions_on_slide: false,
             shape: String::new(),
             is_video: false,
             file: file.clone(),

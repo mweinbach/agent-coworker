@@ -1,7 +1,7 @@
 //! The menus of the panel.
 
 use cowork_office::slides::{
-    Class, EFFECTS, EffectKind, MediaStart, Row, Sound, Start, Transition, TransitionGroup,
+    Cause, Class, EFFECTS, EffectKind, MediaStart, Row, Sound, Start, Transition, TransitionGroup,
     TransitionInfo, transitions,
 };
 use rune::{El, text};
@@ -304,12 +304,37 @@ pub(in super::super) fn rows(e: &DeckEditor, choice: Choice, k: &Kit, t: &ThemeT
             }
             out.extend(shapes.into_iter().map(|shape| {
                 let id = shape.id.clone();
-                item(&shape.name, trigger == Some(id.as_str()), k, t, move |e| {
-                    let op = json!({ "start": "on_click", "trigger": id });
-                    e.change_animation(op, false);
-                })
+                item(
+                    &shape.name,
+                    trigger.is_some_and(|t| t.is_click_on(&id)),
+                    k,
+                    t,
+                    move |e| {
+                        let op = json!({ "start": "on_click", "trigger": id });
+                        e.change_animation(op, false);
+                    },
+                )
                 .key(format!("slides-motion-click-{}", shape.id))
             }));
+            let media = e.motion.iter().flat_map(|m| &m.motion.media);
+            for own in media.filter(|own| !own.bookmarks.is_empty()) {
+                let name = super::panel::shape_name(e, &own.shape);
+                out.push(menu_separator(t));
+                out.push(heading(&format!("When {name} gets to"), t));
+                out.extend(own.bookmarks.iter().map(|mark| {
+                    let cause = Cause {
+                        shape: own.shape.clone(),
+                        bookmark: Some(mark.name.clone()),
+                    };
+                    let is_own = trigger == Some(&cause);
+                    let key = format!("slides-motion-mark-{}-{}", own.shape, mark.name);
+                    item(&mark.name, is_own, k, t, move |e| {
+                        let op = json!({ "start": "on_click", "trigger": cause.shape, "bookmark": cause.bookmark });
+                        e.change_animation(op, false);
+                    })
+                    .key(key)
+                }));
+            }
             out
         }
         Choice::Repeat => {

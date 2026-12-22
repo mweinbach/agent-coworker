@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::mask::Region;
-use super::{Act, Change, Class, Effect, Key, Paint, Part, Property, Step, Timeline};
+use super::{Act, Cause, Change, Class, Effect, Key, Paint, Part, Property, Step, Timeline};
 use crate::render::{Color, Rect};
 
 /// How a shape differs from how it was drawn.
@@ -126,14 +126,14 @@ impl Playing {
         Some(found)
     }
 
-    /// Starts the next step that belongs to a click on a shape. After the last it starts again.
+    /// Starts the next step that belongs to a trigger. After the last it starts again.
     pub fn trigger<'a>(
         &mut self,
         timeline: &'a Timeline,
-        shape: &str,
+        cause: &Cause,
         now: f64,
     ) -> Option<&'a Step> {
-        let trigger = timeline.triggers.iter().position(|t| t.shape == shape)?;
+        let trigger = timeline.triggers.iter().position(|t| t.cause == *cause)?;
         let own = |s: &&Started| s.trigger == Some(trigger);
         let count = self.started.iter().filter(own).count();
         let steps = &timeline.triggers[trigger].steps;

@@ -6,7 +6,7 @@ use rune::media::MediaSource;
 use rune::{Cursor, El, Icon, SurfaceFit, Tx, Waker, el, row, text};
 use rune_kit::{ControlSize, Kit, Slider, glyphs};
 
-use super::{Clip, Problem};
+use super::{Clip, Film, Problem};
 use crate::actions::{Action, ShellAction};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
@@ -40,9 +40,30 @@ pub(in super::super) struct Preview {
 impl Preview {
     /// Plays a file that was found.
     pub fn new(of: Finding, source: Result<MediaSource, Problem>, waker: Option<Waker>) -> Self {
-        let mut clip = Clip::new(of.media.clone(), source, waker);
+        let mut clip = Clip::new(Film::new(of.media.clone(), source), waker);
         clip.play(0.0);
         Self { of, clip }
+    }
+
+    /// Takes over the bookmarks, when nothing else is new.
+    pub fn mark(&mut self, new: &Media) {
+        let old = &mut self.of.media;
+        let bookmarks = std::mem::replace(&mut old.bookmarks, new.bookmarks.clone());
+        if old == new {
+            self.clip.media.bookmarks.clone_from(&new.bookmarks);
+        } else {
+            old.bookmarks = bookmarks;
+        }
+    }
+
+    /// How far it is, once it can play.
+    pub fn moment(&self) -> Option<f64> {
+        let can_play = self.clip.source().is_some();
+        can_play.then(|| self.clip.progress().0)
+    }
+
+    pub fn source(&self) -> Option<&MediaSource> {
+        self.clip.source()
     }
 
     fn is_of(&self, slide: &str, shape: &str) -> bool {
@@ -99,7 +120,7 @@ pub(in super::super) fn tick(s: &mut AppState, tx: &mut Tx) -> bool {
     changed
 }
 
-fn time(seconds: f64) -> String {
+pub(in super::super) fn clock(seconds: f64) -> String {
     let whole = seconds.max(0.0) as u64;
     format!("{}:{:02}", whole / 60, whole % 60)
 }
@@ -167,8 +188,8 @@ fn controls(clip: &Clip, k: &Kit, t: &ThemeTokens) -> Vec<El> {
     let (at, length) = clip.progress();
     let most = length.unwrap_or(0.0).max(at);
     let shown = length.map_or_else(
-        || time(at),
-        |length| format!("{} / {}", time(at), time(length)),
+        || clock(at),
+        |length| format!("{} / {}", clock(at), clock(length)),
     );
     vec![
         Slider::new("slides-media-time", at as f32)

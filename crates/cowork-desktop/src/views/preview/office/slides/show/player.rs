@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use cowork_office::slides::{Command, Playing, Sound, Step, Timeline, Transition, TransitionKind};
+use cowork_office::slides::{
+    Cause, Command, Playing, Sound, Step, Timeline, Transition, TransitionKind,
+};
 
 use super::reel::{Cue, Work};
 use super::scene::Scene;
@@ -161,12 +163,13 @@ impl Player {
         true
     }
 
-    /// Plays what belongs to a click on a shape. Returns whether there was anything.
-    pub fn press(&mut self, shape: &str, now: f64) -> bool {
+    /// Plays what belongs to a click on a shape, or to a bookmark. Returns whether there was
+    /// anything.
+    pub fn fire(&mut self, cause: &Cause, now: f64) -> bool {
         self.has_run = true;
         self.change.is_none()
             && self.start(now, |playing, timeline| {
-                playing.trigger(timeline, shape, now)
+                playing.trigger(timeline, cause, now)
             })
     }
 

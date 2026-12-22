@@ -14,6 +14,7 @@ use crate::render::Rect;
 use crate::render::image::{ImageData, picture_type};
 use crate::slides::deck::Placeholder;
 use crate::slides::geometry::{is_preset, preset_names};
+use crate::slides::motion::form::{close, open};
 use crate::slides::theme::contrast;
 use crate::slides::xml::{Element, Node, escape, snippet};
 
@@ -1018,7 +1019,7 @@ impl Editor<'_> {
     /// Removes the animations of shapes that are gone.
     pub(super) fn drop_steps(&mut self, part: &str, gone: &[String]) -> Result<(), String> {
         let root = self.root(part)?;
-        if let Some(timing) = root.child_mut("timing") {
+        if let Some(timing) = open(root) {
             super::pages::drop_animations(timing, gone);
             let has_steps = timing.find("mainSeq").is_some() || {
                 let mut any = false;
@@ -1028,6 +1029,7 @@ impl Editor<'_> {
             if !has_steps {
                 root.remove("timing");
             }
+            close(root);
         }
         Ok(())
     }

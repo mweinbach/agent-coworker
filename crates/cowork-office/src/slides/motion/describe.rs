@@ -101,8 +101,11 @@ impl Row<'_> {
         if let Some(sound) = &first.sound {
             put("sound", sound.word().into());
         }
-        if let Some(trigger) = self.trigger {
-            put("trigger", trigger.into());
+        if let Some(cause) = self.trigger {
+            put("trigger", cause.shape.as_str().into());
+            if let Some(bookmark) = &cause.bookmark {
+                put("bookmark", bookmark.as_str().into());
+            }
         }
         Value::Object(out)
     }
@@ -163,6 +166,16 @@ impl Media {
         ];
         for (name, seconds) in times.into_iter().filter(|(_, s)| *s > 0.0) {
             put(name, seconds.into());
+        }
+        if !self.bookmarks.is_empty() {
+            let own = self.bookmarks.iter();
+            let own = own.map(|own| json!({ "name": own.name, "time": own.at }));
+            put("bookmarks", own.collect());
+        }
+        if !self.captions.is_empty() {
+            let own = self.captions.iter();
+            let own = own.map(|own| json!({ "label": own.label, "language": own.language }));
+            put("captions", own.collect());
         }
         Value::Object(out)
     }

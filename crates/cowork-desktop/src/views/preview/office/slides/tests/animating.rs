@@ -3,7 +3,8 @@
 use super::super::media::tests::sound;
 use super::super::media::{Place, read, read_sound};
 use super::*;
-use cowork_office::slides::{Class, MediaFile, Sound, Start, Timeline};
+use cowork_office::render::{RasterOptions, rasterize};
+use cowork_office::slides::{Class, DrawOptions, MediaFile, Sound, Start, Timeline};
 
 /// Slide 2 with its panel open and its second shape chosen.
 fn open_panel() -> Runtime<AppState> {
@@ -134,7 +135,7 @@ fn an_animation_can_start_with_a_click_on_another_shape() {
     add(&mut rt, "emphasis", "fill_color");
     let title = deck(&rt).shapes()[0].id.clone();
     choose(&mut rt, "slides-motion-Start", &format!("click-{title}"));
-    assert_eq!(timeline(&rt).triggers[0].shape, title);
+    assert_eq!(timeline(&rt).triggers[0].cause.shape, title);
     assert_eq!(deck(&rt).picked_animation(), Some(1));
     // The color comes from the same swatches as fills.
     let before = deck(&rt).effect_color().unwrap();
@@ -293,8 +294,58 @@ fn a_sound_is_added_and_its_settings_change() {
         with(s, |e| e.place_media(&path, added));
     });
     assert_eq!(own(&rt).file, MediaFile::Linked("../bell.wav".into()));
+    rt.frame(0.016);
+    type_number(&mut rt, "TrimStart", "0.25");
+    assert_eq!(own(&rt).trim, (0.25, 0.0));
     std::fs::write(&path, "just words").unwrap();
     assert!(read(&path, &place, 1 << 20).is_err());
+}
+
+#[test]
+fn a_moment_of_a_video_becomes_its_picture() {
+    let mut deck_with = Deck::open(&sample()).unwrap();
+    let files = Files::from([("talk.mp4".to_owned(), b"\0\0\0\x18ftypmp42".to_vec())]);
+    let op = json!({ "op": "add_media", "slide": 1, "path": "talk.mp4", "x": 300, "y": 100, "width": 320, "height": 180 });
+    deck_with.edit(&[op], &files).unwrap();
+    let mut rt = open(&deck_with.save().unwrap());
+    let own = deck(&rt).motion.as_ref().unwrap().motion.media[0].clone();
+    assert!(own.is_video);
+    // The color in the middle of the video.
+    let color_of = |rt: &Runtime<AppState>| {
+        let e = deck(rt);
+        let page = e
+            .now
+            .deck
+            .draw(e.part().unwrap(), 1, DrawOptions::default());
+        let page = rasterize(&page.unwrap().page, RasterOptions::default()).unwrap();
+        let scale = page.width as f32 / e.now.deck.size().0;
+        let at = |points: f32| (points * scale) as usize;
+        let at = (at(190.0) * page.width as usize + at(460.0)) * 4;
+        [page.rgba[at], page.rgba[at + 1], page.rgba[at + 2]]
+    };
+    let give = |rt: &mut Runtime<AppState>, picture: Option<Vec<u8>>| {
+        let op = json!({ "op": "set_media", "slide": 1, "shape": own.shape });
+        rt.update(|s, _| {
+            with(s, |e| e.place_cover(op, picture));
+        });
+        rt.frame(0.016);
+    };
+    give(&mut rt, None);
+    assert!(deck(&rt).error.is_some());
+    assert!(!deck(&rt).is_dirty());
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("red.png");
+    rune::render::write_png(&path, 32, 18, &[200, 0, 0, 255].repeat(32 * 18)).unwrap();
+    let png = std::fs::read(path).unwrap();
+    let is_red = |rt: &Runtime<AppState>| {
+        let [r, g, b] = color_of(rt);
+        r > 150 && g < 60 && b < 60
+    };
+    assert!(!is_red(&rt));
+    give(&mut rt, Some(png));
+    assert!(is_red(&rt), "{:?}", color_of(&rt));
+    undo(&mut rt);
+    assert!(!is_red(&rt));
 }
 
 #[test]

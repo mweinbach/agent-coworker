@@ -5,7 +5,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use cowork_office::render::Rect;
 use cowork_office::slides::{Edge, Part, Pose, Region, TransitionKind};
-use rune::{Color, El, Pixels, SurfaceFit, Tx, el};
+use rune::{Color, El, Pixels, SurfaceFit, TextStyle, Tx, col, el, text};
 
 use super::super::media::Clip;
 use super::player::{Act, Change, Player};
@@ -21,6 +21,8 @@ const SOFT: f32 = 0.08;
 const DRIFT: f32 = 0.06;
 /// Copies of shapes in one frame. A slide that would need more fades instead.
 const MAX_COPIES: usize = 4_000;
+/// The size of the letters of captions, as a share of the height of the slide.
+const CAPTION: f32 = 0.042;
 
 /// A place in points of the window.
 type Area = [f32; 4];
@@ -35,6 +37,36 @@ fn image(area: Area, pixels: &Pixels) -> El {
 
 fn smooth(share: f32) -> f32 {
     share * share * (3.0 - 2.0 * share)
+}
+
+/// What is said, at the bottom of a slide of this height or of a video on it.
+fn caption<'a>(words: impl IntoIterator<Item = &'a str>, height: f32) -> El {
+    let style = TextStyle::new((height * CAPTION).max(9.0), 500.0);
+    let lines = words.into_iter().flat_map(str::lines);
+    let lines = lines.map(|line| {
+        let words = text(line.to_owned()).font(style).color(Color::WHITE);
+        words.wrap()
+    });
+    let around = height * CAPTION * 0.4;
+    let words = col()
+        .center()
+        .px(around * 1.5)
+        .py(around)
+        .radius(around)
+        .fill(Color::BLACK.alpha(0.75))
+        .role("status")
+        .children(lines);
+    col()
+        .key("slides-show-caption")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_end()
+        .px(around)
+        .pb(around * 2.0)
+        .inert()
+        .child(words)
 }
 
 /// One frame of a slide.
@@ -279,7 +311,14 @@ impl Frame<'_> {
             r.h * zoom.1,
         ]);
         let place = place.rotate(actor.shape.rotation.to_radians());
-        Some(place.child(picture.w_full().h_full()))
+        let words = self.reel.filter(|_| clip.has_captions_on_it());
+        let words = words.and_then(|reel| reel.caption(clip));
+        let (_, height) = self.size();
+        Some(
+            place
+                .child(picture.w_full().h_full())
+                .children(words.map(|words| caption([words], height))),
+        )
     }
 
     /// A shape in its pose, or nothing while it cannot be seen.
@@ -305,7 +344,7 @@ impl Frame<'_> {
         let id = &actor.shape.id;
         let out = out.key(format!("slides-show-{id}"));
         let mut triggers = self.scene.timeline.triggers.iter();
-        if clip.is_none() && !triggers.any(|t| t.shape == *id) {
+        if clip.is_none() && !triggers.any(|t| t.cause.is_click_on(id)) {
             return Some(out);
         }
         Some(pressable(out, actor.shape.name.clone(), id.clone()))
@@ -608,5 +647,9 @@ pub(in super::super) fn stage(
         let out = out.child(picture.w_full().h_full());
         Some(pressable(out, "Video".into(), clip.media.shape.clone()))
     });
-    Some(slide.children(full))
+    let below: Vec<&str> = reel
+        .map(|reel| reel.captions_below().collect())
+        .unwrap_or_default();
+    let below = (!below.is_empty()).then(|| caption(below, new.size().1));
+    Some(slide.children(full).children(below))
 }

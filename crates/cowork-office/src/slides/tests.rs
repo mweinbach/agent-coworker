@@ -4,6 +4,7 @@ use super::*;
 use crate::render::{RasterOptions, encode_png, rasterize};
 
 mod copying;
+mod filming;
 mod moving;
 
 /// Draws every slide of `COWORK_SLIDES_IN` into the folder `COWORK_SLIDES_OUT` for checking by eye.

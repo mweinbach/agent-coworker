@@ -132,6 +132,7 @@ pub fn file_paths(value: &Value) -> Vec<String> {
                         "path" => !is_animation,
                         "picture" | "poster" | "from_file" => true,
                         "sound" => op.is_some() && !matches!(value, "none" | STOP),
+                        "captions" => op.is_some() && value != "none",
                         _ => false,
                     };
                     match value.as_str() {

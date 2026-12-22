@@ -83,6 +83,17 @@ pub(super) enum Loaded {
     Media(PathBuf, Result<Added, String>),
     /// The sound of a transition or animation, with the operation that asks for it.
     Sound(PathBuf, Value, Result<Vec<u8>, String>),
+    /// Captions, with the operation that adds them.
+    Captions(PathBuf, Value, Result<Vec<u8>, String>),
+    /// The picture that stands for a video, with the operation that sets it.
+    Cover(Value, Option<Vec<u8>>),
+}
+
+/// A moment of a video that becomes its picture.
+pub(super) struct Cover {
+    pub source: MediaSource,
+    pub at: f64,
+    pub op: Value,
 }
 
 /// A file to read. A video or sound needs to know where the presentation is and how many bytes
@@ -91,16 +102,31 @@ pub(super) struct Load {
     pub path: PathBuf,
     pub place: Place,
     pub room: u64,
-    /// The operation that gets the file as its sound. Without one it goes on the slide.
-    pub sound_of: Option<Value>,
+    pub goal: Goal,
+}
+
+/// What a file is chosen for. The operations are those that use it.
+pub(super) enum Goal {
+    /// To go on the slide.
+    Slide,
+    Sound(Value),
+    Captions(Value),
 }
 
 impl Load {
     fn run(self) -> Loaded {
-        if let Some(op) = self.sound_of {
-            let bytes = media::read_sound(&self.path, self.room);
-            Loaded::Sound(self.path, op, bytes)
-        } else if media::is_media(&self.path) {
+        match self.goal {
+            Goal::Slide => {}
+            Goal::Sound(op) => {
+                let bytes = media::read_sound(&self.path, self.room);
+                return Loaded::Sound(self.path, op, bytes);
+            }
+            Goal::Captions(op) => {
+                let bytes = media::read_captions(&self.path);
+                return Loaded::Captions(self.path, op, bytes);
+            }
+        }
+        if media::is_media(&self.path) {
             let added = media::read(&self.path, &self.place, self.room);
             Loaded::Media(self.path, added)
         } else {
@@ -124,6 +150,7 @@ struct Queue {
     scenes: VecDeque<(SceneWant, Arc<Deck>)>,
     thumbs: VecDeque<(Want, Arc<Deck>)>,
     files: VecDeque<Load>,
+    cover: Option<Cover>,
     media: Option<(Finding, Place, Arc<Deck>)>,
     is_closed: bool,
     waker: Option<Waker>,
@@ -202,6 +229,11 @@ impl Worker {
         self.queue(waker, |q| q.files.push_back(file));
     }
 
+    /// Makes the picture of a video. A newer request replaces an older one.
+    pub fn make_cover(&mut self, cover: Cover) {
+        self.queue(None, |q| q.cover = Some(cover));
+    }
+
     /// Finds the file of a video or sound. A newer request replaces an older one.
     pub fn find(&mut self, of: Finding, place: Place, deck: &Arc<Deck>, waker: Option<Waker>) {
         self.queue(waker, |q| q.media = Some((of, place, deck.clone())));
@@ -218,6 +250,7 @@ fn run(shared: &Shared) {
         Scene(SceneWant, Arc<Deck>),
         Thumb(Want, Arc<Deck>),
         File(Load),
+        Cover(Cover),
         Media(Finding, Place, Arc<Deck>),
     }
     loop {
@@ -232,6 +265,7 @@ fn run(shared: &Shared) {
                     .take()
                     .map(|(want, deck)| Job::Main(want, deck))
                     .or_else(|| queue.files.pop_front().map(Job::File))
+                    .or_else(|| queue.cover.take().map(Job::Cover))
                     .or_else(|| {
                         let own = queue.media.take();
                         own.map(|(of, place, deck)| Job::Media(of, place, deck))
@@ -274,6 +308,10 @@ fn run(shared: &Shared) {
             Job::File(file) => {
                 let file = file.run();
                 Box::new(|done| done.files.push(file))
+            }
+            Job::Cover(cover) => {
+                let picture = media::poster(cover.source, cover.at);
+                Box::new(|done| done.files.push(Loaded::Cover(cover.op, picture)))
             }
             Job::Media(of, place, deck) => {
                 let source = place.find(&deck, &of.media);

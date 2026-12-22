@@ -12,6 +12,7 @@ use rune_kit::{ControlSize, Kit};
 use serde_json::{Value, json};
 
 use super::effects::{self, Choice};
+use super::worker::Goal;
 use super::{DeckEditor, OfficeEditor, Reach, canvas, clipboard, keys, media, show, with};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
@@ -354,7 +355,7 @@ fn choose_picture(s: &mut AppState, tx: &mut Tx) {
     };
     tx.open_file(options, |s: &mut AppState, answer, _| {
         with(s, |e| match answer {
-            Ok(Some(path)) => e.load(path, None),
+            Ok(Some(path)) => e.load(path, Goal::Slide),
             Ok(None) => {}
             Err(err) => e.error = Some(format!("Could not choose a picture. {err}")),
         });

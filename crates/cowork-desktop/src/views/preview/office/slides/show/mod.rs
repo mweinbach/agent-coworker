@@ -10,6 +10,7 @@ mod view;
 
 use std::sync::Arc;
 
+use cowork_office::slides::Cause;
 use rune::{Color, El, Key, KeyEvent, Tx, Waker, el, row, text};
 
 pub(super) use self::gallery::Gallery;
@@ -243,6 +244,10 @@ fn follow(s: &mut AppState, tx: &mut Tx) -> bool {
         let Show { player, reel, .. } = own;
         reel.add(player.cues.drain(..));
         let changed = reel.tick(now);
+        for cause in reel.passed() {
+            player.fire(&cause, now);
+        }
+        reel.add(player.cues.drain(..));
         let next = if player.is_moving(now) {
             Some(now + FRAME)
         } else {
@@ -303,7 +308,7 @@ fn click(s: &mut AppState, tx: &mut Tx) {
 fn press_shape(s: &mut AppState, shape: &str, tx: &mut Tx) {
     act(s, tx, |e, now| {
         let Some(player) = e.player() else { return };
-        let has_played = player.press(shape, now);
+        let has_played = player.fire(&Cause::click(shape), now);
         if let Some(show) = &mut e.show {
             show.reel.notice = None;
             if !has_played {
@@ -327,6 +332,13 @@ fn key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Right | Key::Down | Key::PageDown | Key::Enter => step(s, true, tx),
         Key::Left | Key::Up | Key::PageUp | Key::Backspace => step(s, false, tx),
         Key::Text(space) if space == " " => step(s, true, tx),
+        Key::Text(letter) if letter.eq_ignore_ascii_case("c") => {
+            act(s, tx, |e, now| {
+                if let Some(show) = &mut e.show {
+                    show.reel.switch_captions(now);
+                }
+            });
+        }
         Key::Home => go_to(s, tx, |_| 0),
         Key::End => go_to(s, tx, |e| e.count().saturating_sub(1)),
         Key::Escape => {
@@ -399,6 +411,6 @@ pub(in super::super) fn show(e: &DeckEditor, t: &ThemeTokens) -> Option<El> {
             .on_press(click)
             .on_key(key)
             .child(slide)
-            .children(show.reel.notice.map(|message| notice(message, t))),
+            .children(show.reel.notice.as_deref().map(|words| notice(words, t))),
     )
 }

@@ -5,6 +5,7 @@
 //! is never overwritten.
 
 mod bars;
+mod chart_card;
 mod clipboard;
 mod clips;
 mod drawings;
@@ -19,8 +20,9 @@ mod raw;
 mod rich;
 mod sample;
 mod select;
+mod slide_chart;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod work;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -46,7 +48,7 @@ use history::{Step, Stored, add_step};
 use select::Cell;
 use work::{Changed, Make, Outcome, Work, give_up, is_whole};
 
-pub(crate) use clips::Copied as CopiedDrawing;
+pub(crate) use clips::{Copied as CopiedDrawing, TOKEN as DRAWING_TOKEN, copied_chart};
 pub(crate) use menus::push_menus;
 pub(crate) use sample::{pose_sample, sample_book};
 
@@ -171,11 +173,24 @@ enum Drag {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Menu {
-    Cells { x: f32, y: f32 },
-    Tab { index: usize, x: f32, y: f32 },
-    Drawing { x: f32, y: f32 },
+    Cells {
+        x: f32,
+        y: f32,
+    },
+    Tab {
+        index: usize,
+        x: f32,
+        y: f32,
+    },
+    Drawing {
+        x: f32,
+        y: f32,
+    },
     Chart,
     ChartKind,
+    ChartLegend,
+    /// The color of a series or slice.
+    ChartColor(usize),
     Numbers,
     TextColor,
     FillColor,

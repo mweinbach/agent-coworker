@@ -36,6 +36,14 @@ fn charted() -> Rt {
     rt
 }
 
+/// A chart on the clipboard, and what the app remembers of it, for tests of other editors.
+pub(crate) fn a_copied_chart() -> (CopiedDrawing, MemoryClipboard) {
+    let (mut rt, board) = with_board(charted());
+    chord(&mut rt, 'c');
+    let copied = rt.state.preview_ui.copied_drawing.take();
+    (copied.unwrap(), board)
+}
+
 fn drawings(rt: &Rt) -> &[Drawing] {
     &sheet(rt).sheet().drawings
 }

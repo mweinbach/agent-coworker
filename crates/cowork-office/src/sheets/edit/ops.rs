@@ -467,7 +467,7 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "move",
         r#"{"op":"move","from":"Budget!C2:C20","to":"Budget!E2"}"#,
-        r#"Cuts and pastes, also to another sheet. Formulas, names, charts, and rules that use the cells follow them, and what was in the new place is replaced."#,
+        r#"Cuts and pastes, also to another sheet. Formulas, names, charts, notes, and rules follow the cells, and what was in the new place is replaced."#,
     ),
     (
         "replace",

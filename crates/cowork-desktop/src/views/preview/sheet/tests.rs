@@ -13,7 +13,8 @@ use crate::views::preview::tests::render_preview_root;
 use crate::views::shell::side_tabs::SideTab;
 use crate::ws::WsCommand;
 
-mod clips;
+mod chart_looks;
+pub(crate) mod clips;
 mod find;
 mod large;
 
@@ -685,7 +686,7 @@ fn charts_have_names_and_buttons_for_everyone() {
     assert!(rt.presented("sheet-drawing-card").is_none());
 }
 
-const KIND_KEY: &str = drawings::KIND;
+const KIND_KEY: &str = chart_card::KIND;
 
 #[test]
 fn clicking_cells_puts_them_into_the_formula() {

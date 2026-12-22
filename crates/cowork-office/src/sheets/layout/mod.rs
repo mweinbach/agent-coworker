@@ -9,7 +9,7 @@ mod tests;
 use std::collections::BTreeSet;
 
 pub use canvas::SheetCanvas;
-pub use chart::{draw as draw_chart, resolve as resolve_chart};
+pub use chart::{draw as draw_chart, named_colors as chart_colors, resolve as resolve_chart};
 use chrono::Local;
 pub use grid::{Metrics, drawing_rect};
 use grid::{Options, Painter, Pictures};

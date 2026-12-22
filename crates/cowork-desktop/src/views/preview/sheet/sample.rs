@@ -100,6 +100,18 @@ pub(crate) fn pose_sample(s: &mut AppState, pose: &str) {
             v.pick(0);
             v.menu = Some(Menu::ChartKind);
         }
+        "chart-look" => {
+            v.pick(0);
+            if let Some(picked) = &mut v.picked {
+                picked.shows_look = true;
+            }
+        }
+        "chart-color" => {
+            pose_sample(s, "chart-look");
+            if let Some(v) = view_mut(s) {
+                v.menu = Some(Menu::ChartColor(0));
+            }
+        }
         "chart-insert" => v.menu = Some(Menu::Chart),
         "numbers" => v.menu = Some(Menu::Numbers),
         "fill" => v.menu = Some(Menu::FillColor),

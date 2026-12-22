@@ -7,8 +7,8 @@ use rune_kit::Kit;
 use serde_json::{Value as Json, json};
 
 use super::{
-    Change, INPUT, Menu, SheetView, ask, bars, change, clear_contents, clips, copy, drawings,
-    format, icons, rgb, view, view_mut,
+    Change, INPUT, Menu, SheetView, ask, bars, change, chart_card, clear_contents, clips, copy,
+    drawings, format, icons, rgb, view, view_mut,
 };
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
@@ -130,7 +130,13 @@ fn swatches(name: &'static str, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         look(clear, json!({name: "none"})).build(k, t),
         base::menu_separator(t),
     ];
-    rows.extend(COLORS.iter().map(|colors| {
+    rows.extend(palette(t, move |s, hex| format(s, json!({name: hex}))));
+    rows
+}
+
+/// The colors to choose from. `choose` gets the one that was pressed.
+fn palette(t: &ThemeTokens, choose: impl Fn(&mut AppState, &str) + Copy + 'static) -> Vec<El> {
+    let rows = COLORS.iter().map(|colors| {
         let cells = colors.iter().map(|&(label, hex)| {
             let part = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).unwrap_or_default();
             el().key(format!("sheet-color-{hex}"))
@@ -146,12 +152,12 @@ fn swatches(name: &'static str, k: &Kit, t: &ThemeTokens) -> Vec<El> {
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     close(s);
                     tx.focus(INPUT, false);
-                    format(s, json!({name: hex}));
+                    choose(s, hex);
                 })
         });
         row().px(10.0).py(3.0).gap(6.0).children(cells)
-    }));
-    rows
+    });
+    rows.collect()
 }
 
 fn count(n: u32, one: &str) -> String {
@@ -416,6 +422,7 @@ pub(crate) fn push_menus(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec
     let Some(v) = view(s) else { return };
     let Some(menu) = &v.menu else { return };
     let motion = s.motion_tokens();
+    let color_key;
     let (anchor, rows) = match menu {
         Menu::Cells { x, y } => {
             let rows = cell_rows(v, k, t);
@@ -470,7 +477,22 @@ pub(crate) fn push_menus(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec
                 .map(|&(kind, name)| item(name, move |s, _| drawings::insert(s, kind)).build(k, t));
             ("sheet-chart", rows.collect())
         }
-        Menu::ChartKind => (drawings::KIND, kind_rows(v, k, t)),
+        Menu::ChartKind => (chart_card::KIND, kind_rows(v, k, t)),
+        Menu::ChartLegend => {
+            let own = chart_card::picked_legend(v);
+            let rows = chart_card::LEGENDS.iter().map(|&(place, name)| {
+                item(name, move |s, _| drawings::set(s, "legend", json!(place)))
+                    .selected(own == Some(place))
+                    .build(k, t)
+            });
+            (chart_card::LEGEND, rows.collect())
+        }
+        Menu::ChartColor(index) => {
+            let index = *index;
+            let rows = palette(t, move |s, hex| chart_card::set_color(s, index, hex));
+            color_key = chart_card::color_key(index);
+            (color_key.as_str(), rows)
+        }
         Menu::Numbers => {
             let own = &v.style().number_format;
             let rows = FORMATS.iter().map(|&(name, code, example)| {

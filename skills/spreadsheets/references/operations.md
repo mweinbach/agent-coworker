@@ -34,7 +34,7 @@ Fills the target and adjusts formulas. "what" as in clear.
 {"op":"move","from":"Budget!C2:C20","to":"Budget!E2"}
 ```
 
-Cuts and pastes, also to another sheet. Formulas, names, charts, and rules that use the cells follow them, and what was in the new place is replaced.
+Cuts and pastes, also to another sheet. Formulas, names, charts, notes, and rules follow the cells, and what was in the new place is replaced.
 
 `replace`
 
@@ -244,7 +244,7 @@ Types: column, bar, line, area, pie, doughnut, scatter. Instead of "series" and 
 {"op":"change_chart","sheet":"Budget","name":"Chart 1","type":"line","title":"Costs so far","range":"Budget!A1:B13"}
 ```
 
-Give only what changes: "type", "title" (null removes it), and the data as in add_chart. Colors, axes, and other settings stay where the new type has them.
+Give only what changes: "type", "title", "x_title", and "y_title" (null removes one), "legend", "labels" (true or false), "number_format", and the data as in add_chart. "colors" has one color for each series, or for each slice of a round chart, such as ["#1F4E78", null]; null keeps one. Everything else stays where the new type has it.
 
 `place_drawing`
 
@@ -253,6 +253,22 @@ Give only what changes: "type", "title" (null removes it), and the data as in ad
 ```
 
 Moves or resizes a chart, picture, or shape. "dx" and "dy" are points from the corner of the cell "at". Without "at" it stays where it is. When several have the same name, "nth" (1, 2, ...) says which one, also in change_chart and delete_drawing.
+
+`copy_drawing`
+
+```json
+{"op":"copy_drawing","sheet":"Budget","name":"Chart 1","to":"Notes!B2"}
+```
+
+Puts another copy of a chart, picture, or shape on a sheet. A chart keeps showing the same cells. Without "to" it goes next to the original. "from_file" names another workbook to copy from; a chart then keeps its values and is linked to that file.
+
+`add_picture`
+
+```json
+{"op":"add_picture","sheet":"Budget","path":"logo.png","at":"H2","width":120,"alt_text":"Company logo"}
+```
+
+PNG, JPEG, GIF, BMP, TIFF, WebP, EMF, or WMF. Sizes are in points; with only one of "width" and "height" the other follows. Optional: "name", "dx", "dy".
 
 `delete_drawing`
 

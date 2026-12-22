@@ -494,6 +494,15 @@ fn colors(chart: &Chart, theme: &Theme) -> Vec<Vec<Color>> {
         .collect()
 }
 
+/// The name and color of each series, or of each slice of a round chart.
+pub fn named_colors(chart: &Chart, book: &Workbook) -> Vec<(String, Rgb)> {
+    let entries = entries(&resolve(chart, book), &book.theme);
+    let parts = entries.into_iter();
+    parts
+        .map(|e| (e.name, [e.color.r, e.color.g, e.color.b]))
+        .collect()
+}
+
 fn entries(chart: &Chart, theme: &Theme) -> Vec<Entry> {
     if let Some(Plot {
         kind: PlotKind::Pie(_),

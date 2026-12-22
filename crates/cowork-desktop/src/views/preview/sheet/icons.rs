@@ -87,3 +87,13 @@ line_icon!(
     r#"<path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M8 17v-5"/><path d="M13 17V7"/><path d="M18 17v-8"/>"#
 );
 line_icon!(SUM, "sheet-sum", r#"<path d="M18 7V4H6l6 8-6 8h12v-3"/>"#);
+line_icon!(
+    LOOK,
+    "sheet-look",
+    r#"<path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M1 14h6"/><path d="M9 8h6"/><path d="M17 16h6"/>"#
+);
+line_icon!(
+    LABELS,
+    "sheet-labels",
+    r#"<path d="M6 21v-9"/><path d="M12 21v-6"/><path d="M18 21V11"/><path d="M4 7h4"/><path d="M10 10h4"/><path d="M16 6h4"/>"#
+);

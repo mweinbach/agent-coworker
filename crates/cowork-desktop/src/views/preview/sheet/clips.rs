@@ -14,10 +14,11 @@ use rune::{ClipboardContent, ClipboardImage, ClipboardOffer, Tx};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::slide_chart::for_slide;
 use super::{Change, SheetView, change, drawings, view, view_mut};
 use crate::state::AppState;
 
-const TOKEN: &str = "application/x-cowork-sheet-drawing";
+pub(crate) const TOKEN: &str = "application/x-cowork-sheet-drawing";
 /// Pixels for each point in the picture for other apps.
 const SCALE: f64 = 2.0;
 const MAX_SIDE: u32 = 2400;
@@ -40,6 +41,15 @@ pub(crate) struct Copied {
     original: Option<Value>,
     /// Missing for drawings that can only be pasted as a picture.
     clip: Option<DrawingClip>,
+    /// The operation that makes the same chart on a slide.
+    for_slide: Option<Value>,
+}
+
+/// The chart that was copied last, for a slide. None when something else was copied since then.
+pub(crate) fn copied_chart(s: &AppState, token: Option<&[u8]>) -> Option<Value> {
+    let copied = s.preview_ui.copied_drawing.as_ref()?;
+    let is_latest = token == Some(copied.token.as_bytes());
+    copied.for_slide.clone().filter(|_| is_latest)
 }
 
 /// Where the open workbook is on this computer.
@@ -110,6 +120,8 @@ pub(super) fn copy(s: &mut AppState, is_cut: bool, tx: &mut Tx) {
     }
     v.error = None;
     v.copied = None;
+    let chart = v.picked_drawing().and_then(drawings::chart_of);
+    let for_slide = chart.and_then(|chart| for_slide(chart, &v.book));
     let token = Uuid::new_v4().to_string();
     let mut offer = ClipboardOffer::new().mime(TOKEN, token.as_bytes());
     if let Some(picture) = &picture {
@@ -122,6 +134,7 @@ pub(super) fn copy(s: &mut AppState, is_cut: bool, tx: &mut Tx) {
         sheets: v.book.sheets.iter().map(|s| s.name.clone()).collect(),
         original: (!is_cut).then_some(original),
         clip: clip.ok(),
+        for_slide,
     };
     s.preview_ui.copied_drawing = Some(copied);
     if is_cut {

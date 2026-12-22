@@ -1,25 +1,22 @@
 //! Charts and pictures on the grid: choosing, moving, resizing, and changing them.
 
 use cowork_office::sheets::chart_data::{block_around, range_of};
-use cowork_office::sheets::charts::{Chart, PlotKind};
+use cowork_office::sheets::charts::{Axis, Chart, PlotKind};
 use cowork_office::sheets::layout::drawing_rect;
 use cowork_office::sheets::model::{Area, Drawing, DrawingKind, MAX_COLS, MAX_ROWS};
-use rune::{Cursor, El, Key, KeyEvent, Phase, TextEdit, Tx, el, icon, row, text};
-use rune_kit::{ControlSize, Kit, TextInput};
+use rune::{Cursor, El, Key, KeyEvent, Phase, TextEdit, Tx, el};
+use rune_kit::Kit;
 use serde_json::{Value, json};
 
 use super::grid::{Geometry, Pane};
 use super::{
-    Change, Drag, INPUT, Menu, SheetView, change, clips, commit, icons, rgb, view, view_mut,
+    Change, Drag, INPUT, Menu, SheetView, change, chart_card, clips, commit, icons, rgb, view,
+    view_mut,
 };
 use crate::state::AppState;
-use crate::theme::{ThemeTokens, layout};
-use crate::views::base::{self, FilledInput, ToolbarButton, icons as base_icons};
-use crate::views::shell::icons as shell_icons;
+use crate::theme::ThemeTokens;
+use crate::views::base::ToolbarButton;
 
-pub(super) const KIND: &str = "sheet-chart-kind";
-const TITLE: &str = "sheet-chart-title";
-const RANGE: &str = "sheet-chart-range";
 /// Points that an arrow key moves a chart by.
 const STEP: f64 = 10.0;
 /// The smallest side of a drawing, in points.
@@ -27,7 +24,6 @@ const SMALLEST: f64 = 24.0;
 /// The size of a new chart, in points.
 const NEW_SIZE: (f64, f64) = (360.0, 216.0);
 const GRIP: f32 = 9.0;
-const CARD_HEIGHT: f32 = 44.0;
 
 /// The types of chart, by the names of the operations, with those for people.
 pub(super) const KINDS: [(&str, &str); 7] = [
@@ -43,8 +39,12 @@ pub(super) const KINDS: [(&str, &str); 7] = [
 /// The chosen chart or picture.
 pub(super) struct Picked {
     pub index: usize,
-    title: TextEdit,
-    range: TextEdit,
+    pub title: TextEdit,
+    pub range: TextEdit,
+    pub x_title: TextEdit,
+    pub y_title: TextEdit,
+    /// Whether the settings for its look are open.
+    pub shows_look: bool,
 }
 
 /// The part of a frame that is dragged: which of its sides move along. All of it moves without one.
@@ -124,7 +124,7 @@ impl Grip {
     }
 }
 
-fn kind_of(chart: &Chart) -> Option<&'static str> {
+pub(super) fn kind_of(chart: &Chart) -> Option<&'static str> {
     let [plot] = chart.plots.as_slice() else {
         return None;
     };
@@ -139,7 +139,7 @@ fn kind_of(chart: &Chart) -> Option<&'static str> {
     })
 }
 
-fn chart_of(drawing: &Drawing) -> Option<&Chart> {
+pub(super) fn chart_of(drawing: &Drawing) -> Option<&Chart> {
     match &drawing.kind {
         DrawingKind::Chart(chart) => Some(chart),
         _ => None,
@@ -147,7 +147,7 @@ fn chart_of(drawing: &Drawing) -> Option<&Chart> {
 }
 
 /// What to call a drawing.
-fn title_of(drawing: &Drawing) -> String {
+pub(super) fn title_of(drawing: &Drawing) -> String {
     let (what, title) = match &drawing.kind {
         DrawingKind::Chart(chart) => ("Chart", chart.title.as_str()),
         DrawingKind::Picture { .. } => ("Picture", drawing.name.as_str()),
@@ -175,7 +175,7 @@ impl SheetView {
         Some(drawing_rect(self.canvas.metrics(), &drawing.anchor))
     }
 
-    fn picked_drawing(&self) -> Option<&Drawing> {
+    pub(super) fn picked_drawing(&self) -> Option<&Drawing> {
         self.sheet().drawings.get(self.picked.as_ref()?.index)
     }
 
@@ -200,10 +200,14 @@ impl SheetView {
             return;
         };
         let chart = chart_of(drawing);
+        let axis = |of: fn(&Chart) -> &Axis| field(chart.map_or("", |c| &of(c).title));
         self.picked = Some(Picked {
             index,
             title: field(chart.map_or("", |c| &c.title)),
             range: field(&chart.map(|c| self.shown_range(c)).unwrap_or_default()),
+            x_title: axis(|c| &c.category_axis),
+            y_title: axis(|c| &c.value_axis),
+            shows_look: self.picked.as_ref().is_some_and(|p| p.shows_look),
         });
         if self.is_ready() {
             self.show_value();
@@ -242,20 +246,24 @@ impl SheetView {
     fn typed_chart(&self) -> Option<Value> {
         let picked = self.picked.as_ref()?;
         let chart = chart_of(self.picked_drawing()?)?;
-        let title = picked.title.text.trim();
         let range = picked.range.text.trim();
-        let has_title = title != chart.title.trim();
         let has_range = !range.is_empty() && range != self.shown_range(chart);
-        if !has_title && !has_range {
+        let titles = [
+            ("title", &picked.title, &chart.title),
+            ("x_title", &picked.x_title, &chart.category_axis.title),
+            ("y_title", &picked.y_title, &chart.value_axis.title),
+        ];
+        let mut titles = titles
+            .into_iter()
+            .map(|(name, typed, own)| (name, typed.text.trim(), own.trim()))
+            .filter(|(_, typed, own)| typed != own)
+            .peekable();
+        if titles.peek().is_none() && !has_range {
             return None;
         }
         let mut op = self.drawing_op("change_chart", picked.index)?;
-        if has_title {
-            op["title"] = if title.is_empty() {
-                Value::Null
-            } else {
-                json!(title)
-            };
+        for (name, typed, _) in titles {
+            op[name] = json!(Some(typed).filter(|t| !t.is_empty()));
         }
         if has_range {
             op["range"] = json!(range);
@@ -318,7 +326,7 @@ impl SheetView {
     }
 
     /// Where a drawing lies in a pane, while it is dragged as well.
-    fn frame_in(&self, g: &Geometry, pane: &Pane, frame: Frame) -> Option<[f32; 4]> {
+    pub(super) fn frame_in(&self, g: &Geometry, pane: &Pane, frame: Frame) -> Option<[f32; 4]> {
         let (x, y) = (
             (frame.0 * g.unit() - pane.from.0) as f32,
             (frame.1 * g.unit() - pane.from.1) as f32,
@@ -416,145 +424,6 @@ impl SheetView {
         }
         parts
     }
-
-    /// The settings of the chosen drawing, next to it.
-    pub(super) fn drawing_card(&self, g: &Geometry, k: &Kit, t: &ThemeTokens) -> Option<El> {
-        if self.drag.is_some() || !self.can_edit {
-            return None;
-        }
-        let picked = self.picked.as_ref()?;
-        let drawing = self.picked_drawing()?;
-        let frame = self.frame(picked.index)?;
-        let [x, y, _, h] = g.panes().iter().find_map(|p| {
-            self.frame_in(g, p, frame)
-                .map(|[x, y, w, h]| [p.x + x, p.y + y, w, h])
-        })?;
-        let (width, height) = g.size();
-        let chart = chart_of(drawing);
-        let own = if chart.is_some() { 540.0 } else { 220.0 };
-        let own = f32::min(own, width - 24.0).max(120.0);
-        let mut card = row()
-            .key("sheet-drawing-card")
-            .role("toolbar")
-            .label(if chart.is_some() {
-                "Chart settings"
-            } else {
-                "Drawing settings"
-            })
-            .w(own)
-            .h(CARD_HEIGHT)
-            .px(layout::SPACE_SM)
-            .gap(layout::SPACE_XS)
-            .center_y();
-        if let Some(chart) = chart {
-            let kind = kind_of(chart);
-            let name = KINDS.iter().find(|n| Some(n.0) == kind);
-            let name = name.map_or("Combined", |n| n.1);
-            card = card
-                .child(
-                    base::quiet_button(name)
-                        .control_size(ControlSize::Small)
-                        .expanded(self.menu == Some(Menu::ChartKind))
-                        .label_with(move |font, ink| {
-                            row()
-                                .center_y()
-                                .gap(layout::SPACE_XS)
-                                .child(text(name).font(font).color(ink))
-                                .child(icon(&base_icons::CHEVRON_DOWN, 14.0).color(ink))
-                        })
-                        .on_press(|s: &mut AppState| {
-                            if commit(s)
-                                && let Some(v) = view_mut(s)
-                            {
-                                v.menu = Some(Menu::ChartKind);
-                            }
-                        })
-                        .build(k)
-                        .key(KIND)
-                        .help("Chart type"),
-                )
-                .child(self.card_field(TITLE, "Chart title", "No title", &picked.title, k, t))
-                .child(self.card_field(RANGE, "Data range", "Several ranges", &picked.range, k, t));
-        } else {
-            card = card.child(
-                text(title_of(drawing))
-                    .font(t.ui_small)
-                    .color(t.text_base)
-                    .truncate()
-                    .grow(1.0)
-                    .shrink(),
-            );
-        }
-        card = card.child(
-            ToolbarButton::new(&shell_icons::TRASH, "Delete")
-                .on_click_tx(|s: &mut AppState, tx: &mut Tx| {
-                    delete(s);
-                    tx.focus(INPUT, false);
-                })
-                .build(k, t)
-                .key("sheet-drawing-delete"),
-        );
-        // Below the drawing, or above it when there is no room, or else over its end.
-        let (below, above) = (y + h + 10.0, y - CARD_HEIGHT - 10.0);
-        let last = height - CARD_HEIGHT - 16.0;
-        let top = if below <= last {
-            below
-        } else if above >= g.heading().1 {
-            above
-        } else {
-            last
-        };
-        let left = x.min(width - own - 16.0).max(g.heading().0 + 4.0);
-        Some(
-            base::popover_surface(k, t, card)
-                .absolute(left, top)
-                // Presses between the fields do not reach the cells.
-                .on_drag(|_: &mut AppState, _, _| {}),
-        )
-    }
-
-    fn card_field(
-        &self,
-        key: &'static str,
-        label: &str,
-        empty: &str,
-        edit: &TextEdit,
-        k: &Kit,
-        t: &ThemeTokens,
-    ) -> El {
-        let input = TextInput::new(edit)
-            .label(label.to_owned())
-            .placeholder(empty.to_owned())
-            .on_edit(move |s: &mut AppState| {
-                let view = s.preview_ui.sheet.as_deref_mut();
-                match view.and_then(|v| v.picked.as_mut()) {
-                    Some(picked) if key == TITLE => &mut picked.title,
-                    Some(picked) => &mut picked.range,
-                    None => &mut s.preview_ui.retired_field,
-                }
-            })
-            .on_submit(|s: &mut AppState, tx: &mut Tx| {
-                if commit(s) {
-                    tx.focus(INPUT, false);
-                }
-            });
-        rune::col()
-            .key(key)
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .help(label.to_owned())
-            .on_key_preview(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
-                let is_escape = ev.key == Key::Escape;
-                if is_escape && let Some(v) = view_mut(s) {
-                    v.pick_again(v.picked_name());
-                    v.error = v.error.take().filter(|_| v.is_refused);
-                    tx.focus(INPUT, false);
-                }
-                is_escape
-            })
-            .child(FilledInput::new(input, edit).build(k, t))
-    }
 }
 
 /// Chooses a drawing. False when a typed value cannot be used, which comes first.
@@ -624,16 +493,16 @@ pub(super) fn commit_chart(s: &mut AppState) -> bool {
 }
 
 pub(super) fn set_kind(s: &mut AppState, kind: &str) {
-    let op = view(s).and_then(|v| {
-        let chart = chart_of(v.picked_drawing()?)?;
-        if kind_of(chart) == Some(kind) {
-            return None;
-        }
-        let mut op = v.drawing_op("change_chart", v.picked.as_ref()?.index)?;
-        op["type"] = json!(kind);
-        Some(op)
-    });
-    if let Some(op) = op {
+    if view(s).is_some_and(|v| picked_kind(v) != Some(kind)) {
+        set(s, "type", json!(kind));
+    }
+}
+
+/// Changes one property of the chosen chart.
+pub(super) fn set(s: &mut AppState, name: &str, value: Value) {
+    let op = view(s).and_then(|v| v.drawing_op("change_chart", v.picked.as_ref()?.index));
+    if let Some(mut op) = op {
+        op[name] = value;
         change(s, Change::edit(vec![op]));
     }
 }
@@ -753,7 +622,7 @@ pub(super) fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<boo
         Key::Down => (0.0, STEP),
         Key::Enter => {
             if has_picked_chart(v) {
-                tx.focus(TITLE, false);
+                tx.focus(chart_card::TITLE, false);
             }
             return Some(true);
         }

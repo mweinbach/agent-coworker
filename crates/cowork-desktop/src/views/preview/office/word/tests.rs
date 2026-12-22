@@ -537,6 +537,17 @@ fn formatted_text_from_another_program_is_pasted_as_one_step() {
 }
 
 #[test]
+fn a_chart_from_a_sheet_is_pasted_as_a_picture() {
+    let (_, board) = crate::views::preview::sheet::tests::clips::a_copied_chart();
+    let mut rt = open("Start");
+    rt.use_clipboard(&board);
+    chord(&mut rt, Key::End, Mods::default());
+    command(&mut rt, 'v');
+    let shown = cowork_office::docs::read::to_markdown(word(&rt).session.docx());
+    assert_eq!(shown.trim(), "Start\n\n[picture]");
+}
+
+#[test]
 fn a_copy_goes_to_another_document_until_something_else_is_copied() {
     let mut rt = open("## Plan\n\n3. three\n4. four");
     let board = clipboard::memory();

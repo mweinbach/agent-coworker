@@ -153,6 +153,10 @@ impl Control {
     }
 }
 
+/// The class id of the box for a cell range, which Excel adds to the controls. It is saved like a
+/// text box, so its size, look, and text are known.
+pub const REF_EDIT: &str = "{00024512-0000-0000-C000-000000000046}";
+
 /// What a control is, with the settings that only its kind has.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlKind {
@@ -172,8 +176,7 @@ pub enum ControlKind {
     ScrollBar(Range),
     SpinButton(Range),
     Image(PictureFit),
-    /// A control from another maker, with its class id, such as
-    /// `{00024512-0000-0000-C000-000000000046}`.
+    /// A control from another maker, with its class id, such as [`REF_EDIT`].
     Unknown(String),
 }
 
@@ -212,15 +215,16 @@ impl ControlKind {
 
     /// The kinds that the file keeps as one control with many styles.
     pub(super) fn is_text(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::TextBox(_)
-                | Self::ComboBox(_)
-                | Self::ListBox(_)
-                | Self::CheckBox(_)
-                | Self::OptionButton(_)
-                | Self::ToggleButton(_)
-        )
+            | Self::ComboBox(_)
+            | Self::ListBox(_)
+            | Self::CheckBox(_)
+            | Self::OptionButton(_)
+            | Self::ToggleButton(_) => true,
+            Self::Unknown(class) => class == REF_EDIT,
+            _ => false,
+        }
     }
 }
 
@@ -604,7 +608,8 @@ impl OleColor {
     pub const BUTTON_TEXT: Self = Self::System(18);
 
     /// The color for a number of VBA, such as `&H8000000F`, or nothing when it means none.
-    /// Red is in the lowest byte.
+    /// Red is in the lowest byte, as everywhere in Windows. The description of the format has it
+    /// the other way around in one place.
     pub fn from_ole(number: u32) -> Option<Self> {
         let [red, green, blue, kind] = number.to_le_bytes();
         match kind {

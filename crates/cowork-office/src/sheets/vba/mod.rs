@@ -32,10 +32,11 @@ mod value;
 mod tests;
 
 pub use buttons::read_buttons;
-pub use designer::{Control, ControlKind, Form};
+pub use designer::{Control, ControlKind, Form, read_forms};
 pub use fault::{Fault, FaultKind, Place};
 pub use host::{Button, Host, Message, MessageIcon, Question};
 pub use project::{
-    Module, ModuleKind, Project, has_project, is_editable, parse_project, read_project,
+    Module, ModuleKind, Project, extract_project, has_project, is_editable, parse_project,
+    read_project,
 };
 pub use run::{Limits, Macro, Outcome, find_macro, macros, run_macro};

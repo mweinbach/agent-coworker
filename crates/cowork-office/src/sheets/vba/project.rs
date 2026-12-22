@@ -3,6 +3,7 @@
 //! The project is an OLE compound file. Its `dir` stream lists the modules, and each module has a
 //! stream with the source text at a known place. Both are packed as [MS-OVBA] describes.
 
+use std::borrow::Cow;
 use std::io::{Cursor, Read};
 
 use encoding_rs::Encoding;
@@ -62,8 +63,17 @@ pub struct Project {
 
 /// The macros of an Excel file, or none when it has no macros.
 pub fn read_project(bytes: &[u8]) -> Result<Option<Project>, String> {
+    match extract_project(bytes)? {
+        Some(project) => parse_project(&project),
+        None => Ok(None),
+    }
+}
+
+/// The project inside an Excel file, for [`parse_project`] and
+/// [`read_forms`](super::read_forms).
+pub fn extract_project(bytes: &[u8]) -> Result<Option<Cow<'_, [u8]>>, String> {
     if is_compound_file(bytes) {
-        return parse_project(bytes);
+        return Ok(Some(bytes.into()));
     }
     if !bytes.starts_with(b"PK") {
         return Ok(None);
@@ -72,10 +82,7 @@ pub fn read_project(bytes: &[u8]) -> Result<Option<Project>, String> {
     let Some(part) = project_part(&mut package)? else {
         return Ok(None);
     };
-    match package.bytes(&part)? {
-        Some(project) => parse_project(&project),
-        None => Ok(None),
-    }
+    Ok(package.bytes(&part)?.map(Cow::Owned))
 }
 
 /// Whether a file has macros, without reading them.
@@ -118,10 +125,10 @@ fn project_part(package: &mut Package<'_>) -> Result<Option<String>, String> {
     Ok(package.contains(usual).then(|| usual.to_owned()))
 }
 
-type Compound<'a> = cfb::CompoundFile<Cursor<&'a [u8]>>;
+pub(super) type Compound<'a> = cfb::CompoundFile<Cursor<&'a [u8]>>;
 
 /// The storage that has the module streams.
-fn find_storage(file: &mut Compound<'_>) -> Option<std::path::PathBuf> {
+pub(super) fn find_storage(file: &mut Compound<'_>) -> Option<std::path::PathBuf> {
     let found = file
         .walk()
         .take(MAX_ENTRIES)
@@ -146,12 +153,27 @@ fn stream(file: &mut Compound<'_>, path: &std::path::Path) -> Result<Vec<u8>, St
     Ok(bytes)
 }
 
-/// Reads a project on its own, such as the content of `xl/vbaProject.bin`.
-pub fn parse_project(bytes: &[u8]) -> Result<Option<Project>, String> {
+pub(super) fn open(bytes: &[u8]) -> Result<Compound<'_>, String> {
     if bytes.len() > MAX_PROJECT_BYTES.max(crate::zip_guard::MAX_OOXML_ENTRY_BYTES) {
         return Err("The macros in this file are too large to read.".into());
     }
-    let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|_| DAMAGED)?;
+    cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|_| DAMAGED.into())
+}
+
+/// The encoding of the names and texts of a project. `storage` is the one with the modules.
+pub(super) fn encoding(
+    file: &mut Compound<'_>,
+    storage: &std::path::Path,
+) -> Result<&'static Encoding, String> {
+    let dir = stream(file, &storage.join("dir"))?;
+    let mut left = MAX_SOURCE_BYTES;
+    let dir = unpack(&dir, &mut left)?;
+    Ok(Directory::read(&dir)?.encoding)
+}
+
+/// Reads a project on its own, such as the content of `xl/vbaProject.bin`.
+pub fn parse_project(bytes: &[u8]) -> Result<Option<Project>, String> {
+    let mut file = open(bytes)?;
     let Some(storage) = find_storage(&mut file) else {
         return Ok(None);
     };

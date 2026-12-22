@@ -356,7 +356,8 @@ async function verifyLinuxMedia(mediaDir: string, samplesDir?: string): Promise<
         ...`${pipeline} ! filesink`.split(" "),
         `location=${file}`,
       ]);
-      const play = `gst-launch-1.0 playbin3 uri=file://${file} video-sink=fakesink audio-sink=fakesink`;
+      // The flags are those of Rune's player, which does not ask for the deinterlacer.
+      const play = `gst-launch-1.0 playbin3 uri=file://${file} flags=video+audio+soft-volume video-sink=fakesink audio-sink=fakesink`;
       // A missing decoder for only the sound or the picture is a warning.
       const played = await output(["sh", "-c", `${play} 2>&1`], own);
       if (/missing|no decoder/i.test(played)) throw new Error(`${name} did not play:\n${played}`);

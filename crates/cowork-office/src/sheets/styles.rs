@@ -1157,7 +1157,8 @@ mod tests {
         assert_eq!(names, ["Normal", "Key"]);
         assert!(named[1].style.font.bold && named[1].has.font && !named[1].has.fill);
         let of_cells = sheet.cell_styles();
-        let of_cells: Vec<Option<&str>> = of_cells.iter().map(|s| s.cell_style.as_deref()).collect();
+        let of_cells: Vec<Option<&str>> =
+            of_cells.iter().map(|s| s.cell_style.as_deref()).collect();
         assert_eq!(of_cells, [None, Some("Key"), None]);
     }
 }

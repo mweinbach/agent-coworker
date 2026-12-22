@@ -15,7 +15,14 @@ use crate::sheets::formula::is_supported;
 use crate::sheets::model::Area;
 
 /// Members of Application that would reach outside of the workbook.
-const REFUSED: [(&str, &str); 22] = [
+const REFUSED: [(&str, &str); 26] = [
+    ("templatespath", "use folders (Application.TemplatesPath)"),
+    ("startuppath", "use folders (Application.StartupPath)"),
+    ("librarypath", "use folders (Application.LibraryPath)"),
+    (
+        "userlibrarypath",
+        "use folders (Application.UserLibraryPath)",
+    ),
     ("quit", "close the app (Application.Quit)"),
     ("sendkeys", "press keys (Application.SendKeys)"),
     (

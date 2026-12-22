@@ -19,8 +19,7 @@ const MARGINS: [(&str, &str); 4] = [
     ("topmargin", "top"),
     ("bottommargin", "bottom"),
 ];
-const ONE_HEADER: &str =
-    "All pages of a sheet have the same header and footer here. Set them with PageSetup.CenterHeader.";
+const ONE_HEADER: &str = "All pages of a sheet have the same header and footer here. Set them with PageSetup.CenterHeader.";
 const SECTIONS: [(&str, char); 3] = [("left", 'L'), ("center", 'C'), ("right", 'R')];
 
 /// Splits a header such as `&LName&CPage &P` into its three parts.

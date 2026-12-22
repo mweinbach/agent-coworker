@@ -2,13 +2,15 @@
 
 use serde_json::{Value as Json, json};
 
-use super::super::convert::parse_number;
+use super::super::convert::{parse_number, to_text};
 use super::super::eval::Args;
 use super::super::fault::{Fault, Res};
 use super::super::machine::Machine;
 use super::super::value::Value;
 use super::conditions::{OPERATORS, operator};
 use super::{Range, Thing, no_member, object};
+use crate::sheets::formula::rewrite::quote_sheet;
+use crate::sheets::input::parse_date_time;
 use crate::sheets::model::{Area, Validation};
 
 /// The kinds by their number in Excel: the name in operations, and the one in the file.
@@ -132,6 +134,22 @@ impl Machine<'_> {
         Ok(())
     }
 
+    /// A limit as it was typed. Dates and times are numbers in the file.
+    fn typed_limit(&mut self, kind: &str, value: &Value) -> Res<Json> {
+        if matches!(kind, "date" | "time") {
+            let value = self.plain(value.clone())?;
+            if let Value::Date(day) = value {
+                return Ok(json!(day));
+            }
+            let date1904 = self.excel.book.model.date1904;
+            let day = parse_date_time(&to_text(&value)?, date1904);
+            if let Some((day, _)) = day {
+                return Ok(json!(day));
+            }
+        }
+        self.limit(value)
+    }
+
     fn add_rule(&mut self, range: &Range, args: &Args, mut op: Json) -> Res {
         let [kind, alert, number, first, second] =
             args.bind(["type", "alertstyle", "operator", "formula1", "formula2"])?;
@@ -168,7 +186,7 @@ impl Machine<'_> {
                 }
                 for (key, value) in [("value", &first), ("value2", &second)] {
                     if !value.is_missing() {
-                        op[key] = self.limit(value)?;
+                        op[key] = self.typed_limit(&kind, value)?;
                     }
                 }
             }
@@ -216,10 +234,21 @@ impl Machine<'_> {
                     _ => rule.formula2,
                 };
                 let formula = formula.unwrap_or_default();
+                // Cells of the same sheet are read without its name.
+                let own = quote_sheet(&self.excel.book.sheet(range.sheet)?.name);
+                let cells = formula.strip_prefix(&own).and_then(|f| f.strip_prefix('!'));
+                let is_plain = |cells: &&str| Area::parse(&cells.replace('$', "")).is_some();
+                let formula = match cells.filter(is_plain) {
+                    Some(cells) => cells.to_owned(),
+                    None => formula,
+                };
                 // Choices are read without the quotes of the file.
-                match choices(&formula) {
-                    Some(choices) if rule.kind == "list" => choices.into(),
-                    _ if formula.is_empty() || parse_number(&formula).is_some() => formula.into(),
+                match (choices(&formula), parse_number(&formula)) {
+                    (Some(choices), _) if rule.kind == "list" => choices.into(),
+                    (_, Some(day)) if matches!(rule.kind.as_str(), "date" | "time") => {
+                        (&*to_text(&Value::Date(day))?).into()
+                    }
+                    (_, number) if formula.is_empty() || number.is_some() => formula.into(),
                     _ => format!("={formula}").into(),
                 }
             }

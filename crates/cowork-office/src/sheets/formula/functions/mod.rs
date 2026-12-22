@@ -391,8 +391,12 @@ impl Criteria {
 }
 
 /// The positions, relative to each area, where every condition holds. The number counts further
-/// matches in the empty space past the last stored cell.
-fn matching(env: &Env<'_>, tests: &[(Place, Criteria)]) -> Res<(Vec<(u32, u32)>, u64)> {
+/// matches in the empty space past the last stored cell, also past those of `values`.
+fn matching(
+    env: &Env<'_>,
+    tests: &[(Place, Criteria)],
+    values: Option<Place>,
+) -> Res<(Vec<(u32, u32)>, u64)> {
     let (first, _) = &tests[0];
     let shape = |p: &Place| (p.area.rows(), p.area.cols());
     if tests.iter().any(|(p, _)| shape(p) != shape(first)) {
@@ -413,7 +417,7 @@ fn matching(env: &Env<'_>, tests: &[(Place, Criteria)]) -> Res<(Vec<(u32, u32)>,
     } else {
         let mut rows = 0;
         let mut cols = 0;
-        for (place, _) in tests {
+        for place in tests.iter().map(|t| t.0).chain(values) {
             if let Some(sheet) = env.book().sheets.get(place.sheet)
                 && let Some(used) = sheet.stored_area().and_then(|a| a.intersect(place.area))
             {

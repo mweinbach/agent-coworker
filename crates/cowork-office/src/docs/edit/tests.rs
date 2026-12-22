@@ -829,3 +829,42 @@ fn a_deleted_text_box_takes_its_older_form_along() {
     assert!(!xml.contains("boxed") && !xml.contains("mc:"), "{xml}");
     assert!(xml.contains(">a<"), "{xml}");
 }
+
+/// Every part of a text with a link in it can be replaced.
+#[test]
+fn a_replacement_may_start_or_end_in_a_link() {
+    for source in [
+        "ab[cd](https://example.com/)ef",
+        "[ab](https://example.com/)c**d**e[f](https://example.com/2)",
+    ] {
+        let bytes = document(source);
+        let id = &ids(&bytes)[0];
+        let shown = |bytes: &[u8]| {
+            let docx = Docx::open(bytes).unwrap();
+            let blocks = docx.body_blocks();
+            let Block::Para(p) = &blocks[0] else {
+                panic!("not a paragraph");
+            };
+            p.text.clone()
+        };
+        for start in 0..6 {
+            for end in start + 1..=6 {
+                let find = &"abcdef"[start..end];
+                let wanted = "abcdef".replace(find, "XY");
+                let ops = json!([{"op": "replace_text", "find": find, "replace": "XY"}]);
+                let edited = run(&bytes, ops.clone());
+                assert_eq!(shown(&edited.bytes), wanted, "{source}: {find}");
+                let tracked = run_tracked(&bytes, ops, true).unwrap().bytes;
+                for (op, result) in [("accept_changes", &*wanted), ("reject_changes", "abcdef")] {
+                    let settled = run(&tracked, json!([{ "op": op }]));
+                    assert_eq!(shown(&settled.bytes), result, "{source}: {find}, {op}");
+                }
+            }
+        }
+        let edited = run(
+            &bytes,
+            json!([{"op": "set_text", "block": id, "text": "new"}]),
+        );
+        assert_eq!(shown(&edited.bytes), "new");
+    }
+}

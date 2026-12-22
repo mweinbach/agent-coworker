@@ -104,9 +104,31 @@ pub(super) fn fill(
         ));
         rest.left += part;
     }
+    // Going down or right, the last cells take the start of it.
+    let mut last = None;
+    if is_down && new.top > from.bottom && !new.rows().is_multiple_of(from.rows()) {
+        let part = rest.rows() % from.rows();
+        let source = Area {
+            bottom: from.top + part - 1,
+            ..from
+        };
+        let top = rest.bottom + 1 - part;
+        last = Some(copy(source, Area { top, ..rest }));
+        rest.bottom = top - 1;
+    } else if !is_down && new.left > from.right && !new.cols().is_multiple_of(from.cols()) {
+        let part = rest.cols() % from.cols();
+        let source = Area {
+            right: from.left + part - 1,
+            ..from
+        };
+        let left = rest.right + 1 - part;
+        last = Some(copy(source, Area { left, ..rest }));
+        rest.right = left - 1;
+    }
     if rest.top <= rest.bottom && rest.left <= rest.right {
         ops.push(copy(from, rest));
     }
+    ops.extend(last);
     let (length, lines) = if is_down {
         (new.rows(), from.left..=from.right)
     } else {
@@ -160,6 +182,11 @@ mod tests {
     use cowork_office::sheets::{convert::edit_file, edit::parse_ops, read, write::blank_xlsx};
 
     fn filled(values: Json, from: &str, all: &str) -> Vec<String> {
+        filled_in(values, from, all, all)
+    }
+
+    /// What `shown` has after a fill.
+    fn filled_in(values: Json, from: &str, all: &str, shown: &str) -> Vec<String> {
         let blank = blank_xlsx(&["Data".to_owned()]).unwrap();
         let set = json!([{"op": "set", "range": "Data!B3", "values": values}]);
         let edit = |bytes: &[u8], ops: &Json| {
@@ -172,6 +199,7 @@ mod tests {
         let (from, all) = (Area::parse(from).unwrap(), Area::parse(all).unwrap());
         let ops = Json::Array(fill(&book, &book.sheets[0], from, all, false));
         let book = read(&edit(&bytes, &ops), "a.xlsx").unwrap();
+        let all = Area::parse(shown).unwrap();
         let cells =
             (all.top..=all.bottom).flat_map(|r| (all.left..=all.right).map(move |c| (r, c)));
         cells
@@ -181,6 +209,20 @@ mod tests {
                     .map_or(String::new(), |c| book.input(c))
             })
             .collect()
+    }
+
+    #[test]
+    fn a_pattern_stops_where_the_drag_does() {
+        let values = json!([["a"], ["b"], [null], ["keep"]]);
+        assert_eq!(
+            filled_in(values, "B3:B4", "B3:B5", "B3:B6"),
+            ["a", "b", "a", "keep"]
+        );
+        let values = json!([["a", "b", null, null, null, "keep"]]);
+        assert_eq!(
+            filled_in(values, "B3:C3", "B3:F3", "B3:G3"),
+            ["a", "b", "a", "b", "a", "keep"]
+        );
     }
 
     #[test]

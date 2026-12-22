@@ -95,13 +95,18 @@ pub const FUNCTIONS: &[Function] = &[
         let by_col = !is_missing(args, 1) && to_bool(&env.single(&args[1])?)?;
         let once = !is_missing(args, 2) && to_bool(&env.single(&args[2])?)?;
         let count = if by_col { source.cols } else { source.rows };
-        let key = |i: u32| -> Vec<Option<LookupKey>> {
+        // Each kind of error is a value of its own, and so is an empty cell.
+        let part = |value: &Value| {
+            LookupKey::of(value).ok_or(match value {
+                Value::Error(error) => error.as_str(),
+                _ => "",
+            })
+        };
+        let key = |i: u32| -> Vec<Result<LookupKey, &str>> {
             if by_col {
-                (0..source.rows)
-                    .map(|r| LookupKey::of(source.get(r, i)))
-                    .collect()
+                (0..source.rows).map(|r| part(source.get(r, i))).collect()
             } else {
-                source.row(i).iter().map(LookupKey::of).collect()
+                source.row(i).iter().map(part).collect()
             }
         };
         let keys: Vec<_> = (0..count).map(key).collect();

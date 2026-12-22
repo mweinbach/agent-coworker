@@ -518,14 +518,14 @@ fn count_ifs(env: &Env<'_>, args: &[Operand]) -> Res {
             .copied()
             .zip(values.iter().map(Criteria::new))
             .collect();
-        let (found, rest) = matching(env, &tests)?;
+        let (found, rest) = matching(env, &tests, None)?;
         Ok(number(found.len() as f64 + rest as f64))
     })
 }
 
 fn picked(env: &Env<'_>, tests: &[(Place, Criteria)], from: Place) -> Res<Vec<f64>> {
     let mut numbers = Vec::new();
-    for (r, c) in matching(env, tests)?.0 {
+    for (r, c) in matching(env, tests, Some(from))?.0 {
         match env.cell(from.sheet, from.area.top + r, from.area.left + c)? {
             Value::Number(v) => numbers.push(v),
             Value::Error(e) => return Err(e.into()),

@@ -753,19 +753,25 @@ impl Editor {
             .find(|p| is_text(p))
             .map(|p| p.run);
         let xml = self.docx.xml(&at.part);
-        let anchor = para
+        let last = para
             .pieces
             .iter()
             .filter(inside)
             .rfind(|p| xml.parent(p.run) == xml.parent(first.run))
-            .map_or(first.run, |p| p.run);
+            .unwrap_or(first);
+        let (anchor, middle) = (last.run, last.end);
         let next = para
             .pieces
             .iter()
             .find(|p| p.start >= end && p.start < p.end)
             .map(|p| p.run);
+        let length = para.text.len();
         self.insert_after_run(at, anchor, next, base, true, &[run])?;
-        self.delete_range(at, start, end)
+        // The range can end in a link that the new text is not in, so there may be old text on
+        // both sides of the new one.
+        let added = self.para(at).text.len() - length;
+        self.delete_range(at, middle + added, end + added)?;
+        self.delete_range(at, start, middle)
     }
 
     pub fn format_range(

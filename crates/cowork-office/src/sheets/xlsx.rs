@@ -159,6 +159,14 @@ pub struct KnownParts {
     strings: Option<(String, Arc<Vec<SharedText>>)>,
 }
 
+/// The part with the workbook, or where it is usually when the file does not say.
+pub fn workbook_part(package: &mut Package<'_>) -> Result<String, String> {
+    let links = package.relationships("")?;
+    let named = find_kind(&links, "officeDocument").map(|r| r.target.clone());
+    let named = named.filter(|part| package.contains(part));
+    Ok(named.unwrap_or_else(|| "xl/workbook.xml".into()))
+}
+
 impl<'a> XlsxFile<'a> {
     pub fn open(bytes: &'a [u8]) -> Result<Self, String> {
         Self::open_with(bytes, &KnownParts::default())
@@ -168,11 +176,7 @@ impl<'a> XlsxFile<'a> {
     pub fn open_with(bytes: &'a [u8], known: &KnownParts) -> Result<Self, String> {
         let mut package = Package::open(bytes)?;
         package.expect_cells();
-        let root_links = package.relationships("")?;
-        let workbook_part = find_kind(&root_links, "officeDocument")
-            .map(|r| r.target.clone())
-            .filter(|part| package.contains(part))
-            .unwrap_or_else(|| "xl/workbook.xml".into());
+        let workbook_part = workbook_part(&mut package)?;
         let workbook = package
             .document(&workbook_part)?
             .ok_or("The file has no workbook in it.")?;

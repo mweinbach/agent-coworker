@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Remark {
-    Macros,
+    DamagedMacros,
+    SignedMacros,
+    LostMacro,
     Controls,
     LinkedMovies,
     LinkedSounds,
@@ -20,7 +22,13 @@ pub enum Remark {
 impl Remark {
     fn text(self) -> &'static str {
         match self {
-            Self::Macros => "Macros are left out, and buttons that ran one do nothing.",
+            Self::DamagedMacros => {
+                "The macros are damaged and are left out. Buttons that ran one do nothing."
+            }
+            Self::SignedMacros => {
+                "The macros were signed, and the new file is not. Office may ask before it runs them."
+            }
+            Self::LostMacro => "Buttons for macros that are not in this file do nothing.",
             Self::Controls => "Form controls became pictures.",
             Self::LinkedMovies => {
                 "Movies are stored outside of this file. They play in PowerPoint as long as they stay where they are."

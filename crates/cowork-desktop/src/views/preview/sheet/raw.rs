@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use rune::{Color, El, ScrollSpec, col, row, text};
+use rune::{El, ScrollSpec, col, row, text};
 
 use super::SheetView;
 use crate::state::AppState;
@@ -18,14 +18,7 @@ pub(super) struct Lines {
 
 impl Lines {
     pub fn of(bytes: &[u8]) -> Self {
-        Self::of_text(cowork_office::sheets::csv::decode(bytes).into())
-    }
-
-    pub fn count(&self) -> usize {
-        self.ranges.len()
-    }
-
-    pub fn of_text(text: Arc<str>) -> Self {
+        let text: Arc<str> = cowork_office::sheets::csv::decode(bytes).into();
         let start = text.as_ptr() as usize;
         let ranges = text
             .lines()
@@ -38,14 +31,8 @@ impl Lines {
     }
 }
 
-/// The numbered lines, one of which can stand out with a color.
-pub(super) fn lines(
-    s: &AppState,
-    lines: &Lines,
-    marked: Option<(usize, Color)>,
-    key: impl Fn(usize) -> String + 'static,
-    t: &ThemeTokens,
-) -> El {
+/// The numbered lines.
+fn lines(s: &AppState, lines: &Lines, t: &ThemeTokens) -> El {
     let Lines {
         text: whole,
         ranges,
@@ -61,13 +48,13 @@ pub(super) fn lines(
         .virtual_rows(
             count,
             18.0,
-            move |_: &AppState, i| Cow::Owned(key(i)),
+            move |_: &AppState, i| Cow::Owned(format!("csv-raw-line-{i}")),
             move |_: &AppState, i| {
                 let line = ranges
                     .get(i)
                     .and_then(|&(start, end)| whole.get(start..end))
                     .unwrap_or("");
-                let line_row = row()
+                row()
                     .w_full()
                     .min_w(0.0)
                     .gap(layout::SPACE_MD)
@@ -86,11 +73,7 @@ pub(super) fn lines(
                             .selectable(true)
                             .grow(1.0)
                             .min_w(0.0),
-                    );
-                match marked {
-                    Some((at, color)) if at == i => line_row.fill(color),
-                    _ => line_row,
-                }
+                    )
             },
         )
 }
@@ -99,8 +82,7 @@ pub(super) fn text_view(s: &AppState, v: &SheetView, t: &ThemeTokens) -> El {
     let Some(whole) = &v.raw else {
         return col().grow(1.0);
     };
-    let lines = lines(s, whole, None, |i| format!("csv-raw-line-{i}"), t)
-        .key("spreadsheet-preview-raw-csv-lines");
+    let lines = lines(s, whole, t).key("spreadsheet-preview-raw-csv-lines");
     col()
         .key("spreadsheet-preview-raw-csv")
         .w_full()

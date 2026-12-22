@@ -380,6 +380,8 @@ pub struct SpreadsheetBatchPatchRequest {
     pub file_path: String,
     pub operations: Vec<SpreadsheetBatchPatchOperation>,
     pub expected_file_version: Option<FileChangeVersion>,
+    /// The name of a new file beside this one that gets the result. This one stays as it is then.
+    pub save_as: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1011,6 +1013,13 @@ pub fn patch_spreadsheet_batch(req: &SpreadsheetBatchPatchRequest) -> Spreadshee
         }
     };
 
+    let copy = match req.save_as.as_deref().map(|name| beside(&resolved, name)) {
+        Some(None) => {
+            return SpreadsheetEditResult::err("parse_error", "saveAs is not the name of a file.");
+        }
+        copy => copy.flatten(),
+    };
+
     let lock_opts = FileLockOptions {
         lock_root: Some(file_lock_root_for_cowork_home(&req.cowork_home)),
         ..Default::default()
@@ -1024,6 +1033,7 @@ pub fn patch_spreadsheet_batch(req: &SpreadsheetBatchPatchRequest) -> Spreadshee
                 &req.operations,
                 req.expected_file_version.as_ref(),
                 &req.cowork_home,
+                copy.as_deref(),
             )
         },
         lock_opts,
@@ -1051,6 +1061,7 @@ fn execute_locked_ops(
     operations: &[SpreadsheetBatchPatchOperation],
     expected_version: Option<&FileChangeVersion>,
     cowork_home: &Path,
+    copy: Option<&Path>,
 ) -> Result<FileChangeVersion, BatchOpFailure> {
     let (_, source_meta) =
         open_regular_file_nofollow(resolved_path).map_err(|e| BatchOpFailure {
@@ -1075,7 +1086,14 @@ fn execute_locked_ops(
     let source_id = stat_identity(&source_meta);
 
     match SpreadsheetFileKind::from_path(resolved_path) {
-        Some(kind) => run_ops(resolved_path, kind, operations, source_id, cowork_home),
+        Some(kind) => run_ops(
+            resolved_path,
+            kind,
+            operations,
+            source_id,
+            cowork_home,
+            copy,
+        ),
         None => {
             let msg = match operations.first() {
                 Some(SpreadsheetBatchPatchOperation::Format { .. }) => {
@@ -1281,6 +1299,7 @@ fn engine_op(
 fn patched_bytes(
     bytes: &[u8],
     name: &str,
+    output: &str,
     kind: SpreadsheetFileKind,
     operations: &[SpreadsheetBatchPatchOperation],
 ) -> Result<Vec<u8>, BatchOpFailure> {
@@ -1289,7 +1308,9 @@ fn patched_bytes(
         kind,
         message,
     };
-    if let [SpreadsheetBatchPatchOperation::Restore { content }] = operations {
+    if let [SpreadsheetBatchPatchOperation::Restore { content }] = operations
+        && name == output
+    {
         let restored = data_encoding::BASE64
             .decode(content.as_bytes())
             .map_err(|_| failed(Some(0), "parse_error", "content is not Base64.".to_owned()))?;
@@ -1310,7 +1331,7 @@ fn patched_bytes(
         list.push(op);
     }
     let edited = sheets::edit::parse_ops(&Value::Array(list))
-        .and_then(|ops| sheets::convert::edit_file(bytes, name, name, &ops, None));
+        .and_then(|ops| sheets::convert::edit_file(bytes, name, output, &ops, None));
     let edited = edited.map_err(|message| failed(None, "parse_error", message))?;
     Ok(edited.bytes)
 }
@@ -1359,12 +1380,15 @@ fn run_ops(
     operations: &[SpreadsheetBatchPatchOperation],
     source_id: FileStatIdentity,
     cowork_home: &Path,
+    copy: Option<&Path>,
 ) -> Result<FileChangeVersion, BatchOpFailure> {
     let limit = match kind {
         SpreadsheetFileKind::Csv => MAX_CSV_BYTES,
         SpreadsheetFileKind::Xlsx => MAX_OOXML_COMPRESSED_BYTES,
     };
-    if let [SpreadsheetBatchPatchOperation::Replace { path, size }] = operations {
+    if let [SpreadsheetBatchPatchOperation::Replace { path, size }] = operations
+        && copy.is_none()
+    {
         let bytes = staged_bytes(cowork_home, path, *size, limit, kind)?;
         return write_file_atomic_checked(file_path, &bytes, source_id);
     }
@@ -1386,8 +1410,55 @@ fn run_ops(
         });
     }
     let name = file_path.file_name().unwrap_or_default().to_string_lossy();
-    let edited = patched_bytes(&bytes, &name, kind, operations)?;
-    write_file_atomic_checked(file_path, &edited, source_id)
+    let Some(copy) = copy else {
+        let edited = patched_bytes(&bytes, &name, &name, kind, operations)?;
+        return write_file_atomic_checked(file_path, &edited, source_id);
+    };
+    let output = copy.file_name().unwrap_or_default().to_string_lossy();
+    let edited = patched_bytes(&bytes, &name, &output, kind, operations)?;
+    write_new_file(copy, &edited)
+}
+
+/// The path of a new file in the folder of another one.
+pub fn beside(file: &Path, name: &str) -> Option<PathBuf> {
+    let is_name = !name.starts_with('.')
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+        && Path::new(name).file_name().is_some_and(|own| own == name);
+    is_name.then(|| file.with_file_name(name))
+}
+
+/// Writes a file that does not exist yet. Nothing is left behind when that fails.
+fn write_new_file(path: &Path, data: &[u8]) -> Result<FileChangeVersion, BatchOpFailure> {
+    let failed = |kind, message: String| BatchOpFailure {
+        index: None,
+        kind,
+        message,
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let staged = path.with_file_name(format!(".{name}.{}.tmp", Uuid::new_v4()));
+    let write = || {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        // Unlike renaming, this never takes the place of another file.
+        fs::hard_link(&staged, path)
+    };
+    let written: std::io::Result<()> = write();
+    let _ = fs::remove_file(&staged);
+    written.map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => failed(
+            "already_exists",
+            format!("There is already a file named {name}."),
+        ),
+        _ => failed("write_error", e.to_string()),
+    })?;
+    let written = fs::symlink_metadata(path).map_err(|e| failed("write_error", e.to_string()))?;
+    Ok(file_change_version_from_metadata(&written))
 }
 
 #[cfg(test)]
@@ -1471,6 +1542,7 @@ mod tests {
                 file_path: "a.xlsx".into(),
                 operations: serde_json::from_value(operations).unwrap(),
                 expected_file_version: version,
+                save_as: None,
             })
         };
         let edit = json!([
@@ -1504,6 +1576,46 @@ mod tests {
     }
 
     #[test]
+    fn a_new_file_beside_the_old_one_never_replaces_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let before = sheets::write::blank_xlsx(&["Data".to_owned()]).unwrap();
+        fs::write(root.join("a.xlsx"), &before).unwrap();
+        let save = |save_as: &str| {
+            let add = json!([{"type": "edit", "operation": {"op": "change_macros",
+                "changes": [{"action": "add", "name": "Module1", "code": "' first"}]}}]);
+            let result = patch_spreadsheet_batch(&SpreadsheetBatchPatchRequest {
+                cwd: root.clone(),
+                cowork_home: root.join("home"),
+                file_path: "a.xlsx".into(),
+                operations: serde_json::from_value(add).unwrap(),
+                expected_file_version: None,
+                save_as: Some(save_as.to_owned()),
+            });
+            match result {
+                SpreadsheetEditResult::Ok { version, .. } => Ok(version),
+                SpreadsheetEditResult::Err { error, .. } => Err(error.kind),
+            }
+        };
+        for outside in ["../a.xlsm", "/tmp/a.xlsm", "b/a.xlsm", "..", "", ".a.xlsm"] {
+            assert_eq!(save(outside), Err("parse_error".to_owned()), "{outside}");
+        }
+        let version = save("a.xlsm").unwrap();
+        let written = root.join("a.xlsm");
+        assert_eq!(version, read_file_change_version(&written).ok());
+        let new = fs::read(&written).unwrap();
+        assert!(sheets::vba::read_project(&new).unwrap().is_some());
+        assert_eq!(save("a.xlsm"), Err("already_exists".to_owned()));
+        assert!(fs::read(&written).unwrap() == new);
+        assert!(fs::read(root.join("a.xlsx")).unwrap() == before);
+        let left = fs::read_dir(&root).unwrap().filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().ends_with(".tmp")
+        });
+        assert_eq!(left.count(), 0);
+    }
+
+    #[test]
     fn a_prepared_file_takes_the_place_of_the_current_one() {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
@@ -1520,6 +1632,7 @@ mod tests {
                 )
                 .unwrap(),
                 expected_file_version: version,
+                save_as: None,
             })
         };
         // Workbooks with macros and tab separated text are saved like the usual ones.

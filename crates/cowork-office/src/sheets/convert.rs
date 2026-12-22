@@ -1,6 +1,8 @@
 //! Edits a file of any spreadsheet format, and saves one format as another.
 
-use super::edit::{EditOp, EditReport, Edited, edit_xlsx};
+use super::edit::{
+    CHANGE_MACROS, EditOp, EditReport, Edited, allow_macros, edit_xlsx, gets_macros,
+};
 use super::model::{FileKind, Visibility, Workbook};
 use super::text_file::TextFile;
 use super::{csv, kind, read, write};
@@ -54,12 +56,16 @@ pub fn edit_file(
     let mut notes = Vec::new();
     let workbook = match kind {
         FileKind::Xlsx => {
-            if is_office && from != to {
+            let has_code = ops.iter().any(|op| op.name() == CHANGE_MACROS);
+            if is_office && from != to && has_code && gets_macros(&from, &to) {
+                Some(allow_macros(bytes)?)
+            } else if is_office && from != to {
                 return Err(format!(
                     "A .{from} workbook cannot be saved as .{to}, because the two store macros and templates differently. End the output in .{from}."
                 ));
+            } else {
+                None
             }
-            None
         }
         _ if to != "xlsx" && !is_text(&to) => {
             return Err(format!(

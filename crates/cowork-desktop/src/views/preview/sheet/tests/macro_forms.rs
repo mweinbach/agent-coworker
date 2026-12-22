@@ -307,7 +307,7 @@ fn a_form_goes_with_its_workbook() {
 /// The form of the scene, which has a control of each kind.
 fn sample() -> Rt {
     let mut state = state("Budget.xlsm", blank_xlsx(&["Data".to_owned()]).unwrap());
-    let data = sample_with_macros().unwrap();
+    let data = sample_with_macros("macro-form").unwrap();
     state.active_file_preview.as_mut().unwrap().spreadsheet = Some(data);
     state.preview_ui.sheet = None;
     state.sync_preview_ui();

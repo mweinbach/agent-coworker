@@ -19,6 +19,7 @@ mod filter;
 mod letters;
 mod links;
 pub mod live;
+mod macros;
 mod names;
 mod notes;
 mod objects;
@@ -49,9 +50,10 @@ use super::styles::StyleSheet;
 use super::xlsx::{KnownParts, XlsxFile};
 use super::xml::{Document, Element};
 pub use clip::{DrawingClip, Which, link_address};
+pub use macros::{allow_macros, gets_macros, has_signed_macros};
 use objects::TableFile;
 pub use objects::absolute;
-pub use ops::{EditOp, USAGE, parse_ops};
+pub use ops::{CHANGE_MACROS, EditOp, USAGE, parse_ops};
 pub use pivots::is_in_the_way;
 
 /// Operations in one call.

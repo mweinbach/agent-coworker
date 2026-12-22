@@ -276,6 +276,101 @@ fn new_files_for_old_ones_never_get_the_old_name() {
         ("/a/Plan.DOC", 1, "/a/Plan.docx"),
         ("/a/v1.2.odt", 3, "/a/v1.2 3.docx"),
     ] {
-        assert_eq!(older::new_path(path, number), new);
+        assert_eq!(older::new_path(path, number, false), new);
     }
+    for (path, number, new) in [
+        ("/x/Show.pps", 1, "/x/Show.ppsm"),
+        ("/x/Plan.pot", 2, "/x/Plan 2.potm"),
+        ("/x/Plan.pptx", 1, "/x/Plan converted.pptm"),
+        ("/x/Plan.doc", 1, "/x/Plan.docm"),
+    ] {
+        assert_eq!(older::new_path(path, number, true), new);
+    }
+}
+
+fn sent_deck(s: &AppState) -> (String, Deck) {
+    let sent = sent_save(s);
+    let file = BASE64.decode(sent["file"].as_str().unwrap().as_bytes());
+    let path = sent["saveAs"].as_str().unwrap_or_default().to_owned();
+    (path, Deck::open(&file.unwrap()).unwrap())
+}
+
+#[test]
+fn saving_an_old_file_asks_what_happens_to_its_macros() {
+    let old = include_bytes!("../../../../../cowork-office/tests/fixtures/macros.ppt");
+    let mut rt = open_file_named("Board.ppt", old);
+    assert!(rt.presented("office-old").is_some());
+    let saved = |path: &str| {
+        json!({"ok": true, "kind": "slides", "pageCount": 1, "path": path, "blocks": [],
+            "version": {"fingerprint": path, "size": 9, "modifiedAtMs": 2, "changeTimeMs": 2}})
+    };
+
+    // Nothing is written before there is an answer, and Escape takes the question back.
+    click(&mut rt, "slides-notes");
+    key(&mut rt, Key::Command('s'), true);
+    rt.frame(1.);
+    assert!(rt.presented("office-macros").is_some() && !editor(&rt).busy());
+    rt.update(|s, _| escape(s));
+    rt.frame(1.);
+    rt.frame(1.);
+    assert!(rt.presented("office-macros").is_none() && !editor(&rt).busy());
+
+    click(&mut rt, "office-save");
+    rt.frame(1.);
+    click(&mut rt, "office-macros-keep");
+    rt.update(|s, tx| assert!(poll(s, tx)));
+    let (path, deck) = sent_deck(&rt.state);
+    assert_eq!(path, "/demo/Board.pptm");
+    assert!(deck.has_macros());
+    // The next free name keeps the answer.
+    let taken = json!({"ok": false, "error": {"kind": "conflict", "message": "It exists."}});
+    let id = editor(&rt).pending.unwrap();
+    rt.update(move |s, _| assert!(s.handle_office_response("ws", id, SAVE, Ok(&taken))));
+    rt.update(|s, tx| assert!(poll(s, tx)));
+    assert_eq!(sent_deck(&rt.state).0, "/demo/Board 2.pptm");
+    let failed = json!({"ok": false, "error": {"kind": "write_error", "message": "Full."}});
+    let id = editor(&rt).pending.unwrap();
+    rt.update(move |s, _| assert!(s.handle_office_response("ws", id, SAVE, Ok(&failed))));
+    rt.frame(1.);
+
+    click(&mut rt, "office-save");
+    rt.frame(1.);
+    click(&mut rt, "office-macros-drop");
+    rt.update(|s, tx| assert!(poll(s, tx)));
+    let (path, deck) = sent_deck(&rt.state);
+    assert_eq!(path, "/demo/Board.pptx");
+    assert!(!deck.has_macros());
+    let id = editor(&rt).pending.unwrap();
+    let reply = saved("/demo/Board.pptx");
+    rt.update(move |s, _| assert!(s.handle_office_response("ws", id, SAVE, Ok(&reply))));
+    rt.frame(1.);
+
+    // The open deck still has them, and the saved file never gets them back.
+    click(&mut rt, "slides-notes");
+    key(&mut rt, Key::Text("Say hello.".into()), false);
+    key(&mut rt, Key::Command('s'), true);
+    assert!(rt.presented("office-macros").is_none());
+    rt.update(|s, tx| assert!(poll(s, tx)));
+    let (path, deck) = sent_deck(&rt.state);
+    assert!(path.is_empty() && !deck.has_macros());
+}
+
+#[test]
+fn leaving_an_old_file_with_macros_saves_it_after_the_answer() {
+    let old = include_bytes!("../../../../../cowork-office/tests/fixtures/macros.ppt");
+    let mut rt = open_file_named("Board.ppt", old);
+    click(&mut rt, "slides-notes");
+    key(&mut rt, Key::Text("Say hello.".into()), false);
+    rt.update(|s, _| s.dispatch(Action::Shell(ShellAction::CloseFilePreview)));
+    rt.frame(1.);
+    click(&mut rt, "office-save-leave");
+    rt.frame(1.);
+    click(&mut rt, "office-macros-keep");
+    let version = json!({"fingerprint": "two", "size": 9, "modifiedAtMs": 2, "changeTimeMs": 2});
+    answer_save(
+        &mut rt,
+        json!({"ok": true, "kind": "slides", "pageCount": 1, "path": "/demo/Board.pptm",
+            "blocks": [], "version": version}),
+    );
+    assert!(rt.state.preview_ui.office.is_none());
 }

@@ -5,9 +5,6 @@
 //! a storage inside, named by their number. A multipage is an area with a tab strip and its pages,
 //! and an "x" stream with the order of the pages.
 
-use std::io::Read as _;
-use std::path::Path;
-
 use encoding_rs::Encoding;
 
 use super::block::{
@@ -20,11 +17,12 @@ use super::model::{
     PictureAlign, PictureFit, PictureSizeMode, Range, ScrollBars, SpecialEffect, Surface, TabStrip,
     TextBox,
 };
-use crate::sheets::vba::project::Compound;
+use crate::vba::Storage;
+use crate::vba::dir::decode;
 
 /// In all forms of a project together.
 const MAX_CONTROLS: usize = 2_000;
-const MAX_BYTES: u64 = 32 << 20;
+const MAX_BYTES: usize = 32 << 20;
 const MAX_DEPTH: usize = 16;
 const TOO_LARGE: &str = "The forms in this file are too large to be read.";
 const TOO_MANY: &str = "The forms in this file have too many controls to be read.";
@@ -64,15 +62,15 @@ struct Site {
 }
 
 /// Reads the forms of one project, up to the limits for all of them together.
-pub(super) struct Reader<'r, 'a> {
-    file: &'r mut Compound<'a>,
+pub(super) struct Reader<'a> {
+    file: &'a Storage,
     encoding: &'static Encoding,
     controls_left: usize,
-    bytes_left: u64,
+    bytes_left: usize,
 }
 
-impl<'r, 'a> Reader<'r, 'a> {
-    pub fn new(file: &'r mut Compound<'a>, encoding: &'static Encoding) -> Self {
+impl<'a> Reader<'a> {
+    pub fn new(file: &'a Storage, encoding: &'static Encoding) -> Self {
         Self {
             file,
             encoding,
@@ -82,35 +80,27 @@ impl<'r, 'a> Reader<'r, 'a> {
     }
 
     /// The text of a stream, or none when it is not there.
-    pub fn text(&mut self, path: &Path) -> Result<Option<String>> {
-        if !self.file.is_stream(path) {
-            return Ok(None);
-        }
-        let bytes = self.stream(path)?;
-        let text = self.encoding.decode_without_bom_handling(&bytes).0;
-        Ok(Some(text.into_owned()))
+    pub fn text(&self, path: &str) -> Option<String> {
+        self.file
+            .stream(path)
+            .map(|bytes| decode(self.encoding, bytes))
     }
 
-    fn stream(&mut self, path: &Path) -> Result<Vec<u8>> {
-        let stream = self.file.open_stream(path).map_err(|_| DAMAGED)?;
-        let length = stream.len();
-        self.bytes_left = self.bytes_left.checked_sub(length).ok_or(TOO_LARGE)?;
-        let mut bytes = Vec::new();
-        let read = stream.take(length).read_to_end(&mut bytes);
-        read.map_err(|_| DAMAGED)?;
+    fn stream(&mut self, path: &str) -> Result<&'a [u8]> {
+        let bytes = self.file.stream(path).ok_or(DAMAGED)?;
+        let left = self.bytes_left.checked_sub(bytes.len());
+        self.bytes_left = left.ok_or(TOO_LARGE)?;
         Ok(bytes)
     }
 
-    pub fn area(&mut self, storage: &Path, depth: usize) -> Result<Area> {
+    pub fn area(&mut self, storage: &str, depth: usize) -> Result<Area> {
         if depth > MAX_DEPTH {
             return Err(TOO_DEEP);
         }
-        let bytes = self.stream(&storage.join("f"))?;
-        let from = &mut Bytes(&bytes);
+        let from = &mut Bytes(self.stream(&format!("{storage}/f"))?);
         let (mut area, settings) = read_area(from, self.encoding)?;
         let sites = self.sites(from, settings)?;
-        let objects = self.stream(&storage.join("o"))?;
-        let mut objects = Bytes(&objects);
+        let mut objects = Bytes(self.stream(&format!("{storage}/o"))?);
         for site in sites {
             let own = if site.is_in_stream {
                 objects.take(site.stream_size)?
@@ -124,12 +114,14 @@ impl<'r, 'a> Reader<'r, 'a> {
         Ok(area)
     }
 
-    fn control(&mut self, site: Site, own: &[u8], parent: &Path, depth: usize) -> Result<Control> {
+    fn control(&mut self, site: Site, own: &[u8], parent: &str, depth: usize) -> Result<Control> {
         let mut control = site.control;
-        let storage = parent.join(format!("i{:02}", site.id));
+        let storage = format!("{parent}/i{:02}", site.id);
         if control.kind.surface().is_some() {
             let area = self.area(&storage, depth + 1)?;
-            fill_from_area(&mut control, area, |name| self.stream(&storage.join(name)))?;
+            fill_from_area(&mut control, area, |name| {
+                self.stream(&format!("{storage}/{name}"))
+            })?;
             return Ok(control);
         }
         if matches!(control.kind, ControlKind::Unknown(_)) && !control.kind.is_text() {
@@ -139,8 +131,8 @@ impl<'r, 'a> Reader<'r, 'a> {
         if site.is_in_stream {
             leaf::read(&mut control, own, site.is_any_text)?;
         } else {
-            let own = self.stream(&storage.join("contents"))?;
-            leaf::read(&mut control, &own, site.is_any_text)?;
+            let own = self.stream(&format!("{storage}/contents"))?;
+            leaf::read(&mut control, own, site.is_any_text)?;
         }
         Ok(control)
     }
@@ -339,10 +331,10 @@ fn read_area(from: &mut Bytes, encoding: &'static Encoding) -> Result<(Area, u32
 
 /// Turns the area of a frame, a page, or a multipage into the control. `stream` reads a stream of
 /// the same storage.
-fn fill_from_area(
+fn fill_from_area<'a>(
     control: &mut Control,
     area: Area,
-    stream: impl FnOnce(&str) -> Result<Vec<u8>>,
+    stream: impl FnOnce(&str) -> Result<&'a [u8]>,
 ) -> Result<()> {
     control.width = area.width;
     control.height = area.height;
@@ -354,7 +346,7 @@ fn fill_from_area(
         ControlKind::Page(page) => page.surface = area.surface,
         ControlKind::MultiPage(pages) => {
             pages.surface = area.surface;
-            return fill_pages(control, area.controls, &stream("x")?);
+            return fill_pages(control, area.controls, stream("x")?);
         }
         _ => {}
     }

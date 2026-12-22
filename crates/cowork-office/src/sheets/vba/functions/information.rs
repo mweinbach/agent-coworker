@@ -14,7 +14,6 @@ use super::super::objects::{Content, Object};
 use super::super::value::{Array, Type, Value};
 use super::{Function, function, long_or, text_or};
 
-const TITLE: &str = "Microsoft Excel";
 /// More text than fits in a message is not shown.
 const MAX_MESSAGE: usize = 1024;
 
@@ -220,7 +219,7 @@ pub(super) const TABLE: &[Function] = &[
         |m, a| {
             let question = Question {
                 text: short(&to_text(&a[0])?),
-                title: short(&text_or(&a[1], TITLE)?),
+                title: short(&text_or(&a[1], &title(m))?),
                 default: short(&text_or(&a[2], "")?),
             };
             // Cancel gives an empty text.
@@ -246,10 +245,18 @@ pub fn short(text: &str) -> String {
     text.chars().take(MAX_MESSAGE).collect()
 }
 
+/// The heading of a message that has none of its own.
+fn title(m: &Machine<'_>) -> String {
+    match &*m.excel.file_name {
+        "" => "Message".into(),
+        name => name.to_owned(),
+    }
+}
+
 /// Waits where the macro says that a person should look at it, as Stop and Debug.Assert do.
 pub fn pause(m: &mut Machine<'_>, why: &str) -> Res<()> {
     let message = Message {
-        title: TITLE.into(),
+        title: title(m),
         text: format!("{why} The macro goes on after this message."),
         icon: MessageIcon::Information,
         buttons: vec![Button::Ok],
@@ -280,7 +287,7 @@ fn show(m: &mut Machine<'_>, a: &[Value]) -> Res {
         _ => MessageIcon::None,
     };
     let message = Message {
-        title: short(&text_or(&a[2], TITLE)?),
+        title: short(&text_or(&a[2], &title(m))?),
         text: short(&to_text(&a[0])?),
         icon,
         buttons: buttons.to_vec(),

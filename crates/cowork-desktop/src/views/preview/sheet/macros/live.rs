@@ -18,6 +18,9 @@ use crate::state::AppState;
 use crate::views::preview::sheet::drawings::has_picked_chart;
 use crate::views::preview::sheet::{Change, Menu, SheetView, view, view_mut};
 
+const CHANGED: &str =
+    "The macros in this file changed, so they were turned off. You can turn them on again.";
+
 /// A sheet by its name, and what is chosen on it.
 pub(super) type Place = (String, Area);
 
@@ -101,18 +104,32 @@ impl SheetView {
         if !live.is_on && live.forms.is_empty() {
             return;
         }
-        let is_same = match (&self.macros, &live.code) {
-            (Some(own), Some(old)) => own.is_same(old),
-            _ => false,
-        };
-        if is_same {
+        if self.has_code_of(live) {
             self.live = std::mem::take(live);
             self.live.known = None;
         } else {
-            self.error = Some(
-                "The macros in this file changed, so they were turned off. You can turn them on again."
-                    .into(),
-            );
+            self.error = Some(CHANGED.into());
+        }
+    }
+
+    /// Ends the macros that are in use when their code was changed here. A yes was only for the
+    /// code from before.
+    pub(super) fn end_old_macros(&mut self) {
+        let live = &self.live;
+        if (live.engine.is_none() && !live.is_on) || self.has_code_of(live) {
+            return;
+        }
+        let is_seen = live.is_on || !live.forms.is_empty();
+        self.turn_off_macros();
+        if is_seen {
+            self.error = Some(CHANGED.into());
+        }
+    }
+
+    fn has_code_of(&self, live: &Live) -> bool {
+        match (&self.macros, &live.code) {
+            (Some(own), Some(old)) => own.is_same(old),
+            _ => false,
         }
     }
 

@@ -11,6 +11,7 @@ use super::ast::{
     Bounds, Constant, Declaration, Expr, Module, Parameter, Procedure, ProcedureKind, Statement,
     Step, TypeDeclaration,
 };
+use super::code::is_keyword;
 use super::lexer::{Kind, Name, SyntaxError, Token, error, tokens};
 use super::project;
 use super::value::{Type, Value};
@@ -202,6 +203,19 @@ impl Parser {
         Ok(found)
     }
 
+    /// The name of something that is declared here, which is no word of the language.
+    fn new_name(&mut self) -> Parsed<(Name, Option<Type>)> {
+        if let Some(Kind::Word(name, _)) = self.peek().map(|t| &t.kind)
+            && is_keyword(&name.lower)
+        {
+            return self.fail(format!(
+                "\"{}\" is a word of VBA and cannot be a name here. Choose another name.",
+                name.shown
+            ));
+        }
+        self.name()
+    }
+
     fn module(&mut self) -> Parsed<()> {
         while self.peek().is_some() {
             if self.is_end() {
@@ -389,7 +403,10 @@ impl Parser {
                 });
                 return self.expect_end();
             }
-            fields.push(self.variable(true, false)?);
+            // A field can have any name.
+            let line = self.line();
+            let named = self.name()?;
+            fields.push(self.typed(named, line, false, true, false)?);
             self.expect_end()?;
         }
     }
@@ -420,7 +437,7 @@ impl Parser {
         let mut out = Vec::new();
         loop {
             let line = self.line();
-            let (name, suffix) = self.name()?;
+            let (name, suffix) = self.new_name()?;
             let kind = self.kind()?.map(|k| k.0).or(suffix);
             self.expect_sign("=")?;
             let constant = Some(self.expression()?);
@@ -455,7 +472,19 @@ impl Parser {
             self.at += 1;
             true
         };
-        let (name, suffix) = self.name()?;
+        let named = self.new_name()?;
+        self.typed(named, line, has_events, is_public, is_static)
+    }
+
+    /// What follows the name of a variable or field.
+    fn typed(
+        &mut self,
+        (name, suffix): (Name, Option<Type>),
+        line: u32,
+        has_events: bool,
+        is_public: bool,
+        is_static: bool,
+    ) -> Parsed<Declaration> {
         let bounds = if self.eat_sign("(") {
             Some(self.bounds()?)
         } else {
@@ -544,7 +573,7 @@ impl Parser {
         is_static: bool,
         line: u32,
     ) -> Parsed<()> {
-        let (name, suffix) = self.name()?;
+        let (name, suffix) = self.new_name()?;
         self.body = Some(Body {
             locals: Vec::new(),
             names: HashMap::new(),

@@ -430,3 +430,28 @@ fn a_report_about_events_is_no_question() {
     key(&mut rt, Key::Escape, NONE);
     assert!(sheet(&rt).shown_macros.is_none() && sheet(&rt).live.is_on);
 }
+
+/// Types in front of the code of a sheet and saves that.
+fn change_code(rt: &mut Rt, typed: &str) {
+    press(rt, "sheet-macros");
+    press(rt, "macro-all-code");
+    press(rt, "macro-module-Sheet1");
+    write_text(rt, typed);
+    key(rt, Key::Command('s'), CMD);
+    rest(rt);
+    press(rt, "macro-close");
+}
+
+#[test]
+fn a_yes_ends_when_the_code_is_changed_here() {
+    let mut rt = on();
+    change_code(&mut rt, "' new\n");
+    assert!(!sheet(&rt).live.is_on);
+    assert!(text(&rt).contains("The macros in this file changed, so they were turned off."));
+    enter(&mut rt, "A1", "first");
+    assert_eq!(input(&rt, "B1"), "");
+    // The new code runs after another yes.
+    turn_on(&mut rt);
+    enter(&mut rt, "A2", "second");
+    assert_eq!(input(&rt, "B2"), "seen second");
+}

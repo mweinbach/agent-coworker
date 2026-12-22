@@ -273,6 +273,54 @@ fn math() {
 }
 
 #[test]
+fn functions_about_cells_answer_for_each_cell() {
+    check(&[
+        ("ROW(A1:A3)", "1;2;3"),
+        ("COLUMN(B1:D1)", "2,3,4"),
+        ("ROW(B2:D2)", "2"),
+        ("SUM(ROW(A1:A3))", "6"),
+        ("SUM(ROW(INDIRECT(\"1:4\")))", "10"),
+        ("ROW(A1:A3)*2", "2;4;6"),
+        ("ROW(C7)", "7"),
+        ("ROW()", "141"),
+        ("ISFORMULA(A1:B1)", "FALSE,FALSE"),
+        ("ISFORMULA(K1)", "TRUE"),
+        ("FORMULATEXT(K41)", "\"=ROW(B2:D2)\""),
+        ("FORMULATEXT(A1)", "#N/A"),
+        ("SUM(--ISFORMULA(K1:K41))", "3"),
+    ]);
+}
+
+#[test]
+fn a_result_past_the_end_of_the_results_is_not_available() {
+    check(&[
+        ("LOOKUP(1,{1;2},{10})", "10"),
+        ("LOOKUP(2,{1;2},{10})", "#N/A"),
+        ("LOOKUP(2,{1;2},B2:B2)", "#N/A"),
+    ]);
+}
+
+#[test]
+fn only_real_totals_are_left_out_of_a_total() {
+    let mut book = sales();
+    let formulas = [
+        "LEN(\"SUBTOTAL(\")",
+        "SUBTOTAL(9,B2:B6)",
+        "1+subtotal(9,B2:B6)",
+        "AGGREGATE(9,6,B2:B6)",
+        "LEN(\"AGGREGATE(\")",
+    ];
+    for (row, formula) in formulas.iter().enumerate() {
+        book.sheets[0].cell_mut(row as u32, 20).formula = Some((*formula).into());
+    }
+    book.sheets[0].cell_mut(5, 20).formula = Some("SUBTOTAL(9,U1:U5)".into());
+    recalculate(&mut book, Scope::All);
+    let total = &book.sheets[0].cell(5, 20).unwrap().value;
+    // Only the two lengths count, 9 and 10.
+    assert_eq!(show(total), "19");
+}
+
+#[test]
 fn statistics() {
     check(&[
         ("COUNT(A1:C6)", "8"),

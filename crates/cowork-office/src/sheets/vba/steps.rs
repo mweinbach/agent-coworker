@@ -434,7 +434,8 @@ impl Machine<'_> {
                 let group = self.member(&object, Some(&name), Args::default())?;
                 self.items(group)
             }
-            Content::Excel(thing) => {
+            Content::Excel(_) => {
+                let thing = object.known()?;
                 if let Some(count) = self.excel_range_count(thing)? {
                     return Ok(Items::Range(object.clone(), count));
                 }

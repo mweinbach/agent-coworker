@@ -64,6 +64,9 @@ pub fn check_sheet_name(name: &str) -> Result<(), String> {
 impl Editor<'_> {
     pub fn apply_other(&mut self, action: &Action) -> Result<String, String> {
         match action {
+            Action::ChangeMacros { changes, password } => {
+                self.change_macros(changes, password.as_deref())
+            }
             Action::AddSheet { name, position } => self.add_sheet(name, *position),
             Action::CopySheet {
                 sheet,

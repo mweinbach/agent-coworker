@@ -247,19 +247,48 @@ async fn pdf_skill_examples_run() {
     assert!(text("report-full.pdf").await.contains("Appendix"));
 }
 
-/// A workbook with the macro that the examples run.
+/// A workbook with the macros and the form that the examples use.
 fn orders() -> Vec<u8> {
-    use cowork_office::sheets::vba::{ModuleKind, sample::with_macros};
-    let code = "Sub AddTotals()
+    use cowork_office::sheets::vba::ModuleKind;
+    use cowork_office::sheets::vba::designer::{
+        Choice, CommandButton, Control, ControlKind, Form, TextBox,
+    };
+    use cowork_office::sheets::vba::sample::with_macros_and_forms;
+    let code = "Const Rate = 0.07
+
+Sub AddTotals()
     Dim title As String
     title = InputBox(\"Title of the total?\", , \"Total\")
     If MsgBox(\"Add \" & title & \"?\", vbYesNo) = vbNo Then Exit Sub
     Range(\"A1\").Value = title
     Range(\"B1\").Formula = \"=SUM(B2:B9)\"
 End Sub
+
+Sub NewOrder()
+    OrderForm.Show
+End Sub
 ";
+    let form_code = "Private Sub OkButton_Click()
+    Range(\"A2\").Value = NameBox.Text
+    Range(\"C2\").Value = RushCheck.Value
+    Unload Me
+End Sub
+";
+    let mut form = Form::new("OrderForm");
+    form.controls = vec![
+        Control::new("NameBox", ControlKind::TextBox(TextBox::default())),
+        Control::new("RushCheck", ControlKind::CheckBox(Choice::default())),
+        Control::new(
+            "OkButton",
+            ControlKind::CommandButton(CommandButton::default()),
+        ),
+    ];
+    let modules = [
+        ("Module1", ModuleKind::Standard, code),
+        ("OrderForm", ModuleKind::Form, form_code),
+    ];
     let plain = cowork_office::sheets::write::blank_xlsx(&["Orders".to_owned()]).unwrap();
-    with_macros(&plain, &[("Module1", ModuleKind::Standard, code)]).unwrap()
+    with_macros_and_forms(&plain, &modules, &[form]).unwrap()
 }
 
 #[tokio::test]
@@ -271,7 +300,7 @@ async fn spreadsheet_skill_examples_run() {
     fs::create_dir_all(&ws).unwrap();
     let mut ctx =
         ToolExecutionContext::new_for_tests(home, ws.clone(), ProviderName::Openai, "gpt-5.4");
-    // Running a macro needs an approval, and nobody can be asked here.
+    // Running or changing a macro needs an approval, and nobody can be asked here.
     ctx.yolo = true;
     let tools = create_builtin_tools(&ctx);
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");

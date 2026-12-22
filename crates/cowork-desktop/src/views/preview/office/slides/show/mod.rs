@@ -62,7 +62,7 @@ impl DeckEditor {
         Some(format!("slides-show-{}", first.shape.id))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
     pub(super) fn playing(&self, slide: &str, shape: &str) -> bool {
         let clip = self.show.as_ref().and_then(|s| s.reel.of(slide, shape));
         clip.is_some_and(super::media::Clip::is_playing)

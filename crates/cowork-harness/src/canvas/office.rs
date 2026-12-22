@@ -147,7 +147,7 @@ fn editable(bytes: Vec<u8>, kind: &str, target: Option<&Path>) -> Result<Vec<u8>
     slides::open_any(&bytes)
         .and_then(|(mut deck, _)| {
             if let Some(target) = target {
-                deck.set_file_kind(&target.to_string_lossy())?;
+                deck.fit_file_kind(&target.to_string_lossy())?;
             }
             deck.save()
         })
@@ -199,7 +199,16 @@ fn received_file(
     }
     let content = whole_file(&bytes, kind)?;
     if kind != "slides" {
-        return Ok((bytes, content));
+        if !is_copy {
+            return Ok((bytes, content));
+        }
+        // Word opens no file that says something else than its name.
+        let named = Docx::open(&bytes).and_then(|mut docx| {
+            let is_changed = docx.set_file_kind(&destination.to_string_lossy())?;
+            is_changed.then(|| docx.save()).transpose()
+        });
+        let named = named.map_err(|m| OfficeError::new("unsupported_format", m))?;
+        return Ok((named.unwrap_or(bytes), content));
     }
     // A presentation gets the type that its name asks for.
     let named = Deck::open(&bytes).and_then(|mut deck| {
@@ -263,12 +272,12 @@ fn copy_destination(
 ) -> Result<(PathBuf, PathBuf), OfficeError> {
     let (root, path) = resolve_new_workspace_file(cwd, target)?;
     if is_whole && is_older_word(source) {
-        if extension(&path) == "docx" {
+        if matches!(extension(&path).as_str(), "docx" | "docm") {
             return Ok((root, path));
         }
         return Err(OfficeError::new(
             "unsupported_format",
-            "Choose a name that ends in .docx.",
+            "Choose a name that ends in .docx, or in .docm to keep macros.",
         ));
     }
     let kind = document_kind(source)?;
@@ -276,7 +285,8 @@ fn copy_destination(
     let fits = if is_whole && kind == "slides" {
         document_kind(&path)? == kind
     } else if let Some(modern) = slides::new_extension(&old) {
-        if new != modern {
+        // The same type with macros, such as .pptm for .pptx.
+        if new != modern && new != modern.replace('x', "m") {
             return Err(OfficeError::new(
                 "unsupported_format",
                 format!("Save changes to a .{old} file as a new file that ends in .{modern}."),
@@ -493,6 +503,7 @@ mod tests {
             save(&service, &cwd, &request)
         };
         // Neither the old file nor another one under an old name gets the new contents.
+        // This one has no macros either.
         for target in [None, Some("Copy.rtf"), Some("Copy.doc"), Some("Copy.docm")] {
             assert_eq!(save_to(target).unwrap_err().kind, "unsupported_format");
         }
@@ -567,6 +578,101 @@ mod tests {
             assert_eq!(show.save().unwrap(), bytes, "{name}");
         }
         assert_eq!(fs::read(cwd.join("old.pps")).unwrap(), old);
+    }
+
+    /// The same file with macros, as an editor sends it.
+    fn with_macros(path: &Path, main: &str, plain: &str, kind: &str) -> String {
+        let mut zip = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+        let mut out = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        let (folder, name) = main.split_once('/').unwrap();
+        for index in 0..zip.len() {
+            let mut part = zip.by_index(index).unwrap();
+            let own = part.name().unwrap().into_owned();
+            let mut text = Vec::new();
+            io::Read::read_to_end(&mut part, &mut text).unwrap();
+            if own == "[Content_Types].xml" {
+                let types = String::from_utf8(text).unwrap();
+                assert!(types.contains(plain));
+                let project = format!(
+                    r#"<Override PartName="/{folder}/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>"#
+                );
+                text = types
+                    .replace(plain, kind)
+                    .replace("</Types>", &project)
+                    .into();
+            } else if own == format!("{folder}/_rels/{name}.rels") {
+                let rels = String::from_utf8(text).unwrap();
+                let project = r#"<Relationship Id="rIdMacros" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/></Relationships>"#;
+                text = rels.replace("</Relationships>", project).into();
+            }
+            out.start_file(own, options).unwrap();
+            out.write_all(&text).unwrap();
+        }
+        out.start_file(format!("{folder}/vbaProject.bin"), options)
+            .unwrap();
+        out.write_all(b"macros").unwrap();
+        BASE64.encode(&out.finish().unwrap().into_inner())
+    }
+
+    #[test]
+    fn macros_of_an_old_file_need_a_name_for_files_with_macros() {
+        let (_dir, cwd, service) = workspace();
+        let deck: &[u8] = include_bytes!("../../../cowork-office/tests/fixtures/deck.ppt");
+        fs::write(cwd.join("Plan.doc"), br"{\rtf1 Words\par}").unwrap();
+        fs::write(cwd.join("Plan.ppt"), deck).unwrap();
+        let word = with_macros(
+            &cwd.join("a.docx"),
+            "word/document.xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+            "application/vnd.ms-word.document.macroEnabled.main+xml",
+        );
+        let slides = with_macros(
+            &cwd.join("a.pptx"),
+            "ppt/presentation.xml",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+            "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
+        );
+        for (source, file, plain, own) in [
+            ("Plan.doc", word, "New.docx", "New.docm"),
+            ("Plan.ppt", slides, "New.pptx", "New.pptm"),
+        ] {
+            let opened = open(&cwd, source, true).unwrap();
+            let save_to = |target: &str| {
+                let request = OfficeSaveParams {
+                    cwd: None,
+                    path: source.into(),
+                    expected_file_version: opened.version.clone(),
+                    changes: Vec::new(),
+                    slide_order: None,
+                    save_as: Some(target.into()),
+                    file: Some(file.clone()),
+                };
+                save(&service, &cwd, &request)
+            };
+            let error = save_to(plain).unwrap_err();
+            assert_eq!(error.kind, "unsupported_format");
+            assert!(error.message.contains("has macros"), "{}", error.message);
+            assert!(!cwd.join(plain).exists());
+            save_to(own).unwrap();
+            // It is edited like any other file, and keeps its macros.
+            let opened = open(&cwd, own, true).unwrap();
+            let request = OfficeSaveParams {
+                cwd: None,
+                path: own.into(),
+                expected_file_version: opened.version,
+                changes: Vec::new(),
+                slide_order: None,
+                save_as: None,
+                file: opened.file,
+            };
+            save(&service, &cwd, &request).unwrap();
+            let mut zip = zip::ZipArchive::new(fs::File::open(cwd.join(own)).unwrap()).unwrap();
+            let kept = ["word/vbaProject.bin", "ppt/vbaProject.bin"]
+                .iter()
+                .any(|part| zip.by_name(part).is_ok_and(|p| p.size() == 6));
+            assert!(kept, "{own}");
+        }
     }
 
     #[test]

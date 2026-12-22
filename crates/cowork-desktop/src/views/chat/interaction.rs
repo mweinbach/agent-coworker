@@ -512,7 +512,11 @@ fn build_command_approval_card(
         || reason.is_some_and(|r| r.to_ascii_lowercase().contains("dangerous"));
 
     let (heading, badge, tone) = match about {
-        Some((title, _)) => (title.to_owned(), "Runs code".to_owned(), Tone::Warning),
+        Some((title, _)) => (
+            title.to_owned(),
+            "Approval needed".to_owned(),
+            Tone::Warning,
+        ),
         None => command_approval_title_and_badge(sandbox, dangerous, risk_code),
     };
     // The heading says already why this is asked.

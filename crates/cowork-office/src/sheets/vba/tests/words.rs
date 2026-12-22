@@ -1,8 +1,8 @@
 //! The words of the language one by one: types, conversions, functions, and rarer statements.
 
-use super::super::Module;
 use super::super::ModuleKind::{Class, Standard};
 use super::super::parser::parse;
+use super::*;
 use super::{TestHost, fails, prints, run_code, run_modules};
 
 /// Prints each expression on its own line and compares it, without spaces around it.
@@ -1223,5 +1223,22 @@ fn good_text_with_mistakes_put_in_runs_or_fails_cleanly() {
         }
         let code = format!("{}\nSub Main()\nEnd Sub", changed.concat());
         let _ = run_code(&code);
+    }
+}
+
+#[test]
+fn a_message_without_a_title_has_the_name_of_the_workbook() {
+    let code = r#"Sub Main()
+        MsgBox "a"
+        MsgBox "b", , "Own"
+        x = InputBox("c")
+        Stop
+    End Sub"#;
+    let blank = blank_xlsx(&["Sheet1".into()]).unwrap();
+    let xlsm = with_macros(&blank, &[("Module1", ModuleKind::Standard, code)]).unwrap();
+    for (file, title) in [("Orders.xlsm", "Orders.xlsm"), ("", "Message")] {
+        let mut host = TestHost::default();
+        run_macro(&xlsm, file, "Main", &mut host, TEST_LIMITS).unwrap();
+        assert_eq!(host.titles, [title, "Own", title, title]);
     }
 }

@@ -46,6 +46,8 @@ pub struct Links {
     /// The part of each slide, by the number links use.
     pub slides: HashMap<u32, String>,
     pub shows: Vec<String>,
+    /// Whether the macros come along, so that buttons can still run them.
+    pub has_macros: bool,
 }
 
 impl Links {
@@ -89,8 +91,12 @@ impl Links {
                 .iter()
                 .position(|name| *name == click.name)
                 .map(|at| (String::new(), format!("ppaction://customshow?id={at}"))),
+            (1, _) if self.has_macros && !click.name.is_empty() => {
+                let name = escape(&click.name);
+                Some((String::new(), format!("ppaction://macro?name={name}")))
+            }
             (1, _) => {
-                remarks.add(Remark::Macros);
+                remarks.add(Remark::LostMacro);
                 None
             }
             (2, _) => {

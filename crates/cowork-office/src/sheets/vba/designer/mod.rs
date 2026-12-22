@@ -10,11 +10,9 @@ mod leaf;
 mod model;
 mod write;
 
-use std::path::Path;
-
 use area::Reader;
 
-use super::project::{self, Compound};
+use super::project::Parts;
 
 pub use model::{
     Choice, CommandButton, Control, ControlKind, Font, Form, List, ListStyle, Look, MatchEntry,
@@ -32,32 +30,20 @@ const FRAME_TEXT: &str = "\u{3}VBFrame";
 /// The forms of a project on its own, such as the content of `xl/vbaProject.bin`. A form that
 /// cannot be read has an error in place of its controls.
 pub fn read_forms(project: &[u8]) -> Result<Vec<Form>, String> {
-    let mut file = project::open(project)?;
-    let Some(code) = project::find_storage(&mut file) else {
+    let Some(parts) = Parts::read(project)? else {
         return Ok(Vec::new());
     };
-    let encoding = project::encoding(&mut file, &code)?;
-    let entries = code.parent().and_then(|root| file.read_storage(root).ok());
-    let storages: Vec<_> = entries
-        .into_iter()
-        .flatten()
-        .filter(|entry| entry.is_storage())
-        .map(|entry| (entry.name().to_owned(), entry.path().to_path_buf()))
-        .collect();
-    let has_form = |file: &Compound<'_>, path: &Path| {
-        file.is_stream(path.join("f")) || file.is_stream(path.join(FRAME_TEXT))
+    let storage = &parts.storage;
+    let has_form = |name: &&str| {
+        let has = |stream: &str| storage.stream(&format!("{name}/{stream}")).is_some();
+        has("f") || has(FRAME_TEXT)
     };
-    let storages: Vec<_> = storages
-        .into_iter()
-        .filter(|(_, path)| has_form(&file, path))
-        .take(MAX_FORMS)
-        .collect();
-    let mut reader = Reader::new(&mut file, encoding);
+    let storages = storage.storages().filter(has_form).take(MAX_FORMS);
+    let mut reader = Reader::new(storage, parts.dir.encoding);
     Ok(storages
-        .into_iter()
-        .map(|(name, path)| {
-            let mut form = Form::new(&name);
-            if let Err(error) = read_form(&mut reader, &path, &mut form) {
+        .map(|name| {
+            let mut form = Form::new(name);
+            if let Err(error) = read_form(&mut reader, name, &mut form) {
                 form.controls.clear();
                 form.error = Some(error.to_owned());
             }
@@ -66,8 +52,10 @@ pub fn read_forms(project: &[u8]) -> Result<Vec<Form>, String> {
         .collect())
 }
 
-fn read_form(reader: &mut Reader, storage: &Path, form: &mut Form) -> block::Result<()> {
-    let text = reader.text(&storage.join(FRAME_TEXT))?.unwrap_or_default();
+fn read_form(reader: &mut Reader, storage: &str, form: &mut Form) -> block::Result<()> {
+    let text = reader
+        .text(&format!("{storage}/{FRAME_TEXT}"))
+        .unwrap_or_default();
     // The name and the caption are useful even when the rest cannot be read.
     frame_text::read(&text, form);
     let area = reader.area(storage, 0)?;

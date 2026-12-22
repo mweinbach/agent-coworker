@@ -207,6 +207,8 @@ pub struct PreviewUiState {
     // Rune can finish a focus change just after a preview has been replaced.
     pub(super) retired_field: rune::TextEdit,
     pub(super) sheet: Option<Box<super::sheet::SheetView>>,
+    /// A workbook that was made for its first macro. Its code is shown when it opens.
+    pub(super) code_to_open: Option<String>,
     pub active_path: String,
     pub active_slide: usize,
     pub presentation_layout: PresentationLayoutMode,
@@ -226,6 +228,7 @@ impl Default for PreviewUiState {
             pdf: super::pdf::PdfViewerState::default(),
             retired_field: rune::TextEdit::default(),
             sheet: None,
+            code_to_open: None,
             active_path: String::new(),
             active_slide: 0,
             presentation_layout: PresentationLayoutMode::Deck,

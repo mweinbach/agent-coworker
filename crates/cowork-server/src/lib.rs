@@ -531,6 +531,22 @@ pub struct ServerOptions {
     pub env: HashMap<String, String>,
 }
 
+/// Gives a server a random access token unless it already has one. It then answers only clients
+/// that send it, which is why whoever starts the server has to pass it on. Without a token, a
+/// server on loopback answers every program on the computer.
+pub fn ensure_access_token(env: &mut HashMap<String, String>) {
+    let token = env
+        .entry("COWORK_BROWSER_ACCESS_TOKEN".to_owned())
+        .or_default();
+    if token.trim().is_empty() {
+        *token = new_access_token();
+    }
+}
+
+fn new_access_token() -> String {
+    format!("{}{}", Uuid::new_v4(), Uuid::new_v4().simple())
+}
+
 /// Handle to a running `cowork-server` listener and runtime.
 pub struct ServerHandle {
     bound_addr: SocketAddr,
@@ -737,10 +753,7 @@ async fn start_server_inner(
         .get("COWORK_BROWSER_ACCESS_TOKEN")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            (desktop_service.is_some() || network_exposed_listener)
-                .then(|| format!("{}{}", Uuid::new_v4(), Uuid::new_v4().simple()))
-        });
+        .or_else(|| (desktop_service.is_some() || network_exposed_listener).then(new_access_token));
 
     let max_pending_requests = opts
         .env
@@ -898,6 +911,7 @@ pub async fn run_from_cli_with_parent_flag(
             None
         };
 
+    ensure_access_token(&mut env);
     let handle = start_server_inner(
         ServerOptions {
             working_directory,

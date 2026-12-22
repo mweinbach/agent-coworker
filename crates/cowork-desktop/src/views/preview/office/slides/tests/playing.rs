@@ -1,7 +1,7 @@
 //! Video and sound, in the editor and in a show. Headless runs play without any sound.
 
 use super::super::media::tests::sound;
-use super::super::media::{Clip, Finding, Preview, Problem};
+use super::super::media::{Finding, Preview, Problem};
 use super::*;
 
 /// Three slides, with sounds on the first two.
@@ -19,27 +19,6 @@ fn open_sounds(first: Value, second: Option<Value>) -> Runtime<AppState> {
     operations.extend(second.map(|settings| add(2, &settings)));
     deck.edit(&operations, &files).unwrap();
     open(&deck.save().unwrap())
-}
-
-fn wait(rt: &mut Runtime<AppState>, seconds: f64) {
-    let mut left = seconds;
-    while left > 1e-6 {
-        let step = left.min(0.02);
-        rt.frame(step);
-        rt.update_if(poll);
-        left -= step;
-    }
-    rt.frame(0.0);
-}
-
-/// The number of the first sound on the open slide.
-fn sound_shape(rt: &Runtime<AppState>) -> String {
-    let motion = deck(rt).motion.as_ref().unwrap();
-    motion.motion.media[0].shape.clone()
-}
-
-fn clip(rt: &Runtime<AppState>) -> Option<&Clip> {
-    deck(rt).preview.as_ref().map(Preview::clip)
 }
 
 #[test]
@@ -69,7 +48,29 @@ fn a_file_that_cannot_be_opened_says_why() {
 // Linux plays with the GStreamer of the system, which a test cannot count on.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod with_a_player {
+    use super::super::super::media::Clip;
     use super::*;
+
+    fn wait(rt: &mut Runtime<AppState>, seconds: f64) {
+        let mut left = seconds;
+        while left > 1e-6 {
+            let step = left.min(0.02);
+            rt.frame(step);
+            rt.update_if(poll);
+            left -= step;
+        }
+        rt.frame(0.0);
+    }
+
+    /// The number of the first sound on the open slide.
+    fn sound_shape(rt: &Runtime<AppState>) -> String {
+        let motion = deck(rt).motion.as_ref().unwrap();
+        motion.motion.media[0].shape.clone()
+    }
+
+    fn clip(rt: &Runtime<AppState>) -> Option<&Clip> {
+        deck(rt).preview.as_ref().map(Preview::clip)
+    }
 
     fn show(rt: &mut Runtime<AppState>) {
         click(rt, "slides-present");

@@ -1,0 +1,112 @@
+---
+name: spreadsheets
+description: Use when a spreadsheet is the input or the result. Read, analyze, or search Excel workbooks (.xlsx, .xlsm, .xls, .xlsb, .ods) and CSV or TSV files; change cells, formulas, formats, rows, and sheets; build budgets, trackers, models, and reports with tables, charts, and conditional formatting; or convert between these formats.
+---
+
+# Spreadsheets
+
+Everything here runs on built-in tools. Do not write scripts, install packages, or look for LibreOffice, openpyxl, or pandas. If the `sheet_*` tools are not in your tool list, find them with `toolSearch`.
+
+## Workflow
+
+1. **Read.** Call `sheet_read` with only the file to see its sheets, tables, charts, and errors. Then read the ranges you need, with `"show": "formulas"` before you change anything that calculates.
+2. **Plan.** Decide which cells hold inputs, which hold formulas, and where new content goes. Follow the layout and formats that the workbook already has.
+3. **Change.** Put related operations into one `sheet_edit` or `sheet_create` call. Write to a new file with `output`. Use `in_place: true` only when the user asked to change that file.
+4. **Check the answer.** It lists each step, the formulas whose value changed, and cells that now show an error. Fix errors before you go on.
+5. **Look.** Draw what you changed with `sheet_render`. Look for #### (column too narrow), cut-off text, wrong number formats, and charts that cover cells.
+6. **Fix** what you see and draw it again. Then name the file you made, the main results, and your assumptions.
+
+Ranges look like `Budget!A1:F40`, `Budget!A:C`, or `'Q1 plan'!B2`, with single quotes around names that have spaces. Rows count from 1.
+
+## Create
+
+```text
+sheet_create {"output": "budget.xlsx", "sheets": [{"name": "Budget", "table": true, "values": [["Item", "Plan", "Actual", "Difference"], ["Rent", 1200, 1200, "=B2-C2"], ["Power", 90, 104.5, "=B3-C3"], ["Internet", 45, 45, "=B4-C4"]]}, {"name": "Summary", "values": [["Budget summary"], ["Planned", "=SUM(Budget!B2:B4)"], ["Spent", "=SUM(Budget!C2:C4)"], ["Left", "=B2-B3"]]}], "operations": [{"op": "format", "range": "Budget!B2:D4", "number_format": "#,##0.00;[Red]-#,##0.00"}, {"op": "format", "range": "Summary!A1", "bold": true, "size": 14}, {"op": "format", "range": "Summary!B2:B4", "number_format": "#,##0.00"}]}
+sheet_create {"output": "contacts.csv", "sheets": [{"name": "Contacts", "values": [["Name", "City"], ["Ada", "Oslo"]]}]}
+```
+
+- `"table": true` gives a styled header, filters, and a frozen first row. Column widths fit the values.
+- `operations` are the same as in `sheet_edit` and run after the values are in place.
+
+## Read and search
+
+```text
+sheet_read {"file": "budget.xlsx"}
+sheet_read {"file": "budget.xlsx", "range": "Budget!A1:D4", "show": "formulas"}
+sheet_read {"file": "budget.xlsx", "range": "Summary!A1:B4", "formats": true}
+sheet_read {"file": "budget.xlsx", "find": "rent"}
+```
+
+- Values are shown as Excel shows them. Use `"show": "raw"` for all digits.
+- A long answer ends with the range to read next. For totals over many rows, add a formula and read its result instead of adding up rows yourself.
+
+## Edit
+
+```text
+sheet_edit {"file": "budget.xlsx", "output": "budget-may.xlsx", "operations": [{"op": "set", "range": "Budget!C3", "value": 98}, {"op": "insert_rows", "sheet": "Budget", "at": 4, "count": 1}, {"op": "set", "range": "Budget!A4", "values": [["Water", 30, 28, "=B4-C4"]]}]}
+sheet_edit {"file": "budget-may.xlsx", "in_place": true, "operations": [{"op": "conditional_format", "range": "Budget!D2:D5", "rule": {"type": "cell", "operator": "<", "value": 0}, "format": {"color": "#9C0006", "fill": "#FFC7CE"}}, {"op": "add_chart", "sheet": "Summary", "type": "column", "title": "Plan and actual", "categories": "Budget!A2:A5", "series": [{"name": "Budget!B1", "values": "Budget!B2:B5"}, {"name": "Budget!C1", "values": "Budget!C2:C5"}], "at": "D2"}]}
+sheet_edit {"file": "contacts.csv", "in_place": true, "operations": [{"op": "set", "range": "A3", "values": [["Bo", "Rome"]]}]}
+```
+
+| Task | Operations |
+| ---- | ---------- |
+| Cells | `set`, `clear`, `copy` (fills formulas down or right), `replace`, `sort`, `link` |
+| Rows and columns | `insert_rows`, `delete_rows`, `insert_columns`, `delete_columns`, `rows`, `columns` |
+| Sheets | `add_sheet`, `rename_sheet`, `delete_sheet`, `move_sheet`, `sheet_view`, `freeze` |
+| Looks | `format`, `merge`, `unmerge`, `conditional_format`, `clear_conditional_formats` |
+| Data | `add_table`, `resize_table`, `auto_filter`, `validation`, `clear_validation`, `define_name`, `delete_name` |
+| Charts and printing | `add_chart`, `delete_drawing`, `page_setup` |
+
+[references/operations.md](references/operations.md) has an example of each.
+
+- Operations run in order, so later ones see rows that earlier ones inserted. When one fails, the file stays as it was.
+- Inserting and deleting moves formulas, charts, names, and formats along. Never move cells by writing them again.
+- Charts and tables do not grow on their own when you add rows below them. Insert rows inside their range, or use `resize_table`.
+- Formulas that this app cannot calculate keep their last value until Excel opens the file. The answer names them. Tell the user.
+- CSV and TSV files take values only. Save as `.xlsx` for formats, formulas that stay, or several sheets.
+
+## Look
+
+```text
+sheet_render {"file": "budget-may.xlsx", "range": "Budget!A1:D6"}
+sheet_render {"file": "budget-may.xlsx", "sheet": "Summary"}
+sheet_render {"file": "budget-may.xlsx", "pages": "1-2"}
+```
+
+- A range or sheet is drawn with row and column headings. Without either, you see the printed pages.
+
+## Convert
+
+```text
+sheet_edit {"file": "old.xls", "operations": [], "output": "old-converted.xlsx"}
+sheet_edit {"file": "budget-may.xlsx", "operations": [], "sheet": "Budget", "output": "budget-may.csv"}
+office_to_pdf {"file": "budget-may.xlsx", "output": "budget-may.pdf"}
+```
+
+- `.xls`, `.xlsb`, and `.ods` files cannot be changed in place. Save them as `.xlsx`, and pass on the notes about what was left out.
+
+## Quality
+
+**Numbers**
+
+- Calculate with formulas, not with typed results, so that the workbook stays correct when an input changes.
+- Put each assumption (a rate, a price, a date) in its own labeled cell and refer to it. Use `$` for references that must not move.
+- Give units and periods in the header. Keep one kind of value in a column. Store numbers as numbers and dates as dates.
+- Add a check where it helps, such as a total that must match, and compare a few results with your own estimate.
+
+**Looks**
+
+- One header row, bold, with a fill that has enough contrast. Freeze it when the sheet scrolls.
+- Align text left and numbers right. Use the same number format in the whole column: `#,##0`, `#,##0.00`, `0.0%`, `yyyy-mm-dd`.
+- Use few colors, and give each a meaning. In financial models, blue text for typed inputs and black for formulas is common.
+- Set widths so that nothing is cut off. Turn gridlines off on a summary page. Avoid merged cells inside data.
+- Put the summary first, and data and assumptions on their own sheets.
+
+**Charts**
+
+- Line for change over time, column or bar for comparison, pie only for a few parts of a whole.
+- Give each chart a title that says what it shows. Put it beside the data, not on top.
+
+**Printing**
+
+- For sheets that people will print or save as PDF, use `page_setup` with `"fit_width": 1, "fit_height": 0`, and repeat the header row.

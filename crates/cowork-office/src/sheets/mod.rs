@@ -7,6 +7,7 @@ mod binary;
 pub mod charts;
 pub mod convert;
 pub mod csv;
+pub mod describe;
 mod drawings;
 pub mod edit;
 pub mod formula;

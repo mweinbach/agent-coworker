@@ -1,9 +1,996 @@
 //! `sheet_read`, `sheet_edit`, `sheet_create`, and `sheet_render`.
 
+use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 
-use crate::context::BuiltinTool;
+use async_trait::async_trait;
+use cowork_office::render::PageSelection;
+use cowork_office::sheets::convert::{Saved, edit_file};
+use cowork_office::sheets::edit::{
+    EditOp, EditReport, USAGE, parse_ops, split_range, unknown_sheet,
+};
+use cowork_office::sheets::model::{Area, Workbook};
+use cowork_office::sheets::text::{Show, grid};
+use cowork_office::sheets::{describe, layout, read, write};
+use serde_json::{Map, Value, json};
+
+use super::{
+    MAX_RENDERED_PAGES, Target, create_file, file_text, rendered_pages, required_str, with_file,
+    write_file,
+};
+use crate::context::{
+    BuiltinTool, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult,
+};
+
+/// Characters of cells in one answer.
+const MAX_CHARS: usize = 40_000;
+const MAX_MATCHES: usize = 200;
+const DEFAULT_DPI: f32 = 110.0;
+const FILES: &str = "Path to the spreadsheet: .xlsx, .xlsm, .xls, .xlsb, .ods, .csv, or .tsv.";
 
 pub(super) fn tools() -> Vec<Arc<dyn BuiltinTool>> {
-    Vec::new()
+    vec![
+        Arc::new(SheetReadTool),
+        Arc::new(SheetEditTool),
+        Arc::new(SheetCreateTool),
+        Arc::new(SheetRenderTool),
+    ]
+}
+
+fn text_arg<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    let text = args.get(key).and_then(Value::as_str).map(str::trim);
+    text.filter(|s| !s.is_empty())
+}
+
+/// Splits `range` into a sheet and an area. A range may also be only a sheet's name.
+fn place(args: &Map<String, Value>) -> Result<(Option<String>, Option<Area>), String> {
+    let sheet = text_arg(args, "sheet").map(str::to_owned);
+    let Some(range) = text_arg(args, "range") else {
+        return Ok((sheet, None));
+    };
+    let (named, address) = split_range(range)?;
+    let area = Area::parse(address).ok_or_else(|| {
+        format!("\"{range}\" is not a range. Write it like \"Budget!A1:F40\" or \"Budget!A:C\".")
+    })?;
+    Ok((named.or(sheet), Some(area)))
+}
+
+fn sheet_index(book: &Workbook, name: Option<&str>) -> Result<usize, String> {
+    match name {
+        Some(name) => book
+            .sheet_index(name)
+            .ok_or_else(|| unknown_sheet(name, book.sheets.iter().map(|s| s.name.as_str()))),
+        None if book.sheets.len() == 1 => Ok(0),
+        None => {
+            let names: Vec<_> = book
+                .sheets
+                .iter()
+                .take(30)
+                .map(|s| s.name.as_str())
+                .collect();
+            Err(format!(
+                "Say which sheet, as in \"Budget!A1:F40\". The sheets are {}.",
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    let name = path.file_name();
+    name.map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+struct SheetReadTool;
+
+fn read_answer(book: &Workbook, args: &Map<String, Value>) -> Result<String, String> {
+    let (name, area) = place(args)?;
+    if let Some(query) = text_arg(args, "find") {
+        let only = match (&name, area) {
+            (None, None) => None,
+            (name, area) => {
+                let whole = Area::new((0, 0), (u32::MAX, u32::MAX));
+                Some((sheet_index(book, name.as_deref())?, area.unwrap_or(whole)))
+            }
+        };
+        return Ok(describe::find(book, query, only, MAX_MATCHES));
+    }
+    if name.is_none() && area.is_none() {
+        return Ok(describe::overview(book));
+    }
+    let sheet = &book.sheets[sheet_index(book, name.as_deref())?];
+    let Some(used) = sheet.used_area() else {
+        return Ok(format!("Sheet \"{}\" is empty.", sheet.name));
+    };
+    let area = area.unwrap_or(used);
+    let show = match args.get("show").and_then(Value::as_str) {
+        Some("formulas") => Show::Formulas,
+        Some("raw") => Show::Raw,
+        _ => Show::Values,
+    };
+    let part = grid(book, sheet, area, show, MAX_CHARS);
+    let mut out = format!("Sheet \"{}\", used range {used}. ", sheet.name);
+    match part.shown {
+        None => {
+            let _ = writeln!(out, "{area} is empty.");
+        }
+        Some(shown) => {
+            let _ = writeln!(
+                out,
+                "Cells {shown}, separated by tabs, without empty rows:\n{}",
+                part.text.trim_end()
+            );
+            if !part.complete {
+                let rest = Area {
+                    top: shown.bottom + 1,
+                    bottom: area.bottom.min(used.bottom),
+                    ..shown
+                };
+                let _ = writeln!(
+                    out,
+                    "This answer is full. Read {rest} for the rest, or fewer columns."
+                );
+            }
+        }
+    }
+    let merges: Vec<String> = sheet
+        .merges
+        .iter()
+        .filter(|m| m.intersect(area).is_some())
+        .take(100)
+        .map(Area::to_string)
+        .collect();
+    if !merges.is_empty() {
+        let _ = writeln!(out, "Merged: {}", merges.join(", "));
+    }
+    if args.get("formats").and_then(Value::as_bool) == Some(true) {
+        out.push_str(&describe::formats(book, sheet, area));
+    }
+    for note in &book.notes {
+        let _ = writeln!(out, "Note: {note}");
+    }
+    Ok(out)
+}
+
+#[async_trait]
+impl BuiltinTool for SheetReadTool {
+    fn name(&self) -> &str {
+        "sheet_read"
+    }
+
+    fn description(&self) -> &str {
+        "Read an Excel spreadsheet or workbook (.xlsx, .xlsm, .xls, .xlsb, .ods) or a CSV/TSV file. With only 'file' it lists the sheets with their size, tables, charts, errors, and first rows. With 'range' it returns cells with their addresses, as values or as formulas, and on request the formats. 'find' searches cells."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "file": { "type": "string", "description": FILES },
+                "range": { "type": "string", "description": "Cells to read, such as 'Budget!A1:F40', 'Budget!A:C', or 'Budget!2:9'. Put sheet names with spaces in single quotes." },
+                "sheet": { "type": "string", "description": "Sheet to read when 'range' does not name one." },
+                "show": { "type": "string", "enum": ["values", "formulas", "raw"], "description": "'values' shows cells as formatted (default), 'formulas' shows formulas where there are any, and 'raw' shows stored numbers with all digits." },
+                "formats": { "type": "boolean", "description": "Also list number formats, fonts, fills, borders, and column widths of the range." },
+                "find": { "type": "string", "description": "Return only the cells whose text or formula contains this, in the range, the sheet, or the whole workbook." }
+            },
+            "required": ["file"],
+            "additionalProperties": false
+        })
+    }
+
+    fn execution_policy(&self) -> ToolExecutionPolicy {
+        ToolExecutionPolicy::ParallelRead
+    }
+
+    async fn execute(
+        &self,
+        args: Map<String, Value>,
+        ctx: &ToolExecutionContext,
+    ) -> ToolResult<ToolOutput> {
+        let file = required_str(&args, "file")?.to_owned();
+        let answer = with_file(ctx, &file, move |bytes, path| {
+            read_answer(&read(&bytes, &file_name(path))?, &args)
+        });
+        Ok(file_text(answer.await?))
+    }
+}
+
+/// What an edit did, so that a model can check it.
+fn report_text(report: &EditReport, notes: &[String]) -> String {
+    let mut out = String::new();
+    let mut line = |text: &str| {
+        out.push('\n');
+        out.push_str(text);
+    };
+    const MAX_STEPS: usize = 60;
+    for step in report.steps.iter().take(MAX_STEPS) {
+        line(&format!("- {step}"));
+    }
+    if report.steps.len() > MAX_STEPS {
+        line(&format!(
+            "- and {} more steps",
+            report.steps.len() - MAX_STEPS
+        ));
+    }
+    if report.recalculated_total > 0 {
+        const MAX_VALUES: usize = 40;
+        line(&format!(
+            "Formulas with a new value: {}",
+            report.recalculated_total
+        ));
+        for change in report.recalculated.iter().take(MAX_VALUES) {
+            let before = if change.before.is_empty() {
+                "empty"
+            } else {
+                &change.before
+            };
+            line(&format!("  {}: {before} -> {}", change.cell, change.after));
+        }
+        if report.recalculated_total > MAX_VALUES {
+            line("  The others can be read with sheet_read.");
+        }
+    }
+    if !report.new_errors.is_empty() {
+        line("Cells that now show an error and should be fixed:");
+        for (cell, error) in report.new_errors.iter().take(40) {
+            line(&format!("  {cell}: {error}"));
+        }
+    }
+    if report.kept_total > 0 {
+        line(&format!(
+            "{} formulas were not calculated here and keep their last value until Excel opens the file:",
+            report.kept_total
+        ));
+        for (cell, reason) in report.kept.iter().take(20) {
+            line(&format!("  {cell}: {reason}"));
+        }
+    }
+    for note in notes {
+        line(&format!("Note: {note}"));
+    }
+    out
+}
+
+/// Every field that some operation has. What each operation takes is in the text of "op".
+fn fields() -> Value {
+    let text = || json!({ "type": "string" });
+    let flag = || json!({ "type": "boolean" });
+    let whole = || json!({ "type": "integer", "minimum": 0 });
+    let number = || json!({ "type": "number" });
+    let scalar = || json!({ "type": ["string", "number", "boolean", "null"] });
+    let size = || json!({ "type": ["number", "string"], "description": "A number or 'auto'." });
+    let color = || json!({ "type": "string", "description": "Such as '#1F3864'." });
+    let column = || json!({ "type": ["string", "integer"] });
+    let looks = [
+        ("number_format", text()),
+        ("bold", flag()),
+        ("italic", flag()),
+        ("underline", flag()),
+        ("strike", flag()),
+        ("font", text()),
+        ("size", number()),
+        ("color", color()),
+        ("fill", color()),
+        ("align", text()),
+        ("valign", text()),
+        ("wrap", flag()),
+        ("shrink", flag()),
+        ("indent", whole()),
+        ("rotation", json!({ "type": "integer" })),
+        (
+            "borders",
+            json!({ "type": "object", "additionalProperties": { "type": "string" } }),
+        ),
+    ];
+    let look: Map<String, Value> = looks
+        .into_iter()
+        .map(|(name, kind)| (name.to_owned(), kind))
+        .collect();
+    let others = [
+        (
+            "range",
+            json!({ "type": "string", "description": "Cells such as 'Budget!B2:C9'." }),
+        ),
+        (
+            "sheet",
+            json!({ "type": "string", "description": "The sheet, when no range names it." }),
+        ),
+        ("value", scalar()),
+        ("value2", scalar()),
+        (
+            "values",
+            json!({ "type": "array", "items": { "type": "array", "items": scalar() } }),
+        ),
+        (
+            "cells",
+            json!({ "type": "object", "additionalProperties": scalar() }),
+        ),
+        (
+            "as_typed",
+            json!({ "type": "boolean", "description": "Read text as if typed into Excel: '5%' and '$3' become numbers." }),
+        ),
+        (
+            "what",
+            json!({ "type": "string", "enum": ["all", "contents", "values", "formats"] }),
+        ),
+        ("from", text()),
+        ("to", text()),
+        ("find", text()),
+        ("replace", text()),
+        ("whole_cell", flag()),
+        ("match_case", flag()),
+        (
+            "by",
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": { "column": column(), "descending": flag() },
+                    "required": ["column"],
+                    "additionalProperties": false
+                }
+            }),
+        ),
+        // A flag for sort, and the text at the top of printed pages for page_setup.
+        ("header", json!({ "type": ["boolean", "string"] })),
+        ("footer", text()),
+        (
+            "at",
+            json!({ "type": ["string", "integer"], "description": "A row, a column letter, or the cell where a chart starts." }),
+        ),
+        ("count", whole()),
+        ("name", text()),
+        ("position", json!({ "type": "integer", "minimum": 1 })),
+        ("hidden", flag()),
+        ("tab_color", color()),
+        ("gridlines", flag()),
+        ("active", flag()),
+        ("across", flag()),
+        ("columns", json!({ "type": ["string", "integer"] })),
+        ("rows", json!({ "type": ["string", "integer"] })),
+        ("width", size()),
+        ("height", size()),
+        ("remove", flag()),
+        ("style", text()),
+        (
+            "rule",
+            json!({ "type": "object", "properties": { "type": text() }, "required": ["type"] }),
+        ),
+        (
+            "format",
+            json!({ "type": "object", "properties": look.clone(), "additionalProperties": false }),
+        ),
+        ("type", text()),
+        (
+            "list",
+            json!({ "type": ["array", "string"], "items": { "type": ["string", "number", "boolean"] } }),
+        ),
+        ("operator", text()),
+        ("message", text()),
+        ("allow_other", flag()),
+        (
+            "series",
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": { "name": text(), "values": text(), "color": color() },
+                    "required": ["values"],
+                    "additionalProperties": false
+                }
+            }),
+        ),
+        ("categories", text()),
+        ("title", text()),
+        ("x_title", text()),
+        ("y_title", text()),
+        ("legend", text()),
+        ("stacked", flag()),
+        ("labels", flag()),
+        ("refers_to", text()),
+        ("address", json!({ "type": ["string", "null"] })),
+        ("text", text()),
+        (
+            "orientation",
+            json!({ "type": "string", "enum": ["portrait", "landscape"] }),
+        ),
+        ("paper", text()),
+        ("fit_width", whole()),
+        ("fit_height", whole()),
+        ("scale", whole()),
+        ("print_area", text()),
+        ("repeat_rows", text()),
+        ("repeat_columns", text()),
+        ("center", flag()),
+    ];
+    let mut fields = look;
+    fields.extend(others.map(|(name, kind)| (name.to_owned(), kind)));
+    Value::Object(fields)
+}
+
+fn operations_schema() -> Value {
+    let mut how = String::from("The operation. How each one is written:\n");
+    for (_, example, more) in USAGE {
+        let _ = writeln!(how, "{example} {more}");
+    }
+    let names: Vec<&str> = USAGE.iter().map(|u| u.0).collect();
+    let mut fields = fields();
+    fields["op"] = json!({ "type": "string", "enum": names, "description": how });
+    json!({
+        "type": "array",
+        "description": "Changes, applied in order. When one fails, nothing is changed.",
+        "items": {
+            "type": "object",
+            "properties": fields,
+            "required": ["op"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn operations(args: &Map<String, Value>) -> ToolResult<Vec<EditOp>> {
+    match args.get("operations") {
+        Some(list) => parse_ops(list).map_err(ToolError::InvalidArguments),
+        None => Ok(Vec::new()),
+    }
+}
+
+struct SheetEditTool;
+
+#[async_trait]
+impl BuiltinTool for SheetEditTool {
+    fn name(&self) -> &str {
+        "sheet_edit"
+    }
+
+    fn description(&self) -> &str {
+        "Edit an Excel spreadsheet or workbook (.xlsx, .xlsm) or a CSV/TSV file: set cells and formulas, format, insert or delete rows and columns, sort, add sheets, tables, charts, conditional formatting, validation, and print settings. Formulas are recalculated, and everything else in the file stays as it is. Also converts: an .xls, .xlsb, .ods, or .csv file with an 'output' that ends in .xlsx, or a sheet to .csv."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "file": { "type": "string", "description": FILES },
+                "operations": operations_schema(),
+                "output": { "type": "string", "description": "Path for the result as a new file. It must not exist yet. Pass this or 'in_place'." },
+                "in_place": { "type": "boolean", "description": "Change the file itself. Pass this or 'output'." },
+                "sheet": { "type": "string", "description": "Sheet to save when 'output' ends in .csv or .tsv. The first visible one by default." }
+            },
+            "required": ["file", "operations"],
+            "additionalProperties": false
+        })
+    }
+
+    async fn execute(
+        &self,
+        args: Map<String, Value>,
+        ctx: &ToolExecutionContext,
+    ) -> ToolResult<ToolOutput> {
+        let file = required_str(&args, "file")?.to_owned();
+        let target = Target::from_args(&args)?;
+        let ops = operations(&args)?;
+        let sheet = text_arg(&args, "sheet").map(str::to_owned);
+        let output = match &target {
+            Target::InPlace => file.clone(),
+            Target::New(path) => path.clone(),
+        };
+        let (path, answer) = write_file(ctx, &file, target, move |bytes, source| {
+            let Saved {
+                bytes,
+                report,
+                notes,
+            } = edit_file(&bytes, &file_name(source), &output, &ops, sheet.as_deref())?;
+            Ok((bytes, report_text(&report, &notes)))
+        })
+        .await?;
+        Ok(file_text(format!("Saved {}{answer}", path.display())))
+    }
+}
+
+struct SheetCreateTool;
+
+/// The names of the new sheets, and the operations that fill them.
+fn new_sheets(args: &Map<String, Value>) -> ToolResult<(Vec<String>, Vec<EditOp>)> {
+    let invalid = |text: &str| ToolError::InvalidArguments(text.to_owned());
+    let mut names = Vec::new();
+    let mut fill = Vec::new();
+    let mut widths = Vec::new();
+    for sheet in args
+        .get("sheets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = sheet
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if name.is_empty() {
+            return Err(invalid("Every sheet needs a 'name'."));
+        }
+        names.push(name.to_owned());
+        let Some(rows) = sheet
+            .get("values")
+            .and_then(Value::as_array)
+            .filter(|r| !r.is_empty())
+        else {
+            continue;
+        };
+        fill.push(json!({ "op": "set", "sheet": name, "range": "A1", "values": rows }));
+        let columns = rows
+            .iter()
+            .filter_map(Value::as_array)
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0);
+        if columns == 0 {
+            continue;
+        }
+        let area = Area::new((0, 0), (rows.len() as u32 - 1, columns as u32 - 1)).to_string();
+        if sheet.get("table").and_then(Value::as_bool) == Some(true) {
+            fill.push(json!({ "op": "add_table", "sheet": name, "range": area }));
+            fill.push(json!({ "op": "freeze", "sheet": name, "rows": 1 }));
+        }
+        let letters = Area::new(
+            (0, 0),
+            (
+                cowork_office::sheets::model::MAX_ROWS - 1,
+                columns as u32 - 1,
+            ),
+        );
+        widths.push(json!({ "op": "columns", "sheet": name, "columns": letters.to_string(), "width": "auto" }));
+    }
+    if names.is_empty() {
+        names.push("Sheet1".to_owned());
+    }
+    let parse = |list| parse_ops(&Value::Array(list)).map_err(ToolError::InvalidArguments);
+    let mut ops = parse(fill)?;
+    let own = operations(args)?;
+    // Formats change how wide a value is, so widths come last, unless the caller sets widths or
+    // moves the columns and sheets that they are for.
+    let moved = own
+        .iter()
+        .any(|op| op.name().contains("column") || op.name().ends_with("_sheet"));
+    if moved {
+        ops.extend(parse(widths)?);
+        ops.extend(own);
+    } else {
+        ops.extend(own);
+        ops.extend(parse(widths)?);
+    }
+    Ok((names, ops))
+}
+
+#[async_trait]
+impl BuiltinTool for SheetCreateTool {
+    fn name(&self) -> &str {
+        "sheet_create"
+    }
+
+    fn description(&self) -> &str {
+        "Create a new Excel spreadsheet or workbook (.xlsx) or a CSV/TSV file from rows of values and formulas, with formatting, tables, charts, and several sheets. Takes the same operations as sheet_edit."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "output": { "type": "string", "description": "Path for the new file, which ends in .xlsx, .csv, or .tsv. It must not exist yet." },
+                "sheets": {
+                    "type": "array",
+                    "description": "The sheets, in order. One empty sheet named Sheet1 by default.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string", "description": "At most 31 characters." },
+                            "values": {
+                                "type": "array",
+                                "description": "Rows from A1 on. Text that starts with = is a formula, and a date such as '2026-01-31' becomes a date.",
+                                "items": { "type": "array", "items": { "type": ["string", "number", "boolean", "null"] } }
+                            },
+                            "table": { "type": "boolean", "description": "Make the values an Excel table with a styled header, filters, and a frozen first row." }
+                        },
+                        "required": ["name"],
+                        "additionalProperties": false
+                    }
+                },
+                "operations": operations_schema()
+            },
+            "required": ["output"],
+            "additionalProperties": false
+        })
+    }
+
+    async fn execute(
+        &self,
+        args: Map<String, Value>,
+        ctx: &ToolExecutionContext,
+    ) -> ToolResult<ToolOutput> {
+        let output = required_str(&args, "output")?.to_owned();
+        let (names, ops) = new_sheets(&args)?;
+        let target = output.clone();
+        let (path, answer) = create_file(ctx, &output, move || {
+            let blank = write::blank_xlsx(&names)?;
+            if ops.is_empty() && target.to_ascii_lowercase().ends_with(".xlsx") {
+                return Ok((blank, String::new()));
+            }
+            let Saved {
+                bytes,
+                report,
+                notes,
+            } = edit_file(&blank, "new.xlsx", &target, &ops, None)?;
+            Ok((bytes, report_text(&report, &notes)))
+        })
+        .await?;
+        Ok(file_text(format!("Created {}{answer}", path.display())))
+    }
+}
+
+struct SheetRenderTool;
+
+/// Reads `3` or `2-5`.
+fn page_selection(pages: Option<&str>) -> Result<PageSelection, String> {
+    let Some(pages) = pages else {
+        return Ok(PageSelection {
+            first: 0,
+            count: MAX_RENDERED_PAGES,
+        });
+    };
+    let (first, last) = pages.split_once('-').unwrap_or((pages, pages));
+    let number = |text: &str| text.trim().parse::<usize>().ok().filter(|n| *n > 0);
+    match (number(first), number(last)) {
+        (Some(first), Some(last)) if first <= last => Ok(PageSelection {
+            first: first - 1,
+            count: (last - first + 1).min(MAX_RENDERED_PAGES),
+        }),
+        _ => Err(format!("\"{pages}\" is not a page. Write '2' or '2-5'.")),
+    }
+}
+
+#[async_trait]
+impl BuiltinTool for SheetRenderTool {
+    fn name(&self) -> &str {
+        "sheet_render"
+    }
+
+    fn description(&self) -> &str {
+        "See an Excel spreadsheet, workbook, or CSV file as pictures, with its formatting, charts, and conditional formats, to check how it looks. Draws a range such as 'Budget!A1:H40' or a whole sheet with row and column headings, or the pages as they print. At most 8 pictures a call."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "file": { "type": "string", "description": FILES },
+                "range": { "type": "string", "description": "Cells to draw, such as 'Budget!A1:H40'." },
+                "sheet": { "type": "string", "description": "Sheet to draw. Without 'sheet' and 'range' the printed pages of all sheets are drawn." },
+                "pages": { "type": "string", "description": "Which pictures, such as '3' or '2-5', when there are more than 8." },
+                "dpi": { "type": "number", "minimum": 50, "maximum": 200, "description": "Sharpness. 110 by default." }
+            },
+            "required": ["file"],
+            "additionalProperties": false
+        })
+    }
+
+    fn execution_policy(&self) -> ToolExecutionPolicy {
+        ToolExecutionPolicy::ParallelRead
+    }
+
+    async fn execute(
+        &self,
+        args: Map<String, Value>,
+        ctx: &ToolExecutionContext,
+    ) -> ToolResult<ToolOutput> {
+        let file = required_str(&args, "file")?.to_owned();
+        let invalid = ToolError::InvalidArguments;
+        let (sheet, area) = place(&args).map_err(invalid)?;
+        let pages =
+            page_selection(text_arg(&args, "pages")).map_err(ToolError::InvalidArguments)?;
+        let dpi = args
+            .get("dpi")
+            .and_then(Value::as_f64)
+            .map_or(DEFAULT_DPI, |d| d as f32);
+        let reader = ctx.clone();
+        with_file(ctx, &file.clone(), move |bytes, path| {
+            let name = file_name(path);
+            let laid_out = if sheet.is_some() || area.is_some() {
+                layout::range(&bytes, &name, sheet.as_deref(), area, pages)?
+            } else {
+                layout::pages(&bytes, &name, pages)?
+            };
+            if laid_out.pages.is_empty() {
+                return Err(format!("There are only {} pages.", laid_out.total));
+            }
+            rendered_pages(
+                &reader,
+                &file,
+                &laid_out,
+                dpi.clamp(50.0, 200.0),
+                "sheet_read",
+            )
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    use cowork_config::ProviderName;
+
+    use super::*;
+    use crate::context::normalize_and_validate_args;
+
+    struct Bench {
+        tmp: tempfile::TempDir,
+        ctx: ToolExecutionContext,
+        tools: BTreeMap<String, Arc<dyn BuiltinTool>>,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(tmp.path()).unwrap();
+            let ctx = ToolExecutionContext::new_for_tests(
+                base.clone(),
+                base,
+                ProviderName::Openai,
+                "gpt-5.4",
+            );
+            let tools = super::super::all_office_tools();
+            let tools = tools
+                .into_iter()
+                .map(|t| (t.name().to_owned(), t))
+                .collect();
+            Self { tmp, ctx, tools }
+        }
+
+        fn path(&self, name: &str) -> std::path::PathBuf {
+            fs::canonicalize(self.tmp.path()).unwrap().join(name)
+        }
+
+        async fn output(&self, tool: &str, args: Value) -> ToolResult<ToolOutput> {
+            let tool = &self.tools[tool];
+            let args =
+                normalize_and_validate_args(&tool.input_schema(), args.as_object().unwrap())?;
+            tool.execute(args, &self.ctx).await
+        }
+
+        async fn call(&self, tool: &str, args: Value) -> String {
+            match self.output(tool, args).await {
+                Ok(output) => output.as_text().unwrap_or_default(),
+                Err(e) => format!("error: {e}"),
+            }
+        }
+    }
+
+    #[track_caller]
+    fn has(text: &str, parts: &[&str]) {
+        for part in parts {
+            assert!(text.contains(part), "{part}\n---\n{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workbook_is_created_read_edited_and_drawn() {
+        let bench = Bench::new();
+        let made = bench.call("sheet_create", json!({
+            "output": "costs.xlsx",
+            "sheets": [
+                { "name": "Costs", "table": true, "values": [["Item", "Amount"], ["Rent", 1200], ["Power", 80.5]] },
+                { "name": "Summary", "values": [["Total", "=SUM(Costs!B2:B3)"]] }
+            ],
+            "operations": [{ "op": "format", "range": "Costs!B2:B3", "number_format": "#,##0.00" }]
+        })).await;
+        has(&made, &["Created ", "costs.xlsx"]);
+
+        let all = bench
+            .call("sheet_read", json!({ "file": "costs.xlsx" }))
+            .await;
+        has(
+            &all,
+            &[
+                "Untrusted",
+                "Sheet \"Costs\": A1:B3",
+                "(Item, Amount)",
+                "Sheet \"Summary\"",
+                "1280.5",
+            ],
+        );
+        let part = bench
+            .call(
+                "sheet_read",
+                json!({ "file": "costs.xlsx", "range": "Costs!A2:B3", "formats": true }),
+            )
+            .await;
+        has(&part, &["2\tRent\t1,200.00", "number_format \"#,##0.00\""]);
+        let formulas = bench
+            .call(
+                "sheet_read",
+                json!({ "file": "costs.xlsx", "sheet": "Summary", "show": "formulas" }),
+            )
+            .await;
+        has(&formulas, &["=SUM(Costs!B2:B3)"]);
+
+        let before = fs::read(bench.path("costs.xlsx")).unwrap();
+        let edited = bench
+            .call(
+                "sheet_edit",
+                json!({
+                    "file": "costs.xlsx", "output": "new.xlsx",
+                    "operations": [{ "op": "set", "range": "Costs!B2", "value": 1300 }]
+                }),
+            )
+            .await;
+        has(&edited, &["Saved ", "Summary!B1: 1280.5 -> 1380.5"]);
+        assert_eq!(fs::read(bench.path("costs.xlsx")).unwrap(), before);
+
+        // An error in the second operation also undoes the first one.
+        let failed = bench.call("sheet_edit", json!({
+            "file": "costs.xlsx", "in_place": true,
+            "operations": [{ "op": "set", "range": "Costs!B2", "value": 1 }, { "op": "delete_sheet", "sheet": "Nope" }]
+        })).await;
+        has(&failed, &["error", "Nope", "Costs"]);
+        assert_eq!(fs::read(bench.path("costs.xlsx")).unwrap(), before);
+
+        // null empties a cell, also inside of rows.
+        bench
+            .call(
+                "sheet_edit",
+                json!({
+                    "file": "new.xlsx", "in_place": true,
+                    "operations": [{ "op": "set", "range": "Costs!A3", "values": [[null, 7]] }]
+                }),
+            )
+            .await;
+        let row = bench
+            .call(
+                "sheet_read",
+                json!({ "file": "new.xlsx", "range": "Costs!A3:B3" }),
+            )
+            .await;
+        assert!(!row.contains("Power") && row.contains("7.00"), "{row}");
+
+        for args in [
+            json!({ "file": "costs.xlsx" }),
+            json!({ "file": "costs.xlsx", "range": "Costs!A1:B3", "dpi": 60 }),
+        ] {
+            let ToolOutput::Content(parts) = bench.output("sheet_render", args).await.unwrap()
+            else {
+                panic!("pictures")
+            };
+            assert!(
+                parts
+                    .iter()
+                    .any(|p| matches!(p, cowork_inference::ToolResultPart::Media { .. }))
+            );
+        }
+        let none = bench
+            .call(
+                "sheet_render",
+                json!({ "file": "costs.xlsx", "pages": "40" }),
+            )
+            .await;
+        has(&none, &["only 2 pages"]);
+    }
+
+    #[tokio::test]
+    async fn text_files_are_edited_and_converted() {
+        let bench = Bench::new();
+        fs::write(bench.path("a.csv"), "id;name\r\n007;Ana\r\n").unwrap();
+        bench
+            .call(
+                "sheet_edit",
+                json!({
+                    "file": "a.csv", "in_place": true,
+                    "operations": [{ "op": "set", "range": "B2", "value": "Bea" }]
+                }),
+            )
+            .await;
+        assert_eq!(
+            fs::read_to_string(bench.path("a.csv")).unwrap(),
+            "id;name\r\n007;Bea\r\n"
+        );
+        let refused = bench
+            .call(
+                "sheet_edit",
+                json!({
+                    "file": "a.csv", "in_place": true,
+                    "operations": [{ "op": "format", "range": "B2", "bold": true }]
+                }),
+            )
+            .await;
+        has(&refused, &["error", ".xlsx"]);
+        has(
+            &bench
+                .call(
+                    "sheet_edit",
+                    json!({ "file": "a.csv", "operations": [], "output": "a.xlsx" }),
+                )
+                .await,
+            &["Saved"],
+        );
+        has(
+            &bench
+                .call("sheet_read", json!({ "file": "a.xlsx", "range": "A2:B2" }))
+                .await,
+            &["007\tBea"],
+        );
+        let pdf = bench
+            .call(
+                "office_to_pdf",
+                json!({ "file": "a.xlsx", "output": "a.pdf" }),
+            )
+            .await;
+        assert!(
+            fs::read(bench.path("a.pdf")).is_ok_and(|b| b.starts_with(b"%PDF")),
+            "{pdf}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_calls_say_how_to_fix_them() {
+        let bench = Bench::new();
+        bench.call("sheet_create", json!({ "output": "b.xlsx", "sheets": [{ "name": "One", "values": [[1]] }, { "name": "Two" }] })).await;
+        for (tool, args, part) in [
+            (
+                "sheet_read",
+                json!({ "file": "b.xlsx", "range": "A1" }),
+                "One, Two",
+            ),
+            (
+                "sheet_read",
+                json!({ "file": "b.xlsx", "range": "Three!A1" }),
+                "One",
+            ),
+            (
+                "sheet_read",
+                json!({ "file": "b.xlsx", "range": "One!A0:zz" }),
+                "Write it like",
+            ),
+            (
+                "sheet_edit",
+                json!({ "file": "b.xlsx", "in_place": true, "operations": [{ "op": "clear" }] }),
+                "It is written like this",
+            ),
+            (
+                "sheet_edit",
+                json!({ "file": "b.xlsx", "operations": [] }),
+                "in_place",
+            ),
+            (
+                "sheet_render",
+                json!({ "file": "b.xlsx", "pages": "x" }),
+                "Write '2' or '2-5'",
+            ),
+            (
+                "sheet_create",
+                json!({ "output": "b.xlsx" }),
+                "already exists",
+            ),
+        ] {
+            let answer = bench.call(tool, args.clone()).await;
+            assert!(
+                answer.contains("error") && answer.contains(part),
+                "{args}: {answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_schema_accepts_every_example() {
+        let schema = SheetEditTool.input_schema();
+        for (name, example, _) in USAGE {
+            let example: Value = serde_json::from_str(example).unwrap();
+            let args = json!({ "file": "a.xlsx", "in_place": true, "operations": [example] });
+            normalize_and_validate_args(&schema, args.as_object().unwrap())
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
 }

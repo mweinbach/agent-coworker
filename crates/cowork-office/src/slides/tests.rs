@@ -887,6 +887,76 @@ fn shapes_that_share_an_id_stay_apart() {
     assert_eq!(shape(&slide(&deck, 1), new)["text"], "TWO");
 }
 
+/// A column chart with a line over it and dates along the bottom.
+fn combined() -> (Deck, String) {
+    let deck = build(json!([{ "layout": "blank" }]));
+    let (mut deck, done) = edited(
+        deck,
+        json!([{ "op": "add_chart", "slide": 1, "type": "column", "x": 40, "y": 40, "width": 400, "height": 300,
+            "categories": ["a", "b"], "series": [{ "name": "S", "values": [1, 2] }] }]),
+    );
+    let part = "ppt/charts/chart1.xml";
+    let source = deck.package.xml(part).unwrap().to_xml();
+    let (head, rest) = source.split_once("<c:cat>").unwrap();
+    let (_, tail) = rest.split_once("</c:cat>").unwrap();
+    let dates = r#"<c:cat><c:numRef><c:f>Sheet1!$A$2:$A$3</c:f><c:numCache><c:formatCode>m/d/yyyy</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>45292</c:v></c:pt><c:pt idx="1"><c:v>45323</c:v></c:pt></c:numCache></c:numRef></c:cat>"#;
+    let line = r#"</c:barChart><c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/><c:ser><c:idx val="1"/><c:order val="1"/><c:tx><c:v>L</c:v></c:tx><c:spPr><a:ln w="38100"><a:solidFill><a:srgbClr val="00AA00"/></a:solidFill><a:prstDash val="dash"/></a:ln></c:spPr><c:marker><c:symbol val="none"/></c:marker><c:val><c:numRef><c:f>Sheet1!$C$2:$C$3</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>3</c:v></c:pt><c:pt idx="1"><c:v>4</c:v></c:pt></c:numCache></c:numRef></c:val><c:smooth val="0"/></c:ser><c:marker val="1"/><c:axId val="111111111"/><c:axId val="222222222"/></c:lineChart>"#;
+    let source = format!("{head}{dates}{tail}").replace("</c:barChart>", line);
+    deck.package
+        .put_xml(part, xml::XmlDoc::parse(&source).unwrap());
+    (deck, done[0]["shape"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn a_combined_chart_keeps_its_lines_and_dates() {
+    let (deck, id) = combined();
+    let (deck, _) = edited(
+        deck,
+        json!([{ "op": "set_chart_data", "slide": 1, "shape": id, "series": [
+            { "name": "S", "values": [5, 6] },
+            { "name": "L", "values": [7, 8], "color": "#0000FF" },
+            { "name": "New", "values": [1, 1] },
+        ] }]),
+    );
+    let doc = deck.package.xml("ppt/charts/chart1.xml").unwrap();
+    let plot = doc.root.path(&["chart", "plotArea"]).unwrap();
+    let lines: Vec<&xml::Element> = plot.child("lineChart").unwrap().named("ser").collect();
+    assert_eq!(lines.len(), 2);
+    let blue = lines[0].child("spPr").unwrap();
+    assert_eq!(
+        blue.to_xml(),
+        r#"<c:spPr><a:ln w="38100"><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill><a:prstDash val="dash"/></a:ln></c:spPr>"#
+    );
+    let added = lines[1].child("spPr").unwrap();
+    assert!(added.child("solidFill").is_none());
+    assert!(added.path(&["ln", "solidFill", "schemeClr"]).is_some());
+    for ser in plot.elements().flat_map(|group| group.named("ser")) {
+        let dates = ser.path(&["cat", "numRef", "numCache"]).unwrap();
+        assert_eq!(dates.child("formatCode").unwrap().text(), "m/d/yyyy");
+        assert_eq!(dates.named("pt").next().unwrap().text(), "45292");
+    }
+    let is_book = |n: &String| n.ends_with(".xlsx");
+    let book = deck.package.part_names().into_iter().find(is_book).unwrap();
+    let bytes = deck.package.bytes(&book).unwrap();
+    let book = package::Package::open(&bytes).unwrap();
+    let sheet = book.xml("xl/worksheets/sheet1.xml").unwrap().to_xml();
+    assert!(
+        sheet.contains(r#"<c r="A2" s="1"><v>45292</v></c>"#),
+        "{sheet}"
+    );
+    assert!(
+        book.xml("xl/styles.xml")
+            .unwrap()
+            .to_xml()
+            .contains("m/d/yyyy")
+    );
+    let read = crate::sheets::to_text(&bytes, "book.xlsx").unwrap();
+    assert!(
+        read.contains("1/1/2024") || read.contains("2024-01-01"),
+        "{read}"
+    );
+}
+
 #[test]
 fn lines_follow_the_shapes_they_connect() {
     let deck = build(json!([{ "layout": "blank" }]));

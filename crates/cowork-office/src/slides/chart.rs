@@ -42,6 +42,28 @@ impl Kind {
         }
     }
 
+    /// The kind of a `c:barChart` or other group in the plot area.
+    pub fn of(group: &Element) -> Option<Self> {
+        Some(match group.local() {
+            "barChart" | "bar3DChart" => {
+                if group.val("barDir") == Some("bar") {
+                    Self::Bar
+                } else {
+                    Self::Column
+                }
+            }
+            "lineChart" | "line3DChart" => Self::Line,
+            "areaChart" | "area3DChart" => Self::Area,
+            "pieChart" | "pie3DChart" | "ofPieChart" => Self::Pie,
+            "doughnutChart" => Self::Doughnut,
+            "scatterChart" => Self::Scatter,
+            "bubbleChart" => Self::Bubble,
+            "radarChart" => Self::Radar,
+            "stockChart" => Self::Stock,
+            _ => return None,
+        })
+    }
+
     fn is_round(self) -> bool {
         matches!(self, Self::Pie | Self::Doughnut)
     }
@@ -84,6 +106,8 @@ impl Group<'_> {
 pub struct Chart<'a> {
     pub groups: Vec<Group<'a>>,
     pub categories: Vec<String>,
+    /// The categories as the file has them, with their format, when they are numbers or dates.
+    pub category_numbers: Option<(Vec<Option<f64>>, String)>,
     root: &'a Element,
     chart: &'a Element,
     plot: &'a Element,
@@ -167,24 +191,10 @@ impl<'a> Chart<'a> {
         let plot = chart.child("plotArea")?;
         let mut groups = Vec::new();
         let mut categories: Vec<String> = Vec::new();
+        let mut category_numbers = None;
         for e in plot.elements() {
-            let kind = match e.local() {
-                "barChart" | "bar3DChart" => {
-                    if e.val("barDir") == Some("bar") {
-                        Kind::Bar
-                    } else {
-                        Kind::Column
-                    }
-                }
-                "lineChart" | "line3DChart" => Kind::Line,
-                "areaChart" | "area3DChart" => Kind::Area,
-                "pieChart" | "pie3DChart" | "ofPieChart" => Kind::Pie,
-                "doughnutChart" => Kind::Doughnut,
-                "scatterChart" => Kind::Scatter,
-                "bubbleChart" => Kind::Bubble,
-                "radarChart" => Kind::Radar,
-                "stockChart" => Kind::Stock,
-                _ => continue,
+            let Some(kind) = Kind::of(e) else {
+                continue;
             };
             let mut series = Vec::new();
             for ser in e.named("ser").take(MAX_SERIES) {
@@ -201,6 +211,9 @@ impl<'a> Chart<'a> {
                 let own = labels(value("cat"));
                 if own.len() > categories.len() {
                     categories = own;
+                    category_numbers = value("cat")
+                        .filter(|e| cache(e).is_some_and(|c| c.local().starts_with("num")))
+                        .map(|e| numbers(Some(e)));
                 }
                 series.push(Series {
                     index: ser
@@ -247,6 +260,7 @@ impl<'a> Chart<'a> {
         (!groups.is_empty()).then_some(Self {
             groups,
             categories,
+            category_numbers,
             root,
             chart,
             plot,

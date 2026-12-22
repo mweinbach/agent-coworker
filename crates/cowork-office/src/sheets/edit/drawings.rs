@@ -5,7 +5,7 @@ use super::chart_look::{Look, axes_of};
 use super::objects::{CHART_SPACE, ChartSource, DRAWING_MAIN, DRAWING_SPACE, EMU_PER_POINT};
 use super::ops::Action;
 use super::{Editor, element};
-use crate::sheets::drawings::{is_shown, name_of};
+use crate::sheets::drawings::{is_shown, name_of, slicer_name};
 use crate::sheets::layout::{Metrics, drawing_rect};
 use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, Value, Workbook};
 use crate::sheets::package::Package;
@@ -569,6 +569,14 @@ impl Editor<'_> {
     ) -> Result<String, String> {
         let found = self.find_drawing(sheet, name, nth)?;
         let mut doc = self.document(&found.part)?;
+        let own = doc.root.elements().nth(found.index).and_then(slicer_name);
+        if let Some(own) = own {
+            self.delete_slicer(sheet, &own)?;
+            return Ok(format!(
+                "Deleted the slicer \"{own}\" from sheet \"{}\".",
+                self.sheet_name(sheet)
+            ));
+        }
         let mut ids = Vec::new();
         if let Some(anchor) = doc.root.elements().nth(found.index) {
             anchor.walk(&mut |e| {

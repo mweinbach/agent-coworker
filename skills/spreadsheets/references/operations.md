@@ -244,7 +244,7 @@ The first row of "source" has the field names; it can also be the name of a tabl
 {"op":"change_pivot","name":"PivotTable1","rows":["Region"],"values":["Sales",{"field":"Sales","name":"Share","show_as":"percent_of_total"}],"fields":{"Region":{"sort":"descending","sort_by":"Sum of Sales","hide":["North"]}}}
 ```
 
-Give only what changes. "rows", "columns", "filters", and "values" are complete lists, and a field that is not in them is taken out only from the lists given. Functions: sum, count, average, max, min, product, count_numbers, std_dev, std_dev_p, var, var_p. "show_as": normal, percent_of_total, percent_of_row, percent_of_column, percent_of, difference, percent_difference, running_total, rank_ascending, rank_descending, index, and others, with "base_field" and "base_item" where one is needed. "fields" has settings by field: sort (ascending, descending, manual), sort_by, show or hide (items), order, collapsed, subtotals, caption, show_empty, and group: {"by": ["years","months"]} for dates, {"by": 10, "start": 0, "end": 100} for numbers, {"groups": {"West": ["CA","OR"]}} for others, or null. Also: "source", "new_name", "calculated": {"Margin": "=Sales-Costs"}, "layout" (compact, outline, tabular), "total_row", "total_column", "subtotals" (top, bottom, none), "repeat_labels", "blank_lines", "style", "row_stripes", "column_stripes".
+Give only what changes. "rows", "columns", "filters", and "values" are complete lists, and a field that is not in them is taken out only from the lists given. Functions: sum, count, average, max, min, product, count_numbers, std_dev, std_dev_p, var, var_p. "show_as": normal, percent_of_total, percent_of_row, percent_of_column, percent_of, difference, percent_difference, running_total, rank_ascending, rank_descending, index, and others, with "base_field" and "base_item" where one is needed. "fields" has settings by field: sort (ascending, descending, manual), sort_by, sort_in: {"Product": "Lamp"} to sort by the values of one column or row, show or hide (items), order, collapsed, subtotals, caption, show_empty, filter, calculated items such as {"Coast": "=North+South"} (null removes one), and group: {"by": ["years","months"], "start": "2024-01-01", "end": "2025-01-01"} for dates, where the end is the first day that is left out, {"by": 7} for groups of days, {"by": 10, "start": 0, "end": 100} for numbers, {"groups": {"West": ["CA","OR"]}} for others, or null. A filter is {"by": "label", "is": "begins_with", "value": "A"}, {"by": "date", "is": "between", "value": "2024-01-01", "and": "2024-03-31"} or a period such as this_month, last_quarter, year_to_date, q1, january, {"by": "value", "of": "Sum of Sales", "is": ">=", "value": 40}, {"by": "top", "of": "Sum of Sales", "count": 10} with "bottom", "percent", or "sum" as other choices, or null. Also: "source", "new_name", "calculated": {"Margin": "=Sales-Costs"} (null removes one), "layout" (compact, outline, tabular), "total_row", "total_column", "subtotals" (top, bottom, none), "repeat_labels", "merge_labels", "blank_lines", "style", "row_stripes", "column_stripes".
 
 `refresh_pivot`
 
@@ -252,7 +252,31 @@ Give only what changes. "rows", "columns", "filters", and "values" are complete 
 {"op":"refresh_pivot","name":"PivotTable1"}
 ```
 
-Reads the data again. Without a name, all pivot tables are refreshed, or those of "sheet".
+Reads the data again. Without a name, all pivot tables are refreshed, or those of "sheet". A pivot table on another workbook, a database, or another connection takes new rows from a workbook or CSV file with "from_file": "sales.xlsx", and "source" such as "Data!A1:F200" when the file has several sheets. The columns need the same headings. Without that, its layout, filters, and sorting still work, with the copy of the data in the file.
+
+`add_slicer`
+
+```json
+{"op":"add_slicer","pivot":"PivotTable1","field":"Region","caption":"Sales region","columns":2}
+```
+
+Buttons that filter a pivot table by one of its fields, also one that is nowhere in it. "timeline": true makes a timeline for a field with dates instead. With "table" instead of "pivot" it filters the rows of a table by a column. Without "at" it goes beside what it filters. Optional: "sheet", "width" and "height" in points, "style" (SlicerStyleLight1 to 6, SlicerStyleDark1 to 6). Move and delete it with place_drawing and delete_drawing.
+
+`slice`
+
+```json
+{"op":"slice","slicer":"Region","select":["North"]}
+```
+
+Chooses the items that a slicer lets through. A timeline takes "from" and "to", such as "2024-01-01" and "2024-03-31". "clear": true shows everything again.
+
+`change_slicer`
+
+```json
+{"op":"change_slicer","slicer":"Region","caption":"Region","columns":1,"pivots":["PivotTable1"]}
+```
+
+Give only what changes: "caption", "show_caption", "columns", "row_height", "style", and "level" of a timeline (years, quarters, months, days). "pivots" is the complete list of pivot tables that it filters, which have to share their data.
 
 `delete_pivot`
 

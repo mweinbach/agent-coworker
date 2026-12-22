@@ -7,21 +7,21 @@ use super::*;
 use crate::theme;
 
 /// The editor with its menus, as the window shows them.
-fn window(state: &AppState, cx: &mut Cx<AppState>) -> El {
+pub(super) fn window(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let (kit, tokens) = theme::build_kit(false, false, false);
     let mut layer = vec![render_preview_root(state, cx)];
     push_menus(state, &kit, &tokens, &mut layer);
     el().w_full().h_full().children(layer)
 }
 
-fn open_window(state: AppState, size: (f32, f32)) -> Rt {
+pub(super) fn open_window(state: AppState, size: (f32, f32)) -> Rt {
     let mut rt = Runtime::new(state, window, size, rune::Env::new(true, 1.0));
     settle(&mut rt);
     settle(&mut rt);
     rt
 }
 
-fn sales() -> AppState {
+pub(super) fn sales() -> AppState {
     let blank = blank_xlsx(&["Data".to_owned(), "Other".to_owned()]).unwrap();
     let ops = json!([{"op": "set", "range": "Data!A1", "values": [
         ["Region", "Item", "Year", "Sales"],
@@ -36,7 +36,7 @@ fn sales() -> AppState {
 }
 
 /// The sales with a pivot table of them from F1 on.
-fn with_pivot(more: Value) -> AppState {
+pub(super) fn with_pivot(more: Value) -> AppState {
     let mut op = json!({"op": "create_pivot", "source": "Data!A1:D6", "at": "Data!F1",
         "name": "Sums", "rows": ["Region", "Item"], "values": ["Sales"]});
     op.as_object_mut()
@@ -49,16 +49,28 @@ fn with_pivot(more: Value) -> AppState {
     super::state("book.xlsx", file.bytes)
 }
 
-fn wide(state: AppState) -> Rt {
+pub(super) fn wide(state: AppState) -> Rt {
     open_window(state, (1100.0, 900.0))
 }
 
-fn pivot(rt: &Rt) -> &Pivot {
+pub(super) fn pivot(rt: &Rt) -> &Pivot {
     sheet(rt).pivot().expect("a pivot table in use")
 }
 
 /// Chooses a row of the open menu.
-fn pick(rt: &mut Rt, label: &str) {
+pub(super) fn pick(rt: &mut Rt, label: &str) {
+    // A long menu scrolls to the row first.
+    let rows = rt.elements();
+    let own = rows
+        .iter()
+        .find(|e| e.role.starts_with("menuitem") && e.label.as_deref() == Some(label));
+    if let (Some(own), Some(([x, y, w, h], _))) = (own, rt.presented("list")) {
+        let middle = own.rect[1] + own.rect[3] / 2.0;
+        if middle > y + h {
+            rt.wheel(x + w / 2.0, y + h / 2.0, y + h / 2.0 - middle);
+            settle(rt);
+        }
+    }
     let rows = rt.elements();
     let row = rows
         .iter()
@@ -74,12 +86,12 @@ fn pick(rt: &mut Rt, label: &str) {
     drag(rt, at, at);
 }
 
-fn says(rt: &Rt, words: &str) -> bool {
+pub(super) fn says(rt: &Rt, words: &str) -> bool {
     let has = |text: &Option<String>| text.as_deref().is_some_and(|t| t.contains(words));
     rt.elements().iter().any(|e| has(&e.text))
 }
 
-fn has(rt: &Rt, key: &str) -> bool {
+pub(super) fn has(rt: &Rt, key: &str) -> bool {
     rt.presented(key).is_some()
 }
 
@@ -172,7 +184,7 @@ fn fields_are_moved_sorted_and_taken_out_from_their_menus() {
     assert_eq!(shown(&rt, "G2"), "40");
 }
 
-fn names_in(rt: &Rt) -> Vec<String> {
+pub(super) fn names_in(rt: &Rt) -> Vec<String> {
     use cowork_office::sheets::pivot::Axis;
     let own = pivot(rt);
     let name = |axis: &Axis| match axis {

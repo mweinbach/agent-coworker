@@ -3,26 +3,33 @@
 //! [`read`] turns the parts of a file into the model below. [`cache`] holds the rows a pivot table
 //! summarizes, [`compute`] adds them up and lays them out, and [`write`] stores the result in the
 //! parts. [`change`] turns a wish such as "Region in the rows" into a new layout. Nothing here
-//! touches cells; that is the work of `edit::pivots`.
+//! touches cells; that is the work of `edit::pivots`. Other code starts at [`api`].
 
+pub mod api;
 pub mod cache;
 pub mod change;
 pub mod compute;
+pub mod filter;
 pub mod find;
 pub mod group;
+pub mod items;
 pub mod looks;
+pub mod outside;
+pub mod ranges;
 pub mod read;
 mod tree;
-mod values;
+pub mod values;
 pub mod words;
 pub mod write;
 
 use std::sync::Arc;
 
 use super::model::{Area, ErrorKind, Value};
+pub use tree::compare_items;
 
 /// The number the file uses for the place of the values among the rows or columns.
 pub const VALUES: i64 = -2;
+const NO_ROWS: &str = "The file has no copy of its data, which is somewhere else. Refresh it from a file with the data.";
 /// Rows of data one pivot table may summarize.
 pub const MAX_RECORDS: usize = 1_048_576;
 /// Records times fields.
@@ -66,8 +73,33 @@ pub enum Source {
     },
     /// A table or a defined name.
     Name(String),
+    /// Several places put together.
+    Ranges(Vec<ranges::Part>),
+    /// Another workbook, and the cells, table, or name in it when the file says so.
+    File {
+        file: String,
+        place: Option<Box<Source>>,
+    },
     /// Something that cannot be read here, in plain words.
     Other(String),
+}
+
+impl Source {
+    /// Whether the rows are not in this workbook. The file mostly has a copy of them.
+    pub fn is_outside(&self) -> bool {
+        matches!(self, Self::File { .. } | Self::Other(_))
+    }
+
+    /// Why the rows cannot be read again without help, if that is so.
+    pub fn why_unread(&self) -> Option<String> {
+        match self {
+            Self::File { file, .. } => {
+                Some(format!("Its data comes from another workbook, \"{file}\"."))
+            }
+            Self::Other(reason) => Some(reason.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +199,8 @@ pub struct Cache {
     pub records_part: Option<String>,
     pub source: Source,
     pub fields: Vec<CacheField>,
+    /// Items that formulas work out, in the order in which that is done.
+    pub calculated: Vec<items::CalculatedItem>,
     /// Why layouts of this data cannot be worked out here, in plain words.
     pub obstacle: Option<String>,
 }
@@ -444,6 +478,9 @@ pub struct PivotField {
     pub order: Order,
     /// The data field whose values give the order.
     pub order_by: Option<usize>,
+    /// The one column or row whose values count, as fields of the other axis with an item of each,
+    /// from the outside in. Empty for the totals.
+    pub order_in: Vec<(usize, u32)>,
     /// Shows items without data.
     pub show_empty: bool,
     pub blank_line: bool,
@@ -465,6 +502,7 @@ impl Default for PivotField {
             items: Vec::new(),
             order: Order::Manual,
             order_by: None,
+            order_in: Vec::new(),
             show_empty: false,
             blank_line: false,
             repeat_labels: false,
@@ -499,7 +537,7 @@ pub struct Page {
     pub item: Option<u32>,
 }
 
-/// A filter by name, value, or rank. Those by date stay in the file and are not worked out.
+/// A filter by name, date, value, or rank.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Filter {
     pub field: usize,
@@ -529,6 +567,15 @@ pub enum Compare {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterKind {
     Name(Compare, String, String),
+    /// Compares the dates under a field, whose items may be groups of them.
+    Date {
+        compare: Compare,
+        first: f64,
+        second: f64,
+        /// Whether the time of day does not count.
+        whole_days: bool,
+    },
+    Period(filter::Period),
     Value(Compare, f64, f64),
     /// The first or last items by their value.
     Top {
@@ -699,6 +746,8 @@ pub struct Pivot {
     pub first_data_row: u32,
     pub first_data_col: u32,
     pub fields: Vec<PivotField>,
+    /// Fields that a slicer or timeline filters, also when they are nowhere in the table.
+    pub sliced: Vec<usize>,
     pub rows: Vec<Axis>,
     pub columns: Vec<Axis>,
     pub pages: Vec<Page>,
@@ -713,6 +762,8 @@ pub struct Pivot {
     pub total_column: bool,
     pub show_headers: bool,
     pub indent: u32,
+    /// Whether a label is one merged cell beside or above everything that belongs to it.
+    pub merge_labels: bool,
     /// The form that new fields take.
     pub compact: bool,
     pub outline: bool,
@@ -790,14 +841,33 @@ impl Pivot {
             || self.pages.iter().any(|p| p.field == field)
     }
 
+    /// Whether something chooses among the items of a field: its place in the table, or a slicer.
+    pub fn can_filter(&self, field: usize) -> bool {
+        self.is_on_axis(field) || self.sliced.contains(&field)
+    }
+
+    /// Whether the choice of items leaves this one in.
+    pub fn is_chosen(&self, field: usize, item: &PivotItem) -> bool {
+        let page = self.pages.iter().find(|p| p.field == field);
+        match page.and_then(|p| p.item) {
+            Some(only) => item.item == only,
+            None => !item.hidden,
+        }
+    }
+
     /// Why the pivot table can only show its last values, if that is so.
     pub fn why_fixed(&self) -> Option<&str> {
-        self.obstacle
-            .as_deref()
-            .or(self.cache.obstacle.as_deref())
-            .or(match &self.cache.source {
-                Source::Other(reason) => Some(reason),
-                _ => None,
-            })
+        self.why_only_excel()
+            .or_else(|| self.lacks_data().then_some(NO_ROWS))
+    }
+
+    /// Why nothing about it can be worked out here, also not with new data.
+    pub fn why_only_excel(&self) -> Option<&str> {
+        self.obstacle.as_deref().or(self.cache.obstacle.as_deref())
+    }
+
+    /// Whether its data is somewhere else and the file has no copy of it.
+    pub fn lacks_data(&self) -> bool {
+        self.cache.source.is_outside() && self.cache.records_part.is_none()
     }
 }

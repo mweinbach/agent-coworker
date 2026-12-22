@@ -317,7 +317,7 @@ impl Editor<'_> {
         if !self.file.sheets.iter().enumerate().any(|s| others(&s)) {
             return Err("A workbook needs at least one visible sheet.".into());
         }
-        self.check_no_slicers(index)?;
+        self.drop_slicers_of_sheet(index)?;
         let name = self.sheet_name(index).to_owned();
         let order: Vec<String> = self.file.sheets.iter().map(|s| s.name.clone()).collect();
         self.touch_users(|f| delete_sheet(f, &name, &order) != f || runs_across(f, index, &order))?;
@@ -984,16 +984,20 @@ impl Editor<'_> {
                 continue;
             }
             let mut doc = self.document(&part)?;
-            let source = doc
-                .root
-                .child_mut("cacheSource")
-                .and_then(|s| s.child_mut("worksheetSource"));
-            if let Some(source) = source
-                && source.attr("sheet").is_some_and(|s| same_name(&s, sheet))
-                // With a link it is a sheet of another workbook.
-                && source.rel_id("id").is_none()
-            {
-                change(source);
+            let mut changed = false;
+            if let Some(source) = doc.root.child_mut("cacheSource") {
+                source.walk_mut(&mut |place| {
+                    if matches!(place.local(), "worksheetSource" | "rangeSet")
+                        && place.attr("sheet").is_some_and(|s| same_name(&s, sheet))
+                        // With a link it is a sheet of another workbook.
+                        && place.rel_id("id").is_none()
+                    {
+                        change(place);
+                        changed = true;
+                    }
+                });
+            }
+            if changed {
                 self.file.package.set(&part, doc.to_xml());
             }
         }

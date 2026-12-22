@@ -377,6 +377,7 @@ impl<'a> XlsxFile<'a> {
         let (package, styles) = (&mut self.package, &self.styles);
         let root = &self.workbook.root;
         super::pivot::read::read_all(package, root, &self.workbook_part, styles, &mut book)?;
+        super::slicers::read::read_all(package, root, &self.workbook_part, &mut book)?;
         if self.truncated {
             book.notes
                 .push(format!("Only the first {MAX_CELLS} cells were read."));
@@ -732,9 +733,10 @@ fn read_table(root: &Element, part: &str) -> Option<Table> {
     let style = root.child("tableStyleInfo");
     let flag = |name: &str| style.is_some_and(|s| s.flag(name, false));
     let columns = root.child("tableColumns")?;
+    let area = Area::parse(&root.attr("ref")?)?;
     Some(Table {
         name: root.attr("displayName").or_else(|| root.attr("name"))?,
-        area: Area::parse(&root.attr("ref")?)?,
+        area,
         columns: columns
             .all("tableColumn")
             .take(MAX_COLS as usize)
@@ -748,6 +750,13 @@ fn read_table(root: &Element, part: &str) -> Option<Table> {
         first_column: flag("showFirstColumn"),
         last_column: flag("showLastColumn"),
         part: part.to_owned(),
+        id: root.index("id").unwrap_or(0),
+        column_ids: columns
+            .all("tableColumn")
+            .take(MAX_COLS as usize)
+            .map(|c| c.index("id").unwrap_or(0))
+            .collect(),
+        filters: super::table_filter::read(root, area),
     })
 }
 

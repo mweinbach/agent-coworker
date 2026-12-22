@@ -11,7 +11,11 @@ mod html;
 mod macros;
 mod moving;
 mod pivot_files;
+mod pivot_filters;
+mod pivot_items;
+mod pivot_outside;
 mod pivots;
+mod slicers;
 
 fn new_book(sheets: &[&str]) -> Vec<u8> {
     let names: Vec<String> = sheets.iter().map(|s| (*s).to_owned()).collect();

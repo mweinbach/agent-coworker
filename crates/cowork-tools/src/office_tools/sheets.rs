@@ -450,6 +450,21 @@ fn fields() -> Value {
         ),
         ("new_name", text()),
         ("overwrite", flag()),
+        ("pivot", text()),
+        ("pivots", json!({ "type": "array", "items": text() })),
+        ("table", text()),
+        ("field", text()),
+        ("slicer", text()),
+        ("timeline", flag()),
+        ("level", text()),
+        (
+            "select",
+            json!({ "type": "array", "items": { "type": ["string", "number", "boolean"] } }),
+        ),
+        ("clear", flag()),
+        ("caption", text()),
+        ("show_caption", flag()),
+        ("row_height", number()),
         ("filters", json!({ "type": "array", "items": text() })),
         (
             "fields",
@@ -464,6 +479,7 @@ fn fields() -> Value {
         ("total_column", flag()),
         ("subtotals", text()),
         ("repeat_labels", flag()),
+        ("merge_labels", flag()),
         ("blank_lines", flag()),
         ("row_stripes", flag()),
         ("column_stripes", flag()),
@@ -518,7 +534,7 @@ impl BuiltinTool for SheetEditTool {
     }
 
     fn description(&self) -> &str {
-        "Edit an Excel spreadsheet or workbook (.xlsx, .xlsm) or a CSV/TSV file: set cells and formulas, format, insert or delete rows and columns, sort, add sheets, tables, charts, pictures, conditional formatting, validation, and print settings. Formulas are recalculated, and everything else in the file stays as it is. Also converts: an .xls, .xlsb, .ods, or .csv file with an 'output' that ends in .xlsx, or a sheet to .csv."
+        "Edit an Excel spreadsheet or workbook (.xlsx, .xlsm) or a CSV/TSV file: set cells and formulas, format, insert or delete rows and columns, sort, add sheets, tables, pivot tables, slicers, charts, pictures, conditional formatting, validation, and print settings. Formulas are recalculated, and everything else in the file stays as it is. Also converts: an .xls, .xlsb, .ods, or .csv file with an 'output' that ends in .xlsx, or a sheet to .csv."
     }
 
     fn input_schema(&self) -> Value {
@@ -1064,6 +1080,25 @@ pub(super) mod tests {
             .await;
         has(&refused, &["error"]);
         assert!(!bench.path("doc.pdf").exists());
+    }
+
+    #[tokio::test]
+    async fn a_file_for_a_pivot_table_is_read_with_the_checks_for_files() {
+        let bench = Bench::new();
+        bench.call("sheet_create", json!({ "output": "s.xlsx", "sheets": [{ "name": "Data", "values": [["Region", "Sales"], ["North", 10]] }] })).await;
+        fs::write(bench.path("new.csv"), "Region,Sales\nNorth,7\n").unwrap();
+        let refresh = async |file: &str| {
+            let operations = json!([
+                { "op": "create_pivot", "source": "Data!A1:B2", "sheet": "Sums", "rows": ["Region"], "values": ["Sales"] },
+                { "op": "refresh_pivot", "name": "PivotTable1", "from_file": file }
+            ]);
+            let args = json!({ "file": "s.xlsx", "in_place": true, "operations": operations });
+            bench.call("sheet_edit", args).await
+        };
+        // The file arrives, and this pivot table has no use for it.
+        has(&refresh("new.csv").await, &["error", "is in this workbook"]);
+        let missing = refresh("missing.csv").await;
+        has(&missing, &["error", "missing.csv"]);
     }
 
     #[tokio::test]

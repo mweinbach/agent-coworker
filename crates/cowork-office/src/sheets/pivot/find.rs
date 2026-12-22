@@ -91,20 +91,117 @@ fn line_place(
     Some(found as u32)
 }
 
-/// The cell that shows a value for some items, or none when the pivot table does not show it.
-pub fn value_cell(pivot: &Pivot, value: &str, items: &[(String, Value)]) -> Option<(u32, u32)> {
-    let value = value.trim();
-    let by_name = pivot.data.iter().position(|d| same_name(&d.name, value));
+/// The value with this name, or the first one of the field with this name.
+fn data_place(pivot: &Pivot, name: &str) -> Option<u32> {
+    let name = name.trim();
+    let by_name = pivot.data.iter().position(|d| same_name(&d.name, name));
     let by_field = || {
-        let field = pivot.field(value)?;
+        let field = pivot.field(name)?;
         pivot.data.iter().position(|d| d.field == field)
     };
-    let data = by_name.or_else(by_field)? as u32;
-    let (mut rows, mut columns) = (Vec::new(), Vec::new());
-    for (name, item) in items {
+    by_name.or_else(by_field).map(|at| at as u32)
+}
+
+/// The cell that shows a value for some items, or none when the pivot table does not show it.
+pub fn value_cell(pivot: &Pivot, value: &str, items: &[(String, Value)]) -> Option<(u32, u32)> {
+    let data = data_place(pivot, value)?;
+    let items = items.iter().map(|(name, item)| {
         let field = pivot.field(name)?;
+        Some((field, item_place(pivot, field, item)?))
+    });
+    cell_of(pivot, data, items.collect::<Option<Vec<_>>>()?)
+}
+
+/// Takes the name at the start of a text, which ends at a space. Names can stand between single
+/// quotes.
+fn take_name<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let own = text.strip_prefix('\'');
+    let rest = own.unwrap_or(text);
+    let mut left = rest.chars();
+    for wanted in name.trim().chars() {
+        let mut lower = left.next()?.to_lowercase();
+        if !wanted.to_lowercase().all(|c| lower.next() == Some(c)) {
+            return None;
+        }
+    }
+    let rest = left.as_str();
+    let rest = if own.is_some() {
+        rest.strip_prefix('\'')?
+    } else {
+        rest
+    };
+    (rest.is_empty() || rest.starts_with([' ', ','])).then_some(rest)
+}
+
+/// The cell that a text such as "Sum of Sales North Desk" names: a value and items, in any order.
+/// Without a value there has to be only one. An item can name its field, as in Region[North].
+pub fn cell_named(pivot: &Pivot, text: &str) -> Option<(u32, u32)> {
+    /// Names in one text. Each is looked for among all items.
+    const MAX_NAMES: usize = 32;
+    let on_axis: Vec<usize> = (0..pivot.fields.len())
+        .filter(|f| pivot.is_on_axis(*f))
+        .collect();
+    let mut data = None;
+    let mut items: Vec<Wanted> = Vec::new();
+    let mut rest = text.trim_start_matches([' ', ',']);
+    for _ in 0..MAX_NAMES {
+        if rest.is_empty() {
+            break;
+        }
+        if let Some((name, inner)) = rest.split_once('[')
+            && let Some((item, after)) = inner.split_once(']')
+            && let Some(field) = pivot.field(name.trim().trim_matches('\''))
+        {
+            let item = Value::text(item.trim().trim_matches('\''));
+            items.push((field, item_place(pivot, field, &item)?));
+            rest = after.trim_start_matches([' ', ',']);
+            continue;
+        }
+        // The longest name counts, so that "North East" is not "North".
+        let mut best: Option<(&str, Option<Wanted>, u32)> = None;
+        let mut offer = |left: Option<&'_ str>, item: Option<Wanted>, value: u32| {
+            if let Some(left) = left
+                && best.is_none_or(|b| left.len() < b.0.len())
+            {
+                best = Some((&rest[rest.len() - left.len()..], item, value));
+            }
+        };
+        for (at, own) in pivot.data.iter().enumerate().filter(|_| data.is_none()) {
+            offer(take_name(rest, &own.name), None, at as u32);
+            offer(
+                take_name(rest, &pivot.field_name(own.field)),
+                None,
+                at as u32,
+            );
+        }
+        for &field in &on_axis {
+            if items.iter().any(|i| i.0 == field) {
+                continue;
+            }
+            for at in 0..pivot.fields[field].items.len() as u32 {
+                offer(
+                    take_name(rest, &label(pivot, field, at)),
+                    Some((field, at)),
+                    0,
+                );
+            }
+        }
+        let (left, item, value) = best?;
+        match item {
+            Some(item) => items.push(item),
+            None => data = Some(value),
+        }
+        rest = left.trim_start_matches([' ', ',']);
+    }
+    let only = (pivot.data.len() == 1).then_some(0);
+    let is_read = rest.is_empty();
+    cell_of(pivot, data.or(only).filter(|_| is_read)?, items)
+}
+
+fn cell_of(pivot: &Pivot, data: u32, items: Vec<Wanted>) -> Option<(u32, u32)> {
+    let (mut rows, mut columns) = (Vec::new(), Vec::new());
+    for (field, at) in items {
         let axis = Axis::Field(field);
-        let at = item_place(pivot, field, item)?;
         if pivot.rows.contains(&axis) {
             rows.push((field, at));
         } else if pivot.columns.contains(&axis) {

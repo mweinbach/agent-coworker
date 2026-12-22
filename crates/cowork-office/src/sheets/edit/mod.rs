@@ -16,7 +16,9 @@ mod ops;
 mod pivots;
 mod relocate;
 mod sheets;
+mod slicers;
 mod structure;
+mod table_filter;
 #[cfg(test)]
 mod tests;
 
@@ -30,11 +32,11 @@ use super::sheet_xml::{SheetXml, text_element};
 use super::styles::StyleSheet;
 use super::xlsx::{KnownParts, XlsxFile};
 use super::xml::{Document, Element};
-pub use clip::{DrawingClip, Which, link_address};
+pub use clip::{DrawingClip, Which, file_name, link_address};
 pub use macros::{allow_macros, gets_macros, has_signed_macros};
 use objects::TableFile;
 pub use ops::{CHANGE_MACROS, EditOp, USAGE, parse_ops};
-pub use pivots::is_in_the_way;
+pub use pivots::{is_in_the_way, needs_place};
 
 /// Operations in one call.
 pub const MAX_OPS: usize = 50_000;
@@ -228,6 +230,8 @@ impl<'a> Editor<'a> {
             report.steps.push(step);
         }
         self.sync_tables()
+            .map_err(|e| format!("{e} Nothing was changed."))?;
+        self.settle_slicers(&before)
             .map_err(|e| format!("{e} Nothing was changed."))?;
         self.recalculate(&before, &mut report)?;
         let bytes = self.save()?;

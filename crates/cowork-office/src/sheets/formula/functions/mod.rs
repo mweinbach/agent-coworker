@@ -360,6 +360,11 @@ impl Criteria {
         }
     }
 
+    /// Whether it looks for text, and not for a number, a logical value, or an error.
+    pub fn is_text(&self) -> bool {
+        self.pattern.is_some()
+    }
+
     fn equals(&self, value: &Value) -> bool {
         match (&self.value, value) {
             (Value::Number(_), Value::Number(_)) | (Value::Bool(_), Value::Bool(_)) => {

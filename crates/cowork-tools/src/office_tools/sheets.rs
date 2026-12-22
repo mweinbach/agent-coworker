@@ -283,6 +283,8 @@ fn fields() -> Value {
     let size = || json!({ "type": ["number", "string"], "description": "A number or 'auto'." });
     let color = || json!({ "type": "string", "description": "Such as '#1F3864'." });
     let column = || json!({ "type": ["string", "integer"] });
+    let texts = || json!({ "type": "array", "items": { "type": "string" } });
+    let or_auto = || json!({ "type": ["number", "null"] });
     // Rows or columns of a sheet, or the fields of a pivot table.
     let lines = || json!({ "type": ["string", "integer", "array"], "items": text() });
     let looks = [
@@ -305,6 +307,20 @@ fn fields() -> Value {
             "borders",
             json!({ "type": "object", "additionalProperties": { "type": "string" } }),
         ),
+        ("script", text()),
+        ("locked", flag()),
+        ("hide_formula", flag()),
+        ("pattern", text()),
+        ("pattern_color", color()),
+        (
+            "gradient",
+            json!({
+                "type": "object",
+                "properties": { "angle": number(), "colors": texts() },
+                "required": ["colors"],
+                "additionalProperties": false
+            }),
+        ),
     ];
     let look: Map<String, Value> = looks
         .into_iter()
@@ -324,13 +340,13 @@ fn fields() -> Value {
         (
             "values",
             json!({
-                "type": "array",
+                "type": ["array", "string"],
                 "items": {
-                    "type": ["array", "string", "object"],
+                    "type": ["array", "string", "number", "boolean", "null", "object"],
                     "items": scalar(),
                     "properties": pivot_value()
                 },
-                "description": "Rows of cells, or the values of a pivot table."
+                "description": "Rows of cells, the values of a pivot table, or the range or numbers of a chart series."
             }),
         ),
         (
@@ -343,7 +359,7 @@ fn fields() -> Value {
         ),
         (
             "what",
-            json!({ "type": "string", "enum": ["all", "contents", "values", "formats"] }),
+            json!({ "type": "string", "enum": ["all", "contents", "values", "formats", "validation"] }),
         ),
         ("from", text()),
         ("to", text()),
@@ -354,13 +370,16 @@ fn fields() -> Value {
         (
             "by",
             json!({
-                "type": "array",
+                "type": ["array", "integer"],
                 "items": {
                     "type": "object",
-                    "properties": { "column": column(), "descending": flag() },
-                    "required": ["column"],
+                    "properties": {
+                        "column": column(), "row": whole(), "descending": flag(), "order": texts(),
+                        "fill": text(), "font_color": text(), "text_as_numbers": flag()
+                    },
                     "additionalProperties": false
-                }
+                },
+                "description": "What to sort by, or how many levels deeper outline puts lines."
             }),
         ),
         // A flag for sort, and the text at the top of printed pages for page_setup.
@@ -372,18 +391,36 @@ fn fields() -> Value {
         ),
         ("count", whole()),
         ("name", text()),
-        ("position", json!({ "type": "integer", "minimum": 1 })),
+        (
+            "position",
+            json!({ "type": ["integer", "string"], "description": "The place of a sheet from 1, or where the labels of a chart stand." }),
+        ),
         ("hidden", flag()),
         ("tab_color", color()),
         ("gridlines", flag()),
         ("active", flag()),
         ("across", flag()),
-        ("columns", lines()),
+        (
+            "columns",
+            json!({
+                "type": ["string", "integer", "array"],
+                "items": {
+                    "type": ["string", "object"],
+                    "properties": {
+                        "column": column(), "values": texts(), "dates": texts(), "blanks": flag(),
+                        "where": texts(), "any": flag(), "top": whole(), "bottom": whole(),
+                        "percent": flag(), "fill": text(), "font_color": text(),
+                        "average": text(), "period": text(), "hide_button": flag()
+                    },
+                    "additionalProperties": false
+                }
+            }),
+        ),
         ("rows", lines()),
         ("width", size()),
         ("height", size()),
         ("remove", flag()),
-        ("style", text()),
+        ("style", json!({ "type": ["string", "integer"] })),
         (
             "rule",
             json!({ "type": "object", "properties": { "type": text() }, "required": ["type"] }),
@@ -403,16 +440,20 @@ fn fields() -> Value {
         (
             "series",
             json!({
-                "type": "array",
+                "type": ["array", "integer"],
                 "items": {
                     "type": "object",
                     "properties": { "name": text(), "values": text(), "color": color() },
                     "required": ["values"],
                     "additionalProperties": false
-                }
+                },
+                "description": "The data of a chart, or for format_chart the number of a series."
             }),
         ),
-        ("categories", text()),
+        (
+            "categories",
+            json!({ "type": ["string", "array"], "items": scalar() }),
+        ),
         ("title", or_null()),
         ("x_title", or_null()),
         ("y_title", or_null()),
@@ -431,7 +472,7 @@ fn fields() -> Value {
         ("labels", flag()),
         ("refers_to", text()),
         ("address", json!({ "type": ["string", "null"] })),
-        ("text", text()),
+        ("text", or_null()),
         (
             "orientation",
             json!({ "type": "string", "enum": ["portrait", "landscape"] }),
@@ -483,8 +524,148 @@ fn fields() -> Value {
         ("blank_lines", flag()),
         ("row_stripes", flag()),
         ("column_stripes", flag()),
+        ("array", flag()),
+        ("start", whole()),
+        ("length", whole()),
+        // Sheets, notes, and the file
+        ("zoom", whole()),
+        ("headings", flag()),
+        ("zeros", flag()),
+        ("formulas", flag()),
+        ("mode", text()),
+        ("corner", text()),
+        ("tabs", flag()),
+        ("very_hidden", flag()),
+        ("password", text()),
+        ("allow", texts()),
+        ("subject", text()),
+        ("keywords", text()),
+        ("comments", text()),
+        ("category", text()),
+        (
+            "custom",
+            json!({ "type": "object", "additionalProperties": scalar() }),
+        ),
+        ("author", text()),
+        ("visible", flag()),
+        ("comment", text()),
+        ("tip", text()),
+        // Outlines
+        ("level", whole()),
+        ("collapsed", flag()),
+        ("clear", flag()),
+        ("show_rows", whole()),
+        ("show_columns", whole()),
+        ("summary_below", flag()),
+        ("summary_right", flag()),
+        // Tables
+        ("column", text()),
+        ("first_column", flag()),
+        ("last_column", flag()),
+        ("filter_button", flag()),
+        ("totals", flag()),
+        (
+            "column_totals",
+            json!({ "type": "object", "additionalProperties": text() }),
+        ),
+        // Rules for typing
+        ("error", text()),
+        ("error_title", text()),
+        ("ignore_blank", flag()),
+        ("dropdown", flag()),
+        ("show_message", flag()),
+        // Pages
+        (
+            "margins",
+            json!({ "type": "object", "additionalProperties": number() }),
+        ),
+        ("center_vertically", flag()),
+        ("black_and_white", flag()),
+        ("draft", flag()),
+        ("across_first", flag()),
+        (
+            "first_page",
+            json!({ "type": ["integer", "null"], "minimum": 0 }),
+        ),
+        (
+            "row_breaks",
+            json!({ "type": "array", "items": { "type": "integer", "minimum": 1 } }),
+        ),
+        ("column_breaks", texts()),
+        ("no_fit", flag()),
+        // Shapes
+        ("order", json!({ "type": ["string", "integer"] })),
+        ("transparency", number()),
+        ("line", text()),
+        ("line_width", number()),
+        ("dash", text()),
+        ("start_arrow", flag()),
+        ("end_arrow", flag()),
+        ("flip_horizontal", flag()),
+        ("flip_vertical", flag()),
+        ("placement", text()),
+        ("keep_ratio", flag()),
+        ("link", or_null()),
+        ("link_tip", text()),
+        ("macro", or_null()),
+        // Parts of a chart
+        ("part", text()),
+        ("point", whole()),
+        ("trendline", whole()),
+        ("add", flag()),
+        ("delete", flag()),
+        ("overlay", flag()),
+        ("place", text()),
+        ("min", or_auto()),
+        ("max", or_auto()),
+        ("major", or_auto()),
+        ("minor", or_auto()),
+        ("log", or_auto()),
+        ("reversed", flag()),
+        ("minor_gridlines", flag()),
+        ("tick_labels", text()),
+        ("ticks", text()),
+        ("minor_ticks", text()),
+        ("crosses", json!({ "type": ["number", "string"] })),
+        ("axis", text()),
+        ("smooth", flag()),
+        ("marker", text()),
+        ("marker_size", whole()),
+        ("marker_fill", text()),
+        ("show", texts()),
+        ("separator", text()),
+        ("period", whole()),
+        ("forward", number()),
+        ("backward", number()),
+        ("intercept", or_auto()),
+        ("equation", flag()),
+        ("r_squared", flag()),
+        ("stacking", text()),
+        ("gap", whole()),
+        ("overlap", json!({ "type": "integer" })),
+        ("hole", whole()),
+        ("angle", whole()),
+        ("vary_colors", flag()),
+        ("markers", flag()),
+        ("lines", flag()),
+        ("blanks", text()),
+        ("hidden_cells", flag()),
     ];
+    let font_parts = ["bold", "italic", "underline", "size", "color", "font"];
+    let font: Map<String, Value> = font_parts
+        .iter()
+        .map(|name| ((*name).to_owned(), look[*name].clone()))
+        .collect();
     let mut fields = look;
+    fields.insert(
+        "font".into(),
+        json!({
+            "type": ["string", "object"],
+            "properties": font,
+            "additionalProperties": false,
+            "description": "A name, or for a part of a chart its whole font."
+        }),
+    );
     fields.extend(others.map(|(name, kind)| (name.to_owned(), kind)));
     Value::Object(fields)
 }
@@ -1257,6 +1438,28 @@ pub(super) mod tests {
                 "{answer}"
             );
         }
+    }
+
+    #[test]
+    fn the_schema_has_every_field_of_the_engine() {
+        let schema = operations_schema();
+        let known = &schema["items"]["properties"];
+        let mut missing = std::collections::BTreeSet::new();
+        for (name, example, _) in USAGE {
+            // The engine answers a field that it does not know with the ones that it knows.
+            let mut op: Value = serde_json::from_str(example).unwrap();
+            op["no_such_field"] = json!(1);
+            let error = parse_ops(&json!([op])).unwrap_err();
+            let error = error.split(". It is written").next().unwrap();
+            let expected = error.split("expected").nth(1).expect(name);
+            let fields = expected.split('`').skip(1).step_by(2);
+            missing.extend(fields.filter(|f| known.get(f).is_none()).map(str::to_owned));
+        }
+        // The tool itself reads the picture and fills in its data.
+        for own in ["op", "data"] {
+            missing.remove(own);
+        }
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[test]

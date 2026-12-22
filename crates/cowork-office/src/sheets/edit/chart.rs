@@ -114,6 +114,10 @@ fn line(color: &str, width: u32) -> Element {
         .with_child(a("round"))
 }
 
+pub fn gridlines(name: &str) -> Element {
+    c(name).with_child(c("spPr").with_child(line(GRID, 9_525)))
+}
+
 fn no_line() -> Element {
     a("ln").with_child(a("noFill"))
 }
@@ -312,7 +316,14 @@ impl NewChart<'_> {
                 plot.push(val("grouping", grouping("clustered")));
             }
             "line" | "area" => plot.push(val("grouping", grouping("standard"))),
-            "scatter" => plot.push(val("scatterStyle", "lineMarker")),
+            "scatter" => plot.push(val(
+                "scatterStyle",
+                if self.series.is_empty() {
+                    "marker"
+                } else {
+                    "lineMarker"
+                },
+            )),
             _ => {}
         }
         plot.push(val("varyColors", u8::from(self.is_round())));
@@ -326,7 +337,8 @@ impl NewChart<'_> {
                     plot.push(val("overlap", 100));
                 }
             }
-            "line" => plot.push(val("marker", 1)),
+            // Series that come later take their marks from this.
+            "line" => plot.push(val("marker", u8::from(!self.series.is_empty()))),
             "pie" => plot.push(val("firstSliceAng", 0)),
             "doughnut" => {
                 plot.push(val("firstSliceAng", 0));
@@ -362,7 +374,7 @@ impl NewChart<'_> {
             .with_child(val("delete", 0))
             .with_child(val("axPos", place));
         if !first {
-            axis.push(c("majorGridlines").with_child(c("spPr").with_child(line(GRID, 9_525))));
+            axis.push(gridlines("majorGridlines"));
         }
         let name = if first { self.x_title } else { self.y_title };
         if let Some(name) = name {

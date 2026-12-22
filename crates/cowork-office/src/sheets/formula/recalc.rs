@@ -767,6 +767,15 @@ fn named(book: &Workbook, key: Key, prefix: Option<&SheetPrefix>, name: &str) ->
     name_expr(find_name(book, sheet, name)?, key.1, key.2).ok()
 }
 
+/// The cells that the formula of a cell names, with the place of their sheet.
+pub fn cells_used(book: &Workbook, key: Key, formula: &str) -> Vec<(usize, Area)> {
+    let mut places = Vec::new();
+    if let Ok(expr) = parse(formula) {
+        places_in(book, key, &expr, 0, &mut places);
+    }
+    places.into_iter().map(|p| (p.sheet, p.area)).collect()
+}
+
 /// Whether a formula names one of these cells.
 fn uses_any(formula: &Formula, places: &Places) -> bool {
     let mut uses = formula.uses.iter();

@@ -3,24 +3,43 @@
 //! Each operation works on the XML of the parts it touches. Afterwards the workbook is read again,
 //! the formulas that depend on a change are calculated, and their new values are stored.
 
+mod arrays;
 mod cells;
 mod chart;
+mod chart_font;
 mod chart_look;
+mod chart_parts;
+pub mod chart_plots;
+mod checks;
 mod clip;
+mod comments;
+mod copy_sheet;
 mod drawings;
+mod filter;
+mod letters;
+mod links;
 pub mod live;
 mod macros;
+mod names;
 mod notes;
 mod objects;
 mod ops;
+mod outline;
+pub mod page;
 mod pivots;
+mod properties;
+mod protect;
 mod relocate;
+mod shapes;
 mod sheets;
 mod slicers;
+mod sort;
 mod structure;
 mod table_filter;
+mod tables;
 #[cfg(test)]
 mod tests;
+mod view;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -35,6 +54,7 @@ use super::xml::{Document, Element};
 pub use clip::{DrawingClip, Which, file_name, link_address};
 pub use macros::{allow_macros, gets_macros, has_signed_macros};
 use objects::TableFile;
+pub use objects::absolute;
 pub use ops::{CHANGE_MACROS, EditOp, USAGE, parse_ops};
 pub use pivots::{is_in_the_way, needs_place};
 

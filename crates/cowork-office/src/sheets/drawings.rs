@@ -1,8 +1,9 @@
-//! Pictures, charts, shapes, and comments on a sheet.
+//! Pictures, charts, and shapes on a sheet.
 
 use super::charts::read_chart;
-use super::model::{Anchor, AnchorPoint, Comment, Drawing, DrawingKind, MAX_COLS, MAX_ROWS, Sheet};
+use super::model::{Anchor, AnchorPoint, Drawing, DrawingKind, MAX_COLS, MAX_ROWS, Sheet};
 use super::package::Package;
+use super::shapes::{read_setup, read_shape};
 use super::slicers::Slicer;
 use super::styles::Palette;
 use super::xml::Element;
@@ -111,27 +112,20 @@ pub fn read_drawings(
     };
     super::vba::read_buttons(&doc.root, sheet);
     for anchor in doc.root.elements() {
-        if !anchor.local().ends_with("Anchor") || sheet.drawings.len() >= MAX_DRAWINGS {
+        if !anchor.local().ends_with("Anchor")
+            || sheet.drawings.len() + sheet.hidden_drawings.len() >= MAX_DRAWINGS
+        {
             continue;
         }
         let place = read_anchor(anchor);
         let Some(content) = content_of(anchor) else {
             continue;
         };
-        if is_hidden(content) {
-            continue;
-        }
         let name = name_of(anchor);
-        if let Some(own) = slicer_name(anchor) {
-            // Its own parts say the rest, which are read last.
-            sheet.drawings.push(Drawing {
-                name,
-                anchor: place,
-                kind: DrawingKind::Slicer(Box::new(Slicer::named(own))),
-            });
-            continue;
-        }
+        let own_slicer = slicer_name(anchor);
         let kind = match content.local() {
+            // Its own parts say the rest, which are read last.
+            _ if let Some(own) = own_slicer => DrawingKind::Slicer(Box::new(Slicer::named(own))),
             "pic" => read_picture(content, target),
             "graphicFrame" => {
                 let data = content.path(&["graphic", "graphicData"]);
@@ -148,14 +142,18 @@ pub fn read_drawings(
                     None => DrawingKind::Other("a diagram".into()),
                 }
             }
-            "sp" => read_shape(content, palette),
-            "cxnSp" => DrawingKind::Other("a line".into()),
+            "sp" | "cxnSp" => read_shape(content, palette),
             _ => DrawingKind::Other("a group of shapes".into()),
         };
-        sheet.drawings.push(Drawing {
+        let list = match is_hidden(content) {
+            true => &mut sheet.hidden_drawings,
+            false => &mut sheet.drawings,
+        };
+        list.push(Drawing {
             name,
             anchor: place,
             kind,
+            setup: read_setup(anchor, content, &links),
         });
     }
     Ok(())
@@ -176,97 +174,5 @@ fn read_picture(e: &Element, target: impl Fn(Option<String>) -> Option<String>) 
     DrawingKind::Picture {
         part,
         crop: crop.filter(|c| c.iter().any(|v| *v > 0.0)),
-    }
-}
-
-fn read_shape(e: &Element, palette: &Palette) -> DrawingKind {
-    let properties = e.child("spPr");
-    let color = |e: &Element| e.child("solidFill").and_then(|f| palette.drawing_color(f));
-    let style = |name: &str| {
-        e.child("style")?
-            .child(name)
-            .and_then(|s| palette.drawing_color(s))
-    };
-    let none = |e: &Element| e.child("noFill").is_some();
-    let line = properties.and_then(|p| p.child("ln"));
-    let mut text = String::new();
-    let mut text_color = None;
-    for paragraph in e.child("txBody").into_iter().flat_map(|b| b.all("p")) {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        for run in paragraph
-            .elements()
-            .filter(|r| matches!(r.local(), "r" | "fld"))
-        {
-            text.push_str(&run.child("t").map(Element::text).unwrap_or_default());
-            text_color = text_color.or_else(|| run.child("rPr").and_then(color));
-        }
-    }
-    let shape = properties
-        .and_then(|p| p.child("prstGeom"))
-        .and_then(|g| g.attr("prst"));
-    DrawingKind::Shape {
-        text,
-        fill: match properties {
-            Some(p) if none(p) => None,
-            Some(p) => color(p).or_else(|| style("fillRef")),
-            None => None,
-        },
-        line: match line {
-            Some(l) if none(l) => None,
-            Some(l) => color(l).or_else(|| style("lnRef")),
-            None => style("lnRef"),
-        },
-        ellipse: shape.as_deref() == Some("ellipse"),
-        color: text_color.or_else(|| style("fontRef")),
-    }
-}
-
-pub fn read_comments(root: &Element, sheet: &mut Sheet) {
-    let authors: Vec<String> = root
-        .child("authors")
-        .map(|a| a.all("author").map(Element::text).collect())
-        .unwrap_or_default();
-    for comment in root
-        .child("commentList")
-        .into_iter()
-        .flat_map(|l| l.all("comment"))
-        .take(100_000)
-    {
-        let Some(area) = comment
-            .attr("ref")
-            .and_then(|r| super::model::Area::parse(&r))
-        else {
-            continue;
-        };
-        let author = comment
-            .index("authorId")
-            .and_then(|i| authors.get(i))
-            .cloned();
-        let mut text = String::new();
-        if let Some(body) = comment.child("text") {
-            for part in body.elements() {
-                let run = if part.local() == "r" {
-                    part.child("t")
-                } else {
-                    Some(part)
-                };
-                text.push_str(
-                    &run.filter(|t| t.local() == "t")
-                        .map(Element::text)
-                        .unwrap_or_default(),
-                );
-            }
-        }
-        sheet.comments.push(Comment {
-            row: area.top,
-            col: area.left,
-            // Threaded comments keep a note for older programs under a made-up author.
-            author: author
-                .filter(|a| !a.starts_with("tc={"))
-                .unwrap_or_default(),
-            text: super::read_cells::unescape_text(text),
-        });
     }
 }

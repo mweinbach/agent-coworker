@@ -3,13 +3,13 @@
 use serde_json::{Value as Json, json};
 
 use super::super::book::Written;
-use super::super::convert::{Mixed, Operator, calculate, to_long};
+use super::super::convert::{Mixed, Operator, calculate};
 use super::super::eval::Args;
 use super::super::fault::{Fault, Res};
 use super::super::machine::Machine;
+use super::super::r1c1;
 use super::super::value::Value;
-use super::order::Filtered;
-use super::{By, Range, Thing, from_model, no_member, object};
+use super::{By, Range, Thing, from_model, no_member};
 use crate::sheets::formula::rewrite::{Shift, copy_shift};
 use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, Sheet};
 
@@ -18,6 +18,8 @@ const PASTE_VALUES: i32 = -4163;
 const PASTE_FORMATS: i32 = -4122;
 const PASTE_FORMULAS: i32 = -4123;
 const PASTE_WIDTHS: i32 = 8;
+const PASTE_NOTES: i32 = -4144;
+const PASTE_CHECKS: i32 = 6;
 /// Cells that are turned from rows into columns one by one.
 const MAX_TURNED: u64 = 5_000;
 const MONTHS: [&str; 12] = [
@@ -69,6 +71,7 @@ impl Machine<'_> {
                 let is_cut = name == "cut";
                 if target.is_missing() {
                     self.excel.clipboard = Some((range.clone(), is_cut));
+                    self.excel.shapes.copied = None;
                     return Ok(Value::Bool(true));
                 }
                 let target = self.range_argument(&target)?;
@@ -89,8 +92,8 @@ impl Machine<'_> {
                 Ok(Value::Bool(true))
             }
             "clearhyperlinks" => self.links_get(id, Some(range), "delete", args),
-            "clearcomments" | "clearnotes" | "addcomment" | "addcommentthreaded" => {
-                Err(Fault::with(438, "Macros cannot change comments here."))
+            "clearcomments" | "clearnotes" | "addcomment" | "addcommentthreaded" | "notetext" => {
+                self.range_notes(range, name, args)
             }
             "insert" => self.insert(range, args),
             "delete" => self.delete(range, args),
@@ -103,6 +106,12 @@ impl Machine<'_> {
             "replace" => self.replace(range, args),
             "specialcells" => self.special_cells(range, args),
             "texttocolumns" => self.text_to_columns(range, args),
+            "advancedfilter" => self.advanced_filter(range, args),
+            "subtotal" => self.subtotal(range, args),
+            "removesubtotal" => self.remove_subtotal(range),
+            "consolidate" => self.consolidate(range, args),
+            "goalseek" => self.goal_seek(range, args),
+            "dataseries" => self.data_series(range, args),
             "merge" => {
                 let [across] = args.bind(["across"])?;
                 let across = self.truth(&across, false)?;
@@ -187,15 +196,25 @@ impl Machine<'_> {
                 Ok(Value::Empty)
             }
             "show" | "dirty" => Ok(Value::Empty),
+            "group" if self.group_pivot(range, Some(args))? => Ok(Value::Bool(true)),
+            "ungroup" if self.group_pivot(range, None)? => Ok(Value::Bool(true)),
             "group" | "ungroup" | "autooutline" | "clearoutline" => {
-                args.all();
-                self.excel
-                    .note("Rows and columns were not grouped, since that cannot be done here.");
-                Ok(Value::Bool(true))
+                self.outline_do(range, name, args)
             }
             "printout" | "printpreview" => self.refuse("print (Range.PrintOut)"),
             "exportasfixedformat" => self.refuse("write other files (Range.ExportAsFixedFormat)"),
             "speak" => self.refuse("speak (Range.Speak)"),
+            "justify" => Err(Fault::excel(
+                "Text cannot be spread over several cells here. Wrap it with Range.WrapText.",
+            )),
+            "copypicture" => Err(Fault::excel(
+                "Cells cannot be copied as a picture here. Copy the cells with Range.Copy.",
+            )),
+            // Arrows between cells and marks on mistakes are not drawn here.
+            "showdependents" | "showprecedents" | "showerrors" | "setphonetic" => {
+                args.all();
+                Ok(Value::Bool(true))
+            }
             _ => no_member(),
         }
     }
@@ -214,12 +233,17 @@ impl Machine<'_> {
         range.first()?;
         self.excel.active = range.sheet;
         self.excel.selections.insert(range.sheet, range.clone());
+        self.excel.shapes.chosen = None;
+        self.excel.active_chart = None;
+        if !self.excel.chosen_sheets.contains(&range.sheet) {
+            self.excel.chosen_sheets = vec![range.sheet];
+        }
         Ok(Value::Bool(true))
     }
 
     /// Where copied cells go: the whole target when they fit into it several times, or else as
     /// many cells as there are.
-    fn target_of(source: Area, target: Area) -> Res<Area> {
+    pub(super) fn target_of(source: Area, target: Area) -> Res<Area> {
         let fits = target.rows().is_multiple_of(source.rows())
             && target.cols().is_multiple_of(source.cols());
         // Whole rows and columns of cells that are not are only their start.
@@ -245,12 +269,7 @@ impl Machine<'_> {
     /// The areas that are copied. Rows that a filter hides stay out.
     fn copied(&mut self, range: &Range) -> Res<Vec<Area>> {
         let areas = range.all()?;
-        if !self
-            .excel
-            .filters
-            .get(&range.sheet)
-            .is_some_and(Filtered::is_active)
-        {
+        if !self.is_filter_on(range.sheet)? {
             return Ok(areas);
         }
         Ok(visible_rows(self.excel.book.sheet(range.sheet)?, &areas))
@@ -360,7 +379,8 @@ impl Machine<'_> {
                 let area = source.first()?;
                 self.copy_widths(source.sheet, area, target.sheet, target.first()?.left)?;
             }
-            PASTE_ALL | 7 | 13 | 14 if is_plain => self.copy_cells(&source, target, "all")?,
+            7 if is_plain => self.paste_without_borders(&source, target)?,
+            PASTE_ALL | 13 | 14 if is_plain => self.copy_cells(&source, target, "all")?,
             PASTE_FORMATS if !turns => self.copy_cells(&source, target, "formats")?,
             PASTE_FORMULAS if is_plain => self.copy_cells(&source, target, "contents")?,
             PASTE_VALUES if is_plain => {
@@ -383,13 +403,8 @@ impl Machine<'_> {
                     self.paste_values(&source, target, operation, skips, turns, keeps_formulas)?;
                 }
             }
-            -4144 => return Err(Fault::with(438, "Macros cannot change comments here.")),
-            6 => {
-                return Err(Fault::with(
-                    438,
-                    "Validation cannot be pasted here. Set it with Range.Validation.",
-                ));
-            }
+            PASTE_NOTES if !turns => self.paste_notes(&source, target)?,
+            PASTE_CHECKS if !turns => self.paste_checks(&source, target)?,
             _ => return Err(Fault::new(1004)),
         }
         // The pasted cells are selected, as after pasting by hand.
@@ -458,7 +473,7 @@ impl Machine<'_> {
     }
 
     /// Whole rows and columns end with the last cell that holds something.
-    fn used_part(&mut self, sheet: u32, area: Area) -> Res<Area> {
+    pub(super) fn used_part(&mut self, sheet: u32, area: Area) -> Res<Area> {
         if !area.is_all_rows() && !area.is_all_cols() {
             return Ok(area);
         }
@@ -511,13 +526,12 @@ impl Machine<'_> {
                 for col in area.left..=area.right {
                     let cell = self.excel.book.sheet(source.sheet)?.cell(row, col);
                     let formula = cell.and_then(|c| c.formula.as_deref());
-                    if keeps_formulas && turns && formula.is_some() {
-                        return Err(Fault::excel(
-                            "Cells with formulas can only be turned as values (xlPasteValues).",
-                        ));
-                    }
                     let formula = formula.filter(|_| keeps_formulas).map(|f| {
                         let first = target.first().map_or((0, 0), |t| (t.top, t.left));
+                        if turns {
+                            let place = (first.0 + (col - area.left), first.1 + (row - area.top));
+                            return r1c1::turned(f, (row, col), place);
+                        }
                         let (down, right) = (
                             i64::from(first.0) - i64::from(area.top),
                             i64::from(first.1) - i64::from(area.left),
@@ -542,6 +556,7 @@ impl Machine<'_> {
                 .collect();
         }
         let size = Area::new((0, 0), (rows.len() as u32 - 1, rows[0].len() as u32 - 1));
+        let origin = target.first()?;
         for place in target.all()? {
             let place = Self::target_of(size, place)?;
             self.charge_steps(place.cells().min(1 << 30) as usize)?;
@@ -552,7 +567,13 @@ impl Machine<'_> {
                     continue;
                 }
                 let new = match formula {
-                    Some(formula) if operation == -4142 => Written::Typed(format!("={formula}")),
+                    Some(formula) if operation == -4142 => {
+                        // Written for the first place, and moved along to the others.
+                        let down = row - (row - place.top) % size.rows() - origin.top;
+                        let right = col - (col - place.left) % size.cols() - origin.left;
+                        let formula = copy_shift(formula, down.into(), right.into());
+                        Written::Typed(format!("={formula}"))
+                    }
                     _ => self.combined(target.sheet, row, col, operation, value)?,
                 };
                 self.excel.book.write(target.sheet, row, col, new)?;
@@ -610,11 +631,15 @@ impl Machine<'_> {
     }
 
     pub(super) fn clear(&mut self, range: &Range, what: &str) -> Res {
+        self.remember_style(range, "Normal")?;
         for area in range.all()? {
             let name = self.excel.book.name(range.sheet, area)?;
             self.excel
                 .book
                 .apply(json!({"op": "clear", "range": name, "what": what}))?;
+            if what == "all" {
+                self.remove_notes(range.sheet, area)?;
+            }
         }
         Ok(Value::Bool(true))
     }
@@ -645,6 +670,13 @@ impl Machine<'_> {
 
     pub(super) fn clear_contents(&mut self, id: u32, area: Area) -> Res<()> {
         let sheet = self.excel.book.sheet(id)?;
+        if sheet.pivots.iter().any(|p| p.frame().touches(area)) {
+            // Whole pivot tables go with their cells.
+            let name = self.excel.book.name(id, area)?;
+            let op = json!({"op": "clear", "range": name, "what": "contents"});
+            return self.excel.book.apply(op);
+        }
+        let sheet = self.excel.book.sheet(id)?;
         let rows = sheet.rows.range(area.top..=area.bottom);
         let filled: Vec<(u32, u32)> = rows
             .flat_map(|(row, data)| {
@@ -660,7 +692,8 @@ impl Machine<'_> {
     }
 
     fn insert(&mut self, range: &Range, args: &Args) -> Res {
-        let [shift, _] = args.bind(["shift", "copyorigin"])?;
+        let [shift, origin] = args.bind(["shift", "copyorigin"])?;
+        let is_from_after = self.long(&origin, 0)? == 1;
         let id = range.sheet;
         let copied = self.excel.clipboard.clone();
         let mut areas = range.all()?;
@@ -668,6 +701,7 @@ impl Machine<'_> {
         areas.sort_by_key(|a| std::cmp::Reverse((a.top, a.left)));
         for area in areas {
             self.tick()?;
+            let mut is_columns = area.is_all_rows();
             if area.is_all_cols() || area.is_all_rows() {
                 self.excel.book.shift(id, whole_lines(area, false))?;
             } else {
@@ -682,6 +716,10 @@ impl Machine<'_> {
                     _ => return Err(Fault::new(1004)),
                 };
                 self.push_away(id, area, is_down)?;
+                is_columns = !is_down;
+            }
+            if is_from_after && copied.is_none() {
+                self.look_like_next(id, area, is_columns)?;
             }
             if let Some((source, is_cut)) = &copied {
                 let place =
@@ -702,6 +740,33 @@ impl Machine<'_> {
             }
         }
         Ok(Value::Bool(true))
+    }
+
+    /// Gives new cells the looks of those after them instead of those before.
+    fn look_like_next(&mut self, id: u32, area: Area, is_columns: bool) -> Res<()> {
+        let used = self.used_part(id, area)?;
+        let next = if is_columns {
+            Area::new((used.top, area.right + 1), (used.bottom, area.right + 1))
+        } else {
+            Area::new((area.bottom + 1, used.left), (area.bottom + 1, used.right))
+        };
+        if next.bottom >= MAX_ROWS || next.right >= MAX_COLS {
+            return Ok(());
+        }
+        let own = if is_columns {
+            Area {
+                left: area.left,
+                right: area.right,
+                ..used
+            }
+        } else {
+            Area {
+                top: area.top,
+                bottom: area.bottom,
+                ..used
+            }
+        };
+        self.excel.book.copy((id, next), (id, own), "formats")
     }
 
     /// Makes room for new cells by moving those after them.
@@ -1017,122 +1082,6 @@ impl Machine<'_> {
         }
         Ok(Value::Bool(true))
     }
-
-    fn text_to_columns(&mut self, range: &Range, args: &Args) -> Res {
-        let names = [
-            "destination",
-            "datatype",
-            "textqualifier",
-            "consecutivedelimiter",
-            "tab",
-            "semicolon",
-            "comma",
-            "space",
-            "other",
-            "otherchar",
-            "fieldinfo",
-            "decimalseparator",
-            "thousandsseparator",
-            "trailingminusnumbers",
-        ];
-        let values = args.bind(names)?;
-        let [
-            target,
-            kind,
-            qualifier,
-            joins,
-            tab,
-            semicolon,
-            comma,
-            space,
-            other,
-            other_char,
-            fields,
-            ..,
-        ] = &values;
-        if self.long(kind, 1)? != 1 {
-            return Err(Fault::excel(
-                "Text can only be split at signs here, not at fixed widths.",
-            ));
-        }
-        let mut signs = Vec::new();
-        for (value, sign) in [(tab, '\t'), (semicolon, ';'), (comma, ','), (space, ' ')] {
-            if self.truth(value, false)? {
-                signs.push(sign);
-            }
-        }
-        if self.truth(other, false)? {
-            signs.extend(self.text(other_char)?.chars().next());
-        }
-        let quote = match self.long(qualifier, 1)? {
-            1 => Some('"'),
-            2 => Some('\''),
-            _ => None,
-        };
-        let joins = self.truth(joins, false)?;
-        // How each column is read: 2 is text and 9 leaves it out.
-        let mut kinds = std::collections::HashMap::new();
-        if let Value::Array(list) = fields {
-            for (i, item) in list.values().iter().enumerate() {
-                if let Value::Array(pair) = item
-                    && let [column, kind] = pair.values()
-                {
-                    kinds.insert(to_long(column)?, to_long(kind)?);
-                } else {
-                    kinds.insert(i as i32 + 1, to_long(item)?);
-                }
-            }
-        }
-        let area = self.used_part(range.sheet, range.first()?)?;
-        if area.cols() != 1 {
-            return Err(Fault::excel("Only one column can be split at a time."));
-        }
-        let target = if target.is_missing() {
-            range.clone()
-        } else {
-            self.range_argument(target)?
-        };
-        let first = target.first()?;
-        for row in area.top..=area.bottom {
-            self.tick()?;
-            let value = self.cell_value(range.sheet, row, area.left, false)?;
-            let text = self.text(&value)?;
-            let mut col = first.left;
-            for (i, part) in split(&text, &signs, quote, joins).into_iter().enumerate() {
-                let kind = kinds.get(&(i as i32 + 1)).copied().unwrap_or(1);
-                if kind == 9 {
-                    continue;
-                }
-                if col >= MAX_COLS {
-                    break;
-                }
-                let new = if kind == 2 {
-                    Written::Text(part)
-                } else {
-                    Written::Typed(part)
-                };
-                self.excel
-                    .book
-                    .write(target.sheet, first.top + (row - area.top), col, new)?;
-                col += 1;
-            }
-        }
-        Ok(Value::Bool(true))
-    }
-
-    pub(super) fn comment_get(&mut self, range: &Range, name: &str) -> Res {
-        let area = range.first()?;
-        let comments = &self.excel.book.sheet(range.sheet)?.comments;
-        let found = comments
-            .iter()
-            .find(|c| (c.row, c.col) == (area.top, area.left));
-        let comment = found.ok_or_else(|| Fault::new(91))?;
-        match name {
-            "" | "text" => Ok(comment.text.as_str().into()),
-            "parent" => object(Thing::Range(range.clone())),
-            _ => no_member(),
-        }
-    }
 }
 
 /// The rows of areas that are not hidden.
@@ -1179,28 +1128,6 @@ fn whole_lines(area: Area, delete: bool) -> Shift {
         count: if columns { area.cols() } else { area.rows() },
         delete,
     }
-}
-
-fn split(text: &str, signs: &[char], quote: Option<char>, joins: bool) -> Vec<String> {
-    let mut parts = vec![String::new()];
-    let mut is_quoted = false;
-    let mut after_sign = false;
-    for c in text.chars() {
-        let part_is_empty = parts.last().is_none_or(String::is_empty);
-        if Some(c) == quote && (is_quoted || part_is_empty) {
-            is_quoted = !is_quoted;
-        } else if signs.contains(&c) && !is_quoted {
-            if !(joins && after_sign) {
-                parts.push(String::new());
-            }
-            after_sign = true;
-            continue;
-        } else if let Some(part) = parts.last_mut() {
-            part.push(c);
-        }
-        after_sign = false;
-    }
-    parts
 }
 
 /// How a fill goes on.

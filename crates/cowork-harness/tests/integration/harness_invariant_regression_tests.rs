@@ -648,6 +648,7 @@ async fn har_24_interaction_manager_linearizes_concurrent_replies_and_cleans_up_
     // Witness B: dropping an in-flight prompt future removes it from `pending` and emits resolved.
     {
         let mut fut = Box::pin(im.approve_command(ApprovalDecisionRequest {
+            title: None,
             command: "rm -rf x".into(),
             reason: "requires_manual_review".into(),
             category: None,

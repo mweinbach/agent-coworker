@@ -7,8 +7,9 @@ use super::super::eval::Args;
 use super::super::fault::{Fault, Res};
 use super::super::machine::Machine;
 use super::super::value::Value;
+use super::features::Feature;
 use super::{Range, Thing, color_number, color_text, no_member, object};
-use crate::sheets::model::{CellFill, Edge, HAlign, LineStyle, VAlign};
+use crate::sheets::model::{CellFill, Edge, Font, HAlign, LineStyle, Style, VAlign};
 use crate::sheets::styles::{hex, tint, to_hex};
 
 const NONE: i32 = -4142;
@@ -25,6 +26,50 @@ const PALETTE: [u32; 56] = [
     0x333399, 0x333333,
 ];
 
+/// A member of Font, or none when there is no such member.
+pub(super) fn font_value(font: &Font, name: &str) -> Option<Value> {
+    Some(match name {
+        "bold" => font.bold.into(),
+        "italic" => font.italic.into(),
+        "strikethrough" => font.strike.into(),
+        "underline" => Value::Long(if font.underline { 2 } else { NONE }),
+        "" | "name" => (&*font.name).into(),
+        "size" => f64::from(font.size).into(),
+        "color" => color_number(font.color.unwrap_or_default()),
+        "colorindex" => index_of(font.color, AUTOMATIC),
+        "fontstyle" => match (font.bold, font.italic) {
+            (true, true) => "Bold Italic",
+            (true, false) => "Bold",
+            (false, true) => "Italic",
+            _ => "Regular",
+        }
+        .into(),
+        "superscript" => (font.script > 0).into(),
+        "subscript" => (font.script < 0).into(),
+        "tintandshade" => Value::Double(0.0),
+        _ => return None,
+    })
+}
+
+/// A member of Interior, or none when there is no such member.
+pub(super) fn fill_value(fill: Option<&CellFill>, name: &str) -> Option<Value> {
+    let color = fill.and_then(CellFill::color);
+    Some(match name {
+        "color" => color_number(color.unwrap_or([255; 3])),
+        "colorindex" => index_of(color, NONE),
+        "pattern" => Value::Long(match fill {
+            Some(CellFill::Gradient(..)) => 4000,
+            Some(CellFill::Solid(_)) => 1,
+            None => NONE,
+        }),
+        "tintandshade" | "patterntintandshade" => Value::Double(0.0),
+        // Patterns are read as one color.
+        "patterncolor" => color_number([0; 3]),
+        "patterncolorindex" => Value::Long(AUTOMATIC),
+        _ => return None,
+    })
+}
+
 /// The color with a number, as the "format" operation takes it.
 pub(super) fn indexed(index: i32) -> Res<String> {
     if matches!(index, NONE | AUTOMATIC | 0) {
@@ -36,7 +81,7 @@ pub(super) fn indexed(index: i32) -> Res<String> {
         .ok_or_else(|| Fault::new(9))
 }
 
-fn index_of(color: Option<[u8; 3]>, none: i32) -> Value {
+pub(super) fn index_of(color: Option<[u8; 3]>, none: i32) -> Value {
     let Some(color) = color else {
         return Value::Long(none);
     };
@@ -48,11 +93,8 @@ fn index_of(color: Option<[u8; 3]>, none: i32) -> Value {
     Value::Long(nearest.map_or(none, |i| i as i32 + 1))
 }
 
-/// The places of the colors of the theme by their number in macros.
-const THEME: [usize; 12] = [1, 0, 3, 2, 4, 5, 6, 7, 8, 9, 10, 11];
-
 /// How a line looks by its style and its weight in Excel.
-fn line_name(style: i32, weight: i32) -> Res<&'static str> {
+pub(super) fn line_name(style: i32, weight: i32) -> Res<&'static str> {
     Ok(match (style, weight) {
         (-4119, _) => "double",
         (-4118, _) => "dotted",
@@ -91,34 +133,29 @@ fn line_numbers(style: LineStyle) -> (i32, i32) {
 
 impl Machine<'_> {
     pub(super) fn font_get(&mut self, range: &Range, name: &str) -> Res {
-        match name {
-            "bold" => self.common(range, |s, _| s.font.bold.into()),
-            "italic" => self.common(range, |s, _| s.font.italic.into()),
-            "strikethrough" => self.common(range, |s, _| s.font.strike.into()),
-            "underline" => self.common(range, |s, _| {
-                Value::Long(if s.font.underline { 2 } else { NONE })
-            }),
-            "" | "name" => self.common(range, |s, _| (&*s.font.name).into()),
-            "size" => self.common(range, |s, _| f64::from(s.font.size).into()),
-            "color" => self.common(range, |s, _| color_number(s.font.color.unwrap_or_default())),
-            "colorindex" => self.common(range, |s, _| index_of(s.font.color, AUTOMATIC)),
-            "fontstyle" => self.common(range, |s, _| {
-                match (s.font.bold, s.font.italic) {
-                    (true, true) => "Bold Italic",
-                    (true, false) => "Bold",
-                    (false, true) => "Italic",
-                    _ => "Regular",
-                }
-                .into()
-            }),
-            "superscript" => self.common(range, |s, _| (s.font.script > 0).into()),
-            "subscript" => self.common(range, |s, _| (s.font.script < 0).into()),
-            "tintandshade" => Ok(Value::Double(0.0)),
-            _ => no_member(),
+        if name == "themecolor" {
+            let color = self.font_get(range, "color")?;
+            return self.theme_index(&color);
         }
+        if font_value(&Font::default(), name).is_none() {
+            return no_member();
+        }
+        self.common(range, |s, _| {
+            font_value(&s.font, name).unwrap_or(Value::Null)
+        })
     }
 
     pub(super) fn font_put(&mut self, range: &Range, name: &str, value: Value) -> Res<()> {
+        if name == "tintandshade" {
+            // It makes the color that was set before lighter or darker.
+            let amount = self.number(&value)?;
+            let color = self.font_get(range, "color")?;
+            if amount == 0.0 || matches!(color, Value::Null) {
+                return Ok(());
+            }
+            let color = hex(&color_text(&color)?).unwrap_or_default();
+            return self.look(range, "color", to_hex(tint(color, amount)).into());
+        }
         for (key, value) in self.font_look(name, value)? {
             self.look(range, &key, value)?;
         }
@@ -165,49 +202,60 @@ impl Machine<'_> {
                 put("italic", style.contains("italic").into());
             }
             // These come with recorded macros and are nearly always the usual ones.
-            "tintandshade" | "themefont" | "superscript" | "subscript" | "outlinefont"
-            | "shadow" => {
-                if !matches!(&value, Value::Bool(false)) && name.ends_with("script") {
-                    return Err(Fault::excel(
-                        "Small raised or lowered letters cannot be set here.",
-                    ));
-                }
+            "tintandshade" | "themefont" | "outlinefont" | "shadow" => {}
+            "superscript" | "subscript" => {
+                let script = match self.truth(&value, false)? {
+                    true if name == "superscript" => "super",
+                    true => "sub",
+                    false => "none",
+                };
+                put("script", script.into());
             }
             _ => return no_member(),
         }
         Ok(look)
     }
 
-    fn theme_color(&mut self, value: &Value) -> Res<String> {
+    pub(super) fn theme_color(&mut self, value: &Value) -> Res<String> {
+        // The numbers of macros start at 1, and otherwise they are those of the file. What macros
+        // call the first dark color is the usual color of the paper.
         let index = usize::try_from(to_long(value)? - 1).ok();
-        let place = index
-            .and_then(|i| THEME.get(i))
-            .ok_or_else(|| Fault::new(9))?;
-        Ok(to_hex(self.excel.book.model.theme.colors[*place]))
+        let colors = &self.excel.book.model.theme.colors;
+        let color = index.and_then(|i| colors.get(i));
+        Ok(to_hex(*color.ok_or_else(|| Fault::new(9))?))
+    }
+
+    /// The number of a color in the theme, or Null for other colors.
+    fn theme_index(&self, color: &Value) -> Res {
+        if matches!(color, Value::Null) {
+            return Ok(Value::Null);
+        }
+        let color = hex(&color_text(color)?);
+        let colors = &self.excel.book.model.theme.colors;
+        let at = colors.iter().position(|c| Some(*c) == color);
+        Ok(at.map_or(Value::Null, |i| (i + 1).into()))
     }
 
     pub(super) fn interior_get(&mut self, range: &Range, name: &str) -> Res {
-        match name {
-            "color" => self.common(range, |s, _| {
-                color_number(
-                    s.fill
-                        .as_ref()
-                        .and_then(CellFill::color)
-                        .unwrap_or([255; 3]),
-                )
-            }),
-            "colorindex" => self.common(range, |s, _| {
-                index_of(s.fill.as_ref().and_then(CellFill::color), NONE)
-            }),
-            "pattern" => self.common(range, |s, _| {
-                Value::Long(if s.fill.is_some() { 1 } else { NONE })
-            }),
-            "tintandshade" => Ok(Value::Double(0.0)),
-            _ => no_member(),
+        if name == "themecolor" {
+            let color = self.interior_get(range, "color")?;
+            return self.theme_index(&color);
         }
+        if name == "gradient" && self.has_gradient(range)? {
+            return object(Thing::Feature(Feature::Gradient(range.clone())));
+        }
+        if fill_value(None, name).is_none() {
+            return no_member();
+        }
+        let read = |s: &Style| fill_value(s.fill.as_ref(), name);
+        self.common(range, |s, _| read(s).unwrap_or(Value::Null))
     }
 
     pub(super) fn interior_put(&mut self, range: &Range, name: &str, value: Value) -> Res<()> {
+        let value = self.plain(value)?;
+        if self.pattern_put(range, name, &value)? {
+            return Ok(());
+        }
         if name == "tintandshade" {
             // It makes the color that was set before lighter or darker.
             let amount = self.number(&value)?;
@@ -235,11 +283,7 @@ impl Machine<'_> {
             "pattern" => match to_long(&value)? {
                 NONE => Some("none".into()),
                 1 => None,
-                _ => {
-                    return Err(Fault::excel(
-                        "Patterns cannot be set here, only plain colors.",
-                    ));
-                }
+                _ => return Err(Fault::excel("Only plain colors can be set here.")),
             },
             "tintandshade" | "patterntintandshade" | "patterncolorindex" | "patterncolor" => None,
             _ => return no_member(),
@@ -329,7 +373,19 @@ impl Machine<'_> {
                     to_long(&color_number(hex(&color).unwrap_or_default()))?,
                 )
             }
-            "tintandshade" => return Ok(()),
+            "tintandshade" => {
+                let amount = self.number(&value)?;
+                let now = hex(&color_text(&Value::Long(old_color))?).unwrap_or_default();
+                let color = color_number(tint(now, amount));
+                if amount == 0.0
+                    || self
+                        .borders_get(range, side, "linestyle", &Args::default())?
+                        .is_same(&Value::Long(NONE))
+                {
+                    return Ok(());
+                }
+                (old_style, old_weight, to_long(&color)?)
+            }
             _ => return no_member(),
         };
         let line = if matches!(style, NONE | 0) {
@@ -368,57 +424,6 @@ impl Machine<'_> {
             .map(|k| ((*k).to_owned(), json!(line)))
             .collect();
         self.look(range, "borders", Json::Object(sides))
-    }
-
-    /// The cell styles of Excel, written as plain formatting.
-    pub(super) fn cell_style_put(&mut self, range: &Range, value: Value) -> Res<()> {
-        const MONEY: &str = r#"_($* #,##0.00_);_($* \(#,##0.00\);_($* "-"??_);_(@_)"#;
-        const WHOLE_MONEY: &str = r#"_($* #,##0_);_($* \(#,##0\);_($* "-"_);_(@_)"#;
-        let name = self.text(&value)?.to_string();
-        let look = match name.to_lowercase().as_str() {
-            "normal" => return self.clear(range, "formats").map(|_| ()),
-            "percent" => json!({"number_format": "0%"}),
-            "currency" => json!({"number_format": MONEY}),
-            "currency [0]" => json!({"number_format": WHOLE_MONEY}),
-            "comma" => json!({"number_format": MONEY.replace("$* ", "* ")}),
-            "comma [0]" => json!({"number_format": WHOLE_MONEY.replace("$* ", "* ")}),
-            "good" => json!({"fill": "#C6EFCE", "color": "#006100"}),
-            "bad" => json!({"fill": "#FFC7CE", "color": "#9C0006"}),
-            "neutral" => json!({"fill": "#FFEB9C", "color": "#9C5700"}),
-            "input" => json!({"fill": "#FFCC99", "color": "#3F3F76"}),
-            "output" => json!({"fill": "#F2F2F2", "color": "#3F3F3F", "bold": true}),
-            "calculation" => json!({"fill": "#F2F2F2", "color": "#FA7D00", "bold": true}),
-            "note" => json!({"fill": "#FFFFCC"}),
-            "warning text" => json!({"color": "#FF0000"}),
-            "explanatory text" => json!({"color": "#7F7F7F", "italic": true}),
-            "title" => json!({"size": 18, "color": "#44546A"}),
-            "heading 1" => {
-                json!({"size": 15, "bold": true, "color": "#44546A", "borders": {"bottom": "thick #4472C4"}})
-            }
-            "heading 2" => {
-                json!({"size": 13, "bold": true, "color": "#44546A", "borders": {"bottom": "thick #A2B8E1"}})
-            }
-            "heading 3" => {
-                json!({"bold": true, "color": "#44546A", "borders": {"bottom": "medium #8EA9DB"}})
-            }
-            "heading 4" => json!({"bold": true, "color": "#44546A"}),
-            "total" => {
-                json!({"bold": true, "borders": {"top": "thin #4472C4", "bottom": "double #4472C4"}})
-            }
-            _ => {
-                return Err(Fault::excel(format!(
-                    "The cell style \"{name}\" is not known here."
-                )));
-            }
-        };
-        let Json::Object(look) = look else {
-            return Ok(());
-        };
-        for area in range.all()? {
-            self.charge_steps(area.cells().min(200_000) as usize / 8)?;
-            self.excel.book.look(range.sheet, area, look.clone())?;
-        }
-        Ok(())
     }
 
     pub(super) fn alignment_get(&mut self, range: &Range, name: &str) -> Res {

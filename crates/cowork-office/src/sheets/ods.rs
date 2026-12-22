@@ -640,6 +640,7 @@ impl OdsReader {
                     sheet: None,
                     formula,
                     hidden: false,
+                    comment: String::new(),
                 });
             }
         }
@@ -686,6 +687,8 @@ impl OdsReader {
             // Seven pixels a character, as Excel counts.
             width: width.map(|w| (w / 0.75 / 7.0 * 256.0).round() / 256.0),
             hidden,
+            level: 0,
+            collapsed: false,
             style: None,
         });
     }

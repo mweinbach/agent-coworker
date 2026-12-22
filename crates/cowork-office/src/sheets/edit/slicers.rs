@@ -778,7 +778,7 @@ impl Editor<'_> {
             size,
         )?;
         if columns.is_some() || style.is_some() {
-            self.change_view(&name, |e| look(e, *columns, None, style.as_deref()))?;
+            self.change_slicer_view(&name, |e| look(e, *columns, None, style.as_deref()))?;
         }
         if let Some(name) = filtered {
             // The pivot table lists the items of the field from now on, and gives them to the slicer.
@@ -951,7 +951,12 @@ impl Editor<'_> {
         };
         let part = self.drawing_part(sheet)?;
         let mut doc = self.document(&part)?;
-        let mut anchor = new_anchor(write::drawing(kind, name), (0, 0), (width, height));
+        let mut anchor = new_anchor(
+            write::drawing(kind, name),
+            (0, 0),
+            (0.0, 0.0),
+            (width, height),
+        );
         drawings::number(&mut anchor, &doc.root, name, name);
         let place = Place {
             x,
@@ -966,7 +971,7 @@ impl Editor<'_> {
     }
 
     /// Changes the settings of a box, wherever it is.
-    fn change_view(
+    fn change_slicer_view(
         &mut self,
         name: &str,
         change: impl FnOnce(&mut Element) -> Result<(), String>,
@@ -1024,7 +1029,7 @@ impl Editor<'_> {
             ),
             None => None,
         };
-        self.change_view(&slicer.name, |e| {
+        self.change_slicer_view(&slicer.name, |e| {
             if let Some(caption) = caption {
                 e.set_attr("caption", &escape_text(caption));
             }

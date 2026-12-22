@@ -41,6 +41,9 @@ pub struct Series {
     /// Colors of single points, by position.
     pub point_colors: Vec<(usize, Rgb)>,
     pub markers: bool,
+    pub smooth: bool,
+    /// How thick its line is, in points.
+    pub width: Option<f32>,
     pub labels: bool,
     /// Whether the labels show the part of the whole instead of the value.
     pub percent_labels: bool,
@@ -69,10 +72,22 @@ pub struct Axis {
     pub title: String,
     pub min: Option<f64>,
     pub max: Option<f64>,
+    /// The distance between marks.
+    pub step: Option<f64>,
+    /// The base of a scale with even factors instead of even steps.
+    pub log: Option<f64>,
     pub format: String,
     pub hidden: bool,
+    /// Whether it stands there without its labels.
+    pub bare: bool,
     pub gridlines: bool,
     pub reversed: bool,
+}
+
+impl Axis {
+    pub fn has_labels(&self) -> bool {
+        !self.hidden && !self.bare
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -217,6 +232,9 @@ fn read_series(e: &Element, palette: &Palette, by_line: bool) -> Series {
         .child("marker")
         .and_then(|m| m.child_val("symbol"))
         .is_none_or(|s| s != "none");
+    series.smooth = e.child("smooth").is_some_and(|s| s.flag("val", true));
+    let width = e.path(&["spPr", "ln"]).and_then(|l| l.number("w"));
+    series.width = width.map(|w| (w / 12_700.0).clamp(0.25, 100.0) as f32);
     let shows = |name: &str| {
         e.child("dLbls")
             .and_then(|l| l.child(name))
@@ -237,6 +255,10 @@ fn read_axis(e: &Element, axis: &mut Axis) {
     };
     axis.min = limit("min");
     axis.max = limit("max");
+    axis.log = limit("logBase").filter(|b| (2.0..=1000.0).contains(b));
+    let step = e.child("majorUnit").and_then(|u| u.number("val"));
+    axis.step = step.filter(|s| s.is_finite() && *s > 0.0);
+    axis.bare = e.child_val("tickLblPos").as_deref() == Some("none");
     axis.reversed = scale.and_then(|s| s.child_val("orientation")).as_deref() == Some("maxMin");
     let format = e.child("numFmt");
     axis.format = format
@@ -303,6 +325,9 @@ pub fn read_chart(root: &Element, part: &str, palette: &Palette) -> Chart {
                 continue;
             }
         };
+        if e.all("ser").any(|s| s.child("trendline").is_some()) {
+            chart.missing.push("trendlines".into());
+        }
         let by_line = matches!(kind, PlotKind::Line(_) | PlotKind::Scatter(_));
         let mut series: Vec<Series> = e
             .all("ser")

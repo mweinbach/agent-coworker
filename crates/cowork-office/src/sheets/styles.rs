@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use super::model::{
-    Alignment, Borders, CellFill, Edge, Font, HAlign, LineStyle, Rgb, Style, StyleChange, Theme,
-    VAlign,
+    Alignment, Borders, CellFill, Edge, Font, HAlign, LineStyle, NamedStyle, Rgb, Style,
+    StyleChange, StyleParts, Theme, VAlign,
 };
 use super::numfmt::{builtin_format, builtin_id};
 use super::xml::{Document, Element};
@@ -13,6 +13,8 @@ const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 /// Excel refuses files with more cell formats than this.
 const MAX_FORMATS: usize = 65_000;
 const FIRST_OWN_FORMAT: u32 = 164;
+/// Cell styles with a name that are read.
+const MAX_NAMED: usize = 4_000;
 
 const ORDER: &[&str] = &[
     "numFmts",
@@ -250,10 +252,82 @@ pub struct StylePatch {
     pub shrink: Option<bool>,
     pub indent: Option<u8>,
     pub rotation: Option<i16>,
+    /// Above zero for letters above the line, below for those under it.
+    pub script: Option<i8>,
+    pub locked: Option<bool>,
+    pub hides_formula: Option<bool>,
+    /// Lines or dots over the fill, and their color.
+    pub pattern: Option<(String, Rgb)>,
+    /// Degrees, and colors at the same distance from each other.
+    pub gradient: Option<(f64, Vec<Rgb>)>,
     pub left: Change<Edge>,
     pub right: Change<Edge>,
     pub top: Change<Edge>,
     pub bottom: Change<Edge>,
+}
+
+/// Lines and dots that can lie over a fill, by their names in the file.
+pub const PATTERNS: [&str; 17] = [
+    "gray0625",
+    "gray125",
+    "lightGray",
+    "mediumGray",
+    "darkGray",
+    "lightHorizontal",
+    "lightVertical",
+    "lightDown",
+    "lightUp",
+    "lightGrid",
+    "lightTrellis",
+    "darkHorizontal",
+    "darkVertical",
+    "darkDown",
+    "darkUp",
+    "darkGrid",
+    "darkTrellis",
+];
+
+/// How much of a cell the lines or dots of a pattern cover.
+fn share_of(pattern: &str) -> f64 {
+    match pattern {
+        "darkGray" => 0.75,
+        "mediumGray" => 0.5,
+        "gray125" => 0.125,
+        "gray0625" => 0.0625,
+        other if other.starts_with("dark") => 0.5,
+        _ => 0.25,
+    }
+}
+
+/// Patterns are drawn as the even mix of their two colors.
+fn mixed(share: f64, front: Option<Rgb>, back: Option<Rgb>) -> Rgb {
+    let (front, back) = (front.unwrap_or([0; 3]), back.unwrap_or([255; 3]));
+    std::array::from_fn(|i| {
+        (f64::from(front[i]) * share + f64::from(back[i]) * (1.0 - share)).round() as u8
+    })
+}
+
+impl StylePatch {
+    /// The fill of a cell that had another one.
+    pub fn filled(&self, old: Option<&CellFill>) -> Option<CellFill> {
+        if let Some((angle, colors)) = &self.gradient {
+            let last = colors.len().saturating_sub(1).max(1) as f32;
+            let stops = colors.iter().enumerate();
+            let stops = stops.map(|(i, color)| (i as f32 / last, *color)).collect();
+            return Some(CellFill::Gradient(*angle as f32, stops));
+        }
+        let plain = match self.fill {
+            Change::Keep => old.cloned(),
+            Change::Clear => None,
+            Change::Set(color) => Some(CellFill::Solid(color)),
+        };
+        let Some((pattern, front)) = &self.pattern else {
+            return plain;
+        };
+        let back = plain.as_ref().and_then(CellFill::color);
+        let color = mixed(share_of(pattern), Some(*front), back);
+        Some(CellFill::Solid(color))
+    }
 }
 
 /// The styles part. New formats are added at the end, so the ones in use keep their number.
@@ -374,20 +448,9 @@ impl StyleSheet {
             None | Some("none") => return None,
             Some("solid") if for_change => return back.or(front).map(CellFill::Solid),
             Some("solid") => return front.map(CellFill::Solid),
-            Some("darkGray") => 0.75,
-            Some("mediumGray") => 0.5,
-            Some("lightGray") => 0.25,
-            Some("gray125") => 0.125,
-            Some("gray0625") => 0.0625,
-            Some(other) if other.starts_with("dark") => 0.5,
-            Some(_) => 0.25,
+            Some(other) => share_of(other),
         };
-        // Patterns are drawn as the even mix of their two colors.
-        let (front, back) = (front.unwrap_or([0; 3]), back.unwrap_or([255; 3]));
-        let mix = |i: usize| {
-            (f64::from(front[i]) * share + f64::from(back[i]) * (1.0 - share)).round() as u8
-        };
-        Some(CellFill::Solid([mix(0), mix(1), mix(2)]))
+        Some(CellFill::Solid(mixed(share, front, back)))
     }
 
     fn read_borders(&self, e: &Element) -> Borders {
@@ -443,6 +506,45 @@ impl StyleSheet {
 
     /// The styles cells refer to by number.
     pub fn cell_styles(&self) -> Vec<Style> {
+        let mut styles = self.read_formats("cellXfs");
+        if styles.is_empty() {
+            styles.push(Style::default());
+        }
+        styles
+    }
+
+    /// The cell styles that people choose by their name.
+    pub fn named_styles(&self) -> Vec<NamedStyle> {
+        let root = &self.doc.root;
+        let Some(names) = root.child("cellStyles") else {
+            return Vec::new();
+        };
+        let styles = self.read_formats("cellStyleXfs");
+        let formats: Vec<&Element> = root
+            .child("cellStyleXfs")
+            .map(|e| e.all("xf").collect())
+            .unwrap_or_default();
+        let read = |e: &Element| {
+            let at = e.index("xfId")?;
+            let has = |name: &str| formats.get(at).is_some_and(|xf| xf.flag(name, true));
+            Some(NamedStyle {
+                name: e.attr("name")?,
+                style: styles.get(at)?.clone(),
+                has: StyleParts {
+                    number: has("applyNumberFormat"),
+                    font: has("applyFont"),
+                    fill: has("applyFill"),
+                    border: has("applyBorder"),
+                    alignment: has("applyAlignment"),
+                },
+            })
+        };
+        let names = names.all("cellStyle").take(MAX_NAMED);
+        names.filter_map(read).collect()
+    }
+
+    /// The formats of a list of the file, with everything that they refer to.
+    fn read_formats(&self, name: &str) -> Vec<Style> {
         let root = &self.doc.root;
         let list = |name: &str, item: &'static str| -> Vec<&Element> {
             root.child(name)
@@ -462,7 +564,15 @@ impl StyleSheet {
             .map(|e| self.read_borders(e))
             .collect();
         let mut formats = std::collections::HashMap::new();
-        let mut styles: Vec<Style> = list("cellXfs", "xf")
+        let mut names = std::collections::HashMap::new();
+        for e in list("cellStyles", "cellStyle").into_iter().take(MAX_NAMED) {
+            if let (Some(at), Some(name)) = (e.index("xfId"), e.attr("name"))
+                && name != "Normal"
+            {
+                names.entry(at).or_insert_with(|| Arc::<str>::from(name));
+            }
+        }
+        list(name, "xf")
             .into_iter()
             .take(MAX_FORMATS)
             .map(|xf| {
@@ -480,13 +590,13 @@ impl StyleSheet {
                         .entry(id)
                         .or_insert_with(|| self.number_format(id))
                         .clone(),
+                    unlocked: !(xf.child("protection")).is_none_or(|p| p.flag("locked", true)),
+                    hides_formula: (xf.child("protection"))
+                        .is_some_and(|p| p.flag("hidden", false)),
+                    cell_style: xf.index("xfId").and_then(|at| names.get(&at).cloned()),
                 }
             })
-            .collect();
-        if styles.is_empty() {
-            styles.push(Style::default());
-        }
-        styles
+            .collect()
     }
 
     fn read_change(&self, e: &Element) -> StyleChange {
@@ -576,6 +686,30 @@ impl StyleSheet {
         id
     }
 
+    /// The look of a stretch of text, which starts as its own or as that of its cell.
+    pub fn run_font(&self, style: u32, own: Option<Element>, patch: &StylePatch) -> Element {
+        let list = |name: &str, index: usize| {
+            let list = self.doc.root.child(name)?;
+            list.elements().nth(index).cloned()
+        };
+        let cell = || {
+            let xf = list("cellXfs", style as usize)?;
+            list("fonts", xf.index("fontId").unwrap_or(0))
+        };
+        let mut font = own.or_else(cell).unwrap_or_default();
+        // Runs have another word for the name of the font.
+        let rename = |font: &mut Element, from: &str, to: &str| {
+            for e in font.elements_mut().filter(|e| e.local() == from) {
+                e.name = to.to_owned();
+            }
+        };
+        rename(&mut font, "rFont", "name");
+        self.edit_font(&mut font, patch);
+        rename(&mut font, "name", "rFont");
+        font.name = "rPr".to_owned();
+        font
+    }
+
     fn edit_font(&self, font: &mut Element, patch: &StylePatch) {
         let mut toggle = |name: &str, value: Option<bool>| match value {
             Some(true) => {
@@ -598,6 +732,19 @@ impl StyleSheet {
             // These describe the old font.
             for other in ["scheme", "family", "charset"] {
                 font.remove_all(other);
+            }
+        }
+        match patch.script {
+            None => {}
+            Some(0) => font.remove_all("vertAlign"),
+            Some(script) => {
+                let name = if script > 0 {
+                    "superscript"
+                } else {
+                    "subscript"
+                };
+                font.ensure_ordered("vertAlign", FONT_ORDER)
+                    .set_attr("val", name);
             }
         }
         match patch.color {
@@ -654,6 +801,52 @@ impl StyleSheet {
         )
     }
 
+    /// The element of a gradient or a pattern, when the changes ask for one.
+    fn special_fill(&self, patch: &StylePatch, old: Option<CellFill>) -> Option<Element> {
+        let rgb = |color: Rgb| format!("FF{}", &to_hex(color)[1..]);
+        if patch.gradient.is_some() {
+            let Some(CellFill::Gradient(angle, stops)) = patch.filled(None) else {
+                return None;
+            };
+            let mut gradient = self.element("gradientFill").with("degree", angle);
+            for (place, color) in stops {
+                let color = self.element("color").with("rgb", rgb(color));
+                gradient.push(
+                    self.element("stop")
+                        .with("position", place)
+                        .with_child(color),
+                );
+            }
+            return Some(self.element("fill").with_child(gradient));
+        }
+        let (kind, front) = patch.pattern.as_ref()?;
+        let back = match patch.fill {
+            Change::Keep => old.as_ref().and_then(CellFill::color),
+            Change::Clear => None,
+            Change::Set(color) => Some(color),
+        };
+        let mut pattern = self
+            .element("patternFill")
+            .with("patternType", kind)
+            .with_child(self.element("fgColor").with("rgb", rgb(*front)));
+        if let Some(back) = back {
+            pattern.push(self.element("bgColor").with("rgb", rgb(back)));
+        }
+        Some(self.element("fill").with_child(pattern))
+    }
+
+    /// The first two fills are fixed: none and a gray pattern.
+    fn add_fill(&mut self, fill: Element) -> usize {
+        if self.doc.root.child("fills").is_none() {
+            for kind in ["none", "gray125"] {
+                let pattern = self.element("patternFill").with("patternType", kind);
+                let fill = self.element("fill").with_child(pattern);
+                self.add("fills", fill);
+            }
+        }
+        self.add("fills", fill)
+    }
+
     /// The number of the style that is `base` with the changes.
     pub fn patched(&mut self, base: u32, patch: &StylePatch) -> Result<u32, String> {
         let nth = |sheet: &Self, list: &str, index: usize| {
@@ -678,6 +871,7 @@ impl StyleSheet {
             || patch.strike.is_some()
             || patch.font.is_some()
             || patch.size.is_some()
+            || patch.script.is_some()
             || patch.color != Change::Keep;
         if edits_font {
             let old = xf.index("fontId").unwrap_or(0);
@@ -687,25 +881,17 @@ impl StyleSheet {
             xf.set_attr("fontId", &id.to_string());
             xf.set_attr("applyFont", "1");
         }
-        match patch.fill {
-            Change::Keep => {}
-            Change::Clear => {
-                xf.set_attr("fillId", "0");
-                xf.set_attr("applyFill", "1");
-            }
-            Change::Set(color) => {
-                // The first two fills are fixed: none and a gray pattern.
-                if self.doc.root.child("fills").is_none() {
-                    for kind in ["none", "gray125"] {
-                        let pattern = self.element("patternFill").with("patternType", kind);
-                        let fill = self.element("fill").with_child(pattern);
-                        self.add("fills", fill);
-                    }
-                }
-                let id = self.add("fills", self.solid_fill(color));
-                xf.set_attr("fillId", &id.to_string());
-                xf.set_attr("applyFill", "1");
-            }
+        let old_fill = nth(self, "fills", xf.index("fillId").unwrap_or(0));
+        let old_fill = old_fill.and_then(|e| self.read_fill(&e, false));
+        let new_fill = match (self.special_fill(patch, old_fill), &patch.fill) {
+            (Some(fill), _) => Some(self.add_fill(fill)),
+            (None, Change::Keep) => None,
+            (None, Change::Clear) => Some(0),
+            (None, Change::Set(color)) => Some(self.add_fill(self.solid_fill(*color))),
+        };
+        if let Some(id) = new_fill {
+            xf.set_attr("fillId", &id.to_string());
+            xf.set_attr("applyFill", "1");
         }
         let edits_border = [&patch.left, &patch.right, &patch.top, &patch.bottom]
             .iter()
@@ -724,6 +910,7 @@ impl StyleSheet {
             xf.set_attr("applyNumberFormat", "1");
         }
         self.edit_alignment(&mut xf, patch);
+        self.edit_protection(&mut xf, patch);
         let id = self.add("cellXfs", xf);
         if id >= MAX_FORMATS {
             return Err("The workbook has too many different cell formats.".into());
@@ -747,6 +934,27 @@ impl StyleSheet {
             xf.remove_attr("pivotButton");
         }
         self.add("cellXfs", xf) as u32
+    }
+
+    fn edit_protection(&self, xf: &mut Element, patch: &StylePatch) {
+        if patch.locked.is_none() && patch.hides_formula.is_none() {
+            return;
+        }
+        let own = xf.ensure_ordered("protection", &["alignment", "protection", "extLst"]);
+        match patch.locked {
+            Some(false) => own.set_attr("locked", "0"),
+            Some(true) => own.remove_attr("locked"),
+            None => {}
+        }
+        match patch.hides_formula {
+            Some(true) => own.set_attr("hidden", "1"),
+            Some(false) => own.remove_attr("hidden"),
+            None => {}
+        }
+        if own.attrs().next().is_none() {
+            xf.remove_all("protection");
+        }
+        xf.set_attr("applyProtection", "1");
     }
 
     fn edit_alignment(&self, xf: &mut Element, patch: &StylePatch) {
@@ -803,6 +1011,42 @@ impl StyleSheet {
             xf.remove_all("alignment");
         }
         xf.set_attr("applyAlignment", "1");
+    }
+
+    /// The color that a filter looks for, by the number of the look that has it.
+    pub fn filter_color(&self, id: usize, is_fill: bool) -> Option<Rgb> {
+        let look = self.doc.root.child("dxfs")?.all("dxf").nth(id)?;
+        if !is_fill {
+            return self.palette.color(look.path(&["font", "color"])?);
+        }
+        let pattern = look.path(&["fill", "patternFill"])?;
+        let color = |name: &str| pattern.child(name).and_then(|c| self.palette.color(c));
+        // The color of the cells is in front here, unlike in conditional formats.
+        color("fgColor").or_else(|| color("bgColor"))
+    }
+
+    pub fn add_filter_color(&mut self, color: Option<Rgb>, is_fill: bool) -> usize {
+        let mut look = self.element("dxf");
+        let part = match (color, is_fill) {
+            (Some(color), true) => {
+                let rgb = format!("FF{}", &to_hex(color)[1..]);
+                let pattern = self.element("patternFill").with("patternType", "solid");
+                let color = |name: &str| self.element(name).with("rgb", &rgb);
+                let pattern = pattern.with_child(color("fgColor"));
+                self.element("fill")
+                    .with_child(pattern.with_child(color("bgColor")))
+            }
+            (None, true) => {
+                let pattern = self.element("patternFill").with("patternType", "none");
+                self.element("fill").with_child(pattern)
+            }
+            (color, false) => {
+                let color = self.color_element(color.unwrap_or_default());
+                self.element("font").with_child(color)
+            }
+        };
+        look.push(part);
+        self.add("dxfs", look)
     }
 
     /// Adds the look of a conditional format and returns its number.
@@ -900,5 +1144,21 @@ mod tests {
         assert_eq!(&*styles[1].number_format, "0.000");
         assert_eq!(styles[1].borders.bottom.unwrap().style, LineStyle::Double);
         assert_eq!(styles[1].align.horizontal, HAlign::Center);
+    }
+
+    #[test]
+    fn cell_styles_are_read_with_their_names() {
+        let text = format!(
+            r#"<styleSheet xmlns="{MAIN}"><fonts><font><sz val="11"/></font><font><b/><sz val="20"/></font></fonts><cellStyleXfs><xf fontId="0"/><xf fontId="1" applyFill="0"/></cellStyleXfs><cellXfs><xf fontId="0" xfId="0"/><xf fontId="1" xfId="1"/><xf fontId="1" xfId="9"/></cellXfs><cellStyles><cellStyle name="Normal" xfId="0"/><cellStyle name="Key" xfId="1"/><cellStyle name="Lost" xfId="7"/></cellStyles></styleSheet>"#
+        );
+        let sheet = StyleSheet::new(Document::parse(&text).unwrap(), Theme::default());
+        let named = sheet.named_styles();
+        let names: Vec<&str> = named.iter().map(|s| &*s.name).collect();
+        assert_eq!(names, ["Normal", "Key"]);
+        assert!(named[1].style.font.bold && named[1].has.font && !named[1].has.fill);
+        let of_cells = sheet.cell_styles();
+        let of_cells: Vec<Option<&str>> =
+            of_cells.iter().map(|s| s.cell_style.as_deref()).collect();
+        assert_eq!(of_cells, [None, Some("Key"), None]);
     }
 }

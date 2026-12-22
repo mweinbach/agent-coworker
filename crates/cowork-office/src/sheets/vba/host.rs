@@ -1,5 +1,7 @@
 //! What a running macro needs from the app or tool that started it.
 
+use super::forms::{Action, FormView};
+
 /// A message with buttons, as MsgBox shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
@@ -63,4 +65,20 @@ pub trait Host {
     fn print(&mut self, line: &str);
     /// Whether the person wants the macro to stop.
     fn is_stopped(&self) -> bool;
+    /// Whether forms can be shown and answered.
+    fn has_forms(&self) -> bool {
+        false
+    }
+    /// Whether a person is there, who can stop what takes too long.
+    fn has_person(&self) -> bool {
+        false
+    }
+    /// Shows the open forms as they are now. Code knows about the actions up to the number
+    /// `seen`.
+    fn show_forms(&mut self, _forms: &[FormView], _seen: u64) {}
+    /// What the person did next in a form. It waits for that, or gives nothing when nothing is
+    /// there yet. Nothing after waiting means that nobody can answer.
+    fn next_action(&mut self, _waits: bool) -> Option<Action> {
+        None
+    }
 }

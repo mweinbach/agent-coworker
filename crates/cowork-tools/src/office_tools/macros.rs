@@ -14,12 +14,13 @@ use cowork_office::sheets::convert::{Saved, edit_file};
 use cowork_office::sheets::edit::{has_signed_macros, parse_ops};
 use cowork_office::sheets::model::Area;
 use cowork_office::sheets::vba::{
-    self, Button, Fault, FaultKind, Host, Limits, Lock, Macro, Message, ModuleKind, Outcome,
-    Project, Question,
+    self, Action, Button, Fault, FaultKind, FormView, Host, Limits, Lock, Macro, Message,
+    ModuleKind, Outcome, Project, Question,
 };
 use serde_json::{Map, Value, json};
 
 use super::macro_code::SheetEditMacrosTool;
+use super::macro_forms::{self, Filler};
 use super::sheets::{file_name, report_text, text_arg};
 use super::{Target, deny_read_only, file_text, required_str, with_file, write_file};
 use crate::context::{
@@ -91,6 +92,9 @@ fn overview(bytes: &[u8], name: &str) -> Result<String, String> {
     }
     if macros.len().max(project.modules.len()) > MAX_LISTED {
         let _ = writeln!(out, "Only the first {MAX_LISTED} of each are listed.");
+    }
+    if let Some(project) = vba::extract_project(bytes)? {
+        out.push_str(&macro_forms::listing(&vba::read_forms(&project)?));
     }
     let book = cowork_office::sheets::read(bytes, name)?;
     let buttons = book
@@ -232,8 +236,16 @@ struct Unattended {
     answers: VecDeque<Option<String>>,
     shown: Lines,
     printed: Lines,
-    /// A question without an answer, which ends the macro.
+    forms: Filler,
+    /// Why the macro cannot go on without a person, which ends it.
     open: Option<String>,
+}
+
+/// What to say about a question without an answer.
+fn unanswered(question: &str) -> String {
+    format!(
+        "it asked something that 'answers' has no fitting answer for: {question}. Pass the answers to all its questions, in order. Ask the user when you do not know one"
+    )
 }
 
 impl Host for Unattended {
@@ -249,7 +261,8 @@ impl Host for Unattended {
         });
         if pressed.is_none() {
             let labels: Vec<&str> = message.buttons.iter().map(|b| b.label()).collect();
-            self.open = Some(format!("{} (one of {})", message.text, labels.join(", ")));
+            let question = format!("{} (one of {})", message.text, labels.join(", "));
+            self.open = Some(unanswered(&question));
         }
         pressed
     }
@@ -258,10 +271,10 @@ impl Host for Unattended {
         self.shown.add(&format!("- {}", question.text));
         let answer = self.answers.pop_front();
         if answer.is_none() {
-            self.open = Some(format!(
+            self.open = Some(unanswered(&format!(
                 "{} (a text, or null for Cancel; it suggests {:?})",
                 question.text, question.default
-            ));
+            )));
         }
         answer.flatten()
     }
@@ -272,6 +285,24 @@ impl Host for Unattended {
 
     fn is_stopped(&self) -> bool {
         self.open.is_some() || self.ctx.is_cancelled()
+    }
+
+    fn has_forms(&self) -> bool {
+        true
+    }
+
+    fn show_forms(&mut self, forms: &[FormView], _: u64) {
+        self.forms.show(forms);
+    }
+
+    fn next_action(&mut self, waits: bool) -> Option<Action> {
+        if !waits && !self.forms.has_more() {
+            return None;
+        }
+        self.forms.next().unwrap_or_else(|why| {
+            self.open = Some(why);
+            None
+        })
     }
 }
 
@@ -304,15 +335,27 @@ fn plan(bytes: Vec<u8>, path: &Path, name: &str) -> Result<Plan, String> {
     })
 }
 
-/// One line for the question to the person. A file name must not be able to add lines to it.
-pub(super) fn on_one_line(path: &Path) -> String {
-    let clean = |c: char| if c.is_control() { ' ' } else { c };
-    path.display().to_string().chars().map(clean).collect()
+/// One line for the question to the person. A name must not be able to add lines to it, or to
+/// turn around how the rest of it reads.
+pub(super) fn clean(text: &str) -> String {
+    let is_sly = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    text.chars()
+        .map(|c| if is_sly(c) { ' ' } else { c })
+        .collect()
 }
 
-/// Asks the person. `what` says what would happen, and `detail` what that means.
+pub(super) fn on_one_line(path: &Path) -> String {
+    clean(&path.display().to_string())
+}
+
+/// Asks the person. `title` is the question in short, `what` says exactly what would happen, and
+/// `detail` what that means.
 pub(super) async fn approve(
     ctx: &ToolExecutionContext,
+    title: String,
     what: &str,
     target: &Target,
     detail: String,
@@ -332,6 +375,7 @@ pub(super) async fn approve(
     };
     handler
         .approve_command(ApprovalDecisionRequest {
+            title: Some(title),
             command: format!("{what} and {result}"),
             reason: "requires_manual_review".to_owned(),
             category: None,
@@ -356,9 +400,7 @@ fn sayings(host: &Unattended) -> String {
 
 fn failure(plan: &Plan, fault: &Fault, host: &Unattended) -> String {
     let why = match &host.open {
-        Some(question) => format!(
-            "it asked something that 'answers' has no fitting answer for: {question}. Pass the answers to all its questions, in order. Ask the user when you do not know one"
-        ),
+        Some(why) => why.clone(),
         None if fault.kind == FaultKind::Stopped => "it was stopped".into(),
         None => fault.to_string(),
     };
@@ -378,7 +420,7 @@ impl BuiltinTool for SheetRunMacroTool {
     }
 
     fn description(&self) -> &str {
-        "Run a VBA macro of an Excel workbook (.xlsm, .xltm) and save the changed workbook. The user has to approve each run. Read the code with sheet_macros first. The macro can change only this workbook: files, programs, the network, and other workbooks are refused. If it fails, nothing is saved."
+        "Run a VBA macro of an Excel workbook (.xlsm, .xltm) and save the changed workbook. The user has to approve each run. Read the code with sheet_macros first. The macro can change only this workbook: files, programs, the network, and other workbooks are refused. It gets the answers and forms that you pass. The code for events of the workbook, such as Workbook_Open, does not run. If it fails, nothing is saved."
     }
 
     fn input_schema(&self) -> Value {
@@ -388,6 +430,7 @@ impl BuiltinTool for SheetRunMacroTool {
                 "file": { "type": "string", "description": "Path to the workbook." },
                 "macro": { "type": "string", "description": "Macro to run, such as 'Module1.Update'." },
                 "answers": { "type": "array", "items": { "type": ["string", "null"] }, "description": "Answers to the questions of the macro in the order it asks: the text for an InputBox (null for Cancel), or the button for a MsgBox with more than one, such as 'Yes'." },
+                "forms": macro_forms::schema(),
                 "output": { "type": "string", "description": "Path for the result as a new file. It must not exist yet. Pass this or 'in_place'." },
                 "in_place": { "type": "boolean", "description": "Change the file itself. Pass this or 'output'." }
             },
@@ -408,14 +451,22 @@ impl BuiltinTool for SheetRunMacroTool {
         let answers = args.get("answers").and_then(Value::as_array);
         let answers = answers.into_iter().flatten();
         let answers = answers.map(|a| a.as_str().map(str::to_owned)).collect();
+        let forms = Filler::new(args.get("forms"));
+        let forms =
+            forms.ok_or_else(|| ToolError::InvalidArguments("'forms' is not right.".into()))?;
         let plan = with_file(ctx, &file, move |bytes, path| plan(bytes, path, &name)).await?;
         let what = format!(
             "Run the Excel macro {} in {}",
             plan.name,
             on_one_line(&plan.path)
         );
+        let title = format!(
+            "Run the macro {} in {}?",
+            clean(&plan.name),
+            clean(&file_name(&plan.path))
+        );
         let detail = "Runs VBA code that is stored in the workbook. It can change the whole workbook, but it cannot use other files, programs, or the network.";
-        if !approve(ctx, &what, &target, detail.to_owned()).await? {
+        if !approve(ctx, title, &what, &target, detail.to_owned()).await? {
             return Ok(file_text(format!(
                 "The user did not approve running {}. Nothing was run or changed.",
                 plan.name
@@ -429,6 +480,7 @@ impl BuiltinTool for SheetRunMacroTool {
             answers,
             shown: Lines::default(),
             printed: Lines::default(),
+            forms,
             open: None,
         };
         let (plan, host, result) = tokio::task::spawn_blocking(move || {
@@ -645,6 +697,10 @@ End Sub
                 &asked.command,
                 &["Module1.Fill", "book.xlsm", "change this file"],
             );
+            assert_eq!(
+                asked.title.as_deref(),
+                Some("Run the macro Module1.Fill in book.xlsm?")
+            );
         }
 
         let yes = person(&mut bench, true, || ());
@@ -670,6 +726,11 @@ End Sub
             )
             .await;
         has(&cells, &["done", "42"]);
+    }
+
+    #[test]
+    fn a_name_cannot_change_how_the_question_reads() {
+        assert_eq!(clean("a\nb\u{202e}c.xlsm"), "a b c.xlsm");
     }
 
     #[tokio::test]

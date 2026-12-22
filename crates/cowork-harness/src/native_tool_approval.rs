@@ -158,6 +158,7 @@ pub(crate) async fn validate_native_runtime_approval(
         NativeToolKind::Skill => validate_skill(&parsed, ctx),
         NativeToolKind::AskUser => validate_ask_user(&parsed, ctx),
         NativeToolKind::SessionMeta => Ok(ApprovalDecisionRequest {
+            title: None,
             command: parsed.tool_name.clone(),
             reason: "requires_manual_review".to_owned(),
             category: None,
@@ -612,6 +613,7 @@ fn validate_read_file(
 
     let summary = truncate_summary(&validated.join(", "));
     Ok(ApprovalDecisionRequest {
+        title: None,
         command: format!("{} {}", parsed.tool_name, summary),
         reason: "requires_manual_review".to_owned(),
         category: Some("filesystem".to_owned()),
@@ -911,6 +913,7 @@ fn validate_read_dir_or_search(
         None => format!("{} {}", parsed.tool_name, path_summary),
     };
     Ok(ApprovalDecisionRequest {
+        title: None,
         command: cmd,
         reason: "requires_manual_review".to_owned(),
         category: Some("filesystem".to_owned()),
@@ -1043,6 +1046,7 @@ fn validate_write_file(
 
     let summary = truncate_summary(&validated.join(", "));
     Ok(ApprovalDecisionRequest {
+        title: None,
         command: format!("{} {}", parsed.tool_name, summary),
         reason: "requires_manual_review".to_owned(),
         category: Some("filesystem".to_owned()),
@@ -1142,6 +1146,7 @@ fn validate_shell_command(
     };
 
     Ok(ApprovalDecisionRequest {
+        title: None,
         command,
         reason: reason.to_owned(),
         category: None,
@@ -1226,6 +1231,7 @@ fn validate_shell_control(
         ),
     };
     Ok(ApprovalDecisionRequest {
+        title: None,
         command: cmd,
         reason: "requires_manual_review".to_owned(),
         category: None,
@@ -1271,6 +1277,7 @@ fn validate_web_search(
         format!("{} {}", parsed.tool_name, truncate_summary(query))
     };
     Ok(ApprovalDecisionRequest {
+        title: None,
         command: cmd,
         reason: "requires_manual_review".to_owned(),
         category: Some("network".to_owned()),
@@ -1349,6 +1356,7 @@ fn validate_mcp_call(
         }
     }
     Ok(ApprovalDecisionRequest {
+        title: None,
         command: parsed.tool_name.clone(),
         reason: "requires_manual_review".to_owned(),
         category: Some("network".to_owned()),
@@ -1379,6 +1387,7 @@ fn validate_subagent(
         None => parsed.tool_name.clone(),
     };
     Ok(ApprovalDecisionRequest {
+        title: None,
         command: cmd,
         reason: "requires_manual_review".to_owned(),
         category: None,
@@ -1411,6 +1420,7 @@ fn validate_skill(
         None => parsed.tool_name.clone(),
     };
     Ok(ApprovalDecisionRequest {
+        title: None,
         command: cmd,
         reason: "requires_manual_review".to_owned(),
         category: None,
@@ -1427,6 +1437,7 @@ fn validate_ask_user(
         return Err("AskUserQuestion is not allowed in this turn context.".to_owned());
     }
     Ok(ApprovalDecisionRequest {
+        title: None,
         command: parsed.tool_name.clone(),
         reason: "requires_manual_review".to_owned(),
         category: None,

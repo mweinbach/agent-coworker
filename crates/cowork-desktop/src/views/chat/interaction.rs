@@ -261,6 +261,8 @@ pub fn build_interaction_card(
             cwd,
             reason,
             risk_code,
+            title,
+            detail,
             dangerous,
         } => build_command_approval_card(
             k,
@@ -269,6 +271,7 @@ pub fn build_interaction_card(
             thread_id.to_string(),
             request_id,
             item_id,
+            title.as_deref().zip(detail.as_deref()),
             command.as_deref(),
             cwd.as_deref(),
             reason.as_deref(),
@@ -490,6 +493,8 @@ fn build_command_approval_card(
     thread_id: String,
     request_id: &JsonRpcLiteId,
     item_id: &str,
+    // The heading and what it means, for something that is no command of a shell.
+    about: Option<(&str, &str)>,
     command: Option<&str>,
     cwd: Option<&str>,
     reason: Option<&str>,
@@ -506,7 +511,16 @@ fn build_command_approval_card(
         || risk_code.is_some_and(|r| r.to_ascii_lowercase().contains("dangerous"))
         || reason.is_some_and(|r| r.to_ascii_lowercase().contains("dangerous"));
 
-    let (heading, badge, tone) = command_approval_title_and_badge(sandbox, dangerous, risk_code);
+    let (heading, badge, tone) = match about {
+        Some((title, _)) => (
+            title.to_owned(),
+            "Approval needed".to_owned(),
+            Tone::Warning,
+        ),
+        None => command_approval_title_and_badge(sandbox, dangerous, risk_code),
+    };
+    // The heading says already why this is asked.
+    let reason = reason.filter(|_| about.is_none());
     let mut body =
         interaction_body().child(approval_header(k, t, heading, badge, tone, position, total));
     if let Some(dir) = cwd.filter(|c| !c.trim().is_empty()) {
@@ -540,8 +554,21 @@ fn build_command_approval_card(
             cmd,
             k.ty.mono,
             9.0,
-            true,
+            about.is_none(),
         ));
+    }
+    if let Some((_, detail)) = about {
+        body = body.child(if detail.contains('\n') {
+            // Such as the new code of a macro.
+            let key = format!("cmd-detail:{req_key}:{item_id}");
+            build_code_preview_box(t, key, detail, k.ty.mono, 9.0, false)
+        } else {
+            text(detail.to_owned())
+                .font(t.body)
+                .color(t.text_muted)
+                .wrap_anywhere()
+                .w_full()
+        });
     }
 
     if let Some(err) = error_msg {
@@ -1269,6 +1296,7 @@ mod tests {
                 "th".into(),
                 &JsonRpcLiteId::Number(42),
                 "cmd",
+                None,
                 Some("cargo test -p cowork-desktop"),
                 Some(DIRECTORY),
                 Some("Verify the changes"),
@@ -1374,6 +1402,55 @@ mod tests {
         let fallback = parse_ask_prompt_spec(&Value::Null);
         assert!(!fallback.is_multi_structured);
         assert_eq!(fallback.questions[0].question, ASK_QUESTION_FALLBACK);
+    }
+
+    #[test]
+    fn a_question_that_is_no_command_shows_its_own_heading_and_what_it_means() {
+        use rune::{Cx, Env, Runtime};
+
+        fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+            let (k, t) = crate::theme::build_kit(true, false, false);
+            cx.foreground(t.text_base);
+            let pending = &s.thread_runtime_by_id["t"].pending_interactions;
+            let cards = pending.iter().map(|asked| {
+                let errors = HashMap::new();
+                build_interaction_card(s, &k, &t, Some("ws"), "t", asked, 1, 1, &errors)
+            });
+            col().w_full().children(cards)
+        }
+
+        let mut state = AppState::default();
+        state.workspaces.push(crate::state::WorkspaceRecord {
+            id: "ws".into(),
+            ..Default::default()
+        });
+        state.apply_store_event(crate::actions::StoreEvent::WsServerRequest {
+            workspace_id: "ws".into(),
+            id: JsonRpcLiteId::Number(1),
+            method: "item/commandExecution/requestApproval".into(),
+            params: json!({
+                "threadId": "t",
+                "itemId": "item",
+                "title": "Run the macro Module1.Fill in book.xlsm?",
+                "command": "Run the Excel macro Module1.Fill in /ws/book.xlsm and change this file",
+                "dangerous": true,
+                "reason": "requires_manual_review",
+                "detail": "It can change the whole workbook.",
+            }),
+        });
+        let mut rt = Runtime::new(state, view, (716.0, 600.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let shown = rt.accessibility_json().to_string();
+        for words in [
+            "Run the macro Module1.Fill in book.xlsm?",
+            "in /ws/book.xlsm and change this file",
+            "It can change the whole workbook.",
+        ] {
+            assert!(shown.contains(words), "{words} in {shown}");
+        }
+        for words in ["dangerous command", "requires_manual_review", "\"$\""] {
+            assert!(!shown.contains(words), "{words} in {shown}");
+        }
     }
 
     #[test]

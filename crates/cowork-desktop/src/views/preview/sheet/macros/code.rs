@@ -279,8 +279,8 @@ fn macro_at(code: &str, at: usize) -> Option<&str> {
     None
 }
 
-fn find_problem(kind: ModuleKind, code: &str) -> Option<Problem> {
-    let (line, text) = vba::check_code(kind, code)?;
+fn find_problem(kind: ModuleKind, code: &str, constants: &str) -> Option<Problem> {
+    let (line, text) = vba::check_code(kind, code, constants)?;
     Some(Problem {
         line: (line as usize).saturating_sub(1),
         text,
@@ -347,6 +347,7 @@ impl SheetView {
         if let Some(coder) = coder_of(&mut self.shown_macros) {
             coder.settle(&old, &new);
         }
+        self.end_old_macros();
         self.check_code();
     }
 
@@ -363,7 +364,7 @@ impl SheetView {
         };
         let kind = module.kind;
         let Some(wake) = wake.filter(|_| text.text.len() > MAX_QUICK_CHECK) else {
-            coder.problem = find_problem(kind, &text.text);
+            coder.problem = find_problem(kind, &text.text, &macros.constants);
             coder.check = None;
             return;
         };
@@ -372,7 +373,9 @@ impl SheetView {
             return;
         }
         let code = text.text.clone();
-        coder.check = Some(work::spawn(wake, move || find_problem(kind, &code)));
+        coder.check = Some(work::spawn(wake, move || {
+            find_problem(kind, &code, &macros.constants)
+        }));
         coder.is_check_old = false;
     }
 

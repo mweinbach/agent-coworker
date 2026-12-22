@@ -142,6 +142,12 @@ impl Storage {
         self.items[self.position(path)?].data.as_deref()
     }
 
+    /// The names of the storages at the top, such as those of the forms.
+    pub fn storages(&self) -> impl Iterator<Item = &str> {
+        let own = self.items.iter().filter(|item| item.data.is_none());
+        own.map(|item| &*item.path).filter(|p| !p.contains('/'))
+    }
+
     /// An empty project.
     pub fn of_new_project() -> Self {
         let mut new = Self {

@@ -5,14 +5,18 @@ use std::sync::Arc;
 
 use memchr::memmem;
 
-use super::drawings::{read_comments, read_drawings};
+use super::drawings::read_drawings;
 use super::edit::Known;
+use super::filter::read_columns;
 use super::formula::rewrite::from_file;
 use super::model::{
     Area, ColumnSpan, CondKind, CondRule, CondValue, DefinedName, FileKind, MAX_COLS, MAX_ROWS,
-    PageSetup, Sheet, StyleChange, Table, Validation, Visibility, Workbook,
+    PageSetup, Sheet, StyleChange, Table, Validation, View, Visibility, Workbook,
 };
+use super::notes::{read_boxes, read_comments, read_people, read_talks};
 use super::package::{Package, Relationship};
+use super::properties::read_properties;
+use super::protection::{read_edit_ranges, read_lock, read_protection};
 use super::read_cells::{Context, Scan, SharedText, read_text_item, unescape_text};
 use super::sheet_xml::SheetXml;
 use super::styles::{Palette, StyleSheet, read_theme};
@@ -364,12 +368,16 @@ impl<'a> XlsxFile<'a> {
                         sheet: e.index("localSheetId"),
                         formula: from_file(e.text().trim()),
                         hidden: e.flag("hidden", false),
+                        comment: e.attr("comment").unwrap_or_default(),
                     })
                 })
                 .collect();
         }
+        book.lock = read_lock(root);
+        book.properties = read_properties(&mut self.package)?;
         book.theme = self.styles.palette.theme.clone();
         book.styles = self.styles.cell_styles();
+        book.named_styles = self.styles.named_styles();
         let changes = self.styles.changes();
         for index in 0..self.sheets.len() {
             let mut sheet = Sheet {
@@ -409,6 +417,27 @@ impl<'a> XlsxFile<'a> {
         Ok(book)
     }
 
+    /// A sheet without its cells: the sizes of its columns, and those of some rows.
+    pub fn frame(
+        &self,
+        index: usize,
+        rows: std::ops::RangeInclusive<u32>,
+    ) -> Result<(Workbook, Sheet), String> {
+        let mut book = Workbook::new(FileKind::Xlsx);
+        book.styles = self.styles.cell_styles();
+        let mut sheet = Sheet::default();
+        if let Some(xml) = &self.sheets[index].xml {
+            read_settings(&xml.doc.root, &self.styles.palette, &mut sheet);
+            for row in rows {
+                let element = xml.row_element(row);
+                if let Some(height) = element.and_then(|e| points(&e, "ht")) {
+                    sheet.rows.row_mut(row).height = Some(height);
+                }
+            }
+        }
+        Ok((book, sheet))
+    }
+
     fn read_sheet(
         &mut self,
         xml: &SheetXml,
@@ -418,6 +447,9 @@ impl<'a> XlsxFile<'a> {
     ) -> Result<(), String> {
         read_settings(&xml.doc.root, &self.styles.palette, sheet);
         read_rules(&xml.doc.root, &self.styles.palette, changes, sheet);
+        if let Some(filter) = xml.doc.root.child("autoFilter") {
+            sheet.filter_rules = read_columns(filter, &self.styles);
+        }
         let part = sheet.part.clone();
         self.read_parts(&part, sheet)?;
         let is_cut;
@@ -443,6 +475,8 @@ impl<'a> XlsxFile<'a> {
                     (None, None) => continue,
                 };
                 sheet.links.push((area, address));
+                let tip = link.attr("tooltip").filter(|t| !t.is_empty());
+                sheet.link_tips.extend(tip.map(|tip| (area, tip)));
             }
         }
         Ok(())
@@ -450,14 +484,18 @@ impl<'a> XlsxFile<'a> {
 
     /// Tables, drawings, and comments, which have parts of their own.
     fn read_parts(&mut self, part: &str, sheet: &mut Sheet) -> Result<(), String> {
+        // They add to the notes, so they are read after them.
+        let (mut boxes, mut talks) = (Vec::new(), Vec::new());
         for link in self.package.relationships(part)? {
             if link.external {
                 continue;
             }
             match link.kind.as_str() {
+                "vmlDrawing" => boxes.push(link.target),
+                "threadedComment" => talks.push(link.target),
                 "table" => {
                     if let Some(doc) = self.package.document(&link.target)?
-                        && let Some(table) = read_table(&doc.root, &link.target)
+                        && let Some(table) = read_table(&doc.root, &link.target, &self.styles)
                     {
                         sheet.tables.push(table);
                     }
@@ -471,6 +509,23 @@ impl<'a> XlsxFile<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+        if sheet.comments.is_empty() {
+            return Ok(());
+        }
+        for part in boxes {
+            // Older programs write boxes that are not quite XML. They only say where notes are.
+            if let Ok(Some(doc)) = self.package.document(&part) {
+                read_boxes(&doc.root, sheet);
+            }
+        }
+        if !talks.is_empty() {
+            let people = read_people(&mut self.package, &self.workbook_part)?;
+            for part in talks {
+                if let Some(doc) = self.package.document(&part)? {
+                    read_talks(&doc.root, &people, sheet);
+                }
             }
         }
         Ok(())
@@ -488,10 +543,26 @@ fn points(e: &Element, name: &str) -> Option<f32> {
     e.number(name).map(|v| v.clamp(0.0, 409.5) as f32)
 }
 
+fn read_view(view: &Element) -> View {
+    let zoom = view.index("zoomScale").map(|z| z.clamp(10, 400) as u32);
+    // With panes, the part that scrolls has its own corner.
+    let scrolled = view.child("pane").unwrap_or(view);
+    let corner = scrolled.attr("topLeftCell").and_then(|c| Area::parse(&c));
+    View {
+        zoom: zoom.filter(|z| *z != 100),
+        hide_headings: !view.flag("showRowColHeaders", true),
+        hide_zeros: !view.flag("showZeros", true),
+        show_formulas: view.flag("showFormulas", false),
+        mode: view.attr("view").filter(|v| v != "normal"),
+        corner: corner.map_or((0, 0), |c| (c.top, c.left)),
+    }
+}
+
 fn read_settings(root: &Element, palette: &Palette, sheet: &mut Sheet) {
     if let Some(view) = root.path(&["sheetViews", "sheetView"]) {
         sheet.hide_gridlines = !view.flag("showGridLines", true);
         sheet.right_to_left = view.flag("rightToLeft", false);
+        sheet.view = read_view(view);
         if let Some(pane) = view.child("pane")
             && matches!(
                 pane.attr("state").as_deref(),
@@ -529,6 +600,8 @@ fn read_settings(root: &Element, palette: &Palette, sheet: &mut Sheet) {
                 last,
                 width: col.number("width").map(|w| w.clamp(0.0, 255.0)),
                 hidden: col.flag("hidden", false),
+                level: col.index("outlineLevel").unwrap_or(0).min(7) as u8,
+                collapsed: col.flag("collapsed", false),
                 style: col.index("style").map(|s| s as u32),
             });
         }
@@ -551,6 +624,10 @@ fn read_settings(root: &Element, palette: &Palette, sheet: &mut Sheet) {
             .collect();
     }
     let properties = root.child("sheetPr");
+    if let Some(outline) = properties.and_then(|p| p.child("outlinePr")) {
+        sheet.summary_above = !outline.flag("summaryBelow", true);
+        sheet.summary_left = !outline.flag("summaryRight", true);
+    }
     sheet.code_name = properties.and_then(|e| e.attr("codeName"));
     sheet.tab_color = properties
         .and_then(|e| e.child("tabColor"))
@@ -562,6 +639,8 @@ fn read_settings(root: &Element, palette: &Palette, sheet: &mut Sheet) {
         .and_then(|e| e.child("pageSetUpPr"))
         .is_some_and(|e| e.flag("fitToPage", false));
     read_page(root, fits, &mut sheet.page);
+    sheet.protection = read_protection(root);
+    sheet.edit_ranges = read_edit_ranges(root);
 }
 
 fn read_page(root: &Element, fits: bool, page: &mut PageSetup) {
@@ -573,6 +652,11 @@ fn read_page(root: &Element, fits: bool, page: &mut PageSetup) {
             .index("scale")
             .map_or(100, |s| s.clamp(10, 400) as u32);
         page.over_then_down = setup.attr("pageOrder").as_deref() == Some("overThenDown");
+        page.black_and_white = setup.flag("blackAndWhite", false);
+        page.draft = setup.flag("draft", false);
+        page.first_page = (setup.index("firstPageNumber"))
+            .filter(|_| setup.flag("useFirstPageNumber", false))
+            .map(|n| n.min(32_767) as u32);
     }
     if fits {
         let pages = |name: &str| {
@@ -588,11 +672,17 @@ fn read_page(root: &Element, fits: bool, page: &mut PageSetup) {
                 page.margins[i] = margin.clamp(0.0, 20.0) as f32;
             }
         }
+        for (i, name) in ["header", "footer"].into_iter().enumerate() {
+            if let Some(margin) = margins.number(name) {
+                page.edges[i] = margin.clamp(0.0, 20.0) as f32;
+            }
+        }
     }
     if let Some(options) = root.child("printOptions") {
         page.gridlines = options.flag("gridLines", false);
         page.headings = options.flag("headings", false);
         page.center_horizontally = options.flag("horizontalCentered", false);
+        page.center_vertically = options.flag("verticalCentered", false);
     }
     let breaks = |name: &str| -> Vec<u32> {
         let list = root.child(name);
@@ -742,18 +832,28 @@ fn read_rules(root: &Element, palette: &Palette, changes: &[StyleChange], sheet:
     if let Some(list) = root.child("dataValidations") {
         for rule in list.all("dataValidation").take(MAX_LIST) {
             let formula = |name: &str| rule.child(name).map(|f| from_file(&f.text()));
+            let text = |name: &str| unescape_text(rule.attr(name).unwrap_or_default());
             sheet.validations.push(Validation {
                 areas: areas(&rule.attr("sqref").unwrap_or_default()),
                 kind: rule.attr("type").unwrap_or_else(|| "none".into()),
                 operator: rule.attr("operator").unwrap_or_else(|| "between".into()),
                 formula1: formula("formula1"),
                 formula2: formula("formula2"),
+                alert: rule.attr("errorStyle").unwrap_or_else(|| "stop".into()),
+                ignore_blank: rule.flag("allowBlank", false),
+                hide_dropdown: rule.flag("showDropDown", false),
+                show_message: rule.flag("showInputMessage", false),
+                show_error: rule.flag("showErrorMessage", false),
+                title: text("promptTitle"),
+                message: text("prompt"),
+                error_title: text("errorTitle"),
+                error: text("error"),
             });
         }
     }
 }
 
-fn read_table(root: &Element, part: &str) -> Option<Table> {
+fn read_table(root: &Element, part: &str, styles: &StyleSheet) -> Option<Table> {
     let style = root.child("tableStyleInfo");
     let flag = |name: &str| style.is_some_and(|s| s.flag(name, false));
     let columns = root.child("tableColumns")?;
@@ -774,13 +874,21 @@ fn read_table(root: &Element, part: &str) -> Option<Table> {
         first_column: flag("showFirstColumn"),
         last_column: flag("showLastColumn"),
         part: part.to_owned(),
+        shows_filter: root.child("autoFilter").is_some(),
+        totals: columns
+            .all("tableColumn")
+            .take(MAX_COLS as usize)
+            .map(|c| c.attr("totalsRowFunction").unwrap_or_default())
+            .collect(),
+        filter_rules: root
+            .child("autoFilter")
+            .map_or_else(Vec::new, |f| read_columns(f, styles)),
         id: root.index("id").unwrap_or(0),
         column_ids: columns
             .all("tableColumn")
             .take(MAX_COLS as usize)
             .map(|c| c.index("id").unwrap_or(0))
             .collect(),
-        filters: super::table_filter::read(root, area),
     })
 }
 

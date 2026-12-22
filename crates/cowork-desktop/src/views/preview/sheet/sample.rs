@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cowork_office::sheets::model::{Anchor, AnchorPoint, MacroButton};
 use cowork_office::sheets::vba::ModuleKind;
-use cowork_office::sheets::vba::sample::{with_macros, with_password, with_signature};
+use cowork_office::sheets::vba::sample::{with_macros_and_forms, with_password, with_signature};
 use cowork_office::sheets::write::blank_xlsx;
 use cowork_office::sheets::{convert::edit_file, edit::parse_ops};
 use serde_json::{Value, json};
@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use super::find::Find;
 use super::pivots::{Choice, Place};
 use super::{
-    Change, Menu, Mode, SpreadsheetPreviewData, change, macros, read_spreadsheet, slicers, view_mut,
+    Change, Menu, Mode, SpreadsheetPreviewData, change, macros, read_spreadsheet, sample_form,
+    slicers, view_mut,
 };
 use crate::state::AppState;
 use crate::views::preview::opening;
@@ -169,6 +170,10 @@ Public Sub PrintTotals()
     Next cell
 End Sub
 
+Public Sub ShowEntry()
+    EntryForm.Show
+End Sub
+
 Public Sub Fail()
     Dim book As Object
     Range("A1").Value = "Changed"
@@ -182,9 +187,10 @@ pub(crate) fn sample_with_macros(pose: &str) -> Result<SpreadsheetPreviewData, S
     let modules = [
         ("ThisWorkbook", ModuleKind::Document, ""),
         ("Module1", ModuleKind::Standard, MACROS),
+        ("EntryForm", ModuleKind::Form, sample_form::CODE),
         ("TaxRate", ModuleKind::Class, "Public Percent As Double\n"),
     ];
-    let mut file = with_macros(&plain.bytes, &modules)?;
+    let mut file = with_macros_and_forms(&plain.bytes, &modules, &[sample_form::form()])?;
     match pose {
         "macro-signed" => file = with_signature(&file)?,
         "macro-locked" => file = with_password(&file, "example")?,

@@ -8,8 +8,9 @@ use super::super::eval::Args;
 use super::super::fault::{Fault, Res};
 use super::super::machine::Machine;
 use super::super::value::Value;
+use super::filters::{FilterOf, FilterThing};
 use super::{By, Thing, no_member, object};
-use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, Table};
+use crate::sheets::model::{Area, MAX_ROWS, Table};
 
 impl Machine<'_> {
     /// A table and the sheet it is on.
@@ -112,7 +113,9 @@ impl Machine<'_> {
         let mut number = tables().count() + 1;
         loop {
             let name = format!("Table{number}");
-            if !tables().any(|t| t.name.eq_ignore_ascii_case(&name)) {
+            // A name that a table had before still finds that one.
+            let was_used = self.excel.table_name(&name) != name;
+            if !was_used && !tables().any(|t| t.name.eq_ignore_ascii_case(&name)) {
                 return name;
             }
             number += 1;
@@ -153,8 +156,10 @@ impl Machine<'_> {
             "tablestyle" => object(Thing::TableStyle(table.style.unwrap_or_default())),
             "showheaders" => Ok((table.header_rows > 0).into()),
             "showtotals" => Ok((table.totals_rows > 0).into()),
-            "showautofilter" => Ok(Value::Bool(true)),
-            "autofilter" => object(Thing::Filter(sheet)),
+            "autofilter" => object(Thing::Filter(FilterThing::Whole(FilterOf {
+                sheet,
+                table: Some(table.name),
+            }))),
             "sort" => object(Thing::Sort(sheet, Some(table.name))),
             "parent" => object(Thing::Sheet(sheet)),
             "resize" => {
@@ -163,9 +168,8 @@ impl Machine<'_> {
                 self.resize_table(sheet, &table.name, area)?;
                 Ok(Value::Empty)
             }
-            "delete" | "unlist" => Err(Fault::with(438, "Macros cannot take tables apart here.")),
             "refresh" | "querytable" => self.refuse("load data from outside (ListObject.Refresh)"),
-            _ => no_member(),
+            _ => self.table_design_get(own, name),
         }
     }
 
@@ -174,76 +178,6 @@ impl Machine<'_> {
         self.excel
             .book
             .apply(json!({"op": "resize_table", "name": name, "range": range}))
-    }
-
-    pub(super) fn table_put(&mut self, own: &str, name: &str, value: Value) -> Res<()> {
-        match name {
-            "name" | "displayname" | "tablestyle" => {
-                let value = self.text(&value)?;
-                let own = self.excel.table_name(own);
-                let made = self.excel.book.find_logged(|op| {
-                    op["op"] == "add_table"
-                        && op["name"]
-                            .as_str()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(&own))
-                });
-                let Some(at) = made else {
-                    if name == "tablestyle" {
-                        self.excel
-                            .note("The styles of tables that were in the file stay as they are.");
-                        return Ok(());
-                    }
-                    return Err(Fault::with(
-                        438,
-                        "Only tables that the macro made can get another name here.",
-                    ));
-                };
-                let key = if name == "tablestyle" {
-                    "style"
-                } else {
-                    "name"
-                };
-                if name != "tablestyle" {
-                    let is_valid = value.starts_with(|c: char| c.is_alphabetic() || c == '_')
-                        && value
-                            .chars()
-                            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
-                        && Area::parse(&value).is_none();
-                    if !is_valid || value.chars().count() > 255 {
-                        return Err(Fault::excel(format!(
-                            "A table cannot be named \"{value}\"."
-                        )));
-                    }
-                    if !value.eq_ignore_ascii_case(&own) {
-                        self.excel.renamed_tables.push((own.clone(), value.clone()));
-                    }
-                }
-                let new = if value.is_empty() {
-                    "none".to_owned()
-                } else {
-                    value
-                };
-                self.excel.book.revise(at, |op| op[key] = new.into())?;
-                self.excel.book.refresh()
-            }
-            "showtotals" => {
-                if self.truth(&value, false)? {
-                    return Err(Fault::with(438, "Macros cannot add a row for totals here."));
-                }
-                Ok(())
-            }
-            "showautofilter"
-            | "showautofilterdropdown"
-            | "showtablestylerowstripes"
-            | "showtablestylecolumnstripes"
-            | "showtablestylefirstcolumn"
-            | "showtablestylelastcolumn"
-            | "comment" => {
-                self.excel.note("Some settings of tables stay as they are.");
-                Ok(())
-            }
-            _ => no_member(),
-        }
     }
 
     pub(super) fn table_columns_get(&mut self, own: &str, name: &str, args: &Args) -> Res {
@@ -297,40 +231,7 @@ impl Machine<'_> {
                 let [position] = args.bind(["position"])?;
                 let count = table.area.cols();
                 let at = self.long(&position, count as i32 + 1)?;
-                if at != count as i32 + 1 {
-                    return Err(Fault::excel(
-                        "New columns can only be added at the end of a table here.",
-                    ));
-                }
-                let col = table.area.right + 1;
-                if col >= MAX_COLS {
-                    return Err(Fault::excel("The sheet has no room for another column."));
-                }
-                let new = Area {
-                    left: col,
-                    right: col,
-                    ..table.area
-                };
-                let is_free = self.is_free(sheet, new)?;
-                if !is_free {
-                    self.push_away(sheet, new, false)?;
-                }
-                let mut number = count + 1;
-                while table
-                    .columns
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(&format!("Column{number}")))
-                {
-                    number += 1;
-                }
-                self.excel.book.write(
-                    sheet,
-                    table.area.top,
-                    col,
-                    Written::Text(format!("Column{number}")),
-                )?;
-                self.resize_table(sheet, &table.name, table.area.union(new))?;
-                object(Thing::TableColumn(table.name, count))
+                self.add_table_column(&table, at)
             }
             _ => no_member(),
         }
@@ -367,10 +268,8 @@ impl Machine<'_> {
                 (table.totals_rows > 0).then(|| Area::cell(table.area.bottom, col)),
             ),
             "parent" => object(Thing::Table(table.name)),
-            "delete" => Err(Fault::with(
-                438,
-                "Macros cannot delete single columns of a table here.",
-            )),
+            "totalscalculation" => self.column_total_get(&table, at),
+            "delete" => self.delete_table_column(&table, at),
             _ => no_member(),
         }
     }
@@ -395,10 +294,7 @@ impl Machine<'_> {
                 // The table takes its new name from the cell.
                 self.excel.book.refresh()
             }
-            "totalscalculation" => Err(Fault::with(
-                438,
-                "Macros cannot change the totals of a table here.",
-            )),
+            "totalscalculation" => self.column_total_put(&table, at, &value),
             _ => no_member(),
         }
     }

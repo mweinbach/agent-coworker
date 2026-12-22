@@ -10,7 +10,7 @@ use crate::sheets::formula::{Answer, Calculator, is_supported};
 use crate::sheets::model::{self, Area};
 
 /// Cells that one call may read.
-const BUDGET: u64 = 50_000_000;
+pub(super) const BUDGET: u64 = 50_000_000;
 const MAX_FORMULA_ARRAY: usize = 1_000_000;
 
 pub(super) fn reference(area: Area) -> Reference {
@@ -31,6 +31,7 @@ pub(super) fn to_model(value: &Value) -> Res<model::Value> {
         Value::Empty | Value::Null | Value::Missing | Value::Nothing => model::Value::Empty,
         Value::Bool(v) => model::Value::Bool(*v),
         Value::Text(text) => model::Value::text(&**text),
+        Value::Bytes(_) => model::Value::text(&*super::super::convert::to_text(value)?),
         Value::Error(code) => model::Value::Error(error_of(*code).ok_or_else(|| Fault::new(13))?),
         value => model::Value::Number(super::super::convert::to_double(value)?),
     })
@@ -196,7 +197,7 @@ impl Machine<'_> {
     }
 
     /// The range that an address or a name stands for, as seen from a sheet.
-    pub(super) fn sheet_range(&mut self, sheet: u32, text: &str) -> Res {
+    pub fn sheet_range(&mut self, sheet: u32, text: &str) -> Res {
         let text = text.trim();
         if let Some(area) = Area::parse(text) {
             return Ok(self.excel.cells(sheet, area));

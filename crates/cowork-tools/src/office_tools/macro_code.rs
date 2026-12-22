@@ -11,7 +11,7 @@ use cowork_office::sheets::edit::{CHANGE_MACROS, has_signed_macros, parse_ops};
 use cowork_office::sheets::vba::{self, CodeChange};
 use serde_json::{Map, Value, json};
 
-use super::macros::{PASSWORD, approve, check_lock, on_one_line, project_of};
+use super::macros::{PASSWORD, approve, check_lock, clean, on_one_line, project_of};
 use super::sheets::{file_name, report_text, text_arg};
 use super::{Target, deny_read_only, file_text, required_str, with_file, write_file};
 use crate::context::{BuiltinTool, ToolError, ToolExecutionContext, ToolOutput, ToolResult};
@@ -70,7 +70,10 @@ fn mistakes(bytes: &[u8], changes: &[CodeChange]) -> Result<String, String> {
             | CodeChange::Add { name, .. } => name.eq_ignore_ascii_case(&module.name),
             CodeChange::Rename { .. } | CodeChange::Remove { .. } => false,
         });
-        if is_changed && let Some((line, text)) = vba::check_code(module.kind, &module.source) {
+        if is_changed
+            && let Some((line, text)) =
+                vba::check_code(module.kind, &module.source, &project.constants)
+        {
             let _ = write!(
                 out,
                 "\nMistake in {}, line {line}: {text} Correct it, or the macros of this module do not run here.",
@@ -158,7 +161,9 @@ impl BuiltinTool for SheetEditMacrosTool {
         });
         let (read, path, saved, mistakes, is_signed) = plan.await?;
         let what = format!("Change the Excel macro code in {}", on_one_line(&path));
-        if !approve(ctx, &what, &target, asked_code(&changes, is_signed)).await? {
+        let title = format!("Change the macros in {}?", clean(&file_name(&path)));
+        let detail = asked_code(&changes, is_signed);
+        if !approve(ctx, title, &what, &target, detail).await? {
             return Ok(file_text(
                 "The user did not approve the change of the macro code. Nothing was changed."
                     .into(),
@@ -221,6 +226,10 @@ mod tests {
         has(&bench.call(EDIT, set("' new")).await, &["did not approve"]);
         assert!(file(&bench, "book.xlsm") == before);
         let request = asked.asked.lock().unwrap()[0].clone();
+        assert_eq!(
+            request.title.as_deref(),
+            Some("Change the macros in book.xlsm?")
+        );
         has(
             &request.command,
             &[

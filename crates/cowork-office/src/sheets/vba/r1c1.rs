@@ -29,6 +29,64 @@ pub fn from_a1(formula: &str, row: u32, col: u32) -> String {
     out
 }
 
+/// Writes a formula for a cell whose rows were turned into columns. What was a row below it is then
+/// a column beside it, and cells with a fixed row and column stay the same.
+pub fn turned(formula: &str, from: (u32, u32), to: (u32, u32)) -> String {
+    let Ok(tokens) = tokenize(formula) else {
+        return formula.to_owned();
+    };
+    let moved = |value: u32, is_fixed: bool, own: u32, new: u32, limit: u32| {
+        let value = if is_fixed {
+            i64::from(value)
+        } else {
+            i64::from(value) - i64::from(own) + i64::from(new)
+        };
+        u32::try_from(value).ok().filter(|v| *v < limit)
+    };
+    let turn = |corner: Corner| {
+        if corner.row_fixed && corner.col_fixed {
+            return Some(corner);
+        }
+        let row = corner
+            .col
+            .map(|c| moved(c, corner.col_fixed, from.1, to.0, MAX_ROWS));
+        let col = corner
+            .row
+            .map(|r| moved(r, corner.row_fixed, from.0, to.1, MAX_COLS));
+        Some(Corner {
+            row: row.map_or(Some(None), |r| r.map(Some))?,
+            col: col.map_or(Some(None), |c| c.map(Some))?,
+            row_fixed: corner.col_fixed,
+            col_fixed: corner.row_fixed,
+        })
+    };
+    let mut out = String::new();
+    for token in tokens {
+        let raw = &formula[token.span];
+        let Tok::Reference(_, reference) = &token.tok else {
+            out.push_str(raw);
+            continue;
+        };
+        let last = reference.last.map(turn);
+        let new = match (turn(reference.first), last) {
+            (Some(first), None) => Some(Reference { first, last: None }),
+            (Some(first), Some(Some(last))) => Some(Reference {
+                first,
+                last: Some(last),
+            }),
+            _ => None,
+        };
+        if let Some(at) = raw.rfind('!') {
+            out.push_str(&raw[..=at]);
+        }
+        match new {
+            Some(new) => out.push_str(&new.to_string()),
+            None => out.push_str("#REF!"),
+        }
+    }
+    out
+}
+
 fn corner(corner: Corner, row: u32, col: u32) -> String {
     let mut out = String::new();
     for (letter, value, is_fixed, own) in [
@@ -139,6 +197,16 @@ fn read_corner(text: &str, row: u32, col: u32) -> Option<(Corner, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formulas_turn_with_their_cells() {
+        // From C2 to E5.
+        let turn = |formula: &str| turned(formula, (1, 2), (4, 4));
+        assert_eq!(turn("A2*B2"), "E3*E4");
+        assert_eq!(turn("SUM(C3:C5)+$H$1"), "SUM(F5:H5)+$H$1");
+        assert_eq!(turn("$A2+Data!C$1"), "E$1+Data!$A5");
+        assert_eq!(turn("SUM(C:C)"), "SUM(5:5)");
+    }
 
     #[test]
     fn formulas_go_from_one_form_to_the_other() {

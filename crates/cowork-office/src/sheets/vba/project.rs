@@ -10,7 +10,7 @@ use serde::Deserialize;
 use super::code::is_hidden;
 use crate::sheets::binary::is_compound_file;
 use crate::sheets::package::Package;
-use crate::vba::dir::{Directory, Entry, PROJECT_NAME, decode};
+use crate::vba::dir::{CONSTANTS, Directory, Entry, PROJECT_NAME, decode};
 use crate::vba::listing::{Listed, Listing};
 use crate::vba::lock::Lock;
 use crate::vba::pack::unpack;
@@ -41,7 +41,7 @@ impl ModuleKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Module {
     pub name: String,
     pub kind: ModuleKind,
@@ -59,11 +59,13 @@ pub struct Module {
 pub struct Project {
     pub name: String,
     pub modules: Vec<Module>,
+    /// The constants for #If that the settings of the project give, as in `a = 1 : b = 2`.
+    pub constants: String,
 }
 
 /// The macros of an Excel file, or none when it has no macros.
 pub fn read_project(bytes: &[u8]) -> Result<Option<Project>, String> {
-    match project_bytes(bytes)? {
+    match extract_project(bytes)? {
         Some(project) => parse_project(&project),
         None => Ok(None),
     }
@@ -71,15 +73,16 @@ pub fn read_project(bytes: &[u8]) -> Result<Option<Project>, String> {
 
 /// Whether the macro code of an Excel file may be shown and changed.
 pub fn read_lock(bytes: &[u8]) -> Result<Lock, String> {
-    let project = match project_bytes(bytes)? {
+    let project = match extract_project(bytes)? {
         Some(project) => Parts::read(&project)?,
         None => None,
     };
     Ok(project.map_or(Lock::Open, |parts| parts.lock()))
 }
 
-/// The file with the project, which is an older workbook itself or a part of a newer one.
-fn project_bytes(bytes: &[u8]) -> Result<Option<Cow<'_, [u8]>>, String> {
+/// The file with the project, which is an older workbook itself or a part of a newer one, for
+/// [`parse_project`] and [`read_forms`](super::read_forms).
+pub fn extract_project(bytes: &[u8]) -> Result<Option<Cow<'_, [u8]>>, String> {
     if is_compound_file(bytes) {
         return Ok(Some(bytes.into()));
     }
@@ -192,6 +195,7 @@ pub fn parse_project(bytes: &[u8]) -> Result<Option<Project>, String> {
     Ok(Some(Project {
         name: parts.dir.text(PROJECT_NAME),
         modules: modules.collect::<Result<_, String>>()?,
+        constants: parts.dir.text(CONSTANTS),
     }))
 }
 

@@ -9,6 +9,7 @@ const MAX_MODULES: usize = 2_000;
 const CODE_PAGE: u16 = 0x0003;
 pub const PROJECT_NAME: u16 = 0x0004;
 const VERSION: u16 = 0x0009;
+pub const CONSTANTS: u16 = 0x000C;
 const MODULE_COUNT: u16 = 0x000F;
 const END: u16 = 0x0010;
 const COOKIE: u16 = 0x0013;

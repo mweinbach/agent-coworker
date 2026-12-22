@@ -561,7 +561,7 @@ impl Editor<'_> {
     }
 
     /// What-if tables name the cells they try values in.
-    fn check_what_if(&mut self, sheet: usize, cut: Cut) -> Result<(), String> {
+    pub fn check_what_if(&mut self, sheet: usize, cut: Cut) -> Result<(), String> {
         for (area, (row, col)) in self.formula_areas(sheet)? {
             let cell = self.xml(sheet)?.cell(row, col);
             let Some(f) = cell.and_then(|e| e.child("f").cloned()) else {
@@ -583,7 +583,7 @@ impl Editor<'_> {
         Ok(())
     }
 
-    fn relocate(&mut self, cut: Cut) -> Result<(), String> {
+    pub fn relocate(&mut self, cut: Cut) -> Result<(), String> {
         let names = [cut.source, cut.target].map(|s| self.sheet_name(s).to_owned());
         self.expand_users(cut.source)?;
         if !cut.is_same_sheet() {

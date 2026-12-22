@@ -105,6 +105,17 @@ pub fn read_block(
     blocks: &[Area],
     is_scatter: bool,
 ) -> Result<ChartData, String> {
+    read_block_by(book, sheet, blocks, is_scatter, None)
+}
+
+/// The same, where "in_columns" says whether each series is a column when that is known.
+pub fn read_block_by(
+    book: &Workbook,
+    sheet: usize,
+    blocks: &[Area],
+    is_scatter: bool,
+    in_columns: Option<bool>,
+) -> Result<ChartData, String> {
     let sheet = &book.sheets[sheet];
     let used = sheet.used_area().ok_or("The sheet is empty.")?;
     let mut areas = Vec::new();
@@ -118,7 +129,7 @@ pub fn read_block(
     }
     let first = *areas.first().ok_or("Give the range of the data.")?;
     let is_down = if areas.len() == 1 {
-        first.rows() >= first.cols()
+        in_columns.unwrap_or(first.rows() >= first.cols())
     } else if areas
         .iter()
         .all(|a| (a.top, a.bottom) == (first.top, first.bottom))
@@ -201,6 +212,22 @@ pub fn read_block(
 
 /// The range that a chart was made from, when all it shows comes from one block.
 pub fn range_of(book: &Workbook, own_sheet: &str, chart: &Chart) -> Option<String> {
+    let (sheet, blocks) = find_blocks(book, chart, true)?;
+    let mut texts: Vec<String> = blocks.iter().map(Area::to_string).collect();
+    let name = &book.sheets[sheet].name;
+    if name != own_sheet {
+        texts[0] = full_name(name, blocks[0]);
+    }
+    Some(texts.join(", "))
+}
+
+/// The sheet and the blocks of cells that a chart shows, whichever way its series run.
+pub fn blocks_of(book: &Workbook, chart: &Chart) -> Option<(usize, Vec<Area>)> {
+    find_blocks(book, chart, false)
+}
+
+/// "by_shape" asks for blocks whose shape alone says which way the series run.
+fn find_blocks(book: &Workbook, chart: &Chart, by_shape: bool) -> Option<(usize, Vec<Area>)> {
     let mut sheet = None;
     let mut read = |reference: &str| {
         let (name, address) = split_range(reference).ok()?;
@@ -260,16 +287,9 @@ pub fn range_of(book: &Workbook, own_sheet: &str, chart: &Chart) -> Option<Strin
                 _ => blocks.push(line),
             }
         }
-        let read = read_block(book, sheet, &blocks, is_scatter).ok()?;
-        if read != data {
-            return None;
-        }
-        let mut texts: Vec<String> = blocks.iter().map(Area::to_string).collect();
-        let name = &book.sheets[sheet].name;
-        if name != own_sheet {
-            texts[0] = full_name(name, blocks[0]);
-        }
-        Some(texts.join(", "))
+        let in_columns = (!by_shape).then_some(is_down);
+        let read = read_block_by(book, sheet, &blocks, is_scatter, in_columns).ok()?;
+        (read == data).then_some((sheet, blocks))
     })
 }
 

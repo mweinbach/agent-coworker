@@ -105,6 +105,7 @@ fn read_names(names: &[(String, String)], book: &mut Workbook) {
                 sheet: None,
                 formula: formula.to_owned(),
                 hidden: false,
+                comment: String::new(),
             });
         }
     }
@@ -281,7 +282,7 @@ fn read_xls_file(bytes: &[u8]) -> Result<Workbook, String> {
         // Row heights and looks are only useful near cells that are there.
         sheet
             .rows
-            .retain(|_, r| !r.cells.is_empty() || r.hidden || r.custom_height);
+            .retain(|_, r| !r.cells.is_empty() || r.hidden || r.custom_height || r.level > 0);
         book.sheets.push(sheet);
     }
     note_unread(&mut book, unread);
@@ -524,6 +525,9 @@ impl Globals {
                 },
             },
             number_format,
+            unlocked: short(4) & 1 == 0,
+            hides_formula: short(4) & 2 != 0,
+            cell_style: None,
         }
     }
 }
@@ -674,6 +678,8 @@ fn read_look(stream: &[u8], start: usize, formats: usize) -> (SheetLook, usize) 
                 let data = sheet.rows.row_mut(u32::from(row));
                 data.height = Some(f32::from(height & 0x7FFF) / 20.0);
                 data.hidden = flags & 0x20 != 0;
+                data.level = (flags & 7) as u8;
+                data.collapsed = flags & 0x10 != 0;
                 data.custom_height = flags & 0x40 != 0;
                 if flags & 0x80 != 0 {
                     data.style = style(u16_at(body, 14).map(|s| s & 0x0FFF));
@@ -690,6 +696,8 @@ fn read_look(stream: &[u8], start: usize, formats: usize) -> (SheetLook, usize) 
                         last: u32::from(last.min(255)),
                         width: Some(f64::from(width) / 256.0),
                         hidden: field(4).is_some_and(|f| f & 1 != 0),
+                        level: field(4).map_or(0, |f| (f >> 8 & 7) as u8),
+                        collapsed: field(4).is_some_and(|f| f & 0x1000 != 0),
                         style: style(field(3)),
                     });
                 }

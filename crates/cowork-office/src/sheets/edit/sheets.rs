@@ -68,6 +68,25 @@ impl Editor<'_> {
                 self.change_macros(changes, password.as_deref())
             }
             Action::AddSheet { name, position } => self.add_sheet(name, *position),
+            Action::CopySheet {
+                sheet,
+                name,
+                position,
+            } => self.copy_sheet(sheet, name.as_deref(), *position),
+            Action::ProtectSheet {
+                sheet,
+                password,
+                allow,
+            } => self.protect_sheet(sheet, password, allow),
+            Action::UnprotectSheet { sheet, password } => self.unprotect_sheet(sheet, password),
+            Action::ProtectWorkbook { password } => self.protect_workbook(password),
+            Action::UnprotectWorkbook { password } => self.unprotect_workbook(password),
+            Action::AllowEdits {
+                sheet,
+                name,
+                range,
+                password,
+            } => self.allow_edits(sheet, name, range.as_deref(), password),
             Action::RenameSheet { sheet, name } => self.rename_sheet(sheet, name),
             Action::DeleteSheet { sheet } => self.delete_sheet(sheet),
             Action::MoveSheet { sheet, position } => self.move_sheet(sheet, *position),
@@ -77,9 +96,12 @@ impl Editor<'_> {
                 tab_color,
                 gridlines,
                 active,
+                view,
             } => {
                 let sheet = self.sheet(sheet)?;
-                self.sheet_view(sheet, *hidden, tab_color, *gridlines, *active)
+                let done = self.sheet_view(sheet, *hidden, tab_color, *gridlines, *active)?;
+                self.change_view(sheet, view)?;
+                Ok(done)
             }
             Action::Merge {
                 range,
@@ -107,6 +129,7 @@ impl Editor<'_> {
                 let sheet = self.sheet(sheet)?;
                 self.freeze(sheet, *rows, *columns)
             }
+            Action::Outline(change) => self.outline(change),
             Action::InsertRows { .. }
             | Action::DeleteRows { .. }
             | Action::InsertColumns { .. }
@@ -115,13 +138,13 @@ impl Editor<'_> {
         }
     }
 
-    fn sheet_list(&mut self) -> Result<&mut Element, String> {
+    pub fn sheet_list(&mut self) -> Result<&mut Element, String> {
         self.workbook_changed = true;
         let list = self.file.workbook.root.child_mut("sheets");
         list.ok_or_else(|| "The workbook has no list of sheets.".to_owned())
     }
 
-    fn check_new_name(&self, name: &str, except: Option<usize>) -> Result<(), String> {
+    pub fn check_new_name(&self, name: &str, except: Option<usize>) -> Result<(), String> {
         check_sheet_name(name)?;
         let taken = self
             .file
@@ -140,12 +163,21 @@ impl Editor<'_> {
         const XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="A1"/><sheetViews><sheetView workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="15"/><sheetData/><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>"#;
         let part = self.file.package.free_name("xl/worksheets/sheet", "xml");
-        self.file.package.add_part(&part, SHEET_TYPE, XML)?;
+        let last = self.enter_sheet(name, &part, SheetXml::parse(XML.into(), 1)?.0)?;
+        if let Some(position) = position {
+            self.reorder(last, position)?;
+        }
+        Ok(format!("Added sheet \"{name}\"."))
+    }
+
+    /// Puts a new sheet at the end of the list and returns its place.
+    pub fn enter_sheet(&mut self, name: &str, part: &str, xml: SheetXml) -> Result<usize, String> {
+        self.file.package.add_part(part, SHEET_TYPE, "")?;
         let owner = self.file.workbook_part.clone();
         let link = self
             .file
             .package
-            .add_relationship(&owner, "worksheet", &part)?;
+            .add_relationship(&owner, "worksheet", part)?;
         let id_name = self.relationship_attribute();
         let list = self.sheet_list()?;
         let next = list
@@ -162,14 +194,13 @@ impl Editor<'_> {
         self.file.sheets.push(SheetFile {
             name: name.to_owned(),
             visibility: Visibility::Visible,
-            part,
-            xml: Some(SheetXml::parse(XML.into(), 1)?.0),
+            part: part.to_owned(),
+            xml: Some(xml),
         });
         let last = self.file.sheets.len() - 1;
-        if let Some(position) = position {
-            self.reorder(last, position)?;
-        }
-        Ok(format!("Added sheet \"{name}\"."))
+        // The part is written with the others when the file is saved.
+        self.dirty_sheets.insert(last);
+        Ok(last)
     }
 
     /// The name of the attribute that links to other parts, with the prefix the workbook uses.
@@ -190,7 +221,7 @@ impl Editor<'_> {
     }
 
     /// Moves a sheet to a place counted from 1.
-    fn reorder(&mut self, from: usize, position: usize) -> Result<(), String> {
+    pub fn reorder(&mut self, from: usize, position: usize) -> Result<(), String> {
         let count = self.file.sheets.len();
         if position == 0 || position > count {
             return Err(format!("\"position\" is between 1 and {count}."));
@@ -489,7 +520,7 @@ impl Editor<'_> {
         Ok(())
     }
 
-    fn view_mut(&mut self, sheet: usize) -> Result<&mut Element, String> {
+    pub fn view_mut(&mut self, sheet: usize) -> Result<&mut Element, String> {
         let xml = self.xml_mut(sheet)?;
         let views = xml.doc.root.ensure_ordered("sheetViews", ORDER);
         let view = views.ensure_ordered("sheetView", &["sheetView"]);
@@ -882,7 +913,7 @@ impl Editor<'_> {
         Ok(())
     }
 
-    fn rewrite_cells(
+    pub fn rewrite_cells(
         &mut self,
         sheet: usize,
         change: impl Fn(&str) -> String + Sync,
@@ -929,7 +960,7 @@ impl Editor<'_> {
         Ok(())
     }
 
-    fn rewrite_rules(
+    pub fn rewrite_rules(
         &mut self,
         sheet: usize,
         change: impl Fn(&str) -> String,

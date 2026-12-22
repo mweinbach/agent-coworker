@@ -8,7 +8,7 @@ use serde_json::{Value as Json, json};
 
 use super::{
     Change, INPUT, Menu, SheetView, ask, bars, change, chart_card, clear_contents, clips, copy,
-    drawings, format, icons, macros, pivots, rgb, slicers, view, view_mut,
+    drawings, format, icons, links, macros, pivots, rgb, slicers, view, view_mut,
 };
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
@@ -271,6 +271,9 @@ fn cell_rows(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         rows.push(copy_row("Cut", "cmd+x", true));
     }
     rows.push(copy_row("Copy", "cmd+c", false));
+    if v.link().is_some() {
+        rows.push(item("Open link", links::follow).build(k, t));
+    }
     let ask_row = item("Ask agent about this", ask).build(k, t);
     if !v.can_edit {
         rows.extend([base::menu_separator(t), ask_row]);
@@ -410,12 +413,22 @@ fn tab_rows(v: &SheetView, index: usize, k: &Kit, t: &ThemeTokens) -> Vec<El> {
     }
     rows.push(base::menu_separator(t));
     rows.push(
-        makes("Delete", json!({"op": "delete_sheet", "sheet": name}))
+        item("Delete", move |s, _| delete_sheet(s, &name))
             .danger(true)
             .disabled(shown < 2)
             .build(k, t),
     );
     rows
+}
+
+pub(super) fn delete_sheet(s: &mut AppState, name: &str) {
+    let ops = vec![json!({"op": "delete_sheet", "sheet": name})];
+    // Code of the workbook that listens to this runs first.
+    if view_mut(s).is_some_and(|v| v.asks_before_delete(name, ops.clone())) {
+        macros::go_on(s);
+        return;
+    }
+    change(s, Change::edit(ops));
 }
 
 /// The types that the chosen chart can have.
@@ -431,7 +444,7 @@ fn kind_rows(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
 
 /// Adds the open menu of the spreadsheet editor to the window's top layer.
 pub(crate) fn push_menus(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
-    macros::push_dialog(s, k, t, layer);
+    macros::push_windows(s, k, t, layer);
     let Some(v) = view(s) else { return };
     let Some(menu) = &v.menu else { return };
     let motion = s.motion_tokens();

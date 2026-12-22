@@ -234,6 +234,8 @@ fn fit_columns(book: &mut Workbook) {
             last: col,
             width: Some(width),
             hidden: false,
+            level: 0,
+            collapsed: false,
             style: None,
         })
         .collect();

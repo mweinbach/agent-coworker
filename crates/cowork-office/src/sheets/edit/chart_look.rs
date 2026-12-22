@@ -5,7 +5,7 @@ use super::drawings::{CHART, SERIES, fitting, is_axis, is_plot, set_title, wante
 use super::objects::required_color;
 use crate::sheets::xml::Element;
 
-const LEGEND: &[&str] = &[
+pub const LEGEND: &[&str] = &[
     "legendPos",
     "legendEntry",
     "layout",
@@ -14,7 +14,7 @@ const LEGEND: &[&str] = &[
     "txPr",
     "extLst",
 ];
-const AXIS: &[&str] = &[
+pub const AXIS: &[&str] = &[
     "axId",
     "scaling",
     "delete",
@@ -31,8 +31,22 @@ const AXIS: &[&str] = &[
     "crossAx",
     "crosses",
     "crossesAt",
+    "crossBetween",
+    "auto",
+    "lblAlgn",
+    "lblOffset",
+    "baseTimeUnit",
+    "majorUnit",
+    "majorTimeUnit",
+    "minorUnit",
+    "minorTimeUnit",
+    "dispUnits",
+    "tickLblSkip",
+    "tickMarkSkip",
+    "noMultiLvlLbl",
+    "extLst",
 ];
-const LABELS: &[&str] = &[
+pub const LABELS: &[&str] = &[
     "dLbl",
     "delete",
     "numFmt",
@@ -50,7 +64,7 @@ const LABELS: &[&str] = &[
     "leaderLines",
     "extLst",
 ];
-const POINT: &[&str] = &[
+pub const POINT: &[&str] = &[
     "idx",
     "invertIfNegative",
     "marker",
@@ -60,8 +74,8 @@ const POINT: &[&str] = &[
     "pictureOptions",
     "extLst",
 ];
-const MARKER: &[&str] = &["symbol", "size", "spPr", "extLst"];
-const FILLS: &[&str] = &[
+pub const MARKER: &[&str] = &["symbol", "size", "spPr", "extLst"];
+pub const FILLS: &[&str] = &[
     "noFill",
     "solidFill",
     "gradFill",
@@ -69,7 +83,7 @@ const FILLS: &[&str] = &[
     "pattFill",
     "grpFill",
 ];
-const SHAPE: &[&str] = &[
+pub const SHAPE: &[&str] = &[
     "xfrm",
     "custGeom",
     "prstGeom",
@@ -194,7 +208,7 @@ fn for_each_series(area: &mut Element, mut change: impl FnMut(&str, &mut Element
     }
 }
 
-fn change_legend(body: &mut Element, place: &str, root: &Element) -> Result<(), String> {
+pub fn change_legend(body: &mut Element, place: &str, root: &Element) -> Result<(), String> {
     let place = match place {
         "none" => {
             body.remove_all("legend");
@@ -275,7 +289,7 @@ fn fill(shape: &mut Element, color: &str, root: &Element) {
 }
 
 /// A line inside a shape, which is made when it is missing.
-fn line_of<'a>(shape: &'a mut Element, root: &Element) -> &'a mut Element {
+pub fn line_of<'a>(shape: &'a mut Element, root: &Element) -> &'a mut Element {
     if shape.child("ln").is_none() {
         let line = fitting(Element::new("a:ln"), root);
         shape.insert_ordered(line, SHAPE);
@@ -342,7 +356,7 @@ fn color_slice(area: &mut Element, index: usize, color: &str, root: &Element) ->
 }
 
 /// Slices are listed in their order.
-fn insert_point(ser: &mut Element, point: Element, index: usize) {
+pub fn insert_point(ser: &mut Element, point: Element, index: usize) {
     let later = ser.children.iter().position(|node| match node {
         crate::sheets::xml::Node::Element(e) if e.local() == "dPt" => e
             .child("idx")

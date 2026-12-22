@@ -8,6 +8,7 @@
 pub mod cache;
 pub mod change;
 pub mod compute;
+pub mod find;
 pub mod group;
 pub mod looks;
 pub mod read;

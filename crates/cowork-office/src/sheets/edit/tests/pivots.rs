@@ -669,3 +669,55 @@ fn random_layouts_stay_whole_and_agree_with_the_data() {
         }
     }
 }
+
+#[test]
+fn formulas_can_read_a_value_of_a_pivot_table() {
+    let bytes = with_pivot(json!({
+        "rows": ["Region", "Product"], "columns": ["Day"], "filters": ["Units"], "values": ["Sales"],
+        "fields": {"Day": {"group": {"by": ["years"]}}}
+    }));
+    let cases = [
+        (r#"GETPIVOTDATA("Sales",Pivot!$A$3)"#, "420"),
+        (
+            r#"GETPIVOTDATA("Sum of Sales",Pivot!A5,"Region","North")"#,
+            "180",
+        ),
+        (
+            r#"GETPIVOTDATA("sales",Pivot!A5,"product","desk","region","North")"#,
+            "150",
+        ),
+        (
+            r#"GETPIVOTDATA("Sales",Pivot!A5,"Region","North","Product","Desk","Day",2025)"#,
+            "50",
+        ),
+        (
+            r#"GETPIVOTDATA("Sales",Pivot!A5,"Region","South","Day","2025")"#,
+            "0",
+        ),
+        // Not shown there: a product on its own, an unknown item, a field without a place.
+        (
+            r#"GETPIVOTDATA("Sales",Pivot!A5,"Product","Desk")"#,
+            "#REF!",
+        ),
+        (r#"GETPIVOTDATA("Sales",Pivot!A5,"Region","West")"#, "#REF!"),
+        (r#"GETPIVOTDATA("Costs",Pivot!A5)"#, "#REF!"),
+        (r#"GETPIVOTDATA("Sales",Pivot!A5,"Units",3)"#, "#REF!"),
+        (r#"GETPIVOTDATA("Sales",Notes!Z1)"#, "#REF!"),
+    ];
+    let formulas: Vec<Json> = cases.iter().map(|c| json!([format!("={}", c.0)])).collect();
+    let bytes = apply(
+        &bytes,
+        json!({"op": "set", "range": "Notes!A1", "values": formulas}),
+    );
+    let found = rows(&bytes, "Notes", "A1:A10");
+    for ((formula, expected), found) in cases.iter().zip(&found) {
+        assert_eq!(found, expected, "{formula}\n{:?}", whole(&bytes));
+    }
+    // They follow a refresh, also when the lines move.
+    let bytes = apply(
+        &bytes,
+        json!({"op": "set", "range": "Data!A2", "values": [["Alaska", "Desk", 45300, 1000, 1]]}),
+    );
+    let bytes = apply(&bytes, json!({"op": "refresh_pivot"}));
+    assert_eq!(rows(&bytes, "Notes", "A1:A3"), ["1320", "80", "50"]);
+}

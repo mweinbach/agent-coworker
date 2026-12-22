@@ -63,6 +63,14 @@ struct Update {
 }
 
 impl Update {
+    /// Takes over new fields and groups, which belong to the data that all its pivot tables share.
+    fn take_fields(&mut self, pivot: &Pivot) {
+        self.cache.fields.clone_from(&pivot.cache.fields);
+        let count = self.cache.fields.len();
+        self.origin.resize(count, None);
+        self.data.columns.resize(count, Vec::new());
+    }
+
     fn moves(&self) -> Moves {
         moves(&self.old, &self.cache, &self.origin)
     }
@@ -529,6 +537,7 @@ impl Editor<'_> {
         if at.is_some() {
             pivot.area = Area::cell(corner.0.saturating_add(pivot.rows_above()), corner.1);
         }
+        update.take_fields(&pivot);
         self.add_parts(sheet, &mut pivot, &mut update)?;
         let job = Job {
             sheet,
@@ -618,13 +627,7 @@ impl Editor<'_> {
             pivot.name = check_pivot_name(new, &taken)?;
         }
         apply(&mut pivot, wish)?;
-        // New fields and groups belong to the data that all its pivot tables share.
-        update.cache.fields.clone_from(&pivot.cache.fields);
-        update.origin.resize(update.cache.fields.len(), None);
-        update
-            .data
-            .columns
-            .resize(update.cache.fields.len(), Vec::new());
+        update.take_fields(&pivot);
         let name = pivot.name.clone();
         let job = Job {
             sheet,

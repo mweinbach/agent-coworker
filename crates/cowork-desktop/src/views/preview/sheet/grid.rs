@@ -502,6 +502,7 @@ fn drag_handle(s: &mut AppState, d: &mut rune::Drag, tx: &mut Tx) {
             if !d.cancelled() {
                 fill_to(s, to);
             }
+            focus_input(tx);
         }
         _ => {}
     }
@@ -568,6 +569,7 @@ fn drag_edge(s: &mut AppState, is_column: bool, index: u32, d: &mut rune::Drag, 
             if !d.cancelled() && (d.clicks == 2 || by.abs() * unit > 1.0) && commit(s) {
                 change(s, Change::edit(vec![op]));
             }
+            focus_input(tx);
         }
     }
     tx.settle();
@@ -957,7 +959,10 @@ impl SheetView {
                     v.scroll[axis] = (from + by / f64::from(free) * end).clamp(0.0, end);
                     tx.wake_after(Duration::ZERO);
                 }
-                (Phase::Up, _) => v.drag = None,
+                (Phase::Up, _) => {
+                    v.drag = None;
+                    focus_input(tx);
+                }
                 _ => {}
             }
             tx.settle();

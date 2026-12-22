@@ -99,9 +99,11 @@ pub(super) fn beside(s: &AppState, word: &Word, slot: Slot, k: &Kit, t: &ThemeTo
         .on_layout_tx(
             move |s: &mut AppState, [_, _, w, _], tx| match slot.get_mut(s) {
                 Some(word)
-                    if word
-                        .wide
-                        .is_none_or(|had| (had >= SIDE_BY_SIDE) != (w >= SIDE_BY_SIDE)) =>
+                    if word.wide.is_none_or(|had| {
+                        [SIDE_BY_SIDE, bar::NARROW]
+                            .iter()
+                            .any(|edge| (had >= *edge) != (w >= *edge))
+                    }) =>
                 {
                     word.wide = Some(w);
                     tx.instant();

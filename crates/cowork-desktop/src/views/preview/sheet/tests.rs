@@ -317,6 +317,26 @@ fn the_pointer_chooses_ranges_rows_and_columns_and_fills() {
     drag(&mut rt, handle, to);
     assert_eq!(chosen(&rt), "A1:A6");
     assert_eq!(input(&rt, "A6"), "6");
+    // The keyboard still belongs to the cells.
+    press_key(&mut rt, Key::Command('z'), CMD);
+    assert_eq!(input(&rt, "A6"), "");
+}
+
+#[test]
+fn the_keyboard_stays_with_the_cells_after_other_drags() {
+    let mut rt = workbook(json!([[1, 2], [3, 4]]));
+    click(&mut rt, "A1");
+    let [x, y, ..] = rt.presented("spreadsheet-grid").unwrap().0;
+    let edge = (x + grid::cell_edge(&rt.state, "A1") - 2.0, y + 5.0);
+    drag(&mut rt, edge, (edge.0 + 40.0, edge.1));
+    let wider = x + grid::cell_edge(&rt.state, "A1");
+    assert!(wider > edge.0 + 30.0, "the column did not grow");
+    press_key(&mut rt, Key::Right, NONE);
+    assert_eq!(chosen(&rt), "B1");
+    let bar = rt.find("sheet-scroll-down").unwrap();
+    drag(&mut rt, bar, (bar.0, bar.1 + 30.0));
+    press_key(&mut rt, Key::Down, NONE);
+    assert_eq!(chosen(&rt), "B2");
 }
 
 #[test]

@@ -143,6 +143,8 @@ const ALIGNS: [(&str, TextAlign, &Icon); 4] = [
     ("Justify", TextAlign::Justify, &JUSTIFY),
 ];
 const PICKER: [usize; 2] = [6, 8];
+/// Too narrow for whole words at the bottom.
+pub(super) const NARROW: f32 = 420.;
 
 fn toggle_menu(s: &mut AppState, slot: Slot, menu: Menu) {
     if let Some(word) = slot.get_mut(s) {
@@ -260,7 +262,7 @@ pub(super) fn toolbar(word: &Word, k: &Kit, t: &ThemeTokens) -> El {
                 Menu::Style,
                 style_label(&look.style),
                 "Paragraph style",
-                116.,
+                136.,
                 k,
                 t,
             )
@@ -434,7 +436,13 @@ pub(super) fn place(word: &Word) -> String {
     } else {
         word.view.page_in_view()
     };
-    format!("Page {} of {}", page + 1, placed.pages.len().max(1))
+    let (page, count) = (page + 1, placed.pages.len().max(1));
+    // Beside a chat there is little room next to the buttons.
+    if word.editable && word.wide.is_some_and(|w| w < NARROW) {
+        format!("{page} / {count}")
+    } else {
+        format!("Page {page} of {count}")
+    }
 }
 
 pub(super) fn preview_bar(word: &Word, slot: Slot, k: &Kit, t: &ThemeTokens) -> El {

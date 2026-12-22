@@ -450,6 +450,21 @@ fn fields() -> Value {
         ),
         ("new_name", text()),
         ("overwrite", flag()),
+        ("pivot", text()),
+        ("pivots", json!({ "type": "array", "items": text() })),
+        ("table", text()),
+        ("field", text()),
+        ("slicer", text()),
+        ("timeline", flag()),
+        ("level", text()),
+        (
+            "select",
+            json!({ "type": "array", "items": { "type": ["string", "number", "boolean"] } }),
+        ),
+        ("clear", flag()),
+        ("caption", text()),
+        ("show_caption", flag()),
+        ("row_height", number()),
         ("filters", json!({ "type": "array", "items": text() })),
         (
             "fields",
@@ -510,7 +525,7 @@ impl BuiltinTool for SheetEditTool {
     }
 
     fn description(&self) -> &str {
-        "Edit an Excel spreadsheet or workbook (.xlsx, .xlsm) or a CSV/TSV file: set cells and formulas, format, insert or delete rows and columns, sort, add sheets, tables, charts, pictures, conditional formatting, validation, and print settings. Formulas are recalculated, and everything else in the file stays as it is. Also converts: an .xls, .xlsb, .ods, or .csv file with an 'output' that ends in .xlsx, or a sheet to .csv."
+        "Edit an Excel spreadsheet or workbook (.xlsx, .xlsm) or a CSV/TSV file: set cells and formulas, format, insert or delete rows and columns, sort, add sheets, tables, pivot tables, slicers, charts, pictures, conditional formatting, validation, and print settings. Formulas are recalculated, and everything else in the file stays as it is. Also converts: an .xls, .xlsb, .ods, or .csv file with an 'output' that ends in .xlsx, or a sheet to .csv."
     }
 
     fn input_schema(&self) -> Value {

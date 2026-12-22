@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value as Json;
 
 use super::DrawingClip;
-use crate::sheets::pivot::change::Wish;
+use crate::sheets::pivot::change::{Label, Wish};
 
 /// Tells a field that is null from one that is missing.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -415,6 +415,44 @@ pub enum Action {
         name: String,
         sheet: Option<String>,
     },
+    /// Puts buttons or a timeline on a sheet that filter a pivot table or a table.
+    AddSlicer {
+        pivot: Option<String>,
+        table: Option<String>,
+        field: String,
+        #[serde(default)]
+        timeline: bool,
+        /// The sheet of the pivot table.
+        sheet: Option<String>,
+        at: Option<String>,
+        caption: Option<String>,
+        columns: Option<u32>,
+        style: Option<String>,
+        width: Option<f64>,
+        height: Option<f64>,
+    },
+    ChangeSlicer {
+        slicer: String,
+        caption: Option<String>,
+        show_caption: Option<bool>,
+        columns: Option<u32>,
+        row_height: Option<f64>,
+        style: Option<String>,
+        level: Option<String>,
+        /// All pivot tables that it filters.
+        pivots: Option<Vec<String>>,
+    },
+    /// Chooses what a slicer or timeline lets through.
+    Slice {
+        slicer: String,
+        select: Option<Vec<Label>>,
+        from: Option<Label>,
+        to: Option<Label>,
+        #[serde(default)]
+        clear: bool,
+        #[serde(default)]
+        overwrite: bool,
+    },
     DefineName {
         name: String,
         refers_to: String,
@@ -663,6 +701,21 @@ pub const USAGE: &[(&str, &str, &str)] = &[
         "refresh_pivot",
         r#"{"op":"refresh_pivot","name":"PivotTable1"}"#,
         r#"Reads the data again. Without a name, all pivot tables are refreshed, or those of "sheet"."#,
+    ),
+    (
+        "add_slicer",
+        r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Region","caption":"Sales region","columns":2}"#,
+        r#"Buttons that filter a pivot table by one of its fields, also one that is nowhere in it. "timeline": true makes a timeline for a field with dates instead. With "table" instead of "pivot" it filters the rows of a table by a column. Without "at" it goes beside what it filters. Optional: "sheet", "width" and "height" in points, "style" (SlicerStyleLight1 to 6, SlicerStyleDark1 to 6). Move and delete it with place_drawing and delete_drawing."#,
+    ),
+    (
+        "slice",
+        r#"{"op":"slice","slicer":"Region","select":["North"]}"#,
+        r#"Chooses the items that a slicer lets through. A timeline takes "from" and "to", such as "2024-01-01" and "2024-03-31". "clear": true shows everything again."#,
+    ),
+    (
+        "change_slicer",
+        r#"{"op":"change_slicer","slicer":"Region","caption":"Region","columns":1,"pivots":["PivotTable1"]}"#,
+        r#"Give only what changes: "caption", "show_caption", "columns", "row_height", "style", and "level" of a timeline (years, quarters, months, days). "pivots" is the complete list of pivot tables that it filters, which have to share their data."#,
     ),
     (
         "delete_pivot",

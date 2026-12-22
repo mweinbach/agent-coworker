@@ -1,6 +1,6 @@
 //! Changes to the layout of a pivot table, as a person or a model asks for them.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -209,6 +209,15 @@ fn fill_items(pivot: &mut Pivot, field: usize) {
     pivot.fields[field].items = items;
 }
 
+/// Hides all items but one, when there is one.
+fn show_only(field: &mut PivotField, only: Option<u32>) {
+    if let Some(only) = only {
+        for item in &mut field.items {
+            item.hidden = item.item != only;
+        }
+    }
+}
+
 /// Puts fields among the rows, columns, and filters, and takes them away from where they were.
 fn place_fields(pivot: &mut Pivot, wish: &Wish) -> Result<(), String> {
     let get =
@@ -285,26 +294,35 @@ fn place_fields(pivot: &mut Pivot, wish: &Wish) -> Result<(), String> {
                 fill_items(pivot, field);
             }
             (true, false) => {
-                pivot.fields[field].items.clear();
+                let page = old_pages.iter().find(|p| p.field == field);
+                if pivot.sliced.contains(&field) {
+                    // Its slicer goes on filtering by it.
+                    show_only(&mut pivot.fields[field], page.and_then(|p| p.item));
+                    pivot
+                        .filters
+                        .retain(|f| f.field != field || !f.kind.needs_value());
+                } else {
+                    pivot.fields[field].items.clear();
+                    pivot.filters.retain(|f| f.field != field);
+                }
                 pivot.fields[field].order_by = None;
                 pivot.fields[field].order_in.clear();
-                pivot.filters.retain(|f| f.field != field);
             }
             (true, true) => {
                 // One chosen item of a filter stays chosen as the only one that is shown.
                 let old = old_pages.iter().find(|p| p.field == field);
-                if let Some(only) = old.and_then(|p| p.item).filter(|_| !is_page) {
-                    for item in &mut pivot.fields[field].items {
-                        item.hidden = item.item != only;
-                    }
-                }
+                let only = old.and_then(|p| p.item).filter(|_| !is_page);
+                show_only(&mut pivot.fields[field], only);
             }
             (false, false) => {}
         }
         if is_page {
             let own = &mut pivot.fields[field];
             own.several |= own.items.iter().any(|i| i.hidden);
-            pivot.filters.retain(|f| f.field != field);
+            let is_sliced = pivot.sliced.contains(&field);
+            pivot
+                .filters
+                .retain(|f| f.field != field || is_sliced && f.kind.is_by_date());
         }
     }
     Ok(())
@@ -622,7 +640,7 @@ fn change_field(pivot: &mut Pivot, name: &str, wish: &FieldWish) -> Result<(), S
     if !needs_items {
         return Ok(());
     }
-    if !pivot.is_on_axis(field) {
+    if !pivot.can_filter(field) {
         return Err(format!(
             "\"{name}\" is not in the rows, columns, or filters. Put it there first."
         ));
@@ -818,6 +836,41 @@ fn choose(pivot: &mut Pivot, field: usize, hidden: &[bool]) -> Result<(), String
     // A choice by hand replaces filters by name or value.
     pivot.filters.retain(|f| f.field != field);
     Ok(())
+}
+
+/// Chooses the items of a field that another pivot table of the same data has chosen. Returns whether
+/// that changes anything.
+pub fn choose_like(pivot: &mut Pivot, field: usize, other: &Pivot) -> Result<bool, String> {
+    fill_items(pivot, field);
+    let items = other.fields[field].items.iter();
+    let chosen: HashMap<u32, bool> = items.map(|i| (i.item, other.is_chosen(field, i))).collect();
+    let own = &pivot.fields[field].items;
+    let is_chosen: Vec<bool> = own.iter().map(|i| pivot.is_chosen(field, i)).collect();
+    let hidden: Vec<bool> = own
+        .iter()
+        .zip(&is_chosen)
+        .map(|(item, was)| !chosen.get(&item.item).unwrap_or(was))
+        .collect();
+    if is_chosen
+        .iter()
+        .zip(&hidden)
+        .all(|(was, hides)| was != hides)
+    {
+        return Ok(false);
+    }
+    choose(pivot, field, &hidden)?;
+    Ok(true)
+}
+
+/// Lets all items of a field in again that is nowhere in the table and no longer has a slicer.
+pub fn let_go(pivot: &mut Pivot, field: usize) {
+    if !pivot.is_on_axis(field) && !pivot.sliced.contains(&field) {
+        pivot.fields[field].items.clear();
+    }
+    let is_placed = |axis: &[Axis]| axis.contains(&Axis::Field(field));
+    if !is_placed(&pivot.rows) && !is_placed(&pivot.columns) {
+        pivot.filters.retain(|f| f.field != field);
+    }
 }
 
 fn free_field_name(cache: &Cache, name: &str) -> Arc<str> {
@@ -1139,6 +1192,9 @@ pub fn apply(pivot: &mut Pivot, wish: &Wish) -> Result<(), String> {
         }
     }
     place_fields(pivot, wish)?;
+    for at in 0..pivot.sliced.len() {
+        fill_items(pivot, pivot.sliced[at]);
+    }
     for (name, field) in &wish.fields {
         if let Some(wish) = &field.group {
             group(pivot, name, wish.as_ref())?;
@@ -1326,6 +1382,7 @@ pub fn rebase(
         }
     });
     new.data = kept.into_iter().map(|k| k.1).collect();
+    new.sliced = pivot.sliced.iter().filter_map(|f| place(*f)).collect();
     new.cache = cache;
     place_values(&mut new);
     (new, gone)

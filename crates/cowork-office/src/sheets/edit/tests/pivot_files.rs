@@ -1,6 +1,8 @@
 //! Pivot tables as other programs write them, also when they are damaged.
 
-use super::pivots::{CACHE, RECORDS, TABLE, apply, check_pivots, error, pivot, rows, simple};
+use super::pivots::{
+    CACHE, RECORDS, Random, TABLE, apply, check_pivots, error, pivot, rows, simple,
+};
 use super::*;
 
 /// Changes the text of a part.
@@ -169,61 +171,11 @@ fn damaged_pivot_parts_never_stop_the_program() {
         json!({"op": "change_pivot", "name": "PivotTable1", "rows": ["Region", "Year"], "filters": [],
             "fields": {"Year": {"group": {"by": 1}}}}),
     );
-    let mut random = super::pivots::Random(11);
-    let words = [
-        "-1",
-        "4294967295",
-        "99999999999999999999",
-        "0",
-        "NaN",
-        "1e308",
-        "A1:XFD1048576",
-        "",
-        "x",
-        "2",
-    ];
+    let mut random = Random(11);
     let mut read_well = 0;
     for step in 0..600 {
         let part = [CACHE, RECORDS, TABLE][step % 3];
-        let broken = patched_loosely(&bytes, part, |text| {
-            for _ in 0..=random.below(3) {
-                match random.below(5) {
-                    // Another value for an attribute.
-                    0..=2 => {
-                        let quotes: Vec<usize> =
-                            text.match_indices("=\"").map(|m| m.0 + 2).collect();
-                        let at = quotes[random.below(quotes.len())];
-                        let Some(end) = text[at..].find('"') else {
-                            continue;
-                        };
-                        text.replace_range(at..at + end, words[random.below(words.len())]);
-                    }
-                    // An element that is there twice or not at all.
-                    3 => {
-                        let starts: Vec<usize> = text.match_indices('<').map(|m| m.0).collect();
-                        let at = starts[random.below(starts.len())];
-                        let Some(end) = text[at..].find("/>") else {
-                            continue;
-                        };
-                        let own = text[at..at + end + 2].to_owned();
-                        if own[1..].contains('<') {
-                            continue;
-                        }
-                        let again = if random.below(2) == 0 {
-                            own.repeat(3)
-                        } else {
-                            String::new()
-                        };
-                        text.replace_range(at..at + end + 2, &again);
-                    }
-                    _ if random.below(8) == 0 => text.truncate(random.below(text.len())),
-                    _ => {}
-                }
-                if text.len() < 200 {
-                    break;
-                }
-            }
-        });
+        let broken = patched_loosely(&bytes, part, |text| damage(text, &mut random));
         let Ok(file) = XlsxFile::open(&broken) else {
             continue;
         };
@@ -257,7 +209,59 @@ fn damaged_pivot_parts_never_stop_the_program() {
     );
 }
 
-fn patched_loosely(bytes: &[u8], part: &str, change: impl FnOnce(&mut String)) -> Vec<u8> {
+/// Changes a few values and elements of a part, or cuts it off.
+pub fn damage(text: &mut String, random: &mut Random) {
+    const WORDS: [&str; 10] = [
+        "-1",
+        "4294967295",
+        "99999999999999999999",
+        "0",
+        "NaN",
+        "1e308",
+        "A1:XFD1048576",
+        "",
+        "x",
+        "2",
+    ];
+    for _ in 0..=random.below(3) {
+        match random.below(5) {
+            // Another value for an attribute.
+            0..=2 => {
+                let quotes: Vec<usize> = text.match_indices("=\"").map(|m| m.0 + 2).collect();
+                let at = quotes[random.below(quotes.len())];
+                let Some(end) = text[at..].find('"') else {
+                    continue;
+                };
+                text.replace_range(at..at + end, WORDS[random.below(WORDS.len())]);
+            }
+            // An element that is there twice or not at all.
+            3 => {
+                let starts: Vec<usize> = text.match_indices('<').map(|m| m.0).collect();
+                let at = starts[random.below(starts.len())];
+                let Some(end) = text[at..].find("/>") else {
+                    continue;
+                };
+                let own = text[at..at + end + 2].to_owned();
+                if own[1..].contains('<') {
+                    continue;
+                }
+                let again = if random.below(2) == 0 {
+                    own.repeat(3)
+                } else {
+                    String::new()
+                };
+                text.replace_range(at..at + end + 2, &again);
+            }
+            _ if random.below(8) == 0 => text.truncate(random.below(text.len())),
+            _ => {}
+        }
+        if text.len() < 200 {
+            break;
+        }
+    }
+}
+
+pub fn patched_loosely(bytes: &[u8], part: &str, change: impl FnOnce(&mut String)) -> Vec<u8> {
     let mut package = Package::open(bytes).unwrap();
     let mut text = package.text(part).unwrap().unwrap();
     change(&mut text);

@@ -21,6 +21,7 @@ mod chart_looks;
 pub(crate) mod clips;
 mod find;
 mod large;
+mod slicers;
 
 type Rt = Runtime<AppState>;
 

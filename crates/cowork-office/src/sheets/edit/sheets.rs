@@ -314,7 +314,7 @@ impl Editor<'_> {
         if !self.file.sheets.iter().enumerate().any(|s| others(&s)) {
             return Err("A workbook needs at least one visible sheet.".into());
         }
-        self.check_no_slicers(index)?;
+        self.drop_slicers_of_sheet(index)?;
         let name = self.sheet_name(index).to_owned();
         let order: Vec<String> = self.file.sheets.iter().map(|s| s.name.clone()).collect();
         self.touch_users(|f| delete_sheet(f, &name, &order) != f || runs_across(f, index, &order))?;

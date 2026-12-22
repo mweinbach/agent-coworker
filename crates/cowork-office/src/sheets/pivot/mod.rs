@@ -22,6 +22,7 @@ pub mod write;
 use std::sync::Arc;
 
 use super::model::{Area, ErrorKind, Value};
+pub use tree::compare_items;
 
 /// The number the file uses for the place of the values among the rows or columns.
 pub const VALUES: i64 = -2;
@@ -716,6 +717,8 @@ pub struct Pivot {
     pub first_data_row: u32,
     pub first_data_col: u32,
     pub fields: Vec<PivotField>,
+    /// Fields that a slicer or timeline filters, also when they are nowhere in the table.
+    pub sliced: Vec<usize>,
     pub rows: Vec<Axis>,
     pub columns: Vec<Axis>,
     pub pages: Vec<Page>,
@@ -807,6 +810,20 @@ impl Pivot {
         self.rows.iter().any(named)
             || self.columns.iter().any(named)
             || self.pages.iter().any(|p| p.field == field)
+    }
+
+    /// Whether something chooses among the items of a field: its place in the table, or a slicer.
+    pub fn can_filter(&self, field: usize) -> bool {
+        self.is_on_axis(field) || self.sliced.contains(&field)
+    }
+
+    /// Whether the choice of items leaves this one in.
+    pub fn is_chosen(&self, field: usize, item: &PivotItem) -> bool {
+        let page = self.pages.iter().find(|p| p.field == field);
+        match page.and_then(|p| p.item) {
+            Some(only) => item.item == only,
+            None => !item.hidden,
+        }
     }
 
     /// Why the pivot table can only show its last values, if that is so.

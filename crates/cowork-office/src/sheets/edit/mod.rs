@@ -15,7 +15,9 @@ mod ops;
 mod pivots;
 mod relocate;
 mod sheets;
+mod slicers;
 mod structure;
+mod table_filter;
 #[cfg(test)]
 mod tests;
 
@@ -226,6 +228,8 @@ impl<'a> Editor<'a> {
             report.steps.push(step);
         }
         self.sync_tables()
+            .map_err(|e| format!("{e} Nothing was changed."))?;
+        self.settle_slicers(&before)
             .map_err(|e| format!("{e} Nothing was changed."))?;
         self.recalculate(&before, &mut report)?;
         let bytes = self.save()?;

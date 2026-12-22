@@ -67,6 +67,8 @@ pub(super) enum Choice {
     Group(Place, usize),
     Function(usize),
     ShowAs(usize),
+    /// The fields to make a slicer or timeline for.
+    Slicer,
     /// The answers to a question of the open form.
     Answer(usize),
     More,
@@ -197,7 +199,7 @@ pub(super) fn replace(s: &mut AppState) {
     v.error = None;
     for op in &mut ops {
         let name = op["op"].as_str().unwrap_or_default();
-        if name.ends_with("_pivot") && name != "delete_pivot" {
+        if name == "slice" || name.ends_with("_pivot") && name != "delete_pivot" {
             op["overwrite"] = json!(true);
         }
     }

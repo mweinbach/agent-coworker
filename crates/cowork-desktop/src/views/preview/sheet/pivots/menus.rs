@@ -17,6 +17,7 @@ use crate::theme::ThemeTokens;
 use crate::views::base::{self, MenuRow, Trailing};
 use crate::views::preview::sheet::SheetView;
 use crate::views::preview::sheet::menus::item;
+use crate::views::preview::sheet::slicers;
 
 const WIDTH: f32 = 264.0;
 /// Values that the rows and columns can be sorted by, and fields that can be added, at most.
@@ -82,7 +83,7 @@ pub(in crate::views::preview::sheet) fn rows(
             }
             _ => return (String::new(), Vec::new()),
         },
-        Choice::More => MORE.to_owned(),
+        Choice::More | Choice::Slicer => MORE.to_owned(),
     };
     let Some(pivot) = v.pivot() else {
         return (anchor, Vec::new());
@@ -90,12 +91,20 @@ pub(in crate::views::preview::sheet) fn rows(
     let rows = match choice {
         Choice::Add(place) => fields_to_add(pivot, place, k, t),
         Choice::Field(Place::Values, at) => value_rows(pivot, at, k, t),
-        Choice::Field(place, at) => field_rows(pivot, place, at, k, t),
+        Choice::Field(place, at) => {
+            let mut rows = field_rows(pivot, place, at, k, t);
+            if let Some(field) = field_at(pivot, place, at) {
+                rows.push(base::menu_separator(t));
+                rows.extend(slicers::add_rows(v, Some(field), k, t));
+            }
+            rows
+        }
         Choice::Group(place, at) => group_rows(pivot, place, at, k, t),
         Choice::Function(at) => function_rows(pivot, at, k, t),
         Choice::ShowAs(at) => show_as_rows(pivot, at, k, t),
         // Answered above.
         Choice::Answer(_) => Vec::new(),
+        Choice::Slicer => slicers::add_rows(v, None, k, t),
         Choice::More => more_rows(pivot, k, t),
     };
     (anchor, vec![list(rows)])
@@ -474,6 +483,7 @@ fn more_rows(pivot: &Pivot, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         ),
         base::menu_separator(t),
         asks("Calculated field…", Kind::CalculatedField, 0).build(k, t),
+        leads_to("Add slicer", Choice::Slicer).build(k, t),
         base::menu_separator(t),
         delete,
     ]

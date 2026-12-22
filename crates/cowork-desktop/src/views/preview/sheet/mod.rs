@@ -22,6 +22,7 @@ mod raw;
 mod rich;
 mod sample;
 mod select;
+mod slicers;
 mod slide_chart;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -202,6 +203,8 @@ enum Menu {
     Borders,
     Align,
     Pivot(pivots::Choice),
+    /// A setting of the slicer at this place among the drawings.
+    Slicer(usize, slicers::Choice),
 }
 
 struct Copied {
@@ -347,6 +350,7 @@ pub(crate) struct SheetView {
     copied: Option<Copied>,
     picked: Option<drawings::Picked>,
     pivots: pivots::Panel,
+    slicers: slicers::Slicers,
     macros: Option<Arc<Macros>>,
     shown_macros: Option<macros::Shown>,
     /// The lines of a text file, while it is shown as text.
@@ -454,6 +458,7 @@ impl SheetView {
             copied: None,
             picked: None,
             pivots: pivots::Panel::default(),
+            slicers: slicers::Slicers::default(),
             macros: data.macros.clone(),
             shown_macros: None,
             raw: None,

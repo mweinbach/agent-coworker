@@ -23,7 +23,7 @@ const PREVIOUS_ITEM: usize = 1_048_828;
 const NEXT_ITEM: usize = 1_048_829;
 
 /// Reads `2024-02-29T13:30:00` as the number Excel uses for that time.
-fn serial(text: &str, date1904: bool) -> Option<f64> {
+pub fn serial(text: &str, date1904: bool) -> Option<f64> {
     let (date, time) = text.trim().split_once('T').unwrap_or((text.trim(), ""));
     let mut parts = date.splitn(3, '-').map(|p| p.parse::<u32>().ok());
     let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
@@ -463,6 +463,7 @@ pub fn pivot(
         first_data_row: place.index("firstDataRow").unwrap_or(1) as u32,
         first_data_col: place.index("firstDataCol").unwrap_or(1) as u32,
         fields,
+        sliced: Vec::new(),
         rows,
         columns,
         pages,

@@ -773,7 +773,10 @@ fn kind_of(pivot: &Pivot, wish: &FilterWish) -> Result<(FilterKind, usize), Stri
 pub fn set(pivot: &mut Pivot, field: usize, wishes: Option<&FilterWishes>) -> Result<(), String> {
     let list = wishes.map_or(&[][..], FilterWishes::list);
     let axis = Axis::Field(field);
-    if !list.is_empty() && !pivot.rows.contains(&axis) && !pivot.columns.contains(&axis) {
+    let is_placed = pivot.rows.contains(&axis) || pivot.columns.contains(&axis);
+    // A timeline filters by the dates of any field.
+    let is_dated = pivot.sliced.contains(&field) && list.iter().all(|w| w.by == "date");
+    if !list.is_empty() && !is_placed && !is_dated {
         return Err(format!(
             "\"{}\" has to be in the rows or columns for such a filter. For a field in the filters, choose its items with \"show\" or \"hide\".",
             pivot.field_name(field)

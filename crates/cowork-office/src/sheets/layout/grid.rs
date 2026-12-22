@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::{chart, path_of};
+use super::{chart, path_of, slicer};
 use crate::render::fonts::FontBook;
 use crate::render::image::ImageData;
 use crate::render::text::{
@@ -952,6 +952,9 @@ impl<'a> Painter<'a, '_> {
                     layout.draw(rect.x + 7.2, rect.y + 3.6, &mut inner);
                     ops.push(clipped(rect, inner));
                 }
+            }
+            DrawingKind::Slicer(own) => {
+                slicer::draw(own, &self.looks.book.theme, rect, &mut ops);
             }
             DrawingKind::Other(what) => {
                 self.notes

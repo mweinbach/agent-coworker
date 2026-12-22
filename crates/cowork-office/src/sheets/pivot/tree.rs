@@ -388,47 +388,12 @@ pub fn add_up(pivot: &Pivot, data: &Data, measures: Vec<usize>) -> Result<Sums, 
     let lens = |field: &usize| Lens::new(pivot, data, *field);
     let row_lenses: Vec<Lens<'_>> = row_fields.iter().map(lens).collect();
     let column_lenses: Vec<Lens<'_>> = column_fields.iter().map(lens).collect();
-    let mut visible = vec![true; data.records];
-    let hide = |visible: &mut [bool], lens: &Lens<'_>, hidden: &[bool]| {
-        for (record, visible) in visible.iter_mut().enumerate() {
-            let place = lens.place(record) as usize;
-            *visible &= !hidden.get(place).copied().unwrap_or(false);
-        }
+    // Calculated items also work with items that are hidden, which are left out later.
+    let has_formulas = |field: usize| {
+        let is_placed = row_fields.contains(&field) || column_fields.contains(&field);
+        is_placed && pivot.cache.calculated.iter().any(|c| c.field == field)
     };
-    for (field, lens) in row_fields
-        .iter()
-        .zip(&row_lenses)
-        .chain(column_fields.iter().zip(&column_lenses))
-    {
-        let hidden: Vec<bool> = pivot.fields[*field]
-            .items
-            .iter()
-            .map(|i| i.hidden)
-            .collect();
-        // Calculated items also work with items that are hidden, which are left out later.
-        let has_formulas = pivot.cache.calculated.iter().any(|c| c.field == *field);
-        if hidden.contains(&true) && !has_formulas {
-            hide(&mut visible, lens, &hidden);
-        }
-    }
-    for page in &pivot.pages {
-        let items = pivot.fields[page.field].items.iter();
-        let hidden: Vec<bool> = match page.item {
-            Some(only) => items.map(|i| i.item != only).collect(),
-            None => items.map(|i| i.hidden).collect(),
-        };
-        if hidden.contains(&true) {
-            hide(&mut visible, &lens(&page.field), &hidden);
-        }
-    }
-    // A slicer can filter by a field that is nowhere in the table.
-    for (index, field) in pivot.fields.iter().enumerate() {
-        let hidden: Vec<bool> = field.items.iter().map(|i| i.hidden).collect();
-        if hidden.contains(&true) && !pivot.is_on_axis(index) {
-            hide(&mut visible, &lens(&index), &hidden);
-        }
-    }
-    hide_dates(pivot, data, &mut visible);
+    let mut visible = chosen_records(pivot, data, has_formulas);
     let parts: Vec<(usize, Vec<Part>)> = measures
         .iter()
         .map(|&field| parts_of(pivot, field))
@@ -538,12 +503,49 @@ pub fn add_up(pivot: &Pivot, data: &Data, measures: Vec<usize>) -> Result<Sums, 
     Ok(sums)
 }
 
+/// Which records the chosen items and the dates let through. A slicer can also filter by a field that
+/// is nowhere in the table. `ignores` names fields whose choice does not count.
+fn chosen_records(pivot: &Pivot, data: &Data, ignores: impl Fn(usize) -> bool) -> Vec<bool> {
+    let mut visible = vec![true; data.records];
+    for (index, field) in pivot.fields.iter().enumerate() {
+        let hidden = field.items.iter().map(|i| !pivot.is_chosen(index, i));
+        let hidden: Vec<bool> = hidden.collect();
+        if !hidden.contains(&true) || ignores(index) {
+            continue;
+        }
+        let lens = Lens::new(pivot, data, index);
+        for (record, visible) in visible.iter_mut().enumerate() {
+            let place = lens.place(record) as usize;
+            *visible &= !hidden.get(place).copied().unwrap_or(false);
+        }
+    }
+    hide_dates(pivot, data, &mut visible, ignores);
+    visible
+}
+
+/// Which items of a field, by their place in its list, have data that the choices in other fields
+/// let through.
+pub fn items_with_data(pivot: &Pivot, data: &Data, field: usize) -> Vec<bool> {
+    let mut found = vec![false; pivot.fields[field].items.len()];
+    if found.is_empty() {
+        return found;
+    }
+    let visible = chosen_records(pivot, data, |f| f == field);
+    let lens = Lens::new(pivot, data, field);
+    for record in (0..data.records).filter(|r| visible[*r]) {
+        if let Some(found) = found.get_mut(lens.place(record) as usize) {
+            *found = true;
+        }
+    }
+    found
+}
+
 /// Leaves out the records whose date a filter does not let through. The dates themselves count, also
 /// when the field shows groups of them.
-fn hide_dates(pivot: &Pivot, data: &Data, visible: &mut [bool]) {
+fn hide_dates(pivot: &Pivot, data: &Data, visible: &mut [bool], ignores: impl Fn(usize) -> bool) {
     let today = now_serial(pivot.date1904);
     for filter in &pivot.filters {
-        if !filter.kind.is_by_date() {
+        if !filter.kind.is_by_date() || ignores(filter.field) {
             continue;
         }
         let (base, _) = shown_numbers(&pivot.cache, filter.field, pivot.date1904);

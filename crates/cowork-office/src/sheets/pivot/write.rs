@@ -669,7 +669,7 @@ fn write_filters(root: &mut Element, pivot: &Pivot, changes: Option<&Changes<'_>
     }
 }
 
-fn iso_date(serial: f64, date1904: bool) -> String {
+pub fn iso_date(serial: f64, date1904: bool) -> String {
     match date_parts(serial, date1904, 0) {
         // The day before January 1, 1900 has no number of its own.
         Some(d) => format!(

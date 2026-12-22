@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::slicers::follow;
 use super::{Editor, element};
 use crate::sheets::formula::token::same_name;
 use crate::sheets::formula::{Scope, now_serial, recalculate};
@@ -15,12 +16,11 @@ use crate::sheets::pivot::compute::{Layout, Placed, Role, lay_out};
 use crate::sheets::pivot::values::unknown_name;
 use crate::sheets::pivot::write::{self as pivot_xml, Changes};
 use crate::sheets::pivot::{
-    Axis, Cache, Captions, Frame, GroupKind, Line, LineKind, Pivot, PivotField, PivotStyle, Source,
-    read,
+    Axis, Cache, CacheField, Captions, Frame, GroupKind, Line, LineKind, Pivot, PivotField,
+    PivotStyle, Source, read,
 };
 use crate::sheets::sheet_xml::text_element;
 use crate::sheets::styles::StylePatch;
-use crate::sheets::xml::Element;
 
 const TABLE_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml";
@@ -53,6 +53,9 @@ struct Job {
     /// How it was, unless it is new.
     old: Option<Arc<Pivot>>,
     new: Pivot,
+    /// Where its fields and items were in the data it used before, when that is not the same as for
+    /// the other pivot tables.
+    renumbered: Option<(Vec<Option<usize>>, Moves)>,
 }
 
 /// A cache before and after a change.
@@ -274,7 +277,7 @@ impl Editor<'_> {
         let gone: Vec<&PivotPlace> = places.iter().filter(|p| is_gone(p.frame)).collect();
         let owner = self.file.sheets[sheet].part.clone();
         for pivot in &gone {
-            self.check_no_slicer(&pivot.name)?;
+            self.drop_from_slicers(sheet, &pivot.name)?;
             for link in self.file.package.relationships(&owner)? {
                 if link.kind == "pivotTable" && link.target == pivot.part {
                     self.file.package.remove_relationship(&owner, &link.id)?;
@@ -288,36 +291,6 @@ impl Editor<'_> {
             self.drop_unused_caches()?;
         }
         Ok(gone.iter().map(|p| p.name.clone()).collect())
-    }
-
-    /// Whether a slicer or timeline names a pivot table. They cannot be without it.
-    pub fn has_slicer(&mut self, name: &str) -> Result<bool, String> {
-        for part in self.file.package.part_names() {
-            let is_list = part.contains("/slicerCaches/") || part.contains("/timelineCaches/");
-            if is_list && part.ends_with(".xml") && is_slicer_of(&self.document(&part)?.root, name)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Refuses to remove a pivot table that a slicer or timeline needs.
-    fn check_no_slicer(&mut self, name: &str) -> Result<(), String> {
-        if self.has_slicer(name)? {
-            return Err(format!(
-                "The pivot table \"{name}\" has a slicer or timeline, so it cannot be deleted here. Delete that in Excel first."
-            ));
-        }
-        Ok(())
-    }
-
-    /// Refuses to delete a sheet when that would leave a slicer without its pivot table.
-    pub fn check_no_slicers(&mut self, sheet: usize) -> Result<(), String> {
-        for pivot in self.pivot_places(sheet)?.iter() {
-            self.check_no_slicer(&pivot.name)?;
-        }
-        Ok(())
     }
 
     /// Empties the cells of a pivot table that are not in `keep`.
@@ -370,7 +343,7 @@ impl Editor<'_> {
     }
 
     /// The workbook with the values it has after the operations so far.
-    fn settled_book(&mut self) -> Result<Workbook, String> {
+    pub fn settled_book(&mut self) -> Result<Workbook, String> {
         self.sync_tables()?;
         let mut book = self.file.read()?;
         if !self.touched.is_empty() {
@@ -380,7 +353,7 @@ impl Editor<'_> {
         Ok(book)
     }
 
-    fn find_pivot(
+    pub fn find_pivot(
         book: &Workbook,
         name: &str,
         sheet: Option<usize>,
@@ -463,6 +436,70 @@ impl Editor<'_> {
             origin: fresh.origin,
             refreshed: true,
         })
+    }
+
+    /// Lets a pivot table use the copy of the data that another one has, so that both can be filtered
+    /// together. They have to read the same cells or table.
+    pub fn share_data(
+        &mut self,
+        book: &Workbook,
+        (sheet, pivot): (usize, Arc<Pivot>),
+        with: &Pivot,
+    ) -> Result<(), String> {
+        let (own, wanted) = (&pivot.cache, &with.cache);
+        if own.part == wanted.part {
+            return Ok(());
+        }
+        let refuse = |why: &str| {
+            Err(format!(
+                "\"{}\" {why}, so it cannot be filtered together with \"{}\".",
+                pivot.name, with.name
+            ))
+        };
+        if own.source != wanted.source || matches!(own.source, Source::Other(_)) {
+            return refuse("reads other data");
+        }
+        if !pivot.sliced.is_empty() {
+            return refuse("has other slicers or timelines of its own");
+        }
+        let has_same = |f: &CacheField| {
+            let field = wanted.field(&f.name).map(|w| &wanted.fields[w]);
+            field.is_some_and(|w| w.group == f.group && w.formula == f.formula)
+        };
+        if !own.fields.iter().all(has_same) || own.calculated != wanted.calculated {
+            return refuse("has groups or calculations of its own");
+        }
+        let update = self.load(book, wanted, None, false)?;
+        let fields = update.cache.fields.iter();
+        let origin: Vec<Option<usize>> = fields.map(|f| own.field(&f.name)).collect();
+        let moves = moves(own, &update.cache, &origin);
+        let new = rebase(&pivot, Arc::new(update.cache.clone()), &origin, &moves).0;
+        let package = &mut self.file.package;
+        for link in package.relationships(&pivot.part)? {
+            if link.kind == "pivotCacheDefinition" {
+                package.remove_relationship(&pivot.part, &link.id)?;
+            }
+        }
+        package.add_relationship(&pivot.part, "pivotCacheDefinition", &wanted.part)?;
+        let job = Job {
+            sheet,
+            old: Some(pivot),
+            new,
+            renumbered: Some((origin, moves)),
+        };
+        self.store(book, update, Some(job), false)?;
+        self.drop_unused_caches()
+    }
+
+    /// Whether a field has dates. Only the records say so for one that no pivot table uses yet.
+    pub fn field_has_dates(
+        &mut self,
+        book: &Workbook,
+        pivot: &Pivot,
+        field: usize,
+    ) -> Result<bool, String> {
+        let known = self.load(book, &pivot.cache, None, false)?;
+        Ok(known.cache.fields[field].has_dates())
     }
 
     /// Reads where the data of a pivot table is: a table, a name, or cells.
@@ -554,6 +591,7 @@ impl Editor<'_> {
             first_data_row: 0,
             first_data_col: 0,
             fields: vec![field; count],
+            sliced: Vec::new(),
             rows: Vec::new(),
             columns: Vec::new(),
             pages: Vec::new(),
@@ -587,6 +625,7 @@ impl Editor<'_> {
             sheet,
             old: None,
             new: pivot,
+            renumbered: None,
         };
         let area = self.store(&book, update, Some(job), overwrite)?;
         Ok(format!(
@@ -650,14 +689,7 @@ impl Editor<'_> {
             return Err(format!("This pivot table cannot be changed here. {reason}"));
         }
         let source = source.map(|s| self.read_source(&book, s)).transpose()?;
-        let mut update = self.load(&book, &old.cache, source, false)?;
-        update.drop_fields(wish)?;
-        let (mut pivot, gone) = rebase(
-            &old,
-            Arc::new(update.cache.clone()),
-            &update.origin,
-            &update.moves(),
-        );
+        let mut name = old.name.clone();
         if let Some(new) = new_name.filter(|n| *n != old.name) {
             let taken: Vec<String> = book
                 .sheets
@@ -666,26 +698,51 @@ impl Editor<'_> {
                 .filter(|p| p.part != old.part)
                 .map(|p| p.name.clone())
                 .collect();
-            if self.has_slicer(&old.name)? {
-                return Err("This pivot table has a slicer or timeline, so it can only be renamed in Excel.".into());
-            }
-            pivot.name = check_pivot_name(new, &taken)?;
+            name = check_pivot_name(new, &taken)?;
+            self.repoint_slicers(sheet, &old.name, sheet, &name)?;
         }
+        let (area, gone) =
+            self.revise_pivot(&book, (sheet, old), source, overwrite, wish, |p| {
+                p.name.clone_from(&name);
+            })?;
+        let mut step = format!(
+            "Changed the pivot table \"{name}\", which is now in {}.",
+            self.name_of(sheet, area)
+        );
+        step.push_str(&without(&gone));
+        Ok(step)
+    }
+
+    /// Changes a pivot table, first as `prepare` does and then as wished. Returns its new area and
+    /// the fields it lost.
+    pub fn revise_pivot(
+        &mut self,
+        book: &Workbook,
+        (sheet, old): (usize, Arc<Pivot>),
+        source: Option<Source>,
+        overwrite: bool,
+        wish: &Wish,
+        prepare: impl FnOnce(&mut Pivot),
+    ) -> Result<(Area, Vec<String>), String> {
+        let mut update = self.load(book, &old.cache, source, false)?;
+        update.drop_fields(wish)?;
+        let (mut pivot, gone) = rebase(
+            &old,
+            Arc::new(update.cache.clone()),
+            &update.origin,
+            &update.moves(),
+        );
+        prepare(&mut pivot);
         apply(&mut pivot, wish)?;
         update.take_fields(&pivot);
-        let name = pivot.name.clone();
         let job = Job {
             sheet,
             old: Some(old),
             new: pivot,
+            renumbered: None,
         };
-        let area = self.store(&book, update, Some(job), overwrite)?;
-        let mut step = format!(
-            "Changed the pivot table \"{name}\", which is now in {}.",
-            self.name_of(sheet, area.unwrap_or_default())
-        );
-        step.push_str(&without(&gone));
-        Ok(step)
+        let area = self.store(book, update, Some(job), overwrite)?;
+        Ok((area.unwrap_or_default(), gone))
     }
 
     pub fn refresh_pivots(
@@ -793,6 +850,8 @@ impl Editor<'_> {
         let moves = update.moves();
         let own_part = job.as_ref().map(|j| j.new.part.clone());
         let mut jobs: Vec<Job> = job.into_iter().collect();
+        let slicers = self.slicer_links()?;
+        // Pivot tables that stay as they are, for the slicers that they share with others.
         let mut others = Vec::new();
         for (sheet, own) in book.sheets.iter().enumerate() {
             for pivot in &own.pivots {
@@ -800,15 +859,26 @@ impl Editor<'_> {
                 if pivot.cache.part != update.cache.part || !is_other {
                     continue;
                 }
-                if is_shared && pivot.obstacle.is_none() {
+                let changed = is_shared && pivot.obstacle.is_none();
+                let mut new = if changed {
                     let cache = Arc::new(update.cache.clone());
+                    rebase(pivot, cache, &update.origin, &moves).0
+                } else {
+                    Pivot::clone(pivot)
+                };
+                let follows = match jobs.first().filter(|_| own_part.is_some()) {
+                    Some(own) => follow(&slicers, (own.sheet, &own.new), (sheet, &mut new))?,
+                    None => false,
+                };
+                if changed || follows {
                     jobs.push(Job {
                         sheet,
-                        new: rebase(pivot, cache, &update.origin, &moves).0,
+                        new,
                         old: Some(pivot.clone()),
+                        renumbered: None,
                     });
                 } else {
-                    others.push(pivot.clone());
+                    others.push((sheet, new));
                 }
             }
         }
@@ -835,6 +905,7 @@ impl Editor<'_> {
             .iter()
             .filter_map(|j| Some((j.sheet, j.old.as_ref()?.frame())))
             .collect();
+        let mut done = Vec::with_capacity(jobs.len());
         for job in jobs {
             let mut new = job.new;
             new.cache = cache.clone();
@@ -842,13 +913,19 @@ impl Editor<'_> {
             place(&mut new, &layout)?;
             self.check_room(job.sheet, &new, &areas, overwrite)?;
             self.fill(job.sheet, job.old.as_deref(), &new, &layout)?;
-            self.store_table(job.sheet, job.old.as_deref(), &new, &update.origin, &moves)?;
-            self.sync_slicers(&new)?;
+            let (origin, moves) = match &job.renumbered {
+                Some((origin, moves)) => (origin, moves),
+                None => (&update.origin, &moves),
+            };
+            self.store_table(job.sheet, job.old.as_deref(), &new, origin, moves)?;
+            done.push((job.sheet, new.clone()));
             if Some(&new.part) == own_part.as_ref() {
                 area = Some(new.frame().whole());
             }
             self.pivots.remove(&job.sheet);
         }
+        done.append(&mut others);
+        self.sync_slicers(&slicers, &done, &update.data)?;
         if is_shared || lists || cache.records_part.is_none() {
             self.store_cache(&update)?;
         }
@@ -1158,52 +1235,6 @@ impl Editor<'_> {
         package.set(&cache.part, doc.to_xml());
         Ok(())
     }
-
-    /// Slicers show which items are chosen, in a list of their own.
-    fn sync_slicers(&mut self, pivot: &Pivot) -> Result<(), String> {
-        for part in self.file.package.part_names() {
-            if !part.contains("/slicerCaches/") || !part.ends_with(".xml") {
-                continue;
-            }
-            let mut doc = self.document(&part)?;
-            let is_own = is_slicer_of(&doc.root, &pivot.name);
-            let field = doc
-                .root
-                .attr("sourceName")
-                .and_then(|n| pivot.cache.field(&n));
-            let list = doc
-                .root
-                .child_mut("data")
-                .and_then(|d| d.child_mut("tabular"))
-                .and_then(|t| t.child_mut("items"));
-            let (true, Some(field), Some(list)) = (is_own, field, list) else {
-                continue;
-            };
-            let prefix = list.prefix().to_owned();
-            list.children.clear();
-            for item in &pivot.fields[field].items {
-                let mut e = element(&prefix, "i").with("x", item.item);
-                if !item.hidden {
-                    e.set_attr("s", "1");
-                }
-                if item.gone {
-                    e.set_attr("nd", "1");
-                }
-                list.push(e);
-            }
-            list.set_attr("count", &pivot.fields[field].items.len().to_string());
-            self.file.package.set(&part, doc.to_xml());
-        }
-        Ok(())
-    }
-}
-
-fn is_slicer_of(root: &Element, name: &str) -> bool {
-    let tables = root.child("pivotTables").into_iter();
-    let mut names = tables
-        .flat_map(Element::elements)
-        .filter_map(|t| t.attr("name"));
-    names.any(|n| same_name(&n, name))
 }
 
 /// Gives a pivot table its cells. It stays where it is, unless its filters need more room above.

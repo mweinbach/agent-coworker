@@ -182,6 +182,9 @@ impl Editor<'_> {
                 overwrite,
             } => self.refresh_pivots(name.as_deref(), sheet, *overwrite),
             Action::DeletePivot { name, sheet } => self.delete_pivot(name, sheet),
+            Action::AddSlicer { .. } => self.add_slicer(action),
+            Action::ChangeSlicer { .. } => self.change_slicer(action),
+            Action::Slice { .. } => self.slice(action),
             Action::ConditionalFormat {
                 range,
                 sheet,
@@ -423,7 +426,7 @@ impl Editor<'_> {
     }
 
     /// Sets, replaces, or removes a defined name.
-    fn set_name(
+    pub fn set_name(
         &mut self,
         name: &str,
         sheet: Option<usize>,

@@ -78,6 +78,7 @@ sheet_edit {"file": "sales-summary.xlsx", "in_place": true, "operations": [{"op"
 
 - Use one when somebody wants totals by category, by month, or both, and may want to change the view later. For a few fixed numbers, `SUMIFS` is simpler and always up to date.
 - Turn the data into a table with `add_table` first when rows will be added. The pivot table then finds them on the next refresh.
+- People who will explore the numbers get buttons with `add_slicer`, or a `"timeline": true` for dates. One slicer can filter several pivot tables on the same data, and it also works on a table. `slice` chooses in it.
 - Pivot tables from a data model, an OLAP cube, or another workbook keep their last values. The answer says why. Tell the user.
 
 ## Look

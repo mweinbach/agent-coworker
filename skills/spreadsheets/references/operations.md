@@ -254,6 +254,30 @@ Give only what changes. "rows", "columns", "filters", and "values" are complete 
 
 Reads the data again. Without a name, all pivot tables are refreshed, or those of "sheet".
 
+`add_slicer`
+
+```json
+{"op":"add_slicer","pivot":"PivotTable1","field":"Region","caption":"Sales region","columns":2}
+```
+
+Buttons that filter a pivot table by one of its fields, also one that is nowhere in it. "timeline": true makes a timeline for a field with dates instead. With "table" instead of "pivot" it filters the rows of a table by a column. Without "at" it goes beside what it filters. Optional: "sheet", "width" and "height" in points, "style" (SlicerStyleLight1 to 6, SlicerStyleDark1 to 6). Move and delete it with place_drawing and delete_drawing.
+
+`slice`
+
+```json
+{"op":"slice","slicer":"Region","select":["North"]}
+```
+
+Chooses the items that a slicer lets through. A timeline takes "from" and "to", such as "2024-01-01" and "2024-03-31". "clear": true shows everything again.
+
+`change_slicer`
+
+```json
+{"op":"change_slicer","slicer":"Region","caption":"Region","columns":1,"pivots":["PivotTable1"]}
+```
+
+Give only what changes: "caption", "show_caption", "columns", "row_height", "style", and "level" of a timeline (years, quarters, months, days). "pivots" is the complete list of pivot tables that it filters, which have to share their data.
+
 `delete_pivot`
 
 ```json

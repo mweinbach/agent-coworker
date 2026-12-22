@@ -403,6 +403,8 @@ impl Painter<'_> {
     }
 }
 
+pub use super::tree::items_with_data;
+
 /// How many levels a line shares with the one before it, which are not written again.
 pub fn shared_levels(before: &Line, line: &Line) -> usize {
     let same = before.path.iter().zip(&line.path);

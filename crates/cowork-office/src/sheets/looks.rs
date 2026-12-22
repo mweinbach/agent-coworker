@@ -2,6 +2,7 @@
 
 use std::cell::Cell as Shared;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use super::formula::rewrite::copy_shift;
 use super::formula::{Calculator, compare};
@@ -71,15 +72,20 @@ enum Facts {
     Counts(HashMap<String, u32>),
 }
 
-struct Rule<'a> {
-    rule: &'a CondRule,
+struct Rule {
+    /// Its place in the sheet's list.
+    index: usize,
     bounds: Area,
     facts: Facts,
 }
 
-struct TableLook<'a> {
-    table: &'a Table,
-    parts: TableParts,
+/// What the looks of cells depend on beyond the cells themselves. Finding it out reads every cell
+/// that has a conditional format.
+#[derive(Default)]
+pub struct SheetFacts {
+    rules: Vec<Rule>,
+    tables: Vec<(usize, TableParts)>,
+    notes: BTreeSet<String>,
 }
 
 pub struct Looks<'a> {
@@ -87,10 +93,7 @@ pub struct Looks<'a> {
     index: usize,
     pub sheet: &'a Sheet,
     calculator: Calculator<'a>,
-    rules: Vec<Rule<'a>>,
-    tables: Vec<TableLook<'a>>,
-    /// What is left out, in plain words.
-    pub notes: BTreeSet<String>,
+    facts: Arc<SheetFacts>,
 }
 
 fn key_of(value: &Value) -> Option<String> {
@@ -121,53 +124,74 @@ fn is_true(value: Option<Value>) -> bool {
 
 impl<'a> Looks<'a> {
     pub fn new(book: &'a Workbook, index: usize) -> Self {
-        let sheet = &book.sheets[index];
-        let mut looks = Self {
+        let mut looks = Self::with_facts(book, index, Arc::default());
+        looks.facts = Arc::new(looks.find_facts());
+        looks
+    }
+
+    /// The looks of a sheet whose facts are known and still true.
+    pub fn with_facts(book: &'a Workbook, index: usize, facts: Arc<SheetFacts>) -> Self {
+        Self {
             book,
             index,
-            sheet,
+            sheet: &book.sheets[index],
             calculator: Calculator::new(book, CALCULATION_BUDGET),
-            rules: Vec::new(),
-            tables: Vec::new(),
-            notes: BTreeSet::new(),
-        };
+            facts,
+        }
+    }
+
+    pub fn into_facts(self) -> Arc<SheetFacts> {
+        self.facts
+    }
+
+    /// What is left out, in plain words.
+    pub fn notes(&self) -> &BTreeSet<String> {
+        &self.facts.notes
+    }
+
+    fn find_facts(&self) -> SheetFacts {
+        let mut found = SheetFacts::default();
         let room = Shared::new(MAX_RULE_CELLS);
-        for rule in &sheet.conditional {
+        for (index, rule) in self.sheet.conditional.iter().enumerate() {
             let Some(bounds) = rule.areas.iter().copied().reduce(Area::union) else {
                 continue;
             };
             match &rule.kind {
                 CondKind::Other(_) => {
-                    looks
+                    found
                         .notes
                         .insert("Some conditional formats are not shown.".into());
                 }
-                _ => match looks.facts(rule, bounds, &room) {
-                    Some(facts) => looks.rules.push(Rule {
-                        rule,
+                _ => match self.facts(rule, bounds, &room) {
+                    Some(facts) => found.rules.push(Rule {
+                        index,
                         bounds,
                         facts,
                     }),
                     None if room.get() == 0 => {
                         let note = "Some conditional formats cover too many cells to be shown.";
-                        looks.notes.insert(note.into());
+                        found.notes.insert(note.into());
                     }
                     None => {}
                 },
             }
         }
-        for table in &sheet.tables {
+        for (index, table) in self.sheet.tables.iter().enumerate() {
             let Some(name) = &table.style else { continue };
-            match TableParts::named(name, &book.theme) {
-                Some(parts) => looks.tables.push(TableLook { table, parts }),
+            match TableParts::named(name, &self.book.theme) {
+                Some(parts) => found.tables.push((index, parts)),
                 None => {
-                    looks
+                    found
                         .notes
                         .insert(format!("The table style \"{name}\" is not shown."));
                 }
             }
         }
-        looks
+        found
+    }
+
+    fn rule(&self, rule: &Rule) -> &'a CondRule {
+        &self.sheet.conditional[rule.index]
     }
 
     fn cells(&self, rule: &'a CondRule, room: &Shared<u64>) -> Option<Vec<&'a Value>> {
@@ -279,7 +303,7 @@ impl<'a> Looks<'a> {
     }
 
     /// The value a rule's formula has for one cell.
-    fn value_for(&self, rule: &Rule<'_>, formula: &str, row: u32, col: u32) -> Option<Value> {
+    fn value_for(&self, rule: &Rule, formula: &str, row: u32, col: u32) -> Option<Value> {
         let key = (self.index, row, col);
         let (down, right) = (row - rule.bounds.top, col - rule.bounds.left);
         if down == 0 && right == 0 {
@@ -289,8 +313,8 @@ impl<'a> Looks<'a> {
         self.calculator.value(key, &moved)
     }
 
-    fn matches(&self, rule: &Rule<'_>, row: u32, col: u32, value: &Value, shown: &str) -> bool {
-        match (&rule.rule.kind, &rule.facts) {
+    fn matches(&self, rule: &Rule, row: u32, col: u32, value: &Value, shown: &str) -> bool {
+        match (&self.rule(rule).kind, &rule.facts) {
             (CondKind::Expression(formula), _) => is_true(self.value_for(rule, formula, row, col)),
             (CondKind::CellIs(operator, formulas), _) => {
                 let get = |i: usize| self.value_for(rule, formulas.get(i)?, row, col);
@@ -364,10 +388,17 @@ impl<'a> Looks<'a> {
     pub fn at(&self, row: u32, col: u32) -> Option<CellLook> {
         let cell = self.sheet.cell(row, col);
         let number = self.sheet.style_at(row, col);
-        let table = self.tables.iter().find(|t| t.table.area.contains(row, col));
+        let tables = &self.sheet.tables;
+        let table = self
+            .facts
+            .tables
+            .iter()
+            .map(|(index, parts)| (&tables[*index], parts))
+            .find(|t| t.0.area.contains(row, col));
         let rules = || {
-            self.rules.iter().filter(move |r| {
-                r.bounds.contains(row, col) && r.rule.areas.iter().any(|a| a.contains(row, col))
+            self.facts.rules.iter().filter(move |r| {
+                let areas = &self.rule(r).areas;
+                r.bounds.contains(row, col) && areas.iter().any(|a| a.contains(row, col))
             })
         };
         if cell.is_none() && number == 0 && table.is_none() && rules().next().is_none() {
@@ -375,9 +406,9 @@ impl<'a> Looks<'a> {
         }
         let own = self.book.style(number);
         let mut style = own.clone();
-        if let Some(look) = table {
+        if let Some((table, parts)) = table {
             let normal = &self.book.styles[0];
-            let change = look.parts.at(look.table, row, col);
+            let change = parts.at(table, row, col);
             // What the cell itself sets wins over the table.
             style.fill = style.fill.or(change.fill);
             if own.font.color == normal.font.color {
@@ -399,7 +430,8 @@ impl<'a> Looks<'a> {
         let mut changes: Vec<StyleChange> = Vec::new();
         for rule in rules() {
             let number = cell.value.as_number();
-            let applies = match (&rule.rule.kind, &rule.facts, number) {
+            let source = self.rule(rule);
+            let applies = match (&source.kind, &rule.facts, number) {
                 (_, Facts::Scale(stops), Some(v)) => {
                     changes.push(StyleChange {
                         fill: scale_color(stops, v).map(CellFill::Solid),
@@ -447,12 +479,12 @@ impl<'a> Looks<'a> {
                 _ => {
                     let matches = self.matches(rule, row, col, &cell.value, &text.text);
                     if matches {
-                        changes.push(rule.rule.change.clone());
+                        changes.push(source.change.clone());
                     }
                     matches
                 }
             };
-            if applies && rule.rule.stop {
+            if applies && source.stop {
                 break;
             }
         }

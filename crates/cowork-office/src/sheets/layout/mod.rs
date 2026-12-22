@@ -1,5 +1,6 @@
 //! Draws sheets, as printed pages or as a picture of a range.
 
+mod canvas;
 mod chart;
 mod grid;
 #[cfg(test)]
@@ -7,9 +8,11 @@ mod tests;
 
 use std::collections::BTreeSet;
 
+pub use canvas::SheetCanvas;
 pub use chart::{draw as draw_chart, resolve as resolve_chart};
 use chrono::Local;
-use grid::{Metrics, Options, Painter, Pictures, drawing_rect};
+pub use grid::Metrics;
+use grid::{Options, Painter, Pictures, drawing_rect};
 
 use super::edit::split_range;
 use super::looks::Looks;
@@ -370,9 +373,9 @@ pub fn pages(bytes: &[u8], file_name: &str, selection: PageSelection) -> Result<
     while let Some((_, first)) = selected.peek() {
         let sheet = first.sheet;
         let looks = Looks::new(&book, sheet);
-        notes.extend(looks.notes.iter().cloned());
+        notes.extend(looks.notes().iter().cloned());
         let mut painter = Painter {
-            metrics: Metrics::new(&book, looks.sheet),
+            metrics: Metrics::new(&book, looks.sheet).into(),
             looks,
             package: package.as_mut(),
             pictures: &mut pictures,
@@ -421,6 +424,7 @@ fn draw_page(
     let options = Options {
         gridlines: setup.gridlines,
         comments: false,
+        pixel: None,
     };
     let area = planned.area;
     let mut ops = Vec::new();
@@ -752,15 +756,16 @@ pub fn range(
         .iter()
         .flat_map(|r| cols.iter().map(|c| Area::new((r.0, c.0), (r.1, c.1))))
         .collect();
-    notes.extend(looks.notes.iter().cloned());
+    notes.extend(looks.notes().iter().cloned());
     let options = Options {
         gridlines: !sheet.hide_gridlines,
         comments: true,
+        pixel: None,
     };
     let mut pictures = Pictures::default();
     let mut painter = Painter {
         looks,
-        metrics,
+        metrics: metrics.into(),
         package: package.as_mut(),
         pictures: &mut pictures,
         notes: &mut notes,

@@ -170,3 +170,31 @@ fn an_empty_workbook_still_has_a_page() {
     let all = drawn(&blank_xlsx(&["One".to_owned()]).unwrap());
     assert_eq!((all.pages.len(), all.total), (1, 1));
 }
+
+#[test]
+fn a_sheet_drawn_in_pieces_has_no_seams() {
+    let bytes = made(json!([
+        {"op": "set", "range": "Data!A1", "values": numbers(30, 8)},
+        {"op": "set", "range": "Data!A3", "value": "A text that is much longer than its own column and runs on"},
+        {"op": "clear", "range": "Data!B3:H3"},
+        {"op": "format", "range": "Data!B5:C9", "fill": "#FFCC00", "borders": {"all": "thin"}},
+    ]));
+    let book = std::sync::Arc::new(crate::sheets::read(&bytes, "book.xlsx").unwrap());
+    let mut canvas = SheetCanvas::new(book, bytes.into(), 0);
+    let whole = canvas.draw((0.0, 0.0), (300.0, 200.0), 2.0).unwrap();
+    for (x, y) in [(0, 0), (150, 0), (0, 100), (150, 100)] {
+        let piece = canvas
+            .draw((f64::from(x), f64::from(y)), (150.0, 100.0), 2.0)
+            .unwrap();
+        for row in 0..piece.height {
+            let line = |page: &crate::render::RasterPage, x: u32, y: u32| {
+                let at = ((y * page.width + x) * 4) as usize;
+                page.rgba[at..at + piece.width as usize * 4].to_vec()
+            };
+            let (own, all) = (line(&piece, 0, row), line(&whole, x * 2, y * 2 + row));
+            // Smooth edges come out slightly different where a piece ends.
+            let differs = own.iter().zip(&all).any(|(a, b)| a.abs_diff(*b) > 24);
+            assert!(!differs, "piece at {x}, {y} differs in row {row}");
+        }
+    }
+}

@@ -219,11 +219,13 @@ pub struct Options {
     pub gridlines: bool,
     /// Whether cells with comments get a mark in their corner.
     pub comments: bool,
+    /// The size of a pixel in points, for a screen where gridlines are one pixel wide.
+    pub pixel: Option<f64>,
 }
 
 pub struct Painter<'a, 'p> {
     pub looks: Looks<'a>,
-    pub metrics: Metrics,
+    pub metrics: Arc<Metrics>,
     pub package: Option<&'p mut Package<'a>>,
     pub pictures: &'p mut Pictures,
     pub notes: &'p mut BTreeSet<String>,
@@ -444,11 +446,26 @@ impl<'a> Painter<'a, '_> {
 
         if options.gridlines {
             let stroke = || Stroke::solid(GRIDLINE, 0.5);
+            let before = |edge: f32, origin: f64, pixel: f64| {
+                (((origin + f64::from(edge)) / pixel).round() * pixel - origin - pixel) as f32
+            };
             for (_, y, h) in &rows {
-                out.extend(Op::line((0.0, y + h), (width, y + h), stroke()));
+                out.extend(match options.pixel {
+                    Some(px) => {
+                        let line = Rect::new(0.0, before(y + h, y0, px), width, px as f32);
+                        Op::fill_rect(line, GRIDLINE)
+                    }
+                    None => Op::line((0.0, y + h), (width, y + h), stroke()),
+                });
             }
             for (_, x, w) in &cols {
-                out.extend(Op::line((x + w, 0.0), (x + w, height), stroke()));
+                out.extend(match options.pixel {
+                    Some(px) => {
+                        let line = Rect::new(before(x + w, x0, px), 0.0, px as f32, height);
+                        Op::fill_rect(line, GRIDLINE)
+                    }
+                    None => Op::line((x + w, 0.0), (x + w, height), stroke()),
+                });
             }
             // Merged cells and text over empty cells have no lines inside.
             for r in covers {

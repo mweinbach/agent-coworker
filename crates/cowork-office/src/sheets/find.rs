@@ -54,9 +54,9 @@ pub fn find(book: &Workbook, sheet: usize, text: &str, progress: &Progress) -> F
         if progress.is_stopped() {
             return cells;
         }
-        let rows = block.rows().iter();
+        let rows = block.rows();
         let all =
-            rows.flat_map(|(row, data)| data.cells.iter().map(move |(c, cell)| (*row, *c, cell)));
+            rows.flat_map(|(row, data)| data.cells.iter().map(move |(c, cell)| (row, *c, cell)));
         let _ = all
             .filter(|c| pattern.fits(book, c.2))
             .try_for_each(|(row, col, _)| {

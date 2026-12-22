@@ -3,6 +3,7 @@
 mod eval;
 mod functions;
 pub mod parse;
+mod places;
 mod recalc;
 pub mod rewrite;
 #[cfg(test)]
@@ -12,6 +13,6 @@ pub mod token;
 pub use eval::compare;
 pub use functions::is_supported;
 pub use recalc::{
-    Answer, ArrayNeed, BlockUses, Calculator, Kept, Outcome, Scope, array_need, now_serial,
-    on_large_stack, recalculate,
+    Answer, ArrayNeed, BlockUses, Calculator, Kept, MAX_OLD, Outcome, Scope, array_need,
+    now_serial, on_large_stack, recalculate,
 };

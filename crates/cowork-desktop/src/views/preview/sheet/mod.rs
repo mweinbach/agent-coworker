@@ -76,6 +76,8 @@ pub struct SpreadsheetPreviewData {
     pub file_name: String,
     pub bytes: Arc<[u8]>,
     pub book: Arc<Workbook>,
+    /// The same file for the first change.
+    pub file: OpenFile,
     /// Whether only the start of the file was read.
     pub is_partial: bool,
     /// Whether this computer lets the file be read but not changed.
@@ -106,7 +108,8 @@ pub fn read_spreadsheet(
                 .into(),
         );
     }
-    let mut book = sheets::read(&bytes, &file_name).map_err(|message| {
+    let bytes: Arc<[u8]> = bytes.into();
+    let mut file = OpenFile::read(bytes.clone(), &file_name).map_err(|message| {
         // The limits on unpacked data name parts of the file that nobody knows.
         if message.contains("-byte") && message.contains("limit") {
             "This workbook holds too much data to open here. Split it into smaller files.".into()
@@ -115,17 +118,20 @@ pub fn read_spreadsheet(
         }
     })?;
     if is_partial {
+        let mut book = Workbook::clone(file.book());
         book.notes = vec![
             "Only the first 100 MB of this file are shown, and it can only be read here. Split it into smaller files to change it."
                 .into(),
         ];
+        file = OpenFile::new(bytes.clone(), &file_name, Arc::new(book));
     }
     Ok(SpreadsheetPreviewData {
         file_version: None,
         file_name,
         macros: Macros::read(&bytes),
-        bytes: bytes.into(),
-        book: Arc::new(book),
+        bytes,
+        book: file.book().clone(),
+        file,
         is_partial,
         is_read_only: !cowork_office::spreadsheet::can_write(path),
     })
@@ -425,7 +431,7 @@ impl SheetView {
         };
         let is_whole = !data.is_partial && !data.book.sheets.iter().any(|s| s.truncated);
         let shown = first_shown(&data.book);
-        let file = OpenFile::new(data.bytes.clone(), &data.file_name, data.book.clone());
+        let file = data.file.clone();
         let mut view = Self {
             workspace: preview.workspace_id.clone(),
             path: preview.path.clone(),

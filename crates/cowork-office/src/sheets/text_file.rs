@@ -9,7 +9,7 @@ use serde_json::json;
 
 use super::csv::{decode, dialect, encode_row, finish_book, raw_rows, read_piece, sheet_name};
 use super::edit::{EditOp, EditReport, Known, parse_ops};
-use super::model::{Area, Cell, Row, Sheet, Style, Value, Workbook};
+use super::model::{Area, Cell, Sheet, Style, Value, Workbook};
 use super::package::{to_windows, utf16_units};
 use super::rows::{Block, Rows};
 use super::write;
@@ -35,10 +35,11 @@ type Difference = ((u32, u32), Value, String);
 /// More cells than this are found faster by reading the file again.
 const MAX_DIFFERENCES: usize = 5_000;
 
-fn cells(rows: &[(u32, Row)]) -> impl Iterator<Item = ((u32, u32), &Cell)> {
-    let cells = rows.iter().flat_map(|(row, data)| {
+fn cells(block: Option<&Block>) -> impl Iterator<Item = ((u32, u32), &Cell)> {
+    let rows = block.into_iter().flat_map(Block::rows);
+    let cells = rows.flat_map(|(row, data)| {
         let cells = data.cells.iter();
-        cells.map(move |(col, cell)| ((*row, *col), cell))
+        cells.map(move |(col, cell)| ((row, *col), cell))
     });
     cells.filter(|c| c.1.has_content())
 }
@@ -301,8 +302,8 @@ impl Lines {
             .collect();
         let found = crate::parallel::map(&pairs, |(block, piece)| {
             let shown = piece.and_then(|p| p.shown.as_ref()?.1.as_deref());
-            let mut shown = cells(shown.map_or(&[][..], Block::rows)).peekable();
-            let mut own = cells(block.map_or(&[][..], |b| b.rows())).peekable();
+            let mut shown = cells(shown).peekable();
+            let mut own = cells(block.map(|b| &**b)).peekable();
             let mut found = Vec::new();
             loop {
                 let (ours, theirs) = (own.peek().map(|c| c.0), shown.peek().map(|c| c.0));

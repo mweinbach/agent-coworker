@@ -224,6 +224,25 @@ impl<'a> XlsxFile<'a> {
         Ok(file)
     }
 
+    /// Reads the workbook and keeps what the first change needs. Only the rows take memory, which
+    /// the workbook has too, and their text is read from the file again.
+    pub fn into_shown(mut self) -> Result<Known, String> {
+        let book = Arc::new(self.read()?);
+        let mut sheets = HashMap::new();
+        for sheet in self.sheets {
+            if let Some(mut xml) = sheet.xml
+                && xml.forget_text()
+            {
+                sheets.insert(sheet.part, xml);
+            }
+        }
+        let strings = self.strings_part.map(|part| (part, self.strings));
+        Ok(Known {
+            book,
+            parts: KnownParts { sheets, strings },
+        })
+    }
+
     /// The large parts, once they are the same as in a saved file.
     pub fn into_known(mut self) -> Result<Known, String> {
         let book = Arc::new(self.read()?);
@@ -279,18 +298,23 @@ impl<'a> XlsxFile<'a> {
                 None => format!("xl/worksheets/sheet{}.xml", index + 1),
             };
             let is_grid = link.is_none_or(|l| l.kind == "worksheet");
-            let text = match is_grid && !known.sheets.contains_key(&part) {
+            let mut stored = known.sheets.get(&part).filter(|_| is_grid).cloned();
+            let needs_text = stored.as_ref().is_none_or(SheetXml::needs_text);
+            let text = match is_grid && needs_text {
                 true => self.package.text(&part)?,
                 false => None,
             };
             let failed = |e: String| format!("Sheet \"{name}\": {e}");
-            let xml = match text {
+            if let (Some(xml), Some(text)) = (&mut stored, &text) {
+                xml.load_text(text).map_err(failed)?;
+            }
+            let xml = match text.filter(|_| stored.is_none()) {
                 Some(text) => {
                     let (xml, truncated) = SheetXml::parse(text, left).map_err(failed)?;
                     self.truncated |= truncated;
                     Some(xml)
                 }
-                None => known.sheets.get(&part).filter(|_| is_grid).cloned(),
+                None => stored,
             };
             if let Some(xml) = &xml {
                 xml.read(self.context()).map_err(failed)?;

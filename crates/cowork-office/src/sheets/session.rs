@@ -7,8 +7,8 @@ use super::edit::{EditOp, EditReport, Known};
 use super::model::{FileKind, Workbook};
 use super::text_file::TextFile;
 
-/// What is known about the contents. It is found with the first change, because most files are only
-/// looked at.
+/// What is known about the contents. Most of it is found with the first change, because most files
+/// are only looked at.
 #[derive(Debug, Clone)]
 enum Parts {
     Unread,
@@ -32,8 +32,14 @@ pub struct Changed {
 
 impl OpenFile {
     pub fn read(bytes: Arc<[u8]>, name: &str) -> Result<Self, String> {
-        let book = Arc::new(super::read(&bytes, name)?);
-        Ok(Self::new(bytes, name, book))
+        if super::kind(&bytes, name)? != FileKind::Xlsx {
+            let book = Arc::new(super::read(&bytes, name)?);
+            return Ok(Self::new(bytes, name, book));
+        }
+        let known = Known::show(&bytes)?;
+        let mut file = Self::new(bytes, name, known.book.clone());
+        file.parts = Parts::Workbook(known);
+        Ok(file)
     }
 
     /// A file whose workbook was read already.

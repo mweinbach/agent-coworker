@@ -22,8 +22,10 @@ fn next_id() -> u64 {
 pub struct Block {
     /// Another number whenever the cells change. Moving all of them does not count.
     id: u64,
-    /// Sorted by row, never empty.
-    rows: Vec<(u32, Row)>,
+    /// Sorted by row, never empty. Blocks that only moved share them.
+    rows: Arc<Vec<(u32, Row)>>,
+    /// How far the block moved since its rows were numbered.
+    by: i64,
     facts: OnceLock<Facts>,
     uses: OnceLock<BlockUses>,
 }
@@ -44,7 +46,7 @@ impl Block {
         debug_assert!(rows.is_sorted_by(|a, b| a.0 < b.0));
         (!rows.is_empty()).then(|| Self {
             id: next_id(),
-            rows,
+            rows: Arc::new(rows),
             ..Self::default()
         })
     }
@@ -55,34 +57,54 @@ impl Block {
 
     /// The same cells further down, or up.
     pub fn moved(&self, by: i64) -> Self {
-        let place = |row: u32| (i64::from(row) + by) as u32;
-        let rows = self.rows.iter();
         Self {
             id: self.id,
-            rows: rows.map(|(r, row)| (place(*r), row.clone())).collect(),
+            rows: self.rows.clone(),
+            by: self.by + by,
             ..Self::default()
         }
     }
 
-    pub fn rows(&self) -> &[(u32, Row)] {
-        &self.rows
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn place(&self, row: u32) -> u32 {
+        (i64::from(row) + self.by) as u32
+    }
+
+    pub fn rows(&self) -> impl DoubleEndedIterator<Item = (u32, &Row)> {
+        self.rows.iter().map(|(row, data)| (self.place(*row), data))
     }
 
     pub fn first(&self) -> u32 {
-        self.rows[0].0
+        self.place(self.rows[0].0)
     }
 
     pub fn last(&self) -> u32 {
-        self.rows[self.rows.len() - 1].0
+        self.place(self.rows[self.rows.len() - 1].0)
+    }
+
+    fn find(&self, row: u32) -> Result<usize, usize> {
+        let place = |r: &(u32, Row)| self.place(r.0);
+        self.rows.binary_search_by_key(&row, place)
+    }
+
+    fn range(&self, range: RangeInclusive<u32>) -> impl DoubleEndedIterator<Item = (u32, &Row)> {
+        let place = |r: &(u32, Row)| self.place(r.0);
+        let start = self.rows.partition_point(|r| place(r) < *range.start());
+        let end = self.rows.partition_point(|r| place(r) <= *range.end());
+        let rows = self.rows[start..end.max(start)].iter();
+        rows.map(|(row, data)| (self.place(*row), data))
     }
 
     pub fn facts(&self) -> &Facts {
         self.facts.get_or_init(|| {
             let mut facts = Facts::default();
-            for (row, data) in &self.rows {
+            for (row, data) in self.rows() {
                 facts.cells += data.cells.len();
                 let grow = |area: &mut Option<Area>, col: u32| {
-                    let cell = Area::cell(*row, col);
+                    let cell = Area::cell(row, col);
                     *area = Some(area.map_or(cell, |a| a.union(cell)));
                 };
                 if let (Some(first), Some(last)) = (data.cells.first(), data.cells.last()) {
@@ -115,7 +137,13 @@ impl Block {
         self.id = next_id();
         self.facts = OnceLock::new();
         self.uses = OnceLock::new();
-        &mut self.rows
+        let rows = Arc::make_mut(&mut self.rows);
+        let by = std::mem::take(&mut self.by);
+        if by != 0 {
+            let place = |row: &mut (u32, Row)| row.0 = (i64::from(row.0) + by) as u32;
+            rows.iter_mut().for_each(place);
+        }
+        rows
     }
 }
 
@@ -151,8 +179,7 @@ impl Rows {
 
     fn find(&self, row: u32) -> Option<(usize, usize)> {
         let block = self.block_of(row);
-        let rows = self.blocks.get(block)?.rows();
-        let at = rows.binary_search_by_key(&row, |r| r.0).ok()?;
+        let at = self.blocks.get(block)?.find(row).ok()?;
         Some((block, at))
     }
 
@@ -174,8 +201,7 @@ impl Rows {
     }
 
     pub fn last(&self) -> Option<(u32, &Row)> {
-        let (row, data) = self.blocks.last()?.rows.last()?;
-        Some((*row, data))
+        self.blocks.last()?.rows().next_back()
     }
 
     /// The row, added when missing.
@@ -188,7 +214,7 @@ impl Rows {
             self.blocks.extend(block.map(Arc::new));
         }
         let mut block = self.block_of(row);
-        let found = self.blocks[block].rows.binary_search_by_key(&row, |r| r.0);
+        let found = self.blocks[block].find(row);
         let mut at = found.unwrap_or_else(|at| at);
         if found.is_err() {
             let rows = Arc::make_mut(&mut self.blocks[block]).rows_mut();
@@ -210,9 +236,7 @@ impl Rows {
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (u32, &Row)> {
-        self.blocks
-            .iter()
-            .flat_map(|b| b.rows.iter().map(|(row, data)| (*row, data)))
+        self.blocks.iter().flat_map(|b| b.rows())
     }
 
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &Row> {
@@ -231,13 +255,7 @@ impl Rows {
     ) -> impl DoubleEndedIterator<Item = (u32, &Row)> {
         self.blocks[self.blocks_in(&range)]
             .iter()
-            .flat_map(move |b| {
-                let start = b.rows.partition_point(|r| r.0 < *range.start());
-                let end = b.rows.partition_point(|r| r.0 <= *range.end());
-                b.rows[start..end.max(start)]
-                    .iter()
-                    .map(|(row, data)| (*row, data))
-            })
+            .flat_map(move |b| b.range(range.clone()))
     }
 
     /// Rows about to change. Copies the blocks they are in when something else uses those too.
@@ -262,8 +280,9 @@ impl Rows {
         let mut below = Vec::new();
         for block in self.blocks.split_off(at) {
             let mut block = Arc::unwrap_or_clone(block);
-            let start = block.rows.partition_point(|r| r.0 < row);
-            below.extend(block.rows_mut().drain(start..));
+            let rows = block.rows_mut();
+            let start = rows.partition_point(|r| r.0 < row);
+            below.extend(rows.drain(start..));
             if !block.rows.is_empty() {
                 self.blocks.push(Arc::new(block));
             }
@@ -362,6 +381,28 @@ mod tests {
         }
         assert!(rows.is_empty() && old.len() == 2000);
         assert!(rows.split_off(5).is_empty());
+    }
+
+    #[test]
+    fn a_moved_block_shares_its_cells_until_they_change() {
+        let mut rows = Rows::default();
+        for row in 10..20 {
+            rows.row_mut(row).cell_mut(0).value = Value::Number(f64::from(row));
+        }
+        let old = &rows.blocks()[0];
+        let moved = old.moved(5).moved(-2);
+        assert!(Arc::ptr_eq(&old.rows, &moved.rows));
+        assert_eq!((moved.first(), moved.last()), (13, 22));
+        assert_eq!(moved.facts().used, Some(Area::new((13, 0), (22, 0))));
+        let mut moved = Rows::from_blocks(vec![Arc::new(moved)]);
+        let value = |rows: &Rows, row: u32| Some(rows.get(row)?.cell(0)?.value.clone());
+        assert_eq!(value(&moved, 13), Some(Value::Number(10.0)));
+        assert_eq!(value(&moved, 12), None);
+        assert_eq!(moved.range(20..=40).count(), 3);
+        moved.row_mut(14).cell_mut(0).value = Value::Number(0.0);
+        assert_eq!(value(&moved, 14), Some(Value::Number(0.0)));
+        assert_eq!(value(&moved, 22), Some(Value::Number(19.0)));
+        assert_eq!(value(&rows, 11), Some(Value::Number(11.0)));
     }
 
     #[test]

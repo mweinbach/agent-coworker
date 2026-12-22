@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use super::super::codepage;
 use super::super::wml::{
-    Chars, Fonts, List, ListLevel, ListUse, Paint, Para, Style, StyleKind, number_format, style_id,
+    Chars, Fonts, List, ListLevel, ListUse, Paint, Para, Style, StyleKind, number_format,
+    para_beyond, style_id, text_beyond,
 };
-use super::looks::{Known, para_beyond, text_beyond};
+use super::looks::Known;
 
 const MAX_COLORS: usize = 10_000;
 const MAX_FONTS: usize = 10_000;

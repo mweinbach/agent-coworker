@@ -1,4 +1,4 @@
-use super::super::layout::{Cache, Options, lay_out};
+use super::super::convert::tests::{around, drawn, png, words};
 use super::super::wml::Parts;
 use super::super::{Docx, plain, read as reading, to_docx};
 use super::*;
@@ -46,32 +46,6 @@ fn parts(source: &str) -> Parts {
 fn body(source: &str) -> String {
     let head = r"{\rtf1\ansi\deff0{\fonttbl{\f0 Arial;}{\f1\fcharset204 Arial Cyr;}{\f2\fcharset2 Symbol;}{\f3\fcharset128 MS Mincho;}}{\colortbl;\red192\green0\blue0;\red255\green255\blue0;}";
     parts(&format!("{head}{source}}}")).body.xml
-}
-
-/// The words, with a line for each paragraph.
-fn words(xml: &str) -> String {
-    let mut out = String::new();
-    for paragraph in xml.split("</w:p>") {
-        for text in paragraph.split("<w:t xml:space=\"preserve\">").skip(1) {
-            out.push_str(text.split("</w:t>").next().unwrap());
-        }
-        out.push('\n');
-    }
-    out.trim_end().to_owned()
-}
-
-/// The part before some text, from the last place where something opens.
-fn around<'a>(xml: &'a str, text: &str, open: &str) -> &'a str {
-    let at = xml.find(&format!(">{text}<")).expect("the text");
-    let start = xml[..at].rfind(open).expect("something around it");
-    &xml[start..at]
-}
-
-fn drawn(bytes: &[u8]) -> usize {
-    let made = to_docx(bytes).unwrap().unwrap();
-    let docx = Docx::open(&made.bytes).unwrap();
-    let pages = lay_out(&docx, Options::default(), &mut Cache::default()).unwrap();
-    pages.total
 }
 
 const QUOTED: &str = "A quoted paragraph with a border at the left, shading, double line spacing, and enough words in it to need a second line on the page.";
@@ -272,7 +246,7 @@ fn formatting_ends_with_its_group_and_can_be_turned_off() {
 
 #[test]
 fn pictures_come_along_and_the_others_are_counted() {
-    let png = super::super::convert::tests::png(4, 2);
+    let png = png(4, 2);
     let hex: String = png.iter().map(|b| format!("{b:02x}")).collect();
     let picture = format!(r"{{\pict\pngblip\picwgoal1440\pichgoal720\piccropl720 {hex}}}");
     let source = format!(

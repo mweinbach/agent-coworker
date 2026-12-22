@@ -3,9 +3,7 @@
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
-use crate::zip_guard::{
-    MAX_OOXML_TEXT_CHARS, decode_general_ref, decode_xml_text, open_bounded_zip, read_zip_text,
-};
+use crate::zip_guard::{MAX_OOXML_TEXT_CHARS, decode_general_ref, decode_xml_text};
 
 /// The text, when the file is one of these formats going by its contents.
 pub fn text(bytes: &[u8]) -> Option<Result<String, String>> {
@@ -16,15 +14,7 @@ pub fn text(bytes: &[u8]) -> Option<Result<String, String>> {
         let text = super::rtf::plain_text(bytes, MAX_OOXML_TEXT_CHARS);
         return Some(Ok(tidy(&text)));
     }
-    let mut zip = open_bounded_zip(bytes).ok()?;
-    if zip.contains_part("word/document.xml") || !zip.contains_part("mimetype") {
-        return None;
-    }
-    let kind = read_zip_text(&mut zip, "mimetype").ok()?;
-    if !kind.contains("opendocument.text") {
-        return None;
-    }
-    Some(read_zip_text(&mut zip, "content.xml").and_then(|xml| odt(&xml)))
+    Some(super::odt::content(bytes)?.and_then(|xml| odt(&xml)))
 }
 
 /// Trims lines and leaves at most one empty line between them.

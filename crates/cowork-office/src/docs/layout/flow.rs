@@ -290,6 +290,9 @@ impl Engine<'_> {
             let mut used = 1;
             let mut y = 0.0;
             for strip in &strips.list {
+                if strip.height > height {
+                    return false;
+                }
                 if y > 0.0 && y + strip.gap + strip.height > height {
                     used += 1;
                     y = 0.0;

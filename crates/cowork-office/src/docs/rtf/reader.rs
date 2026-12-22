@@ -11,10 +11,10 @@ use super::super::codepage;
 use super::super::convert::{TOO_LONG, left_out};
 use super::super::wml::{
     Change, Comment, Finished, Look, Media, Note, Paint, Para, Parts, Stamp, Story, date,
-    is_plain_field,
+    is_plain_field, para_beyond, text_beyond, usual,
 };
 use super::header::{LevelChange, NewLevel, NewStyle, OldNumber, Tables, page_of};
-use super::looks::{CharLook, ParaLook, apply_border, para_beyond, text_beyond, usual};
+use super::looks::{CharLook, ParaLook, apply_border};
 use super::pages::{Pages, note_format};
 use super::plain::{Units, said};
 use super::rows::NewRow;
@@ -640,6 +640,11 @@ impl Reader {
         let style = self.tables.para_style(self.state.para.style);
         let nothing = Para::default();
         let mut para = para_beyond(&own, style.map_or(&nothing, |s| s.1));
+        if own.list.is_some() {
+            // The indents of a list win over those of the style, so its own have to be said.
+            para.left = Some(own.left.unwrap_or(0));
+            para.first = Some(own.first.unwrap_or(0));
+        }
         para.style = style.map(|s| s.0.clone());
         if own.list.is_none() && self.tables.has_list(self.state.para.style) {
             // The list of the style doesn't count here.

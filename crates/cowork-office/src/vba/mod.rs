@@ -3,11 +3,13 @@
 //! A project is a compound file. Newer files hold it as a part named `vbaProject.bin`, and older
 //! ones, which are compound files themselves, as a folder. Nothing here runs macros.
 
+mod signature;
 mod storage;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
+pub use signature::is_signed;
 pub use storage::{Storage, has_project};
 
 const DAMAGED: &str = "The macros in this file are damaged and cannot be read.";

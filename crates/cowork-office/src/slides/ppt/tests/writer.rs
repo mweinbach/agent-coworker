@@ -262,7 +262,8 @@ pub struct File {
     pub environment: Vec<Vec<u8>>,
     pub streams: Vec<(&'static str, Vec<u8>)>,
     pub is_encrypted: bool,
-    pub macros: bool,
+    /// The object with the macros.
+    pub macros: Option<Vec<u8>>,
 }
 
 impl Default for File {
@@ -281,7 +282,7 @@ impl Default for File {
             environment: Vec::new(),
             streams: Vec::new(),
             is_encrypted: false,
-            macros: false,
+            macros: None,
         }
     }
 }
@@ -352,8 +353,8 @@ impl File {
             Self::list(0, &self.slides, 300),
             Self::list(2, &self.notes, 600),
         ];
-        if self.macros {
-            let macros = record(2, 0, 1024, &longs(&[5, 1, 2]));
+        if self.macros.is_some() {
+            let macros = record(2, 0, 1024, &longs(&[950, 1, 2]));
             items.push(list(2000, &[list(1023, &[macros])]));
         } else {
             items.push(list(2000, &[]));
@@ -381,6 +382,7 @@ impl File {
         if let Some(master) = &self.notes_master {
             objects.push((900, master.clone()));
         }
+        objects.extend(self.macros.iter().map(|m| (950, m.clone())));
         let mut stream = Vec::new();
         let mut directory = Vec::new();
         for (id, object) in objects {

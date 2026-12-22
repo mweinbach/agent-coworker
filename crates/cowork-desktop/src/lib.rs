@@ -550,7 +550,7 @@ fn show_sample_document(state: &mut AppState, edit: bool) {
 
 /// The slide editor with a small deck, or the one in `COWORK_SCENE_SLIDES_FILE`.
 /// `COWORK_SCENE_SLIDES` poses it: `select`, `type`,
-/// `insert`, `layout`, `fill`, `arrange`, `shape-menu`, `slides`, or `show` for the slide show.
+/// `insert`, `layout`, `fill`, `arrange`, `shape-menu`, `slides`, `save`, or `show` for the slide show.
 /// `COWORK_SCENE_FILE` names a presentation to open instead.
 fn scene_slides_editor(state: &mut AppState) {
     scene_comparison(state);

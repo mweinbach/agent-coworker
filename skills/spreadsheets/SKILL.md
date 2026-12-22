@@ -1,6 +1,6 @@
 ---
 name: spreadsheets
-description: Use when a spreadsheet is the input or the result. Read, analyze, or search Excel workbooks (.xlsx, .xlsm, .xls, .xlsb, .ods) and CSV or TSV files; change cells, formulas, formats, rows, and sheets; build budgets, trackers, models, and reports with tables, charts, and conditional formatting; or convert between these formats.
+description: Use when a spreadsheet is the input or the result. Read, analyze, or search Excel workbooks (.xlsx, .xlsm, .xls, .xlsb, .ods) and CSV or TSV files; change cells, formulas, formats, rows, and sheets; build budgets, trackers, models, and reports with tables, pivot tables, charts, and conditional formatting; or convert between these formats.
 ---
 
 # Spreadsheets
@@ -55,6 +55,7 @@ sheet_edit {"file": "contacts.csv", "in_place": true, "operations": [{"op": "set
 | Sheets | `add_sheet`, `rename_sheet`, `delete_sheet`, `move_sheet`, `sheet_view`, `freeze` |
 | Looks | `format`, `merge`, `unmerge`, `conditional_format`, `clear_conditional_formats` |
 | Data | `add_table`, `resize_table`, `auto_filter`, `validation`, `clear_validation`, `define_name`, `delete_name` |
+| Pivot tables | `create_pivot`, `change_pivot`, `refresh_pivot`, `delete_pivot` |
 | Charts and printing | `add_chart`, `change_chart`, `place_drawing`, `delete_drawing`, `page_setup` |
 
 [references/operations.md](references/operations.md) has an example of each.
@@ -62,8 +63,21 @@ sheet_edit {"file": "contacts.csv", "in_place": true, "operations": [{"op": "set
 - Operations run in order, so later ones see rows that earlier ones inserted. When one fails, the file stays as it was.
 - Inserting and deleting moves formulas, charts, names, and formats along. So does `move`. Never move cells by writing them again.
 - Charts and tables do not grow on their own when you add rows below them. Insert rows inside their range, or use `resize_table`.
+- A pivot table shows its data as it was at the last refresh. Call `refresh_pivot` after you change that data. Never write into its cells: change its fields instead. `sheet_read` names its fields, and the formula `GETPIVOTDATA` reads one of its values.
+- A pivot table that would cover other cells is refused. Give it another place, and use `"overwrite": true` only when those cells are not needed.
 - Formulas that this app cannot calculate, or that take too much work, keep their last value until Excel opens the file. The answer names them. Tell the user.
 - CSV and TSV files take values only. Save as `.xlsx` for formats, formulas that stay, or several sheets.
+
+### Summarize with a pivot table
+
+```text
+sheet_edit {"file": "sales.xlsx", "output": "sales-summary.xlsx", "operations": [{"op": "create_pivot", "source": "Data!A1:E200", "sheet": "Summary", "rows": ["Region"], "columns": ["Date"], "values": [{"field": "Sales", "number_format": "#,##0"}], "fields": {"Date": {"group": {"by": ["years", "quarters"]}}}}]}
+sheet_edit {"file": "sales-summary.xlsx", "in_place": true, "operations": [{"op": "change_pivot", "name": "PivotTable1", "values": ["Sales", {"field": "Sales", "name": "Share", "show_as": "percent_of_total"}], "fields": {"Region": {"sort": "descending", "sort_by": "Sum of Sales"}}}]}
+```
+
+- Use one when somebody wants totals by category, by month, or both, and may want to change the view later. For a few fixed numbers, `SUMIFS` is simpler and always up to date.
+- Turn the data into a table with `add_table` first when rows will be added. The pivot table then finds them on the next refresh.
+- Pivot tables from a data model, an OLAP cube, or another workbook keep their last values. The answer says why. Tell the user.
 
 ## Look
 

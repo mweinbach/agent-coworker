@@ -8,6 +8,7 @@ mod chart;
 mod drawings;
 mod objects;
 mod ops;
+mod pivots;
 mod relocate;
 mod sheets;
 mod structure;
@@ -25,6 +26,7 @@ use super::xlsx::XlsxFile;
 use super::xml::{Document, Element};
 use objects::TableFile;
 pub use ops::{EditOp, USAGE, parse_ops};
+pub use pivots::is_in_the_way;
 
 /// Operations in one call.
 pub const MAX_OPS: usize = 50_000;
@@ -118,6 +120,7 @@ struct Editor<'a> {
     formats: HashMap<u32, std::sync::Arc<str>>,
     merge_areas: HashMap<usize, Vec<Area>>,
     tables: HashMap<usize, Vec<TableFile>>,
+    pivots: HashMap<usize, std::sync::Arc<Vec<pivots::PivotPlace>>>,
     /// Columns that take the width of their content once that is calculated.
     fit: Vec<(usize, Area)>,
 }
@@ -148,6 +151,7 @@ impl<'a> Editor<'a> {
             formats: HashMap::new(),
             merge_areas: HashMap::new(),
             tables: HashMap::new(),
+            pivots: HashMap::new(),
             fit: Vec::new(),
         })
     }
@@ -185,6 +189,7 @@ impl<'a> Editor<'a> {
         self.shared_cells.clear();
         self.merge_areas.clear();
         self.tables.clear();
+        self.pivots.clear();
     }
 
     fn sheet_name(&self, sheet: usize) -> &str {

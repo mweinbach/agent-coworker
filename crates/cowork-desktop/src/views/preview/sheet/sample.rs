@@ -6,6 +6,7 @@ use cowork_office::sheets::write::blank_xlsx;
 use cowork_office::sheets::{convert::edit_file, edit::parse_ops};
 use serde_json::{Value, json};
 
+use super::pivots::{Choice, Place};
 use super::{Menu, Mode, SpreadsheetPreviewData, read_spreadsheet, view_mut};
 use crate::state::AppState;
 
@@ -70,13 +71,30 @@ pub(crate) fn sample_book() -> Result<SpreadsheetPreviewData, String> {
             ],
             "at": "B11", "width": 460, "height": 230},
         {"op": "set", "range": "Notes!A1", "values": [["Rent goes up in May."]]},
+        {"op": "set", "range": "Orders!A1", "values": orders()},
+        {"op": "create_pivot", "source": "Orders!A1:D49", "at": "Orders!F1", "name": "Sales",
+            "rows": ["Region", "Item"], "columns": ["Quarter"], "values": ["Sales"]},
     ]);
-    let blank = blank_xlsx(&["Budget".to_owned(), "Notes".to_owned()])?;
+    let blank = blank_xlsx(&["Budget", "Notes", "Orders"].map(str::to_owned))?;
     let name = "Budget.xlsx";
     let file = edit_file(&blank, name, name, &parse_ops(&ops)?, None)?;
     let mut data = read_spreadsheet(Path::new(name), file.bytes, false)?;
     data.file_version = Some(json!("sample"));
     Ok(data)
+}
+
+/// The data of a pivot table.
+fn orders() -> Value {
+    let mut rows = vec![json!(["Region", "Item", "Quarter", "Sales"])];
+    for (r, region) in ["North", "South", "East", "West"].iter().enumerate() {
+        for (i, item) in ["Tea", "Coffee", "Cocoa"].iter().enumerate() {
+            for q in 1..=4 {
+                let sales = 120 + (r * 37 + i * 53 + q * 29) % 90;
+                rows.push(json!([region, item, format!("Q{q}"), sales]));
+            }
+        }
+    }
+    json!(rows)
 }
 
 /// Shows a moment of using the editor.
@@ -101,6 +119,15 @@ pub(crate) fn pose_sample(s: &mut AppState, pose: &str) {
         "chart-insert" => v.menu = Some(Menu::Chart),
         "numbers" => v.menu = Some(Menu::Numbers),
         "fill" => v.menu = Some(Menu::FillColor),
+        "pivot" | "pivot-field" | "pivot-value" => {
+            v.show_sheet(2);
+            v.choose((4, 6), (4, 6));
+            v.menu = match pose {
+                "pivot-field" => Some(Menu::Pivot(Choice::Field(Place::Rows, 0))),
+                "pivot-value" => Some(Menu::Pivot(Choice::ShowAs(0))),
+                _ => None,
+            };
+        }
         _ => {}
     }
 }

@@ -309,7 +309,7 @@ impl<'a> XlsxFile<'a> {
                 }
                 None => {
                     let part = sheet.part.clone();
-                    self.read_parts(&part, &mut sheet, &mut book.notes)?;
+                    self.read_parts(&part, &mut sheet)?;
                     if sheet.drawings.is_empty() {
                         book.notes
                             .push(format!("Sheet \"{}\" is not a grid of cells.", sheet.name));
@@ -318,6 +318,9 @@ impl<'a> XlsxFile<'a> {
             }
             book.sheets.push(sheet);
         }
+        let (package, styles) = (&mut self.package, &self.styles);
+        let root = &self.workbook.root;
+        super::pivot::read::read_all(package, root, &self.workbook_part, styles, &mut book)?;
         if self.truncated {
             book.notes
                 .push(format!("Only the first {MAX_CELLS} cells were read."));
@@ -337,7 +340,7 @@ impl<'a> XlsxFile<'a> {
         let date1904 = self.date1904();
         read_cells(xml, &self.strings, &self.styles, date1904, sheet, notes);
         let part = sheet.part.clone();
-        self.read_parts(&part, sheet, notes)?;
+        self.read_parts(&part, sheet)?;
         leave_out_tables(sheet);
         if let Some(links) = xml.doc.root.child("hyperlinks") {
             let targets = self.package.relationships(&part)?;
@@ -360,12 +363,7 @@ impl<'a> XlsxFile<'a> {
     }
 
     /// Tables, drawings, and comments, which have parts of their own.
-    fn read_parts(
-        &mut self,
-        part: &str,
-        sheet: &mut Sheet,
-        notes: &mut Vec<String>,
-    ) -> Result<(), String> {
+    fn read_parts(&mut self, part: &str, sheet: &mut Sheet) -> Result<(), String> {
         for link in self.package.relationships(part)? {
             if link.external {
                 continue;
@@ -386,10 +384,6 @@ impl<'a> XlsxFile<'a> {
                         read_comments(&doc.root, sheet);
                     }
                 }
-                "pivotTable" => notes.push(format!(
-                    "Sheet \"{}\" has a pivot table. Its cells show the values from its last update.",
-                    sheet.name
-                )),
                 _ => {}
             }
         }

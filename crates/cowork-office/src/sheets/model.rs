@@ -788,6 +788,7 @@ pub struct Sheet {
     pub tab_color: Option<Rgb>,
     pub auto_filter: Option<Area>,
     pub tables: Vec<Table>,
+    pub pivots: Vec<Arc<super::pivot::Pivot>>,
     pub conditional: Vec<CondRule>,
     pub validations: Vec<Validation>,
     pub drawings: Vec<Drawing>,

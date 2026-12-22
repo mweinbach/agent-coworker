@@ -492,14 +492,34 @@ impl Editor<'_> {
         }
         for sheet in [source, target] {
             self.check_what_if(sheet, cut)?;
-            for (_, area) in self.pivot_places(sheet)? {
-                let is_near = sheet == source && from.intersect(area).is_some()
-                    || sheet == target && to.intersect(area).is_some();
-                if is_near {
-                    return Err(format!(
-                        "The pivot table in {area} cannot be moved or replaced here."
-                    ));
-                }
+        }
+        let mut has_pivot = false;
+        for pivot in self.pivot_places(source)?.iter() {
+            let area = pivot.frame.whole();
+            if !pivot.frame.touches(from) {
+                continue;
+            }
+            if !from.covers(area) {
+                return Err(format!(
+                    "{from} has only a part of the pivot table \"{}\" in {area}. Move all of it.",
+                    pivot.name
+                ));
+            }
+            if !cut.is_same_sheet() && self.has_slicer(&pivot.name)? {
+                return Err(format!(
+                    "The pivot table \"{}\" has a slicer or timeline, so it can only go to another sheet in Excel.",
+                    pivot.name
+                ));
+            }
+            has_pivot = true;
+        }
+        for pivot in self.pivot_places(target)?.iter() {
+            let area = pivot.frame.whole();
+            if pivot.frame.touches(to) && !leaves(area) {
+                return Err(format!(
+                    "The pivot table \"{}\" in {area} is in the way. Choose another place.",
+                    pivot.name
+                ));
             }
         }
         let mut has_table = false;
@@ -530,7 +550,7 @@ impl Editor<'_> {
             if to.intersect(table.area).is_none() || leaves(table.area) {
                 continue;
             }
-            if to.covers(table.area) || has_table || has_merge {
+            if to.covers(table.area) || has_table || has_merge || has_pivot {
                 return Err(format!(
                     "Table \"{}\" in {} is in the way. Choose another place.",
                     table.name, table.area
@@ -671,6 +691,7 @@ impl Editor<'_> {
         self.move_frame(cut)?;
         self.move_links(cut)?;
         self.move_tables(cut)?;
+        self.move_pivots(cut)?;
         if cut.is_same_sheet() {
             self.move_parts(cut)?;
         }
@@ -1090,6 +1111,31 @@ impl Editor<'_> {
             list.push(entry);
             let count = list.elements().count();
             list.set_attr("count", &count.to_string());
+        }
+        Ok(())
+    }
+
+    fn move_pivots(&mut self, cut: Cut) -> Result<(), String> {
+        let owners = [cut.source, cut.target].map(|s| self.file.sheets[s].part.clone());
+        for pivot in self.pivot_places(cut.source)?.iter() {
+            if !cut.from.covers(pivot.frame.whole()) {
+                continue;
+            }
+            self.shift_document(&pivot.part, |root| {
+                root.child_mut("location")
+                    .into_iter()
+                    .for_each(|l| cut.move_refs(l));
+            })?;
+            if cut.is_same_sheet() {
+                continue;
+            }
+            let package = &mut self.file.package;
+            for link in package.relationships(&owners[0])? {
+                if link.target == pivot.part {
+                    package.remove_relationship(&owners[0], &link.id)?;
+                }
+            }
+            package.add_relationship(&owners[1], "pivotTable", &pivot.part)?;
         }
         Ok(())
     }

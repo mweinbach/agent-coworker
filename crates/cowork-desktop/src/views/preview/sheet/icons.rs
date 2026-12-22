@@ -86,4 +86,14 @@ line_icon!(
     "sheet-chart",
     r#"<path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M8 17v-5"/><path d="M13 17V7"/><path d="M18 17v-8"/>"#
 );
+line_icon!(
+    PIVOT,
+    "sheet-pivot",
+    r#"<path d="M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M3 9h18"/><path d="M9 3v18"/><path d="m14 15 3-3v6"/>"#
+);
+line_icon!(
+    CLOSE,
+    "sheet-close",
+    r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#
+);
 line_icon!(SUM, "sheet-sum", r#"<path d="M18 7V4H6l6 8-6 8h12v-3"/>"#);

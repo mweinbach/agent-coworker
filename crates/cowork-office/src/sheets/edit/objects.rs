@@ -131,6 +131,42 @@ impl Editor<'_> {
                 style,
             } => self.add_table(range, sheet, name, style),
             Action::ResizeTable { name, range } => self.resize_table(name, range),
+            Action::CreatePivot {
+                source,
+                at,
+                sheet,
+                name,
+                overwrite,
+                wish,
+            } => self.create_pivot(
+                source,
+                at.as_deref(),
+                sheet.as_deref(),
+                name.as_deref(),
+                wish,
+                *overwrite,
+            ),
+            Action::ChangePivot {
+                name,
+                sheet,
+                new_name,
+                source,
+                overwrite,
+                wish,
+            } => self.change_pivot(
+                name,
+                sheet,
+                new_name.as_deref(),
+                source.as_deref(),
+                wish,
+                *overwrite,
+            ),
+            Action::RefreshPivot {
+                name,
+                sheet,
+                overwrite,
+            } => self.refresh_pivots(name.as_deref(), sheet, *overwrite),
+            Action::DeletePivot { name, sheet } => self.delete_pivot(name, sheet),
             Action::ConditionalFormat {
                 range,
                 sheet,
@@ -482,6 +518,7 @@ impl Editor<'_> {
         if self.tables_at(sheet, area)?.next().is_some() {
             return Err("The range overlaps another table.".into());
         }
+        self.check_no_pivot(sheet, area)?;
         if self
             .merges(sheet)?
             .iter()
@@ -630,6 +667,7 @@ impl Editor<'_> {
         {
             return Err("The range overlaps another table.".into());
         }
+        self.check_no_pivot(sheet, area)?;
         let mut doc = self.document(&table.part)?;
         doc.root.set_attr("ref", &area.to_string());
         if let Some(filter) = doc.root.child_mut("autoFilter") {

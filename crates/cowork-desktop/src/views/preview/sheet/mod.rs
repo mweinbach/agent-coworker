@@ -12,6 +12,7 @@ mod grid;
 mod icons;
 mod keys;
 mod menus;
+mod pivots;
 mod raw;
 mod rich;
 mod sample;
@@ -156,6 +157,7 @@ enum Menu {
     FillColor,
     Borders,
     Align,
+    Pivot(pivots::Choice),
 }
 
 struct Copied {
@@ -217,6 +219,8 @@ struct Change {
     keeps_copy: bool,
     /// Whether this adds a chart, which is chosen then.
     picks_new: bool,
+    /// The pivot table that stays in use, even when it shrinks away from the chosen cell.
+    pivot: Option<String>,
 }
 
 impl Change {
@@ -229,6 +233,7 @@ impl Change {
             typed: None,
             keeps_copy: false,
             picks_new: false,
+            pivot: None,
         }
     }
 
@@ -300,6 +305,7 @@ pub(crate) struct SheetView {
     menu: Option<Menu>,
     copied: Option<Copied>,
     picked: Option<drawings::Picked>,
+    pivots: pivots::Panel,
     /// The lines of a text file, while it is shown as text.
     raw: Option<raw::Lines>,
     /// The sum and more of the chosen cells.
@@ -417,6 +423,7 @@ impl SheetView {
             menu: None,
             copied: None,
             picked: None,
+            pivots: pivots::Panel::default(),
             raw: None,
             summary: String::new(),
             hides_notes: false,
@@ -736,6 +743,7 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
         Err(message) => {
             // Nothing may close or replace the file because of a change that was not made.
             v.next = None;
+            v.keep_blocked(&change.what, &message);
             match change.typed {
                 Some(typed) if v.is_ready() => v.put_back(typed, message),
                 Some(typed) => v.unused.push_back((typed, message)),
@@ -790,6 +798,9 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
         }
     } else if v.is_ready() {
         v.show_value();
+    }
+    if let Some(name) = change.pivot.filter(|_| !has_moved) {
+        v.stay_in_pivot(&name);
     }
     v.pick_again(picked.filter(|_| v.sheet().name == now.sheet));
     if change.picks_new && !has_moved {
@@ -1520,7 +1531,7 @@ pub fn render_spreadsheet_preview(s: &AppState, k: &Kit, t: &ThemeTokens) -> El 
         if let Some(notice) = bars::notice(v, k, t) {
             root = root.child(notice);
         }
-        root = root.child(grid::grid(v, k, t));
+        root = root.child(pivots::beside(grid::grid(v, k, t), v, k, t));
     }
     root.child(base::hairline(t)).child(bars::footer(v, k, t))
 }

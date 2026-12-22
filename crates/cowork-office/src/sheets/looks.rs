@@ -11,6 +11,7 @@ use super::model::{
     Style, StyleChange, Table, Theme, Value, Workbook,
 };
 use super::numfmt::{self, Formatted};
+use super::pivot::looks::PivotParts;
 use super::styles::tint;
 
 /// Cells one sheet's rules may read to find their lowest, highest, and repeated values.
@@ -85,6 +86,7 @@ struct Rule {
 pub struct SheetFacts {
     rules: Vec<Rule>,
     tables: Vec<(usize, TableParts)>,
+    pivots: Vec<(usize, PivotParts)>,
     notes: BTreeSet<String>,
 }
 
@@ -184,6 +186,19 @@ impl<'a> Looks<'a> {
                     found
                         .notes
                         .insert(format!("The table style \"{name}\" is not shown."));
+                }
+            }
+        }
+        for (index, pivot) in self.sheet.pivots.iter().enumerate() {
+            let Some(name) = &pivot.style.name else {
+                continue;
+            };
+            match PivotParts::named(name, &self.book.theme) {
+                Some(parts) => found.pivots.push((index, parts)),
+                None => {
+                    found
+                        .notes
+                        .insert(format!("The pivot table style \"{name}\" is not shown."));
                 }
             }
         }
@@ -401,14 +416,26 @@ impl<'a> Looks<'a> {
                 r.bounds.contains(row, col) && areas.iter().any(|a| a.contains(row, col))
             })
         };
-        if cell.is_none() && number == 0 && table.is_none() && rules().next().is_none() {
+        let pivot = self
+            .facts
+            .pivots
+            .iter()
+            .map(|(index, parts)| (&self.sheet.pivots[*index], parts))
+            .find(|p| p.0.contains(row, col));
+        if cell.is_none()
+            && number == 0
+            && table.is_none()
+            && pivot.is_none()
+            && rules().next().is_none()
+        {
             return None;
         }
         let own = self.book.style(number);
         let mut style = own.clone();
-        if let Some((table, parts)) = table {
+        let table = table.map(|(table, parts)| parts.at(table, row, col));
+        let under = table.or_else(|| pivot.map(|(pivot, parts)| parts.at(pivot, row, col)));
+        if let Some(change) = under {
             let normal = &self.book.styles[0];
-            let change = parts.at(table, row, col);
             // What the cell itself sets wins over the table.
             style.fill = style.fill.or(change.fill);
             if own.font.color == normal.font.color {

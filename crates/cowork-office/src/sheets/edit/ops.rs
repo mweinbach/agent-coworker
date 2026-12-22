@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value as Json;
 
+use crate::sheets::pivot::change::Wish;
+
 /// Tells a field that is null from one that is missing.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
@@ -337,6 +339,39 @@ pub enum Action {
         name: String,
         nth: Option<usize>,
     },
+    /// Makes a pivot table from cells, a table, or a name.
+    CreatePivot {
+        source: String,
+        /// The first cell, on a sheet that is there.
+        at: Option<String>,
+        /// The name of a new sheet for it.
+        sheet: Option<String>,
+        name: Option<String>,
+        #[serde(default)]
+        overwrite: bool,
+        #[serde(default)]
+        wish: Box<Wish>,
+    },
+    ChangePivot {
+        name: String,
+        sheet: Option<String>,
+        new_name: Option<String>,
+        source: Option<String>,
+        #[serde(default)]
+        overwrite: bool,
+        #[serde(default)]
+        wish: Box<Wish>,
+    },
+    RefreshPivot {
+        name: Option<String>,
+        sheet: Option<String>,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    DeletePivot {
+        name: String,
+        sheet: Option<String>,
+    },
     DefineName {
         name: String,
         refers_to: String,
@@ -562,6 +597,26 @@ pub const USAGE: &[(&str, &str, &str)] = &[
         r#"Removes a chart, picture, or shape."#,
     ),
     (
+        "create_pivot",
+        r##"{"op":"create_pivot","source":"Data!A1:F200","sheet":"Summary","rows":["Region","Product"],"columns":["Quarter"],"values":[{"field":"Sales","function":"sum","number_format":"#,##0"}]}"##,
+        r#"The first row of "source" has the field names; it can also be the name of a table. "sheet" is the name of a new sheet; use "at" such as "Data!H3" for a place on a sheet that is there. Optional: "name", "filters", and everything of change_pivot. "overwrite": true replaces cells that are in the way."#,
+    ),
+    (
+        "change_pivot",
+        r#"{"op":"change_pivot","name":"PivotTable1","rows":["Region"],"values":["Sales",{"field":"Sales","name":"Share","show_as":"percent_of_total"}],"fields":{"Region":{"sort":"descending","sort_by":"Sum of Sales","hide":["North"]}}}"#,
+        r#"Give only what changes. "rows", "columns", "filters", and "values" are complete lists, and a field that is not in them is taken out only from the lists given. Functions: sum, count, average, max, min, product, count_numbers, std_dev, std_dev_p, var, var_p. "show_as": normal, percent_of_total, percent_of_row, percent_of_column, percent_of, difference, percent_difference, running_total, rank_ascending, rank_descending, index, and others, with "base_field" and "base_item" where one is needed. "fields" has settings by field: sort (ascending, descending, manual), sort_by, show or hide (items), order, collapsed, subtotals, caption, show_empty, and group: {"by": ["years","months"]} for dates, {"by": 10, "start": 0, "end": 100} for numbers, {"groups": {"West": ["CA","OR"]}} for others, or null. Also: "source", "new_name", "calculated": {"Margin": "=Sales-Costs"}, "layout" (compact, outline, tabular), "total_row", "total_column", "subtotals" (top, bottom, none), "repeat_labels", "blank_lines", "style", "row_stripes", "column_stripes"."#,
+    ),
+    (
+        "refresh_pivot",
+        r#"{"op":"refresh_pivot","name":"PivotTable1"}"#,
+        r#"Reads the data again. Without a name, all pivot tables are refreshed, or those of "sheet"."#,
+    ),
+    (
+        "delete_pivot",
+        r#"{"op":"delete_pivot","name":"PivotTable1"}"#,
+        "",
+    ),
+    (
         "define_name",
         r#"{"op":"define_name","name":"TaxRate","refers_to":"=Budget!$B$1"}"#,
         "",
@@ -599,20 +654,32 @@ fn parse_op(json: &Json) -> Result<EditOp, String> {
         ));
     };
     let mut object = object.clone();
-    if name == "format" {
-        // The looks stand next to the range, which is easier to write.
-        let mut look = serde_json::Map::new();
+    // Looks and pivot settings stand next to the rest, which is easier to write.
+    let inner: Option<(&str, &[&str])> = match name {
+        "format" => Some(("look", &["op", "range", "sheet"])),
+        "create_pivot" => Some((
+            "wish",
+            &["op", "source", "at", "sheet", "name", "overwrite"],
+        )),
+        "change_pivot" => Some((
+            "wish",
+            &["op", "name", "sheet", "new_name", "source", "overwrite"],
+        )),
+        _ => None,
+    };
+    if let Some((inner, outer)) = inner {
+        let mut own = serde_json::Map::new();
         object.retain(|key, value| {
-            let stays = matches!(key.as_str(), "op" | "range" | "sheet");
+            let stays = outer.contains(&key.as_str());
             if !stays {
-                look.insert(key.clone(), value.take());
+                own.insert(key.clone(), value.take());
             }
             stays
         });
-        if look.is_empty() {
+        if own.is_empty() && name == "format" {
             return Err("Say what to change, such as \"bold\": true.".into());
         }
-        object.insert("look".into(), Json::Object(look));
+        object.insert(inner.into(), Json::Object(own));
     }
     let action = serde_json::from_value(Json::Object(object))
         .map_err(|e| format!("{e}. It is written like this: {example} {more}"))?;

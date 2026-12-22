@@ -254,6 +254,16 @@ fn report_text(report: &EditReport, notes: &[String]) -> String {
 }
 
 /// Every field that some operation has. What each operation takes is in the text of "op".
+/// How a pivot table sums up a field.
+fn pivot_value() -> Value {
+    let text = json!({ "type": "string" });
+    json!({
+        "field": text, "function": text, "name": text, "show_as": text, "base_field": text,
+        "base_item": { "type": ["string", "number", "boolean"] },
+        "number_format": { "type": ["string", "null"] }
+    })
+}
+
 fn fields() -> Value {
     let text = || json!({ "type": "string" });
     let flag = || json!({ "type": "boolean" });
@@ -263,6 +273,8 @@ fn fields() -> Value {
     let size = || json!({ "type": ["number", "string"], "description": "A number or 'auto'." });
     let color = || json!({ "type": "string", "description": "Such as '#1F3864'." });
     let column = || json!({ "type": ["string", "integer"] });
+    // Rows or columns of a sheet, or the fields of a pivot table.
+    let lines = || json!({ "type": ["string", "integer", "array"], "items": text() });
     let looks = [
         ("number_format", text()),
         ("bold", flag()),
@@ -301,7 +313,15 @@ fn fields() -> Value {
         ("value2", scalar()),
         (
             "values",
-            json!({ "type": "array", "items": { "type": "array", "items": scalar() } }),
+            json!({
+                "type": "array",
+                "items": {
+                    "type": ["array", "string", "object"],
+                    "items": scalar(),
+                    "properties": pivot_value()
+                },
+                "description": "Rows of cells, or the values of a pivot table."
+            }),
         ),
         (
             "cells",
@@ -348,8 +368,8 @@ fn fields() -> Value {
         ("gridlines", flag()),
         ("active", flag()),
         ("across", flag()),
-        ("columns", json!({ "type": ["string", "integer"] })),
-        ("rows", json!({ "type": ["string", "integer"] })),
+        ("columns", lines()),
+        ("rows", lines()),
         ("width", size()),
         ("height", size()),
         ("remove", flag()),
@@ -404,6 +424,29 @@ fn fields() -> Value {
         ("repeat_rows", text()),
         ("repeat_columns", text()),
         ("center", flag()),
+        (
+            "source",
+            json!({ "type": "string", "description": "The data of a pivot table: cells with a header row, or a table." }),
+        ),
+        ("new_name", text()),
+        ("overwrite", flag()),
+        ("filters", json!({ "type": "array", "items": text() })),
+        (
+            "fields",
+            json!({ "type": "object", "additionalProperties": { "type": "object" }, "description": "Settings of pivot fields by name." }),
+        ),
+        (
+            "calculated",
+            json!({ "type": "object", "additionalProperties": text() }),
+        ),
+        ("layout", text()),
+        ("total_row", flag()),
+        ("total_column", flag()),
+        ("subtotals", text()),
+        ("repeat_labels", flag()),
+        ("blank_lines", flag()),
+        ("row_stripes", flag()),
+        ("column_stripes", flag()),
     ];
     let mut fields = look;
     fields.extend(others.map(|(name, kind)| (name.to_owned(), kind)));
@@ -985,6 +1028,37 @@ mod tests {
             )
             .await;
         has(&refused, &["error", "doc_read", "doc_create"]);
+    }
+
+    #[tokio::test]
+    async fn a_pivot_table_is_made_described_and_refreshed() {
+        let bench = Bench::new();
+        bench.call("sheet_create", json!({ "output": "s.xlsx", "sheets": [{ "name": "Data", "values": [["Region", "Sales"], ["North", 10], ["South", 20], ["North", 5]] }] })).await;
+        let edit = async |operations: Value| {
+            let args = json!({ "file": "s.xlsx", "in_place": true, "operations": operations });
+            bench.call("sheet_edit", args).await
+        };
+        let made = edit(json!([{ "op": "create_pivot", "source": "Data!A1:B4", "sheet": "Sums", "rows": ["Region"], "values": ["Sales"] }])).await;
+        has(&made, &["Created the pivot table", "Sums!A3:B6"]);
+        let overview = bench.call("sheet_read", json!({ "file": "s.xlsx" })).await;
+        has(
+            &overview,
+            &["Pivot table: \"PivotTable1\" A3:B6; source Data!A1:B4; rows \"Region\""],
+        );
+        let refused = edit(json!([{ "op": "set", "range": "Sums!B4", "value": 1 }])).await;
+        has(
+            &refused,
+            &["error", "part of the pivot table \"PivotTable1\""],
+        );
+        edit(json!([{ "op": "set", "range": "Data!B2", "value": 100 }, { "op": "refresh_pivot" }]))
+            .await;
+        let read = bench
+            .call(
+                "sheet_read",
+                json!({ "file": "s.xlsx", "range": "Sums!A3:B6" }),
+            )
+            .await;
+        has(&read, &["North\t105", "Grand Total\t125"]);
     }
 
     #[tokio::test]

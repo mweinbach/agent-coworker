@@ -6,6 +6,7 @@ mod finance;
 mod logic;
 mod lookup;
 mod math;
+mod pivot;
 mod stats;
 mod text;
 
@@ -70,6 +71,7 @@ pub fn all() -> impl Iterator<Item = &'static Function> {
         logic::FUNCTIONS,
         lookup::FUNCTIONS,
         math::FUNCTIONS,
+        pivot::FUNCTIONS,
         stats::FUNCTIONS,
         text::FUNCTIONS,
     ]

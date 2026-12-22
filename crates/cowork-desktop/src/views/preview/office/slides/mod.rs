@@ -12,7 +12,7 @@ mod tests;
 mod view;
 mod worker;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,6 +41,9 @@ pub(super) use view::{menus, render};
 
 const MAX_UNDO: usize = 100;
 const THUMB_PIXELS: u32 = 264;
+/// Slides around those in view in the list that have a picture ready, and that keep theirs.
+const THUMBS_AHEAD: usize = 12;
+const THUMBS_KEPT: usize = 60;
 
 /// The presentation at one moment. Undo keeps these, and they share everything unchanged.
 #[derive(Clone)]
@@ -103,6 +106,8 @@ pub(super) struct DeckEditor {
     cursor: Cursor,
     main: Option<Picture>,
     thumbs: HashMap<String, Picture>,
+    /// The slides in view in the list.
+    rows: Range<usize>,
     asked: Option<Want>,
     asked_thumbs: HashMap<String, (u64, usize)>,
     worker: Worker,
@@ -250,6 +255,7 @@ impl DeckEditor {
             cursor: Cursor::Default,
             main: None,
             thumbs: HashMap::new(),
+            rows: 0..1,
             asked: None,
             asked_thumbs: HashMap::new(),
             worker: Worker::default(),
@@ -1007,9 +1013,20 @@ impl DeckEditor {
         }
         self.refresh_show(waker.clone(), now);
         self.refresh_rehearsal(waker.clone(), now);
+        let here = self.index();
+        let near = |extra: usize| {
+            let rows = self.rows.start.saturating_sub(extra)..self.rows.end + extra;
+            move |index: usize| rows.contains(&index) || index.abs_diff(here) <= 2
+        };
+        let (is_wanted, is_kept) = (near(THUMBS_AHEAD), near(THUMBS_KEPT));
+        let slides = Arc::clone(&self.now.slides);
+        let kept = slides.iter().enumerate().filter(|(i, _)| is_kept(*i));
+        let kept: HashSet<&str> = kept.map(|(_, s)| s.id.as_str()).collect();
+        self.thumbs.retain(|id, _| kept.contains(id.as_str()));
+        self.asked_thumbs.retain(|id, _| kept.contains(id.as_str()));
         let mut wants = Vec::new();
         let mut is_new = false;
-        for index in 0..self.count() {
+        for index in (0..slides.len()).filter(|i| is_wanted(*i)) {
             let Some(want) = self.want_of(index, THUMB_PIXELS) else {
                 continue;
             };
@@ -1031,7 +1048,6 @@ impl DeckEditor {
                 self.thumbs.insert(want.slide.clone(), want.draw(&deck));
             }
         } else {
-            let here = self.index();
             wants.sort_by_key(|w| self.position(&w.slide).map(|i| i.abs_diff(here)));
             self.worker.draw_thumbs(wants, &deck, waker);
         }

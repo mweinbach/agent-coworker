@@ -108,6 +108,11 @@ line_icon!(
     r#"<path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M1 14h6"/><path d="M9 8h6"/><path d="M17 16h6"/>"#
 );
 line_icon!(
+    SEVERAL,
+    "sheet-several",
+    r#"<path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>"#
+);
+line_icon!(
     LABELS,
     "sheet-labels",
     r#"<path d="M6 21v-9"/><path d="M12 21v-6"/><path d="M18 21V11"/><path d="M4 7h4"/><path d="M10 10h4"/><path d="M16 6h4"/>"#

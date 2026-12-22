@@ -29,6 +29,7 @@ use cowork_harness::importers::{
     ExternalImportSource, ImportableKind, KnownWorkspaceEntry, SelectedConversationInput,
     import_external_plugin, import_external_skill, list_importable, resolve_external_home,
 };
+use cowork_harness::ooxml::spreadsheet::beside;
 use cowork_harness::ooxml::{
     FileChangeVersion, MAX_BATCH_PATCH_OPERATIONS, SpreadsheetBatchPatchOperation,
     SpreadsheetBatchPatchRequest, SpreadsheetEditResult, SpreadsheetWorkbookRequest,
@@ -85,6 +86,8 @@ struct SpreadsheetPatchParams {
     operations: Vec<SpreadsheetBatchPatchOperation>,
     #[serde(default)]
     expected_file_version: Option<FileChangeVersion>,
+    #[serde(default)]
+    save_as: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -709,6 +712,8 @@ impl ServerRuntimeState {
                 let path_for_patch = file_path.clone();
                 let ops = p.operations;
                 let expected = p.expected_file_version;
+                let save_as = p.save_as;
+                let copy = save_as.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     patch_spreadsheet_batch(&SpreadsheetBatchPatchRequest {
                         cwd: cwd_for_patch,
@@ -716,6 +721,7 @@ impl ServerRuntimeState {
                         file_path: path_for_patch,
                         operations: ops,
                         expected_file_version: expected,
+                        save_as,
                     })
                 })
                 .await
@@ -729,7 +735,9 @@ impl ServerRuntimeState {
                 } = &res
                     && let Ok(resolved_file) = resolve_workspace_file_path(&cwd, &file_path)
                 {
-                    defer_workspace_file_changed(conn, &cwd, &resolved_file, version.clone());
+                    let written = copy.and_then(|name| beside(&resolved_file, &name));
+                    let written = written.unwrap_or(resolved_file);
+                    defer_workspace_file_changed(conn, &cwd, &written, version.clone());
                 }
 
                 serde_json::to_value(res).map_err(|e| {

@@ -3,6 +3,7 @@
 use cowork_office::docs::Docx;
 use cowork_office::docs::create::{NewDocument, create};
 use cowork_office::docs::edit::EditOptions;
+use cowork_office::docs::session::{Motion, Side};
 use rune::{ClipboardContent, Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, clipboard};
 use serde_json::{Value, json};
 
@@ -112,7 +113,7 @@ fn find(rt: &Runtime<AppState>, slot: Slot, words: &str) -> [f32; 3] {
         .match_rects(found.first().unwrap_or_else(|| panic!("no {words}")))[0];
     let key = slot.key(&format!("page-{}", spot.page));
     let [x, y, ..] = rt.presented(&key).unwrap_or_else(|| panic!("no {key}")).0;
-    let scale = word.view.scale(word.session.placed());
+    let scale = word.view.scale(word.session.pages());
     let r = spot.rect;
     [
         x + r.x * scale,
@@ -453,6 +454,43 @@ fn an_older_file_is_edited_and_saved_as_a_docx_next_to_it() {
 }
 
 #[test]
+fn an_older_file_with_macros_becomes_a_docm_or_leaves_them_out() {
+    let source = include_bytes!("../../../../../../cowork-office/tests/fixtures/macros.doc");
+    for (answer_key, path) in [
+        ("office-macros-keep", "/demo/Plan.docm"),
+        ("office-macros-drop", "/demo/Plan.docx"),
+    ] {
+        let mut s = state();
+        let open = s.active_file_preview.as_mut().unwrap();
+        open.path = "/demo/Plan.doc".into();
+        open.title = "Plan.doc".into();
+        let pages = WordPreview::open_converted(source).unwrap().unwrap();
+        open.image = Some(PreviewImage::Word(pages));
+        s.sync_preview_ui();
+        let mut rt = Runtime::new(s, root, SIZE, Env::new(false, 1.));
+        rt.frame(0.);
+        rt.frame(0.016);
+        click(&mut rt, "file-preview-edit");
+        let mut opened = reply("one", Some(source));
+        opened["path"] = "/demo/Plan.doc".into();
+        answer(&mut rt, OPEN, &opened);
+        write(&mut rt, "New ");
+        command(&mut rt, 's');
+        rt.frame(1.);
+        click(&mut rt, answer_key);
+        settle(&mut rt);
+        let sent = rt.state.services.emitted_ws_commands.pop();
+        let Some(WsCommand::SendRequest { params, .. }) = sent else {
+            panic!("no request");
+        };
+        assert_eq!(params["saveAs"], path);
+        let file = BASE64.decode(params["file"].as_str().unwrap().as_bytes());
+        let saved = Docx::open(&file.unwrap()).unwrap();
+        assert_eq!(saved.has_macros(), path.ends_with('m'));
+    }
+}
+
+#[test]
 fn a_conflict_keeps_the_edits_and_leaving_asks_first() {
     let mut rt = open("Words.");
     write(&mut rt, "new ");
@@ -534,7 +572,7 @@ fn a_long_document_draws_only_pages_in_view_and_follows_the_caret() {
         .map(|i| format!("Paragraph {i} has a few words about the plan for this quarter.\n\n"))
         .collect();
     let mut rt = open(&text);
-    let pages = word(&rt).session.placed().pages.len();
+    let pages = word(&rt).session.pages().len();
     assert!(pages > 20);
     assert!(word(&rt).view.drawn.len() <= 5);
     assert!(
@@ -571,6 +609,51 @@ fn a_long_document_draws_only_pages_in_view_and_follows_the_caret() {
         word(&rt).text().trim_end().ends_with(&pages.to_string())
             || word(&rt).text().contains("quarter.!")
     );
+}
+
+/// Outside of a scene the first pages show at once, and the others when they are laid out.
+#[test]
+fn pages_of_a_long_document_arrive_while_it_is_open() {
+    let text: String = (0..3000)
+        .map(|i| format!("Paragraph {i} has a few words about the plan for this quarter.\n\n"))
+        .collect();
+    let mut s = state();
+    s.scene_mode = false;
+    start(&mut s);
+    let mut rt = Runtime::new(s, root, SIZE, Env::new(false, 1.));
+    rt.use_clipboard(&clipboard::memory());
+    rt.frame(0.);
+    answer(&mut rt, OPEN, &reply("one", Some(&docx(&text))));
+    for _ in 0..30_000 {
+        if editor(&rt).word.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        settle(&mut rt);
+    }
+    assert!(word(&rt).session.pages().len() >= 40);
+    assert!(rt.presented("office-page-0").is_some());
+    for _ in 0..3000 {
+        settle(&mut rt);
+        if word(&rt).session.pages().is_complete() {
+            break;
+        }
+        assert!(super::bar::place(word(&rt)).ends_with('+'));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    settle(&mut rt);
+    let pages = word(&rt).session.pages().len();
+    assert!(!super::bar::place(word(&rt)).ends_with('+'));
+    // The caret went to the end when that was not laid out yet.
+    rt.update(|s, _| {
+        let word = Slot::Editor.get_mut(s).unwrap();
+        word.session.go(Motion::Document(Side::Forward), false);
+        word.reveal_later = true;
+    });
+    settle(&mut rt);
+    let last = format!("office-page-{}", pages - 1);
+    let [_, y, _, h] = rt.presented(&last).expect("the last page").0;
+    assert!(y < SIZE.1 && y + h > 0.);
 }
 
 fn paste_plain(rt: &mut Runtime<AppState>) {

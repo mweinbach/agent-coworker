@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::drawings::{KINDS, Picked, chart_of, delete, kind_of, set, title_of};
 use super::grid::Geometry;
-use super::{INPUT, Menu, SheetView, commit, icons, rgb, view_mut};
+use super::{INPUT, Menu, SheetView, commit, icons, rgb, slicers, view_mut};
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{self, FilledInput, ToolbarButton, icons as base_icons};
@@ -78,7 +78,7 @@ fn open_menu(menu: Menu) -> impl Fn(&mut AppState) + 'static {
     }
 }
 
-fn menu_button(name: String, menu: Menu, v: &SheetView, k: &Kit) -> El {
+pub(super) fn menu_button(name: String, menu: Menu, v: &SheetView, k: &Kit) -> El {
     let label = name.clone();
     base::quiet_button(name)
         .control_size(ControlSize::Small)
@@ -117,7 +117,12 @@ impl SheetView {
         })?;
         let (width, height) = g.size();
         let chart = chart_of(drawing);
-        let own = if chart.is_some() { 540.0 } else { 220.0 };
+        let is_slicer = self.picked_slicer().is_some();
+        let own = match chart {
+            Some(_) => 540.0,
+            None if is_slicer => 460.0,
+            None => 220.0,
+        };
         let own = f32::min(own, width - 24.0).max(120.0);
         let line = || {
             row()
@@ -168,6 +173,7 @@ impl SheetView {
                             .key("sheet-chart-look"),
                     )
             }
+            None if is_slicer => slicers::settings(self, line(), picked, k, t),
             None => line().child(
                 text(title_of(drawing))
                     .font(t.ui_small)
@@ -298,7 +304,7 @@ impl SheetView {
     }
 }
 
-fn card_field(
+pub(super) fn card_field(
     key: &'static str,
     label: &str,
     empty: &str,

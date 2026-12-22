@@ -1,16 +1,18 @@
 //! The panel beside the cells: the fields of the pivot table in use, or a form.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use cowork_office::sheets::model::Area;
 use cowork_office::sheets::pivot::{Pivot, words};
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
 use rune_kit::{ControlSize, Kit, SegmentedControl};
 
+use super::form::{self, Form};
 use super::menus::{MORE, chip_key};
 use super::{
-    Choice, Place, SOURCE, Task, apply_items, end_task, field_at, finish_form, names, open,
-    refresh, view_mut,
+    Choice, Place, SOURCE, Task, apply_items, end_task, field_at, finish, finish_form, names, op,
+    open, refresh, view, view_mut,
 };
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
@@ -85,12 +87,14 @@ fn panel(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Option<El> {
             on_new_sheet,
         }) => new_form(v, source, *on_new_sheet, k, t),
         Some(Task::Source { source, .. }) => source_form(source, k, t),
+        Some(Task::File { path, source, .. }) => file_form(path, source, k, t),
         Some(Task::Items {
             pivot,
             field,
             query,
             hidden,
         }) => items_form(pivot, *field, query, hidden, k, t),
+        Some(Task::Form(form)) => question_form(v, form, k, t),
         None => fields(v, v.pivot()?, k, t),
     };
     let panel = col().min_h(0.0).children(parts);
@@ -116,7 +120,7 @@ fn body() -> El {
         .gap(layout::SPACE_MD)
 }
 
-fn hint(words: impl Into<String>, t: &ThemeTokens) -> El {
+pub(super) fn hint(words: impl Into<String>, t: &ThemeTokens) -> El {
     let hint = text(words.into()).font(t.ui_small).color(t.text_muted);
     hint.wrap().w_full()
 }
@@ -138,11 +142,15 @@ fn fields(v: &SheetView, pivot: &Pivot, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         header = header
             .action(
                 ToolbarButton::new(&shell_icons::REFRESH, "Refresh")
-                    .help("Read the data again")
+                    .help(if pivot.cache.source.is_outside() {
+                        "Read the data again from a file"
+                    } else {
+                        "Read the data again"
+                    })
                     .muted(true)
-                    .disabled(!can_change)
+                    .disabled(pivot.why_only_excel().is_some())
                     .on_click_tx(|s, tx| {
-                        refresh(s);
+                        refresh(s, tx);
                         tx.focus(INPUT, false);
                     })
                     .build(k, t)
@@ -168,7 +176,17 @@ fn fields(v: &SheetView, pivot: &Pivot, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         let note = format!("This pivot table keeps its last values. {why}");
         body = body.child(hint(note, t).key("sheet-pivot-why"));
     }
-    let source = words::source(pivot);
+    if let Some(why) = pivot.cache.source.why_unread()
+        && why_fixed.is_none()
+    {
+        let help = if v.can_edit {
+            " Changes here use the copy of the data in this file. To update it, choose Refresh and pick a workbook or CSV file with the data."
+        } else {
+            ""
+        };
+        body = body.child(hint(format!("{why}{help}"), t).key("sheet-pivot-outside"));
+    }
+    let source = words::data(pivot);
     if !source.is_empty() {
         body = body.child(hint(format!("Data: {source}"), t).key("sheet-pivot-data"));
     }
@@ -264,7 +282,7 @@ fn form_header(title: &str, k: &Kit, t: &ThemeTokens) -> El {
         .build(k, t)
 }
 
-fn labeled(label: &str, field: El, t: &ThemeTokens) -> El {
+pub(super) fn labeled(label: &str, field: El, t: &ThemeTokens) -> El {
     col()
         .w_full()
         .gap(layout::SPACE_XS)
@@ -272,21 +290,31 @@ fn labeled(label: &str, field: El, t: &ThemeTokens) -> El {
         .child(field)
 }
 
-fn source_field(source: &TextEdit, k: &Kit, t: &ThemeTokens) -> El {
+fn source_field(label: &str, example: &str, source: &TextEdit, k: &Kit, t: &ThemeTokens) -> El {
     let field = FilledField::new(source)
         .label("Data")
-        .placeholder("Sheet1!A1:D100")
+        .placeholder(example)
         .on_edit(|s| {
             let v = s.preview_ui.sheet.as_deref_mut();
             match v.and_then(|v| v.pivots.task.as_mut()) {
-                Some(Task::New { source, .. } | Task::Source { source, .. }) => source,
+                Some(
+                    Task::New { source, .. }
+                    | Task::Source { source, .. }
+                    | Task::File { source, .. },
+                ) => source,
                 _ => &mut s.preview_ui.retired_field,
             }
         })
         .on_submit(finish_form)
         .build(k, t)
         .key(SOURCE);
-    labeled("Data, with names in its first row", field, t)
+    labeled(label, field, t)
+}
+
+/// Asks where the data is in this workbook.
+fn own_source_field(source: &TextEdit, k: &Kit, t: &ThemeTokens) -> El {
+    let label = "Data, with names in its first row";
+    source_field(label, "Sheet1!A1:D100", source, k, t)
 }
 
 fn submit(label: &str, k: &Kit) -> El {
@@ -297,8 +325,36 @@ fn submit(label: &str, k: &Kit) -> El {
         .key("sheet-pivot-submit")
 }
 
+fn question_form(v: &SheetView, form: &Form, k: &Kit, t: &ThemeTokens) -> Vec<El> {
+    let mut buttons = row().gap(layout::SPACE_SM).child(submit("Apply", k));
+    if let Some((label, wish)) = form.removal() {
+        let remove = secondary_button(label)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                let op = view(s).and_then(|v| op(v, "change_pivot", wish.clone()));
+                finish(s, op, tx);
+            })
+            .build(k)
+            .key("sheet-pivot-remove");
+        buttons = buttons.child(remove);
+    }
+    let body = body().children(form::lines(form, v.menu.as_ref(), k, t));
+    vec![form_header(&form.title(), k, t), body.child(buttons)]
+}
+
+/// Asks where the data is in a file with several sheets.
+fn file_form(path: &Path, source: &TextEdit, k: &Kit, t: &ThemeTokens) -> Vec<El> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let label = format!("Sheet or cells with the data in {name}");
+    let body = body().child(source_field(&label, "Sheet1", source, k, t));
+    vec![
+        form_header("Refresh from file", k, t),
+        body.child(row().child(submit("Refresh", k))),
+    ]
+}
+
 fn source_form(source: &TextEdit, k: &Kit, t: &ThemeTokens) -> Vec<El> {
-    let body = body().child(source_field(source, k, t));
+    let body = body().child(own_source_field(source, k, t));
     vec![
         form_header("Change data", k, t),
         body.child(row().child(submit("Change", k))),
@@ -329,7 +385,7 @@ fn new_form(
         }),
         k,
     );
-    let mut body = body().child(source_field(source, k, t)).child(labeled(
+    let mut body = body().child(own_source_field(source, k, t)).child(labeled(
         "Where to put it",
         row().child(place),
         t,

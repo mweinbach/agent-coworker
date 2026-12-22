@@ -1,8 +1,16 @@
 //! Opens .doc, .rtf, and .odt files as Word documents.
 
 use super::{doc, odt, rtf};
+use crate::zip_guard::MAX_DOCUMENT_TEXT;
 
 pub(super) const TOO_LONG: &str = "The document is too long to show with its formatting.";
+
+/// Longest body that a new document gets. Tests reach a lower limit sooner.
+pub(super) const MAX_BODY: usize = if cfg!(test) {
+    8 * 1024 * 1024
+} else {
+    MAX_DOCUMENT_TEXT
+};
 
 /// A file that was made into a Word document.
 #[derive(Debug)]

@@ -9,7 +9,7 @@ pub const CACHE: &str = "xl/pivotCache/pivotCacheDefinition1.xml";
 pub const RECORDS: &str = "xl/pivotCache/pivotCacheRecords1.xml";
 
 /// Sales by region, product, and day.
-fn sales() -> Vec<u8> {
+pub fn sales() -> Vec<u8> {
     edit(
         &new_book(&["Data", "Notes"]),
         json!([
@@ -26,7 +26,7 @@ fn sales() -> Vec<u8> {
     .bytes
 }
 
-fn with_pivot(more: Json) -> Vec<u8> {
+pub fn with_pivot(more: Json) -> Vec<u8> {
     let mut op = json!({"op": "create_pivot", "source": "Data!A1:E6", "sheet": "Pivot"});
     op.as_object_mut()
         .unwrap()
@@ -48,7 +48,7 @@ pub fn apply(bytes: &[u8], op: Json) -> Vec<u8> {
     bytes
 }
 
-fn change(bytes: &[u8], more: Json) -> Vec<u8> {
+pub fn change(bytes: &[u8], more: Json) -> Vec<u8> {
     let mut op = json!({"op": "change_pivot", "name": "PivotTable1"});
     op.as_object_mut()
         .unwrap()
@@ -199,7 +199,7 @@ pub fn rows(bytes: &[u8], sheet: &str, range: &str) -> Vec<String> {
         .collect()
 }
 
-fn whole(bytes: &[u8]) -> Vec<String> {
+pub fn whole(bytes: &[u8]) -> Vec<String> {
     rows(bytes, "Pivot", &pivot(bytes).frame().whole().to_string())
 }
 
@@ -543,6 +543,44 @@ fn pivot_tables_that_share_data_follow_a_new_group_together() {
     let bytes = apply(&bytes, json!({"op": "delete_pivot", "name": "Second"}));
     assert!(text(&bytes, CACHE).contains("cacheField"));
     assert_eq!(rows(&bytes, "Pivot", "A20:D24").concat(), "");
+}
+
+#[test]
+fn calculated_fields_can_be_changed_and_removed() {
+    let bytes = with_pivot(json!({
+        "rows": ["Region"], "calculated": {"Each": "=Sales/Units", "Twice": "Each*2"},
+        "values": ["Each", "Units"], "fields": {"Day": {"group": {"by": ["years", "months"]}}}
+    }));
+    let bytes = change(&bytes, json!({"calculated": {"each": "Sales-Units"}}));
+    assert_eq!(whole(&bytes)[1..2], ["North|171|9"]);
+    for (formula, expected) in [
+        (json!(null), "\"Twice\" uses \"Each\""),
+        (json!("Each+1"), "calculat"),
+        (json!("Nothing"), "Nothing"),
+    ] {
+        let op =
+            json!({"op": "change_pivot", "name": "PivotTable1", "calculated": {"Each": formula}});
+        let message = error(&bytes, op);
+        assert!(message.contains(expected), "{message}");
+    }
+    let gone = json!({"calculated": {"Each": null, "Twice": null}});
+    let bytes = change(&bytes, gone);
+    assert_eq!(whole(&bytes)[..2], ["Row Labels|Sum of Units", "North|9"]);
+    assert!(!text(&bytes, CACHE).contains("formula="));
+    // The groups still know the field that they were made for.
+    let bytes = apply(&bytes, json!({"op": "refresh_pivot"}));
+    let bytes = change(&bytes, json!({"rows": ["Years (Day)"]}));
+    assert_eq!(whole(&bytes)[1..], ["2024|10", "2025|5", "Grand Total|15"]);
+}
+
+#[test]
+fn dates_are_grouped_between_two_days() {
+    let bytes = with_pivot(json!({"rows": ["Day"], "columns": [], "values": ["Units"],
+        "fields": {"Day": {"group": {"by": "years", "start": "2024-01-01", "end": "2025-01-01"}}}}));
+    assert_eq!(
+        whole(&bytes)[1..],
+        ["2024|10", ">1/1/2025|5", "Grand Total|15"]
+    );
 }
 
 #[test]

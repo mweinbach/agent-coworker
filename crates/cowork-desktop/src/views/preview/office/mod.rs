@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use cowork_office::docs::session::{self, Session};
-use cowork_office::docs::to_docx;
+use cowork_office::docs::{fit_file_kind, to_docx};
 use cowork_office::slides::{Deck, SlideRef};
 use cowork_protocol::file_change::FileChangeVersion;
 use cowork_protocol::office::{OfficeSaveParams, OfficeSnapshot};
@@ -68,6 +68,9 @@ pub(crate) struct OfficeEditor {
     deck: Option<Box<slides::DeckEditor>>,
     /// Set while the open file has an old format, so that saving makes a new one.
     old: Option<older::Old>,
+    /// The document was opened from an old format. It can still hold macros that the file it was
+    /// saved to does not keep, so each save leaves them out again.
+    is_converted: bool,
     version: Option<FileChangeVersion>,
     word: Option<Box<word::Word>>,
     opening: Option<Receiver<Result<Opened, String>>>,
@@ -241,9 +244,30 @@ fn save(s: &mut AppState, save_as: Option<String>) {
     if e.busy() || e.version.is_none() || (save_as.is_none() && !is_old && !e.dirty()) {
         return;
     }
-    e.beside = u32::from(save_as.is_none() && is_old);
-    let save_as = save_as.or_else(|| is_old.then(|| older::new_path(&e.path, e.beside)));
+    if save_as.is_none()
+        && let Some(old) = &mut e.old
+    {
+        if !old.ask() {
+            save_beside(s);
+        }
+        return;
+    }
+    e.old.as_mut().map(older::Old::stop_asking);
+    e.beside = 0;
     pack(s, save_as);
+}
+
+/// Saves an old file as a new one next to it.
+fn save_beside(s: &mut AppState) {
+    let Some(e) = s.preview_ui.office.as_deref_mut() else {
+        return;
+    };
+    let Some(old) = e.old.as_ref().filter(|_| !e.busy()) else {
+        return;
+    };
+    let path = old.new_path(&e.path, 1);
+    e.beside = 1;
+    pack(s, Some(path));
 }
 
 /// Packs the edited file on a worker, and typing can go on. [`poll`] sends the result.
@@ -252,14 +276,29 @@ fn pack(s: &mut AppState, save_as: Option<String>) {
     let Some(e) = s.preview_ui.office.as_deref_mut() else {
         return;
     };
+    let name = save_as.clone().unwrap_or_else(|| e.path.clone());
+    let is_converted = e.is_converted;
     type Pack = Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>;
     let pack: Pack = if let Some(deck) = e.deck.as_deref_mut() {
         let deck = deck.snapshot();
-        Box::new(move || deck.save())
+        Box::new(move || {
+            if is_converted {
+                let mut deck = Deck::clone(&deck);
+                deck.fit_file_kind(&name)?;
+                return deck.save();
+            }
+            deck.save()
+        })
     } else if let Some(word) = e.word.as_deref() {
         e.sent = word.session().revision();
         let document = word.session().snapshot();
-        Box::new(move || session::save(document))
+        Box::new(move || {
+            let bytes = session::save(document)?;
+            if is_converted {
+                return fit_file_kind(bytes, &name);
+            }
+            Ok(bytes)
+        })
     } else {
         return;
     };
@@ -364,6 +403,7 @@ fn renew(s: &mut AppState, tx: &mut Tx) -> bool {
         e.error = Some(format!("Another program changed this file. {problem}"));
         return true;
     }
+    e.is_converted = e.old.is_some();
     e.version = Some(version);
     e.stale = false;
     e.error = None;
@@ -393,7 +433,7 @@ fn open_file(file: &str, path: &str, is_deck: bool) -> Result<Opened, String> {
     let is_old = converted.is_some() || older::is_word(path);
     let (bytes, left_out) = converted.map_or((bytes, Vec::new()), |c| (c.bytes, c.notes));
     let session = Session::open(&bytes, &author)?;
-    let old = is_old.then(|| older::Old::new(left_out));
+    let old = is_old.then(|| older::Old::new(left_out, session.docx().has_macros()));
     Ok(Opened::Word(Box::new(session), old))
 }
 
@@ -407,10 +447,12 @@ fn finish_opening(s: &mut AppState) -> bool {
     };
     match opened.unwrap_or_else(|()| Err("Could not open this document.".into())) {
         Ok(Opened::Word(session, old)) => {
+            e.is_converted = old.is_some();
             e.old = old;
             e.word = Some(word::Word::editor(*session));
         }
         Ok(Opened::Slides(deck, slides, old)) => {
+            e.is_converted = old.is_some();
             e.old = old;
             e.deck = Some(Box::new(slides::DeckEditor::new(*deck, slides, e.page)));
             let play = e.play.take();
@@ -465,8 +507,8 @@ fn save_as(s: &mut AppState, tx: &mut Tx) {
     }
     let source = e.path.clone();
     let workspace = e.workspace.clone();
-    let suggested = match e.old {
-        Some(_) => older::new_path(&source, 1),
+    let suggested = match &e.old {
+        Some(old) => old.new_path(&source, 1),
         None => source.clone(),
     };
     let mut opts = build_save_canvas_dialog(Path::new(&suggested));
@@ -628,9 +670,12 @@ impl AppState {
         // The name next to an older file is taken, so its edits go under the next one.
         let taken = method == SAVE
             && result.is_ok_and(|v| v["ok"] == false && v["error"]["kind"] == "conflict");
-        if taken && let Some(number) = older::next_name(e) {
+        if taken
+            && let Some(number) = older::next_name(e)
+            && let Some(old) = &e.old
+        {
+            let name = old.new_path(&e.path, number);
             e.beside = number;
-            let name = older::new_path(&e.path, number);
             pack(self, Some(name));
             return true;
         }
@@ -763,16 +808,15 @@ pub(crate) fn done(s: &mut AppState) {
     request_leave(s, Leave::Preview);
 }
 pub(crate) fn escape(s: &mut AppState) {
-    let is_asking = s
-        .preview_ui
-        .office
-        .as_deref()
-        .is_some_and(|e| e.leave.is_some());
+    let is_asking =
+        s.preview_ui.office.as_deref().is_some_and(|e| {
+            e.leave.is_some() || e.old.as_ref().is_some_and(older::Old::is_asking)
+        });
     if !is_asking && slides::escape(s) {
         return;
     }
     if let Some(e) = s.preview_ui.office.as_deref_mut()
-        && e.leave.take().is_none()
+        && !e.old.as_mut().is_some_and(older::Old::stop_asking) | e.leave.take().is_some()
         && !e.word.as_deref_mut().is_some_and(word::Word::close_one)
     {
         done(s);
@@ -822,6 +866,10 @@ pub(crate) fn open_sample(s: &mut AppState, bytes: &[u8]) {
     start(s);
     answer_open(s, bytes);
     if let Ok(pose) = std::env::var("COWORK_SCENE_SLIDES") {
+        // Saving an old file with macros asks about them.
+        if pose == "save" {
+            save(s, None);
+        }
         slides::pose(s, &pose);
     }
 }

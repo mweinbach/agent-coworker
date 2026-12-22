@@ -8,9 +8,11 @@ mod clip;
 mod look;
 #[cfg(test)]
 mod tests;
+mod work;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use regex::RegexBuilder;
 use serde::Deserialize as _;
@@ -20,6 +22,8 @@ use unicode_segmentation::UnicodeSegmentation as _;
 pub use self::caret::{Motion, PageRect, Side};
 pub use self::clip::Clip;
 pub use self::look::{Look, ParagraphStyle, TableSpot};
+pub use self::work::Waker;
+use self::work::{Bell, FIRST_PAGES, Job, SOON, Work};
 
 use super::content::Para;
 use super::document::Docx;
@@ -27,11 +31,14 @@ use super::edit::{
     Align, Comment, EditOptions, Editor, ListKind, Op, ParaFormat, TextFormat, Tracked, changes,
     comments,
 };
-use super::layout::{Cache, Options, Placed, each_para, lay_out};
+use super::layout::{Cache, Limits, Options, Pages, each_para};
+use super::reading::Reading;
 
-/// Memory for undo, by a rough count of what one step keeps.
+/// Memory for undo, by a rough count of what the steps do not share with each other. The newest
+/// steps are always kept.
 const UNDO_BYTES: usize = 256 * 1024 * 1024;
-const BYTES_PER_NODE: usize = 160;
+const FEWEST_STEPS: usize = 10;
+const MOST_STEPS: usize = 300;
 /// Lines of pasted text that become paragraphs.
 const MAX_PASTED_LINES: usize = 20_000;
 const MAX_MATCHES: usize = 10_000;
@@ -56,6 +63,8 @@ struct Past {
     anchor: Spot,
     focus: Spot,
     revision: u64,
+    /// Memory that only this step needs.
+    bytes: usize,
 }
 
 /// Text found in the document.
@@ -88,13 +97,18 @@ pub enum TableEdit {
 #[derive(Debug)]
 pub struct Session {
     editor: Editor,
-    cache: Cache,
-    placed: Arc<Placed>,
-    /// Where each paragraph's lines are: page and line.
-    lines: HashMap<String, Vec<(usize, usize)>>,
-    /// The part of the document the caret is in, and its paragraphs in reading order.
+    /// The body and the notes as they are now.
+    reading: Reading,
+    cache: Arc<Cache>,
+    pages: Arc<Pages>,
+    /// Lays out the pages that a long document does not have yet.
+    work: Option<Work>,
+    bell: Bell,
+    /// The part of the document the caret is in, and its paragraphs in reading order with the
+    /// blocks they are in.
     part: String,
     paras: Vec<Arc<Para>>,
+    blocks: Vec<usize>,
     index: HashMap<String, usize>,
     anchor: Spot,
     focus: Spot,
@@ -142,11 +156,14 @@ impl Session {
         let mut session = Self {
             show_changes: docx.formats.settings.track_changes,
             editor: Editor::new(docx, options),
-            cache: Cache::default(),
-            placed: Arc::default(),
-            lines: HashMap::new(),
+            reading: Reading::default(),
+            cache: Arc::default(),
+            pages: Arc::default(),
+            work: None,
+            bell: Bell::default(),
             part,
             paras: Vec::new(),
+            blocks: Vec::new(),
             index: HashMap::new(),
             anchor: Spot::default(),
             focus: Spot::default(),
@@ -162,8 +179,9 @@ impl Session {
             saved: 0,
             name: Arc::default(),
         };
-        session.lay_out()?;
+        session.reading.update(&session.editor.docx);
         session.read_part();
+        session.lay_out(true);
         if let Some(first) = session.paras.first() {
             session.focus.block = first.id.clone();
             session.anchor = session.focus.clone();
@@ -171,8 +189,42 @@ impl Session {
         Ok(session)
     }
 
-    pub fn placed(&self) -> &Arc<Placed> {
-        &self.placed
+    /// The pages. A long document has only some of them at first, see [`Session::take_pages`].
+    pub fn pages(&self) -> &Arc<Pages> {
+        &self.pages
+    }
+
+    /// Calls `waker` whenever there are pages to take in.
+    pub fn set_waker(&mut self, waker: Option<Waker>) {
+        self.bell.set(waker);
+    }
+
+    /// Takes in pages that were laid out in the meantime. Says whether there were any.
+    pub fn take_pages(&mut self) -> bool {
+        let Some(work) = &self.work else {
+            return false;
+        };
+        let (pages, goes_on) = work.news();
+        if !goes_on {
+            self.work = None;
+        }
+        pages.map(|p| self.show(p)).is_some()
+    }
+
+    /// Waits until all pages are laid out.
+    pub fn finish_pages(&mut self) {
+        while let Some(pages) = self.work.as_ref().and_then(Work::wait) {
+            self.show(pages);
+        }
+        self.work = None;
+    }
+
+    fn show(&mut self, mut pages: Arc<Pages>) {
+        if let Some(new) = Arc::get_mut(&mut pages) {
+            new.fill_up(&self.pages, self.reading.content.blocks.len());
+        }
+        pages.take_notes(&self.pages);
+        self.pages = pages;
     }
 
     pub fn docx(&self) -> &Docx {
@@ -228,41 +280,62 @@ impl Session {
     pub fn set_show_changes(&mut self, on: bool) -> Result<(), String> {
         if self.show_changes != on {
             self.show_changes = on;
-            self.lay_out()?;
+            self.lay_out(false);
         }
         Ok(())
     }
 
-    fn lay_out(&mut self) -> Result<(), String> {
-        let options = Options {
-            show_changes: self.show_changes,
-            places: true,
-            ..Options::default()
+    /// Lays out the pages. When that takes long, some of them stay as they were until another
+    /// thread has the rest. `is_new` also looks for what cannot be drawn.
+    fn lay_out(&mut self, is_new: bool) {
+        self.work = None;
+        let job = Job {
+            docx: self.editor.docx.clone(),
+            content: self.reading.content.clone(),
+            options: Options {
+                show_changes: self.show_changes,
+                places: true,
+                ..Options::default()
+            },
+            cache: self.cache.clone(),
+            check: is_new,
         };
-        let placed = lay_out(&self.editor.docx, options, &mut self.cache)?;
-        self.lines.clear();
-        for (p, page) in placed.pages.iter().enumerate() {
-            for (l, line) in page.lines.iter().enumerate() {
-                self.lines
-                    .entry(line.block.clone())
-                    .or_default()
-                    .push((p, l));
-            }
+        let limits = Limits {
+            until: Some(Instant::now() + SOON),
+            least: FIRST_PAGES,
+            cancel: None,
+        };
+        let pages = Pages::lay_out(&job.docx, &job.content, job.options, &job.cache, limits);
+        if pages.is_complete() && pages.is_short() {
+            pages.check(Limits::default());
+            self.pages = Arc::new(pages);
+            return;
         }
-        self.placed = Arc::new(placed);
-        Ok(())
+        self.show(Arc::new(pages));
+        let done = self.pages.is_complete().then(|| self.pages.clone());
+        if done.is_none() || is_new {
+            self.work = Work::start(job, done, self.bell.clone());
+        }
     }
 
     /// Reads the paragraphs of the part the caret is in.
     fn read_part(&mut self) {
         let docx = &self.editor.docx;
+        let own;
         let blocks = if self.part == docx.main {
-            docx.body_blocks()
+            &*self.reading.content.blocks
         } else {
-            docx.part_blocks(&self.part)
+            own = docx.part_blocks(&self.part);
+            &own
         };
         self.paras.clear();
-        each_para(&blocks, &mut |p| self.paras.push(p.clone()));
+        self.blocks.clear();
+        for (index, block) in blocks.iter().enumerate() {
+            each_para(std::slice::from_ref(block), &mut |p| {
+                self.paras.push(p.clone());
+                self.blocks.push(index);
+            });
+        }
         self.index = self
             .paras
             .iter()
@@ -335,6 +408,7 @@ impl Session {
             anchor: self.anchor.clone(),
             focus: self.focus.clone(),
             revision: self.revision,
+            bytes: 0,
         }
     }
 
@@ -360,10 +434,11 @@ impl Session {
     }
 
     /// Follows the caret into the part it is in now, and lays out the pages.
-    fn settle(&mut self) -> Result<(), String> {
+    fn settle(&mut self) {
         if let Ok(at) = self.editor.find_para(&self.focus.block) {
             self.part = at.part;
         }
+        self.reading.update(&self.editor.docx);
         self.read_part();
         if !self.index.contains_key(&self.focus.block)
             && let Some(first) = self.paras.first()
@@ -379,7 +454,7 @@ impl Session {
         } else {
             self.anchor = self.focus.clone();
         }
-        self.lay_out()
+        self.lay_out(false);
     }
 
     /// The nearest offset at or before a spot that does not divide a character.
@@ -401,28 +476,27 @@ impl Session {
         burst: Option<Burst>,
         work: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
-        let before = self.past();
+        let mut before = self.past();
         let joined = burst.is_some() && self.burst == burst && !self.undo.is_empty();
         let pending = self.pending.clone();
-        if let Err(error) = work(self).and_then(|()| self.settle()) {
+        if let Err(error) = work(self) {
             self.restore(before);
             self.pending = pending;
-            self.settle()?;
+            self.settle();
             return Err(error);
         }
+        self.settle();
         if !joined {
-            let nodes = self
-                .editor
-                .docx
-                .parts
-                .values()
-                .map(|p| p.ids.len() * 12)
-                .sum::<usize>()
-                .max(1000);
-            let keep = (UNDO_BYTES / (nodes * BYTES_PER_NODE)).clamp(10, 300);
-            if self.undo.len() >= keep {
-                self.undo.remove(0);
+            before.bytes = self.editor.docx.not_shared_with(&before.editor.docx);
+            let mut bytes = before.bytes + self.undo.iter().map(|p| p.bytes).sum::<usize>();
+            let mut extra = 0;
+            while self.undo.len() - extra >= FEWEST_STEPS
+                && (bytes > UNDO_BYTES || self.undo.len() - extra >= MOST_STEPS)
+            {
+                bytes -= self.undo[extra].bytes;
+                extra += 1;
             }
+            self.undo.drain(..extra);
             self.undo.push(before);
         }
         self.redo.clear();
@@ -450,7 +524,7 @@ impl Session {
             self.undo.push(now);
         }
         self.restore(past);
-        self.settle()?;
+        self.settle();
         Ok(true)
     }
 
@@ -1089,6 +1163,15 @@ impl Session {
                 })
             })
             .collect()
+    }
+
+    /// The first of these matches, which are in reading order, that is not before the selection.
+    pub fn next_match(&self, found: &[Match]) -> Option<usize> {
+        let place = |block: &str, offset| (self.index.get(block).copied(), offset);
+        let from = self.range().0;
+        let from = place(&from.block, from.offset);
+        let next = found.partition_point(|m| place(&m.block, m.start) < from);
+        (next < found.len()).then_some(next)
     }
 
     pub fn select(&mut self, found: &Match) {

@@ -6,7 +6,7 @@ use super::deck::{Deck, Placeholder};
 use super::edit::{Args, Editor, Files, element_of, shape_paths};
 use super::themes::{DESIGNS, blank};
 
-const MAX_SLIDES: usize = 300;
+const MAX_SLIDES: usize = 1_000;
 
 /// The themes' names and looks, for tool descriptions.
 pub const THEMES: [(&str, &str); DESIGNS.len()] = {

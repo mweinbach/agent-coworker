@@ -439,7 +439,12 @@ export async function startRawLoopServer(opts: {
       );
       rl.on("line", (line) => {
         if (!line.trim().startsWith("{")) return;
-        let evt: { type?: string; url?: string; wsUrl?: string };
+        let evt: {
+          type?: string;
+          url?: string;
+          wsUrl?: string;
+          browserAccessToken?: string | null;
+        };
         try {
           evt = JSON.parse(line) as typeof evt;
         } catch {
@@ -448,7 +453,11 @@ export async function startRawLoopServer(opts: {
         const resolvedUrl = evt.wsUrl ?? evt.url;
         if (evt.type === "server_listening" && resolvedUrl) {
           clearTimeout(timer);
-          resolve(resolvedUrl);
+          const url = new URL(resolvedUrl);
+          if (evt.browserAccessToken) {
+            url.searchParams.set("coworkBrowserToken", evt.browserAccessToken);
+          }
+          resolve(url.toString());
         }
       });
       serverProc.once("error", (error) => {

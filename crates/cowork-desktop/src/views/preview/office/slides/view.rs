@@ -1,5 +1,6 @@
 //! What surrounds the slide: toolbar, slide list, speaker notes, and menus.
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::Path;
 
 use cowork_office::render::text::Align as TextAlign;
@@ -580,6 +581,19 @@ fn thumb(e: &DeckEditor, index: usize, t: &ThemeTokens) -> El {
         .child(picture)
 }
 
+/// Asks for the pictures of the slides that came into view. A worker draws them and then wakes the
+/// app, except in a scene.
+fn show_rows(s: &mut AppState, rows: Range<usize>) -> bool {
+    let is_new = s.preview_ui.office.as_deref().is_some_and(|e| {
+        let deck = e.deck.as_deref();
+        deck.is_some_and(|d| d.rows != rows)
+    });
+    if is_new {
+        with(s, |e| e.rows = rows);
+    }
+    is_new && s.scene_mode
+}
+
 fn slide_list(s: &AppState, e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
     let size = e.now.deck.size();
     let tokens = *t;
@@ -607,7 +621,8 @@ fn slide_list(s: &AppState, e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
                                 .and_then(|e| e.deck.as_deref())
                                 .map_or_else(el, |e| thumb(e, i, &tokens))
                         },
-                    ),
+                    )
+                    .on_visible_rows(show_rows),
             ),
     )
 }
@@ -670,7 +685,9 @@ pub(in super::super) fn render(
         .fill(t.panel_bg)
         .child(toolbar(e, k, t))
         .child(hairline(t));
-    if office.leave.is_some() || office.error.is_some() {
+    if let Some(question) = super::super::older::question(office, k, t) {
+        pane = pane.child(question);
+    } else if office.leave.is_some() || office.error.is_some() {
         pane = pane.child(notice(office, k, t));
     } else if let Some(old) = &office.old {
         pane = pane.children(super::super::older::banner(old, &office.path, k, t));

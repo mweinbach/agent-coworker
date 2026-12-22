@@ -1,107 +1,22 @@
 //! Paragraphs as styled runs, with the way back from laid-out text to document offsets.
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use crate::render::Color;
 use crate::render::fonts::FontBook;
 use crate::render::text::{
     Align, InlineObject, LineHeight, ParagraphLayout, ParagraphOptions, TabStop, TextRun,
-    TextStyle, layout_paragraph, measure,
+    TextStyle, measure,
 };
 
 use super::super::content::{COLUMN_BREAK, Label, PAGE_BREAK, Para, PieceKind};
 use super::super::numbering::{Suffix, format_number};
 use super::super::props::{Justify, LineRule, RunProps, VertAlign};
+use super::Cache;
 
-/// Paragraph layouts kept between edits.
-const MAX_CACHED: usize = 20_000;
 /// The inline object that reserves room for a list label.
 const LABEL_OBJECT: usize = usize::MAX;
-
-/// Laid-out paragraphs by content, so that an edit lays out only what changed.
-#[derive(Debug, Default)]
-pub struct Cache {
-    layouts: HashMap<u64, (Arc<ParagraphLayout>, u32)>,
-    round: u32,
-}
-
-impl Cache {
-    /// Starts a new pass and forgets layouts the last two passes did not use.
-    pub fn start_pass(&mut self) {
-        self.round = self.round.wrapping_add(1);
-        if self.layouts.len() > MAX_CACHED {
-            let round = self.round;
-            self.layouts.retain(|_, l| round.wrapping_sub(l.1) <= 2);
-        }
-    }
-
-    pub fn paragraph(
-        &mut self,
-        book: &FontBook,
-        runs: &[TextRun],
-        options: &ParagraphOptions,
-    ) -> Arc<ParagraphLayout> {
-        let mut hasher = DefaultHasher::new();
-        for run in runs {
-            run.text.hash(&mut hasher);
-            hash_style(&run.style, &mut hasher);
-            if let Some(o) = run.object {
-                (o.id, o.width.to_bits(), o.height.to_bits()).hash(&mut hasher);
-            }
-        }
-        for value in [
-            options.width,
-            options.indent,
-            options.first_line_indent,
-            options.indent_right,
-            options.default_tab,
-        ] {
-            value.to_bits().hash(&mut hasher);
-        }
-        let (kind, value) = match options.line_height {
-            LineHeight::Multiple(v) => (0u8, v),
-            LineHeight::Exact(v) => (1, v),
-            LineHeight::AtLeast(v) => (2, v),
-        };
-        (
-            kind,
-            value.to_bits(),
-            options.align as u8,
-            options.right_to_left,
-        )
-            .hash(&mut hasher);
-        for tab in &options.tabs {
-            (tab.position.to_bits(), tab.align as u8, tab.leader).hash(&mut hasher);
-        }
-        hash_style(&options.empty_style, &mut hasher);
-        let round = self.round;
-        let entry = self
-            .layouts
-            .entry(hasher.finish())
-            .or_insert_with(|| (Arc::new(layout_paragraph(book, runs, options)), round));
-        entry.1 = round;
-        entry.0.clone()
-    }
-}
-
-fn hash_style(style: &TextStyle, hasher: &mut DefaultHasher) {
-    (&style.family, &style.east_asian_family, &style.link).hash(hasher);
-    (style.size.to_bits(), style.bold, style.italic, style.color).hash(hasher);
-    (
-        style.underline,
-        style.strike,
-        style.highlight,
-        style.kerning,
-    )
-        .hash(hasher);
-    (
-        style.baseline_shift.to_bits(),
-        style.letter_spacing.to_bits(),
-    )
-        .hash(hasher);
-}
 
 /// Values that depend on where the text is.
 #[derive(Debug, Clone, Default)]
@@ -459,7 +374,7 @@ pub struct LaidLabel {
 /// Lays out a list label and puts the space it takes at the front of `shown`.
 pub fn add_label(
     book: &FontBook,
-    cache: &mut Cache,
+    cache: &Cache,
     label: &Label,
     options: &ParagraphOptions,
     background: Option<Color>,

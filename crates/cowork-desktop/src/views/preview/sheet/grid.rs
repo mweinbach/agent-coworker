@@ -427,6 +427,10 @@ impl SheetView {
     }
 }
 
+fn overlap([x, y, w, h]: [f32; 4], [ox, oy, ow, oh]: [f32; 4]) -> bool {
+    x < ox + ow && ox < x + w && y < oy + oh && oy < y + h
+}
+
 fn focus_input(tx: &mut Tx) {
     tx.focus(INPUT, false);
 }
@@ -700,37 +704,41 @@ impl SheetView {
         })
     }
 
-    fn pane(&self, g: &Geometry, pane: &Pane, t: &ThemeTokens) -> El {
+    /// The pieces of the drawn sheet that a part of a pane shows, placed from the corner of the part.
+    fn pieces_in(&self, pane: &Pane, screen_scale: f64, part: [f32; 4]) -> Vec<El> {
+        // Whole pixels keep the text sharp.
+        let snap = |v: f64| (v * screen_scale).round() / screen_scale;
+        let (w, h) = (
+            (f64::from(PIECE.0) / screen_scale) as f32,
+            (f64::from(PIECE.1) / screen_scale) as f32,
+        );
+        let mut pieces: Vec<_> = self.tiles.pieces.iter().collect();
+        pieces.sort_unstable_by_key(|p| p.0);
+        let mut shown = Vec::new();
+        for ((x, y), piece) in pieces {
+            let left = (*x as f64 * f64::from(PIECE.0) / screen_scale - snap(pane.from.0)) as f32;
+            let top = (*y as f64 * f64::from(PIECE.1) / screen_scale - snap(pane.from.1)) as f32;
+            if overlap([left, top, w, h], part) {
+                shown.push(
+                    el().key(format!("piece-{x}-{y}"))
+                        .absolute(left - part[0], top - part[1])
+                        .size(w, h)
+                        .pixels(&piece.pixels),
+                );
+            }
+        }
+        shown
+    }
+
+    /// `above` lies over the cells and what is chosen, but under a value that is being typed.
+    fn pane(&self, g: &Geometry, pane: &Pane, above: Vec<El>, t: &ThemeTokens) -> El {
         let screen_scale = self.tiles.scale / g.unit;
         let mut view = el()
             .absolute(pane.x, pane.y)
             .size(pane.w, pane.h)
             .clip_rounded(0.0)
             .fill(rgb([255; 3]));
-        // Whole pixels keep the text sharp.
-        let snap = |v: f64| (v * screen_scale).round() / screen_scale;
-        let mut pieces: Vec<_> = self.tiles.pieces.iter().collect();
-        pieces.sort_unstable_by_key(|p| p.0);
-        for ((x, y), piece) in pieces {
-            let (w, h) = (
-                f64::from(PIECE.0) / screen_scale,
-                f64::from(PIECE.1) / screen_scale,
-            );
-            let left = *x as f64 * w - snap(pane.from.0);
-            let top = *y as f64 * h - snap(pane.from.1);
-            let is_in_view = left < f64::from(pane.w)
-                && top < f64::from(pane.h)
-                && left + w > 0.0
-                && top + h > 0.0;
-            if is_in_view {
-                view = view.child(
-                    el().key(format!("piece-{x}-{y}"))
-                        .absolute(left as f32, top as f32)
-                        .size(w as f32, h as f32)
-                        .pixels(&piece.pixels),
-                );
-            }
-        }
+        view = view.children(self.pieces_in(pane, screen_scale, [0.0, 0.0, pane.w, pane.h]));
         let place = |[x, y, w, h]: [f32; 4]| el().absolute(x, y).size(w, h).inert();
         if let Some(copied) = &self.copied
             && copied.sheet == self.sheet().name
@@ -769,6 +777,17 @@ impl SheetView {
                     .outline(2.0, -1.0, t.accent),
             );
         }
+        // Drawings cover what marks the cells under them, so their part is shown again.
+        if let Some(chosen) = self.rect(g, pane, own) {
+            let drawings = (0..self.sheet().drawings.len())
+                .filter_map(|index| self.frame_in(g, pane, self.frame(index)?))
+                .filter(|frame| overlap(*frame, chosen));
+            for frame in drawings {
+                let part = self.pieces_in(pane, screen_scale, frame);
+                view = view.child(place(frame).clip_rounded(0.0).children(part));
+            }
+        }
+        view = view.children(above);
         if let Some((_, from, to)) = &self.pointed
             && let Some(rect) = self.rect(g, pane, select::area(self.sheet(), *from, *to))
         {
@@ -1027,9 +1046,9 @@ pub(super) fn grid(v: &SheetView, k: &Kit, t: &ThemeTokens) -> El {
         .on_drag(drag)
         .on_secondary_press_local(right_click);
     for (number, pane) in g.panes().iter().enumerate() {
-        let drawings = v.drawings_in(&g, pane, number, t);
-        let buttons = v.macro_buttons_in(&g, pane, number, t);
-        root = root.child(v.pane(&g, pane, t).children(drawings).children(buttons));
+        let mut above = v.drawings_in(&g, pane, number, t);
+        above.extend(v.macro_buttons_in(&g, pane, number, t));
+        root = root.child(v.pane(&g, pane, above, t));
     }
     root = root
         .children(v.headings(&g, true, t))

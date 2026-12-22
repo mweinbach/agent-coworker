@@ -472,7 +472,7 @@ async fn thread_list_follows_project_moves_for_loaded_chats() {
             }
         ]),
     );
-    let mut ws = connect(server.ws_url()).await;
+    let mut ws = connect(&crate::client_url(&server)).await;
     let bridge = bridge(&server);
     let cwd = iso.workspace.to_string_lossy().into_owned();
     let mut start = async |title: &str| {

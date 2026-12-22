@@ -8,6 +8,7 @@ mod draw;
 mod edit;
 mod geometry;
 mod letters;
+mod macros;
 mod morph;
 mod motion;
 mod number;

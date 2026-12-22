@@ -11,14 +11,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use cowork_office::sheets::convert::{Saved, edit_file};
-use cowork_office::sheets::edit::parse_ops;
+use cowork_office::sheets::edit::{has_signed_macros, parse_ops};
 use cowork_office::sheets::model::Area;
 use cowork_office::sheets::vba::{
-    self, Button, Fault, FaultKind, Host, Limits, Macro, Message, ModuleKind, Outcome, Project,
-    Question,
+    self, Button, Fault, FaultKind, Host, Limits, Lock, Macro, Message, ModuleKind, Outcome,
+    Project, Question,
 };
 use serde_json::{Map, Value, json};
 
+use super::macro_code::SheetEditMacrosTool;
 use super::sheets::{file_name, report_text, text_arg};
 use super::{Target, deny_read_only, file_text, required_str, with_file, write_file};
 use crate::context::{
@@ -32,13 +33,33 @@ const MAX_CODE: usize = 40_000;
 const MAX_OUTPUT: usize = 10_000;
 const MAX_LISTED: usize = 500;
 const RUN: &str = "sheet_run_macro";
+pub(super) const PASSWORD: &str =
+    "Password of protected macro code. Only one that the user gave you for this file.";
 
 pub(super) fn tools() -> Vec<Arc<dyn BuiltinTool>> {
-    vec![Arc::new(SheetMacrosTool), Arc::new(SheetRunMacroTool)]
+    vec![
+        Arc::new(SheetMacrosTool),
+        Arc::new(SheetEditMacrosTool),
+        Arc::new(SheetRunMacroTool),
+    ]
 }
 
-fn project_of(bytes: &[u8]) -> Result<Project, String> {
+pub(super) fn project_of(bytes: &[u8]) -> Result<Project, String> {
     vba::read_project(bytes)?.ok_or_else(|| "This file has no macros.".into())
+}
+
+/// Refuses code that is protected, unless the password is right.
+pub(super) fn check_lock(bytes: &[u8], password: Option<&str>) -> Result<(), String> {
+    let lock = vba::read_lock(bytes)?;
+    let Some(reason) = lock.refusal(password) else {
+        return Ok(());
+    };
+    Err(match (lock, password) {
+        (Lock::Password(_), None) => format!(
+            "{reason} Its macros can be listed and run. Pass 'password' only when the user gave it to you for this file. Never guess it, and do not look for it or for another way to the code."
+        ),
+        _ => reason,
+    })
 }
 
 fn kind_name(kind: ModuleKind) -> &'static str {
@@ -88,12 +109,23 @@ fn overview(bytes: &[u8], name: &str) -> Result<String, String> {
         );
     }
     if !vba::is_editable(bytes) {
-        out.push_str("The macros in this kind of file can be read but not run.\n");
+        out.push_str("The macros in this kind of file can be read but not run or changed.\n");
+    }
+    match vba::read_lock(bytes)? {
+        Lock::Open => {}
+        Lock::Password(_) => out.push_str("The code is protected with a password.\n"),
+        Lock::Sealed => out.push_str("The code is closed for everyone and cannot be read.\n"),
+    }
+    if has_signed_macros(bytes) {
+        out.push_str(
+            "The macros are digitally signed. Changing their code removes the signature.\n",
+        );
     }
     Ok(out)
 }
 
-fn code(bytes: &[u8], name: &str, from: usize) -> Result<String, String> {
+fn code(bytes: &[u8], name: &str, from: usize, password: Option<&str>) -> Result<String, String> {
+    check_lock(bytes, password)?;
     let project = project_of(bytes)?;
     let mut modules = project.modules.iter();
     let Some(module) = modules.find(|m| m.name.eq_ignore_ascii_case(name)) else {
@@ -141,7 +173,8 @@ impl BuiltinTool for SheetMacrosTool {
             "properties": {
                 "file": { "type": "string", "description": "Path to the workbook." },
                 "module": { "type": "string", "description": "Module whose code to read, such as 'Module1'. Without it the macros and modules are listed." },
-                "from_line": { "type": "integer", "minimum": 1, "description": "First line of the code to read, for a long module." }
+                "from_line": { "type": "integer", "minimum": 1, "description": "First line of the code to read, for a long module." },
+                "password": { "type": "string", "description": PASSWORD }
             },
             "required": ["file"],
             "additionalProperties": false
@@ -162,7 +195,7 @@ impl BuiltinTool for SheetMacrosTool {
         let from = usize::try_from(from).unwrap_or(usize::MAX).max(1);
         let answer = with_file(ctx, &file, move |bytes, path| {
             match text_arg(&args, "module") {
-                Some(module) => code(&bytes, module, from),
+                Some(module) => code(&bytes, module, from, text_arg(&args, "password")),
                 None => overview(&bytes, &file_name(path)),
             }
         });
@@ -272,12 +305,18 @@ fn plan(bytes: Vec<u8>, path: &Path, name: &str) -> Result<Plan, String> {
 }
 
 /// One line for the question to the person. A file name must not be able to add lines to it.
-fn on_one_line(path: &Path) -> String {
+pub(super) fn on_one_line(path: &Path) -> String {
     let clean = |c: char| if c.is_control() { ' ' } else { c };
     path.display().to_string().chars().map(clean).collect()
 }
 
-async fn approve(ctx: &ToolExecutionContext, plan: &Plan, target: &Target) -> ToolResult<bool> {
+/// Asks the person. `what` says what would happen, and `detail` what that means.
+pub(super) async fn approve(
+    ctx: &ToolExecutionContext,
+    what: &str,
+    target: &Target,
+    detail: String,
+) -> ToolResult<bool> {
     if ctx.yolo {
         return Ok(true);
     }
@@ -293,17 +332,10 @@ async fn approve(ctx: &ToolExecutionContext, plan: &Plan, target: &Target) -> To
     };
     handler
         .approve_command(ApprovalDecisionRequest {
-            command: format!(
-                "Run the Excel macro {} in {} and {result}",
-                plan.name,
-                on_one_line(&plan.path)
-            ),
+            command: format!("{what} and {result}"),
             reason: "requires_manual_review".to_owned(),
             category: None,
-            detail: Some(
-                "Runs VBA code that is stored in the workbook. It can change the whole workbook, but it cannot use other files, programs, or the network."
-                    .to_owned(),
-            ),
+            detail: Some(detail),
             cwd: ctx.working_directory.clone(),
         })
         .await
@@ -377,7 +409,13 @@ impl BuiltinTool for SheetRunMacroTool {
         let answers = answers.into_iter().flatten();
         let answers = answers.map(|a| a.as_str().map(str::to_owned)).collect();
         let plan = with_file(ctx, &file, move |bytes, path| plan(bytes, path, &name)).await?;
-        if !approve(ctx, &plan, &target).await? {
+        let what = format!(
+            "Run the Excel macro {} in {}",
+            plan.name,
+            on_one_line(&plan.path)
+        );
+        let detail = "Runs VBA code that is stored in the workbook. It can change the whole workbook, but it cannot use other files, programs, or the network.";
+        if !approve(ctx, &what, &target, detail.to_owned()).await? {
             return Ok(file_text(format!(
                 "The user did not approve running {}. Nothing was run or changed.",
                 plan.name
@@ -452,7 +490,7 @@ impl BuiltinTool for SheetRunMacroTool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::fs;
     use std::sync::Mutex;
 
@@ -490,9 +528,9 @@ End Sub
 ";
 
     /// Gives one answer to every question, and can do something while it is asked.
-    struct Person {
+    pub(in super::super) struct Person {
         answer: bool,
-        asked: Mutex<Vec<ApprovalDecisionRequest>>,
+        pub(in super::super) asked: Mutex<Vec<ApprovalDecisionRequest>>,
         meanwhile: Box<dyn Fn() + Send + Sync>,
     }
 
@@ -509,7 +547,7 @@ End Sub
         }
     }
 
-    fn person(
+    pub(in super::super) fn person(
         bench: &mut Bench,
         answer: bool,
         meanwhile: impl Fn() + Send + Sync + 'static,
@@ -523,7 +561,7 @@ End Sub
         person
     }
 
-    async fn bench() -> Bench {
+    pub(in super::super) async fn bench() -> Bench {
         let bench = Bench::new();
         let sheets = json!([{ "name": "Data", "values": [["empty"]] }]);
         bench

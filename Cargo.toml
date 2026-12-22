@@ -205,6 +205,7 @@ serde = { version = "1", features = ["derive"] }
 # Deserialize-only across all call sites; YAML comments are still accepted/validated without `comments`.
 serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
 serde_json = "1"
+sha1 = "0.10"
 sha2 = "0.11"
 subtle = "2"
 tempfile = "3"

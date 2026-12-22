@@ -83,11 +83,11 @@ With `--json`, wait for `server_listening` to discover the bound listener. This 
   "host": "127.0.0.1",
   "port": 54321,
   "cwd": "/path/to/workspace",
-  "browserAccessToken": null
+  "browserAccessToken": "8c1f0c52-…"
 }
 ```
 
-Parse this to discover the WebSocket URL. When binding to a non-loopback host such as `0.0.0.0` (or when serving browser Origins), `browserAccessToken` must be sent to `/ws` as the `coworkBrowserToken` query parameter and to `/cowork/*` HTTP routes as the `X-Cowork-Browser-Token` header. See `crates/cowork-desktop/src/native/server_manager.rs` for a production-grade implementation including startup timeout, `server_startup_progress` forwarding, stderr capture, and cooperative stdin-EOF shutdown.
+Parse this to discover the WebSocket URL. Every client must send `browserAccessToken`, on loopback too: to `/ws` as the `coworkBrowserToken` query parameter and to `/cowork/*` HTTP routes as the `X-Cowork-Browser-Token` header. See `crates/cowork-desktop/src/native/server_manager.rs` for a production-grade implementation including startup timeout, `server_startup_progress` forwarding, stderr capture, and cooperative stdin-EOF shutdown.
 
 **Server CLI flags:**
 
@@ -102,7 +102,7 @@ Parse this to discover the WebSocket URL. When binding to a non-loopback host su
 
 ### Mode 2: Embedded Rust Library (In-Process)
 
-If your host application is written in Rust, depend on `crates/cowork-server` and call `cowork_server::start_server` directly on an ephemeral loopback port. This is how the standalone Rust CLI binary (`crates/cowork-cli/src/main.rs`) embeds the server in-process when `--url` is not provided, before connecting over WebSocket (`cowork.jsonrpc.v1`).
+If your host application is written in Rust, depend on `crates/cowork-server` and call `cowork_server::start_server` directly on an ephemeral loopback port. Call `ensure_access_token` on its `env` first and connect with `ServerHandle::browser_access_token()`; without a token, the server answers every program on the computer. This is how the standalone Rust CLI binary (`crates/cowork-cli/src/main.rs`) embeds the server in-process when `--url` is not provided, before connecting over WebSocket (`cowork.jsonrpc.v1`).
 
 ## Connecting a Client
 
@@ -114,7 +114,7 @@ If your host application is written in Rust, depend on `crates/cowork-server` an
 
 If you are not using TypeScript, connect with any WebSocket client. The protocol is plain JSON over WebSocket text frames.
 
-**1. Connect** to `ws://<host>:<port>/ws`, optionally offering the `cowork.jsonrpc.v1` WebSocket subprotocol. For non-loopback listeners, append `?coworkBrowserToken=<browserAccessToken>` using the startup token.
+**1. Connect** to `ws://<host>:<port>/ws`, optionally offering the `cowork.jsonrpc.v1` WebSocket subprotocol. Append `?coworkBrowserToken=<browserAccessToken>` using the startup token.
 
 **2. Send `initialize`:**
 

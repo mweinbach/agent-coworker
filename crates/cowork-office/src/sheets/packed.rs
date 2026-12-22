@@ -16,12 +16,17 @@ pub struct Packed {
 impl Packed {
     /// Compresses a piece that does not depend on the ones before it.
     pub fn new(text: &[u8]) -> Self {
-        Self::with(text, FlushCompress::Sync)
+        Self::with(text, FlushCompress::Sync, Compression::default())
     }
 
-    fn with(text: &[u8], end: FlushCompress) -> Self {
+    /// Takes less time but more memory, for text that will change again.
+    pub fn quick(text: &[u8]) -> Self {
+        Self::with(text, FlushCompress::Sync, Compression::fast())
+    }
+
+    fn with(text: &[u8], end: FlushCompress, level: Compression) -> Self {
         let mut out = Vec::with_capacity(text.len() / 5 + 64);
-        let mut stream = Compress::new(Compression::default(), false);
+        let mut stream = Compress::new(level, false);
         loop {
             let done = stream.total_in() as usize;
             let is_full = out.len() == out.capacity();
@@ -35,6 +40,8 @@ impl Packed {
                 break;
             }
         }
+        // Many pieces are kept at a time.
+        out.shrink_to_fit();
         Self {
             deflated: out,
             crc: crc32fast::hash(text),
@@ -48,7 +55,11 @@ impl Packed {
 
     /// A whole part: some text, pieces, and the text after them.
     pub fn join<'p>(head: &str, pieces: impl Iterator<Item = &'p Self>, tail: &str) -> Self {
-        let end = Self::with(tail.as_bytes(), FlushCompress::Finish);
+        let end = Self::with(
+            tail.as_bytes(),
+            FlushCompress::Finish,
+            Compression::default(),
+        );
         let mut all = Self::new(head.as_bytes());
         let mut crc = crc32fast::Hasher::new_with_initial_len(all.crc, all.len as u64);
         let mut add = |piece: &Self| {

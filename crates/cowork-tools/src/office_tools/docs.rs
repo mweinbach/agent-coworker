@@ -8,9 +8,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use cowork_office::docs::create::{self, NewDocument};
 use cowork_office::docs::edit::{self, EditOptions, Edited};
-use cowork_office::docs::layout::{Cache, Options, lay_out};
+use cowork_office::docs::layout::{Options, Pages};
 use cowork_office::docs::read::{self, ReadOptions};
-use cowork_office::docs::{open_any, to_docx, to_text};
+use cowork_office::docs::{fit_file_kind, open_any, to_docx, to_text};
 use cowork_office::render::PageSelection;
 use serde::Deserialize as _;
 use serde_json::{Map, Value, json};
@@ -150,6 +150,9 @@ impl BuiltinTool for DocReadTool {
             let mut head = String::new();
             if is_older {
                 head.push_str("This file stays as it is: doc_edit saves changes as a new .docx.\n");
+                if docx.has_macros() {
+                    head.push_str("It has macros. A new file that ends in .docm keeps them, and one that ends in .docx leaves them out.\n");
+                }
             }
             for note in notes {
                 head.push_str(&format!("Note: {note}\n"));
@@ -272,7 +275,7 @@ impl BuiltinTool for DocEditTool {
             "type": "object",
             "properties": {
                 "file": { "type": "string", "description": "Path to the document." },
-                "output": { "type": "string", "description": "Path for the edited copy. It must not exist yet. Pass this or in_place. For a .doc, .rtf, or .odt file, pass this with a name that ends in .docx." },
+                "output": { "type": "string", "description": "Path for the edited copy. It must not exist yet. Pass this or in_place. For a .doc, .rtf, or .odt file, pass this with a name that ends in .docx, or in .docm to keep the macros of a .doc." },
                 "in_place": { "type": "boolean", "description": "Change the file itself." },
                 "operations": {
                     "type": "array",
@@ -303,8 +306,12 @@ impl BuiltinTool for DocEditTool {
             ));
         }
         match &target {
-            Target::New(output) if is_older && extension(output) != "docx" => {
-                return Err(invalid("'output' must end in .docx."));
+            Target::New(output)
+                if is_older && !matches!(extension(output).as_str(), "docx" | "docm") =>
+            {
+                return Err(invalid(
+                    "'output' must end in .docx, or in .docm to keep macros.",
+                ));
             }
             Target::New(output) if !is_older && extension(output) != kind => {
                 return Err(invalid(format!(
@@ -321,9 +328,16 @@ impl BuiltinTool for DocEditTool {
         let ops = args.get("operations").unwrap_or(&Value::Null);
         let ops = edit::read_ops(ops).map_err(ToolError::InvalidArguments)?;
         let options = edit_options(ctx, &args, edit::op_images(&ops)).await?;
+        let name = match &target {
+            Target::New(output) => output.clone(),
+            Target::InPlace => file.clone(),
+        };
         let (path, answer) = write_file(ctx, &file, target, move |bytes, _| {
             let (bytes, notes) = match to_docx(&bytes) {
-                Some(converted) if is_older => converted.map(|c| (c.bytes, c.notes))?,
+                Some(converted) if is_older => {
+                    let converted = converted?;
+                    (fit_file_kind(converted.bytes, &name)?, converted.notes)
+                }
                 _ => (bytes, Vec::new()),
             };
             let edited = edit::apply(&bytes, &ops, options)?;
@@ -449,20 +463,15 @@ impl BuiltinTool for DocRenderTool {
         let name = file.clone();
         with_file(ctx, &file, move |bytes, _| {
             let (docx, notes) = open_any(&bytes)?;
-            let mut cache = Cache::default();
-            let mut lay = |pages| {
-                let options = Options {
-                    pages,
-                    show_changes,
-                    ..Options::default()
-                };
-                lay_out(&docx, options, &mut cache)
+            let options = Options {
+                show_changes,
+                ..Options::default()
             };
-            let first = PageSelection { first: 0, count: 4 };
+            let all = Pages::all(&docx, options);
             let mut laid_out = match pages.as_deref() {
-                None => lay(first)?.into_laid_out(),
+                None => all.paint(PageSelection { first: 0, count: 4 }).into_laid_out(),
                 Some(raw) => {
-                    let total = lay(PageSelection { first: 0, count: 0 })?.total;
+                    let total = all.len();
                     let chosen = reader_core::parse_page_range(raw, total)
                         .map_err(|_| {
                             format!("'pages' is \"{raw}\", but the document has {total} page(s). Pass pages such as '1-3,5' or '2-last'.")
@@ -473,21 +482,15 @@ impl BuiltinTool for DocRenderTool {
                             chosen.len()
                         ));
                     }
-                    let mut all: Option<cowork_office::render::LaidOut> = None;
-                    for index in chosen {
-                        let one = lay(PageSelection::one(index))?.into_laid_out();
-                        match &mut all {
-                            Some(all) => {
-                                all.pages.extend(one.pages);
-                                all.notes.extend(one.notes);
-                            }
-                            None => all = Some(one),
-                        }
+                    let mut chosen = chosen.into_iter().map(PageSelection::one);
+                    let first = chosen.next().ok_or("'pages' names no page.")?;
+                    let mut laid_out = all.paint(first).into_laid_out();
+                    for page in chosen {
+                        let page = all.paint(page).into_laid_out();
+                        laid_out.pages.extend(page.pages);
+                        laid_out.notes = page.notes;
                     }
-                    let mut all = all.ok_or("'pages' names no page.")?;
-                    all.notes.sort();
-                    all.notes.dedup();
-                    all
+                    laid_out
                 }
             };
             laid_out.notes.extend(notes);

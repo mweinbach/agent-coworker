@@ -1,4 +1,5 @@
 mod hostile;
+mod macros;
 mod motion;
 mod rare;
 mod writer;
@@ -634,20 +635,6 @@ fn the_show_comments_and_notes_come_along() {
     );
     let core = source(&deck, "docProps/core.xml");
     assert!(core.contains("<dc:title>Yearly plan</dc:title>"), "{core}");
-}
-
-#[test]
-fn what_stays_behind_is_named() {
-    let mut made = file(vec![page(
-        256,
-        1,
-        words("Plan", "One", &[]),
-        &placeholders(),
-    )]);
-    made.macros = true;
-    let (_, notes) = open(&made);
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].contains("acros"), "{notes:?}");
 }
 
 #[test]

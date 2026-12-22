@@ -6,6 +6,8 @@ use std::sync::Arc;
 use super::charts::Chart;
 use super::numfmt::{self, Formatted, NumberFormat};
 use super::rows::Rows;
+use super::slicers::Slicer;
+use super::table_filter::ColumnFilter;
 use crate::xlsx::{MAX_SPREADSHEET_COLS, MAX_SPREADSHEET_ROWS, encode_col_name};
 
 pub const MAX_ROWS: u32 = MAX_SPREADSHEET_ROWS as u32;
@@ -589,6 +591,10 @@ pub struct Table {
     pub first_column: bool,
     pub last_column: bool,
     pub part: String,
+    /// The numbers that slicers know the table and its columns by.
+    pub id: usize,
+    pub column_ids: Vec<usize>,
+    pub filters: Vec<ColumnFilter>,
 }
 
 impl Default for Area {
@@ -708,6 +714,8 @@ pub enum DrawingKind {
         ellipse: bool,
         color: Option<Rgb>,
     },
+    /// Buttons or a timeline that filter pivot tables or a table.
+    Slicer(Box<Slicer>),
     /// Something the drawing leaves out, in plain words.
     Other(String),
 }

@@ -1,6 +1,6 @@
 //! Inserting and deleting rows and columns, and everything that has to follow.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use super::ops::Action;
 use super::{Editor, element};
@@ -9,6 +9,7 @@ use crate::sheets::formula::rewrite::{
 };
 use crate::sheets::formula::token::same_name;
 use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, cell_name, col_name};
+use crate::sheets::sheet_xml::Order;
 use crate::sheets::xml::Element;
 
 /// Moves a list of areas such as `A1:B2 D4`, or returns none when nothing is left of it.
@@ -475,19 +476,21 @@ impl Editor<'_> {
             }
             return Ok(());
         }
-        let Some(model) = xml.row(before) else {
+        let Some(model) = xml.row_element(before) else {
             return Ok(());
         };
         let mut look = element(&prefix, "row");
         for name in ["s", "customFormat", "ht", "customHeight"] {
-            if let Some(value) = model.element.attr(name) {
+            if let Some(value) = model.attr(name) {
                 look.set_attr(name, &value);
             }
         }
-        let cols: Vec<u32> = model.cells.keys().copied().collect();
-        let styles: Vec<(u32, usize)> = cols
+        let cells = xml.cells_in(Area::new((before, 0), (before, MAX_COLS - 1)));
+        let styles: Vec<(u32, usize)> = cells
             .into_iter()
-            .filter_map(|col| Some((col, xml.cell(before, col)?.index("s").filter(|s| *s > 0)?)))
+            .filter_map(|(_, col)| {
+                Some((col, xml.cell(before, col)?.index("s").filter(|s| *s > 0)?))
+            })
             .collect();
         if styles.is_empty() && look.attrs().next().is_none() {
             return Ok(());
@@ -692,17 +695,11 @@ impl Editor<'_> {
         Ok(())
     }
 
-    /// Moves rows inside an area, `moved` from old to new, with what belongs to their cells:
-    /// looks, rich text, links, notes, and comments.
-    pub fn reorder_rows(
-        &mut self,
-        sheet: usize,
-        area: Area,
-        moved: &BTreeMap<u32, u32>,
-    ) -> Result<(), String> {
-        let place = |row: u32, col: u32| match moved.get(&row) {
-            Some(&to) if (area.left..=area.right).contains(&col) => to,
-            _ => row,
+    /// Moves rows inside an area with what belongs to their cells: looks, rich text, links, notes, and comments.
+    pub fn reorder_rows(&mut self, sheet: usize, area: Area, order: &Order) -> Result<(), String> {
+        let place = |row: u32, col: u32| match (area.left..=area.right).contains(&col) {
+            true => order.place(row),
+            false => row,
         };
         let links = self.xml_mut(sheet)?.doc.root.child_mut("hyperlinks");
         for link in links.into_iter().flat_map(Element::elements_mut) {
@@ -724,7 +721,7 @@ impl Editor<'_> {
         let mut groups = HashSet::new();
         let xml = self.xml(sheet)?;
         for (row, col) in xml.marked_formula_cells() {
-            if !area.contains(row, col) || !moved.contains_key(&row) {
+            if !area.contains(row, col) || !order.moves(row) {
                 continue;
             }
             let formula = xml.cell(row, col).and_then(|e| e.child("f").cloned());
@@ -736,13 +733,13 @@ impl Editor<'_> {
             self.expand_shared(sheet, |id| groups.contains(&id.map(str::to_owned)))?;
         }
         self.xml_mut(sheet)?
-            .reorder(area, moved, |formula, rows| copy_shift(formula, rows, 0));
+            .reorder(area, order, |formula, rows| copy_shift(formula, rows, 0))?;
         let typed = self.typed.iter().map(|&(s, row, col)| match s == sheet {
             true => (s, place(row, col), col),
             false => (s, row, col),
         });
         self.typed = typed.collect();
-        for &row in moved.keys() {
+        for (row, _) in order.moved() {
             let row = Area::new((row, area.left), (row, area.right));
             self.touch(sheet, row);
         }

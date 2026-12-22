@@ -38,7 +38,9 @@ pub(in crate::views::preview::office) fn editor(
         .fill(t.panel_bg)
         .child(bar::toolbar(word, k, t))
         .child(hairline(t));
-    if e.leave.is_some() || e.error.is_some() {
+    if let Some(question) = older::question(e, k, t) {
+        pane = pane.child(question);
+    } else if e.leave.is_some() || e.error.is_some() {
         pane = pane.child(notice(e, k, t));
     } else if let Some(old) = &e.old {
         pane = pane.children(older::banner(old, &e.path, k, t));
@@ -313,7 +315,7 @@ fn show_match(s: &AppState, slot: Slot, tx: &mut Tx) {
         && let Some(spot) = word.session.match_rects(found).first()
     {
         word.view
-            .reveal(word.session.placed(), spot, slot.key("pages"), tx);
+            .reveal(word.session.pages(), spot, slot.key("pages"), tx);
     }
 }
 
@@ -572,12 +574,7 @@ fn go_to(s: &mut AppState, slot: Slot, id: &str, tx: &mut Tx) {
     let Some(word) = slot.get_mut(s) else {
         return;
     };
-    let spot = word
-        .session
-        .comment_rects()
-        .into_iter()
-        .find_map(|(of, spot)| (of == id).then_some(spot));
-    if let Some(spot) = spot {
+    if let Some(spot) = word.session.comment_spot(id) {
         let y = spot.rect.y + spot.rect.h / 2.;
         word.session
             .press(spot.page, spot.rect.x + 0.5, y, 1, false);

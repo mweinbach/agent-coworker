@@ -10,7 +10,7 @@ use cowork_config::{
     resolve_home_dir,
 };
 use cowork_protocol::JsonRpcLiteRequest;
-use cowork_server::{ServerHandle, ServerOptions, start_server};
+use cowork_server::{ServerHandle, ServerOptions, ensure_access_token, start_server};
 use cowork_tools::{ASK_SKIP_TOKEN, CANONICAL_BUILTIN_TOOL_IDS};
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
@@ -191,6 +191,9 @@ impl ActiveReplSession {
                 canonicalize_sync(&resolve_home_dir(&opts.env, cowork_config::host_platform()))
             });
 
+        // Only this process talks to the server it starts.
+        let mut server_env = opts.env.clone();
+        ensure_access_token(&mut server_env);
         let server = start_server(ServerOptions {
             working_directory: cwd.clone(),
             host: "127.0.0.1".to_owned(),
@@ -201,12 +204,16 @@ impl ActiveReplSession {
             mobile_h3_port: 0,
             homedir: Some(homedir.clone()),
             built_in_dir: opts.built_in_dir.clone(),
-            env: opts.env.clone(),
+            env: server_env,
         })
         .await?;
 
-        let rpc = ReplRpcClient::connect_and_handshake(server.ws_url(), env!("CARGO_PKG_VERSION"))
-            .await?;
+        let rpc = ReplRpcClient::connect_and_handshake(
+            server.ws_url(),
+            server.browser_access_token(),
+            env!("CARGO_PKG_VERSION"),
+        )
+        .await?;
 
         let mut session = Self {
             cwd: cwd.clone(),

@@ -9,13 +9,16 @@ mod chart_look;
 mod clip;
 mod drawings;
 pub mod live;
+mod macros;
 mod notes;
 mod objects;
 mod ops;
 mod pivots;
 mod relocate;
 mod sheets;
+mod slicers;
 mod structure;
+mod table_filter;
 #[cfg(test)]
 mod tests;
 
@@ -23,22 +26,23 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::formula::rewrite::quote_sheet;
-use super::formula::{ArrayNeed, Scope, array_need, recalculate};
-use super::model::{Area, ErrorKind, Value, Workbook, cell_name, col_name};
+use super::formula::{ArrayNeed, MAX_OLD, Scope, array_need, recalculate};
+use super::model::{Area, Cell, ErrorKind, Value, Workbook, cell_name, col_name};
 use super::sheet_xml::{SheetXml, text_element};
 use super::styles::StyleSheet;
 use super::xlsx::{KnownParts, XlsxFile};
 use super::xml::{Document, Element};
-pub use clip::{DrawingClip, Which, link_address};
+pub use clip::{DrawingClip, Which, file_name, link_address};
+pub use macros::{allow_macros, gets_macros, has_signed_macros};
 use objects::TableFile;
-pub use ops::{EditOp, USAGE, parse_ops};
-pub use pivots::is_in_the_way;
+pub use ops::{CHANGE_MACROS, EditOp, USAGE, parse_ops};
+pub use pivots::{is_in_the_way, needs_place};
 
 /// Operations in one call.
 pub const MAX_OPS: usize = 50_000;
 /// Cells one operation may touch.
 const MAX_AREA: u64 = 12_000_000;
-const MAX_LISTED: usize = 200;
+const MAX_LISTED: usize = MAX_OLD;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValueChange {
@@ -107,6 +111,11 @@ impl Known {
     /// Reads an .xlsx.
     pub fn read(bytes: &[u8]) -> Result<Self, String> {
         XlsxFile::open(bytes)?.into_known()
+    }
+
+    /// Reads an .xlsx that may only be looked at.
+    pub fn show(bytes: &[u8]) -> Result<Self, String> {
+        XlsxFile::open(bytes)?.into_shown()
     }
 
     /// Changes the file that this describes, and describes the result.
@@ -226,6 +235,8 @@ impl<'a> Editor<'a> {
             report.steps.push(step);
         }
         self.sync_tables()
+            .map_err(|e| format!("{e} Nothing was changed."))?;
+        self.settle_slicers(&before)
             .map_err(|e| format!("{e} Nothing was changed."))?;
         self.recalculate(&before, &mut report)?;
         let bytes = self.save()?;
@@ -364,8 +375,15 @@ impl<'a> Editor<'a> {
         let mut book = self.file.read()?;
         self.mark_arrays(&mut book)?;
         let touched = std::mem::take(&mut self.touched);
-        let old = book.clone();
+        let sheets = self.file.sheets.iter_mut();
+        let sheets = sheets.map(|s| s.xml.as_mut().map(SheetXml::lend_rows));
+        let lent: Vec<_> = sheets.collect();
         let outcome = recalculate(&mut book, Scope::Changed(&touched));
+        for ((file, sheet), lent) in self.file.sheets.iter_mut().zip(&book.sheets).zip(lent) {
+            if let (Some(xml), Some(lent)) = (&mut file.xml, lent) {
+                xml.take_back(lent, &sheet.rows);
+            }
+        }
         self.settle_arrays(&mut book)?;
         for &(sheet, row, col) in &outcome.changed {
             self.store_value(&book, sheet, row, col)?;
@@ -375,21 +393,16 @@ impl<'a> Editor<'a> {
         let name = |sheet: usize, row: u32, col: u32| {
             full_name(&book.sheets[sheet].name, Area::cell(row, col))
         };
-        let show = |book: &Workbook, sheet: usize, row: u32, col: u32| {
-            book.sheets[sheet]
-                .cell(row, col)
-                .map(|c| book.shown(c).text)
-                .unwrap_or_default()
-        };
+        let show = |cell: Option<&Cell>| cell.map(|c| book.shown(c).text).unwrap_or_default();
         report.recalculated_total = outcome.changed.len();
         report.recalculated = outcome
             .changed
             .iter()
             .take(MAX_LISTED)
-            .map(|&(sheet, row, col)| ValueChange {
+            .map(|key @ &(sheet, row, col)| ValueChange {
                 cell: name(sheet, row, col),
-                before: show(&old, sheet, row, col),
-                after: show(&book, sheet, row, col),
+                before: show(outcome.old.get(key).and_then(Option::as_ref)),
+                after: show(book.sheets[sheet].cell(row, col)),
             })
             .collect();
         report.kept_total = outcome.kept.len();
@@ -650,7 +663,7 @@ fn new_errors(before: &Workbook, after: &Workbook) -> Vec<(String, String)> {
             .into_iter()
             .flat_map(|s| s.rows.blocks())
             .filter(|b| b.facts().has_errors)
-            .flat_map(|b| b.rows().iter().flat_map(|r| &r.1.cells))
+            .flat_map(|b| b.rows().flat_map(|r| &r.1.cells))
             .filter(|(_, c)| matches!(c.value, Value::Error(_)))
             .filter_map(|(_, c)| c.formula.as_deref())
             .collect();
@@ -661,10 +674,10 @@ fn new_errors(before: &Workbook, after: &Workbook) -> Vec<(String, String)> {
                 let Value::Error(error) = cell.value else {
                     continue;
                 };
-                let was = old.and_then(|s| s.cell(*row, *col)).map(|c| &c.value);
+                let was = old.and_then(|s| s.cell(row, *col)).map(|c| &c.value);
                 let is_known = cell.formula.as_deref().is_some_and(|f| known.contains(f));
                 if was != Some(&cell.value) && !is_known && found.len() < MAX_LISTED {
-                    let name = format!("{}!{}", quote_sheet(&sheet.name), cell_name(*row, *col));
+                    let name = format!("{}!{}", quote_sheet(&sheet.name), cell_name(row, *col));
                     found.push((name, error.as_str().to_owned()));
                 }
             }

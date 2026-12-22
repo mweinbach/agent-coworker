@@ -18,7 +18,7 @@ use crate::sheets::model::{
 };
 use crate::sheets::numfmt::{NumberFormat, format_value};
 use crate::sheets::read_cells::{SharedText, unescape_text};
-use crate::sheets::sheet_xml::text_element;
+use crate::sheets::sheet_xml::{Order, text_element};
 use crate::sheets::styles::{Change, StylePatch, hex};
 use crate::sheets::xml::Element;
 
@@ -587,10 +587,10 @@ impl Editor<'_> {
             }
             if area.is_all_cols() {
                 let xml = self.xml_mut(sheet)?;
-                for (_, row) in xml.rows_mut(area.top..=area.bottom) {
+                xml.change_rows(area.top..=area.bottom, |_, row| {
                     row.element.remove_attr("s");
                     row.element.remove_attr("customFormat");
-                }
+                });
             }
         }
         let label = match what {
@@ -638,10 +638,10 @@ impl Editor<'_> {
         if let Some(cell) = xml.cell(row, col) {
             return Ok(cell.index("s").unwrap_or(0) as u32);
         }
-        if let Some(data) = xml.row(row)
-            && data.element.flag("customFormat", false)
+        if let Some(element) = xml.row_element(row)
+            && element.flag("customFormat", false)
         {
-            return Ok(data.element.index("s").unwrap_or(0) as u32);
+            return Ok(element.index("s").unwrap_or(0) as u32);
         }
         let number = col as usize + 1;
         let span = xml.doc.root.child("cols").and_then(|cols| {
@@ -1017,17 +1017,20 @@ impl Editor<'_> {
             Some(book) => book,
             None => self.file.read()?,
         };
-        let mut rows = Vec::new();
-        for row in area.top..=area.bottom {
-            let mut values = Vec::new();
-            for (col, _) in &keys {
-                values.push(value_in(&current, sheet, row, *col));
-            }
-            rows.push((row, values));
+        let mut values = Vec::with_capacity(keys.len());
+        for (col, _) in &keys {
+            let rows = area.top..=area.bottom;
+            let column: Vec<Value> = rows
+                .map(|row| value_in(&current, sheet, row, *col))
+                .collect();
+            values.push(column);
         }
+        drop(current);
+        let mut rows: Vec<u32> = (area.top..=area.bottom).collect();
         rows.sort_by(|a, b| {
-            for (i, (_, descending)) in keys.iter().enumerate() {
-                let (x, y) = (&a.1[i], &b.1[i]);
+            for (values, (_, descending)) in values.iter().zip(&keys) {
+                let value = |row: u32| &values[(row - area.top) as usize];
+                let (x, y) = (value(*a), value(*b));
                 let order = match (x.is_empty(), y.is_empty()) {
                     (true, true) => std::cmp::Ordering::Equal,
                     (true, false) => std::cmp::Ordering::Greater,
@@ -1041,12 +1044,8 @@ impl Editor<'_> {
             }
             std::cmp::Ordering::Equal
         });
-        let places = (area.top..).zip(rows).map(|(to, (from, _))| (from, to));
-        self.reorder_rows(
-            sheet,
-            area,
-            &places.filter(|(from, to)| from != to).collect(),
-        )?;
+        drop(values);
+        self.reorder_rows(sheet, area, &Order::new(area.top, &rows))?;
         Ok(format!("Sorted {}.", self.name_of(sheet, area)))
     }
 

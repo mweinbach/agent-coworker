@@ -1,5 +1,6 @@
 mod animating;
 mod copying;
+mod long;
 mod playing;
 mod showing;
 

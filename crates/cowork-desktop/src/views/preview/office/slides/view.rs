@@ -155,7 +155,11 @@ fn run(work: impl Fn(&mut DeckEditor) + 'static) -> impl Fn(&mut AppState, &mut 
 
 fn open_menu(menu: Menu) -> impl Fn(&mut AppState) + 'static {
     move |s| {
-        with(s, |e| e.menu = (e.menu != Some(menu)).then_some(menu));
+        with(s, |e| {
+            // Menus show how the text at the caret looks, with everything typed so far.
+            e.commit_typing();
+            e.menu = (e.menu != Some(menu)).then_some(menu);
+        });
     }
 }
 
@@ -174,7 +178,9 @@ impl DeckEditor {
     }
 
     pub(super) fn add_text_box(&mut self) {
-        self.finish_editing();
+        if !self.finish_editing() {
+            return;
+        }
         let mut op = self.middle(0.4, 0.1);
         op["op"] = "add_text_box".into();
         op["text"] = "".into();
@@ -187,7 +193,9 @@ impl DeckEditor {
     }
 
     pub(super) fn add_shape(&mut self, geometry: &str) {
-        self.finish_editing();
+        if !self.finish_editing() {
+            return;
+        }
         let mut op = self.middle(0.2, 0.22);
         op["op"] = "add_shape".into();
         op["geometry"] = geometry.into();
@@ -195,7 +203,9 @@ impl DeckEditor {
     }
 
     fn add_line(&mut self, has_arrow: bool) {
-        self.finish_editing();
+        if !self.finish_editing() {
+            return;
+        }
         let (w, h) = self.now.deck.size();
         let mut op = json!({
             "op": "add_line", "slide": self.slide,
@@ -208,7 +218,9 @@ impl DeckEditor {
     }
 
     pub(super) fn add_table(&mut self) {
-        self.finish_editing();
+        if !self.finish_editing() {
+            return;
+        }
         let mut op = self.middle(0.7, 0.36);
         op["op"] = "add_table".into();
         op["rows"] = json!(vec![vec![""; 4]; 4]);
@@ -216,7 +228,9 @@ impl DeckEditor {
     }
 
     fn add_chart(&mut self, kind: &str) {
-        self.finish_editing();
+        if !self.finish_editing() {
+            return;
+        }
         let mut op = self.middle(0.6, 0.6);
         op["op"] = "add_chart".into();
         op["type"] = kind.into();
@@ -241,7 +255,9 @@ impl DeckEditor {
                 return;
             }
         };
-        self.finish_editing();
+        if !self.finish_editing() {
+            return;
+        }
         let op = json!({ "op": "add_picture", "slide": self.slide, "path": name });
         let files = Files::from([(name.into_owned(), bytes)]);
         if let Some(done) = self.edit_with(Reach::Slide, "", vec![op], &files) {
@@ -258,7 +274,9 @@ impl DeckEditor {
         if menu == Menu::TextColor {
             return self.format(json!({ "color": color }));
         }
-        self.commit_typing();
+        if !self.commit_typing() {
+            return;
+        }
         let operations = if self.selected.is_empty() {
             vec![json!({ "op": "set_background", "slide": self.slide, "fill": color })]
         } else {
@@ -281,7 +299,8 @@ impl DeckEditor {
             .iter()
             .map(|id| json!({ "op": "order_shape", "slide": self.slide, "shape": id, "to": to }))
             .collect();
-        self.edit(Reach::Slide, operations);
+        // Shapes that shared their number get new ones.
+        self.select_new(operations);
     }
 
     /// Lines shapes up with each other, or one shape with the slide. `share` is 0, 0.5, or 1.
@@ -840,11 +859,12 @@ fn rows(e: &DeckEditor, menu: Menu, k: &Kit, t: &ThemeTokens) -> Vec<El> {
                     let label = name.clone();
                     out.push(build(
                         item(label, move |e| {
-                            e.finish_editing();
                             let op = json!({
                                 "op": "set_layout", "slide": e.slide, "layout": name
                             });
-                            e.edit(Reach::Slide, vec![op]);
+                            if e.finish_editing() {
+                                e.edit(Reach::Slide, vec![op]);
+                            }
                         })
                         .selected(is_own),
                     ));
@@ -858,9 +878,10 @@ fn rows(e: &DeckEditor, menu: Menu, k: &Kit, t: &ThemeTokens) -> Vec<El> {
             ] {
                 out.push(build(
                     item(label, move |e| {
-                        e.finish_editing();
                         let op = json!({ "op": "set_slide_size", "size": size });
-                        e.edit(Reach::Deck, vec![op]);
+                        if e.finish_editing() {
+                            e.edit(Reach::Deck, vec![op]);
+                        }
                     })
                     .selected((width / height - ratio).abs() < 0.01),
                 ));

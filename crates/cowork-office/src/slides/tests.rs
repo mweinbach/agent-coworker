@@ -660,7 +660,7 @@ fn table_cells_can_be_typed_in() {
     };
     let head = words(&deck, 1, &of);
     assert_eq!(head.text, "B");
-    assert!(head.base.bold && head.area.x > 240.0 && head.area.y >= 60.0);
+    assert!(head.look_at(0..0).bold && head.area.x > 240.0 && head.area.y >= 60.0);
     of.cell = Some((1, 1));
     let new = |at| Source { at, is_old: false };
     deck.retype("1", &of, "42", &[new(0), new(0)]).unwrap();
@@ -671,4 +671,361 @@ fn table_cells_can_be_typed_in() {
             .unwrap_err()
             .contains("row 6")
     );
+}
+
+/// Adds shapes as XML on top of the others.
+fn draw_in(deck: &mut Deck, position: usize, source: &str) {
+    let part = deck.slides().unwrap()[position - 1].part.clone();
+    let root = &mut deck.package.edit(&part).unwrap().root;
+    let tree = root.path_mut(&["cSld", "spTree"]).unwrap();
+    tree.push(xml::snippet(source).unwrap());
+}
+
+/// A box at (100, 100), 200 points wide, that grows with its text.
+fn growing(id: &str, text: &str) -> String {
+    format!(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="Box"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1270000" y="1270000"/><a:ext cx="2540000" cy="381000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr wrap="square"><a:spAutoFit/></a:bodyPr><a:lstStyle/><a:p><a:r><a:rPr sz="1800"/><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"#
+    )
+}
+
+fn turned(inner: &str) -> String {
+    format!(
+        r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="40" name="Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm rot="900000" flipH="1"><a:off x="1270000" y="1270000"/><a:ext cx="2540000" cy="381000"/><a:chOff x="1270000" y="1270000"/><a:chExt cx="2540000" cy="381000"/></a:xfrm></p:grpSpPr>{inner}</p:grpSp>"#
+    )
+}
+
+fn boxed(deck: &Deck, position: usize, id: &str) -> ShapeBox {
+    let part = &deck.slides().unwrap()[position - 1].part;
+    let shapes = deck.draw(part, 1, DrawOptions::default()).unwrap().shapes;
+    shapes.into_iter().find(|s| s.id == id).unwrap()
+}
+
+#[test]
+fn a_box_in_a_turned_group_grows_with_its_text() {
+    let mut deck = build(json!([{ "layout": "blank" }]));
+    draw_in(&mut deck, 1, &turned(&growing("50", "Hi")));
+    let before = boxed(&deck, 1, "50").rect;
+    let long = "Words that need a second and a third line in this box";
+    let (mut deck, _) = edited(
+        deck,
+        json!([{ "op": "set_text", "slide": 1, "shape": "50", "text": long }]),
+    );
+    let after = boxed(&deck, 1, "50");
+    let fit = after.text.clone().unwrap();
+    assert!((fit.height - fit.room).abs() < 1.0, "{fit:?}");
+    assert!(after.rect.h > before.h + 20.0 && (after.rect.w - before.w).abs() < 0.1);
+
+    let of = WordsOf {
+        shape: "50".into(),
+        cell: None,
+        hide: false,
+    };
+    typed(&mut deck, "1", &of, long, &format!("{long}, and a fourth"));
+    assert_eq!(words(&deck, 1, &of).text, format!("{long}, and a fourth"));
+    edited(
+        deck,
+        json!([{ "op": "set_theme_fonts", "body": "Arial" }, { "op": "set_slide_size", "size": "4:3" }]),
+    );
+}
+
+#[test]
+fn reading_a_part_again_does_not_use_up_the_limit() {
+    // Zeros pack well, so the file stays small. PNG allows data after its end.
+    let mut deck = build(json!([{ "layout": "picture", "title": "T", "picture": "photo.png" }]));
+    let is_picture = |n: &String| n.contains("media");
+    let picture = deck.package.part_names().into_iter().find(is_picture);
+    let picture = picture.unwrap();
+    let mut bytes = deck.package.bytes(&picture).unwrap().to_vec();
+    bytes.resize(40 << 20, 0);
+    deck.package.put_bytes(&picture, bytes);
+    let mut deck = Deck::open(&deck.save().unwrap()).unwrap();
+    let part = deck.slides().unwrap()[0].part.clone();
+    for i in 0..30 {
+        let page = deck.draw(&part, 1, DrawOptions::default()).unwrap().page;
+        assert!(format!("{page:?}").contains("Image"), "drawing {i}");
+        deck = deck.clone();
+        deck.edit(
+            &[json!({ "op": "set_position", "slide": 1, "shape": "2", "x": 50 + i })],
+            &files(),
+        )
+        .unwrap();
+    }
+    edited(deck, json!([{ "op": "duplicate_slide", "slide": 1 }]));
+}
+
+#[test]
+fn a_file_that_unpacks_to_too_much_is_still_refused() {
+    let mut deck = build(json!([{ "title": "T", "body": "b" }]));
+    for i in 0..5 {
+        let name = format!("ppt/media/image{i}.png");
+        deck.package.put_bytes(&name, vec![0; 60 << 20]);
+    }
+    let Ok(deck) = deck.save().and_then(|bytes| Deck::open(&bytes)) else {
+        return;
+    };
+    let read = |i: usize| {
+        deck.clone()
+            .package
+            .bytes(&format!("ppt/media/image{i}.png"))
+    };
+    assert!((0..5).any(|i| read(i).is_err()));
+}
+
+#[test]
+fn part_names_may_differ_in_case() {
+    use std::io::{Cursor, Read, Write};
+    let bytes = build(json!([{ "title": "T", "body": "b" }])).save();
+    let mut old = zip::ZipArchive::new(Cursor::new(bytes.unwrap())).unwrap();
+    let mut new = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..old.len() {
+        let mut entry = old.by_index(i).unwrap();
+        let name = entry
+            .name()
+            .unwrap()
+            .replace("slides/slide1.xml", "slides/Slide1.xml");
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        new.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        new.write_all(&bytes).unwrap();
+    }
+    let deck = Deck::open(&new.finish().unwrap().into_inner()).unwrap();
+    let count = deck.package.part_names().len();
+    let (deck, _) = edited(
+        deck,
+        json!([{ "op": "set_text", "slide": 1, "shape": "2", "text": "New" }]),
+    );
+    assert_eq!(titles(&deck), ["New"]);
+    assert_eq!(deck.package.part_names().len(), count);
+    assert_sound(&deck);
+}
+
+#[test]
+fn copies_of_placeholders_look_the_same() {
+    let deck =
+        build(json!([{ "title": "My title", "body": ["First", { "text": "Sub", "level": 2 }] }]));
+    let (deck, done) = edited(
+        deck,
+        json!([
+            { "op": "duplicate_shape", "slide": 1, "shape": "2" },
+            { "op": "duplicate_shape", "slide": 1, "shape": "3" },
+        ]),
+    );
+    for (old, done) in ["2", "3"].into_iter().zip(&done) {
+        let new = done["shape"].as_str().unwrap();
+        let look = |id: &str| {
+            let of = WordsOf {
+                shape: id.into(),
+                cell: None,
+                hide: false,
+            };
+            let words = words(&deck, 1, &of);
+            let looks: Vec<String> = words
+                .paragraphs
+                .iter()
+                .map(|p| format!("{p:?} {:?}", words.look_at(p.range.clone())))
+                .collect();
+            let shape = boxed(&deck, 1, id);
+            let fit = shape.text.unwrap();
+            (looks, fit.height, fit.room, fit.lines, shape.fill)
+        };
+        assert_eq!(look(old), look(new));
+        assert!(boxed(&deck, 1, new).placeholder.is_none());
+    }
+    assert_sound(&deck);
+}
+
+#[test]
+fn a_copy_from_a_turned_group_is_turned() {
+    let mut deck = build(json!([{ "layout": "blank" }]));
+    draw_in(&mut deck, 1, &turned(&growing("50", "Hi")));
+    let (deck, done) = edited(
+        deck,
+        json!([{ "op": "duplicate_shape", "slide": 1, "shape": "50" }]),
+    );
+    let old = boxed(&deck, 1, "50");
+    let new = boxed(&deck, 1, done[0]["shape"].as_str().unwrap());
+    assert_eq!((new.rotation, new.flip), (15.0, (true, false)));
+    assert_eq!((new.rotation, new.flip), (old.rotation, old.flip));
+}
+
+#[test]
+fn shapes_that_share_an_id_stay_apart() {
+    let mut deck = build(json!([{ "layout": "blank" }]));
+    for text in ["one", "two", "three"] {
+        draw_in(&mut deck, 1, &growing("4", text));
+    }
+    let texts = |deck: &Deck| -> Vec<Value> {
+        let read = slide(deck, 1);
+        let shapes = read["shapes"].as_array().unwrap();
+        shapes.iter().map(|s| s["text"].clone()).collect()
+    };
+    let ways = [
+        json!([{ "op": "delete_shape", "slide": 1, "shapes": ["4", "4#2"] }]),
+        json!([
+            { "op": "delete_shape", "slide": 1, "shape": "4" },
+            { "op": "delete_shape", "slide": 1, "shape": "4#2" },
+        ]),
+    ];
+    for operations in ways {
+        let (deck, done) = edited(deck.clone(), operations);
+        assert_eq!(texts(&deck), ["three"]);
+        let new = done[0]["new_ids"]["4#3"].as_str().unwrap();
+        assert_eq!(slide(&deck, 1)["shapes"][0]["id"], new);
+    }
+    let (deck, done) = edited(
+        deck,
+        json!([
+            { "op": "order_shape", "slide": 1, "shape": "4#2", "to": "front" },
+            { "op": "order_shape", "slide": 1, "shape": "4", "to": "front" },
+            { "op": "set_text", "slide": 1, "shape": "4", "text": "ONE" },
+            { "op": "set_text", "slide": 1, "shape": "4#2", "text": "TWO" },
+        ]),
+    );
+    assert_eq!(texts(&deck), ["three", "TWO", "ONE"]);
+    let new = done[0]["shape"].as_str().unwrap();
+    assert_eq!(shape(&slide(&deck, 1), new)["text"], "TWO");
+}
+
+/// A column chart with a line over it and dates along the bottom.
+fn combined() -> (Deck, String) {
+    let deck = build(json!([{ "layout": "blank" }]));
+    let (mut deck, done) = edited(
+        deck,
+        json!([{ "op": "add_chart", "slide": 1, "type": "column", "x": 40, "y": 40, "width": 400, "height": 300,
+            "categories": ["a", "b"], "series": [{ "name": "S", "values": [1, 2] }] }]),
+    );
+    let part = "ppt/charts/chart1.xml";
+    let source = deck.package.xml(part).unwrap().to_xml();
+    let (head, rest) = source.split_once("<c:cat>").unwrap();
+    let (_, tail) = rest.split_once("</c:cat>").unwrap();
+    let dates = r#"<c:cat><c:numRef><c:f>Sheet1!$A$2:$A$3</c:f><c:numCache><c:formatCode>m/d/yyyy</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>45292</c:v></c:pt><c:pt idx="1"><c:v>45323</c:v></c:pt></c:numCache></c:numRef></c:cat>"#;
+    let line = r#"</c:barChart><c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/><c:ser><c:idx val="1"/><c:order val="1"/><c:tx><c:v>L</c:v></c:tx><c:spPr><a:ln w="38100"><a:solidFill><a:srgbClr val="00AA00"/></a:solidFill><a:prstDash val="dash"/></a:ln></c:spPr><c:marker><c:symbol val="none"/></c:marker><c:val><c:numRef><c:f>Sheet1!$C$2:$C$3</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>3</c:v></c:pt><c:pt idx="1"><c:v>4</c:v></c:pt></c:numCache></c:numRef></c:val><c:smooth val="0"/></c:ser><c:marker val="1"/><c:axId val="111111111"/><c:axId val="222222222"/></c:lineChart>"#;
+    let source = format!("{head}{dates}{tail}").replace("</c:barChart>", line);
+    deck.package
+        .put_xml(part, xml::XmlDoc::parse(&source).unwrap());
+    (deck, done[0]["shape"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn a_combined_chart_keeps_its_lines_and_dates() {
+    let (deck, id) = combined();
+    let (deck, _) = edited(
+        deck,
+        json!([{ "op": "set_chart_data", "slide": 1, "shape": id, "series": [
+            { "name": "S", "values": [5, 6] },
+            { "name": "L", "values": [7, 8], "color": "#0000FF" },
+            { "name": "New", "values": [1, 1] },
+        ] }]),
+    );
+    let doc = deck.package.xml("ppt/charts/chart1.xml").unwrap();
+    let plot = doc.root.path(&["chart", "plotArea"]).unwrap();
+    let lines: Vec<&xml::Element> = plot.child("lineChart").unwrap().named("ser").collect();
+    assert_eq!(lines.len(), 2);
+    let blue = lines[0].child("spPr").unwrap();
+    assert_eq!(
+        blue.to_xml(),
+        r#"<c:spPr><a:ln w="38100"><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill><a:prstDash val="dash"/></a:ln></c:spPr>"#
+    );
+    let added = lines[1].child("spPr").unwrap();
+    assert!(added.child("solidFill").is_none());
+    assert!(added.path(&["ln", "solidFill", "schemeClr"]).is_some());
+    for ser in plot.elements().flat_map(|group| group.named("ser")) {
+        let dates = ser.path(&["cat", "numRef", "numCache"]).unwrap();
+        assert_eq!(dates.child("formatCode").unwrap().text(), "m/d/yyyy");
+        assert_eq!(dates.named("pt").next().unwrap().text(), "45292");
+    }
+    let is_book = |n: &String| n.ends_with(".xlsx");
+    let book = deck.package.part_names().into_iter().find(is_book).unwrap();
+    let bytes = deck.package.bytes(&book).unwrap();
+    let book = package::Package::open(&bytes).unwrap();
+    let sheet = book.xml("xl/worksheets/sheet1.xml").unwrap().to_xml();
+    assert!(
+        sheet.contains(r#"<c r="A2" s="1"><v>45292</v></c>"#),
+        "{sheet}"
+    );
+    assert!(
+        book.xml("xl/styles.xml")
+            .unwrap()
+            .to_xml()
+            .contains("m/d/yyyy")
+    );
+    let read = crate::sheets::to_text(&bytes, "book.xlsx").unwrap();
+    assert!(
+        read.contains("1/1/2024") || read.contains("2024-01-01"),
+        "{read}"
+    );
+}
+
+#[test]
+fn lines_follow_the_shapes_they_connect() {
+    let deck = build(json!([{ "layout": "blank" }]));
+    let (deck, done) = edited(
+        deck,
+        json!([
+            { "op": "add_shape", "slide": 1, "x": 50, "y": 50, "width": 80, "height": 40, "ref": "a" },
+            { "op": "add_shape", "slide": 1, "x": 300, "y": 200, "width": 80, "height": 40, "ref": "b" },
+            { "op": "add_line", "slide": 1, "from_shape": "a", "to_shape": "b" },
+            { "op": "add_line", "slide": 1, "from_shape": "a", "to_shape": "b", "style": "elbow" },
+        ]),
+    );
+    let ids: Vec<&str> = done.iter().map(|d| d["shape"].as_str().unwrap()).collect();
+    let near = |a: [(f32, f32); 2], b: [(f32, f32); 2]| {
+        let gap = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+        gap(a[0], b[0]) < 0.1 && gap(a[1], b[1]) < 0.1
+    };
+    let ends = |deck: &Deck, i: usize| boxed(deck, 1, ids[i]).ends();
+    let start = [(90.0, 90.0), (340.0, 200.0)];
+    assert!(near(ends(&deck, 2), start));
+
+    // Past the other shape, so that the line turns around.
+    let (moved, _) = edited(
+        deck.clone(),
+        json!([{ "op": "set_position", "slide": 1, "shape": ids[0], "x": 500, "y": 400 }]),
+    );
+    for i in [2, 3] {
+        assert!(near(ends(&moved, i), [(540.0, 440.0), start[1]]));
+    }
+    // Growing and turning count too.
+    let (grown, _) = edited(
+        deck.clone(),
+        json!([{ "op": "set_position", "slide": 1, "shape": ids[1], "x": 200, "y": 200, "width": 80, "height": 80, "rotation": 90 }]),
+    );
+    assert!(near(ends(&grown, 2), [start[0], (280.0, 240.0)]));
+
+    // Everything together, as an editor nudges a selection, in any order and many times.
+    let mut deck = deck;
+    let elbow = ends(&deck, 3);
+    for _ in 0..20 {
+        let moves: Vec<Value> = [3, 0, 2, 1]
+            .into_iter()
+            .map(|i| {
+                let r = boxed(&deck, 1, ids[i]).rect;
+                json!({ "op": "set_position", "slide": 1, "shape": ids[i], "x": r.x + 1.0, "y": r.y })
+            })
+            .collect();
+        deck.edit(&moves, &files()).unwrap();
+    }
+    let shift = |ends: [(f32, f32); 2]| ends.map(|(x, y)| (x + 20.0, y));
+    assert!(near(ends(&deck, 2), shift(start)));
+    assert!(near(ends(&deck, 3), shift(elbow)));
+    assert_eq!(boxed(&deck, 1, ids[0]).rect.x, 70.0);
+}
+
+#[test]
+fn a_file_may_allow_macros_and_have_none() {
+    let mut deck = build(json!([{ "title": "T" }]));
+    let error = deck.set_file_kind("Deck.pptm").unwrap_err();
+    assert!(error.contains("no macros"), "{error}");
+    let kind = "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml";
+    let main = deck.main.clone();
+    deck.package.set_content_type(&main, kind).unwrap();
+    let mut deck = Deck::open(&deck.save().unwrap()).unwrap();
+    deck.set_file_kind("Deck.PPTM").unwrap();
+    assert_eq!(deck.package.content_type(&main).as_deref(), Some(kind));
+    // Macros never go into a file whose name says there are none.
+    deck.package
+        .put_bytes("ppt/vbaProject.bin", b"code".to_vec());
+    let error = deck.set_file_kind("Deck.pptx").unwrap_err();
+    assert!(error.contains("has macros"), "{error}");
 }

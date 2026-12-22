@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::pages::part_with;
-use super::shapes::frame;
+use super::shapes::{BEFORE_FILL, BEFORE_LINE, FILLS, frame};
 use super::{Args, Editor, Named};
 use crate::render::Rect;
 use crate::slides::chart::{Chart, Kind};
@@ -33,6 +33,10 @@ struct NewSeries {
 #[derive(Debug, Clone, Default)]
 struct Data {
     categories: Vec<String>,
+    /// The categories as numbers or dates, with their format.
+    numbers: Option<(Vec<Option<f64>>, String)>,
+    /// Whether dates count from 1904.
+    from_1904: bool,
     series: Vec<NewSeries>,
 }
 
@@ -175,7 +179,15 @@ fn workbook(data: &Data) -> Result<Vec<u8>, String> {
             }
             None => {
                 for (n, name) in data.categories.iter().enumerate() {
-                    put(n + 1, first, text(&at(first, n + 1), name));
+                    let at = at(first, n + 1);
+                    let cell = match &data.numbers {
+                        None => text(&at, name),
+                        Some((numbers, _)) => match numbers.get(n).copied().flatten() {
+                            Some(v) => format!(r#"<c r="{at}" s="1"><v>{v}</v></c>"#),
+                            None => continue,
+                        },
+                    };
+                    put(n + 1, first, cell);
                 }
             }
         }
@@ -201,7 +213,8 @@ fn workbook(data: &Data) -> Result<Vec<u8>, String> {
         "xl/workbook.xml",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
         &format!(
-            r#"<workbook xmlns="{main}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+            r#"<workbook xmlns="{main}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><workbookPr date1904="{}"/><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            u8::from(data.from_1904)
         ),
     )?;
     part_with(
@@ -212,6 +225,18 @@ fn workbook(data: &Data) -> Result<Vec<u8>, String> {
     )?;
     package.relate("", "officeDocument", "xl/workbook.xml")?;
     package.relate("xl/workbook.xml", "worksheet", "xl/worksheets/sheet1.xml")?;
+    if let Some((_, format)) = &data.numbers {
+        part_with(
+            &mut package,
+            "xl/styles.xml",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml",
+            &format!(
+                r#"<styleSheet xmlns="{main}"><numFmts count="1"><numFmt numFmtId="164" formatCode="{}"/></numFmts><fonts count="1"><font/></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="2"><xf/><xf numFmtId="164" applyNumberFormat="1"/></cellXfs></styleSheet>"#,
+                escape(if format.is_empty() { "General" } else { format })
+            ),
+        )?;
+        package.relate("xl/workbook.xml", "styles", "xl/styles.xml")?;
+    }
     package.save()
 }
 
@@ -300,13 +325,16 @@ fn fill_series(
             let xs: Vec<Option<f64>> = xs.iter().copied().map(Some).collect();
             number_reference(&column, &xs, "General")
         }
-        None => {
-            let mut names = data.categories.clone();
-            for i in names.len()..count {
-                names.push((i + 1).to_string());
+        None => match &data.numbers {
+            Some((numbers, format)) => number_reference(&column, numbers, format),
+            None => {
+                let mut names = data.categories.clone();
+                for i in names.len()..count {
+                    names.push((i + 1).to_string());
+                }
+                text_reference(&range(sheet.first[index], names.len()), &names)
             }
-            text_reference(&range(sheet.first[index], names.len()), &names)
-        }
+        },
     };
     ser.insert_after(
         &SERIES_BODY[..12],
@@ -340,22 +368,28 @@ fn fill_series(
     Ok(())
 }
 
-/// Colors a series the way its chart type shows color.
+/// Colors a series the way its chart type shows color. Widths, dashes, and outlines stay.
 fn color_series(ser: &mut Element, kind: Kind, color: &Element) {
-    ser.remove("spPr");
     let mut fill = Element::new("a:solidFill");
     fill.push(color.clone());
-    let mut properties = Element::new("c:spPr");
-    if matches!(kind, Kind::Line | Kind::Scatter | Kind::Radar) {
-        let is_line = kind != Kind::Scatter;
-        let mut line = Element::new("a:ln").with(&[("w", "28575"), ("cap", "rnd")]);
-        if is_line {
-            line.push(fill.clone());
-            line.push(Element::new("a:round"));
-        } else {
-            line.push(Element::new("a:noFill"));
+    let properties = ser.ensure("c:spPr", &SERIES_HEAD[..3]);
+    if matches!(kind, Kind::Line | Kind::Scatter | Kind::Radar | Kind::Stock) {
+        if properties.child("ln").is_none() {
+            let mut line = Element::new("a:ln").with(&[("w", "28575"), ("cap", "rnd")]);
+            if kind == Kind::Scatter {
+                line.push(Element::new("a:noFill"));
+            } else {
+                line.push(Element::new("a:round"));
+            }
+            properties.insert_after(&BEFORE_LINE, line);
         }
-        properties.push(line);
+        // Points without a line between them stay that way.
+        if let Some(line) = properties.child_mut("ln")
+            && line.child("noFill").is_none()
+        {
+            line.remove_any(&FILLS);
+            line.insert_after(&[], fill.clone());
+        }
         if let Some(marker) = ser.child_mut("marker")
             && marker.val("symbol") != Some("none")
         {
@@ -365,9 +399,9 @@ fn color_series(ser: &mut Element, kind: Kind, color: &Element) {
             marker.insert_after(&["symbol", "size"], own);
         }
     } else {
-        properties.push(fill);
+        properties.remove_any(&FILLS);
+        properties.insert_after(&BEFORE_FILL, fill);
     }
-    ser.insert_after(&SERIES_HEAD[..3], properties);
 }
 
 fn theme_color(index: usize) -> Element {
@@ -731,8 +765,9 @@ impl Editor<'_> {
         let data = Data {
             categories: read_categories(args.list("categories")?.map_or(&[][..], Vec::as_slice))?,
             series: read_series(args.list("series")?.ok_or("'series' is required.")?)?,
+            ..Data::default()
         };
-        check(kind, &data)?;
+        check(&[kind], &data)?;
         let look = Look {
             kind,
             stacked: args
@@ -751,15 +786,7 @@ impl Editor<'_> {
             x_title: args.text("x_title")?,
             y_title: args.text("y_title")?,
         };
-        let taken = match args.text("placeholder")? {
-            Some(name) => Some((
-                self.drawn(&part, name)
-                    .map_err(|_| format!("There is no placeholder '{name}' on this slide."))?
-                    .rect,
-                name.to_owned(),
-            )),
-            None => None,
-        };
+        let taken = self.taken(&part, args)?;
         let rect = match &taken {
             Some((rect, _)) => Rect::new(
                 args.number("x")?.unwrap_or(rect.x),
@@ -817,8 +844,10 @@ impl Editor<'_> {
         let doc = self.deck.package.xml(&chart)?;
         let old = Chart::read(&doc.root).ok_or("This chart type cannot be edited.")?;
         let kinds: Vec<Kind> = old.groups.iter().map(|g| g.kind).collect();
-        let kind = kinds[0];
-        let old_categories = old.categories.clone();
+        let from_1904 = doc
+            .root
+            .child("date1904")
+            .is_some_and(|e| e.flag("val") != Some(false));
         let old_count: usize = old.groups.iter().map(|g| g.series.len()).sum();
         let categories = args.list("categories")?;
         let series = args.list("series")?;
@@ -827,15 +856,29 @@ impl Editor<'_> {
             if kinds.iter().any(|k| matches!(k, Kind::Bubble)) {
                 return Err("The data of bubble charts cannot be edited.".into());
             }
+            let mut numbers = old.category_numbers.clone();
+            if let (Some(list), Some((values, _))) = (categories, &mut numbers) {
+                *values = list.iter().map(Value::as_f64).collect();
+            }
             let data = Data {
                 categories: match categories {
                     Some(list) => read_categories(list)?,
-                    None => old_categories,
+                    None => old.categories.clone(),
                 },
+                // Names cannot take the place of numbers or dates one by one.
+                numbers: numbers.filter(|(v, _)| categories.is_none() || !v.contains(&None)),
+                from_1904,
                 series: read_series(series)?,
             };
-            check(kind, &data)?;
-            self.write_series(&chart, &data, kind)?;
+            // Series fill the groups in order, and the last group takes those left over.
+            let mut kinds: Vec<Kind> = old
+                .groups
+                .iter()
+                .flat_map(|g| vec![g.kind; g.series.len()])
+                .collect();
+            kinds.extend(old.groups.last().map(|g| g.kind));
+            check(&kinds, &data)?;
+            self.write_series(&chart, &data)?;
             self.put_workbook(&chart, &data)?;
             done["series"] = data.series.len().into();
             done["series_before"] = old_count.into();
@@ -933,7 +976,7 @@ impl Editor<'_> {
     }
 
     /// Puts new data into the series a chart has, adding and removing series as needed.
-    fn write_series(&mut self, chart: &str, data: &Data, kind: Kind) -> Result<(), String> {
+    fn write_series(&mut self, chart: &str, data: &Data) -> Result<(), String> {
         let root = &mut self.deck.package.edit(chart)?.root;
         if root.name.split(':').next() != Some("c") {
             return Err("This chart uses unusual XML names and cannot be edited.".into());
@@ -949,7 +992,7 @@ impl Editor<'_> {
                 continue;
             }
             last_group = Some(at);
-            let is_scatter = group.is("scatterChart");
+            let kind = Kind::of(group).unwrap_or(Kind::Column);
             let mut failed = None;
             group.children.retain_mut(|n| {
                 let Node::Element(ser) = n else { return true };
@@ -959,7 +1002,7 @@ impl Editor<'_> {
                 if index >= data.series.len() {
                     return false;
                 }
-                if let Err(e) = fill_series(ser, data, index, is_scatter) {
+                if let Err(e) = fill_series(ser, data, index, kind == Kind::Scatter) {
                     failed = Some(e);
                 }
                 if let Some(color) = &data.series[index].color {
@@ -976,7 +1019,7 @@ impl Editor<'_> {
         if index < data.series.len()
             && let Node::Element(group) = &mut plot.children[last]
         {
-            let is_scatter = group.is("scatterChart");
+            let kind = Kind::of(group).unwrap_or(Kind::Column);
             let template = group
                 .named("ser")
                 .next_back()
@@ -994,7 +1037,7 @@ impl Editor<'_> {
                     .clone()
                     .unwrap_or_else(|| theme_color(i));
                 color_series(&mut ser, kind, &color);
-                fill_series(&mut ser, data, i, is_scatter)?;
+                fill_series(&mut ser, data, i, kind == Kind::Scatter)?;
                 group.insert_after(
                     &[
                         "barDir",
@@ -1030,17 +1073,18 @@ impl Editor<'_> {
     }
 }
 
-fn check(kind: Kind, data: &Data) -> Result<(), String> {
-    if kind == Kind::Scatter {
-        if let Some(own) = data.series.iter().find(|s| s.xs.is_none()) {
-            return Err(format!(
-                "Series '{}' of a scatter chart needs 'x' values.",
-                own.name
-            ));
+/// Series beyond the end of `kinds` have its last kind.
+fn check(kinds: &[Kind], data: &Data) -> Result<(), String> {
+    for (i, own) in data.series.iter().enumerate() {
+        if kinds.get(i).or(kinds.last()) == Some(&Kind::Scatter) {
+            if own.xs.is_none() {
+                return Err(format!(
+                    "Series '{}' of a scatter chart needs 'x' values.",
+                    own.name
+                ));
+            }
+            continue;
         }
-        return Ok(());
-    }
-    for own in &data.series {
         if own.xs.is_some() {
             return Err("'x' is only for scatter charts. Use 'categories'.".into());
         }

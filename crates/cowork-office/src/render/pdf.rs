@@ -9,6 +9,7 @@ use krilla::Document;
 use krilla::action::LinkAction;
 use krilla::annotation::{LinkAnnotation, Target};
 use krilla::color::rgb;
+use krilla::destination::XyzDestination;
 use krilla::error::KrillaError;
 use krilla::geom::{self, Size};
 use krilla::image::Image;
@@ -70,6 +71,8 @@ struct Writer {
     /// By address and reduction. The pages keep the pictures alive.
     pictures: HashMap<(usize, u32), Image>,
     links: Vec<(geom::Rect, String)>,
+    /// Named pages by number, counted from zero.
+    names: HashMap<String, usize>,
 }
 
 impl Writer {
@@ -83,6 +86,11 @@ impl Writer {
             metadata = metadata.authors(vec![author.clone()]);
         }
         document.set_metadata(metadata);
+        for (i, page) in pages.iter().enumerate() {
+            if let Some(name) = &page.name {
+                self.names.entry(name.clone()).or_insert(i);
+            }
+        }
         for page in pages {
             let size = |v: f32| {
                 if v.is_finite() {
@@ -106,7 +114,14 @@ impl Writer {
             self.ops(&mut surface, &page.ops, Transform::identity(), 0);
             surface.finish();
             for (rect, url) in self.links.drain(..) {
-                let target = Target::Action(LinkAction::new(url).into());
+                let target = match url.strip_prefix('#') {
+                    Some(name) => {
+                        let top = geom::Point::from_xy(0.0, 0.0);
+                        let page = XyzDestination::new(self.names[name], top);
+                        Target::Destination(page.into())
+                    }
+                    None => Target::Action(LinkAction::new(url).into()),
+                };
                 out.add_annotation(LinkAnnotation::new(rect, target).into());
             }
             out.finish();
@@ -187,10 +202,14 @@ impl Writer {
     }
 
     fn link(&mut self, rect: Rect, url: &str, ts: Transform) {
-        let known = ["http://", "https://", "mailto:"].iter().any(|scheme| {
-            url.get(..scheme.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
-        });
+        let known = match url.strip_prefix('#') {
+            // A page that was left out cannot be a target.
+            Some(name) => self.names.contains_key(name),
+            None => ["http://", "https://", "mailto:"].iter().any(|scheme| {
+                url.get(..scheme.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+            }),
+        };
         if !known || url.len() > MAX_URL || url.contains(char::is_control) {
             return;
         }

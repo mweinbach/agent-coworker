@@ -445,15 +445,7 @@ impl Editor<'_> {
             ));
         }
         let (page_w, page_h) = self.deck.size();
-        let taken = match args.text("placeholder")? {
-            Some(name) => Some((
-                self.drawn(&part, name)
-                    .map_err(|_| format!("There is no placeholder '{name}' on this slide."))?
-                    .rect,
-                name.to_owned(),
-            )),
-            None => None,
-        };
+        let taken = self.taken(&part, args)?;
         let area = taken
             .as_ref()
             .map_or(Rect::new(48.0, page_h * 0.25, page_w - 96.0, 0.0), |t| t.0);

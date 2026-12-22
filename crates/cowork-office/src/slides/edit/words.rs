@@ -9,7 +9,7 @@ use crate::slides::xml::{Element, Node, XmlDoc};
 const MAX_TEXT: usize = 200_000;
 const MAX_PARAGRAPHS: usize = 5_000;
 
-const RUN_CHILDREN: [&str; 18] = [
+pub(super) const RUN_CHILDREN: [&str; 18] = [
     "ln",
     "noFill",
     "solidFill",
@@ -37,8 +37,8 @@ const FILLS: [&str; 6] = [
     "pattFill",
     "grpFill",
 ];
-const BULLETS: [&str; 4] = ["buNone", "buAutoNum", "buChar", "buBlip"];
-const PARAGRAPH_ORDER: [&str; 17] = [
+pub(super) const BULLETS: [&str; 4] = ["buNone", "buAutoNum", "buChar", "buBlip"];
+pub(super) const PARAGRAPH_ORDER: [&str; 17] = [
     "lnSpc",
     "spcBef",
     "spcAft",

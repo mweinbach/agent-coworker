@@ -3,9 +3,7 @@
 use std::ops::Range;
 
 use super::paint::Ctx;
-use super::text::{
-    Anchor, BodyProps, Bullet, Levels, ParaProps, RunProps, Spacing, paragraph_props,
-};
+use super::text::{Anchor, BodyProps, Bullet, Levels, RunProps, Spacing, paragraph_props};
 use super::xml::Element;
 use crate::render::text::Align;
 use crate::render::{Color, Rect};
@@ -40,6 +38,8 @@ pub struct ParagraphLook {
     pub level: usize,
     pub has_bullet: bool,
     pub is_numbered: bool,
+    /// The look of text typed into the paragraph while it is empty.
+    pub look: Look,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,8 +48,6 @@ pub struct Words {
     pub text: String,
     pub runs: Vec<(Range<usize>, Look)>,
     pub paragraphs: Vec<ParagraphLook>,
-    /// The look of text typed into an empty shape.
-    pub base: Look,
     /// The room for the words on the slide, before the shape's rotation.
     pub area: Rect,
     pub anchor: Anchor,
@@ -98,17 +96,7 @@ impl Words {
         let mut text = String::new();
         let mut runs: Vec<(Range<usize>, Look)> = Vec::new();
         let mut paragraphs = Vec::new();
-        let mut base = None;
         let mut line = None;
-        let mut add = |text: &str, from: usize, props: &ParaProps, level: usize| {
-            paragraphs.push(ParagraphLook {
-                range: from..text.len(),
-                align: props.align,
-                level,
-                has_bullet: props.bullet != Bullet::None,
-                is_numbered: matches!(props.bullet, Bullet::Auto { .. }),
-            });
-        };
         for (i, p) in body.into_iter().flat_map(|b| b.named("p")).enumerate() {
             if i > 0 {
                 text.push('\n');
@@ -135,18 +123,22 @@ impl Words {
                     _ => runs.push((start..text.len(), look)),
                 }
             }
-            base.get_or_insert_with(|| {
-                let mut run = props.run.clone();
-                if let Some(end) = p.child("endParaRPr") {
-                    run.apply(ctx, end);
-                }
-                look_of(ctx, &run)
-            });
+            let mut end = props.run.clone();
+            if let Some(own) = p.child("endParaRPr") {
+                end.apply(ctx, own);
+            }
             let level = p
                 .child("pPr")
                 .and_then(|e| e.num("lvl"))
                 .map_or(0, |l| l.clamp(0.0, 8.0) as usize);
-            add(&text, from, &props, level + 1);
+            paragraphs.push(ParagraphLook {
+                range: from..text.len(),
+                align: props.align,
+                level: level + 1,
+                has_bullet: props.bullet != Bullet::None,
+                is_numbered: matches!(props.bullet, Bullet::Auto { .. }),
+                look: look_of(ctx, &end),
+            });
         }
         if paragraphs.is_empty() {
             // Text added to a plain shape starts out centered.
@@ -156,13 +148,13 @@ impl Words {
                 level: 1,
                 has_bullet: false,
                 is_numbered: false,
+                look: look_of(ctx, &levels.0[0].run),
             });
         }
         Self {
             text,
             runs,
             paragraphs,
-            base: base.unwrap_or_else(|| look_of(ctx, &levels.0[0].run)),
             area: Rect::new(
                 area.x + props.left,
                 area.y + props.top,
@@ -179,19 +171,18 @@ impl Words {
         }
     }
 
-    /// The look of the first character in `range`, or before a caret.
+    /// The look of the first character in `range`, or of what is typed at a caret.
     pub fn look_at(&self, range: Range<usize>) -> &Look {
-        let caret = range.is_empty();
-        self.runs
-            .iter()
-            .find(|(own, _)| {
-                if caret {
-                    own.start < range.start.max(1) && range.start <= own.end
-                } else {
-                    own.contains(&range.start)
-                }
-            })
-            .or(self.runs.first())
-            .map_or(&self.base, |(_, look)| look)
+        let at = range.start;
+        let own = self.paragraphs.iter().find(|p| at <= p.range.end);
+        let own = own.unwrap_or(&self.paragraphs[self.paragraphs.len() - 1]);
+        if own.range.is_empty() {
+            return &own.look;
+        }
+        let is_before = |r: &Range<usize>| range.is_empty() && own.range.start < at && r.end == at;
+        let mut runs = self.runs.iter();
+        runs.find(|(r, _)| is_before(r) || r.contains(&at))
+            .or(self.runs.iter().rfind(|(r, _)| r.end == own.range.end))
+            .map_or(&own.look, |(_, look)| look)
     }
 }

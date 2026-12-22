@@ -13,6 +13,7 @@ use crate::slides::xml::Element;
 /// Where a typed character takes its look from: a place in the text before typing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Source {
+    /// In bytes, like every range of [`Words`](crate::slides::Words).
     pub at: usize,
     /// Whether it is that very character, rather than a new one beside it.
     pub is_old: bool,
@@ -119,9 +120,10 @@ fn retype(body: &mut Element, text: &str, sources: &[Source]) -> Result<(), Stri
     };
     let properties_of = |source: Option<Source>| -> Option<Element> {
         let at = source.map_or(0, |s| s.at);
-        let piece = piece_at(at).and_then(|p| p.element.child("rPr"));
-        let end = || old.get(paragraph_at(at)?)?.end.as_ref();
-        piece.or_else(end).cloned()
+        match piece_at(at) {
+            Some(piece) => piece.element.child("rPr").cloned(),
+            None => old.get(paragraph_at(at)?)?.end.clone(),
+        }
     };
     let named = |source: Option<Source>, name: &str| {
         let mut e = properties_of(source).unwrap_or_else(|| Element::new(name));
@@ -141,7 +143,7 @@ fn retype(body: &mut Element, text: &str, sources: &[Source]) -> Result<(), Stri
     }
 
     body.remove("p");
-    let mut before = None;
+    let mut before: Option<Source> = None;
     for (own, line) in lines {
         let from = line
             .first()
@@ -194,7 +196,15 @@ fn retype(body: &mut Element, text: &str, sources: &[Source]) -> Result<(), Stri
                 .and_then(|f| f.end.clone())
             {
                 Some(end) => end,
-                None => named(before, "a:endParaRPr"),
+                // A paragraph that lost its words keeps their look.
+                None => {
+                    let near = before.filter(|s| paragraph_at(s.at) == own);
+                    let first = from.map(|f| Source {
+                        at: f.range.start,
+                        is_old: false,
+                    });
+                    named(near.or(first), "a:endParaRPr")
+                }
             };
             p.push(end);
         } else if let Some(end) = from.and_then(|f| f.end.clone()) {
@@ -287,7 +297,7 @@ impl Deck {
             Ok(())
         })?;
         editor.refit.insert((slide.part, of.shape.clone()));
-        editor.fit_text()?;
+        editor.fit_text();
         *self = editor.deck;
         Ok(())
     }

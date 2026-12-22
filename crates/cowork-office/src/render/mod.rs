@@ -172,7 +172,7 @@ pub enum Op {
         /// Points over which the edge fades.
         blur: f32,
     },
-    /// A clickable area. Draws nothing.
+    /// A clickable area with a web address, or `#` and a [`Page::name`]. Draws nothing.
     Link {
         rect: Rect,
         url: String,
@@ -209,6 +209,8 @@ pub struct Page {
     pub height: f32,
     pub background: Color,
     pub ops: Vec<Op>,
+    /// What links to this page name: a link to `#name` goes to the page with this name.
+    pub name: Option<String>,
 }
 
 impl Page {
@@ -218,6 +220,7 @@ impl Page {
             height,
             background: Color::WHITE,
             ops: Vec::new(),
+            name: None,
         }
     }
 

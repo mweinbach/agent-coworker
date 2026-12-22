@@ -343,14 +343,16 @@ impl DeckEditor {
             found.or(sizes.len().checked_sub(1))
         };
         let r = shape.rect;
-        Some((
+        Some(shape.cell_over(
             find(rows, (at[1] - r.y) / r.h.max(1.0))?,
             find(columns, (at[0] - r.x) / r.w.max(1.0))?,
         ))
     }
 
     pub(super) fn press(&mut self, at: [f32; 2], shift: bool, clicks: u32, zoom: f32) {
-        self.finish_editing();
+        if !self.finish_editing() {
+            return;
+        }
         self.error = None;
         if let Some(grip) = self.grip_under(at, zoom).filter(|_| clicks < 2) {
             let frames = self.frames();

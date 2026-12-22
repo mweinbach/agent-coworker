@@ -28,7 +28,9 @@ impl DeckEditor {
 
 pub(super) fn begin(s: &mut AppState, tx: &mut Tx) {
     let begun = with(s, |e| {
-        e.finish_editing();
+        if !e.finish_editing() {
+            return false;
+        }
         e.selected.clear();
         e.menu = None;
         e.is_showing = e.count() > 0;

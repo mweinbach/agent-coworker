@@ -1,5 +1,7 @@
 //! Adding, moving, and formatting shapes, lines, and pictures.
 
+use std::collections::HashMap;
+
 use data_encoding::BASE64;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -15,7 +17,7 @@ use crate::slides::xml::{Element, Node, escape, snippet};
 
 const MAX_PICTURE_BYTES: usize = 50 * 1024 * 1024;
 
-const FILLS: [&str; 6] = [
+pub(super) const FILLS: [&str; 6] = [
     "noFill",
     "solidFill",
     "gradFill",
@@ -23,8 +25,8 @@ const FILLS: [&str; 6] = [
     "pattFill",
     "grpFill",
 ];
-const BEFORE_FILL: [&str; 3] = ["xfrm", "custGeom", "prstGeom"];
-const BEFORE_LINE: [&str; 9] = [
+pub(super) const BEFORE_FILL: [&str; 3] = ["xfrm", "custGeom", "prstGeom"];
+pub(super) const BEFORE_LINE: [&str; 9] = [
     "xfrm",
     "custGeom",
     "prstGeom",
@@ -88,7 +90,7 @@ pub fn emu_attr(e: &Element, name: &str) -> f32 {
 }
 
 /// The element that holds a shape's position, added when missing.
-fn xfrm_of(shape: &mut Element) -> Result<&mut Element, String> {
+pub(super) fn xfrm_of(shape: &mut Element) -> Result<&mut Element, String> {
     match shape.local() {
         "graphicFrame" => Ok(shape.ensure("p:xfrm", &["nvGraphicFramePr"])),
         "grpSp" => Ok(shape
@@ -101,8 +103,29 @@ fn xfrm_of(shape: &mut Element) -> Result<&mut Element, String> {
     }
 }
 
+/// Turns a shape to an angle in degrees.
+fn turn(xfrm: &mut Element, rotation: f32) {
+    let turn = (f64::from(rotation).rem_euclid(360.0) * 60_000.0).round() % 21_600_000.0;
+    if turn == 0.0 {
+        xfrm.unset("rot");
+    } else {
+        xfrm.set("rot", format!("{turn:.0}"));
+    }
+}
+
+/// Mirrors a shape from left to right and from top to bottom, or stops doing so.
+pub(super) fn flip(xfrm: &mut Element, flips: [Option<bool>; 2]) {
+    for (name, value) in ["flipH", "flipV"].into_iter().zip(flips) {
+        match value {
+            Some(true) => xfrm.set(name, "1"),
+            Some(false) => xfrm.unset(name),
+            None => {}
+        }
+    }
+}
+
 /// Writes a position. For a group the inside keeps its own coordinates, so it scales along.
-fn write_rect(xfrm: &mut Element, rect: Rect, is_group: bool) {
+pub(super) fn write_rect(xfrm: &mut Element, rect: Rect, is_group: bool) {
     let old = Rect::new(
         xfrm.child("off").map_or(0.0, |e| emu_attr(e, "x")),
         xfrm.child("off").map_or(0.0, |e| emu_attr(e, "y")),
@@ -141,7 +164,7 @@ pub fn pin(shape: &mut Element, rect: Rect) -> Result<(), String> {
 }
 
 /// Names and descriptions go into attributes of the shape's own properties.
-fn properties_of(shape: &mut Element) -> Result<&mut Element, String> {
+pub(super) fn properties_of(shape: &mut Element) -> Result<&mut Element, String> {
     shape
         .elements_mut()
         .find(|e| e.local().starts_with("nv") && e.local().ends_with("Pr"))
@@ -443,7 +466,7 @@ impl Editor<'_> {
     }
 
     /// Converts a place on the slide to the coordinates a shape inside groups uses.
-    fn within_groups(&self, part: &str, id: &str, rect: Rect) -> Result<Rect, String> {
+    pub(super) fn within_groups(&self, part: &str, id: &str, rect: Rect) -> Result<Rect, String> {
         let path = self.path_of(part, id)?;
         let doc = self.deck.package.xml(part)?;
         let Some(mut e) = crate::slides::deck::shape_tree(&doc) else {
@@ -500,6 +523,7 @@ impl Editor<'_> {
         width: Option<f32>,
         height: Option<f32>,
     ) -> Result<(), String> {
+        self.before_move(part)?;
         let now = self.drawn(part, id)?;
         let rect = Rect::new(
             x.unwrap_or(now.rect.x),
@@ -530,12 +554,9 @@ impl Editor<'_> {
         let (x, y) = (args.number("x")?, args.number("y")?);
         let (width, height) = (args.size("width")?, args.size("height")?);
         let rotation = args.number("rotation")?;
-        let flips = [
-            ("flipH", args.flag("flip_horizontal")?),
-            ("flipV", args.flag("flip_vertical")?),
-        ];
+        let flips = [args.flag("flip_horizontal")?, args.flag("flip_vertical")?];
         let moves = x.is_some() || y.is_some() || width.is_some() || height.is_some();
-        if !moves && rotation.is_none() && flips.iter().all(|f| f.1.is_none()) {
+        if !moves && rotation.is_none() && flips.iter().all(Option::is_none) {
             return Err("Give at least one of x, y, width, height, or rotation.".into());
         }
         // Rotation needs a position to turn around, which a placeholder may only inherit.
@@ -543,21 +564,9 @@ impl Editor<'_> {
         self.change(&part, &id, |shape| {
             let xfrm = xfrm_of(shape)?;
             if let Some(rotation) = rotation {
-                let turn =
-                    (f64::from(rotation).rem_euclid(360.0) * 60_000.0).round() % 21_600_000.0;
-                if turn == 0.0 {
-                    xfrm.unset("rot");
-                } else {
-                    xfrm.set("rot", format!("{turn:.0}"));
-                }
+                turn(xfrm, rotation);
             }
-            for (name, value) in flips {
-                match value {
-                    Some(true) => xfrm.set(name, "1"),
-                    Some(false) => xfrm.unset(name),
-                    None => {}
-                }
-            }
+            flip(xfrm, flips);
             Ok(())
         })?;
         if width.is_some() || height.is_some() {
@@ -825,6 +834,7 @@ impl Editor<'_> {
                     Some(Named::Shape(_, id)) => id.clone(),
                     _ => name,
                 };
+                let name = self.own_ids(&slide.part, &name)?;
                 let own = self.peek(&slide.part, &name)?;
                 let role = own
                     .elements()
@@ -922,6 +932,7 @@ impl Editor<'_> {
         let to = args
             .choice("to", &["front", "back", "forward", "backward"])?
             .ok_or("'to' is required.")?;
+        let id = self.own_ids(&part, &id)?;
         let mut path = self.path_of(&part, &id)?;
         let tree = self.tree(&part)?;
         // Move the whole block when the shape has a version for older programs.
@@ -974,35 +985,51 @@ impl Editor<'_> {
             self.copy_charts(&part, &mut copy)?;
         }
         let mut next = self.free_id(&part)?;
+        let mut ids = HashMap::new();
+        // A second title or body would fight over the same place in the layout.
+        let chain = self.deck.chain(&part)?;
         copy.walk_mut(&mut |e| {
+            self.detach(&chain, e);
             if e.is("cNvPr") {
+                let old = e.attr("id").unwrap_or_default().to_owned();
+                ids.entry(old).or_insert_with(|| next.to_string());
                 e.set("id", next.to_string());
                 next += 1;
             }
-            // A second title or body would fight over the same place in the layout.
-            if e.is("nvPr") {
-                e.remove("ph");
+        });
+        // Lines connect the copies they were copied with, not the shapes left behind.
+        copy.walk_mut(&mut |e| {
+            if e.is("cNvCxnSpPr") {
+                e.children.retain_mut(|n| match n {
+                    Node::Element(c) if matches!(c.local(), "stCxn" | "endCxn") => {
+                        let new = c.attr("id").and_then(|id| ids.get(id)).cloned();
+                        new.map(|new| c.set("id", new)).is_some()
+                    }
+                    _ => true,
+                });
             }
         });
         let new = self.add(&part, copy)?;
         self.remember(args, Named::Shape(part.clone(), new.clone()))?;
         let x = args.number("x")?.unwrap_or(now.rect.x + 12.0);
         let y = args.number("y")?.unwrap_or(now.rect.y + 12.0);
-        let own = self.change(&part, &new, |shape| {
+        self.change(&part, &new, |shape| {
             let is_group = shape.is("grpSp");
-            write_rect(
-                xfrm_of(shape)?,
-                Rect::new(x, y, now.rect.w, now.rect.h),
-                is_group,
-            );
+            let xfrm = xfrm_of(shape)?;
+            write_rect(xfrm, Rect::new(x, y, now.rect.w, now.rect.h), is_group);
+            // The copy is outside the groups the shape is in, so it takes over their turn.
+            if now.parent.is_some() {
+                turn(xfrm, now.rotation);
+                flip(xfrm, [Some(now.flip.0), Some(now.flip.1)]);
+            }
             Ok(())
-        });
-        own?;
+        })?;
         self.placed(&part, &new)
     }
 
     /// Takes a shape off its slide with its links and animations.
     pub fn remove_shape(&mut self, part: &str, id: &str) -> Result<(), String> {
+        let id = &self.own_ids(part, id)?;
         let mut path = self.path_of(part, id)?;
         let tree = self.tree(part)?;
         let in_block = path.len() >= 2
@@ -1067,7 +1094,7 @@ impl Editor<'_> {
         }
         for (part, id) in &found {
             // Deleting a group already took the shapes inside it.
-            if self.path_of(part, id).is_ok() {
+            if self.path_of(part, &self.id_now(part, id)).is_ok() {
                 self.remove_shape(part, id)?;
             }
         }

@@ -43,6 +43,8 @@ pub struct ShapeBox {
     pub rect: Rect,
     /// Degrees clockwise.
     pub rotation: f32,
+    /// Mirrored left to right and top to bottom, before the rotation.
+    pub flip: (bool, bool),
     /// The enclosing group's id.
     pub parent: Option<String>,
     pub fill: Option<Color>,
@@ -50,9 +52,52 @@ pub struct ShapeBox {
     pub text: Option<TextFit>,
     /// Column widths and row heights of a table.
     pub grid: Option<(Vec<f32>, Vec<f32>)>,
+    /// Row, column, rows, and columns of each merged cell of a table.
+    pub merged: Vec<[usize; 4]>,
 }
 
 impl ShapeBox {
+    /// The table cell seen at a row and column: the merged cell that covers it, or itself.
+    pub fn cell_over(&self, row: usize, column: usize) -> (usize, usize) {
+        let covers = |[r, c, rows, columns]: &&[usize; 4]| {
+            (*r..r + rows).contains(&row) && (*c..c + columns).contains(&column)
+        };
+        let over = self.merged.iter().find(covers);
+        over.map_or((row, column), |[r, c, ..]| (*r, *c))
+    }
+
+    /// The shape's size and place, with its turn and flips.
+    pub fn frame(&self) -> Placed {
+        Placed {
+            rect: self.rect,
+            rotation: self.rotation,
+            flip: self.flip,
+        }
+    }
+
+    /// Where a line starts and ends on the slide.
+    pub fn ends(&self) -> [(f32, f32); 2] {
+        let place = self.frame().transform();
+        [(0.0, 0.0), (self.rect.w, self.rect.h)].map(|(x, y)| {
+            let mut point = tiny_skia::Point::from_xy(x, y);
+            place.map_point(&mut point);
+            (point.x, point.y)
+        })
+    }
+
+    /// Where a point of the slide ends up when it moves along with this shape to its new place.
+    pub fn carry(&self, (x, y): (f32, f32), to: &Self) -> (f32, f32) {
+        let mut point = tiny_skia::Point::from_xy(x, y);
+        if let Some(back) = self.frame().transform().invert() {
+            back.map_point(&mut point);
+            let grown = |now: f32, was: f32| if was > 0.0 { now / was } else { 1.0 };
+            point.x *= grown(to.rect.w, self.rect.w);
+            point.y *= grown(to.rect.h, self.rect.h);
+            to.frame().transform().map_point(&mut point);
+        }
+        (point.x, point.y)
+    }
+
     /// The upright rectangle around the rotated shape.
     pub fn bounds(&self) -> Rect {
         let (s, c) = self.rotation.to_radians().sin_cos();
@@ -123,8 +168,8 @@ impl Space {
 }
 
 /// A shape's final place on the slide.
-#[derive(Debug, Clone, Copy)]
-struct Placed {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placed {
     rect: Rect,
     rotation: f32,
     flip: (bool, bool),
@@ -362,11 +407,13 @@ impl Painter<'_> {
             placeholder,
             rect: Rect::default(),
             rotation: 0.0,
+            flip: (false, false),
             parent: space.parent.clone(),
             fill: None,
             has_line: false,
             text: None,
             grid: None,
+            merged: Vec::new(),
         };
         match e.local() {
             "grpSp" => self.group(ctx, e, space, shape, out),
@@ -435,6 +482,7 @@ impl Painter<'_> {
         shape.kind = "group";
         shape.rect = placed.rect;
         shape.rotation = placed.rotation;
+        shape.flip = placed.flip;
         let id = shape.id.clone();
         if self.record {
             self.shapes.push(shape);
@@ -468,6 +516,7 @@ impl Painter<'_> {
             depth: space.depth + 1,
         };
         let mut ops = Vec::new();
+        ops.extend(link_over(ctx, e, &placed));
         self.tree(ctx, e, &inner, &mut ops);
         if let Some(effects) = properties
             .and_then(|p| p.child("effectLst"))
@@ -508,6 +557,7 @@ impl Painter<'_> {
         let (w, h) = (placed.rect.w, placed.rect.h);
         shape.rect = placed.rect;
         shape.rotation = placed.rotation;
+        shape.flip = placed.flip;
 
         let geometry = match (spec("custGeom"), spec("prstGeom")) {
             (Some(own), _) => custom(own, w, h),
@@ -653,6 +703,8 @@ impl Painter<'_> {
         shape.fill = fill.color().filter(|c| c.a > 0);
         shape.has_line = line.is_visible();
         out.extend(ops);
+        // Links on words come later, so they win over the shape's own.
+        out.extend(link_over(ctx, e, &placed));
         out.extend(text_ops);
         if self.record {
             self.shapes.push(shape);
@@ -801,6 +853,7 @@ impl Painter<'_> {
         let (w, h) = (placed.rect.w, placed.rect.h);
         shape.rect = placed.rect;
         shape.rotation = placed.rotation;
+        shape.flip = placed.flip;
         let mut local = Vec::new();
         if let Some(tbl) = data.child("tbl") {
             shape.kind = "table";
@@ -822,6 +875,7 @@ impl Painter<'_> {
                 ..fit
             });
             shape.grid = Some((drawn.columns, drawn.rows));
+            shape.merged = drawn.merged;
         } else if let Some(reference) = data.child("chart") {
             shape.kind = "chart";
             let part = reference
@@ -869,6 +923,7 @@ impl Painter<'_> {
                 ops: local,
             });
         }
+        out.extend(link_over(ctx, e, &placed));
         if self.record {
             self.shapes.push(shape);
         }
@@ -929,18 +984,8 @@ pub fn base_levels(ctx: &Ctx<'_>, chain: &Chain, placeholder: Option<&Placeholde
     if let Some(defaults) = chain.main.root.child("defaultTextStyle") {
         levels.apply(ctx, defaults);
     }
-    let master = chain.master.as_ref().map_or(&chain.slide, |(_, doc)| doc);
-    if let Some(styles) = master.root.child("txStyles")
-        && let Some(placeholder) = placeholder
-    {
-        let name = match placeholder.master_kind() {
-            "title" => "titleStyle",
-            "body" => "bodyStyle",
-            _ => "otherStyle",
-        };
-        if let Some(style) = styles.child(name) {
-            levels.apply(ctx, style);
-        }
+    if let Some((_, style)) = placeholder.and_then(|p| chain.text_style(p)) {
+        levels.apply(ctx, style);
     }
     levels
 }
@@ -1049,6 +1094,21 @@ fn fit_of(text: &TextLayout, origin: Rect) -> TextFit {
                 Rect::new(l, t, r - l, b - t)
             }),
     }
+}
+
+/// The clickable area of a shape, picture, or group that has a link itself.
+fn link_over(ctx: &Ctx<'_>, shape: &Element, placed: &Placed) -> Option<Op> {
+    let click = non_visual(shape)?.path(&["cNvPr", "hlinkClick"])?;
+    let url = ctx.link(click)?;
+    Some(Op::Group {
+        transform: placed.transform(),
+        clip: None,
+        opacity: 1.0,
+        ops: vec![Op::Link {
+            rect: Rect::new(0.0, 0.0, placed.rect.w, placed.rect.h),
+            url,
+        }],
+    })
 }
 
 fn rectangle(w: f32, h: f32) -> Geometry {

@@ -91,6 +91,11 @@ impl Deck {
             .find(|(own, _)| *own == extension)
             .ok_or("Presentations end in .pptx, .pptm, .ppsx, .ppsm, .potx, or .potm.")?
             .1;
+        let main = self.main.clone();
+        // A file may allow macros and have none. It stays what it is.
+        if self.package.content_type(&main).as_deref() == Some(kind) {
+            return Ok(());
+        }
         let has_macros = self.package.has("ppt/vbaProject.bin");
         if has_macros != extension.ends_with('m') {
             return Err(if has_macros {
@@ -99,7 +104,6 @@ impl Deck {
                 "This deck has no macros. Use a name that ends in .pptx, .ppsx, or .potx.".into()
             });
         }
-        let main = self.main.clone();
         self.package.set_content_type(&main, kind)
     }
 
@@ -340,9 +344,15 @@ fn find_placeholder(
 impl Chain {
     /// The layout and master shapes a placeholder inherits from, nearest first.
     pub fn parents(&self, placeholder: &Placeholder) -> Vec<&Element> {
+        let parents = self.parents_in(placeholder);
+        parents.into_iter().map(|(_, e)| e).collect()
+    }
+
+    /// The same, each with the part it is in.
+    pub fn parents_in(&self, placeholder: &Placeholder) -> Vec<(&str, &Element)> {
         let mut out = Vec::new();
-        let from_layout = self.layout.as_ref().and_then(|(_, doc)| {
-            find_placeholder(doc, |p| {
+        let from_layout = self.layout.as_ref().and_then(|(part, doc)| {
+            let found = find_placeholder(doc, |p| {
                 p.index == placeholder.index
                     && (p.kind == placeholder.kind || p.index != "0" || placeholder.kind == "obj")
             })
@@ -351,19 +361,33 @@ impl Chain {
                     p.master_kind() == placeholder.master_kind()
                         && (placeholder.master_kind() != "body" || p.kind == placeholder.kind)
                 })
-            })
+            });
+            Some((part.as_str(), found?))
         });
         // The layout may give the placeholder a more exact role than the slide does.
         let role = from_layout
-            .and_then(Placeholder::of)
+            .and_then(|(_, e)| Placeholder::of(e))
             .unwrap_or_else(|| placeholder.clone());
         out.extend(from_layout);
-        if let Some((_, doc)) = &self.master {
-            out.extend(find_placeholder(doc, |p| {
-                p.master_kind() == role.master_kind()
-            }));
+        if let Some((part, doc)) = &self.master {
+            let found = find_placeholder(doc, |p| p.master_kind() == role.master_kind());
+            out.extend(found.map(|e| (part.as_str(), e)));
         }
         out
+    }
+
+    /// The master's text style for a placeholder, with the part it is in.
+    pub fn text_style(&self, placeholder: &Placeholder) -> Option<(&str, &Element)> {
+        let (part, doc) = match &self.master {
+            Some((part, doc)) => (part, doc),
+            None => (&self.part, &self.slide),
+        };
+        let name = match placeholder.master_kind() {
+            "title" => "titleStyle",
+            "body" => "bodyStyle",
+            _ => "otherStyle",
+        };
+        Some((part, doc.root.path(&["txStyles", name])?))
     }
 
     /// The layout's name.

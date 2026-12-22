@@ -309,7 +309,10 @@ impl Block {
 
     fn read(&self, tags: &Tags, context: Context) -> Result<&Arc<ReadRows>, String> {
         if self.read.get().is_none() {
-            let read = self.with_text(|text| read_text(text, tags, context));
+            let read = self.with_text(|text| {
+                crate::progress::add(text.len())?;
+                Ok::<_, String>(read_text(text, tags, context))
+            })?;
             let read = read.unwrap_or_else(|| self.read_tree(context));
             self.check()?;
             let _ = self.read.set(Arc::new(read));

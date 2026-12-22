@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::sheets;
+use super::spreadsheet_staging;
 use super::xlsx::{
     CellCoords, MAX_COLUMN_WIDTH_PX, MAX_OOXML_COLUMN_WIDTH, MAX_SPREADSHEET_COLS, MAX_XLSX_CELLS,
     SpreadsheetCellStyle, SpreadsheetChartSummary, SpreadsheetTableSummary, decode_column_width,
@@ -34,7 +35,7 @@ pub const MAX_SNAPSHOT_ROWS_PER_SHEET: usize = 2_000;
 pub const MAX_SNAPSHOT_COLS_PER_SHEET: usize = 200;
 pub const MAX_BATCH_PATCH_OPERATIONS: usize = 50_000;
 pub const MAX_CSV_EXPANSION_ENTRIES: usize = 50_000;
-pub const MAX_CSV_BYTES: usize = 50 * 1024 * 1024;
+pub const MAX_CSV_BYTES: usize = 100 * 1024 * 1024;
 
 pub use cowork_protocol::file_change::{FileChangeVersion, file_change_version_from_metadata};
 
@@ -49,8 +50,8 @@ impl SpreadsheetFileKind {
     pub fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         match ext.as_str() {
-            "csv" => Some(Self::Csv),
-            "xlsx" => Some(Self::Xlsx),
+            "csv" | "tsv" => Some(Self::Csv),
+            "xlsx" | "xlsm" | "xltx" | "xltm" => Some(Self::Xlsx),
             _ => None,
         }
     }
@@ -360,6 +361,9 @@ pub enum SpreadsheetBatchPatchOperation {
     Edit { operation: Value },
     /// Puts earlier contents of the whole file back, in Base64, to undo a saved change.
     Restore { content: String },
+    /// Puts a whole changed file in place that is too large to send. The app wrote it with
+    /// [`crate::spreadsheet_staging::stage`].
+    Replace { path: PathBuf, size: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -1019,10 +1023,16 @@ pub fn patch_spreadsheet_batch(req: &SpreadsheetBatchPatchRequest) -> Spreadshee
                 &resolved,
                 &req.operations,
                 req.expected_file_version.as_ref(),
+                &req.cowork_home,
             )
         },
         lock_opts,
     );
+    if let (Ok(_), [SpreadsheetBatchPatchOperation::Replace { path, .. }]) =
+        (&res, &*req.operations)
+    {
+        spreadsheet_staging::discard(&req.cowork_home, path);
+    }
 
     match res {
         Ok(version) => SpreadsheetEditResult::saved(version),
@@ -1040,6 +1050,7 @@ fn execute_locked_ops(
     resolved_path: &Path,
     operations: &[SpreadsheetBatchPatchOperation],
     expected_version: Option<&FileChangeVersion>,
+    cowork_home: &Path,
 ) -> Result<FileChangeVersion, BatchOpFailure> {
     let (_, source_meta) =
         open_regular_file_nofollow(resolved_path).map_err(|e| BatchOpFailure {
@@ -1064,7 +1075,7 @@ fn execute_locked_ops(
     let source_id = stat_identity(&source_meta);
 
     match SpreadsheetFileKind::from_path(resolved_path) {
-        Some(kind) => run_ops(resolved_path, kind, operations, source_id),
+        Some(kind) => run_ops(resolved_path, kind, operations, source_id, cowork_home),
         None => {
             let msg = match operations.first() {
                 Some(SpreadsheetBatchPatchOperation::Format { .. }) => {
@@ -1073,7 +1084,7 @@ fn execute_locked_ops(
                 Some(SpreadsheetBatchPatchOperation::Merge { .. }) => {
                     "Merging supports XLSX files."
                 }
-                _ => "Editing supports CSV and XLSX files.",
+                _ => "Editing supports CSV, TSV, XLSX, and XLSM files.",
             };
             Err(BatchOpFailure {
                 index: None,
@@ -1158,7 +1169,8 @@ fn engine_op(
     };
     let (sheet, mut json) = match op {
         SpreadsheetBatchPatchOperation::Edit { operation } => return Ok(operation.clone()),
-        SpreadsheetBatchPatchOperation::Restore { .. } => {
+        SpreadsheetBatchPatchOperation::Restore { .. }
+        | SpreadsheetBatchPatchOperation::Replace { .. } => {
             return Err((
                 "parse_error",
                 "Restoring a file cannot be combined with other operations.".to_owned(),
@@ -1303,16 +1315,59 @@ fn patched_bytes(
     Ok(edited.bytes)
 }
 
+/// The contents of a staged file, which has to be a file of the same kind.
+fn staged_bytes(
+    cowork_home: &Path,
+    path: &Path,
+    size: u64,
+    limit: usize,
+    kind: SpreadsheetFileKind,
+) -> Result<Vec<u8>, BatchOpFailure> {
+    let failed = |message: String| BatchOpFailure {
+        index: Some(0),
+        kind: "parse_error",
+        message,
+    };
+    if !spreadsheet_staging::is_staged(cowork_home, path) {
+        return Err(failed(
+            "path is not a file that was prepared for this.".into(),
+        ));
+    }
+    let (bytes, _) = read_bounded_regular_file(path, limit).map_err(|e| failed(e.to_string()))?;
+    if bytes.len() as u64 != size {
+        return Err(failed("The prepared file is not complete.".into()));
+    }
+    let is_same = match kind {
+        // Any text is a text file.
+        SpreadsheetFileKind::Csv => !bytes.starts_with(b"PK"),
+        SpreadsheetFileKind::Xlsx => {
+            matches!(
+                sheets::kind(&bytes, "a.xlsx"),
+                Ok(sheets::model::FileKind::Xlsx)
+            )
+        }
+    };
+    if !is_same {
+        return Err(failed("The prepared file is not of this type.".into()));
+    }
+    Ok(bytes)
+}
+
 fn run_ops(
     file_path: &Path,
     kind: SpreadsheetFileKind,
     operations: &[SpreadsheetBatchPatchOperation],
     source_id: FileStatIdentity,
+    cowork_home: &Path,
 ) -> Result<FileChangeVersion, BatchOpFailure> {
     let limit = match kind {
         SpreadsheetFileKind::Csv => MAX_CSV_BYTES,
         SpreadsheetFileKind::Xlsx => MAX_OOXML_COMPRESSED_BYTES,
     };
+    if let [SpreadsheetBatchPatchOperation::Replace { path, size }] = operations {
+        let bytes = staged_bytes(cowork_home, path, *size, limit, kind)?;
+        return write_file_atomic_checked(file_path, &bytes, source_id);
+    }
     let (bytes, read_meta) =
         read_bounded_regular_file(file_path, limit).map_err(|e| BatchOpFailure {
             index: None,
@@ -1446,5 +1501,63 @@ mod tests {
             assert!(!patch(bad.clone(), None).is_ok(), "{bad}");
         }
         assert_eq!(fs::read(&file).unwrap(), before);
+    }
+
+    #[test]
+    fn a_prepared_file_takes_the_place_of_the_current_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let home = root.join("home");
+        let blank = |name: &str| sheets::write::blank_xlsx(&[name.to_owned()]).unwrap();
+        let (before, after) = (blank("Old"), blank("New"));
+        let replace = |name: &str, path: &Path, size: usize, version| {
+            patch_spreadsheet_batch(&SpreadsheetBatchPatchRequest {
+                cwd: root.clone(),
+                cowork_home: home.clone(),
+                file_path: name.into(),
+                operations: serde_json::from_value(
+                    json!([{"type": "replace", "path": path, "size": size}]),
+                )
+                .unwrap(),
+                expected_file_version: version,
+            })
+        };
+        // Workbooks with macros and tab separated text are saved like the usual ones.
+        for (name, before, after) in [
+            ("a.xlsx", before.clone(), after.clone()),
+            ("a.xlsm", before.clone(), after.clone()),
+            ("a.tsv", b"a\tb\n".to_vec(), b"a\tc\n".to_vec()),
+        ] {
+            let file = root.join(name);
+            fs::write(&file, &before).unwrap();
+            let version = read_file_change_version(&file).ok();
+            let staged = spreadsheet_staging::stage(&home, &after).unwrap();
+            assert!(!replace(name, &staged, after.len() + 1, None).is_ok());
+            let outside = root.join("other.part");
+            fs::write(&outside, &after).unwrap();
+            assert!(!replace(name, &outside, after.len(), None).is_ok());
+            let wrong = if name == "a.tsv" {
+                blank("X")
+            } else {
+                b"a,b\n".to_vec()
+            };
+            let wrong_file = spreadsheet_staging::stage(&home, &wrong).unwrap();
+            assert!(!replace(name, &wrong_file, wrong.len(), None).is_ok());
+            assert_eq!(fs::read(&file).unwrap(), before);
+
+            let SpreadsheetEditResult::Ok { version: saved, .. } =
+                replace(name, &staged, after.len(), version.clone())
+            else {
+                panic!("{name} can be replaced")
+            };
+            assert_eq!(fs::read(&file).unwrap(), after);
+            assert_eq!(saved, read_file_change_version(&file).ok());
+            assert!(!staged.exists());
+            // A file that someone else changed stays as it is, and the prepared one is kept.
+            let staged = spreadsheet_staging::stage(&home, &before).unwrap();
+            assert!(!replace(name, &staged, before.len(), version).is_ok());
+            assert_eq!(fs::read(&file).unwrap(), after);
+            assert!(staged.exists());
+        }
     }
 }

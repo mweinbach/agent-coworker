@@ -9,7 +9,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use super::packed::Packed;
 use super::xml::{Document, Element};
 use crate::zip_guard::{
-    BoundedZipArchive, MAX_OOXML_COMPRESSED_BYTES, into_utf8, max_workbook_part_bytes,
+    BoundedZipArchive, MAX_OOXML_COMPRESSED_BYTES, cell_bytes, into_utf8, max_workbook_part_bytes,
     open_workbook_zip, read_zip_bytes, relationship_part_path, resolve_relationship_target,
 };
 
@@ -95,6 +95,15 @@ impl<'a> Package<'a> {
             source: &[],
             archive: None,
             changed: BTreeMap::new(),
+        }
+    }
+
+    /// Announces the work of reading all cells, each part of which is unpacked and then parsed.
+    pub fn expect_cells(&mut self) {
+        if let Some(archive) = &mut self.archive
+            && crate::progress::current().is_some()
+        {
+            crate::progress::expect(2 * cell_bytes(archive));
         }
     }
 

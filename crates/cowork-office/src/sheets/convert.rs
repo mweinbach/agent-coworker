@@ -130,7 +130,8 @@ fn first_visible(book: &Workbook) -> usize {
     shown.unwrap_or(0)
 }
 
-fn edit_text(bytes: &[u8], source: &str, output: &str, ops: &[EditOp]) -> Result<Saved, String> {
+/// Refuses what a text file cannot keep.
+pub(super) fn check_text_ops(ops: &[EditOp]) -> Result<(), String> {
     for (i, op) in ops.iter().enumerate() {
         if !TEXT_OPS.contains(&op.name()) {
             return Err(format!(
@@ -141,6 +142,11 @@ fn edit_text(bytes: &[u8], source: &str, output: &str, ops: &[EditOp]) -> Result
             ));
         }
     }
+    Ok(())
+}
+
+fn edit_text(bytes: &[u8], source: &str, output: &str, ops: &[EditOp]) -> Result<Saved, String> {
+    check_text_ops(ops)?;
     let file = TextFile::read(bytes, source)?;
     let mut saved = Saved {
         bytes: bytes.to_vec(),

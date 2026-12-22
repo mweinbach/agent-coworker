@@ -131,6 +131,41 @@ fn workbook(path: &Path, rows: u32, columns: u32) -> Outcome {
     Ok(())
 }
 
+/// The same kind of list for LibreOffice.
+fn open_document(path: &Path, rows: u32) -> Outcome {
+    let mut zip = ZipWriter::new(BufWriter::new(File::create(path)?));
+    let options = SimpleFileOptions::default().large_file(true);
+    zip.start_file("mimetype", options)?;
+    write!(zip, "application/vnd.oasis.opendocument.spreadsheet")?;
+    zip.start_file("content.xml", options)?;
+    let names = "urn:oasis:names:tc:opendocument:xmlns";
+    write!(
+        zip,
+        r#"<office:document-content xmlns:office="{names}:office:1.0" xmlns:table="{names}:table:1.0" xmlns:text="{names}:text:1.0"><office:body><office:spreadsheet><table:table table:name="Orders">"#
+    )?;
+    let mut numbers = Numbers(11);
+    for row in 1..=rows {
+        write!(zip, "<table:table-row>")?;
+        for value in [f64::from(row), numbers.price(), numbers.price()] {
+            write!(
+                zip,
+                r#"<table:table-cell office:value-type="float" office:value="{value}"><text:p>{value}</text:p></table:table-cell>"#
+            )?;
+        }
+        let word = WORDS[(numbers.next() % 12) as usize];
+        write!(
+            zip,
+            r#"<table:table-cell office:value-type="string"><text:p>{word} {row}</text:p></table:table-cell></table:table-row>"#
+        )?;
+    }
+    write!(
+        zip,
+        "</table:table></office:spreadsheet></office:body></office:document-content>"
+    )?;
+    zip.finish()?.flush()?;
+    Ok(())
+}
+
 fn text_file(path: &Path, rows: u32) -> Outcome {
     let mut out = BufWriter::new(File::create(path)?);
     let mut numbers = Numbers(7);
@@ -257,6 +292,7 @@ fn main() -> Outcome {
             workbook(&folder.join("orders-200k.xlsx"), 200_000, 6)?;
             workbook(&folder.join("orders-1m.xlsx"), 1_000_000, 6)?;
             workbook(&folder.join("orders-1m-wide.xlsx"), 1_000_000, 11)?;
+            open_document(&folder.join("orders-1m.ods"), 1_000_000)?;
             text_file(&folder.join("orders-200k.csv"), 200_000)?;
             text_file(&folder.join("orders-1m.csv"), 1_000_000)
         }

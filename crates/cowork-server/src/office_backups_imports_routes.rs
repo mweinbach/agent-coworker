@@ -1849,7 +1849,8 @@ fn validate_spreadsheet_patch_ops(
         match op {
             // The sheet engine checks these and explains what is wrong with them.
             SpreadsheetBatchPatchOperation::Edit { .. }
-            | SpreadsheetBatchPatchOperation::Restore { .. } => {}
+            | SpreadsheetBatchPatchOperation::Restore { .. }
+            | SpreadsheetBatchPatchOperation::Replace { .. } => {}
             SpreadsheetBatchPatchOperation::Cell {
                 sheet_name,
                 address,

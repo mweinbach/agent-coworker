@@ -106,6 +106,16 @@ impl BoundedZipArchive<'_> {
     }
 }
 
+/// How much of a part is read before the progress is reported.
+const READ_BYTES: u64 = 4 << 20;
+
+/// The size of the parts that hold cells.
+pub fn cell_bytes(archive: &mut BoundedZipArchive<'_>) -> u64 {
+    let names = archive.part_names.iter().filter(|n| has_cells(n));
+    let sizes = names.filter_map(|n| Some(archive.archive.by_name(n).ok()?.size()));
+    sizes.sum()
+}
+
 /// Whether a part holds the cells of a workbook, which are data more than markup.
 fn has_cells(part: &str) -> bool {
     part.starts_with("xl/worksheets/sheet")
@@ -282,9 +292,19 @@ pub fn read_zip_bytes(archive: &mut BoundedZipArchive<'_>, part: &str) -> Result
         ));
     }
     let mut buf = Vec::with_capacity((declared as usize).min(4 * 1024 * 1024));
-    file.take(declared + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Failed reading Office part {part}: {e}"))?;
+    let mut file = file.take(declared + 1);
+    loop {
+        let read = (&mut file)
+            .take(READ_BYTES)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed reading Office part {part}: {e}"))?;
+        if has_cells(part) {
+            crate::progress::add(read)?;
+        }
+        if read < READ_BYTES as usize {
+            break;
+        }
+    }
     let actual = buf.len() as u64;
     archive.total_read_bytes = archive.total_read_bytes.saturating_add(actual);
     if actual != declared {

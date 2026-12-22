@@ -124,7 +124,12 @@ pub fn read_values(bytes: &[u8], file_name: &str) -> Workbook {
     let rows = &raw[..raw.len().min(MAX_ROWS as usize)];
     sheet.truncated = rows.len() < raw.len();
     let pieces: Vec<_> = rows.chunks(PIECE_ROWS).enumerate().collect();
+    crate::progress::expect(rows.len() as u64);
     let read = crate::parallel::map(&pieces, |(i, lines)| {
+        // Whoever stops this gets the reason in the end.
+        if crate::progress::add(lines.len()).is_err() {
+            return ReadPiece::default();
+        }
         read_piece(lines, (i * PIECE_ROWS) as u32, dialect.delimiter)
     });
     let mut count = 0;
@@ -175,6 +180,7 @@ pub fn raw_rows(content: &str) -> Vec<&str> {
 }
 
 /// Rows of a text file with their values, before the styles have their final numbers.
+#[derive(Default)]
 pub struct ReadPiece {
     rows: Vec<(u32, Row)>,
     formats: Vec<String>,

@@ -24,6 +24,7 @@ mod package;
 mod packed;
 mod read_cells;
 mod rows;
+pub mod session;
 mod sheet_xml;
 pub mod styles;
 pub mod text;
@@ -40,7 +41,11 @@ use package::Package;
 /// extension of another one.
 pub fn read(bytes: &[u8], file_name: &str) -> Result<Workbook, String> {
     match kind(bytes, file_name)? {
-        FileKind::Csv => Ok(csv::read_csv(bytes, file_name)),
+        FileKind::Csv => {
+            let book = csv::read_csv(bytes, file_name);
+            crate::progress::add(0)?;
+            Ok(book)
+        }
         FileKind::Xls => binary::read_xls(bytes),
         FileKind::Xlsb => binary::read_xlsb(bytes),
         FileKind::Ods => ods::read_ods(Package::open(bytes)?),

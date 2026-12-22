@@ -9,10 +9,12 @@ pub mod html;
 pub mod office_edit;
 mod parallel;
 pub mod pptx;
+pub mod progress;
 pub mod render;
 pub mod sheets;
 pub mod slides;
 pub mod spreadsheet;
+pub mod spreadsheet_staging;
 pub mod xlsx;
 pub mod zip_guard;
 

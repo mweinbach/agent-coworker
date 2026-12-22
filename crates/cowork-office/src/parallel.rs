@@ -17,7 +17,9 @@ pub fn map<T: Sync, R: Send + Sync>(items: &[T], run: impl Fn(&T) -> R + Sync) -
     }
     let next = AtomicUsize::new(0);
     let results: Vec<OnceLock<R>> = items.iter().map(|_| OnceLock::new()).collect();
+    let progress = crate::progress::current();
     let work = || {
+        let _restore = crate::progress::set(progress.clone());
         loop {
             let index = next.fetch_add(1, Ordering::Relaxed);
             let Some(item) = items.get(index) else { break };

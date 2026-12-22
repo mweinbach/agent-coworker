@@ -163,6 +163,7 @@ impl<'a> XlsxFile<'a> {
     /// Opens a file of which some parts are known already.
     pub fn open_with(bytes: &'a [u8], known: &KnownParts) -> Result<Self, String> {
         let mut package = Package::open(bytes)?;
+        package.expect_cells();
         let root_links = package.relationships("")?;
         let workbook_part = find_kind(&root_links, "officeDocument")
             .map(|r| r.target.clone())
@@ -199,7 +200,11 @@ impl<'a> XlsxFile<'a> {
         let strings = match (&strings_part, &known.strings) {
             (Some(part), Some((name, strings))) if part == name => strings.clone(),
             (Some(part), _) => match package.text(part)? {
-                Some(text) => Arc::new(read_strings(&text, &styles)?),
+                Some(text) => {
+                    let strings = read_strings(&text, &styles)?;
+                    crate::progress::add(text.len())?;
+                    Arc::new(strings)
+                }
                 None => Arc::default(),
             },
             (None, _) => Arc::default(),

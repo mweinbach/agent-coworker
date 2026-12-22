@@ -55,7 +55,10 @@ pub fn build_overlays(
 ) -> Vec<El> {
     let scene = scene_shell_overlay(s);
     let scene = scene.as_deref();
+    crate::views::preview::sheet::push_menus(s, k, t, &mut subview_overlays);
+    crate::views::preview::office::word::push_overlays(s, k, t, &mut subview_overlays);
     if s.window_mode == WindowMode::Main {
+        crate::views::preview::office::push_overlays(s, k, t, &mut subview_overlays);
         palette::push_command_palette(s, k, t, scene == Some("palette"), &mut subview_overlays);
         push_sidebar_search_overlay(s, k, t, scene == Some("search"), &mut subview_overlays);
     }
@@ -118,7 +121,8 @@ fn build_toast_region(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
         .filter(|toast| !is_toast_claimed_inline(s, &toast.key))
         .collect();
 
-    if visible.is_empty() {
+    let opening = crate::views::preview::opening::notice(s, k, t);
+    if visible.is_empty() && opening.is_none() {
         return None;
     }
 
@@ -176,6 +180,9 @@ fn build_toast_region(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
         let el_toast = built.build(k);
         region = region.toast(el_toast);
     }
+    if let Some(opening) = opening {
+        region = region.toast(opening);
+    }
 
     Some(region.build(k))
 }
@@ -193,7 +200,7 @@ pub(crate) fn extract_external_url_domain(raw_url: &str) -> String {
 
 /// Wraps modal content (and optional description) with padding matching `Dialog`'s header
 /// so wrapped descriptions and footers never clip or sit flush against modal borders.
-fn padded_dialog_body(desc: Option<&str>, content: El, t: &ThemeTokens) -> El {
+pub(crate) fn padded_dialog_body(desc: Option<&str>, content: El, t: &ThemeTokens) -> El {
     let mut wrap = col()
         .w_full()
         .px(layout::SPACE_LG)
@@ -232,7 +239,7 @@ fn error_note(k: &Kit, t: &ThemeTokens, body: impl Into<String>) -> El {
 }
 
 /// The trailing button row of a dialog: actions pushed to the end.
-fn dialog_footer(actions: impl IntoIterator<Item = El>) -> El {
+pub(crate) fn dialog_footer(actions: impl IntoIterator<Item = El>) -> El {
     row()
         .w_full()
         .pt(layout::SPACE_XS)

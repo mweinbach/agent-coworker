@@ -7,14 +7,18 @@ Cowork supports one live WebSocket protocol on `/ws`: JSON-RPC-lite. The canonic
 ## Connection
 
 - URL: `ws://127.0.0.1:{port}/ws`
-- Current protocol version: `7.52`
+- Current protocol version: `7.53`
 - WebSocket protocol mode: `jsonrpc`
 
-Loopback listeners (`127.0.0.1`, `localhost`, or `::1`) allow local non-browser clients to
-connect without an access token. Non-loopback listeners, including `0.0.0.0`, `::`, or a LAN
-address, require the startup `browserAccessToken` for `/ws`, `/rpc`, and `/cowork/*` even when the
-client does not send an `Origin` header. Send the token to `/ws` as `?coworkBrowserToken=<token>`;
-send it to `/rpc` and `/cowork/*` HTTP routes as `X-Cowork-Browser-Token`.
+Every client sends the access token of the server on `/ws`, `/rpc`, and `/cowork/*`, also on loopback
+(`127.0.0.1`, `localhost`, or `::1`), because every program and account on a computer can reach a
+loopback port. `cowork-server` creates a random token each time it starts and reports it once, as
+`browserAccessToken` in the `server_listening` event, or as printed text without `--json`.
+`COWORK_BROWSER_ACCESS_TOKEN` sets it instead. The desktop app and the CLI start their own server and
+pass the token on by themselves, so nobody has to enter it. Send the token to `/ws` as
+`?coworkBrowserToken=<token>`; send it to `/rpc` and `/cowork/*` HTTP routes as `X-Cowork-Browser-Token`.
+A request without it gets HTTP `401`. Phones and other computers don't use this token: they pair
+through the [mobile gateway](./quic-pairing.md).
 
 ### Desktop loopback HTTP JSON-RPC (`POST /rpc`)
 
@@ -185,9 +189,7 @@ Routes that start a local process or run a model job also require `turns`:
 `cowork/provider/runtime/update` (installs/replaces a Cowork-managed provider runtime binary) require
 `workspaceSettings` and `turns`; `cowork/memory/advanced/generate` and
 `cowork/memory/advanced/folder/generate` (which also read the source thread's conversation)
-require `workspaceSettings`, `conversations`, and `turns`. `cowork/runtime/libreoffice/check` stays
-always-allowed, but with a `smoke` flag other than omitted/`null`/`false` (a headless conversion
-run) it requires `turns`. Persisted session state is gated like threads:
+require `workspaceSettings`, `conversations`, and `turns`. Persisted session state is gated like threads:
 `cowork/session/harnessContext/get` requires `conversations`, and `cowork/session/delete`,
 `cowork/session/title/set`, and `cowork/session/harnessContext/set` require `conversations` and
 `turns`. External conversation import reads transcripts outside the workspace, so
@@ -198,7 +200,7 @@ method) requires `workspaceSettings`, `conversations`, and `turns`, and the impo
 refused with `data.reason` `conversationImportDesktopOnly`, because it persists root threads and
 can register arbitrary existing host directories as workspaces. These grants are deliberately
 stricter than the TypeScript server, which always allowed `cowork/session/harnessContext/get` and
-the LibreOffice check and gated the rest on `workspaceSettings` alone.
+gated the rest on `workspaceSettings` alone.
 `cowork/plugins/install/preview` and `cowork/skills/install/preview` also require the
 workspace-settings permission, because they materialize an attacker-selectable local or GitHub
 source (only the passive plugin/skill catalog/list/detail reads stay always-allowed). The workspace
@@ -226,13 +228,16 @@ Cowork negotiates JSON-RPC only. When multiple subprotocols are offered, the ser
 ### Example: implicit JSON-RPC mode
 
 ```ts
-const ws = new WebSocket("ws://127.0.0.1:7337/ws");
+const ws = new WebSocket(`ws://127.0.0.1:7337/ws?coworkBrowserToken=${token}`);
 ```
 
 ### Example: JSON-RPC subprotocol
 
 ```ts
-const ws = new WebSocket("ws://127.0.0.1:7337/ws", "cowork.jsonrpc.v1");
+const ws = new WebSocket(
+  `ws://127.0.0.1:7337/ws?coworkBrowserToken=${token}`,
+  "cowork.jsonrpc.v1",
+);
 ```
 
 ## JSON-RPC-lite overview
@@ -525,7 +530,6 @@ Currently implemented `cowork/*` methods include:
 - creation readiness
   - `cowork/creation/preflight`
 - runtime diagnostics
-  - `cowork/runtime/libreoffice/check`
   - `cowork/runtime/diagnostics/read`
 - MCP controls
   - `cowork/mcp/servers/read`
@@ -657,7 +661,9 @@ The desktop JSON-RPC path now uses this namespace so one workspace connection ca
 - memories
 
 Server-initiated interactions use JSON-RPC requests: `item/tool/requestUserInput` for asks and
-`item/commandExecution/requestApproval` for approvals. Each request is independently identified by
+`item/commandExecution/requestApproval` for approvals. An approval of something that is no shell
+command, such as running the macro of a workbook, has a `title` that says what is asked and a
+`detail` that says what it means; clients show them as the heading and the text. Each request is independently identified by
 its thread and request ID. Pending interactions replay in their original arrival order after
 `thread/resume`, with the same request IDs; replay does not collapse or replace sibling requests.
 Clients should disable an interaction's response controls after the first send, but keep the item
@@ -761,11 +767,11 @@ The optional `provider` and `model` fields in `cowork/session/defaults/apply` mu
 
 `cowork/workspace/document/saveAs` adds a destination `path`, revalidates its canonical parent before staging and commit, creates the new file atomically without replacing an existing destination, and rebinds the session to the returned path only after success. `cowork/workspace/document/close` waits behind pending session operations before retiring the session. Read, containment, write, and conflict failures are structured results so clients can preserve local content and offer Retry, Save As, or reload-from-disk recovery.
 
-`cowork/workspace/spreadsheet/workbook` reads a CSV or `.xlsx` file from the active workspace and returns a full workbook snapshot for spreadsheet editors such as the desktop Univer canvas. The result includes all sheets, sparse cells, formulas, styles, merged ranges, column widths, table metadata, chart metadata, the active sheet, and warnings. This is a read-only harness boundary: clients receive editor-ready data without parsing spreadsheet bytes, and `.xlsx` objects that the OSS editor cannot render fully (for example native Excel charts) remain preserved in the original file.
+`cowork/workspace/spreadsheet/workbook` reads a CSV or Excel file, or an `.ods` file, from the active workspace and returns a full workbook snapshot for spreadsheet editors such as the desktop Univer canvas. The result includes all sheets, sparse cells, formulas, styles, merged ranges, column widths, table metadata, chart metadata, the active sheet, and warnings. This is a read-only harness boundary: clients receive editor-ready data without parsing spreadsheet bytes, and `.xlsx` objects that the OSS editor cannot render fully (for example native Excel charts) remain preserved in the original file.
 
-`cowork/workspace/spreadsheet/version` returns a lightweight file-version fingerprint for a CSV or `.xlsx` file in the active workspace. Desktop spreadsheet canvases use this to auto-refresh when the source workbook changes on disk, including updates made by an agent, without reparsing the full workbook on every poll.
+`cowork/workspace/spreadsheet/version` returns a lightweight file-version fingerprint for a CSV, Excel, or `.ods` file in the active workspace. Desktop spreadsheet canvases use this to auto-refresh when the source workbook changes on disk, including updates made by an agent, without reparsing the full workbook on every poll.
 
-`cowork/workspace/spreadsheet/patch` applies a bounded batch of spreadsheet mutations generated by an embedded editor. Each operation is one of `{ type: "cell", sheetName?, address, rawInput }`, `{ type: "format", sheetName?, range, style }`, `{ type: "merge", sheetName?, range, merged }`, or `{ type: "columnWidth", sheetName?, col, widthPx }`; `columnWidth.widthPx` is either a positive pixel width or `null` to clear a custom width. Empty batches are accepted as no-ops and non-empty batches are capped at 50,000 operations. Clients may pass `expectedFileVersion` from `cowork/workspace/spreadsheet/workbook` or `cowork/workspace/spreadsheet/version`; when present, the server rejects the patch if the on-disk fingerprint changed before writing. The server executes all operations as one atomic read-modify-write, stops on the first structured failure, and never rewrites the whole `.xlsx` package through a lossy writer. The result is `{ "ok": true }` or `{ "ok": false, "error": { "kind", "message" } }` (`kind` ∈ `unsupported_format | not_found | outside_workspace | parse_error | write_error`). Paths are resolved under the workspace root, symlink escapes return `outside_workspace`, and remote trusted devices require the `workspaceSettings` permission.
+`cowork/workspace/spreadsheet/patch` applies a bounded batch of spreadsheet mutations generated by an embedded editor. It changes CSV, TSV, `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, and `.xlam` files. Each operation is one of `{ type: "cell", sheetName?, address, rawInput }`, `{ type: "format", sheetName?, range, style }`, `{ type: "merge", sheetName?, range, merged }`, `{ type: "columnWidth", sheetName?, col, widthPx }`, `{ type: "edit", operation }`, `{ type: "restore", content }`, or `{ type: "replace", path, size }`. `edit.operation` is one operation of the sheet engine, written as in the [`sheet_edit` tool](../skills/spreadsheets/references/operations.md). `restore` puts earlier contents of the whole file back (Base64, the same file type) to undo a saved change, and has to be the only operation. `replace` does the same for files that are too large to send. The client writes the whole new file to `<Cowork home>/spreadsheet-saves/<uuid>.part` first, and the server accepts only a file of that size in that folder, up to 100 MB. It puts the file in place and removes the prepared one. This works only for clients on the same computer. The engine operation `change_macros`, `{ op, changes, password? }`, changes VBA code in `.xlsm` and `.xltm` files. Its `changes` are those of the [`sheet_edit_macros` tool](../skills/spreadsheets/SKILL.md#macros), and the client has to show the person what changes. With `saveAs`, the name of a new file in the same folder, the result goes there and the original stays as it is. This turns an `.xlsx` into an `.xlsm`, or an `.xltx` into an `.xltm`, with a `change_macros` operation that adds the first macro. It is also how changes to an `.xls`, `.xlt`, `.xla`, `.xlsb`, or `.ods` file are saved: the server converts it and writes the new `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, or `.xlam`. Without `saveAs` such a file gives `unsupported_format`, because an original is never written. With `saveAs`, `restore` and `replace` give the whole contents of the new file. An existing file is never replaced and gives the error `already_exists`. `columnWidth.widthPx` is either a positive pixel width or `null` to clear a custom width. Empty batches are accepted as no-ops and non-empty batches are capped at 50,000 operations. Clients may pass `expectedFileVersion` from `cowork/workspace/spreadsheet/workbook` or `cowork/workspace/spreadsheet/version`; when present, the server rejects the patch if the on-disk fingerprint changed before writing. The server executes all operations as one atomic read-modify-write, stops on the first structured failure, keeps every part of the `.xlsx` package that it does not change, and recalculates the formulas that depend on a change. The result is `{ "ok": true, "version"? }`, where `version` is the version of the written file, or `{ "ok": false, "error": { "kind", "message" } }` (`kind` ∈ `unsupported_format | not_found | outside_workspace | parse_error | write_error | already_exists`). Paths are resolved under the workspace root, symlink escapes return `outside_workspace`, and remote trusted devices require the `workspaceSettings` permission.
 
 XLSX column widths use one stable seven-pixel maximum-digit-width baseline for the canvas reader and writer. Non-null pixel widths are rounded to whole pixels, encoded as OOXML outer widths in 1/256 units, and limited to 1,785 pixels (255 width units); oversized requests fail without changing the file. Snapshot pixel widths do not depend on previously opened workbooks or a parser's font-width guess. Native spreadsheet applications may display different physical widths with other fonts, DPI, or scaling settings.
 
@@ -779,9 +785,11 @@ Each block has an opaque revision-specific `id`, a zero-based `page`, a `label`,
 
 Send `cowork/workspace/office/save` with `{ cwd?, path, expectedFileVersion, changes, slideOrder?, saveAs? }`. Pass the previous `version` unchanged as `expectedFileVersion`. Each change identifies one block by `id` and may set `text`, `bold`, `italic`, `underline`, a Word paragraph `style` (`Normal`, `Title`, `Heading1`, or `Heading2`), and `ranges`. Ranges set bold, italic or underline within a half-open interval `[start, end)` in UTF-8 bytes of the updated text. They must be sorted, disjoint and on character boundaries. To reorder slides, pass a permutation of the original slide indices as `slideOrder`. For example, `[1, 0]` swaps the two slides in a two-slide deck. Each save accepts up to 50,000 block changes and 10,000 slide indices.
 
-A successful save atomically replaces the file or creates a copy at `saveAs` with the same extension in an existing workspace folder. The response has the same shape as open. Replace local IDs and the version with those in the response. The server broadcasts `cowork/workspace/fileChanged` for the written path. On failure, `{ ok: false, error: { kind, message } }` describes `unsupported_format`, `not_found`, `outside_workspace`, `parse_error`, `conflict`, `write_error` or `too_large`. A stale fingerprint or an occupied Save As destination returns `conflict` without overwriting the file. The service limits archives to 100 MiB and encoded editor content to 32 MiB. Paired phones need the `workspaceSettings` permission for both methods.
+An editor can also work on the whole file. Open it with `includeFile: true` to get the file as base64 in `file`, with an empty `blocks`. Save the edited file by sending it back in `file` with an empty `changes` and no `slideOrder`. This works for `.docx`, `.docm`, `.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, and `.potm` files. For a presentation, `saveAs` can change between the PowerPoint types. `.doc`, `.rtf`, and `.odt` files open this way too, as `kind: "word"` with the original bytes in `file`. The client makes a `.docx` from them. A save must send that `.docx` in `file` with a `saveAs` that ends in `.docx`, or in `.docm` when the file has the macros of the original; saving over the original returns `unsupported_format`. Old presentations (`.ppt`, `.pps`, and `.pot`) are sent as they are, and the editor converts them. The edited file has to be in the new format, with a `saveAs` that ends in `.pptx`, `.ppsx`, or `.potx`, or in `.pptm`, `.ppsm`, or `.potm` when it has macros. Without one, the save returns `unsupported_format`. The limit is 28 MiB, so that the file fits in one WebSocket frame. The server checks that a received file opens before it replaces anything. With both `file` and `saveAs`, the original is not read, so a copy can be saved after the original changed or was deleted. Opening a digitally signed file with `includeFile` returns `parse_error`, because an edited file could not be saved.
 
-`cowork/workspace/presentation/preview` resolves an exported PowerPoint deck (`.pptx` or `.ppt`) inside the server-owned workspace boundary. Previewing never executes workspace JavaScript or reads guessed PNG caches. The server renders an immutable snapshot through the verified managed LibreOffice launcher and Poppler, with a 25-second overall deadline, bounded output, and an isolated temporary job directory. Successful results are `{ ok: true, dependencies, path, slides, version, renderingMode?, warnings? }`, where `path` is the canonical source path, `dependencies` contains that deck, and `version.fingerprint` is the SHA-256 of the exact source bytes. New servers always provide `renderingMode` (`rendered` or `text`) and `warnings`; clients must visibly identify `text` results as text-only previews that omit images, charts, layout, and styling. If native rendering is unavailable or fails, `.pptx` decks can return a complete text-only slide set with an explanation; partial native slide sets are never reported as successful renders. Legacy `.ppt` decks require the native renderer. JavaScript slide sources must be exported before previewing. Previews are limited to 100 MiB source files, 200 slides, 4 MiB per rendered PNG, and 16 MiB of rendered image data in total.
+A successful save atomically replaces the file or creates a copy at `saveAs` in an existing workspace folder. A copy keeps the extension of the original, except for a deck or an older Word format sent in `file`. The response has the same shape as open. Replace local IDs and the version with those in the response. The server broadcasts `cowork/workspace/fileChanged` for the written path. On failure, `{ ok: false, error: { kind, message } }` describes `unsupported_format`, `not_found`, `outside_workspace`, `parse_error`, `conflict`, `write_error` or `too_large`. A stale fingerprint or an occupied Save As destination returns `conflict` without overwriting the file. The service limits archives to 100 MiB and encoded editor content to 32 MiB. Paired phones need the `workspaceSettings` permission for both methods.
+
+`cowork/workspace/presentation/preview` resolves an exported PowerPoint deck (`.pptx` or `.ppt`) inside the server-owned workspace boundary. Decks in `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm`, `.pps`, and `.pot` files work too. Previewing never executes workspace JavaScript or reads guessed PNG caches. The server draws an immutable snapshot itself, with a 25-second overall deadline and bounded output. Successful results are `{ ok: true, dependencies, path, slides, version, renderingMode?, warnings? }`, where `path` is the canonical source path, `dependencies` contains that deck, and `version.fingerprint` is the SHA-256 of the exact source bytes. New servers always provide `renderingMode` (`rendered` or `text`) and `warnings`; clients must visibly identify `text` results as text-only previews that omit images, charts, layout, and styling. If a deck cannot be drawn, the server can return a complete text-only slide set with an explanation; partial slide sets are never reported as rendered. Old `.ppt` decks are converted before they are drawn, and `warnings` names what that leaves out. A slide with video or sound has `media`, a list of `{ shapeId, name, isVideo, left, top, width, height }` with the position in thousandths of the slide, so that a client can show where it can be played. The media itself is not in the answer. JavaScript slide sources must be exported before previewing. Previews are limited to 100 MiB source files, 200 slides, 4 MiB per rendered PNG, and 16 MiB of rendered image data in total.
 
 `cowork/workspace/fileChanged` is a generic invalidation notification emitted for monitored external and agent changes plus successful Canvas, Office, spreadsheet, and web filesystem mutations. Params are `{ cwd, kind: "changed", path, version }` for a changed file or directory and `{ cwd, kind: "deleted", path, version: null }` for a deleted path. Clients should invalidate resources whose requested, canonical, alias, or declared dependency path matches `path`; receiving the same version again is a no-op. A paired mobile (H3) device receives it only after its `initialize`/`initialized` handshake and only with the `workspaceSettings` permission, because it carries workspace file paths.
 
@@ -1120,6 +1128,16 @@ The remainder of this document describes the JSON-RPC method and notification pa
 
 ## Protocol v7 Notes
 
+Changes in `7.53`:
+
+- `cowork-server` asks for its access token on loopback too. A client that starts the server reads `browserAccessToken` from `server_listening` and sends it with every connection and request.
+- `cowork/workspace/office/open` accepts `includeFile` and returns the whole file in `file`. `cowork/workspace/office/save` accepts the edited file in `file`. For a presentation, `saveAs` can change between the PowerPoint types. `.doc`, `.rtf`, and `.odt` files open with `includeFile` and are saved as a new `.docx` or `.docm`.
+- `cowork/workspace/office/open` and `save` take old presentations (`.ppt`, `.pps`, and `.pot`). They are saved as new files.
+- `cowork/workspace/spreadsheet/patch` accepts the operations `edit`, `restore`, and `replace`, and returns the `version` of the written file.
+- `cowork/workspace/spreadsheet/patch` accepts `saveAs` for a new file next to the original, and the engine operation `change_macros`.
+- `cowork/workspace/spreadsheet/patch` with `saveAs` also takes `.xls`, `.xlt`, `.xla`, `.xlsb`, and `.ods` files, and `restore` or `replace` for the whole new file. `workbook` and `version` read these files too.
+- Removed the LibreOffice runtime check. Cowork draws and converts Office files itself.
+
 Changes in `7.52`:
 
 - `turn/interrupt` accepts an optional `turnId` and ignores a request whose turn is no longer the current one.
@@ -1258,7 +1276,7 @@ Changes in `7.34`:
 
 Changes in `7.33`:
 
-- `cowork/runtime/libreoffice/check` returns `{ status }` for the managed headless LibreOffice launcher and can run a real PDF conversion smoke test with `smoke: true`. A missing or failing launcher means the active unified runtime must be reinstalled or rolled back; Cowork never falls back to host `soffice`.
+- Added a LibreOffice runtime check that returns `{ status }` for the managed headless LibreOffice launcher and can run a real PDF conversion smoke test with `smoke: true`. A missing or failing launcher means the active unified runtime must be reinstalled or rolled back; Cowork never falls back to host `soffice`.
 - Runtime subprocesses now receive the harness-prepared tool environment so managed executables such as `soffice` resolve consistently across Antigravity, Codex app-server, and local tool execution.
 
 Changes in `7.32`:

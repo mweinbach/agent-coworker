@@ -24,7 +24,7 @@ crates/cowork-sandbox/
   src/denial.rs           Structured network vs filesystem denial classification
 ```
 
-`SandboxManager` (`crates/cowork-sandbox/src/manager.rs`) is the single abstraction every platform flows through. Given the command argv and a policy it selects a backend (`macos-seatbelt` | `linux-bwrap` | `windows-sandbox` | `none`) and wraps or runs it directly in-process via MXC on Windows (with `cowork-server __sandbox-exec --windows-mxc` for CLI/print-command invocations), mirroring Codex's `SandboxManager::transform`. The bash tool (`crates/cowork-tools/src/bash.rs`) and `SofficeRunner` (`crates/cowork-env/src/soffice.rs`) wrap commands before spawning and attach marker env vars (`COWORK_SANDBOX`, `COWORK_SANDBOX_NETWORK_DISABLED`) to the child.
+`SandboxManager` (`crates/cowork-sandbox/src/manager.rs`) is the single abstraction every platform flows through. Given the command argv and a policy it selects a backend (`macos-seatbelt` | `linux-bwrap` | `windows-sandbox` | `none`) and wraps or runs it directly in-process via MXC on Windows (with `cowork-server __sandbox-exec --windows-mxc` for CLI/print-command invocations), mirroring Codex's `SandboxManager::transform`. The bash tool (`crates/cowork-tools/src/bash.rs`) wraps commands before spawning and attaches marker env vars (`COWORK_SANDBOX`, `COWORK_SANDBOX_NETWORK_DISABLED`) to the child.
 
 ## Policy model
 
@@ -181,7 +181,7 @@ scratch roots, preventing a temp-based checkout from regaining blanket temp writ
   Each execution constructs an explicit `FilesystemPolicy` (`readwritePaths`,
   `readonlyPaths`, `deniedPaths`), directional `NetworkPolicy` (egress + ingress +
   host loopback allow/deny), locked clipboard/input `UiPolicy` (with Win32k kept
-  enabled so tools linking `user32`/`gdi32` such as headless LibreOffice work),
+  enabled so tools linking `user32`/`gdi32` such as PowerShell work),
   and an explicit secret-stripped child environment (`inherit_default_environment: false`)
   guaranteeing `SystemRoot` and `LOCALAPPDATA`. Because Windows BaseContainer
   resolves overlapping grants by longest-prefix match, `.git` and `.cowork`

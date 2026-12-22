@@ -12,9 +12,26 @@ pub use cowork_protocol::file_change::{
 
 use super::validation::assert_path_within_roots;
 use crate::state::{FilePreviewState, PreviewImage};
-use crate::views::preview::{pdf::PdfPreview, word};
+use crate::views::preview::{PresentationPreviewData, office::word::WordPreview, pdf::PdfPreview};
 
 pub const DEFAULT_PREVIEW_MAX_BYTES: usize = 15 * 1024 * 1024;
+/// Spreadsheets and documents draw only what is in view, so they can be as large as the engine
+/// reads.
+pub const OFFICE_MAX_BYTES: usize = cowork_office::MAX_OOXML_COMPRESSED_BYTES;
+/// Scanned pages make long PDFs large.
+pub const PDF_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// How much of a file is read for its preview.
+pub fn preview_max_bytes(path: &Path) -> usize {
+    match classify_file_preview_kind(path) {
+        FilePreviewKind::Csv
+        | FilePreviewKind::Xlsx
+        | FilePreviewKind::Docx
+        | FilePreviewKind::WordText => OFFICE_MAX_BYTES,
+        FilePreviewKind::Pdf => PDF_MAX_BYTES,
+        _ => DEFAULT_PREVIEW_MAX_BYTES,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilePreviewKind {
@@ -23,6 +40,8 @@ pub enum FilePreviewKind {
     Pdf,
     Image,
     Docx,
+    /// A Word format that shows as text.
+    WordText,
     Csv,
     Xlsx,
     Pptx,
@@ -57,11 +76,14 @@ pub fn classify_file_preview_kind(file_path: &Path) -> FilePreviewKind {
     match ext.as_str() {
         ".pdf" => FilePreviewKind::Pdf,
         ".md" | ".mdx" | ".markdown" => FilePreviewKind::Markdown,
-        ".docx" => FilePreviewKind::Docx,
-        ".doc" | ".odt" | ".rtf" => FilePreviewKind::Unsupported,
-        ".csv" => FilePreviewKind::Csv,
-        ".xlsx" | ".xlsm" | ".xlam" | ".xlsb" | ".xls" | ".xla" | ".ods" => FilePreviewKind::Xlsx,
-        ".pptx" | ".ppt" | ".odp" => FilePreviewKind::Pptx,
+        ".docx" | ".docm" => FilePreviewKind::Docx,
+        ".doc" | ".odt" | ".rtf" => FilePreviewKind::WordText,
+        ".csv" | ".tsv" => FilePreviewKind::Csv,
+        ".xlsx" | ".xlsm" | ".xltx" | ".xltm" | ".xlam" | ".xlsb" | ".xls" | ".xlt" | ".xla"
+        | ".ods" => FilePreviewKind::Xlsx,
+        ".pptx" | ".pptm" | ".ppsx" | ".ppsm" | ".potx" | ".potm" | ".ppt" | ".pps" | ".odp" => {
+            FilePreviewKind::Pptx
+        }
         ".png" | ".jpg" | ".jpeg" | ".webp" | ".gif" | ".bmp" | ".ico" | ".avif" | ".svg" => {
             FilePreviewKind::Image
         }
@@ -258,15 +280,17 @@ pub fn load_file_preview_state(
 
     if matches!(kind, FilePreviewKind::Csv | FilePreviewKind::Xlsx) {
         let read = read_authorized_preview_bytes(workspace_roots, &safe_path, max_bytes)?;
-        let raw_text = if kind == FilePreviewKind::Csv {
+        // The sheet reads the text of a large file again when someone wants to see it.
+        let keeps_text = read.bytes.len() <= DEFAULT_PREVIEW_MAX_BYTES;
+        let raw_text = if kind == FilePreviewKind::Csv && keeps_text {
             decode_utf8_preview(&read.bytes, read.truncated)
         } else {
             None
         };
         let path_str = read.safe_path.to_string_lossy().into_owned();
-        return match crate::views::preview::decode_spreadsheet_preview(
+        return match crate::views::preview::read_spreadsheet(
             &read.safe_path,
-            &read.bytes,
+            read.bytes,
             read.truncated,
         ) {
             Ok(mut spreadsheet) => {
@@ -310,7 +334,10 @@ pub fn load_file_preview_state(
         };
     }
 
-    if matches!(kind, FilePreviewKind::Pdf | FilePreviewKind::Docx) {
+    if matches!(
+        kind,
+        FilePreviewKind::Pdf | FilePreviewKind::Docx | FilePreviewKind::WordText
+    ) {
         let read = read_authorized_preview_bytes(workspace_roots, &safe_path, max_bytes)?;
         let mut preview = FilePreviewState {
             workspace_id: workspace_id.into(),
@@ -329,17 +356,21 @@ pub fn load_file_preview_state(
                 Err(err) => preview.error = Some(format!("Cannot preview this PDF. {err}")),
             }
         } else {
-            match word::decode_docx(read.bytes) {
-                Ok((markdown, pictures, truncated)) => {
-                    preview.content = Some(markdown);
-                    preview.image = Some(PreviewImage::Word(pictures));
-                    preview.truncated = truncated;
-                    preview.is_markdown = true;
+            let opened = if kind == FilePreviewKind::Docx {
+                WordPreview::open(&read.bytes)
+                    .map(|pages| preview.image = Some(PreviewImage::Word(pages)))
+            } else if let Some(Ok(pages)) = WordPreview::open_converted(&read.bytes) {
+                preview.image = Some(PreviewImage::Word(pages));
+                Ok(())
+            } else {
+                // Without its formatting, the text is still worth reading.
+                cowork_office::docs::to_text(&read.bytes, &preview.title).map(|text| {
+                    preview.content = Some(text);
                     preview.is_binary = false;
-                }
-                Err(err) => {
-                    preview.error = Some(format!("Cannot preview this Word document. {err}"))
-                }
+                })
+            };
+            if let Err(err) = opened {
+                preview.error = Some(format!("Cannot preview this Word document. {err}"));
             }
         }
         return Ok(preview);
@@ -413,6 +444,10 @@ pub fn load_file_preview_state(
             presentation: None,
         })
     } else {
+        // As text, a .pot file is a list of translations. Otherwise it is an old PowerPoint
+        // template, and the workspace draws its slides.
+        let is_template = get_extension_lower(&safe_path) == ".pot"
+            && cowork_office::slides::is_old(&capped.bytes);
         Ok(FilePreviewState {
             workspace_id: workspace_id.to_string(),
             path: safe_path.to_string_lossy().into_owned(),
@@ -424,7 +459,7 @@ pub fn load_file_preview_state(
             error: None,
             spreadsheet: None,
             image: None,
-            presentation: None,
+            presentation: is_template.then(|| Box::new(PresentationPreviewData::loading())),
         })
     }
 }
@@ -457,6 +492,16 @@ pub fn read_authorized_preview_bytes(
         file_size: capped.version.size,
         version: capped.version,
     })
+}
+
+/// Reads a picture the user picked in the system's file dialog.
+pub(crate) fn read_picked_picture(path: &Path) -> Result<Vec<u8>> {
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
+    let read = read_capped_file_preview(path, MAX_BYTES, None)?;
+    if read.truncated {
+        bail!("It is larger than 32 MB.");
+    }
+    Ok(read.bytes)
 }
 
 /// Atomically replaces an authorized workspace PDF using Darkline's durable temp-file writer,
@@ -636,6 +681,30 @@ mod tests {
     }
 
     #[test]
+    fn a_pot_file_is_a_template_or_a_list_of_translations() {
+        let tmp = tempdir().unwrap();
+        let roots = [tmp.path().to_path_buf()];
+        let path = tmp.path().join("plan.POT");
+        let read = || load_file_preview_state(&roots, "ws-1", &path, 1024).unwrap();
+        fs::write(&path, "msgid \"Save\"\nmsgstr \"\"\n").unwrap();
+        let text = read();
+        assert!(text.content.is_some() && text.presentation.is_none());
+
+        let deck = include_bytes!("../../../cowork-office/tests/fixtures/deck.ppt");
+        fs::write(&path, deck).unwrap();
+        let template = read();
+        assert!(template.presentation.as_ref().is_some_and(|p| p.loading));
+        // The workspace is asked for the slides.
+        let mut state = crate::state::AppState::default();
+        let root = tmp.path().to_string_lossy();
+        let workspace = crate::state::WorkspaceRecord::new("ws-1", "Demo", root, 1);
+        state.workspaces.push(workspace);
+        let open = crate::actions::ShellAction::OpenFilePreview(Box::new(template));
+        state.dispatch(crate::actions::Action::Shell(open));
+        assert_eq!(state.pending_presentation_rpcs.len(), 1);
+    }
+
+    #[test]
     fn loads_csv_spreadsheet_preview_and_preserves_raw_content() {
         let tmp = tempdir().unwrap();
         let csv_path = tmp.path().join("budget.csv");
@@ -653,13 +722,34 @@ mod tests {
             sp.file_version,
             Some(serde_json::to_value(expected).unwrap())
         );
-        assert_eq!(sp.format, "CSV");
-        assert_eq!(sp.sheets.len(), 1);
-        assert_eq!(sp.sheets[0].rows[1], vec!["Compute", "120.50"]);
+        let cost = sp.book.sheets[0].cell(1, 1).expect("a value in B2");
+        assert_eq!(sp.book.shown(cost).text, "120.50");
     }
 
     #[test]
-    fn older_workbooks_open_as_sheets_and_long_ones_are_not_cut_off_files() {
+    fn long_documents_open_past_the_limit_for_other_files() {
+        let tmp = tempdir().unwrap();
+        let root = vec![tmp.path().to_path_buf()];
+        let filler = "x".repeat(DEFAULT_PREVIEW_MAX_BYTES);
+        for (name, text) in [
+            ("a.rtf", format!(r"{{\rtf1 Hello{{\*\unknown {filler}}}}}")),
+            ("a.txt", filler.clone() + "x"),
+        ] {
+            let path = tmp.path().join(name);
+            fs::write(&path, text).unwrap();
+            let limit = preview_max_bytes(&path);
+            let preview = load_file_preview_state(&root, "ws-1", &path, limit).unwrap();
+            let is_pages = matches!(preview.image, Some(PreviewImage::Word(_)));
+            assert_eq!(
+                (is_pages, preview.truncated),
+                (name == "a.rtf", name == "a.txt")
+            );
+            assert_eq!(preview.error, None);
+        }
+    }
+
+    #[test]
+    fn older_workbooks_open_as_sheets() {
         let tmp = tempdir().unwrap();
         let root = vec![tmp.path().to_path_buf()];
         let book = include_bytes!("../../tests/fixtures/spreadsheets/workbook.xls");
@@ -670,8 +760,8 @@ mod tests {
             load_file_preview_state(&root, "ws-1", &path, DEFAULT_PREVIEW_MAX_BYTES).unwrap();
         assert!(preview.is_binary && preview.error.is_none());
         assert!(!preview.truncated);
-        let sheets = &preview.spreadsheet.as_ref().unwrap().sheets;
-        assert!(!sheets[0].is_truncated() && sheets[2].is_truncated());
+        let sheets = &preview.spreadsheet.as_ref().unwrap().book.sheets;
+        assert!(sheets.iter().all(|s| !s.truncated) && sheets[2].rows.len() > 500);
 
         for name in ["a.xlsb", "a.ods", "a.xla", "a.xlam", "a.xlsm"] {
             assert_eq!(

@@ -482,6 +482,8 @@ mod tests {
                 cwd: None,
                 reason: None,
                 risk_code: None,
+                title: None,
+                detail: None,
                 dangerous: false,
             });
         assert!(matches!(

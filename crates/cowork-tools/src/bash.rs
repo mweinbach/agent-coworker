@@ -116,6 +116,7 @@ impl BuiltinTool for BashTool {
             let approved = match &ctx.approval_handler {
                 Some(handler) => handler
                     .approve_command(ApprovalDecisionRequest {
+                        title: None,
                         command: command.clone(),
                         reason: reason_str.to_owned(),
                         category: None,
@@ -214,6 +215,7 @@ impl BuiltinTool for BashTool {
                     async move {
                         let approved = handler
                             .approve_command(ApprovalDecisionRequest {
+                                title: None,
                                 command: cmd,
                                 reason: "sandbox_denied".to_owned(),
                                 category: None,
@@ -259,6 +261,7 @@ impl BuiltinTool for BashTool {
             };
             let approved = handler
                 .approve_command(ApprovalDecisionRequest {
+                    title: None,
                     command: command.clone(),
                     reason: esc.reason.to_owned(),
                     category: Some(category_str.to_owned()),

@@ -1,5 +1,5 @@
 name: Setup Linux sandbox
-description: Install bubblewrap and allow unprivileged user namespaces so Rust sandbox, shell, and LibreOffice tests run under real OS enforcement on Linux runners.
+description: Install bubblewrap and allow unprivileged user namespaces so Rust sandbox and shell tests run under real OS enforcement on Linux runners.
 
 inputs:
   skip-apt-update:

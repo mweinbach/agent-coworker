@@ -334,6 +334,12 @@ jobs:
             file \
             ${fuse_pkg:+"$fuse_pkg"}
 
+      # The AppImage ships GStreamer and an LGPL build of FFmpeg, since Linux has no player that
+      # every desktop has. macOS and Windows play with their own.
+      - name: Setup Linux media
+        if: matrix.platform == 'linux'
+        uses: ./.github/actions/setup-linux-media
+
       - name: Setup dependencies
         uses: ./.github/actions/setup-bun
         with:
@@ -428,6 +434,9 @@ jobs:
               args+=("--require-windows-sign")
             fi
           fi
+          if [[ "${{ matrix.platform }}" == "linux" ]]; then
+            args+=("--bundle-media")
+          fi
           bun run desktop:rune:package -- "${args[@]}"
 
       - name: Verify macOS packaged artifacts
@@ -503,6 +512,16 @@ jobs:
           deb_contents="$(dpkg-deb -c "$deb_path")"
           echo "$deb_contents" | grep -q "usr/lib/cowork-desktop/binaries/cowork-server-"
           echo "$deb_contents" | grep -q "usr/lib/cowork-desktop/dist/config/defaults.json"
+
+          dpkg-deb -f "$deb_path" Depends | grep -q "gstreamer1.0-libav"
+
+          # The AppImage plays MP4, WebM, MP3, and WAV with only what is inside it.
+          unpacked="$(mktemp -d)"
+          appimage_file="$PWD/$appimage_path"
+          chmod +x "$appimage_file"
+          (cd "$unpacked" && "$appimage_file" --appimage-extract > /dev/null)
+          bun scripts/linux_media.ts verify "$unpacked/squashfs-root/usr/libexec/cowork-media"
+          rm -rf "$unpacked"
 
           test -f "$fragment_path"
           grep -q "\"targetKey\": \"linux-${KEY_ARCH}-appimage\"" "$fragment_path"

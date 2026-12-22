@@ -23,6 +23,7 @@ use crate::state::{
 };
 use crate::theme::{AccentPalette, ThemePreference};
 use crate::views::preview::pdf::PdfSaveDoc;
+use crate::views::shell::side_tabs::SideTab;
 use crate::ws::{WsConnectionState, WsRpcError};
 
 /// Ordered sidebar sections matching `apps/desktop/src/app/types.ts`.
@@ -107,6 +108,8 @@ pub enum ShellAction {
     SkipOnboarding,
     OpenFilePreview(Box<FilePreviewState>),
     CloseFilePreview,
+    SelectSideTab(SideTab),
+    CloseSideTab(SideTab),
     SetLandingWorkspace(Option<String>),
     SelectLandingQuickChat,
     RequestExternalUrl(String),
@@ -690,9 +693,6 @@ pub enum SettingsAction {
     UpdatePrivacyTelemetry(PrivacyTelemetrySettings),
     RefreshTelemetryStatus,
     DownloadUpdate,
-    CheckLibreOfficeRuntime {
-        workspace_id: String,
-    },
     RestartOnboarding,
 }
 
@@ -959,6 +959,7 @@ pub enum NativeCommand {
         workspace_id: String,
         workspace_root: String,
         path: String,
+        progress: crate::views::preview::opening::ReadProgress,
     },
     SavePdfPreview {
         request_id: String,

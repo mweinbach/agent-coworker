@@ -1130,6 +1130,16 @@ fn apply_store_event_tracked_impl(app_state: &mut AppState, event: StoreEvent) -
             }
             app_state.active_file_preview_request_id = None;
             match result {
+                // Editing can have gone on in the open file since this one was chosen.
+                Ok(preview)
+                    if app_state.active_file_preview.as_ref().is_some_and(|open| {
+                        (&open.workspace_id, &open.path) != (&preview.workspace_id, &preview.path)
+                    }) =>
+                {
+                    app_state.dispatch(Action::Shell(ShellAction::OpenFilePreview(Box::new(
+                        preview,
+                    ))));
+                }
                 Ok(preview) => {
                     let is_wide = preview.spreadsheet.is_some() || preview.presentation.is_some();
                     let tab_path = preview.path.clone();
@@ -1172,6 +1182,7 @@ fn apply_store_event_tracked_impl(app_state: &mut AppState, event: StoreEvent) -
                 }
             }
             app_state.sync_preview_ui();
+            app_state.request_missing_slides();
         }
         StoreEvent::PdfPreviewSaved {
             request_id,
@@ -1750,17 +1761,31 @@ fn apply_store_event_tracked_impl(app_state: &mut AppState, event: StoreEvent) -
                 }
             }
             app_state.sync_active_explorer_dir();
-            let mut renamed_preview = false;
+            for old in [&old_path, &norm_old] {
+                crate::views::shell::side_tabs::rename_file(
+                    app_state,
+                    &workspace_id,
+                    old,
+                    &new_path,
+                    &new_name,
+                );
+            }
+            let mut renamed_sheet = None;
             if let Some(ref mut preview) = app_state.active_file_preview
                 && preview.workspace_id == workspace_id
                 && (preview.path == old_path || preview.path == norm_old)
             {
                 preview.path = new_path.clone();
                 preview.title = new_name;
-                renamed_preview = true;
+                renamed_sheet = Some(preview.spreadsheet.is_some());
             }
-            if renamed_preview {
+            if let Some(is_sheet) = renamed_sheet {
+                app_state.rename_open_file(&new_path);
                 app_state.sync_preview_ui();
+                if is_sheet {
+                    // A new name also makes a new version, which the next save has to name.
+                    app_state.refresh_editor_preview(&workspace_id, &new_path);
+                }
             }
             let renamed_canvas_path = app_state.canvas_document.as_ref().and_then(|doc| {
                 if doc.workspace_id != workspace_id {

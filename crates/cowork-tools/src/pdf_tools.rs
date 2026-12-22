@@ -132,7 +132,8 @@ fn derived_images_dir(dest: &Path) -> PathBuf {
 }
 
 fn read_checked_bytes(ctx: &ToolExecutionContext, path: &Path, cap: u64) -> ToolResult<Vec<u8>> {
-    let file = open_read_checked(ctx, path)?;
+    // Opening a path such as `\\host\share` contacts the host, so it is checked before that.
+    let file = open_read_checked(ctx, &assert_read_path_allowed(path, ctx)?)?;
     let meta = file
         .metadata()
         .map_err(|e| ToolError::Execution(format!("Failed to stat {}: {e}", path.display())))?;

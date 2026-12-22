@@ -9,7 +9,7 @@ use rune_kit::{Kit, scrim, shell};
 use crate::actions::{Action, NativeAction, ShellAction};
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
-use crate::views::base::{MenuRow, ToolbarButton, menu_card};
+use crate::views::base::{MenuRow, ToolbarButton, menu_card, secondary_button};
 use crate::views::chat::icons as chat_icons;
 use crate::views::chat::state::{CitationSource, SourcesDrawerState, ToolSourceEntry};
 
@@ -145,10 +145,16 @@ pub fn open_file_tab(s: &mut AppState, path: String, title: String) {
             title: title.clone(),
         });
     }
-    s.shell_ui.active_side_tab = Some(SideTab::File { path, title });
     s.shell_ui.side_tab_add_open = false;
-    ensure_right_rail_open(s);
     ensure_root_files_loaded(s);
+    // A maximized file is shown beside the rail, which stays as it is.
+    let active = effective_side_tabs(s).1;
+    if s.shell_ui.preview_maximized && !matches!(active, Some(SideTab::File { .. })) {
+        s.shell_ui.active_side_tab = active;
+        return;
+    }
+    s.shell_ui.active_side_tab = Some(SideTab::File { path, title });
+    ensure_right_rail_open(s);
 }
 
 /// Opens or focuses the `Sources & Plugins` tab for the given assistant message.
@@ -219,9 +225,91 @@ pub(crate) fn open_file_preview<'a>(
         .get(&(ws_id.to_string(), path.to_string()))
 }
 
+/// Whether a tab stands for the file that is open in the preview pane.
+pub(crate) fn is_open_file(s: &AppState, tab: &SideTab) -> bool {
+    let SideTab::File { path, .. } = tab else {
+        return false;
+    };
+    let workspace = active_preview_workspace_id(s);
+    s.active_file_preview
+        .as_ref()
+        .is_some_and(|p| p.path == *path && workspace == Some(p.workspace_id.as_str()))
+}
+
+/// Whether choosing a tab puts its file in the place of the one that is open.
+pub(crate) fn replaces_open_file(s: &AppState, tab: &SideTab) -> bool {
+    matches!(tab, SideTab::File { path, .. } if open_file_preview(s, path).is_some())
+        && !is_open_file(s, tab)
+}
+
+/// Brings the open file into view. False when it belongs to a workspace that is not shown.
+pub(crate) fn show_open_file(s: &mut AppState) -> bool {
+    let Some(open) = s.active_file_preview.as_ref() else {
+        return true;
+    };
+    let is_own = |tab: &&SideTab| matches!(tab, SideTab::File { path, .. } if *path == open.path);
+    // A file without a tab fills the main pane, which every workspace shows.
+    let Some(tab) = s.shell_ui.side_tabs.iter().find(is_own).cloned() else {
+        return true;
+    };
+    if active_preview_workspace_id(s) != Some(open.workspace_id.as_str()) {
+        return false;
+    }
+    if !s.shell_ui.preview_maximized {
+        s.shell_ui.active_side_tab = Some(tab);
+        ensure_right_rail_open(s);
+    }
+    true
+}
+
+/// Gives a renamed file its new path in the tabs.
+pub(crate) fn rename_file(s: &mut AppState, workspace: &str, old: &str, new: &str, title: &str) {
+    let key = |path: &str| (workspace.to_owned(), path.to_owned());
+    let Some(mut preview) = s.shell_ui.open_file_previews.remove(&key(old)) else {
+        return;
+    };
+    preview.path = new.to_owned();
+    preview.title = title.to_owned();
+    s.shell_ui.open_file_previews.insert(key(new), preview);
+    let renamed = SideTab::File {
+        path: new.to_owned(),
+        title: title.to_owned(),
+    };
+    let is_old = |tab: &SideTab| matches!(tab, SideTab::File { path, .. } if path == old);
+    let is_elsewhere = s.shell_ui.open_file_previews.keys().any(|k| k.1 == old);
+    if s.shell_ui.active_side_tab.as_ref().is_some_and(is_old) {
+        s.shell_ui.active_side_tab = Some(renamed.clone());
+    }
+    let tabs = &mut s.shell_ui.side_tabs;
+    match tabs.iter().position(is_old) {
+        Some(at) if is_elsewhere => tabs.insert(at + 1, renamed),
+        Some(at) => tabs[at] = renamed,
+        None => {}
+    }
+}
+
+pub(crate) fn apply_select(s: &mut AppState, tab: SideTab) {
+    s.shell_ui.side_tab_add_open = false;
+    if replaces_open_file(s, &tab)
+        && let SideTab::File { path, .. } = &tab
+        && let Some(cached) = open_file_preview(s, path).cloned()
+    {
+        s.active_file_preview = Some(cached);
+        s.sync_preview_ui();
+    }
+    if tab == SideTab::Files {
+        ensure_root_files_loaded(s);
+    }
+    s.shell_ui.active_side_tab = Some(tab);
+}
+
 /// Closes a single tab in the right side rail, clearing its backing state and collapsing the rail
 /// if no tabs remain.
 pub fn close_side_tab(s: &mut AppState, target: &SideTab) {
+    s.dispatch(Action::Shell(ShellAction::CloseSideTab(target.clone())));
+}
+
+pub(crate) fn apply_close(s: &mut AppState, target: &SideTab) {
     let active_ws = active_preview_workspace_id(s).map(str::to_string);
     let (mut tabs, current_active) = effective_side_tabs(s);
     let Some(pos) = tabs.iter().position(|tab| tab == target) else {
@@ -270,24 +358,11 @@ pub fn close_side_tab(s: &mut AppState, target: &SideTab) {
     s.shell_ui.side_tabs = persisted_tabs;
     s.shell_ui.side_tab_add_open = false;
     if current_active.as_ref() == Some(target) {
-        let next = if tabs.is_empty() {
-            None
-        } else {
-            let next_idx = pos.min(tabs.len() - 1);
-            Some(tabs[next_idx].clone())
-        };
-        if let Some(SideTab::File { path, .. }) = &next
-            && let Some(ws_id) = active_ws.as_deref()
-            && let Some(cached) = s
-                .shell_ui
-                .open_file_previews
-                .get(&(ws_id.to_string(), path.clone()))
-                .cloned()
-        {
-            s.active_file_preview = Some(cached);
-            s.sync_preview_ui();
+        s.shell_ui.active_side_tab = None;
+        if let Some(next) = tabs.get(pos.min(tabs.len().saturating_sub(1))).cloned() {
+            // This can put another file in the place of an open one that has changes.
+            s.dispatch(Action::Shell(ShellAction::SelectSideTab(next)));
         }
-        s.shell_ui.active_side_tab = next;
     }
 
     if tabs.is_empty() {
@@ -414,17 +489,9 @@ pub fn build_side_tabs_panel(
                     .role("tab")
                     .label(tab.label().to_string())
                     .on_press(move |s: &mut AppState| {
-                        s.shell_ui.side_tab_add_open = false;
-                        if let SideTab::File { path, .. } = &tab_for_select
-                            && let Some(cached) = open_file_preview(s, path).cloned()
-                        {
-                            s.active_file_preview = Some(cached);
-                            s.sync_preview_ui();
-                        }
-                        s.shell_ui.active_side_tab = Some(tab_for_select.clone());
-                        if tab_for_select == SideTab::Files {
-                            ensure_root_files_loaded(s);
-                        }
+                        s.dispatch(Action::Shell(ShellAction::SelectSideTab(
+                            tab_for_select.clone(),
+                        )));
                     }),
                 t.hover,
                 t.pressed,
@@ -577,6 +644,9 @@ pub fn build_side_tabs_panel(
         SideTab::Context => context_sidebar::build_context_sidebar_body(s, k, t, layer),
         SideTab::Sources => crate::views::chat::sources_drawer::build_sources_drawer_body(s, k, t)
             .unwrap_or_else(|| context_sidebar::build_files_tab_body(s, k, t, layer)),
+        tab @ SideTab::File { .. } if s.shell_ui.preview_maximized && is_open_file(s, tab) => {
+            maximized_hint(k, t)
+        }
         SideTab::File { path, .. } => {
             let active_ws = active_preview_workspace_id(s);
             let preview = s
@@ -606,6 +676,29 @@ pub fn build_side_tabs_panel(
                 .grow(1.0)
                 .min_h(0.0)
                 .child(body.transition(rune::Transition::none())),
+        )
+}
+
+/// Takes the place of a file that is shown in the main area. The same file twice would share its
+/// element keys and its layout.
+fn maximized_hint(k: &Kit, t: &ThemeTokens) -> El {
+    col()
+        .key("side-tab-maximized")
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(layout::SPACE_SM)
+        .px(layout::SPACE_LG)
+        .child(
+            text("This file is open in the main area.")
+                .font(t.body)
+                .color(t.text_muted),
+        )
+        .child(
+            secondary_button("Show it here")
+                .on_press(|s: &mut AppState| s.shell_ui.preview_maximized = false)
+                .build(k)
+                .key("side-tab-restore"),
         )
 }
 
@@ -657,6 +750,17 @@ mod tests {
             icons::file_type_icon("README.md").0.name,
             "cowork-file-markdown"
         );
+        // Files with macros and templates look like any other of their kind.
+        for (name, icon) in [
+            ("memo.docm", "cowork-file-doc"),
+            ("memo.dotx", "cowork-file-doc"),
+            ("book.xlsm", "cowork-file-spreadsheet"),
+            ("book.xltx", "cowork-file-spreadsheet"),
+            ("deck.pptm", "cowork-file-presentation"),
+            ("deck.pot", "cowork-file-presentation"),
+        ] {
+            assert_eq!(icons::file_type_icon(name).0.name, icon, "{name}");
+        }
         assert_eq!(icons::file_type_icon("main.rs").0.name, "cowork-file-code");
         assert_eq!(
             icons::file_type_icon("config.json").0.name,
@@ -859,6 +963,58 @@ mod tests {
             .filter(|t| matches!(t, SideTab::File { path, .. } if path == "/tmp/report.pdf"))
             .count();
         assert_eq!(matching, 1);
+    }
+
+    #[test]
+    fn a_maximized_file_is_shown_once() {
+        let mut s = AppState {
+            scene_mode: true,
+            active_workspace_id: Some("ws-1".into()),
+            ..Default::default()
+        };
+        s.onboarding.completed = true;
+        s.shell_ui.viewport_width = 1280.0;
+        let file = |name: &str| FilePreviewState {
+            workspace_id: "ws-1".into(),
+            path: format!("/tmp/{name}"),
+            title: name.into(),
+            content: Some("One line".into()),
+            ..Default::default()
+        };
+        let open = |s: &mut AppState, name: &str| {
+            s.dispatch(Action::Shell(ShellAction::OpenFilePreview(Box::new(file(
+                name,
+            )))));
+        };
+        let view = |s: &AppState, cx: &mut rune::Cx<AppState>| {
+            let (kit, tokens) = crate::theme::build_kit(false, false, false);
+            crate::views::shell::view(s, cx, &kit, &tokens)
+        };
+        open_files_tab(&mut s);
+        s.shell_ui.preview_maximized = true;
+        open(&mut s, "a.txt");
+        // The list of files stays in reach.
+        assert_eq!(effective_side_tabs(&s).1, Some(SideTab::Files));
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 820.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        let is_in_rail = |rt: &rune::Runtime<AppState>| {
+            let rail = rt.presented("side-tabs-panel").unwrap().0;
+            rt.presented("file-preview-header").unwrap().0[0] >= rail[0]
+        };
+        assert!(!is_in_rail(&rt));
+        assert!(rt.find("side-tab-restore").is_none());
+
+        let tab = effective_side_tabs(&rt.state).0.pop().unwrap();
+        rt.update(move |s, _| s.dispatch(Action::Shell(ShellAction::SelectSideTab(tab.clone()))));
+        rt.frame(0.0);
+        assert!(!is_in_rail(&rt));
+        let (x, y) = rt.find("side-tab-restore").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(!rt.state.shell_ui.preview_maximized);
+        assert!(is_in_rail(&rt));
+        assert!(rt.find("side-tab-restore").is_none());
     }
 
     #[test]

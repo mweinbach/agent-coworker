@@ -53,7 +53,8 @@ pub fn tokenize_search_text(input: &str) -> Vec<String> {
 /// using TS `toolCatalog.ts` camelCase-aware token scoring:
 /// - Exact full-name match ranks first
 /// - `+20` exact name token, `+10` substring name token, `+4` exact description token, `+1` substring description token
-/// - Ties break alphabetically by `name`.
+/// - Ties go to the tool whose description names the searched words first, which is what it is
+///   about rather than something it mentions, and then alphabetically by `name`.
 pub fn score_and_paginate_tools(
     items: &[SearchableToolEntry],
     raw_query: &str,
@@ -104,7 +105,7 @@ pub fn score_and_paginate_tools_with_options(
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "*");
 
-    let mut matches: Vec<(bool, usize, &SearchableToolEntry)> = Vec::new();
+    let mut matches: Vec<(bool, usize, usize, &SearchableToolEntry)> = Vec::new();
     for item in items {
         if let Some(ns) = ns_filter
             && !tool_matches_namespace(&item.name, ns)
@@ -112,7 +113,7 @@ pub fn score_and_paginate_tools_with_options(
             continue;
         }
         if is_wildcard {
-            matches.push((false, 1, item));
+            matches.push((false, 1, 0, item));
             continue;
         }
         let name_lc = item.name.to_lowercase();
@@ -121,27 +122,40 @@ pub fn score_and_paginate_tools_with_options(
         let desc_tokens = tokenize_search_text(&item.description);
 
         let mut score = if exact { 1_000usize } else { 0usize };
+        let mut position = 0usize;
+        let mut whole_words = 0;
         for qt in &query_tokens {
+            whole_words += usize::from(name_tokens.contains(qt) || desc_tokens.contains(qt));
             if name_tokens.iter().any(|nt| nt == qt) {
                 score += 20;
-            } else if name_lc.contains(qt) || name_tokens.iter().any(|nt| nt.contains(qt)) {
+            } else if name_lc.contains(qt)
+                || name_tokens.iter().any(|nt| nt.contains(qt))
+                // A name such as doc_read shortens the word.
+                || name_tokens.iter().any(|nt| nt.len() >= 3 && qt.starts_with(nt.as_str()))
+            {
                 score += 10;
             }
-            if desc_tokens.iter().any(|dt| dt == qt) {
+            if let Some(at) = desc_tokens.iter().position(|dt| dt == qt) {
                 score += 4;
+                position += at;
             } else if desc_tokens.iter().any(|dt| dt.contains(qt)) {
                 score += 1;
             }
         }
+        // A tool about all of the request comes before one that shares a single word with it.
+        if query_tokens.len() > 1 && whole_words == query_tokens.len() {
+            score += 8 * whole_words;
+        }
         if score > 0 {
-            matches.push((exact, score, item));
+            matches.push((exact, score, position, item));
         }
     }
 
     matches.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.name.cmp(&b.2.name))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.name.cmp(&b.3.name))
     });
 
     let total = matches.len();
@@ -149,7 +163,7 @@ pub fn score_and_paginate_tools_with_options(
         .into_iter()
         .skip(offset)
         .take(limit)
-        .map(|(_, _, item)| item)
+        .map(|(_, _, _, item)| item)
         .collect();
 
     let discovered: Vec<String> = page.iter().map(|i| i.name.clone()).collect();

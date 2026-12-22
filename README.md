@@ -54,7 +54,7 @@ In **Settings → Desktop → Optional features**, turn on the tools you want. E
 - **Canvas** opens supported text, Markdown, and source files directly in the editor beside chat. You can also choose **Edit** from a file preview when this setting is off. Save your changes or resolve a conflicting edit before switching documents.
 - **Remote access** makes the pairing page available. To connect a phone, open **Settings → Remote access**, choose **Enable remote access**, and scan the QR code in Cowork Mobile. Grant **Conversations** to read chats and **Turns** to send messages. You can change or revoke access for each phone. See the [pairing guide](./docs/mobile-remote-access.md).
 
-In the file explorer, open a Word document (.docx) or PowerPoint deck (.pptx) and choose **Edit**. You can also edit cells in .xlsx and .csv files, or preview images and PDFs. The [preview guide](./docs/harness/office-conversion.md) explains which formats preserve the original layout and when the managed Office runtime is needed.
+In the file explorer, open a Word document (.docx) or PowerPoint deck (.pptx) and choose **Edit**. You can also edit cells in .xlsx and .csv files, or preview images and PDFs. The [preview guide](./docs/harness/office-files.md) explains what you can edit in each format and how closely the preview matches the original.
 
 See the [native desktop guide](./crates/cowork-desktop/README.md) for environment overrides, headless test scenes, and packaging.
 
@@ -195,7 +195,7 @@ bun run dev:rpc
 bun run dev:rpc -- --dir /path/to/project
 ```
 
-Then point a client at the printed `COWORK_RPC_URL` (default `http://127.0.0.1:7337/rpc`).
+Then point a client at the printed RPC address (default `http://127.0.0.1:7337/rpc`) and send the printed token as the `X-Cowork-Browser-Token` header.
 
 ## Everyday Features
 
@@ -277,7 +277,7 @@ bun run build:server-binary
 ./dist/cowork-server --host 0.0.0.0 --port 7337
 ```
 
-When listening on non-loopback hosts, the server requires an access token for `/ws` and `/cowork/*`. Use `--json` to read `browserAccessToken`, or set `COWORK_BROWSER_ACCESS_TOKEN`.
+The server creates an access token each time it starts and requires it from every client. Use `--json` to read `browserAccessToken`, or set `COWORK_BROWSER_ACCESS_TOKEN`. The desktop app and the CLI do this by themselves.
 
 ## Development
 

@@ -83,11 +83,11 @@ With `--json`, wait for `server_listening` to discover the bound listener. This 
   "host": "127.0.0.1",
   "port": 54321,
   "cwd": "/path/to/workspace",
-  "browserAccessToken": null
+  "browserAccessToken": "8c1f0c52-…"
 }
 ```
 
-Parse this to discover the WebSocket URL. When binding to a non-loopback host such as `0.0.0.0` (or when serving browser Origins), `browserAccessToken` must be sent to `/ws` as the `coworkBrowserToken` query parameter and to `/cowork/*` HTTP routes as the `X-Cowork-Browser-Token` header. See `crates/cowork-desktop/src/native/server_manager.rs` for a production-grade implementation including startup timeout, `server_startup_progress` forwarding, stderr capture, and cooperative stdin-EOF shutdown.
+Parse this to discover the WebSocket URL. Every client must send `browserAccessToken`, on loopback too: to `/ws` as the `coworkBrowserToken` query parameter and to `/cowork/*` HTTP routes as the `X-Cowork-Browser-Token` header. See `crates/cowork-desktop/src/native/server_manager.rs` for a production-grade implementation including startup timeout, `server_startup_progress` forwarding, stderr capture, and cooperative stdin-EOF shutdown.
 
 **Server CLI flags:**
 
@@ -102,7 +102,7 @@ Parse this to discover the WebSocket URL. When binding to a non-loopback host su
 
 ### Mode 2: Embedded Rust Library (In-Process)
 
-If your host application is written in Rust, depend on `crates/cowork-server` and call `cowork_server::start_server` directly on an ephemeral loopback port. This is how the standalone Rust CLI binary (`crates/cowork-cli/src/main.rs`) embeds the server in-process when `--url` is not provided, before connecting over WebSocket (`cowork.jsonrpc.v1`).
+If your host application is written in Rust, depend on `crates/cowork-server` and call `cowork_server::start_server` directly on an ephemeral loopback port. Call `ensure_access_token` on its `env` first and connect with `ServerHandle::browser_access_token()`; without a token, the server answers every program on the computer. This is how the standalone Rust CLI binary (`crates/cowork-cli/src/main.rs`) embeds the server in-process when `--url` is not provided, before connecting over WebSocket (`cowork.jsonrpc.v1`).
 
 ## Connecting a Client
 
@@ -114,7 +114,7 @@ If your host application is written in Rust, depend on `crates/cowork-server` an
 
 If you are not using TypeScript, connect with any WebSocket client. The protocol is plain JSON over WebSocket text frames.
 
-**1. Connect** to `ws://<host>:<port>/ws`, optionally offering the `cowork.jsonrpc.v1` WebSocket subprotocol. For non-loopback listeners, append `?coworkBrowserToken=<browserAccessToken>` using the startup token.
+**1. Connect** to `ws://<host>:<port>/ws`, optionally offering the `cowork.jsonrpc.v1` WebSocket subprotocol. Append `?coworkBrowserToken=<browserAccessToken>` using the startup token.
 
 **2. Send `initialize`:**
 
@@ -217,8 +217,6 @@ List persisted threads via:
 | `AGENT_MODEL` | Override model ID |
 | `AGENT_WORKING_DIR` | Override working directory |
 | `COWORK_BUILTIN_DIR` | Path to bundled resources (prompts, config, docs) |
-| `COWORK_BOOTSTRAP_DEFAULT_SKILLS` | Download the default marketplace plugin set on startup (desktop defaults to `1`) |
-| `COWORK_SKIP_DEFAULT_SKILLS_BOOTSTRAP` | Skip first-run skill installation |
 | `COWORK_RUNTIME_ALLOW_NETWORK` | Allow the server to download the platform runtime release (desktop defaults to `1`) |
 | `COWORK_RUNTIME_FULL_VERIFY` | Re-hash the entire signed runtime tree on every verification instead of reusing a fingerprint |
 
@@ -318,7 +316,7 @@ The desktop app updates itself with Anomaly's `rune-update`. It reads `https://g
 2. Each packaging job (`scripts/desktop_rune_package.ts`) writes its update payloads and an `updater-fragment-<platformKey>.json` listing each target's key, file name, size, and SHA-256. Nothing is signed at package time.
    - macOS (`darwin-aarch64`, `darwin-x86_64`): `Cowork_<version>_<aarch64|x64>.app.tar.zst`, the codesigned `Cowork.app` packed with `cowork-release pack --root-prefix Cowork.app`.
    - Windows (`windows-x86_64`, `windows-aarch64`): `Cowork_<version>_<x64|arm64>.tar.zst`, the NSIS install-directory layout (`cowork-desktop.exe`, `dist/`, `binaries/`, `tray/`) at the archive root. The `-setup.exe` installer still ships for first installs.
-   - Linux (`linux-<arch>-appimage`, `linux-<arch>-deb`): the `Cowork_<version>_<x86_64|aarch64>.AppImage` itself, and the `Cowork_<version>_<amd64|arm64>.deb` as a download link.
+   - Linux (`linux-<arch>-appimage`, `linux-<arch>-deb`): the `Cowork_<version>_<x86_64|aarch64>.AppImage` itself, and the `Cowork_<version>_<amd64|arm64>.deb` as a download link. The `.deb` depends on the GStreamer packages that play video and sound. The AppImage brings its own: with `--bundle-media`, which the release workflow passes, `scripts/linux_media.ts` puts GStreamer and an LGPL build of FFmpeg into it, outside of `usr/lib`, with their licenses in `usr/libexec/cowork-media`. This needs Ubuntu 24.04 and the packages of `.github/actions/setup-linux-media`. A library without a known license stops it. An AppImage built without the option uses the GStreamer of the system, and says what to install when something is missing. CI builds the same files for each pull request, and plays samples with them on a computer without GStreamer.
 3. Release assembly (the `assemble` subcommand of `scripts/assemble_rune_release.ts`) copies the assets, checks every fragment against them, and runs `cowork-release manifest` to write `latest.json` signed with `COWORK_UPDATER_SIGNING_KEY` (sequence = publish time in Unix seconds). `--require-signed` then runs `cowork-release verify` against `COWORK_UPDATER_PUBKEY`; `--require-complete` requires all six platforms and all eight target keys.
 
 ## Checklist: Building a New Client

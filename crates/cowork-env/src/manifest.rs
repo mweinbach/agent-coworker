@@ -270,7 +270,10 @@ impl TrustedKeyRing {
     }
 }
 
-/// Modular v2 `.tar.zst` runtime pack identifiers (`core`, `python-wheels`, `libreoffice`).
+/// Modular v2 `.tar.zst` runtime pack identifiers.
+///
+/// `libreoffice` appears in signed manifests and in installed runtimes, so it is parsed and
+/// verified like the others, but Cowork does not build, install, or use it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RuntimePackId {
     #[serde(rename = "core")]
@@ -508,13 +511,6 @@ pub struct RuntimeManifestVersions {
     pub python: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pnpm: Option<String>,
-    #[serde(
-        default,
-        rename = "libreOffice",
-        alias = "libreoffice",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub libreoffice: Option<String>,
 }
 
 /// Payload size metadata in v1 `runtime.json`.
@@ -727,11 +723,6 @@ pub struct RuntimePaths {
     pub git: Option<PathBuf>,
     pub node_modules: PathBuf,
     pub node_resolver: PathBuf,
-    pub poppler_bin: Option<PathBuf>,
-    pub pdftoppm: Option<PathBuf>,
-    pub libreoffice: Option<PathBuf>,
-    pub soffice: Option<PathBuf>,
-    pub libreoffice_binary: Option<PathBuf>,
     pub uv: Option<PathBuf>,
     pub wheelhouse: Option<PathBuf>,
 }
@@ -780,11 +771,11 @@ impl RuntimeManifestPaths {
 }
 
 impl RuntimePaths {
-    /// Resolves manifest-relative paths under `root_dir`, rejecting any entry that is not a safe
-    /// relative path or that resolves (lexically or through symlinks) outside `root_dir`.
+    /// Resolves manifest-relative paths under `root_dir`, rejecting any entry (including the ones
+    /// Cowork does not use) that is not a safe relative path or that resolves (lexically or
+    /// through symlinks) outside `root_dir`.
     /// `Path::join` would otherwise discard `root_dir` for an absolute entry.
     pub fn from_manifest_paths(root_dir: &Path, rel: &RuntimeManifestPaths) -> Result<Self> {
-        rel.validate()?;
         let root_canonical = cowork_config::canonicalize_sync(root_dir);
         let resolve = |key: &str, p: &str| -> Result<PathBuf> {
             let clean =
@@ -801,6 +792,9 @@ impl RuntimePaths {
             }
             Ok(joined)
         };
+        for (key, value) in rel.entries() {
+            resolve(key, value)?;
+        }
         let resolve_opt = |key: &str, p: &Option<String>| -> Result<Option<PathBuf>> {
             p.as_deref().map(|v| resolve(key, v)).transpose()
         };
@@ -830,11 +824,6 @@ impl RuntimePaths {
             git: resolve_opt("git", &rel.git)?,
             node_modules: resolve("nodeModules", &rel.node_modules)?,
             node_resolver: resolve("nodeResolver", &rel.node_resolver)?,
-            poppler_bin: resolve_opt("popplerBin", &rel.poppler_bin)?,
-            pdftoppm: resolve_opt("pdftoppm", &rel.pdftoppm)?,
-            libreoffice: resolve_opt("libreOffice", &rel.libreoffice)?,
-            soffice: resolve_opt("soffice", &rel.soffice)?,
-            libreoffice_binary: resolve_opt("libreOfficeBinary", &rel.libreoffice_binary)?,
             uv: uv_from_manifest,
             wheelhouse: wheelhouse_from_manifest,
         })

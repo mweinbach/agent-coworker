@@ -934,14 +934,20 @@ fn copy_dir_tree_preserving_symlinks(
 }
 
 /// Installs, verifies (`ed25519-dalek` + parallel `rayon` `blake3`/`sha256`), composes, and
-/// read-only seals a set of modular v2 `.tar.zst` runtime packs (`core`, `python-wheels`, `libreoffice`).
+/// read-only seals a set of modular v2 `.tar.zst` runtime packs (`core`, `python-wheels`). A
+/// `libreoffice` pack in the set is skipped: it is neither extracted nor listed as installed.
 pub fn install_v2_pack_set(
     packs: &[(RuntimePackId, &Path)],
     opts: &RuntimeInstallOptions,
 ) -> Result<PreparedRuntime> {
+    let packs: Vec<(RuntimePackId, &Path)> = packs
+        .iter()
+        .copied()
+        .filter(|(id, _)| *id != RuntimePackId::LibreOffice)
+        .collect();
     if packs.is_empty() {
         return Err(EnvError::Manifest(
-            "install_v2_pack_set requires at least one pack".to_owned(),
+            "install_v2_pack_set requires at least one installable pack".to_owned(),
         ));
     }
     let version_hint = opts
@@ -980,7 +986,7 @@ pub fn install_v2_pack_set(
                 let mut trusted_symlinks: Vec<String> = Vec::new();
                 let mut installed_pack_names: Vec<String> = Vec::new();
 
-                for (expected_pack_id, archive_path) in packs {
+                for (expected_pack_id, archive_path) in &packs {
                     let pack_extract_dir =
                         workspace_staging.join(format!("pack-{}", expected_pack_id.as_str()));
                     extract_v2_tar_zst_archive(archive_path, &pack_extract_dir)?;
@@ -1371,15 +1377,11 @@ fn run_promotion_executable_probe(homedir: &Path, runtime: &PreparedRuntime) -> 
 
 /// TS `commandVersion` timeout.
 const EXECUTABLE_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
-/// TS `verifySofficeConversion` timeout.
-const SOFFICE_CONVERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(180);
 /// TS `execFileCompat` `maxBuffer`.
 const MAX_PROBE_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 const PYTHON_LIBRARY_IMPORT_CHECK: &str =
     "import docx,lxml,PIL,pandas,numpy,pypdf,pdfplumber,reportlab,pdf2image; print('ok')";
 const ARTIFACT_TOOL_IMPORT_PROBE: &str = "const m = await import('@oai/artifact-tool'); console.log(Object.keys(m).length > 0 ? 'ok' : 'empty');\n";
-const SOFFICE_SMOKE_HTML: &str =
-    "<!doctype html><title>Cowork Runtime</title><p>Managed headless LibreOffice smoke test.</p>\n";
 
 struct ProbeScratchDir(PathBuf);
 
@@ -1533,8 +1535,7 @@ fn run_executable_check(
 
 /// The installer's default executable probe, matching TS `verifyRuntime({ execute: true })`
 /// commands and timeouts: `node --version`, `python --version`, the Python document-library
-/// imports, a Node `@oai/artifact-tool` import, `git --version` when bundled, and the managed
-/// `soffice --version` plus a headless HTML -> PDF conversion when LibreOffice is bundled.
+/// imports, a Node `@oai/artifact-tool` import, and `git --version` when bundled.
 pub fn run_runtime_executable_checks(runtime: &PreparedRuntime) -> Result<()> {
     let base_env: HashMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
@@ -1577,33 +1578,6 @@ pub fn run_runtime_executable_checks(runtime: &PreparedRuntime) -> Result<()> {
     )?;
     if let Some(git) = &runtime.paths.git {
         check(git, &[os("--version")], cwd, EXECUTABLE_CHECK_TIMEOUT)?;
-    }
-    if let Some(soffice) = &runtime.paths.soffice {
-        check(soffice, &[os("--version")], cwd, EXECUTABLE_CHECK_TIMEOUT)?;
-        let soffice_dir = cwd.join("soffice");
-        std::fs::create_dir(&soffice_dir).map_err(io_at(&soffice_dir))?;
-        let input = soffice_dir.join("cowork-soffice-smoke.html");
-        std::fs::write(&input, SOFFICE_SMOKE_HTML).map_err(io_at(&input))?;
-        check(
-            soffice,
-            &[
-                os("--convert-to"),
-                os("pdf"),
-                os("--outdir"),
-                soffice_dir.as_os_str(),
-                input.as_os_str(),
-            ],
-            &soffice_dir,
-            SOFFICE_CONVERSION_CHECK_TIMEOUT,
-        )?;
-        let output = soffice_dir.join("cowork-soffice-smoke.pdf");
-        let produced = std::fs::symlink_metadata(&output)
-            .is_ok_and(|m| m.file_type().is_file() && m.len() > 0);
-        if !produced {
-            return Err(EnvError::Integrity(
-                "Installed runtime failed executable verification: managed headless soffice did not produce a non-empty PDF.".to_owned(),
-            ));
-        }
     }
     Ok(())
 }
@@ -2655,14 +2629,6 @@ fn sign_bytes_envelope(
 #[cfg(any(test, feature = "test-support"))]
 fn detect_staging_manifest_paths(staging: &Path) -> RuntimeManifestPaths {
     let pick = |rel: &str| staging.join(rel).exists().then(|| rel.to_owned());
-    let poppler_bin = staging
-        .join("dependencies/poppler/bin")
-        .is_dir()
-        .then(|| "dependencies/poppler/bin".to_owned());
-    let libreoffice = staging
-        .join("dependencies/libreoffice")
-        .is_dir()
-        .then(|| "dependencies/libreoffice".to_owned());
     let wheelhouse = staging.join("wheels").is_dir().then(|| "wheels".to_owned());
 
     RuntimeManifestPaths {
@@ -2674,14 +2640,14 @@ fn detect_staging_manifest_paths(staging: &Path) -> RuntimeManifestPaths {
         node_resolver: "cowork/node-resolver/register.mjs".to_owned(),
         artifact_tool_package: pick("node_modules/@oai/artifact-tool"),
         pnpm: pick("dependencies/bin/pnpm"),
-        poppler_bin,
-        pdftoppm: pick("dependencies/poppler/bin/pdftoppm"),
-        pdfinfo: pick("dependencies/poppler/bin/pdfinfo"),
+        poppler_bin: None,
+        pdftoppm: None,
+        pdfinfo: None,
         heif_convert: pick("dependencies/bin/heif-convert"),
         jxr_dec_app: pick("dependencies/bin/JxrDecApp"),
-        libreoffice,
-        soffice: pick("dependencies/bin/soffice"),
-        libreoffice_binary: pick("dependencies/libreoffice/program/soffice"),
+        libreoffice: None,
+        soffice: None,
+        libreoffice_binary: None,
         uv: pick("dependencies/bin/uv"),
         wheelhouse,
     }
@@ -2868,15 +2834,11 @@ fn belongs_to_pack(rel_path: &str, pack_id: RuntimePackId) -> bool {
         RuntimePackId::PythonWheels => {
             rel_path.starts_with("dependencies/python/") || rel_path.starts_with("wheels/")
         }
-        RuntimePackId::LibreOffice => {
-            rel_path.starts_with("dependencies/libreoffice/")
-                || rel_path.starts_with("dependencies/poppler/")
-                || rel_path == "dependencies/bin/soffice"
-        }
+        RuntimePackId::LibreOffice => false,
     }
 }
 
-/// Builds a signed modular v2 `.tar.zst` runtime pack (`core`, `python-wheels`, or `libreoffice`).
+/// Builds a signed modular v2 `.tar.zst` runtime pack (`core` or `python-wheels`).
 #[cfg(any(test, feature = "test-support"))]
 pub fn build_signed_v2_pack_tar_zst_fixture(
     staging_dir: &Path,
@@ -2887,6 +2849,11 @@ pub fn build_signed_v2_pack_tar_zst_fixture(
     signing_key_seed: &[u8; 32],
     output_tar_zst_path: &Path,
 ) -> Result<()> {
+    if pack_id == RuntimePackId::LibreOffice {
+        return Err(EnvError::Manifest(format!(
+            "The {pack_id} pack is not built"
+        )));
+    }
     let tmp_pack = staging_dir.parent().unwrap_or(staging_dir).join(format!(
         ".v2-pack-build-{}-{}",
         pack_id.as_str(),
@@ -2957,38 +2924,7 @@ pub fn build_signed_v2_pack_tar_zst_fixture(
                 provided_paths.insert("wheelhouse".to_owned(), "wheels".to_owned());
             }
         }
-        RuntimePackId::LibreOffice => {
-            if tmp_pack.join("dependencies/libreoffice").is_dir() {
-                provided_paths.insert(
-                    "libreOffice".to_owned(),
-                    "dependencies/libreoffice".to_owned(),
-                );
-            }
-            if tmp_pack.join("dependencies/bin/soffice").is_file() {
-                provided_paths.insert("soffice".to_owned(), "dependencies/bin/soffice".to_owned());
-            }
-            if tmp_pack
-                .join("dependencies/libreoffice/program/soffice")
-                .is_file()
-            {
-                provided_paths.insert(
-                    "libreOfficeBinary".to_owned(),
-                    "dependencies/libreoffice/program/soffice".to_owned(),
-                );
-            }
-            if tmp_pack.join("dependencies/poppler/bin").is_dir() {
-                provided_paths.insert(
-                    "popplerBin".to_owned(),
-                    "dependencies/poppler/bin".to_owned(),
-                );
-            }
-            if tmp_pack.join("dependencies/poppler/bin/pdftoppm").is_file() {
-                provided_paths.insert(
-                    "pdftoppm".to_owned(),
-                    "dependencies/poppler/bin/pdftoppm".to_owned(),
-                );
-            }
-        }
+        RuntimePackId::LibreOffice => {}
     }
 
     let pack_manifest = RuntimePackManifest {

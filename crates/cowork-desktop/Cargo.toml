@@ -24,10 +24,9 @@ hot = ["rune/hot"]
 
 [dependencies]
 anyhow.workspace = true
-calamine = "0.39"
-cfb = "0.16"
 chrono.workspace = true
 cowork-config.workspace = true
+cowork-office.workspace = true
 cowork-protocol.workspace = true
 cowork-visualization.workspace = true
 data-encoding.workspace = true
@@ -82,6 +81,7 @@ windows-sys.workspace = true
 [dev-dependencies]
 # Signs test manifests the way `cowork-release` does.
 rune-update = { workspace = true, features = ["manifest-sign"] }
+rune-wgsl.workspace = true
 tempfile.workspace = true
 
 [[bench]]

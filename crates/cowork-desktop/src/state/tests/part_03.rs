@@ -1355,6 +1355,7 @@ fn load_presentation_preview_routes_via_rpc_handles_stale_and_file_changed() {
     });
 
     // 1) Loading a .pptx deck sets loading presentation state and emits JSON-RPC request.
+    state.context_sidebar.set_open(true);
     state.dispatch(Action::Native(NativeAction::LoadFilePreview {
         workspace_id: "ws-1".to_string(),
         path: "slides/deck.pptx".to_string(),
@@ -1385,6 +1386,10 @@ fn load_presentation_preview_routes_via_rpc_handles_stale_and_file_changed() {
     assert_eq!(preview.title, "deck.pptx");
     assert!(preview.error.is_none());
     assert!(preview.presentation.as_ref().is_some_and(|p| p.loading));
+    // The deck and the chat share the width, but a maximized deck has room beside the files.
+    assert!(!state.context_sidebar.is_open());
+    state.context_sidebar.set_open(true);
+    state.shell_ui.preview_maximized = true;
 
     // 2) Switching to another .ppt deck before req_1 finishes ignores late req_1 response.
     state.dispatch(Action::Native(NativeAction::LoadFilePreview {
@@ -1396,6 +1401,7 @@ fn load_presentation_preview_routes_via_rpc_handles_stale_and_file_changed() {
         other => panic!("expected second SendRequest, got {other:?}"),
     };
     assert_ne!(req_1, req_2);
+    assert!(state.context_sidebar.is_open());
 
     state.apply_ws_response(
         "ws-1",

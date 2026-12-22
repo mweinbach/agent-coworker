@@ -29,11 +29,12 @@ use cowork_harness::importers::{
     ExternalImportSource, ImportableKind, KnownWorkspaceEntry, SelectedConversationInput,
     import_external_plugin, import_external_skill, list_importable, resolve_external_home,
 };
+use cowork_harness::ooxml::spreadsheet::beside;
 use cowork_harness::ooxml::{
     FileChangeVersion, MAX_BATCH_PATCH_OPERATIONS, SpreadsheetBatchPatchOperation,
-    SpreadsheetBatchPatchRequest, SpreadsheetEditResult, SpreadsheetFileVersionResult,
-    SpreadsheetWorkbookRequest, patch_spreadsheet_batch, read_file_change_version,
-    read_spreadsheet_file_version, read_spreadsheet_workbook_snapshot, resolve_workspace_file_path,
+    SpreadsheetBatchPatchRequest, SpreadsheetEditResult, SpreadsheetWorkbookRequest,
+    patch_spreadsheet_batch, read_file_change_version, read_spreadsheet_file_version,
+    read_spreadsheet_workbook_snapshot, resolve_workspace_file_path,
 };
 use cowork_harness::presentation::{PresentationPreviewRequest, preview_presentation_file};
 use cowork_harness::skill_improvement::{
@@ -85,6 +86,8 @@ struct SpreadsheetPatchParams {
     operations: Vec<SpreadsheetBatchPatchOperation>,
     #[serde(default)]
     expected_file_version: Option<FileChangeVersion>,
+    #[serde(default)]
+    save_as: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -709,6 +712,8 @@ impl ServerRuntimeState {
                 let path_for_patch = file_path.clone();
                 let ops = p.operations;
                 let expected = p.expected_file_version;
+                let save_as = p.save_as;
+                let copy = save_as.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     patch_spreadsheet_batch(&SpreadsheetBatchPatchRequest {
                         cwd: cwd_for_patch,
@@ -716,6 +721,7 @@ impl ServerRuntimeState {
                         file_path: path_for_patch,
                         operations: ops,
                         expected_file_version: expected,
+                        save_as,
                     })
                 })
                 .await
@@ -723,12 +729,15 @@ impl ServerRuntimeState {
                     JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, format!("{method}: {e}"))
                 })?;
 
-                if matches!(res, SpreadsheetEditResult::Ok { ok: true })
-                    && let SpreadsheetFileVersionResult::Ok { ok: true, version } =
-                        read_spreadsheet_file_version(&cwd, &file_path)
+                if let SpreadsheetEditResult::Ok {
+                    version: Some(version),
+                    ..
+                } = &res
                     && let Ok(resolved_file) = resolve_workspace_file_path(&cwd, &file_path)
                 {
-                    defer_workspace_file_changed(conn, &cwd, &resolved_file, version);
+                    let written = copy.and_then(|name| beside(&resolved_file, &name));
+                    let written = written.unwrap_or(resolved_file);
+                    defer_workspace_file_changed(conn, &cwd, &written, version.clone());
                 }
 
                 serde_json::to_value(res).map_err(|e| {
@@ -737,37 +746,39 @@ impl ServerRuntimeState {
             }
 
             "cowork/workspace/office/open" | "cowork/workspace/office/save" => {
-                let (requested_cwd, path, save) = if method == "cowork/workspace/office/save" {
-                    let mut req: OfficeSaveParams = parse_strict_required(method, raw_params)?;
-                    req.path = require_non_empty_trimmed(method, "path", &req.path)?;
-                    req.save_as =
-                        validate_optional_non_empty_trimmed(method, "saveAs", &req.save_as)?;
-                    require_non_empty_trimmed(
-                        method,
-                        "expectedFileVersion.fingerprint",
-                        &req.expected_file_version.fingerprint,
-                    )?;
-                    if req.changes.len() > MAX_BATCH_PATCH_OPERATIONS
-                        || req
-                            .slide_order
-                            .as_ref()
-                            .is_some_and(|s| s.len() > cowork_harness::ooxml::MAX_PPTX_SLIDES)
-                        || req.changes.iter().any(|c| c.id.trim().is_empty())
-                    {
-                        return Err(JsonRpcLiteError::new(
-                            error_codes::INVALID_PARAMS,
-                            format!("{method}: invalid change IDs or excessive batch size"),
-                        ));
-                    }
-                    (req.cwd.take(), req.path.clone(), Some(req))
-                } else {
-                    let req: OfficeOpenParams = parse_strict_required(method, raw_params)?;
-                    (
-                        req.cwd,
-                        require_non_empty_trimmed(method, "path", &req.path)?,
-                        None,
-                    )
-                };
+                let (requested_cwd, path, include_file, save) =
+                    if method == "cowork/workspace/office/save" {
+                        let mut req: OfficeSaveParams = parse_strict_required(method, raw_params)?;
+                        req.path = require_non_empty_trimmed(method, "path", &req.path)?;
+                        req.save_as =
+                            validate_optional_non_empty_trimmed(method, "saveAs", &req.save_as)?;
+                        require_non_empty_trimmed(
+                            method,
+                            "expectedFileVersion.fingerprint",
+                            &req.expected_file_version.fingerprint,
+                        )?;
+                        if req.changes.len() > MAX_BATCH_PATCH_OPERATIONS
+                            || req
+                                .slide_order
+                                .as_ref()
+                                .is_some_and(|s| s.len() > cowork_harness::ooxml::MAX_PPTX_SLIDES)
+                            || req.changes.iter().any(|c| c.id.trim().is_empty())
+                        {
+                            return Err(JsonRpcLiteError::new(
+                                error_codes::INVALID_PARAMS,
+                                format!("{method}: invalid change IDs or excessive batch size"),
+                            ));
+                        }
+                        (req.cwd.take(), req.path.clone(), false, Some(req))
+                    } else {
+                        let req: OfficeOpenParams = parse_strict_required(method, raw_params)?;
+                        (
+                            req.cwd,
+                            require_non_empty_trimmed(method, "path", &req.path)?,
+                            req.include_file,
+                            None,
+                        )
+                    };
                 let cwd_raw = validate_optional_non_empty_trimmed(method, "cwd", &requested_cwd)?;
                 let cwd = self
                     .resolve_workspace_path(cwd_raw.as_deref(), method)
@@ -777,7 +788,7 @@ impl ServerRuntimeState {
                 let (result, changed) = tokio::task::spawn_blocking(move || {
                     let outcome = match &save {
                         Some(req) => office::save(&service, &root, req),
-                        None => office::open(&root, &path),
+                        None => office::open(&root, &path, include_file),
                     };
                     match outcome {
                         Ok(snapshot) => {
@@ -786,6 +797,7 @@ impl ServerRuntimeState {
                                 .filter(|req| {
                                     !req.changes.is_empty()
                                         || req.slide_order.is_some()
+                                        || req.file.is_some()
                                         || req.save_as.is_some()
                                 })
                                 .map(|_| (PathBuf::from(&snapshot.path), snapshot.version.clone()));
@@ -813,14 +825,9 @@ impl ServerRuntimeState {
                 let cwd = self
                     .resolve_workspace_path(cwd_raw.as_deref(), method)
                     .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
-                let effective_env = self.effective_tool_env();
-                let trusted_keys = self.runtime_trusted_keys.read().clone();
                 let res = preview_presentation_file(PresentationPreviewRequest {
                     cwd: &cwd,
                     file_path: &file_path,
-                    soffice_runner: Some(&self.soffice_runner),
-                    env: &effective_env,
-                    trusted_keys: Some(&trusted_keys),
                     timeout_ms: None,
                 })
                 .await;
@@ -1848,6 +1855,10 @@ fn validate_spreadsheet_patch_ops(
 ) -> Result<(), JsonRpcLiteError> {
     for op in ops {
         match op {
+            // The sheet engine checks these and explains what is wrong with them.
+            SpreadsheetBatchPatchOperation::Edit { .. }
+            | SpreadsheetBatchPatchOperation::Restore { .. }
+            | SpreadsheetBatchPatchOperation::Replace { .. } => {}
             SpreadsheetBatchPatchOperation::Cell {
                 sheet_name,
                 address,

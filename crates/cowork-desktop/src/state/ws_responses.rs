@@ -411,17 +411,6 @@ fn apply_ws_response_impl(
                 state.runtime_diagnostics = Some(diag);
             }
         }
-        "cowork/runtime/libreoffice/check" => {
-            let target = payload.get("event").unwrap_or(&payload);
-            if let Ok(parsed) =
-                serde_json::from_value::<RuntimeLibreOfficeCheckResult>(target.clone())
-            {
-                state.libreoffice_status = serde_json::to_value(&parsed).ok();
-                state.libreoffice_check = Some(parsed);
-            } else {
-                state.libreoffice_status = Some(payload);
-            }
-        }
         "cowork/session/defaults/apply" => {
             let target = payload.get("event").unwrap_or(&payload);
             if let Some((ws_id, ack_gen)) =
@@ -1154,7 +1143,6 @@ fn settings_mutation_label(method: &str) -> Option<&'static str> {
         "cowork/plugins/enable" => "turn on the plugin",
         "cowork/plugins/disable" => "turn off the plugin",
         "cowork/plugins/checkUpdate" => "check for plugin updates",
-        "cowork/runtime/libreoffice/check" => "check LibreOffice",
         "cowork/session/config/set" => "change the reasoning effort",
         "cowork/session/defaults/apply" => "apply the workspace settings",
         "cowork/session/model/set" => "change the model",

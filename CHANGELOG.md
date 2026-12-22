@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Highlights
+
+- **Office and PDF tools for agents:** Agents read, edit, create, and render Word, Excel, and PowerPoint files with built-in tools, and save them as PDF with `office_to_pdf`. LibreOffice, Python, and Node are not needed for this. `read` returns the text of Office and PDF files, and `grep` searches in it.
+- **Built-in document skills:** The `documents`, `spreadsheets`, `presentations`, and `pdfs` skills ship with the app and use these tools.
+- **Word editor:** Type in the real pages of a document, with styles, fonts, lists, tables, pictures, links, find and replace, comments, and tracked changes that can be accepted or rejected one at a time.
+- **Spreadsheet editor:** Sheets are drawn with their formats, conditional formats, and charts. Edit cells and formulas, fill, sort, format, and change rows, columns, and sheets, with undo and redo. Formulas are calculated again after each change. Older Excel files and OpenDocument spreadsheets open read-only.
+- **Slide editor:** PowerPoint decks open with a slide list, notes, and the slide itself. Select, move, resize, and turn shapes, type in place, change fonts and colors, add pictures, tables, and charts, and present full screen. Slide previews no longer need LibreOffice.
+
+### Changes to know about
+
+- Cowork no longer downloads the `workspace-tools` plugin at startup. In existing installs, the built-in skills replace its document skills. No files are removed. See [Office and PDF files](docs/harness/office-files.md) for how to turn an old skill back on.
+- Cowork no longer runs LibreOffice or Poppler. The **LibreOffice runtime** check in Settings > Developer is gone, and commands that agents run no longer get the `COWORK_RUNTIME_SOFFICE`, `COWORK_RUNTIME_LIBREOFFICE_*`, `COWORK_RUNTIME_POPPLER_BIN`, and `COWORK_RUNTIME_PDFTOPPM` variables. Installed runtimes that include LibreOffice keep working, and no files are removed.
+- `COWORK_BOOTSTRAP_DEFAULT_SKILLS` and `COWORK_SKIP_DEFAULT_SKILLS_BOOTSTRAP` no longer have an effect.
+
 ## 1.4.0 - 2026-12-16
 
 Cowork 1.4.0 replaces the Electron client with the native Rust/Rune desktop app, moves Windows sandboxing in-process with MXC, introduces signed `rune-update` self-updates with legacy Electron handoff feeds, and brings major upgrades across previews, MCP, Code Mode, Gemini reasoning support, and desktop polish.

@@ -348,6 +348,7 @@ fn server_errors_still_surface() {
 
 /// Stand-in OS backend: offers 2.0.0, "downloads" it in two steps, and records installs.
 struct FakePlatform {
+    events: Arc<Mutex<Vec<UpdaterState>>>,
     installs: AtomicUsize,
     fail_install: bool,
 }
@@ -357,6 +358,11 @@ impl Platform for FakePlatform {
         "1.0.0"
     }
     fn check(&self) -> Result<Option<Target>, String> {
+        // A real check takes a while. One that is over at once can hide the "checking" state.
+        wait_for("the check to show", || {
+            let events = self.events.lock().unwrap();
+            events.iter().any(|s| s.status == "checking")
+        });
         Ok(Some(Target::Restart("2.0.0".to_string())))
     }
     fn stage(&self, report: Report<'_>) -> Result<(), String> {
@@ -385,11 +391,12 @@ struct Harness {
 
 fn harness(fail_install: bool, consent: Option<bool>) -> Harness {
     let dir = tempfile::tempdir().expect("tempdir");
+    let events = Arc::new(Mutex::new(Vec::new()));
     let platform = Arc::new(FakePlatform {
+        events: events.clone(),
         installs: AtomicUsize::new(0),
         fail_install,
     });
-    let events = Arc::new(Mutex::new(Vec::new()));
     let quits = Arc::new(AtomicUsize::new(0));
     let cancels = Arc::new(AtomicUsize::new(0));
 

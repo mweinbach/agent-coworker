@@ -1,7 +1,7 @@
 //! Read-only PowerPoint presentation preview renderer (`PptxPreview.tsx` parity).
 //!
 //! Renders slides returned by JSON-RPC `cowork/workspace/presentation/preview`
-//! (verified LibreOffice PNGs or deterministic text-only SVGs) in Deck or Grid
+//! (rendered PNGs or deterministic text-only SVGs) in Deck or Grid
 //! mode with thumbnail strip, prev/next controls, keyboard navigation, and notices.
 
 use std::borrow::Cow;
@@ -815,7 +815,8 @@ fn preview_width(s: &AppState) -> f32 {
 }
 
 fn format_badge_for_path(path: &str) -> &'static str {
-    if path.to_ascii_lowercase().ends_with(".ppt") {
+    let extension = path.rsplit('.').next().unwrap_or_default();
+    if cowork_office::slides::new_extension(extension).is_some() {
         "PPT"
     } else {
         "PPTX"
@@ -837,6 +838,17 @@ fn dispatch_reload_presentation(s: &mut AppState, workspace_id: &str, path: &str
         workspace_id: workspace_id.to_string(),
         path: path.to_string(),
     }));
+}
+
+/// A color from a slide, as the interface paints it.
+pub(super) fn slide_color(c: cowork_office::render::Color) -> Color {
+    let part = |v: u8| rune::color::srgb_decode(f32::from(v) / 255.0);
+    Color {
+        r: part(c.r),
+        g: part(c.g),
+        b: part(c.b),
+        a: f32::from(c.a) / 255.0,
+    }
 }
 
 pub(super) fn presentation_theme_sig(s: &AppState, t: &ThemeTokens) -> u64 {
@@ -931,6 +943,7 @@ fn presentation_memo_version(
             slide.slide_id.as_deref(),
             slide.title.as_deref(),
             uri_fingerprint(&slide.png_base64),
+            &slide.media,
         )
             .hash(&mut h);
     }
@@ -1608,6 +1621,41 @@ fn build_thumbnail_tile(
     motion.apply_tactile_press(k.interactive_with(tile, t.hover, t.pressed))
 }
 
+/// Play buttons over the video and sound of a slide. The editor plays them.
+fn media_buttons(s: &AppState, slide: &PresentationSlideData, k: &Kit, t: &ThemeTokens) -> Vec<El> {
+    const SIDE: f32 = 34.0;
+    let preview = s.active_file_preview.as_ref();
+    if !preview.is_some_and(super::office::editable) {
+        return Vec::new();
+    }
+    let buttons = slide.media.iter().map(|media| {
+        let shape = media.shape_id.clone();
+        let button = ToolbarButton::new(&super::office::PLAY, format!("Play {}", media.name))
+            .on_click(move |s| super::office::play(s, &shape))
+            .build(k, t)
+            .key(format!("pptx-play-{}", media.shape_id));
+        let share = |from: i32, size: i32| (from as f32 + size as f32 / 2.0) / 1000.0;
+        let (x, y) = (
+            share(media.left, media.width),
+            share(media.top, media.height),
+        );
+        // A point in the middle of the shape holds the button, which has a size of its own.
+        el().absolute_frac(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))
+            .size(0.0, 0.0)
+            .child(
+                el().absolute(-SIDE / 2.0, -SIDE / 2.0)
+                    .size(SIDE, SIDE)
+                    .center()
+                    .radius(9.0)
+                    .fill(t.panel_bg)
+                    .border(1.0, t.border_muted)
+                    .shadow(1.0, 6.0, t.scrim.alpha(0.2))
+                    .child(button),
+            )
+    });
+    buttons.collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_deck_view(
     s: &AppState,
@@ -1719,7 +1767,8 @@ fn build_deck_view(
                     stage_est_w,
                     false,
                     t,
-                )),
+                ))
+                .children(media_buttons(s, active_slide, k, t)),
         );
 
     let prev_btn = el().key("pptx-prev-btn").child(

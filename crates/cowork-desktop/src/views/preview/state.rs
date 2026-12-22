@@ -1,75 +1,8 @@
-//! Spreadsheet and presentation preview payload types and ephemeral preview UI state.
+//! Presentation preview payload types and ephemeral preview UI state.
 
 use rune::{Key, Tx};
-use rune_kit::TableState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-/// Hard preview caps keeping large spreadsheets responsive and bounded in memory.
-pub const MAX_PREVIEW_ROWS: usize = 500;
-pub const MAX_PREVIEW_COLS: usize = 40;
-pub const MAX_PREVIEW_CELLS: usize = 10_000;
-pub const MAX_SHEET_TABS: usize = 32;
-
-/// Horizontal text alignment inferred for a spreadsheet preview column.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SpreadsheetCellAlign {
-    #[default]
-    Left,
-    Right,
-}
-
-/// Decoded, cap-bounded tabular data for a single worksheet or CSV file.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SpreadsheetSheetData {
-    /// Original formulas and multiline fields keyed by A1 address, before display formatting.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub raw_inputs: std::collections::BTreeMap<String, String>,
-    pub name: String,
-    pub headers: Vec<String>,
-    pub rows: Vec<Vec<String>>,
-    #[serde(default)]
-    pub col_alignments: Vec<SpreadsheetCellAlign>,
-    #[serde(default)]
-    pub col_widths: Vec<u16>,
-    pub total_rows: usize,
-    pub total_cols: usize,
-    #[serde(default)]
-    pub start_row: usize,
-    #[serde(default)]
-    pub start_col: usize,
-    #[serde(default)]
-    pub rows_truncated: bool,
-    #[serde(default)]
-    pub cols_truncated: bool,
-    #[serde(default)]
-    pub cells_truncated: bool,
-}
-
-impl SpreadsheetSheetData {
-    /// Returns true if any dimension of this sheet hit a preview cap.
-    pub fn is_truncated(&self) -> bool {
-        self.rows_truncated || self.cols_truncated || self.cells_truncated
-    }
-}
-
-/// Decoded workbook payload stored on `FilePreviewState::spreadsheet`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SpreadsheetPreviewData {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_version: Option<serde_json::Value>,
-    pub format: String,
-    pub sheets: Vec<SpreadsheetSheetData>,
-    pub total_sheets: usize,
-    #[serde(default)]
-    pub sheets_truncated: bool,
-    pub max_rows_cap: usize,
-    pub max_cols_cap: usize,
-    pub max_cells_cap: usize,
-}
 
 /// Layout mode for multi-slide presentation previews (`PptxPreview.tsx` parity).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +24,20 @@ pub struct PresentationSlideData {
     pub title: Option<String>,
     /// Data URL (`data:image/png;base64,...` or `data:image/svg+xml;base64,...`).
     pub png_base64: String,
+    #[serde(default)]
+    pub media: Vec<PresentationMediaData>,
+}
+
+/// A video or sound on a slide, and where it is in thousandths of the slide.
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PresentationMediaData {
+    pub shape_id: String,
+    pub name: String,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
 }
 
 /// Presentation preview payload backed by `cowork/workspace/presentation/preview`.
@@ -188,6 +135,10 @@ impl PresentationPreviewData {
                             slide_id,
                             title,
                             png_base64,
+                            media: item
+                                .get("media")
+                                .and_then(|media| Deserialize::deserialize(media).ok())
+                                .unwrap_or_default(),
                         })
                     })
                     .collect()
@@ -244,15 +195,21 @@ impl PresentationPreviewData {
 /// Ephemeral UI state owned by `views/preview` and attached once on `AppState`.
 pub struct PreviewUiState {
     pub(crate) office: Option<Box<super::office::OfficeEditor>>,
+    /// Word documents shown read-only.
+    pub(crate) word: Vec<super::office::word::Word>,
+    /// Shapes or slides to paste, also into another deck.
+    pub(super) copied_slides: Option<super::office::CopiedSlides>,
+    /// The chart or picture that was copied last in a spreadsheet.
+    pub(super) copied_drawing: Option<super::sheet::CopiedDrawing>,
+    /// What was last copied from a Word document, with everything in it, for this or another one.
+    pub(crate) word_clip: Option<cowork_office::docs::session::Clip>,
     pub(crate) pdf: super::pdf::PdfViewerState,
     // Rune can finish a focus change just after a preview has been replaced.
     pub(super) retired_field: rune::TextEdit,
-    pub(super) sheet_editor: Option<super::spreadsheet::editor::SheetEditor>,
+    pub(super) sheet: Option<Box<super::sheet::SheetView>>,
+    /// A workbook that was made for its first macro. Its code is shown when it opens.
+    pub(super) code_to_open: Option<String>,
     pub active_path: String,
-    pub active_sheet: usize,
-    pub raw_csv_mode: bool,
-    pub table: TableState,
-    pub(crate) table_rev: u64,
     pub active_slide: usize,
     pub presentation_layout: PresentationLayoutMode,
     /// Width available to the slide stage and thumbnails after native pane layout.
@@ -264,14 +221,15 @@ impl Default for PreviewUiState {
     fn default() -> Self {
         Self {
             office: None,
+            word: Vec::new(),
+            copied_slides: None,
+            copied_drawing: None,
+            word_clip: None,
             pdf: super::pdf::PdfViewerState::default(),
             retired_field: rune::TextEdit::default(),
-            sheet_editor: None,
+            sheet: None,
+            code_to_open: None,
             active_path: String::new(),
-            active_sheet: 0,
-            raw_csv_mode: false,
-            table: TableState::new().key("spreadsheet-preview-table-s0"),
-            table_rev: 0,
             active_slide: 0,
             presentation_layout: PresentationLayoutMode::Deck,
             presentation_width: None,
@@ -283,9 +241,6 @@ impl std::fmt::Debug for PreviewUiState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreviewUiState")
             .field("active_path", &self.active_path)
-            .field("active_sheet", &self.active_sheet)
-            .field("raw_csv_mode", &self.raw_csv_mode)
-            .field("table_rev", &self.table_rev)
             .field("active_slide", &self.active_slide)
             .field("presentation_layout", &self.presentation_layout)
             .finish()
@@ -293,25 +248,13 @@ impl std::fmt::Debug for PreviewUiState {
 }
 
 impl PreviewUiState {
-    /// Mutable accessor for `Table` callbacks that bumps `table_rev` so spreadsheet memoization
-    /// invalidates whenever table selection, sorting, or column widths change.
-    pub(crate) fn table_mut(&mut self) -> &mut TableState {
-        self.table_rev = self.table_rev.wrapping_add(1);
-        &mut self.table
-    }
-
     fn reset_for_path(&mut self, path: Option<&str>) {
         if path != Some(self.active_path.as_str()) {
-            self.sheet_editor = None;
             self.office = None;
             self.pdf.sync_active_path_changed();
         }
         let Some(path) = path else {
             self.active_path.clear();
-            self.active_sheet = 0;
-            self.raw_csv_mode = false;
-            self.table = TableState::new().key("spreadsheet-preview-table-s0");
-            self.table_rev = self.table_rev.wrapping_add(1);
             self.active_slide = 0;
             self.presentation_layout = PresentationLayoutMode::Deck;
             self.presentation_width = None;
@@ -320,34 +263,9 @@ impl PreviewUiState {
 
         if self.active_path != path {
             self.active_path = path.to_string();
-            self.active_sheet = 0;
-            self.raw_csv_mode = false;
-            self.table = TableState::new().key("spreadsheet-preview-table-s0");
-            self.table_rev = self.table_rev.wrapping_add(1);
             self.active_slide = 0;
             self.presentation_layout = PresentationLayoutMode::Deck;
             self.presentation_width = None;
-        }
-    }
-
-    /// Resets or clamps active sheet and table state when a file preview opens, updates, or closes.
-    pub fn sync_for_preview_data(
-        &mut self,
-        preview_path: Option<&str>,
-        data: Option<&SpreadsheetPreviewData>,
-    ) {
-        self.reset_for_path(preview_path);
-        if preview_path.is_none() {
-            return;
-        }
-
-        if let Some(sp) = data {
-            self.table_rev = self.table_rev.wrapping_add(1);
-            if sp.sheets.is_empty() {
-                self.active_sheet = 0;
-            } else if self.active_sheet >= sp.sheets.len() {
-                self.select_sheet(sp.sheets.len() - 1);
-            }
         }
     }
 
@@ -369,26 +287,6 @@ impl PreviewUiState {
                 self.active_slide = pres.slides.len() - 1;
             }
         }
-    }
-
-    /// Synchronizes both spreadsheet and presentation UI state for the active preview.
-    pub fn sync_for_all_previews(
-        &mut self,
-        preview_path: Option<&str>,
-        spreadsheet: Option<&SpreadsheetPreviewData>,
-        presentation: Option<&PresentationPreviewData>,
-    ) {
-        self.sync_for_preview_data(preview_path, spreadsheet);
-        self.sync_for_presentation_data(preview_path, presentation);
-    }
-
-    /// Switches the visible worksheet tab and resets per-sheet table selection/column widths.
-    pub fn select_sheet(&mut self, index: usize) {
-        self.sheet_editor = None;
-        self.active_sheet = index;
-        self.raw_csv_mode = false;
-        self.table = TableState::new().key(format!("spreadsheet-preview-table-s{index}"));
-        self.table_rev = self.table_rev.wrapping_add(1);
     }
 
     fn reveal_selected_slide(&self, tx: &mut Tx) {

@@ -21,7 +21,7 @@ use cowork_env::{
 };
 use tempfile::TempDir;
 
-fn canonical_temp_dir(prefix: &str) -> (TempDir, PathBuf) {
+pub(crate) fn canonical_temp_dir(prefix: &str) -> (TempDir, PathBuf) {
     let dir = tempfile::Builder::new()
         .prefix(prefix)
         .tempdir()
@@ -30,7 +30,7 @@ fn canonical_temp_dir(prefix: &str) -> (TempDir, PathBuf) {
     (dir, canonical)
 }
 
-fn test_keypair() -> (String, [u8; 32], TrustedKeyRing) {
+pub(crate) fn test_keypair() -> (String, [u8; 32], TrustedKeyRing) {
     let key_id = "test-runtime-key-1".to_owned();
     let signing_key = [0x42_u8; 32];
     let mut ring = TrustedKeyRing::with_official_defaults();
@@ -52,8 +52,8 @@ fn write_executable(path: &Path, body: &str) {
 }
 
 /// Populates a minimal working local runtime staging tree (with working `node`, `python3`, `uv`,
-/// `soffice`, `pdftoppm`, and a sample offline `.whl` wheel) for deterministic offline tests.
-fn populate_full_runtime_staging(staging: &Path) {
+/// and a sample offline `.whl` wheel) for deterministic offline tests.
+pub(crate) fn populate_full_runtime_staging(staging: &Path) {
     write_executable(
         &staging.join("dependencies/node/bin/node"),
         "#!/bin/bash\necho \"v22.12.0\"\n",
@@ -134,18 +134,6 @@ echo "unsupported uv invocation: $subcmd $*" >&2
 exit 2
 "#;
     write_executable(&staging.join("dependencies/bin/uv"), uv_script);
-    write_executable(
-        &staging.join("dependencies/bin/soffice"),
-        "#!/bin/bash\necho \"LibreOffice 26.2.3.2\"\n",
-    );
-    write_executable(
-        &staging.join("dependencies/libreoffice/program/soffice"),
-        "#!/bin/bash\necho \"LibreOffice 26.2.3.2\"\n",
-    );
-    write_executable(
-        &staging.join("dependencies/poppler/bin/pdftoppm"),
-        "#!/bin/bash\necho \"pdftoppm 24.08.0\"\n",
-    );
     std::fs::create_dir_all(staging.join("cowork/node-resolver")).unwrap();
     std::fs::write(
         staging.join("cowork/node-resolver/register.mjs"),
@@ -177,7 +165,7 @@ exit 2
 fn v1_zip_runtime_install_verifies_ed25519_and_rayon_digests_and_seals_readonly() {
     let (_tmp, root) = canonical_temp_dir("cowork-v1-zip-");
     let home = root.join("home");
-    // Fixture stand-ins cannot run the real Node/Python/LibreOffice executable checks.
+    // Fixture stand-ins cannot run the real Node/Python executable checks.
     let _probe = skip_runtime_executable_probe(&home);
     let staging = root.join("staging");
     populate_full_runtime_staging(&staging);
@@ -522,7 +510,7 @@ async fn v2_modular_tar_zst_packs_and_uv_ephemeral_venv_work_offline_without_mut
  {
     let (_tmp, root) = canonical_temp_dir("cowork-v2-uv-");
     let home = root.join("home");
-    // Fixture stand-ins cannot run the real Node/Python/LibreOffice executable checks.
+    // Fixture stand-ins cannot run the real Node/Python executable checks.
     let _probe = skip_runtime_executable_probe(&home);
     let staging = root.join("staging");
     populate_full_runtime_staging(&staging);
@@ -530,10 +518,9 @@ async fn v2_modular_tar_zst_packs_and_uv_ephemeral_venv_work_offline_without_mut
     let asset = resolve_host_asset().expect("supported host asset");
     let (key_id, signing_key, trusted_keys) = test_keypair();
 
-    // Build all three modular v2 `.tar.zst` packs (`core`, `python-wheels`, `libreoffice`).
+    // Build both modular v2 `.tar.zst` packs (`core`, `python-wheels`).
     let core_pack = root.join("cowork-runtime-core.tar.zst");
     let py_pack = root.join("cowork-runtime-python-wheels.tar.zst");
-    let lo_pack = root.join("cowork-runtime-libreoffice.tar.zst");
 
     build_signed_v2_pack_tar_zst_fixture(
         &staging,
@@ -555,16 +542,6 @@ async fn v2_modular_tar_zst_packs_and_uv_ephemeral_venv_work_offline_without_mut
         &py_pack,
     )
     .expect("build python-wheels pack");
-    build_signed_v2_pack_tar_zst_fixture(
-        &staging,
-        RuntimePackId::LibreOffice,
-        "2026-07-01",
-        &asset,
-        &key_id,
-        &signing_key,
-        &lo_pack,
-    )
-    .expect("build libreoffice pack");
 
     // Verify tampered `.tar.zst` pack is rejected fail-closed before installing valid set.
     let tampered_pack = root.join("tampered-core.tar.zst");
@@ -601,12 +578,11 @@ async fn v2_modular_tar_zst_packs_and_uv_ephemeral_venv_work_offline_without_mut
         "tampered v2 .tar.zst pack must be rejected by parallel blake3/sha256 verifier"
     );
 
-    // Install valid 3-pack modular v2 `.tar.zst` bundle (`core`, `python-wheels`, `libreoffice`).
+    // Install the valid modular v2 `.tar.zst` bundle (`core`, `python-wheels`).
     let prepared = install_v2_pack_set(
         &[
             (RuntimePackId::Core, core_pack.as_path()),
             (RuntimePackId::PythonWheels, py_pack.as_path()),
-            (RuntimePackId::LibreOffice, lo_pack.as_path()),
         ],
         &RuntimeInstallOptions {
             homedir: home.clone(),
@@ -620,15 +596,7 @@ async fn v2_modular_tar_zst_packs_and_uv_ephemeral_venv_work_offline_without_mut
     )
     .expect("install v2 modular pack set");
 
-    assert_eq!(
-        prepared.installed_packs,
-        vec![
-            "core".to_owned(),
-            "python-wheels".to_owned(),
-            "libreoffice".to_owned()
-        ]
-    );
-    assert!(prepared.paths.soffice.as_ref().unwrap().is_file());
+    assert_eq!(prepared.installed_packs, ["core", "python-wheels"]);
     assert!(prepared.paths.uv.as_ref().unwrap().is_file());
     assert!(prepared.paths.wheelhouse.as_ref().unwrap().is_dir());
 
@@ -691,7 +659,7 @@ async fn fs4_bootstrap_lock_serializes_concurrent_writers_emits_waiting_and_hono
  {
     let (_tmp, root) = canonical_temp_dir("cowork-fs4-lock-");
     let home = root.join("home");
-    // Fixture stand-ins cannot run the real Node/Python/LibreOffice executable checks.
+    // Fixture stand-ins cannot run the real Node/Python executable checks.
     let _probe = skip_runtime_executable_probe(&home);
     std::fs::create_dir_all(&home).unwrap();
 
@@ -824,7 +792,7 @@ async fn fs4_bootstrap_lock_serializes_concurrent_writers_emits_waiting_and_hono
 
 /// Builds a raw published `mweinbach/cowork-runtime` v1 `.zip` archive using the EXACT JSON schema
 /// from `src/coworkRuntime/types.ts` and `test/coworkRuntime.test.ts:60-173` (NOT `build_signed_v1_zip_fixture`).
-fn build_exact_published_ts_v1_zip(
+pub(crate) fn build_exact_published_ts_v1_zip(
     out_zip: &Path,
     version: &str,
     asset: &str,
@@ -875,9 +843,18 @@ fn build_exact_published_ts_v1_zip(
             "cowork/node-resolver/register.mjs",
             b"export {};\n".to_vec(),
         ),
+        (soffice_path, b"#!/bin/bash\nexit 1\n".to_vec()),
         (
-            soffice_path,
-            b"#!/bin/bash\necho LibreOffice 26.2.3\n".to_vec(),
+            "dependencies/bin/pdftoppm",
+            b"#!/bin/bash\nexit 1\n".to_vec(),
+        ),
+        (
+            "dependencies/bin/pdfinfo",
+            b"#!/bin/bash\nexit 1\n".to_vec(),
+        ),
+        (
+            "dependencies/native/poppler/bin/pdftoppm",
+            b"private poppler executable".to_vec(),
         ),
         (lo_binary, b"private libreoffice executable".to_vec()),
         (
@@ -933,6 +910,9 @@ fn build_exact_published_ts_v1_zip(
             "nodeModules": "dependencies/node/node_modules",
             "nodeResolver": "cowork/node-resolver/register.mjs",
             "artifactToolPackage": "dependencies/node/node_modules/@oai/artifact-tool",
+            "popplerBin": "dependencies/native/poppler/bin",
+            "pdftoppm": "dependencies/bin/pdftoppm",
+            "pdfinfo": "dependencies/bin/pdfinfo",
             "soffice": soffice_path,
             "libreOffice": "dependencies/libreoffice",
             "libreOfficeBinary": lo_binary
@@ -1062,7 +1042,7 @@ async fn published_v1_zip_schema_all_five_assets_and_v1_current_pointer_are_full
 
     let (_tmp, root) = canonical_temp_dir("cowork-v1-compat-");
     let home = root.join("home");
-    // Fixture stand-ins cannot run the real Node/Python/LibreOffice executable checks.
+    // Fixture stand-ins cannot run the real Node/Python executable checks.
     let _probe = skip_runtime_executable_probe(&home);
     let asset = resolve_host_asset().unwrap();
     let (key_id, signing_key, trusted_keys) = test_keypair();
@@ -1070,7 +1050,7 @@ async fn published_v1_zip_schema_all_five_assets_and_v1_current_pointer_are_full
     let zip_sha =
         build_exact_published_ts_v1_zip(&zip_path, "2026-06-22", &asset, &key_id, &signing_key);
 
-    let installed = install_v1_zip_runtime(
+    install_v1_zip_runtime(
         &zip_path,
         &RuntimeInstallOptions {
             homedir: home.clone(),
@@ -1083,18 +1063,6 @@ async fn published_v1_zip_schema_all_five_assets_and_v1_current_pointer_are_full
         },
     )
     .expect("install published TS v1 zip");
-
-    // Capital-`O` `libreOffice` and `libreOfficeBinary` must resolve into `PreparedRuntime.paths`!
-    assert_eq!(
-        installed.paths.libreoffice.as_deref(),
-        Some(
-            installed
-                .root_dir
-                .join("dependencies/libreoffice")
-                .as_path()
-        )
-    );
-    assert!(installed.paths.libreoffice_binary.is_some());
 
     // Written `current.json` must include `schemaVersion: 1` for TS `readCurrentRuntimePointer` compatibility.
     let written_ptr: serde_json::Value = serde_json::from_str(
@@ -1145,7 +1113,7 @@ async fn online_github_release_download_streams_verifies_sha256_and_ed25519_and_
 
     let (_tmp, root) = canonical_temp_dir("cowork-online-dl-");
     let home = root.join("home");
-    // Fixture stand-ins cannot run the real Node/Python/LibreOffice executable checks.
+    // Fixture stand-ins cannot run the real Node/Python executable checks.
     let _probe = skip_runtime_executable_probe(&home);
     let asset = resolve_host_asset().unwrap();
     let file_name = format!("cowork-runtime-{asset}.zip");

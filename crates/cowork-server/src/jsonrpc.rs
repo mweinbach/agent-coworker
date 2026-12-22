@@ -22,12 +22,12 @@ use cowork_protocol::{
     ProviderLmStudioLocalStatusParams, ProviderModelResetEnabledParams,
     ProviderModelSetCompactionParams, ProviderModelSetEnabledParams, ProviderRuntimeStatusParams,
     ProviderRuntimeUpdateParams, ProviderStatusRefreshParams, RuntimeDiagnosticsReadParams,
-    RuntimeLibreOfficeCheckParams, ServerInfo, SessionConfigSetParams, SessionDefaultsApplyParams,
-    SessionDeleteParams, SessionFileUploadParams, SessionHarnessContextGetParams,
-    SessionHarnessContextSetParams, SessionModelSetParams, SessionStateReadParams,
-    SessionTitleSetParams, SessionUsageBudgetSetParams, ThreadArchivedSetParams, ThreadForkParams,
-    ThreadHydrateParams, ThreadListParams, ThreadPinnedSetParams, ThreadProjectSetParams,
-    ThreadReadParams, ThreadResumeParams, ThreadSectionDeleteParams, ThreadSectionSetParams,
+    ServerInfo, SessionConfigSetParams, SessionDefaultsApplyParams, SessionDeleteParams,
+    SessionFileUploadParams, SessionHarnessContextGetParams, SessionHarnessContextSetParams,
+    SessionModelSetParams, SessionStateReadParams, SessionTitleSetParams,
+    SessionUsageBudgetSetParams, ThreadArchivedSetParams, ThreadForkParams, ThreadHydrateParams,
+    ThreadListParams, ThreadPinnedSetParams, ThreadProjectSetParams, ThreadReadParams,
+    ThreadResumeParams, ThreadSectionDeleteParams, ThreadSectionSetParams,
     ThreadSectionUpsertParams, ThreadStartParams, ThreadUnreadSetParams, ThreadUnsubscribeParams,
     TransportDescriptor, TurnInterruptParams, TurnStartParams, TurnSteerParams,
     WorkspaceBootstrapParams, WorkspaceListParams, WorkspaceSwitchParams, error_codes,
@@ -1250,25 +1250,6 @@ async fn route_ready_request(
         | "cowork/agentProfiles/copy"
         | "cowork/agentProfiles/workspaceAvailability/set" => {
             runtime.handle_agent_profiles_rpc(&conn.connection_id, method, req.params.as_ref())
-        }
-
-        "cowork/runtime/libreoffice/check" => {
-            let p: RuntimeLibreOfficeCheckParams =
-                parse_params_optional(method, req.params.as_ref())?;
-            if let Some(cwd) = &p.cwd
-                && cwd.trim().is_empty()
-            {
-                return Err(JsonRpcLiteError::new(
-                    error_codes::INVALID_PARAMS,
-                    format!("{method}: cwd must be non-empty when provided"),
-                ));
-            }
-            let res = runtime
-                .handle_runtime_libreoffice_check(p.smoke.unwrap_or(false))
-                .await;
-            serde_json::to_value(res).map_err(|e| {
-                JsonRpcLiteError::new(error_codes::INTERNAL_ERROR, format!("{method}: {e}"))
-            })
         }
 
         "cowork/memory/list" => {

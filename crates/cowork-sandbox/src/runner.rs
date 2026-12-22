@@ -36,15 +36,15 @@ pub struct SandboxExecutionRequest {
     /// Trusted host environment for backend discovery and verification. Defaults to the process
     /// environment and also seeds the child environment unless a caller supplies its own.
     pub env_source: Option<HashMap<String, String>>,
-    /// Prepared environment for the inner command (for example an isolated Office HOME).
+    /// Prepared environment for the inner command (for example the canonical shell environment).
     /// Never used to locate or verify the sandbox helper.
     pub child_env_source: Option<HashMap<String, String>>,
     pub extra_env: HashMap<String, String>,
     pub capabilities_override: Option<SandboxCapabilities>,
     pub sandbox_exec_path: Option<PathBuf>,
     /// Additional directories/files the sandboxed command must be able to read on deny-by-default
-    /// backends (Windows MXC ProcessContainer), e.g. discovered skill/plugin roots, a materialized
-    /// shell temp script, or a LibreOffice input document outside `cwd`.
+    /// backends (Windows MXC ProcessContainer), e.g. discovered skill/plugin roots or a
+    /// materialized shell temp script.
     pub read_allowed_roots: Vec<PathBuf>,
     /// Credential directories/files (`~/.ssh`, `~/.cowork/auth`, `<ws>/.cowork/auth`, ...) the
     /// sandboxed command may neither read nor write, applied to every policy the OS backend

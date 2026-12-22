@@ -69,25 +69,23 @@ pub use schemas::{
     ProviderStatusRefreshParams, ReplayHealth, RuntimeDiagnosticsDbLocks,
     RuntimeDiagnosticsJournal, RuntimeDiagnosticsPayload, RuntimeDiagnosticsProgress,
     RuntimeDiagnosticsReadParams, RuntimeDiagnosticsReadResult, RuntimeDiagnosticsSendQueue,
-    RuntimeDiagnosticsStartup, RuntimeLibreOfficeCheckParams, RuntimeLibreOfficeCheckResult,
-    RuntimeLibreOfficeSmokeStatus, RuntimeLibreOfficeStatusView, ServerInfo,
-    ServerRequestReceiptResponse, ServerRequestResolvedParams, SessionConfigSetParams,
-    SessionDefaultsApplyParams, SessionDeleteParams, SessionFileUploadParams,
-    SessionHarnessContextGetParams, SessionHarnessContextSetParams, SessionModelSetParams,
-    SessionStateReadParams, SessionTitleSetParams, SessionUsageBudgetSetParams,
-    ThreadArchivedSetParams, ThreadEnvironment, ThreadForkParams, ThreadHydrateParams,
-    ThreadListParams, ThreadPinnedSetParams, ThreadProjectSetParams, ThreadReadParams,
-    ThreadResumeParams, ThreadSectionDeleteParams, ThreadSectionSetParams,
-    ThreadSectionUpsertParams, ThreadStartParams, ThreadStatus, ThreadUnreadSetParams,
-    ThreadUnsubscribeParams, ToolRequestUserInputParams, TransportDescriptor,
-    TurnAttachmentInputPart, TurnInput, TurnInterruptParams, TurnReference, TurnRetrySpec,
-    TurnStartParams, TurnSteerParams, TurnToolsMode, WorkspaceBootstrapParams, WorkspaceListParams,
-    WorkspaceSwitchParams, WorktreeStartingState, export_protocol_schema_manifest,
-    parse_initialize_params, parse_initialized_params,
+    RuntimeDiagnosticsStartup, ServerInfo, ServerRequestReceiptResponse,
+    ServerRequestResolvedParams, SessionConfigSetParams, SessionDefaultsApplyParams,
+    SessionDeleteParams, SessionFileUploadParams, SessionHarnessContextGetParams,
+    SessionHarnessContextSetParams, SessionModelSetParams, SessionStateReadParams,
+    SessionTitleSetParams, SessionUsageBudgetSetParams, ThreadArchivedSetParams, ThreadEnvironment,
+    ThreadForkParams, ThreadHydrateParams, ThreadListParams, ThreadPinnedSetParams,
+    ThreadProjectSetParams, ThreadReadParams, ThreadResumeParams, ThreadSectionDeleteParams,
+    ThreadSectionSetParams, ThreadSectionUpsertParams, ThreadStartParams, ThreadStatus,
+    ThreadUnreadSetParams, ThreadUnsubscribeParams, ToolRequestUserInputParams,
+    TransportDescriptor, TurnAttachmentInputPart, TurnInput, TurnInterruptParams, TurnReference,
+    TurnRetrySpec, TurnStartParams, TurnSteerParams, TurnToolsMode, WorkspaceBootstrapParams,
+    WorkspaceListParams, WorkspaceSwitchParams, WorktreeStartingState,
+    export_protocol_schema_manifest, parse_initialize_params, parse_initialized_params,
 };
 
 /// Current Cowork WebSocket protocol version (`docs/websocket-protocol.md`).
-pub const WEBSOCKET_PROTOCOL_VERSION: &str = "7.52";
+pub const WEBSOCKET_PROTOCOL_VERSION: &str = "7.53";
 
 /// Current JSON-RPC-lite wire envelope version.
 pub const JSONRPC_PROTOCOL_VERSION: &str = "0.1";
@@ -113,7 +111,7 @@ mod tests {
 
     #[test]
     fn protocol_constants_match_wire_contract() {
-        assert_eq!(WEBSOCKET_PROTOCOL_VERSION, "7.52");
+        assert_eq!(WEBSOCKET_PROTOCOL_VERSION, "7.53");
         assert_eq!(JSONRPC_PROTOCOL_VERSION, "0.1");
         assert_eq!(WEBSOCKET_SUBPROTOCOL, "cowork.jsonrpc.v1");
         assert_eq!(error_codes::PARSE_ERROR, -32700);

@@ -10,7 +10,14 @@ describe("Rust cowork-server HTTP security, filesystem routes, and sticky loopba
   test("serves /cowork/health and enforces browser Origin gate on loopback", async () => {
     const srv = await startRustTestServer();
     try {
-      const healthRes = await fetch(`${srv.httpBaseUrl}/cowork/health`);
+      // Any program can reach a loopback port, so one without the token is turned away
+      const stranger = await fetch(`${srv.httpBaseUrl}/cowork/health`);
+      expect(stranger.status).toBe(401);
+      await expect(connectRustJsonRpc(srv.listening.wsUrl)).rejects.toThrow();
+
+      const healthRes = await fetch(`${srv.httpBaseUrl}/cowork/health`, {
+        headers: srv.authHeaders,
+      });
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as {
         status?: string;
@@ -141,6 +148,7 @@ describe("Rust cowork-server HTTP security, filesystem routes, and sticky loopba
 
       const listRes = await fetch(
         `${srv.httpBaseUrl}/cowork/fs/list?path=${encodeURIComponent(srv.workspaceDir)}`,
+        { headers: srv.authHeaders },
       );
       expect(listRes.status).toBe(200);
       const entries = (await listRes.json()) as Array<{ name: string }>;
@@ -148,6 +156,7 @@ describe("Rust cowork-server HTTP security, filesystem routes, and sticky loopba
 
       const readRes = await fetch(
         `${srv.httpBaseUrl}/cowork/fs/read?path=${encodeURIComponent(helloPath)}`,
+        { headers: srv.authHeaders },
       );
       expect(readRes.status).toBe(200);
       const readBody = (await readRes.json()) as { content: string };
@@ -155,7 +164,7 @@ describe("Rust cowork-server HTTP security, filesystem routes, and sticky loopba
 
       const mkdirRes = await fetch(`${srv.httpBaseUrl}/cowork/fs/create-directory`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { ...srv.authHeaders, "Content-Type": "application/json" },
         body: JSON.stringify({ parentPath: srv.workspaceDir, name: "nested-dir" }),
       });
       expect(mkdirRes.status).toBe(204);
@@ -165,8 +174,10 @@ describe("Rust cowork-server HTTP security, filesystem routes, and sticky loopba
       // Path outside workspace root must fail
       const escapeRes = await fetch(
         `${srv.httpBaseUrl}/cowork/fs/read?path=${encodeURIComponent("/etc/hosts")}`,
+        { headers: srv.authHeaders },
       );
       expect(escapeRes.status).toBeGreaterThanOrEqual(400);
+      expect(escapeRes.status).not.toBe(401);
     } finally {
       await srv.stop();
     }
@@ -176,7 +187,9 @@ describe("Rust cowork-server HTTP security, filesystem routes, and sticky loopba
     const srv = await startRustTestServer();
     try {
       // ?protocol= query param rejected with 400
-      const legacyQuery = await fetch(`${srv.httpBaseUrl}/ws?protocol=v1`);
+      const legacyQuery = await fetch(`${srv.httpBaseUrl}/ws?protocol=v1`, {
+        headers: srv.authHeaders,
+      });
       expect(legacyQuery.status).toBe(400);
 
       // Pre-initialize request rejected with -32002
@@ -209,6 +222,7 @@ describe("Rust cowork-server HTTP security, filesystem routes, and sticky loopba
         const res = await fetch(srv.rpcUrl, {
           method: "POST",
           headers: {
+            ...srv.authHeaders,
             "Content-Type": "application/json",
             "x-cowork-client-id": clientId,
           },
@@ -223,7 +237,7 @@ describe("Rust cowork-server HTTP security, filesystem routes, and sticky loopba
       // Missing x-cowork-client-id rejected
       const missingHeader = await fetch(srv.rpcUrl, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { ...srv.authHeaders, "Content-Type": "application/json" },
         body: JSON.stringify({ id: 1, method: "initialize", params: {} }),
       });
       expect(missingHeader.status).toBe(400);

@@ -103,6 +103,8 @@ Built-in capabilities exposed to the agent:
 | `recallMemory` | Read advanced file-based memory              | No                |
 | `manageMemory` | List/create/edit active advanced memory      | No                |
 | `readPastConversation` | Read prior conversation transcripts | No                |
+| `doc_*`, `sheet_*`, `slides_*` | Read, edit, create, and render [Office files](harness/office-files.md) | Yes (write path) |
+| `pdf_*`, `office_to_pdf` | Read, edit, and create PDF files | Yes (write path) |
 
 
 When agent control is enabled, the following tools are also available: `listAgents`, `sendAgentInput`, `waitForAgent`, `inspectAgent`, `resumeAgent`, `closeAgent`.
@@ -148,7 +150,7 @@ Domain-specific instruction packages loaded on demand:
 skills/
 ├── spreadsheets/SKILL.md  # Excel/CSV creation guidance
 ├── presentations/SKILL.md # PowerPoint/presentation guidance
-├── pdf/SKILL.md           # PDF creation guidance
+├── pdfs/SKILL.md          # PDF reading, editing, and creation guidance
 └── documents/SKILL.md     # Word document guidance
 ```
 
@@ -183,7 +185,7 @@ Native Rust desktop app built on Rune (primary client):
 - Per-workspace server processes
 - Persistent workspace and thread state, local conversation imports, and workspace backup history
 - Optional Tasks, Canvas, and mobile pairing controls under [Desktop settings](harness/config.md#feature-flags)
-- Native [document previews](harness/office-conversion.md) and interactive charts and graphics
+- Native [document previews](harness/office-files.md) and interactive charts and graphics
 
 ### Mobile companion (`apps/mobile/`)
 

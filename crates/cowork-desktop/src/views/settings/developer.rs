@@ -20,54 +20,6 @@ use crate::views::settings::shell::PageContent;
 
 pub const DEFAULT_TOOL_OUTPUT_OVERFLOW_CHARS: u64 = 30_000;
 
-/// Extracts `(available_bool, detail_message)` from either `RuntimeLibreOfficeCheckResult`
-/// (`{ "status": { "status": "available"|"missing"|"error", ... } }`), a flat
-/// `RuntimeLibreOfficeStatusView`, or a legacy `{ "available": bool }` payload.
-pub fn parse_libreoffice_status(raw: &Value) -> (Option<bool>, Option<String>) {
-    let inner = raw
-        .get("status")
-        .filter(|candidate| candidate.is_object())
-        .unwrap_or(raw);
-    let available = match inner.get("status").and_then(Value::as_str) {
-        Some("available") => Some(true),
-        Some("missing" | "error") => Some(false),
-        _ => inner.get("available").and_then(Value::as_bool),
-    };
-    let mut details: Vec<String> = Vec::new();
-    if let Some(version) = inner
-        .get("version")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        details.push(format!("Version {version}"));
-    }
-    if let Some(path) = inner
-        .get("resolvedPath")
-        .or_else(|| inner.get("path"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        details.push(path.to_string());
-    }
-    if let Some(msg) = inner
-        .get("message")
-        .or_else(|| inner.get("error"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        details.push(msg.to_string());
-    }
-    let detail = if details.is_empty() {
-        None
-    } else {
-        Some(details.join(" · "))
-    };
-    (available, detail)
-}
-
 /// Resolves `(overflow_enabled, uses_inherited, inherited_is_null, persisted_threshold)`
 /// from workspace defaults and runtime `controlSessionConfig`.
 pub fn resolve_workspace_overflow_config(
@@ -337,59 +289,6 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
                     } else {
                         Tone::Neutral
                     }))
-                .build(k, t),
-        );
-
-    let parsed_lo = s.libreoffice_status.as_ref().map(parse_libreoffice_status);
-    let lo_available = parsed_lo.as_ref().and_then(|(avail, _)| *avail);
-    let lo_detail = parsed_lo
-        .and_then(|(_, detail)| detail)
-        .unwrap_or_else(|| {
-            if active_target.is_some() {
-                "Checks whether soffice is available in this workspace runtime for document previews."
-                    .to_string()
-            } else {
-                "Open a workspace to check whether soffice is available in the server runtime for document previews."
-                    .to_string()
-            }
-        });
-    let lo_ws_id = active_target.map(|target| target.id.clone());
-    let lo_controls = row()
-        .items_center()
-        .gap(8.0)
-        .child(status_badge(
-            k,
-            t,
-            match lo_available {
-                Some(true) => "Available",
-                Some(false) => "Not detected",
-                None => "Unchecked",
-            },
-            match lo_available {
-                Some(true) => Tone::Success,
-                Some(false) => Tone::Warning,
-                None => Tone::Neutral,
-            },
-        ))
-        .child(
-            secondary_button("Check runtime")
-                .disabled(lo_ws_id.is_none())
-                .on_press(move |s: &mut AppState| {
-                    if let Some(ws_id) = &lo_ws_id {
-                        s.dispatch(Action::Settings(SettingsAction::CheckLibreOfficeRuntime {
-                            workspace_id: ws_id.clone(),
-                        }));
-                    }
-                })
-                .build(k),
-        );
-    let runtime_checks_section = Section::new()
-        .title("Runtime checks")
-        .description("Verify optional document conversion and preview dependencies.")
-        .child(
-            SettingRow::new("LibreOffice runtime")
-                .description(lo_detail)
-                .control(lo_controls)
                 .build(k, t),
         );
 
@@ -723,7 +622,6 @@ pub fn view(s: &AppState, k: &Kit, t: &ThemeTokens) -> PageContent {
 
     let blocks: Vec<El> = vec![
         diagnostics_section.build(k, t),
-        runtime_checks_section.build(k, t),
         file_explorer_section.build(k, t),
         debugging_section.build(k, t),
         overflow_section.build(k, t),

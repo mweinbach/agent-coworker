@@ -20,7 +20,7 @@ oxc_semantic.workspace = true
 oxc_span.workspace = true
 oxc_transformer.workspace = true
 psychoscript.workspace = true
-resvg = { version = "0.50", default-features = false, features = ["text"] }
+resvg.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 svgtypes = "0.16"

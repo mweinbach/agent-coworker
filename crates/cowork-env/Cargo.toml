@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 publish = false
-description = "Clean non-login shell env builder, v1/v2 signed runtime packs, uv Python envs, and isolated SofficeRunner pool."
+description = "Clean non-login shell env builder, v1/v2 signed runtime packs, and uv Python envs."
 
 [lib]
 doctest = false

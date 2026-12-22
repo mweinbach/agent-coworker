@@ -488,37 +488,6 @@ const lmStudioLocalStartEnvelopeSchema = z
   })
   .strict();
 
-const libreOfficeRuntimeCheckRequestSchema = cwdRequestSchema
-  .extend({
-    smoke: z.boolean().optional(),
-  })
-  .passthrough();
-
-const libreOfficeRuntimeDiagnosticSchema = z
-  .object({
-    status: z.enum(["available", "unavailable"]),
-    checkedAt: z.string(),
-    message: z.string(),
-    version: z.string().optional(),
-    resolvedPath: z.string().optional(),
-    smoke: z
-      .object({
-        ok: z.boolean(),
-        durationMs: z.number().nonnegative(),
-        sizeBytes: z.number().nonnegative().optional(),
-        error: z.string().optional(),
-      })
-      .strict()
-      .optional(),
-  })
-  .strict();
-
-const libreOfficeRuntimeDiagnosticEnvelopeSchema = z
-  .object({
-    status: libreOfficeRuntimeDiagnosticSchema,
-  })
-  .strict();
-
 const runtimeDiagnosticsReadRequestSchema = z.object({}).strict();
 
 const runtimeDiagnosticsProgressSchema = z
@@ -2259,13 +2228,14 @@ const officeRangesSchema = z.array(
     })
     .strict(),
 );
-const officeOpenSchema = z
+const officeFileSchema = z
   .object({
     cwd: optionalNonEmptyTrimmedStringSchema,
     path: nonEmptyTrimmedStringSchema,
   })
   .strict();
-const officeSaveSchema = officeOpenSchema.extend({
+const officeOpenSchema = officeFileSchema.extend({ includeFile: z.boolean().optional() });
+const officeSaveSchema = officeFileSchema.extend({
   expectedFileVersion: officeVersionSchema,
   changes: z
     .array(
@@ -2286,6 +2256,7 @@ const officeSaveSchema = officeOpenSchema.extend({
     .refine((order) => new Set(order).size === order.length)
     .optional(),
   saveAs: optionalNonEmptyTrimmedStringSchema,
+  file: nonEmptyTrimmedStringSchema.optional(),
 });
 
 const officeResultSchema = z.discriminatedUnion("ok", [
@@ -2320,6 +2291,7 @@ const officeResultSchema = z.discriminatedUnion("ok", [
           })
           .strict(),
       ),
+      file: nonEmptyTrimmedStringSchema.optional(),
     })
     .strict(),
   z
@@ -2358,7 +2330,6 @@ export const jsonRpcControlRequestSchemas = {
   "cowork/provider/runtime/update": providerRuntimeUpdateRequestSchema,
   "cowork/provider/lmstudio/local/status": providerLmStudioLocalStatusRequestSchema,
   "cowork/provider/lmstudio/local/start": providerLmStudioLocalStartRequestSchema,
-  "cowork/runtime/libreoffice/check": libreOfficeRuntimeCheckRequestSchema,
   "cowork/runtime/diagnostics/read": runtimeDiagnosticsReadRequestSchema,
   "cowork/provider/auth/authorize": providerAuthAuthorizeRequestSchema,
   "cowork/provider/auth/logout": providerAuthLogoutRequestSchema,
@@ -2468,7 +2439,6 @@ export const jsonRpcControlResultSchemas = {
   "cowork/provider/runtime/update": providerRuntimeInstallStatusEnvelopeSchema,
   "cowork/provider/lmstudio/local/status": lmStudioLocalStatusEnvelopeSchema,
   "cowork/provider/lmstudio/local/start": lmStudioLocalStartEnvelopeSchema,
-  "cowork/runtime/libreoffice/check": libreOfficeRuntimeDiagnosticEnvelopeSchema,
   "cowork/runtime/diagnostics/read": runtimeDiagnosticsResultSchema,
   "cowork/provider/auth/authorize": sessionEventEnvelope(
     z.union([providerAuthChallengeEventSchema, providerAuthResultEventSchema]),
@@ -2604,10 +2574,7 @@ const pickJsonRpcControlSchemas = <const Methods extends readonly JsonRpcControl
   };
 };
 
-const runtimeControlSchemas = pickJsonRpcControlSchemas([
-  "cowork/runtime/libreoffice/check",
-  "cowork/runtime/diagnostics/read",
-]);
+const runtimeControlSchemas = pickJsonRpcControlSchemas(["cowork/runtime/diagnostics/read"]);
 
 export const jsonRpcRuntimeResultSchemas = runtimeControlSchemas.results;
 

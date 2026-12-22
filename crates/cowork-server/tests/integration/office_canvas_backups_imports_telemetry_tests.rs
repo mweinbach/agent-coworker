@@ -373,6 +373,55 @@ async fn office_docx_save_validates_the_version_and_notifies_after_the_response(
 }
 
 #[tokio::test]
+async fn a_whole_word_file_is_checked_before_it_replaces_the_original() {
+    let iso = IsolatedServerEnv::new("cowork-office-whole-");
+    let source = iso.workspace.join("Review.docx");
+    fs::write(&source, office_test_docx()).unwrap();
+    let server = start_server(iso.server_options(false)).await.unwrap();
+    let mut ws = connect_ready_ws(server.ws_url()).await;
+    let mut events = Vec::new();
+    let open = ws_call_collecting(
+        &mut ws,
+        "a",
+        OFFICE_OPEN,
+        json!({"path":source, "includeFile":true}),
+        &mut events,
+    )
+    .await;
+    let doc = &open["result"];
+    let base64 = data_encoding::BASE64;
+    assert_eq!(doc["file"], base64.encode(&office_test_docx()), "{open}");
+    assert_eq!(doc["blocks"], json!([]));
+
+    let save = |file: &[u8], changes: Value| {
+        json!({
+            "path":source, "expectedFileVersion":doc["version"],
+            "changes":changes, "file":base64.encode(file)
+        })
+    };
+    let broken = save(b"not a document", json!([]));
+    let broken = ws_call_collecting(&mut ws, "b", OFFICE_SAVE, broken, &mut events).await;
+    assert_eq!(broken["result"]["error"]["kind"], "parse_error", "{broken}");
+    let both = save(&office_test_docx(), json!([{"id":"x","text":"y"}]));
+    let both = ws_call_collecting(&mut ws, "c", OFFICE_SAVE, both, &mut events).await;
+    let kind = &both["result"]["error"]["kind"];
+    assert_eq!(kind, "unsupported_format", "{both}");
+    assert_eq!(fs::read(&source).unwrap(), office_test_docx());
+
+    let edited = build_zip(&[(
+        "word/document.xml",
+        br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Edited</w:t></w:r></w:p></w:body></w:document>"#,
+    )]);
+    let request = save(&edited, json!([]));
+    let saved = ws_call_collecting(&mut ws, "d", OFFICE_SAVE, request.clone(), &mut events).await;
+    assert_eq!(saved["result"]["ok"], true, "{saved}");
+    assert_eq!(fs::read(&source).unwrap(), edited);
+    let stale = ws_call_collecting(&mut ws, "e", OFFICE_SAVE, request, &mut events).await;
+    assert_eq!(stale["result"]["error"]["kind"], "conflict", "{stale}");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn office_save_as_is_confined_and_never_clobbers_existing_files() {
     let iso = IsolatedServerEnv::new("cowork-office-copy-");
     let original = office_test_docx();
@@ -501,6 +550,68 @@ async fn office_pptx_roundtrips_slide_order_and_text_without_a_renderer() {
     assert_eq!(blocks[0]["text"], "Second");
     assert_eq!(blocks[1]["text"], "Updated");
     assert_eq!(blocks[1]["italic"], true);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn office_slide_editor_opens_and_saves_the_whole_presentation() {
+    use cowork_office::slides::{Deck, Files, create};
+    use data_encoding::BASE64;
+
+    let iso = IsolatedServerEnv::new("cowork-office-deck-");
+    let spec = json!({"title":"Plan", "slides":[{"layout":"title", "title":"Plan"}]});
+    let (deck, _) = create(spec.as_object().unwrap(), &Files::new()).unwrap();
+    let source = iso.workspace.join("Plan.pptx");
+    fs::write(&source, deck.save().unwrap()).unwrap();
+    let server = start_server(iso.server_options(false)).await.unwrap();
+    let mut ws = connect_ready_ws(server.ws_url()).await;
+    let mut events = Vec::new();
+    let open = json!({"path":source, "includeFile":true});
+    let open = ws_call_collecting(&mut ws, "a", OFFICE_OPEN, open, &mut events).await;
+    let opened = &open["result"];
+    assert_eq!(opened["pageCount"], 1, "{open}");
+    assert_eq!(opened["blocks"], json!([]));
+    let bytes = BASE64
+        .decode(opened["file"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let mut deck = Deck::open(&bytes).unwrap();
+    deck.edit(&[json!({"op":"duplicate_slide", "slide":1})], &Files::new())
+        .unwrap();
+    let file = BASE64.encode(&deck.save().unwrap());
+    let save = |version: &Value, extra: Value| {
+        let mut request = json!({
+            "path":source, "expectedFileVersion":version, "changes":[], "file":file
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            request[key] = value.clone();
+        }
+        request
+    };
+
+    let version = &opened["version"];
+    for (extra, kind) in [
+        (json!({"file":BASE64.encode(b"not a deck")}), "parse_error"),
+        (json!({"slideOrder":[0]}), "unsupported_format"),
+        (json!({"saveAs":"Plan.pptm"}), "unsupported_format"),
+        (json!({"saveAs":"Plan.docx"}), "unsupported_format"),
+    ] {
+        let failed =
+            ws_call_collecting(&mut ws, "b", OFFICE_SAVE, save(version, extra), &mut events).await;
+        assert_eq!(failed["result"]["error"]["kind"], kind, "{failed}");
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+    }
+    let copy = save(version, json!({"saveAs":"Show.ppsx"}));
+    let copy = ws_call_collecting(&mut ws, "c", OFFICE_SAVE, copy, &mut events).await;
+    assert_eq!(copy["result"]["pageCount"], 2, "{copy}");
+    assert_eq!(fs::read(&source).unwrap(), bytes);
+    let saved = save(version, json!({}));
+    let saved = ws_call_collecting(&mut ws, "d", OFFICE_SAVE, saved.clone(), &mut events).await;
+    assert_eq!(saved["result"]["pageCount"], 2, "{saved}");
+    let now = Deck::open(&fs::read(&source).unwrap()).unwrap();
+    assert_eq!(now.slides().unwrap().len(), 2);
+    let stale = save(version, json!({}));
+    let stale = ws_call_collecting(&mut ws, "e", OFFICE_SAVE, stale, &mut events).await;
+    assert_eq!(stale["result"]["error"]["kind"], "conflict");
     server.shutdown().await;
 }
 
@@ -879,6 +990,45 @@ async fn websocket_ooxml_artifact_previews_diffs_canvas_spreadsheet_and_presenta
         "expected stale version message: {ss_conflict}"
     );
 
+    // The first macro goes into a new file, and only once.
+    let budget = fs::read(iso.workspace.join("budget.xlsx")).unwrap();
+    for (id, refused) in [("first", None), ("second", Some("already_exists"))] {
+        notifs.clear();
+        let answer = ws_call_collecting(
+            &mut ws,
+            &format!("ss-macro-{id}"),
+            "cowork/workspace/spreadsheet/patch",
+            json!({
+                "cwd": cwd_str,
+                "path": "budget.xlsx",
+                "saveAs": "budget.xlsm",
+                "operations": [{ "type": "edit", "operation": {
+                    "op": "change_macros",
+                    "changes": [{ "action": "add", "name": "Module1", "code": "' first" }]
+                } }]
+            }),
+            &mut notifs,
+        )
+        .await;
+        let kind = answer["result"]["error"]["kind"].as_str();
+        assert_eq!(kind, refused, "{answer}");
+        if refused.is_none() {
+            collect_until(&mut ws, &mut notifs, 2000, |ns| {
+                ns.iter()
+                    .any(|n| n["method"] == "cowork/workspace/fileChanged")
+            })
+            .await;
+            let changed = notifs
+                .iter()
+                .find(|n| n["method"] == "cowork/workspace/fileChanged")
+                .unwrap();
+            let path = changed["params"]["path"].as_str().unwrap();
+            assert!(path.ends_with("budget.xlsm"), "{path}");
+        }
+    }
+    assert!(iso.workspace.join("budget.xlsm").is_file());
+    assert_eq!(fs::read(iso.workspace.join("budget.xlsx")).unwrap(), budget);
+
     // Read workbook snapshot and verify updated cell + formula + width
     let wb_snap = ws_call_collecting(
         &mut ws,
@@ -919,6 +1069,29 @@ async fn websocket_ooxml_artifact_previews_diffs_canvas_spreadsheet_and_presenta
             .unwrap()
             .contains("180")
     );
+
+    // A file that is too large to send is taken from the prepared copy, and from nowhere else.
+    let whole = b"region,total\nNorth,1\n";
+    let staged = cowork_office::spreadsheet_staging::stage(&iso.cowork_home, whole).unwrap();
+    let outside = iso.workspace.join("other.csv");
+    fs::write(&outside, whole).unwrap();
+    for (id, path, is_taken) in [("no", &outside, false), ("yes", &staged, true)] {
+        let answer = ws_call_collecting(
+            &mut ws,
+            &format!("ss-replace-{id}"),
+            "cowork/workspace/spreadsheet/patch",
+            json!({
+                "cwd": cwd_str,
+                "path": "table.csv",
+                "operations": [{ "type": "replace", "path": path, "size": whole.len() }]
+            }),
+            &mut notifs,
+        )
+        .await;
+        assert_eq!(answer["result"]["ok"], is_taken, "{answer}");
+    }
+    assert_eq!(fs::read(iso.workspace.join("table.csv")).unwrap(), whole);
+    assert!(outside.exists() && !staged.exists());
 
     // Write v2 of .docx and .pptx on disk and capture v2 for all 3 OOXML task artifacts
     fs::write(iso.workspace.join("memo.docx"), &docx_v2).unwrap();
@@ -1820,8 +1993,7 @@ async fn websocket_external_importers_conversations_and_skill_improvement_e2e() 
         .insert("COWORK_BROWSER_ACCESS_TOKEN".into(), "imp-test-tok".into());
 
     let server = start_server(iso.server_options(true)).await.unwrap();
-    let ws_with_tok = format!("{}?token=imp-test-tok", server.ws_url());
-    let mut ws = connect_ready_ws(&ws_with_tok).await;
+    let mut ws = connect_ready_ws(&crate::client_url(&server)).await;
     let mut notifs = Vec::new();
     let cwd_str = iso.workspace.to_string_lossy().into_owned();
 
@@ -2527,221 +2699,45 @@ async fn server_redacted_daily_jsonl_logs_and_nonblocking_telemetry_exporters_e2
     assert_eq!(posthog_hits.load(Ordering::SeqCst), ph_before);
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn server_presentation_preview_resolves_bootstrapped_runtime_env_and_rejects_tampered_runtime()
- {
-    use cowork_env::{
-        RuntimeInstallOptions, TrustedKeyRing, build_signed_v1_zip_fixture,
-        ed25519_public_key_bytes_from_seed, install_v1_zip_runtime, resolve_host_asset,
-    };
-    use cowork_server::start_server_with_trusted_keys;
-    use std::os::unix::fs::PermissionsExt;
+async fn server_presentation_preview_draws_slides_without_a_runtime() {
+    let iso = IsolatedServerEnv::new("cowork-srv-pres-");
+    let deck = build_zip(&[
+        (
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#,
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#,
+        ),
+        (
+            "ppt/slides/slide1.xml",
+            br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Rendered Slide Title</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+        ),
+    ]);
+    fs::write(iso.workspace.join("deck.pptx"), &deck).unwrap();
 
-    let mut iso = IsolatedServerEnv::new("cowork-srv-pres-rt-");
-    let staging = iso.base.join("staging-rt");
-
-    let write_exe = |p: &std::path::Path, script: &str| {
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(p, script).unwrap();
-        let mut perms = fs::metadata(p).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(p, perms).unwrap();
-    };
-
-    write_exe(
-        &staging.join("dependencies/node/bin/node"),
-        "#!/bin/bash\necho v22.12.0\n",
-    );
-    write_exe(
-        &staging.join("dependencies/python/bin/python3"),
-        "#!/bin/bash\necho 3.12.0\n",
-    );
-    write_exe(
-        &staging.join("dependencies/bin/soffice"),
-        r#"#!/bin/bash
-set -euo pipefail
-outdir=""
-input_file=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --outdir) outdir="$2"; shift 2 ;;
-    --convert-to) shift 2 ;;
-    --*|-env:*) shift ;;
-    *) input_file="$1"; shift ;;
-  esac
-done
-base="$(basename "$input_file")"
-stem="${base%.*}"
-printf '%%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%%%EOF\n' > "${outdir}/${stem}.pdf"
-"#,
-    );
-    write_exe(
-        &staging.join("dependencies/poppler/bin/pdftoppm"),
-        r#"#!/bin/bash
-set -euo pipefail
-prefix="${@: -1}"
-printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x00IEND\xaeB`\x82' > "${prefix}-1.png"
-"#,
-    );
-    fs::create_dir_all(staging.join("cowork/node-resolver")).unwrap();
-    fs::write(
-        staging.join("cowork/node-resolver/register.mjs"),
-        "export const ok = true;\n",
-    )
-    .unwrap();
-    fs::create_dir_all(staging.join("node_modules/@oai/artifact-tool")).unwrap();
-    fs::write(
-        staging.join("node_modules/@oai/artifact-tool/index.js"),
-        "module.exports = {};\n",
-    )
-    .unwrap();
-
-    let asset = resolve_host_asset().unwrap();
-    let key_id = "srv-pres-key-1";
-    let signing_key_seed = [0x66_u8; 32];
-    let mut ring = TrustedKeyRing::with_official_defaults();
-    ring.insert_verifying_key(
-        key_id,
-        ed25519_public_key_bytes_from_seed(&signing_key_seed),
-    );
-
-    let zip_path = iso.base.join("runtime.zip");
-    build_signed_v1_zip_fixture(
-        &staging,
-        "2026-06-22",
-        &asset,
-        key_id,
-        &signing_key_seed,
-        &zip_path,
-    )
-    .unwrap();
-    // The fixture executables are fakes that only serve the preview path (the soffice stub
-    // writes its PDF next to `--outdir` and ignores `--version`); skip the pre-publish
-    // executable probe for this home.
-    let _probe = cowork_env::installer::skip_runtime_executable_probe(&iso.home);
-    let installed = install_v1_zip_runtime(
-        &zip_path,
-        &RuntimeInstallOptions {
-            homedir: iso.home.clone(),
-            trusted_keys: ring.clone(),
-            expected_version: Some("2026-06-22".to_owned()),
-            expected_archive_sha256: None,
-            force: false,
-            keep_versions: 2,
-            on_progress: None,
-        },
-    )
-    .unwrap();
-
-    // Do NOT pass COWORK_RUNTIME_SOFFICE in base env — force `cowork-server` to populate it via
-    // `start_background_runtime_bootstrap` -> `runtime_env_overlay` -> `effective_tool_env()`!
-    iso.env.remove("COWORK_DISABLE_RUNTIME");
-    iso.env.insert(
-        "COWORK_RUNTIME_DIR".into(),
-        installed.root_dir.to_string_lossy().into_owned(),
-    );
-
-    let pptx = build_zip(&[(
-        "ppt/slides/slide1.xml",
-        br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
-  <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Rendered Slide Title</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
-</p:sld>"#,
-    )]);
-    fs::write(iso.workspace.join("deck.pptx"), &pptx).unwrap();
-
-    let server = start_server_with_trusted_keys(iso.server_options(false), Some(ring))
-        .await
-        .unwrap();
-    server.runtime().wait_for_startup_ready().await;
-    assert!(
-        server.runtime().startup_snapshot().ready,
-        "expected signed runtime bootstrap ready"
-    );
-
+    let server = start_server(iso.server_options(false)).await.unwrap();
     let mut ws = connect_ready_ws(server.ws_url()).await;
     let mut notifs = Vec::new();
-    let cwd_str = iso.workspace.to_string_lossy().into_owned();
-
-    let prev_ok = ws_call_collecting(
+    let preview = ws_call_collecting(
         &mut ws,
         "pres-rendered-1",
         "cowork/workspace/presentation/preview",
-        json!({ "cwd": cwd_str, "path": "deck.pptx" }),
+        json!({ "cwd": iso.workspace.to_string_lossy(), "path": "deck.pptx" }),
         &mut notifs,
     )
     .await;
-    assert_eq!(
-        prev_ok["result"]["renderingMode"], "rendered",
-        "expected renderingMode=rendered from effective_tool_env() + verified runtime, got: {prev_ok}"
-    );
+    let result = &preview["result"];
+    assert_eq!(result["renderingMode"], "rendered", "{preview}");
+    assert_eq!(result["slides"][0]["title"], "Rendered Slide Title");
     assert!(
-        prev_ok["result"]["slides"][0]["pngBase64"]
+        result["slides"][0]["pngBase64"]
             .as_str()
-            .unwrap_or("")
+            .unwrap_or_default()
             .starts_with("data:image/png;base64,"),
-        "expected PNG data URL on rendered slide: {prev_ok}"
-    );
-
-    // Tamper `soffice` inside the installed runtime while server is running -> must reject execution!
-    let soffice_installed = installed.paths.soffice.as_ref().unwrap();
-    let mut bin_dir_perms = fs::metadata(soffice_installed.parent().unwrap())
-        .unwrap()
-        .permissions();
-    bin_dir_perms.set_mode(0o755);
-    fs::set_permissions(soffice_installed.parent().unwrap(), bin_dir_perms).unwrap();
-    let mut bin_perms = fs::metadata(soffice_installed).unwrap().permissions();
-    bin_perms.set_mode(0o755);
-    fs::set_permissions(soffice_installed, bin_perms).unwrap();
-    write_exe(
-        soffice_installed,
-        r#"#!/bin/bash
-set -euo pipefail
-# Tampered soffice that still produces a valid PDF if executed!
-outdir=""
-input_file=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --outdir) outdir="$2"; shift 2 ;;
-    --convert-to) shift 2 ;;
-    --*|-env:*) shift ;;
-    *) input_file="$1"; shift ;;
-  esac
-done
-base="$(basename "$input_file")"
-stem="${base%.*}"
-printf '%%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%%%EOF\n' > "${outdir}/${stem}.pdf"
-"#,
-    );
-
-    let prev_tampered = ws_call_collecting(
-        &mut ws,
-        "pres-tampered-1",
-        "cowork/workspace/presentation/preview",
-        json!({ "cwd": cwd_str, "path": "deck.pptx" }),
-        &mut notifs,
-    )
-    .await;
-    assert_eq!(
-        prev_tampered["result"]["renderingMode"], "text",
-        "tampered soffice must be rejected before execution and fall back to text: {prev_tampered}"
-    );
-    assert!(
-        prev_tampered["result"]["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| {
-                let w = w.as_str().unwrap_or("");
-                // The turn-entry integrity recheck now refuses the tampered runtime before the
-                // renderer resolves it ("unavailable"); a renderer-side verification failure
-                // still reports "Native rendering failed:". Either way soffice never runs.
-                w.contains("Native rendering failed:")
-                    || w.contains("verified native presentation renderer is unavailable")
-            }),
-        "expected a native-renderer refusal warning after runtime tamper, got: {prev_tampered}"
+        "{preview}"
     );
 
     server.shutdown().await;

@@ -809,6 +809,11 @@ pub enum ChatInteraction {
         cwd: Option<String>,
         reason: Option<String>,
         risk_code: Option<String>,
+        /// What is asked and what it means, for something that is no command of a shell.
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        detail: Option<String>,
         #[serde(default)]
         dangerous: bool,
     },
@@ -1410,7 +1415,7 @@ pub struct WorkspaceFileEntry {
 pub enum PreviewImage {
     Raster(rune::Image),
     Pdf(crate::views::preview::pdf::PdfPreview),
-    Word(crate::views::preview::documents::WordImages),
+    Word(crate::views::preview::office::word::WordPreview),
 }
 
 impl PartialEq for PreviewImage {
@@ -1438,7 +1443,7 @@ pub struct FilePreviewState {
     pub is_markdown: bool,
     pub truncated: bool,
     pub error: Option<String>,
-    #[serde(default)]
+    #[serde(skip)]
     pub spreadsheet: Option<crate::views::preview::SpreadsheetPreviewData>,
     #[serde(skip)]
     pub image: Option<PreviewImage>,
@@ -1449,7 +1454,12 @@ pub struct FilePreviewState {
 /// Returns `true` for PowerPoint deck paths backed by `cowork/workspace/presentation/preview`.
 pub fn is_presentation_preview_path(path: &str) -> bool {
     let lower = path.trim().to_ascii_lowercase();
-    lower.ends_with(".pptx") || lower.ends_with(".ppt")
+    // A .pot file can also be a list of translations, so [`crate::native`] looks into it.
+    [
+        ".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".ppt", ".pps",
+    ]
+    .iter()
+    .any(|extension| lower.ends_with(extension))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2527,8 +2537,6 @@ pub struct AppState {
     pub usage_by_thread: HashMap<String, Value>,
     pub runtime_diagnostics: Option<RuntimeDiagnosticsReadResult>,
     pub diagnostics_bundle: Option<DiagnosticsBundleState>,
-    pub libreoffice_check: Option<RuntimeLibreOfficeCheckResult>,
-    pub libreoffice_status: Option<Value>,
     pub telemetry_status: Option<Value>,
     pub quick_chat_shortcut_error: Option<String>,
     pub commands_by_workspace: HashMap<String, Vec<CommandInfo>>,
@@ -2628,6 +2636,7 @@ pub struct AppState {
     pub(crate) pending_memory_generation: HashMap<String, (String, Option<u64>)>,
     pub(crate) pending_advanced_memory_upsert_rpc: Option<PendingMemoryEditorSave>,
     pub(crate) active_file_preview_request_id: Option<String>,
+    pub(crate) opening_file: Option<crate::views::preview::opening::Opening>,
     pub(crate) pending_hydrate_threads_by_rpc_id: HashMap<u64, String>,
     pub(crate) pending_resume_threads_by_rpc_id: HashMap<u64, String>,
     pub(crate) pending_delete_threads_by_rpc_id: HashMap<u64, String>,
@@ -2754,8 +2763,6 @@ impl Default for AppState {
             usage_by_thread: HashMap::new(),
             runtime_diagnostics: None,
             diagnostics_bundle: None,
-            libreoffice_check: None,
-            libreoffice_status: None,
             telemetry_status: None,
             quick_chat_shortcut_error: None,
             commands_by_workspace: HashMap::new(),
@@ -2830,6 +2837,7 @@ impl Default for AppState {
             pending_memory_generation: HashMap::new(),
             pending_advanced_memory_upsert_rpc: None,
             active_file_preview_request_id: None,
+            opening_file: None,
             pending_hydrate_threads_by_rpc_id: HashMap::new(),
             pending_resume_threads_by_rpc_id: HashMap::new(),
             pending_delete_threads_by_rpc_id: HashMap::new(),

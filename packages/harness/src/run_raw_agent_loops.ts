@@ -324,9 +324,6 @@ export function buildRawLoopServerEnv(
     COWORK_REPO_ROOT: baseEnv.COWORK_REPO_ROOT?.trim() || REPO_ROOT,
     COWORK_DESKTOP_PARENT_MANAGED: "1",
     COWORK_DISABLE_BUILTIN_SKILLS: baseEnv.COWORK_DISABLE_BUILTIN_SKILLS ?? "1",
-    // No default marketplace plugin download at startup: it would add skills to the run and
-    // hold turns behind a GitHub fetch.
-    COWORK_SKIP_DEFAULT_SKILLS_BOOTSTRAP: baseEnv.COWORK_SKIP_DEFAULT_SKILLS_BOOTSTRAP ?? "1",
     COWORK_ENABLE_TASKS: "0",
     COWORK_ENABLE_WORKFLOWS: "0",
     AGENT_ENABLE_MCP: "0",
@@ -442,7 +439,12 @@ export async function startRawLoopServer(opts: {
       );
       rl.on("line", (line) => {
         if (!line.trim().startsWith("{")) return;
-        let evt: { type?: string; url?: string; wsUrl?: string };
+        let evt: {
+          type?: string;
+          url?: string;
+          wsUrl?: string;
+          browserAccessToken?: string | null;
+        };
         try {
           evt = JSON.parse(line) as typeof evt;
         } catch {
@@ -451,7 +453,11 @@ export async function startRawLoopServer(opts: {
         const resolvedUrl = evt.wsUrl ?? evt.url;
         if (evt.type === "server_listening" && resolvedUrl) {
           clearTimeout(timer);
-          resolve(resolvedUrl);
+          const url = new URL(resolvedUrl);
+          if (evt.browserAccessToken) {
+            url.searchParams.set("coworkBrowserToken", evt.browserAccessToken);
+          }
+          resolve(url.toString());
         }
       });
       serverProc.once("error", (error) => {

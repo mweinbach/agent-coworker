@@ -1267,9 +1267,9 @@ mod tests {
 
     #[test]
     fn spreadsheet_preview_mounts_in_inline_split_even_with_canvas_flag_enabled() {
-        let spreadsheet = crate::views::preview::decode_spreadsheet_preview(
+        let spreadsheet = crate::views::preview::read_spreadsheet(
             Path::new("budget.csv"),
-            b"item,cost\nCoffee,4\nTea,3\n",
+            b"item,cost\nCoffee,4\nTea,3\n".to_vec(),
             false,
         )
         .expect("csv should decode cleanly");
@@ -1331,7 +1331,11 @@ mod tests {
         s.workspaces.push(crate::state::WorkspaceRecord {
             id: "ws-1".into(),
             name: "Demo".into(),
-            path: "/tmp/demo-ws".into(),
+            // Absolute on every platform, which the dialog requires.
+            path: std::env::temp_dir()
+                .join("demo-ws")
+                .to_string_lossy()
+                .into_owned(),
             ..Default::default()
         });
         s.shell_ui.pending_trash_entry = Some(state::PendingTrashEntry {
@@ -2238,9 +2242,9 @@ mod tests {
     #[test]
     fn inline_spreadsheet_preview_gives_preview_majority_width() {
         let csv = "item,jan,feb,mar,apr\nRent,1200,1200,1200,1200\nFood,350,360,340,370\n";
-        let spreadsheet = crate::views::preview::decode_spreadsheet_preview(
+        let spreadsheet = crate::views::preview::read_spreadsheet(
             Path::new("budget.csv"),
-            csv.as_bytes(),
+            csv.as_bytes().to_vec(),
             false,
         )
         .expect("csv should decode cleanly");
@@ -2341,6 +2345,7 @@ mod tests {
                             slide_id: Some(format!("s-{idx}")),
                             title: Some(format!("Slide {}", idx + 1)),
                             png_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=".into(),
+                        ..Default::default()
                         })
                         .collect(),
                     rendering_mode: Some("rendered".into()),

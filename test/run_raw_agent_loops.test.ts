@@ -497,7 +497,6 @@ describe("raw loop tool surface and Rust server execution", () => {
     ).toBe("/run/home");
     expect(env.COWORK_DESKTOP_PARENT_MANAGED).toBe("1");
     expect(env.COWORK_DISABLE_BUILTIN_SKILLS).toBe("1");
-    expect(env.COWORK_SKIP_DEFAULT_SKILLS_BOOTSTRAP).toBe("1");
     expect(buildRawLoopServerEnv({ COWORK_REPO_ROOT: " /custom/root " }).COWORK_REPO_ROOT).toBe(
       "/custom/root",
     );
@@ -1129,7 +1128,6 @@ describe("raw loop attempts and repair", () => {
                   OPENAI_API_KEY: "sk-test-live-repair",
                   OPENAI_BASE_URL: `http://127.0.0.1:${String(port)}/v1`,
                   COWORK_DISABLE_NETWORK_TELEMETRY: "1",
-                  COWORK_SKIP_DEFAULT_SKILLS_BOOTSTRAP: "1",
                 },
               }),
             log: () => {

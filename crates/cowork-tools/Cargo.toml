@@ -17,6 +17,7 @@ cowork-env.workspace = true
 cowork-inference.workspace = true
 cowork-js-vm.workspace = true
 cowork-mcp.workspace = true
+cowork-office.workspace = true
 cowork-protocol.workspace = true
 cowork-sandbox.workspace = true
 cowork-storage.workspace = true
@@ -51,3 +52,4 @@ windows-sys.workspace = true
 [dev-dependencies]
 axum = { workspace = true, features = ["json"] }
 tempfile.workspace = true
+zip.workspace = true

@@ -8,7 +8,7 @@ use crate::docs::xml::{NodeId, Xml, escape};
 use super::format::{self, CELL, PARA, SECTION, TABLE};
 use super::spec::{Align, BlockSpec, CellSpec, Run, TextFormat, text_or_runs};
 use super::styles::Numbers;
-use super::text::{mark_paragraph, mark_run_text};
+use super::text::{mark_paragraph, mark_run_text, prune, remove_property, runs_of};
 use super::{At, Editor};
 
 /// Largest table an operation can add.
@@ -483,7 +483,7 @@ impl Editor {
         Ok((id, (width as f32 * 0.75, height as f32 * 0.75)))
     }
 
-    fn next_drawing(&mut self) -> u64 {
+    pub(super) fn next_drawing(&mut self) -> u64 {
         if self.next_drawing == 0 {
             let used = self.docx.parts.values().flat_map(|p| {
                 let xml = &p.xml;
@@ -571,23 +571,36 @@ impl Editor {
         for node in paragraphs_in(self.docx.xml(&at.part), at.node) {
             let tag = self.change_tag("ins");
             mark_paragraph(self.docx.xml_mut(&at.part), node, &tag)?;
-            let xml = self.docx.xml(&at.part);
-            let content: Vec<NodeId> = xml
-                .elements(node)
-                .filter(|n| matches!(xml.tag(*n), "r" | "hyperlink" | "fldSimple"))
-                .collect();
-            if let Some(first) = content.first() {
-                let tag = self.change_tag("ins");
-                let xml = self.docx.xml_mut(&at.part);
-                let wrapper = xml.fragment(&tag)?;
-                xml.insert_before(*first, wrapper);
-                for item in content {
-                    xml.append(wrapper, item);
-                }
-            }
+            self.mark_added(&at.part, node)?;
         }
         for row in rows_in(self.docx.xml(&at.part), at.node) {
             self.mark_row(&at.part, row, "ins")?;
+        }
+        Ok(())
+    }
+
+    /// Marks what is in a paragraph or link as a tracked insertion, and leaves other marks where
+    /// they are.
+    fn mark_added(&mut self, part: &str, holder: NodeId) -> Result<(), String> {
+        let mut wrapper = None;
+        for item in self.docx.xml(part).elements(holder).collect::<Vec<_>>() {
+            match self.docx.xml(part).tag(item) {
+                "hyperlink" | "fldSimple" => self.mark_added(part, item)?,
+                "r" | "sdt" | "smartTag" | "m:oMath" | "m:oMathPara" => {
+                    if let Some(wrapper) = wrapper {
+                        self.docx.xml_mut(part).append(wrapper, item);
+                        continue;
+                    }
+                    let tag = self.change_tag("ins");
+                    let xml = self.docx.xml_mut(part);
+                    let new = xml.fragment(&tag)?;
+                    xml.wrap(item, new);
+                    wrapper = Some(new);
+                    continue;
+                }
+                _ => {}
+            }
+            wrapper = None;
         }
         Ok(())
     }
@@ -615,17 +628,11 @@ impl Editor {
     /// Removes blocks, or marks them as deleted when changes are tracked.
     pub(super) fn delete(&mut self, part: &str, nodes: &[NodeId]) -> Result<(), String> {
         if self.track {
-            for node in nodes {
-                self.mark_gone(&At {
-                    part: part.to_owned(),
-                    node: *node,
-                })?;
-            }
-            return Ok(());
+            return self.mark_gone(part, nodes, false);
         }
+        self.keep_markers(part, nodes)?;
         for node in nodes {
             self.keep_section(part, *node)?;
-            self.keep_markers(part, *node, nodes)?;
             let xml = self.docx.xml_mut(part);
             let parent = xml.parent(*node);
             // A paragraph that still ends a section stays, but empty.
@@ -645,33 +652,123 @@ impl Editor {
         Ok(())
     }
 
-    fn mark_gone(&mut self, at: &At) -> Result<(), String> {
-        for node in paragraphs_in(self.docx.xml(&at.part), at.node) {
-            let inner = At {
-                part: at.part.clone(),
-                node,
-            };
-            let para = self.para(&inner);
-            let own = para
-                .mark_change
-                .as_ref()
-                .is_some_and(|c| c.insertion && c.author == self.options.author);
-            self.delete_range(&inner, 0, para.text.len())?;
-            if own && node == at.node {
-                let xml = self.docx.xml_mut(&at.part);
-                let parent = xml.parent(node);
-                xml.detach(node);
-                if let Some(parent) = parent {
-                    self.close(&at.part, parent)?;
+    /// The blocks between two paragraphs, or `None` when they are not in the same place.
+    pub fn between(&self, from: &At, to: &At) -> Option<Vec<NodeId>> {
+        let xml = self.docx.xml(&from.part);
+        let parent = xml.parent(from.node).filter(|_| from.part == to.part)?;
+        if xml.parent(to.node) != Some(parent) {
+            return None;
+        }
+        let inside = xml.index_in_parent(from.node) + 1..xml.index_in_parent(to.node);
+        let blocks: Vec<NodeId> = xml.children(parent).get(inside)?.to_vec();
+        if blocks.iter().any(|n| xml.is(*n, "sdt")) {
+            return None;
+        }
+        let known = |n: &NodeId| matches!(xml.tag(*n), "p" | "tbl");
+        Some(blocks.into_iter().filter(known).collect())
+    }
+
+    /// Deletes from a place in one paragraph to a place in a later one beside it, and joins what
+    /// is left of the two. Section breaks between the places go too.
+    pub fn delete_across(
+        &mut self,
+        (from, start): (&At, usize),
+        (to, end): (&At, usize),
+    ) -> Result<(), String> {
+        let part = &from.part;
+        let between = self
+            .between(from, to)
+            .ok_or("These paragraphs cannot be joined.")?;
+        self.delete_range(from, start, self.para(from).text.len())?;
+        self.delete_range(to, 0, end)?;
+        if self.track {
+            self.mark_gone(part, &between, true)?;
+        } else {
+            for node in &between {
+                self.drop_section(part, *node)?;
+            }
+            self.delete(part, &between)?;
+        }
+        self.end_goes(from)
+    }
+
+    /// Marks blocks as deleted, and takes out what this author had only added. `sections` marks
+    /// the section breaks in them too. Otherwise their paragraphs stay, but empty.
+    fn mark_gone(&mut self, part: &str, nodes: &[NodeId], sections: bool) -> Result<(), String> {
+        let fields = field_runs(self.docx.xml(part), nodes).whole;
+        // From the end, because a paragraph can take in the one after it.
+        for block in nodes.iter().rev() {
+            for node in paragraphs_in(self.docx.xml(part), *block).into_iter().rev() {
+                let at = At {
+                    part: part.to_owned(),
+                    node,
+                };
+                let para = self.para(&at);
+                self.delete_range(&at, 0, para.text.len())?;
+                for run in &fields {
+                    if self.docx.xml(part).ancestors(*run).any(|a| a == node) {
+                        self.mark_deleted(&at, *run)?;
+                    }
                 }
-            } else if para.mark_change.as_ref().is_none_or(|c| c.insertion) {
-                let tag = self.change_tag("del");
-                mark_paragraph(self.docx.xml_mut(&at.part), node, &tag)?;
+                if para.section.is_some() && !sections {
+                    continue;
+                }
+                if node != *block || !self.is_own_end(&at) {
+                    self.mark_end_deleted(&at)?;
+                } else if is_bare(self.docx.xml(part), node) {
+                    self.remove_bare(&at)?;
+                } else {
+                    // Its text was there before this author ended the paragraph after it.
+                    self.end_goes(&at)?;
+                }
+            }
+            for row in rows_in(self.docx.xml(part), *block) {
+                let xml = self.docx.xml(part);
+                if xml.path(row, &["trPr", "del"]).is_none() {
+                    self.mark_row(part, row, "del")?;
+                }
             }
         }
-        for row in rows_in(self.docx.xml(&at.part), at.node) {
-            self.mark_row(&at.part, row, "del")?;
+        Ok(())
+    }
+
+    /// Takes out a paragraph that has no text.
+    pub(super) fn remove_bare(&mut self, at: &At) -> Result<(), String> {
+        self.drop_section(&at.part, at.node)?;
+        self.keep_markers(&at.part, &[at.node])?;
+        let xml = self.docx.xml_mut(&at.part);
+        let parent = xml.parent(at.node);
+        xml.detach(at.node);
+        match parent {
+            Some(parent) => self.close(&at.part, parent),
+            None => Ok(()),
         }
+    }
+
+    /// Takes the section break out of a paragraph. The text before it gets the page settings of
+    /// the next section, which keeps the headers and footers it had from this one.
+    pub(super) fn drop_section(&mut self, part: &str, node: NodeId) -> Result<(), String> {
+        let Some(section) = self.docx.xml(part).path(node, &["pPr", "sectPr"]) else {
+            return Ok(());
+        };
+        let sections = self.docx.sections();
+        if let Some(index) = sections.iter().position(|s| s.node == Some(section)) {
+            let next = self.section_node(index + 1)?;
+            let xml = self.docx.xml_mut(part);
+            let bands: Vec<NodeId> = xml
+                .elements(section)
+                .filter(|n| matches!(xml.tag(*n), "headerReference" | "footerReference"))
+                .collect();
+            for band in bands.into_iter().rev() {
+                let known = xml
+                    .all(next, xml.tag(band))
+                    .any(|n| xml.attr(n, "type") == xml.attr(band, "type"));
+                if !known {
+                    xml.insert(next, 0, band);
+                }
+            }
+        }
+        remove_property(self.docx.xml_mut(part), section);
         Ok(())
     }
 
@@ -698,61 +795,79 @@ impl Editor {
         Ok(())
     }
 
-    /// Keeps bookmarks and comments whose other end is outside the block being removed.
-    fn keep_markers(&mut self, part: &str, node: NodeId, going: &[NodeId]) -> Result<(), String> {
+    /// Keeps fields, bookmarks, and comments whose other end is outside the blocks being removed.
+    fn keep_markers(&mut self, part: &str, going: &[NodeId]) -> Result<(), String> {
         let xml = self.docx.xml(part);
-        let pairs = [
-            ("commentRangeStart", "commentRangeEnd"),
-            ("bookmarkStart", "bookmarkEnd"),
-        ];
-        let inside = xml.descendants(node);
-        let mut moving = Vec::new();
-        let mut comments = Vec::new();
-        for item in &inside {
-            let tag = xml.tag(*item);
-            if tag == "commentReference" {
-                comments.extend(xml.attr(*item, "id").map(|v| v.into_owned()));
+        let fields = field_runs(xml, going);
+        let mut starts = fields.starts;
+        let mut ends = fields.ends;
+        let inside: Vec<NodeId> = going.iter().flat_map(|g| xml.descendants(*g)).collect();
+        let mut kept = Vec::new();
+        for item in unpaired(xml, &inside) {
+            if xml.tag(item).starts_with("comment") {
+                kept.extend(xml.attr(item, "id").map(|v| v.into_owned()));
             }
-            let Some((start, end)) = pairs.iter().find(|p| p.0 == tag || p.1 == tag) else {
-                continue;
-            };
-            let other = if tag == *start { *end } else { *start };
-            let id = xml.attr(*item, "id");
-            let paired = going.iter().any(|g| {
-                xml.descendants(*g)
-                    .iter()
-                    .any(|n| xml.is(*n, other) && xml.attr(*n, "id") == id)
-            });
-            if !paired {
-                moving.push(*item);
+            starts.push(item);
+        }
+        let mut dropped = Vec::new();
+        for item in inside.iter().filter(|n| xml.is(**n, "commentReference")) {
+            let id = xml.attr(*item, "id").unwrap_or_default().into_owned();
+            if !kept.contains(&id) {
+                // A comment goes away with the text it was about.
+                dropped.push(id);
+            } else if let Some(run) = xml.parent(*item) {
+                starts.push(run);
             }
         }
-        let next = xml.parent(node).and_then(|p| {
-            let index = xml.index_in_parent(node);
-            xml.children(p)[index + 1..]
-                .iter()
-                .copied()
-                .find(|n| xml.is(*n, "p") && !going.contains(n))
-        });
-        let xml = self.docx.xml_mut(part);
-        if let Some(next) = next {
-            let first = usize::from(xml.child(next, "pPr").is_some());
-            for (offset, item) in moving.iter().enumerate() {
-                xml.insert(next, first + offset, *item);
+        if !starts.is_empty() || !ends.is_empty() {
+            let order = paragraphs_in(xml, xml.root());
+            let holder = |item: NodeId| {
+                let para = xml.ancestors(item).find(|a| xml.is(*a, "p"));
+                let para = para.or_else(|| paragraphs_in(xml, xml.parent(item)?).first().copied());
+                order.iter().position(|p| Some(*p) == para)
+            };
+            let stays = |p: &&NodeId| !inside.contains(p);
+            // What starts something goes to the next paragraph, and what ends it to the one before.
+            let mut moves = Vec::new();
+            for (items, forward) in [(&mut starts, true), (&mut ends, false)] {
+                for item in items.drain(..) {
+                    let Some(at) = holder(item) else {
+                        continue;
+                    };
+                    let next = || order[at..].iter().find(stays).map(|p| (*p, true));
+                    let before = || order[..at].iter().rfind(stays).map(|p| (*p, false));
+                    let to = if forward {
+                        next().or_else(before)
+                    } else {
+                        before().or_else(next)
+                    };
+                    moves.extend(to.map(|to| (item, to)));
+                }
+            }
+            let xml = self.docx.xml_mut(part);
+            let mut placed: Vec<(NodeId, usize)> = Vec::new();
+            for (item, (to, front)) in moves {
+                keep_field_marks(xml, item);
+                if !front {
+                    xml.append(to, item);
+                    continue;
+                }
+                let index = match placed.iter_mut().find(|p| p.0 == to) {
+                    Some((_, index)) => {
+                        *index += 1;
+                        *index
+                    }
+                    None => {
+                        let first = usize::from(xml.child(to, "pPr").is_some());
+                        placed.push((to, first));
+                        first
+                    }
+                };
+                xml.insert(to, index, item);
             }
         }
-        // A comment goes away with the text it was about.
-        for id in comments {
-            let anchored_elsewhere = {
-                let xml = self.docx.xml(part);
-                moving.iter().any(|m| {
-                    xml.tag(*m).starts_with("comment")
-                        && xml.attr(*m, "id").as_deref() == Some(&*id)
-                })
-            };
-            if !anchored_elsewhere {
-                self.drop_comment(&id)?;
-            }
+        for id in dropped {
+            self.drop_comment(&id)?;
         }
         Ok(())
     }
@@ -822,6 +937,7 @@ impl Editor {
                 let xml = self.docx.xml_mut(part);
                 let copy = xml.clone_subtree(*node)?;
                 forget_changes(xml, copy);
+                forget_marks(xml, copy, |_, _| true);
                 for inner in std::iter::once(copy).chain(xml.descendants(copy)) {
                     if xml.is(inner, "p") {
                         xml.remove_attr(inner, "paraId");
@@ -1036,8 +1152,104 @@ fn collect(xml: &Xml, node: NodeId, tag: &str) -> Vec<NodeId> {
     out
 }
 
+/// Whether nothing but settings and marks is in a paragraph.
+pub(super) fn is_bare(xml: &Xml, para: NodeId) -> bool {
+    xml.elements(para).all(|n| {
+        matches!(xml.tag(n), "pPr" | "proofErr")
+            || PAIRS.iter().any(|p| p.0 == xml.tag(n) || p.1 == xml.tag(n))
+    })
+}
+
+/// Elements that mark the start and the end of something and share an id.
+const PAIRS: [(&str, &str); 5] = [
+    ("commentRangeStart", "commentRangeEnd"),
+    ("bookmarkStart", "bookmarkEnd"),
+    ("moveFromRangeStart", "moveFromRangeEnd"),
+    ("moveToRangeStart", "moveToRangeEnd"),
+    ("permStart", "permEnd"),
+];
+
+/// Marks from [`PAIRS`] whose other end is not among the nodes.
+pub(super) fn unpaired(xml: &Xml, nodes: &[NodeId]) -> Vec<NodeId> {
+    let mut found: Vec<(NodeId, &str, bool)> = Vec::new();
+    for node in nodes {
+        let tag = xml.tag(*node);
+        let Some(pair) = PAIRS.iter().find(|p| p.0 == tag || p.1 == tag) else {
+            continue;
+        };
+        let other = found.iter().position(|(n, start, open)| {
+            *start == pair.0
+                && *open != (tag == pair.0)
+                && xml.attr(*n, "id") == xml.attr(*node, "id")
+        });
+        match other {
+            Some(other) => {
+                found.remove(other);
+            }
+            None => found.push((*node, pair.0, tag == pair.0)),
+        }
+    }
+    found.into_iter().map(|f| f.0).collect()
+}
+
+/// The runs that begin, divide, and end the complex fields in some blocks.
+#[derive(Default)]
+pub(super) struct FieldRuns {
+    /// Of fields that begin and end in these blocks.
+    pub whole: Vec<NodeId>,
+    /// Of fields that end after them.
+    pub starts: Vec<NodeId>,
+    /// Of fields that began before them.
+    pub ends: Vec<NodeId>,
+}
+
+pub(super) fn field_runs(xml: &Xml, blocks: &[NodeId]) -> FieldRuns {
+    let mut out = FieldRuns::default();
+    let mut open: Vec<Vec<NodeId>> = Vec::new();
+    for run in blocks.iter().flat_map(|b| runs_of(xml, *b)) {
+        for mark in xml.elements(run) {
+            let kind = xml.attr(mark, "fldCharType");
+            match (xml.tag(mark), kind.as_deref()) {
+                ("fldChar", Some("begin")) => open.push(vec![run]),
+                ("fldChar", Some("end")) => match open.pop() {
+                    Some(field) => {
+                        out.whole.extend(field);
+                        out.whole.push(run);
+                    }
+                    None => out.ends.push(run),
+                },
+                ("fldChar" | "instrText" | "delInstrText", _) => match open.last_mut() {
+                    Some(field) => field.push(run),
+                    None => out.ends.push(run),
+                },
+                _ => {}
+            }
+        }
+    }
+    out.starts = open.concat();
+    for runs in [&mut out.whole, &mut out.starts, &mut out.ends] {
+        runs.dedup();
+    }
+    out
+}
+
+/// Leaves only the marks of a field in a run.
+fn keep_field_marks(xml: &mut Xml, run: NodeId) {
+    let is_field = |n: NodeId| matches!(xml.tag(n), "fldChar" | "instrText" | "delInstrText");
+    if xml.elements(run).any(is_field) {
+        for child in xml.elements(run).collect::<Vec<_>>() {
+            if !matches!(
+                xml.tag(child),
+                "rPr" | "fldChar" | "instrText" | "delInstrText"
+            ) {
+                xml.detach(child);
+            }
+        }
+    }
+}
+
 /// Turns a copy with tracked changes into its final text.
-fn forget_changes(xml: &mut Xml, root: NodeId) {
+pub(super) fn forget_changes(xml: &mut Xml, root: NodeId) {
     for node in xml.descendants(root) {
         if node == root || xml.parent(node).is_none() {
             continue;
@@ -1047,12 +1259,31 @@ fn forget_changes(xml: &mut Xml, root: NodeId) {
             .is_some_and(|p| matches!(xml.tag(p), "rPr" | "trPr" | "pPr"));
         match xml.tag(node) {
             "del" | "moveFrom" | "rPrChange" | "pPrChange" | "tblPrChange" | "tcPrChange"
-            | "trPrChange" | "commentRangeStart" | "commentRangeEnd" | "commentReference"
-            | "bookmarkStart" | "bookmarkEnd" => xml.detach(node),
+            | "trPrChange" | "moveFromRangeStart" | "moveFromRangeEnd" | "moveToRangeStart"
+            | "moveToRangeEnd" => xml.detach(node),
             "ins" | "moveTo" if in_props => xml.detach(node),
             "ins" | "moveTo" => xml.unwrap(node),
             "r" => mark_run_text(xml, node, false),
             _ => {}
+        }
+    }
+}
+
+/// Takes the marks of comments and bookmarks that `goes` picks out of a copy.
+pub(super) fn forget_marks(xml: &mut Xml, root: NodeId, goes: impl Fn(&Xml, NodeId) -> bool) {
+    for node in xml.descendants(root) {
+        let is_mark = matches!(
+            xml.tag(node),
+            "commentRangeStart"
+                | "commentRangeEnd"
+                | "commentReference"
+                | "bookmarkStart"
+                | "bookmarkEnd"
+        );
+        if is_mark && goes(xml, node) {
+            let parent = xml.parent(node);
+            xml.detach(node);
+            prune(xml, root, parent);
         }
     }
 }

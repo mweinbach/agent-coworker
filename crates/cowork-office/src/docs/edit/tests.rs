@@ -7,7 +7,7 @@ use crate::docs::content::Block;
 use crate::docs::create::{NewDocument, create};
 use crate::docs::read::{self, ReadOptions, to_markdown};
 
-fn options(track: bool) -> EditOptions {
+pub fn options(track: bool) -> EditOptions {
     EditOptions {
         author: "Ada Editor".into(),
         date: "2026-01-02T03:04:05Z".into(),
@@ -27,7 +27,7 @@ fn dot() -> Arc<[u8]> {
     out.into()
 }
 
-fn document(markdown: &str) -> Vec<u8> {
+pub fn document(markdown: &str) -> Vec<u8> {
     let spec = NewDocument {
         markdown: Some(markdown.into()),
         footer: Some(BandSpec::default()),
@@ -37,7 +37,7 @@ fn document(markdown: &str) -> Vec<u8> {
 }
 
 /// Ids of the body's blocks.
-fn ids(bytes: &[u8]) -> Vec<String> {
+pub fn ids(bytes: &[u8]) -> Vec<String> {
     let docx = Docx::open(bytes).unwrap();
     docx.body_blocks()
         .iter()
@@ -56,7 +56,7 @@ fn run_tracked(bytes: &[u8], ops: Value, track: bool) -> Result<Edited, String> 
     Ok(edited)
 }
 
-fn run(bytes: &[u8], ops: Value) -> Edited {
+pub fn run(bytes: &[u8], ops: Value) -> Edited {
     run_tracked(bytes, ops, false).unwrap()
 }
 
@@ -64,18 +64,18 @@ fn fails(bytes: &[u8], ops: Value) -> String {
     run_tracked(bytes, ops, false).map(|_| ()).unwrap_err()
 }
 
-fn body_xml(bytes: &[u8]) -> String {
+pub fn body_xml(bytes: &[u8]) -> String {
     let docx = Docx::open(bytes).unwrap();
     docx.xml(&docx.main).outer(docx.body())
 }
 
 /// Puts other XML in place of the body's contents.
-fn with_body(bytes: &[u8], inner: &str) -> Vec<u8> {
+pub fn with_body(bytes: &[u8], inner: &str) -> Vec<u8> {
     let mut docx = Docx::open(bytes).unwrap();
     let main = docx.main.clone();
     let source = docx.xml(&main).write().unwrap();
     let start = source.find("<w:body>").unwrap() + 8;
-    let end = source.find("<w:sectPr").unwrap();
+    let end = source.rfind("<w:sectPr").unwrap();
     let new = format!("{}{inner}{}", &source[..start], &source[end..]);
     docx.package.put(&main, new.into_bytes());
     docx.package.save().unwrap()
@@ -591,4 +591,241 @@ fn signed_documents_are_refused_and_untouched_ones_stay_identical() {
         )
         .contains("signed")
     );
+}
+
+/// A paragraph with these runs, or other XML, in it.
+pub fn para(inner: &str) -> String {
+    format!("<w:p>{inner}</w:p>")
+}
+
+pub fn words(text: &str) -> String {
+    format!(r#"<w:r><w:t xml:space="preserve">{text}</w:t></w:r>"#)
+}
+
+pub fn field_mark(kind: &str) -> String {
+    format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#)
+}
+
+/// A field over three paragraphs, with `after` behind its end.
+fn long_field(code: &str, after: &str) -> String {
+    let start = format!(
+        r#"{}<w:r><w:instrText xml:space="preserve"> {code} </w:instrText></w:r>{}{}"#,
+        field_mark("begin"),
+        field_mark("separate"),
+        words("Entry one")
+    );
+    let end = format!("{}{after}", field_mark("end"));
+    [start, words("Entry two"), end].map(|p| para(&p)).concat()
+}
+
+#[test]
+fn original_text_in_a_split_paragraph_is_never_removed_untracked() {
+    let bytes = document("Hello world\n\nlast");
+    let id = &ids(&bytes)[0];
+    let edited = run_tracked(
+        &bytes,
+        json!([{"op": "split_block", "block": id, "offset": 6}, {"op": "delete", "block": id}]),
+        true,
+    )
+    .unwrap();
+    let accepted = run(&edited.bytes, json!([{"op": "accept_changes"}]));
+    assert_eq!(text(&accepted.bytes), "world\n\nlast\n");
+    let rejected = run(&edited.bytes, json!([{"op": "reject_changes"}]));
+    assert_eq!(text(&rejected.bytes), text(&bytes));
+}
+
+#[test]
+fn splitting_and_joining_leaves_no_tracked_change() {
+    let plain = [para(&words("Hello world")), para(&words("last"))].concat();
+    let bytes = with_body(&document("x"), &plain);
+    let id = &ids(&bytes)[0];
+    let edited = run_tracked(
+        &bytes,
+        json!([{"op": "split_block", "block": id, "offset": 6}, {"op": "join_blocks", "block": id}]),
+        true,
+    )
+    .unwrap();
+    assert!(changes(&edited.docx).is_empty());
+    assert_eq!(text(&edited.bytes), text(&bytes));
+}
+
+#[test]
+fn updating_the_contents_changes_only_their_entries() {
+    let heading =
+        r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Chapter</w:t></w:r></w:p>"#;
+    let update = |field: &str| {
+        let bytes = with_body(&document("x"), &format!("{field}{heading}"));
+        run_tracked(&bytes, json!([{"op": "update_table_of_contents"}]), false)
+    };
+    let code = r#"TOC \o "1-3" \u"#;
+    let kept = update(&long_field(code, &words("Important"))).unwrap();
+    let shown = text(&kept.bytes);
+    assert!(shown.starts_with("Chapter\t1"), "{shown}");
+    assert!(
+        shown.contains("Important") && !shown.contains("Entry"),
+        "{shown}"
+    );
+
+    let page = r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="15840" w:h="12240"/></w:sectPr></w:pPr>"#;
+    let field = long_field(code, "");
+    let last = field.rfind("<w:p>").unwrap();
+    let ending = format!("{}{page}{}", &field[..last], &field[last + 5..]);
+    assert_eq!(update(&ending).unwrap().docx.sections().len(), 2);
+
+    // A table of figures is no list of headings.
+    let figures = long_field(r#"TOC \h \z \c "Figure""#, "");
+    assert!(update(&figures).is_err());
+    let both = update(&format!("{figures}{field}")).unwrap();
+    let shown = text(&both.bytes);
+    assert!(shown.starts_with("Entry one\n\nEntry two\n"), "{shown}");
+    assert_eq!(shown.matches("Entry").count(), 2, "{shown}");
+}
+
+#[test]
+fn a_field_keeps_both_its_marks_or_none() {
+    let field = long_field(r#"TOC \o "1-3""#, "");
+    let (before, after) = (para(&words("before")), para(&words("after")));
+    let bytes = with_body(&document("x"), &format!("{before}{field}{after}"));
+    let b = ids(&bytes);
+    let count = |bytes: &[u8]| {
+        let xml = body_xml(bytes);
+        ["begin", "separate", "end"].map(|k| xml.matches(&format!("\"{k}\"")).count())
+    };
+    for (first, last, left) in [(0, 1, 1), (1, 2, 1), (3, 4, 1), (3, 3, 1), (1, 3, 0)] {
+        let ops = json!([{"op": "delete", "block": b[first], "to": b[last]}]);
+        let edited = run(&bytes, ops.clone());
+        assert_eq!(count(&edited.bytes), [left; 3], "{first} to {last}");
+        let tracked = run_tracked(&bytes, ops, true).unwrap();
+        let rejected = run(&tracked.bytes, json!([{"op": "reject_changes"}]));
+        assert_eq!(text(&rejected.bytes), text(&bytes), "{first} to {last}");
+        let accepted = run(&tracked.bytes, json!([{"op": "accept_changes"}]));
+        assert_eq!(count(&accepted.bytes), [left; 3], "{first} to {last}");
+    }
+}
+
+#[test]
+fn both_halves_of_a_move_are_settled_together() {
+    let who = r#"w:author="Bob" w:date="2026-01-01T00:00:00Z""#;
+    let half = |id: usize, name: &str, way: &str| {
+        let (text, change) = (words(name), id + 1);
+        format!(
+            r#"<w:move{way}RangeStart w:id="{id}" {who} w:name="{name}"/><w:move{way} w:id="{change}" {who}>{text}</w:move{way}><w:move{way}RangeEnd w:id="{id}"/>"#
+        )
+    };
+    let moved = |id: usize, name: &str| {
+        let (from, to) = (half(id, name, "From"), half(id + 2, name, "To"));
+        para(&format!("{from}{}{to}", words(" mid ")))
+    };
+    let added = format!(r#"<w:ins w:id="90" {who}>{}</w:ins>"#, words("new"));
+    let inner = [moved(10, "alpha"), moved(20, "beta"), para(&added)].concat();
+    let bytes = with_body(&document("x"), &inner);
+    let found = changes(&Docx::open(&bytes).unwrap());
+    let kinds: Vec<_> = found.iter().map(|c| c.kind).collect();
+    let pair = ["moved from here", "moved here"];
+    assert_eq!(kinds, [&pair[..], &pair[..], &["insertion"][..]].concat());
+
+    let settle = |id: &str, accept: bool| {
+        let op = ["reject_changes", "accept_changes"][usize::from(accept)];
+        run(&bytes, json!([{"op": op, "changes": [id]}])).bytes
+    };
+    assert_eq!(body_xml(&settle("90", true)).matches("Range").count(), 8);
+    for id in ["11", "13"] {
+        let kept = settle(id, false);
+        let shown = text(&kept);
+        assert!(shown.starts_with("alpha mid"), "{shown}");
+        assert_eq!(shown.matches("alpha").count(), 1, "{shown}");
+        assert_eq!(body_xml(&kept).matches("Range").count(), 4);
+        let shown = text(&settle(id, true));
+        assert!(shown.trim_start().starts_with("mid alpha"), "{shown}");
+    }
+}
+
+#[test]
+fn a_table_can_be_edited_after_its_first_row_or_column_is_deleted() {
+    let bytes = document("| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |");
+    let t = &ids(&bytes)[0];
+    for first in [
+        json!({"op": "delete_rows", "table": t, "row": 1}),
+        json!({"op": "delete_columns", "table": t, "column": 1}),
+    ] {
+        let now = run(&bytes, json!([first])).outcomes[0].blocks[0].clone();
+        assert_ne!(&now, t);
+        for id in [t, &now] {
+            let more = json!({"op": "insert_rows", "table": id, "after_row": 1, "rows": [["new"]]});
+            let edited = run(&bytes, json!([first, more]));
+            assert!(text(&edited.bytes).contains("| new |"));
+        }
+    }
+}
+
+/// A numbered list with a second level, and numbers that no other list has.
+pub fn articles() -> Vec<u8> {
+    let bytes = document("1. a\n   1. b\n\npause\n\nc\n\nd");
+    let b = ids(&bytes);
+    let ops = json!([
+        {"op": "set_list", "block": b[2], "to": b[3], "kind": "number"},
+        {"op": "set_list", "block": b[2], "kind": "none"},
+    ]);
+    let bytes = run(&bytes, ops).bytes;
+    let mut docx = Docx::open(&bytes).unwrap();
+    let part = "word/numbering.xml";
+    let old = String::from_utf8(docx.package.read(part).unwrap().to_vec()).unwrap();
+    let own = old.replace(r#"w:val="%1.""#, r#"w:val="Article %1""#);
+    assert_ne!(own, old);
+    docx.package.put(part, own.into_bytes());
+    docx.package.save().unwrap()
+}
+
+#[test]
+fn a_change_of_level_keeps_the_list() {
+    let bytes = articles();
+    let label = |docx: &Docx| match &docx.body_blocks()[1] {
+        Block::Para(p) => p.label.as_ref().map(|l| l.text.clone()),
+        Block::Table(_) => None,
+    };
+    let before = label(&Docx::open(&bytes).unwrap());
+    let id = &ids(&bytes)[1];
+    let up = json!({"op": "set_list", "block": id, "kind": "number", "level": 0});
+    let down = json!({"op": "set_list", "block": id, "kind": "number", "level": 1});
+    let edited = run(&bytes, json!([up]));
+    assert_eq!(label(&edited.docx).as_deref(), Some("Article 2"));
+    let edited = run(&bytes, json!([up, down]));
+    assert_eq!(label(&edited.docx), before);
+}
+
+#[test]
+fn a_comment_in_an_empty_paragraph_starts_before_it_ends() {
+    let inner = [para(&words("one")), para(""), para(&words("two"))].concat();
+    let bytes = with_body(&document("x"), &inner);
+    let id = &ids(&bytes)[1];
+    let edited = run(
+        &bytes,
+        json!([{"op": "add_comment", "block": id, "text": "Why?"}]),
+    );
+    let xml = body_xml(&edited.bytes);
+    let at = |tag: &str| xml.find(tag).unwrap();
+    assert!(at("commentRangeStart") < at("commentRangeEnd"), "{xml}");
+    assert!(at("commentRangeEnd") < at("commentReference"), "{xml}");
+    let Block::Para(two) = &edited.docx.body_blocks()[2] else {
+        panic!("not a paragraph");
+    };
+    assert!(two.comments.is_empty());
+}
+
+#[test]
+fn a_deleted_text_box_takes_its_older_form_along() {
+    let content = format!("<w:txbxContent>{}</w:txbxContent>", para(&words("boxed")));
+    let shape = format!(
+        r#"<w:r><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml"><mc:Choice Requires="wps"><w:drawing><wp:inline><wp:extent cx="914400" cy="914400"/><wp:docPr id="1" name="Box"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr/><wps:txbx>{content}</wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice><mc:Fallback><w:pict><v:rect style="width:72pt;height:72pt"><v:textbox>{content}</v:textbox></v:rect></w:pict></mc:Fallback></mc:AlternateContent></w:r>"#
+    );
+    let inner = para(&format!("{}{shape}", words("a")));
+    let bytes = with_body(&document("x"), &inner);
+    let id = &ids(&bytes)[0];
+    let edited = run(
+        &bytes,
+        json!([{"op": "delete_text", "block": id, "start": 1, "end": 2}]),
+    );
+    let xml = body_xml(&edited.bytes);
+    assert!(!xml.contains("boxed") && !xml.contains("mc:"), "{xml}");
+    assert!(xml.contains(">a<"), "{xml}");
 }

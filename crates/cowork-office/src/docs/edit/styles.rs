@@ -303,6 +303,24 @@ impl Editor {
         Ok(next_num)
     }
 
+    /// Moves a list item to another level of its list.
+    pub(super) fn set_level(
+        &mut self,
+        part: &str,
+        para: NodeId,
+        id: i64,
+        level: usize,
+    ) -> Result<(), String> {
+        const ORDER: &[&str] = &["ilvl", "numId"];
+        let xml = self.docx.xml_mut(part);
+        let ppr = xml.ensure_first(para, "pPr")?;
+        // The list level sets the indent.
+        xml.remove_all(ppr, "ind");
+        let number = format::ensure(xml, ppr, "numPr", PARA)?;
+        format::put(xml, number, &format!(r#"<w:ilvl w:val="{level}"/>"#), ORDER)?;
+        format::put(xml, number, &format!(r#"<w:numId w:val="{id}"/>"#), ORDER)
+    }
+
     /// Puts a paragraph in a list, or takes it out of one.
     pub(super) fn set_number(
         &mut self,

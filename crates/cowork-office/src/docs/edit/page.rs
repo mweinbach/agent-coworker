@@ -7,8 +7,10 @@ use crate::docs::styles::StyleKind;
 use crate::docs::xml::{NodeId, Xml, escape};
 use crate::render::PageSelection;
 
+use super::blocks::paragraphs_in;
 use super::format::{self, SECTION, tw};
 use super::spec::{BandSpec, PageSpec};
+use super::text::{runs_of, split_after, split_before};
 use super::{At, Editor, MAIN_NS};
 
 /// Entries in one table of contents.
@@ -285,9 +287,10 @@ impl Editor {
         Ok(first.unwrap_or(block))
     }
 
-    pub(super) fn has_contents(&self) -> bool {
-        let xml = self.docx.xml(&self.docx.main);
-        !contents_fields(xml, self.docx.body()).is_empty()
+    /// How many tables of contents can be updated, and how many are left as they are.
+    pub(super) fn count_contents(&self) -> (usize, usize) {
+        let (fields, left) = contents_fields(self.docx.xml(&self.docx.main), self.docx.body());
+        (fields.len(), left)
     }
 
     /// Rebuilds every table of contents from the headings, with page numbers from the layout.
@@ -297,7 +300,7 @@ impl Editor {
             self.style_id(&format!("TOC {level}"), StyleKind::Paragraph)?;
         }
         let mut numbers: Vec<(NodeId, String)> = Vec::new();
-        let fields = contents_fields(self.docx.xml(&main), self.docx.body());
+        let (fields, _) = contents_fields(self.docx.xml(&main), self.docx.body());
         for field in fields {
             let blocks = self.docx.body_blocks();
             let mut headings: Vec<std::sync::Arc<Para>> = Vec::new();
@@ -368,24 +371,57 @@ impl Editor {
                     r#"<w:p><w:r><w:t>Add headings to fill this table of contents.</w:t></w:r></w:p>"#,
                 )?);
             }
-            // The field starts in the first entry and ends in the last.
+            // The field starts in the first entry and ends in the last. What is around it in its
+            // paragraphs stays there.
+            let (first, last) = (field.paras[0], field.paras[field.paras.len() - 1]);
+            let tail = after_run(xml, last, field.end)?;
+            let head = before_run(xml, first, field.begin)?;
+            let is_text = |n: &NodeId| !runs_of(xml, *n).is_empty();
+            let has_head = head.iter().any(is_text);
+            let has_tail = tail.iter().any(is_text)
+                || xml.path(last, &["pPr", "sectPr"]).is_some()
+                || first != last && runs_of(xml, last).first() == Some(&field.end);
             let start = xml.fragment(&format!(
                 r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve">{}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p>"#,
                 escape(&field.code)
             ))?;
+            let end = xml.fragment(r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#)?;
+            if has_tail {
+                let mut rest = last;
+                if has_head && first == last {
+                    rest = xml.fragment("<w:p/>")?;
+                    if let Some(props) = xml.child(first, "pPr") {
+                        let copy = xml.clone_subtree(props)?;
+                        xml.append(rest, copy);
+                        xml.remove_all(props, "sectPr");
+                    }
+                }
+                nodes.push(rest);
+            }
             let at = usize::from(xml.child(nodes[0], "pPr").is_some());
-            for (offset, run) in xml.children(start).to_vec().into_iter().enumerate() {
+            let lead = if has_head { &[][..] } else { &head[..] };
+            let marks: Vec<NodeId> = lead.iter().chain(xml.children(start)).copied().collect();
+            for (offset, run) in marks.into_iter().enumerate() {
                 xml.insert(nodes[0], at + offset, run);
             }
-            let end = xml.fragment(r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#)?;
-            if let Some(last) = nodes.last() {
-                xml.append(*last, end);
-            }
+            let mut place = first;
             for node in &nodes {
-                xml.insert_before(field.paras[0], *node);
+                xml.insert_after(place, *node);
+                place = *node;
             }
             for old in field.paras {
-                xml.detach(old);
+                if nodes.contains(&old) || has_head && old == first {
+                    for child in xml.children(old).to_vec() {
+                        if !xml.is(child, "pPr") && !(has_head && head.contains(&child)) {
+                            xml.detach(child);
+                        }
+                    }
+                } else {
+                    xml.detach(old);
+                }
+            }
+            for item in std::iter::once(end).chain(tail) {
+                xml.append(place, item);
             }
             self.name_blocks(&main);
         }
@@ -560,80 +596,133 @@ fn band_runs(text: &str) -> String {
 struct ContentsField {
     /// The paragraphs from the start of the field to its end.
     paras: Vec<NodeId>,
+    /// The runs where it starts and ends.
+    begin: NodeId,
+    end: NodeId,
     code: String,
     levels: usize,
 }
 
-/// Finds `TOC` fields whose paragraphs share a parent.
-fn contents_fields(xml: &Xml, body: NodeId) -> Vec<ContentsField> {
-    let mut out: Vec<ContentsField> = Vec::new();
-    for node in xml.descendants(body) {
-        if !xml.is(node, "instrText") {
-            continue;
-        }
-        let code = xml.text(node).into_owned();
-        if !code.trim_start().starts_with("TOC") {
-            continue;
-        }
-        let Some(first) = xml.ancestors(node).find(|a| xml.is(*a, "p")) else {
-            continue;
-        };
-        if out.iter().any(|f| f.paras.contains(&first)) {
-            continue;
-        }
-        let Some(parent) = xml.parent(first) else {
-            continue;
-        };
-        let mut depth = 0i32;
-        let mut started = false;
-        let mut paras = Vec::new();
-        let from = xml.index_in_parent(first);
-        'siblings: for sibling in &xml.children(parent)[from..] {
-            if !xml.is(*sibling, "p") {
-                if xml.tag(*sibling).is_empty() {
-                    continue;
-                }
-                paras.clear();
-                break;
-            }
-            paras.push(*sibling);
-            for mark in xml.descendants(*sibling) {
-                if xml.is(mark, "fldChar") {
-                    match xml.attr(mark, "fldCharType").as_deref() {
-                        Some("begin") => {
-                            depth += 1;
-                            started = true;
-                        }
-                        Some("end") => depth -= 1,
-                        _ => {}
-                    }
-                    if started && depth <= 0 {
-                        break 'siblings;
-                    }
-                }
-            }
-        }
-        if paras.is_empty() || depth > 0 {
-            continue;
-        }
-        let levels = code
-            .split_once("\\o")
-            .and_then(|(_, rest)| {
-                rest.split('"')
-                    .nth(1)?
-                    .rsplit('-')
-                    .next()?
-                    .trim()
-                    .parse::<usize>()
-                    .ok()
-            })
-            .unwrap_or(3)
-            .clamp(1, 9);
-        out.push(ContentsField {
-            paras,
-            code,
-            levels,
-        });
+/// The content of a paragraph before a run.
+fn before_run(xml: &mut Xml, para: NodeId, run: NodeId) -> Result<Vec<NodeId>, String> {
+    let mut node = run;
+    while let Some(parent) = xml.parent(node).filter(|p| *p != para) {
+        node = split_before(xml, parent, node)?;
     }
-    out
+    let before = &xml.children(para)[..xml.index_in_parent(node)];
+    let content = before.iter().copied().filter(|n| !xml.is(*n, "pPr"));
+    Ok(content.collect())
+}
+
+/// The content of a paragraph after a run.
+fn after_run(xml: &mut Xml, para: NodeId, run: NodeId) -> Result<Vec<NodeId>, String> {
+    let mut node = run;
+    while let Some(parent) = xml.parent(node).filter(|p| *p != para) {
+        split_after(xml, parent, node)?;
+        node = parent;
+    }
+    Ok(xml.children_from(para, xml.index_in_parent(node) + 1))
+}
+
+/// Whether [`Editor::fill_contents`] can do what a `TOC` field asks for. Some switches, such as
+/// `\c` for a table of figures, need entries that are not headings.
+fn can_fill(code: &str) -> bool {
+    let outside_quotes = code.split('"').step_by(2);
+    outside_quotes
+        .flat_map(|part| part.split('\\').skip(1))
+        .all(|switch| switch.starts_with(['o', 'h', 'z', 'u', 'w', 'x']))
+}
+
+fn is_contents(code: &str) -> bool {
+    let rest = code.trim_start().strip_prefix("TOC");
+    rest.is_some_and(|r| !r.starts_with(char::is_alphanumeric))
+}
+
+/// A complex field whose end has not come yet.
+struct OpenField {
+    begin: NodeId,
+    code: String,
+    in_code: bool,
+}
+
+/// Finds the `TOC` fields that can be filled, and counts those that cannot.
+fn contents_fields(xml: &Xml, body: NodeId) -> (Vec<ContentsField>, usize) {
+    let mut out: Vec<ContentsField> = Vec::new();
+    let mut left = 0;
+    let mut open: Vec<OpenField> = Vec::new();
+    let para = |run: NodeId| xml.ancestors(run).find(|a| xml.is(*a, "p"));
+    let paras = paragraphs_in(xml, body);
+    for run in paras.into_iter().flat_map(|p| runs_of(xml, p)) {
+        for mark in xml.elements(run) {
+            let kind = xml.attr(mark, "fldCharType");
+            match (xml.tag(mark), kind.as_deref()) {
+                ("fldChar", Some("begin")) => open.push(OpenField {
+                    begin: run,
+                    code: String::new(),
+                    in_code: true,
+                }),
+                ("fldChar", Some("end")) => {
+                    let Some(field) = open.pop().filter(|f| is_contents(&f.code)) else {
+                        continue;
+                    };
+                    let paras = para(field.begin)
+                        .zip(para(run))
+                        .and_then(|(first, last)| contents_paragraphs(xml, first, last))
+                        .filter(|_| can_fill(&field.code));
+                    let Some(paras) = paras else {
+                        left += 1;
+                        continue;
+                    };
+                    out.push(ContentsField {
+                        paras,
+                        begin: field.begin,
+                        end: run,
+                        levels: levels(&field.code),
+                        code: field.code,
+                    });
+                }
+                ("fldChar", _) => {
+                    if let Some(field) = open.last_mut() {
+                        field.in_code = false;
+                    }
+                }
+                ("instrText", _) => {
+                    if let Some(field) = open.last_mut().filter(|f| f.in_code) {
+                        field.code.push_str(&xml.text(mark));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (out, left)
+}
+
+/// The paragraphs of a field, unless something among them has to stay.
+fn contents_paragraphs(xml: &Xml, first: NodeId, last: NodeId) -> Option<Vec<NodeId>> {
+    let parent = xml.parent(first).filter(|p| xml.parent(last) == Some(*p))?;
+    let range = xml.index_in_parent(first)..=xml.index_in_parent(last);
+    let blocks = xml.children(parent).get(range)?;
+    let replaceable = blocks.iter().all(|n| match xml.tag(*n) {
+        "p" => *n == last || xml.path(*n, &["pPr", "sectPr"]).is_none(),
+        "" | "proofErr" | "bookmarkStart" | "bookmarkEnd" => true,
+        _ => false,
+    });
+    replaceable.then(|| blocks.iter().copied().filter(|n| xml.is(*n, "p")).collect())
+}
+
+/// How many heading levels a `TOC` field shows.
+fn levels(code: &str) -> usize {
+    code.split_once("\\o")
+        .and_then(|(_, rest)| {
+            rest.split('"')
+                .nth(1)?
+                .rsplit('-')
+                .next()?
+                .trim()
+                .parse::<usize>()
+                .ok()
+        })
+        .unwrap_or(3)
+        .clamp(1, 9)
 }

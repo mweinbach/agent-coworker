@@ -97,6 +97,31 @@ fn a_click_on_a_slicer_filters_the_pivot_table() {
 }
 
 #[test]
+fn undo_goes_on_after_the_slicer_with_the_keys_is_gone() {
+    let mut rt = wide(with_pivot(json!({"rows": ["Item"]})));
+    click(&mut rt, "A2");
+    let before = shown(&rt, "A2");
+    write_text(&mut rt, "West");
+    key(&mut rt, Key::Enter, NONE);
+    assert_eq!(shown(&rt, "A2"), "West");
+    click(&mut rt, "F2");
+    press_on(&mut rt, "sheet-pivot-rows-0");
+    pick(&mut rt, "Add slicer");
+    press_on(&mut rt, &item(0));
+    assert_eq!(chosen_items(&rt), ["Coffee"]);
+    for _ in 0..2 {
+        key(&mut rt, Key::Command('z'), CMD);
+    }
+    assert!(sheet(&rt).slicer(0).is_none());
+    key(&mut rt, Key::Command('z'), CMD);
+    assert_eq!(shown(&rt, "A2"), before);
+    for _ in 0..3 {
+        key(&mut rt, Key::Command('z'), CMD | SHIFT);
+    }
+    assert_eq!(chosen_items(&rt), ["Coffee"]);
+}
+
+#[test]
 fn several_items_can_be_chosen_without_the_keyboard() {
     let mut rt = wide(with_slicer());
     press_on(&mut rt, &part("several"));

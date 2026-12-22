@@ -737,7 +737,7 @@ impl ServerRuntimeState {
             }
 
             "cowork/workspace/office/open" | "cowork/workspace/office/save" => {
-                let (requested_cwd, path, save, include_file) =
+                let (requested_cwd, path, include_file, save) =
                     if method == "cowork/workspace/office/save" {
                         let mut req: OfficeSaveParams = parse_strict_required(method, raw_params)?;
                         req.path = require_non_empty_trimmed(method, "path", &req.path)?;
@@ -760,14 +760,14 @@ impl ServerRuntimeState {
                                 format!("{method}: invalid change IDs or excessive batch size"),
                             ));
                         }
-                        (req.cwd.take(), req.path.clone(), Some(req), false)
+                        (req.cwd.take(), req.path.clone(), false, Some(req))
                     } else {
                         let req: OfficeOpenParams = parse_strict_required(method, raw_params)?;
                         (
                             req.cwd,
                             require_non_empty_trimmed(method, "path", &req.path)?,
-                            None,
                             req.include_file,
+                            None,
                         )
                     };
                 let cwd_raw = validate_optional_non_empty_trimmed(method, "cwd", &requested_cwd)?;
@@ -816,14 +816,9 @@ impl ServerRuntimeState {
                 let cwd = self
                     .resolve_workspace_path(cwd_raw.as_deref(), method)
                     .map_err(|m| JsonRpcLiteError::new(error_codes::INVALID_PARAMS, m))?;
-                let effective_env = self.effective_tool_env();
-                let trusted_keys = self.runtime_trusted_keys.read().clone();
                 let res = preview_presentation_file(PresentationPreviewRequest {
                     cwd: &cwd,
                     file_path: &file_path,
-                    soffice_runner: Some(&self.soffice_runner),
-                    env: &effective_env,
-                    trusted_keys: Some(&trusted_keys),
                     timeout_ms: None,
                 })
                 .await;

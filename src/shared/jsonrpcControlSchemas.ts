@@ -2286,8 +2286,8 @@ const officeSaveSchema = officeFileSchema.extend({
     .max(10_000)
     .refine((order) => new Set(order).size === order.length)
     .optional(),
-  file: nonEmptyTrimmedStringSchema.optional(),
   saveAs: optionalNonEmptyTrimmedStringSchema,
+  file: nonEmptyTrimmedStringSchema.optional(),
 });
 
 const officeResultSchema = z.discriminatedUnion("ok", [

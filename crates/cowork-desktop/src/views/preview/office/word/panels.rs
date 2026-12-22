@@ -3,7 +3,7 @@
 use cowork_office::docs::edit::Comment;
 use cowork_office::docs::session::Session;
 use rune::{El, Key, ScrollSpec, TextEdit, Tx, col, row, text};
-use rune_kit::{ControlSize, Kit, Spinner, TextArea, TextInput};
+use rune_kit::{ControlSize, Kit, TextArea, TextInput};
 
 use super::{Draft, Find, Slot, Word, bar, choose, edit, input, pages, settle};
 use crate::state::AppState;
@@ -23,6 +23,7 @@ const COMMENTS: f32 = 252.;
 pub(in crate::views::preview::office) fn editor(
     s: &AppState,
     e: &OfficeEditor,
+    word: &Word,
     k: &Kit,
     t: &ThemeTokens,
 ) -> El {
@@ -32,16 +33,9 @@ pub(in crate::views::preview::office) fn editor(
         .h_full()
         .min_w(0.)
         .min_h(0.)
-        .fill(t.panel_bg);
-    let Some(word) = e.word.as_deref() else {
-        return if e.error.is_some() {
-            pane.child(notice(e, k, t))
-        } else {
-            pane.center()
-                .child(Spinner::new().size(18.).color(t.accent).build(k))
-        };
-    };
-    pane = pane.child(bar::toolbar(word, k, t)).child(hairline(t));
+        .fill(t.panel_bg)
+        .child(bar::toolbar(word, k, t))
+        .child(hairline(t));
     if e.leave.is_some() || e.error.is_some() {
         pane = pane.child(notice(e, k, t));
     }

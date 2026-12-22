@@ -203,6 +203,7 @@ static SCENES: &[SceneEntry] = &[
     ("comparison-csv", scene_comparison_csv),
     ("word", scene_word),
     ("word-editor", scene_word_editor),
+    ("slides-editor", scene_slides_editor),
     ("file-starters", scene_file_starters),
     ("quick-chat", scene_quick_chat),
     ("thread-window", scene_thread_window),
@@ -508,6 +509,51 @@ fn show_sample_document(state: &mut AppState, edit: bool) {
     if let Err(err) = views::preview::office::word::example::show(state, edit) {
         eprintln!("Could not open the sample document: {err}");
     }
+}
+
+/// The slide editor with a small deck. `COWORK_SCENE_SLIDES` poses it: `select`, `type`,
+/// `insert`, `layout`, `fill`, or `show` for the slide show.
+fn scene_slides_editor(state: &mut AppState) {
+    scene_comparison(state);
+    let spec = serde_json::json!({
+        "theme": "clean",
+        "title": "Third quarter review",
+        "slides": [
+            {"layout": "title", "title": "Third quarter review", "subtitle": "What changed, and what we do next"},
+            {"layout": "content", "title": "Growth came from existing customers", "notes": "Lead with retention.",
+                "body": ["Net revenue retention rose to 118%", "New customers were flat against last year", "Pricing changes land in the fourth quarter"]},
+            {"layout": "chart", "title": "Subscriptions now carry the quarter", "body": "Services shrank by choice.",
+                "chart": {"type": "column", "categories": ["Q4", "Q1", "Q2", "Q3"], "series": [
+                    {"name": "Subscriptions", "values": [4.1, 4.6, 5.2, 6.4]},
+                    {"name": "Services", "values": [2.2, 2.1, 1.9, 1.8]}]}},
+            {"layout": "table", "title": "Results by region", "table": {"rows": [
+                ["Region", "Revenue", "Growth"], ["North America", "$4.1M", "+18%"], ["Europe", "$2.7M", "+11%"]]}},
+            {"layout": "closing", "title": "Approve the build plan", "body": "We need a decision this month."}
+        ]
+    });
+    let deck = spec
+        .as_object()
+        .ok_or("The sample is not an object.".to_owned())
+        .and_then(|spec| cowork_office::slides::create(spec, &Default::default()))
+        .and_then(|(deck, _)| deck.save());
+    let deck = match deck {
+        Ok(deck) => deck,
+        Err(err) => return eprintln!("Could not build the sample deck: {err}"),
+    };
+    let preview = state::FilePreviewState {
+        workspace_id: "ws-demo".into(),
+        path: "Quarterly review.pptx".into(),
+        title: "Quarterly review.pptx".into(),
+        is_binary: true,
+        presentation: Some(Box::default()),
+        ..Default::default()
+    };
+    state.dispatch(Action::Shell(ShellAction::OpenFilePreview(Box::new(
+        preview,
+    ))));
+    state.shell_ui.preview_maximized = true;
+    state.preview_ui.active_slide = 1;
+    views::preview::office::open_sample(state, &deck);
 }
 
 fn seed_vendor_handoff(state: &mut AppState, open: bool) {

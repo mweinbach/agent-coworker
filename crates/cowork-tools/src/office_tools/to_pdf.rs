@@ -27,7 +27,7 @@ impl BuiltinTool for OfficeToPdfTool {
     }
 
     fn description(&self) -> &str {
-        "Convert, export, or save a Word document (.docx), Excel spreadsheet or workbook (.xlsx, .xls), or PowerPoint presentation or slides (.pptx) as a new PDF file with selectable text and links. The Office file stays as it is. Check the result with pdf_render."
+        "Convert, export, or save a Word document (.docx), Excel spreadsheet or workbook (.xlsx, .xls), or PowerPoint slides (.pptx) as a new PDF file with selectable text and links. The Office file stays as it is. Check the result with pdf_render."
     }
 
     fn input_schema(&self) -> Value {

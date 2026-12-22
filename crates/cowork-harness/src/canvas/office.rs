@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use cowork_config::{ConfigError, with_file_lock_sync};
+use cowork_office::slides::Deck;
 use cowork_protocol::office::{OfficeContent, OfficeSaveParams, OfficeSnapshot};
 use data_encoding::BASE64;
 use serde::Serialize;
@@ -62,10 +63,20 @@ impl From<ConfigError> for OfficeError {
     }
 }
 
+/// A file that travels whole has to fit in one WebSocket frame as base64.
+const MAX_INLINE_FILE_BYTES: usize = 28 * 1024 * 1024;
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
 fn document_kind(path: &Path) -> Result<&'static str, OfficeError> {
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) if ["docx", "docm"].iter().any(|w| ext.eq_ignore_ascii_case(w)) => Ok("word"),
-        Some(ext) if ext.eq_ignore_ascii_case("pptx") => Ok("slides"),
+    match extension(path).as_str() {
+        "docx" | "docm" => Ok("word"),
+        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => Ok("slides"),
         _ => Err(OfficeError::new(
             "unsupported_format",
             "Choose a .docx or .pptx file.",
@@ -121,36 +132,48 @@ fn decode(bytes: &[u8], kind: &str) -> Result<OfficeContent, OfficeError> {
     Ok(content)
 }
 
-/// What a client that edits the file itself gets in place of its blocks.
-fn whole_file(kind: &str) -> OfficeContent {
-    OfficeContent {
+/// Opens the file to check it, and describes it for an editor that holds the whole file.
+fn whole_file(bytes: &[u8], kind: &str) -> Result<OfficeContent, OfficeError> {
+    let page_count = if kind == "slides" {
+        Deck::open(bytes).and_then(|deck| Ok(deck.slides()?.len()))
+    } else {
+        Docx::open(bytes).map(|_| 1)
+    };
+    Ok(OfficeContent {
         kind: kind.to_owned(),
-        page_count: 1,
+        page_count: page_count.map_err(|m| OfficeError::new("parse_error", m))?,
         blocks: Vec::new(),
-    }
+    })
 }
 
-fn require_word(kind: &str) -> Result<(), OfficeError> {
-    if kind == "word" {
-        return Ok(());
-    }
-    Err(OfficeError::new(
-        "unsupported_format",
-        "Only Word documents can be sent as a whole file.",
-    ))
-}
-
-/// Reads an edited Word file from the wire. A file that cannot be opened must not replace one that
-/// can.
-fn received_file(encoded: &str) -> Result<Vec<u8>, OfficeError> {
-    if encoded.len() > MAX_WIRE_BYTES {
+/// The file an editor sends back. One that cannot be opened must not replace one that can.
+fn received_file(
+    file: &str,
+    kind: &str,
+    destination: &Path,
+    is_copy: bool,
+) -> Result<(Vec<u8>, OfficeContent), OfficeError> {
+    if file.len() / 4 * 3 > MAX_INLINE_FILE_BYTES {
         return Err(OfficeError::too_large());
     }
     let bytes = BASE64
-        .decode(encoded.as_bytes())
-        .map_err(|_| OfficeError::new("parse_error", "The edited file was not sent correctly."))?;
-    Docx::open(&bytes).map_err(|m| OfficeError::new("parse_error", m))?;
-    Ok(bytes)
+        .decode(file.as_bytes())
+        .map_err(|_| OfficeError::new("parse_error", "The edited file did not arrive whole."))?;
+    let content = whole_file(&bytes, kind)?;
+    if kind != "slides" {
+        return Ok((bytes, content));
+    }
+    // A presentation gets the type that its name asks for.
+    let named = Deck::open(&bytes).and_then(|mut deck| {
+        deck.set_file_kind(&destination.to_string_lossy())?;
+        deck.save()
+    });
+    match named {
+        Ok(bytes) => Ok((bytes, content)),
+        Err(message) if is_copy => Err(OfficeError::new("unsupported_format", message)),
+        // A file that already had the wrong name keeps it.
+        Err(_) => Ok((bytes, content)),
+    }
 }
 
 pub fn open(
@@ -162,11 +185,10 @@ pub fn open(
     let kind = document_kind(&path)?;
     let (bytes, version) = read_archive(&root, &path)?;
     let (content, file) = if include_file {
-        require_word(kind)?;
-        if BASE64.encode_len(bytes.len()) > MAX_WIRE_BYTES {
+        if bytes.len() > MAX_INLINE_FILE_BYTES {
             return Err(OfficeError::too_large());
         }
-        (whole_file(kind), Some(BASE64.encode(&bytes)))
+        (whole_file(&bytes, kind)?, Some(BASE64.encode(&bytes)))
     } else {
         (decode(&bytes, kind)?, None)
     };
@@ -186,10 +208,21 @@ pub fn save(
 ) -> Result<OfficeSnapshot, OfficeError> {
     let (root, source) = resolve_existing_workspace_file(cwd, &req.path)?;
     let kind = document_kind(&source)?;
+    let has_blocks = !req.changes.is_empty() || req.slide_order.is_some();
+    if req.file.is_some() && has_blocks {
+        return Err(OfficeError::new(
+            "unsupported_format",
+            "Send either the edited file or a list of changes.",
+        ));
+    }
     let destination = match &req.save_as {
         Some(target) => {
             let (_, path) = resolve_new_workspace_file(&root, target)?;
-            if document_kind(&path)? != kind {
+            let same = match req.file {
+                Some(_) if kind == "slides" => document_kind(&path)? == kind,
+                _ => extension(&path) == extension(&source),
+            };
+            if !same {
                 return Err(OfficeError::new(
                     "unsupported_format",
                     "Keep the original file extension when saving a copy.",
@@ -200,20 +233,12 @@ pub fn save(
         None => source.clone(),
     };
 
-    let sent = match &req.file {
-        Some(_) if !req.changes.is_empty() || req.slide_order.is_some() => {
-            return Err(OfficeError::new(
-                "parse_error",
-                "Send either the edited file or a list of changes.",
-            ));
-        }
-        Some(encoded) => {
-            require_word(kind)?;
-            Some(received_file(encoded)?)
-        }
+    let is_copy = req.save_as.is_some();
+    let received = match &req.file {
+        Some(file) => Some(received_file(file, kind, &destination, is_copy)?),
         None => None,
     };
-    let unchanged = sent.is_none() && req.changes.is_empty() && req.slide_order.is_none();
+    let unchanged = received.is_none() && !has_blocks;
 
     // Serialize competing writes through the same cross-process lock as text
     // documents. Save As uses a non-overwriting link for the destination.
@@ -225,14 +250,14 @@ pub fn save(
                 return Err(CanvasOpError::Conflict.into());
             }
             // A failed edit or an oversized result must never replace a valid file.
-            let (edited, content) = match sent {
-                Some(bytes) => (bytes, whole_file(kind)),
+            let (edited, content) = match received {
+                Some(received) => received,
                 None => {
-                    let edited = if unchanged {
-                        original
-                    } else {
+                    let edited = if has_blocks {
                         edit_office(&original, kind, &req.changes, req.slide_order.as_deref())
                             .map_err(|message| OfficeError::new("parse_error", message))?
+                    } else {
+                        original
                     };
                     let content = decode(&edited, kind)?;
                     (edited, content)

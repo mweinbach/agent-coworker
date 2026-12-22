@@ -1,21 +1,7 @@
-#[cfg(unix)]
-use std::collections::HashMap;
 use std::io::{Cursor, Write};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
-use std::path::Path;
 use std::path::PathBuf;
-#[cfg(unix)]
-use std::time::Duration;
 
 use cowork_config::canonicalize_sync;
-#[cfg(unix)]
-use cowork_env::{
-    RuntimeInstallOptions, SofficeRunner, SofficeRunnerConfig, TrustedKeyRing,
-    build_signed_v1_zip_fixture, ed25519_public_key_pem_from_seed, install_v1_zip_runtime,
-    parse_ed25519_verifying_key, resolve_host_asset,
-};
 use cowork_harness::canvas::{
     CanvasDocumentOpenRequest, CanvasDocumentOpenResult, CanvasDocumentPersistenceService,
     CanvasDocumentRevisionResult, CanvasDocumentSaveAsRequest, CanvasDocumentSaveRequest,
@@ -33,8 +19,6 @@ use cowork_harness::presentation::{
     PresentationPreviewRequest, PresentationPreviewResult, preview_presentation_file,
 };
 use cowork_harness::tasks::{ArtifactBlobInput, ArtifactComparisonService, ArtifactPreviewService};
-#[cfg(unix)]
-use cowork_sandbox::SandboxManager;
 #[cfg(unix)]
 use data_encoding::BASE64;
 use serde_json::json;
@@ -1014,340 +998,102 @@ async fn canvas_save_as_conflict_never_hashes_symlinked_outside_target() {
     }
 }
 
-#[cfg(unix)]
-fn write_executable(path: &Path, body: &str) {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    std::fs::write(path, body).unwrap();
-    let mut perms = std::fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(path, perms).unwrap();
-}
-
-#[cfg(unix)]
 #[tokio::test]
-async fn presentation_preview_renders_via_sandboxed_soffice_and_falls_back_to_svg_text() {
-    let (_guard, root) = canonical_temp_dir("cowork-pres-");
-    let ws = root.join("workspace");
-    let home = root.join("home");
-    let runtime_bin = root.join("runtime-bin");
-    std::fs::create_dir_all(&ws).unwrap();
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&runtime_bin).unwrap();
+async fn presentation_preview_draws_slides_and_falls_back_to_text() {
+    let (_guard, ws) = canonical_temp_dir("cowork-pres-");
+    let slide = |text: &str| {
+        format!(
+            r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="6858000" cy="914400"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        )
+    };
+    let (first, second) = (
+        slide("Quarterly Strategy &amp; Roadmap"),
+        slide("Next steps"),
+    );
+    let deck = build_zip(&[
+        (
+            "_rels/.rels",
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+        ),
+        (
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst><p:sldSz cx="9144000" cy="5143500"/></p:presentation>"#,
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>"#,
+        ),
+        ("ppt/slides/slide1.xml", first.as_bytes()),
+        ("ppt/slides/slide2.xml", second.as_bytes()),
+    ]);
+    std::fs::write(ws.join("strategy.pptx"), &deck).unwrap();
+    std::fs::write(ws.join("template.potx"), &deck).unwrap();
+    // A package without a presentation part cannot be drawn, but its text can be read.
+    std::fs::write(
+        ws.join("loose.pptx"),
+        build_zip(&[("ppt/slides/slide1.xml", first.as_bytes())]),
+    )
+    .unwrap();
+    std::fs::write(ws.join("broken.pptx"), b"not a zip file").unwrap();
 
-    let pptx = build_zip(&[(
-        "ppt/slides/slide1.xml",
-        br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
-  <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Quarterly Strategy &amp; Roadmap</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
-</p:sld>"#,
-    )]);
-    std::fs::write(ws.join("strategy.pptx"), &pptx).unwrap();
+    let preview = async |file_path: &str, timeout_ms: u64| {
+        preview_presentation_file(PresentationPreviewRequest {
+            cwd: &ws,
+            file_path,
+            timeout_ms: Some(timeout_ms),
+        })
+        .await
+    };
 
-    // 1. Without runtime binaries -> text-only SVG fallback
-    let empty_env = HashMap::new();
-    let fallback = preview_presentation_file(PresentationPreviewRequest {
-        cwd: &ws,
-        file_path: "strategy.pptx",
-        soffice_runner: None,
-        env: &empty_env,
-        trusted_keys: None,
-        timeout_ms: Some(5_000),
-    })
-    .await;
-    match fallback {
-        PresentationPreviewResult::Ok {
+    for name in ["strategy.pptx", "template.potx"] {
+        let PresentationPreviewResult::Ok {
             slides,
             rendering_mode,
             warnings,
             ..
-        } => {
-            assert_eq!(rendering_mode.as_deref(), Some("text"));
-            assert_eq!(slides.len(), 1);
-            assert!(
-                slides[0]
-                    .png_base64
-                    .starts_with("data:image/svg+xml;base64,")
-            );
-            let svg_bytes = BASE64
-                .decode(
-                    slides[0]
-                        .png_base64
-                        .trim_start_matches("data:image/svg+xml;base64,")
-                        .as_bytes(),
-                )
-                .unwrap();
-            let svg_str = String::from_utf8(svg_bytes).unwrap();
-            assert!(svg_str.contains("Quarterly Strategy &amp; Roadmap"));
-            assert!(!warnings.unwrap_or_default().is_empty());
+        } = preview(name, 60_000).await
+        else {
+            panic!("{name} was not drawn");
+        };
+        assert_eq!(rendering_mode.as_deref(), Some("rendered"));
+        assert_eq!(warnings, Some(Vec::new()));
+        assert_eq!(slides.len(), 2);
+        assert_eq!(slides[0].slide_id.as_deref(), Some("256"));
+        assert_eq!(
+            slides[0].title.as_deref(),
+            Some("Quarterly Strategy & Roadmap")
+        );
+        assert_eq!(slides[1].title.as_deref(), Some("Next steps"));
+        for slide in &slides {
+            let data = slide.png_base64.strip_prefix("data:image/png;base64,");
+            let png = BASE64.decode(data.unwrap().as_bytes()).unwrap();
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            // The width and height sit right after the first chunk's name.
+            assert_eq!(png[16..20], 1600u32.to_be_bytes());
+            assert_eq!(png[20..24], 900u32.to_be_bytes());
         }
-        other => panic!("expected text fallback ok, got {other:?}"),
+        assert_ne!(slides[0].png_base64, slides[1].png_base64);
     }
 
-    // 2. Unsigned runtime scripts without `runtime.json` + Ed25519 signature MUST be rejected before execution!
-    let unsigned_soffice = runtime_bin.join("soffice");
-    write_executable(
-        &unsigned_soffice,
-        r#"#!/bin/bash
-set -euo pipefail
-outdir=""
-input_file=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --outdir) outdir="$2"; shift 2 ;;
-    --convert-to) shift 2 ;;
-    --*|-env:*) shift ;;
-    *) input_file="$1"; shift ;;
-  esac
-done
-base="$(basename "$input_file")"
-stem="${base%.*}"
-printf '%%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%%%EOF\n' > "${outdir}/${stem}.pdf"
-"#,
-    );
-    let unsigned_pdftoppm = runtime_bin.join("pdftoppm");
-    write_executable(
-        &unsigned_pdftoppm,
-        r#"#!/bin/bash
-set -euo pipefail
-prefix="${@: -1}"
-printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x00IEND\xaeB`\x82' > "${prefix}-1.png"
-"#,
-    );
+    let PresentationPreviewResult::Ok {
+        slides,
+        rendering_mode,
+        warnings,
+        ..
+    } = preview("loose.pptx", 60_000).await
+    else {
+        panic!("expected a text preview");
+    };
+    assert_eq!(rendering_mode.as_deref(), Some("text"));
+    assert!(!warnings.unwrap_or_default().is_empty());
+    let data = slides[0]
+        .png_base64
+        .strip_prefix("data:image/svg+xml;base64,");
+    let svg = String::from_utf8(BASE64.decode(data.unwrap().as_bytes()).unwrap()).unwrap();
+    assert!(svg.contains("Quarterly Strategy &amp; Roadmap"));
 
-    let runner = SofficeRunner::new(SofficeRunnerConfig {
-        max_concurrent: 2,
-        default_timeout: Duration::from_secs(10),
-        sandbox_manager: SandboxManager::new(),
-        homedir: home.clone(),
-    });
-
-    let mut unsigned_env = HashMap::new();
-    unsigned_env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
-    unsigned_env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
-    unsigned_env.insert(
-        "COWORK_RUNTIME_SOFFICE".to_owned(),
-        unsigned_soffice.to_string_lossy().into_owned(),
-    );
-    unsigned_env.insert(
-        "COWORK_RUNTIME_PDFTOPPM".to_owned(),
-        unsigned_pdftoppm.to_string_lossy().into_owned(),
-    );
-    let unsigned_res = preview_presentation_file(PresentationPreviewRequest {
-        cwd: &ws,
-        file_path: "strategy.pptx",
-        soffice_runner: Some(&runner),
-        env: &unsigned_env,
-        trusted_keys: None,
-        timeout_ms: Some(5_000),
-    })
-    .await;
-    match unsigned_res {
-        PresentationPreviewResult::Ok {
-            rendering_mode,
-            warnings,
-            ..
-        } => {
-            assert_eq!(
-                rendering_mode.as_deref(),
-                Some("text"),
-                "unsigned soffice/pdftoppm must NEVER return renderingMode=rendered"
-            );
-            let warns = warnings.unwrap_or_default();
-            assert!(
-                warns.iter().any(|w| w.contains("Native rendering failed:")),
-                "expected Native rendering failed warning on unsigned runtime, got {warns:?}"
-            );
-        }
-        other => panic!("expected text fallback on unsigned runtime, got {other:?}"),
-    }
-
-    // 3. With Ed25519-signed managed runtime + SofficeRunner + pdftoppm -> native PNG rendering (`renderingMode: "rendered"`)
-    let staging = root.join("staging");
-    write_executable(
-        &staging.join("dependencies/node/bin/node"),
-        "#!/bin/bash\necho v22.12.0\n",
-    );
-    write_executable(
-        &staging.join("dependencies/python/bin/python3"),
-        "#!/bin/bash\necho 3.12.0\n",
-    );
-    write_executable(
-        &staging.join("dependencies/bin/soffice"),
-        r#"#!/bin/bash
-set -euo pipefail
-outdir=""
-input_file=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --outdir) outdir="$2"; shift 2 ;;
-    --convert-to) shift 2 ;;
-    --*|-env:*) shift ;;
-    *) input_file="$1"; shift ;;
-  esac
-done
-base="$(basename "$input_file")"
-stem="${base%.*}"
-printf '%%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%%%EOF\n' > "${outdir}/${stem}.pdf"
-"#,
-    );
-    write_executable(
-        &staging.join("dependencies/poppler/bin/pdftoppm"),
-        r#"#!/bin/bash
-set -euo pipefail
-prefix="${@: -1}"
-printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x00IEND\xaeB`\x82' > "${prefix}-1.png"
-"#,
-    );
-    std::fs::create_dir_all(staging.join("cowork/node-resolver")).unwrap();
-    std::fs::write(
-        staging.join("cowork/node-resolver/register.mjs"),
-        "export const ok = true;\n",
-    )
-    .unwrap();
-    std::fs::create_dir_all(staging.join("node_modules/@oai/artifact-tool")).unwrap();
-    std::fs::write(
-        staging.join("node_modules/@oai/artifact-tool/index.js"),
-        "module.exports = {};\n",
-    )
-    .unwrap();
-
-    let asset = resolve_host_asset().unwrap();
-    let key_id = "test-pres-key-1";
-    let signing_key_seed = [0x55_u8; 32];
-    let mut ring = TrustedKeyRing::with_official_defaults();
-    let public_key_pem = ed25519_public_key_pem_from_seed(&signing_key_seed);
-    ring.insert_verifying_key(
-        key_id,
-        parse_ed25519_verifying_key(&public_key_pem).unwrap(),
-    );
-
-    let zip_path = root.join("runtime-pres.zip");
-    build_signed_v1_zip_fixture(
-        &staging,
-        "2026-06-22",
-        &asset,
-        key_id,
-        &signing_key_seed,
-        &zip_path,
-    )
-    .unwrap();
-    // The fixture executables are fakes that only serve the preview path (the soffice stub
-    // writes its PDF next to `--outdir` and ignores `--version`); skip the pre-publish
-    // executable probe for this home.
-    let _probe = cowork_env::installer::skip_runtime_executable_probe(&home);
-    let installed = install_v1_zip_runtime(
-        &zip_path,
-        &RuntimeInstallOptions {
-            homedir: home.clone(),
-            trusted_keys: ring.clone(),
-            expected_version: Some("2026-06-22".to_owned()),
-            expected_archive_sha256: None,
-            force: false,
-            keep_versions: 2,
-            on_progress: None,
-        },
-    )
-    .unwrap();
-
-    let mut env = HashMap::new();
-    env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
-    env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
-    env.insert(
-        "COWORK_RUNTIME_DIR".to_owned(),
-        installed.root_dir.to_string_lossy().into_owned(),
-    );
-    env.insert(
-        "COWORK_RUNTIME_SOFFICE".to_owned(),
-        installed
-            .paths
-            .soffice
-            .as_ref()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
-    );
-    env.insert(
-        "COWORK_RUNTIME_PDFTOPPM".to_owned(),
-        installed
-            .paths
-            .pdftoppm
-            .as_ref()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
-    );
-
-    let rendered = preview_presentation_file(PresentationPreviewRequest {
-        cwd: &ws,
-        file_path: "strategy.pptx",
-        soffice_runner: Some(&runner),
-        env: &env,
-        trusted_keys: Some(&ring),
-        timeout_ms: Some(10_000),
-    })
-    .await;
-    match rendered {
-        PresentationPreviewResult::Ok {
-            slides,
-            rendering_mode,
-            warnings,
-            ..
-        } => {
-            assert_eq!(rendering_mode.as_deref(), Some("rendered"));
-            assert_eq!(slides.len(), 1);
-            assert!(slides[0].png_base64.starts_with("data:image/png;base64,"));
-            assert!(warnings.unwrap_or_default().is_empty());
-        }
-        other => panic!("expected native rendered ok, got {other:?}"),
-    }
-
-    // 4. Tampering an entrypoint inside the installed runtime MUST be rejected by Ed25519 integrity verification!
-    let installed_pdftoppm = installed.paths.pdftoppm.as_ref().unwrap();
-    let mut dir_perms = std::fs::metadata(installed_pdftoppm.parent().unwrap())
-        .unwrap()
-        .permissions();
-    dir_perms.set_mode(0o755);
-    std::fs::set_permissions(installed_pdftoppm.parent().unwrap(), dir_perms).unwrap();
-    let mut file_perms = std::fs::metadata(installed_pdftoppm).unwrap().permissions();
-    file_perms.set_mode(0o755);
-    std::fs::set_permissions(installed_pdftoppm, file_perms).unwrap();
-    write_executable(
-        installed_pdftoppm,
-        r#"#!/bin/bash
-set -euo pipefail
-# Tampered script that still emits a valid PNG if executed!
-prefix="${@: -1}"
-printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x00IEND\xaeB`\x82' > "${prefix}-1.png"
-"#,
-    );
-
-    let tampered_res = preview_presentation_file(PresentationPreviewRequest {
-        cwd: &ws,
-        file_path: "strategy.pptx",
-        soffice_runner: Some(&runner),
-        env: &env,
-        trusted_keys: Some(&ring),
-        timeout_ms: Some(5_000),
-    })
-    .await;
-    match tampered_res {
-        PresentationPreviewResult::Ok {
-            rendering_mode,
-            warnings,
-            ..
-        } => {
-            assert_eq!(
-                rendering_mode.as_deref(),
-                Some("text"),
-                "tampered pdftoppm must NEVER return renderingMode=rendered"
-            );
-            let warns = warnings.unwrap_or_default();
-            assert!(
-                warns.iter().any(|w| w.contains("Native rendering failed:")),
-                "expected Native rendering failed warning on tampered runtime, got {warns:?}"
-            );
-        }
-        other => panic!("expected text fallback on tampered runtime, got {other:?}"),
-    }
+    let PresentationPreviewResult::Err { error, .. } = preview("broken.pptx", 60_000).await else {
+        panic!("a damaged file must be an error");
+    };
+    assert_eq!(error.kind, "compile_error");
 }

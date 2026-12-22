@@ -1,6 +1,6 @@
 # Office and PDF files
 
-People open and edit these files in the desktop viewer. Agents work on the same files with built-in tools and skills. Both use code that ships with Cowork, so a file can be read, drawn, changed, or exported without Microsoft Office, LibreOffice, Python, or Node. The PowerPoint viewer is the exception for now, see the table below.
+People open and edit these files in the desktop viewer. Agents work on the same files with built-in tools and skills. Both use code that ships with Cowork, so a file can be read, drawn, changed, or exported without Microsoft Office, LibreOffice, Python, or Node.
 
 ## In the desktop app
 
@@ -12,7 +12,7 @@ Open a file from the workspace explorer or a link in chat. Cowork can display a 
 | Word (`.docx`, `.docm`) | Read real pages with headers, footers, pictures, tables, footnotes, and comments. Zoom, select and copy text, search, and follow links. Edit in the page. | Cowork lays out the pages itself. Line and page breaks can differ from Word when a font is missing or a feature is not drawn. `.doc`, `.odt`, and `.rtf` files show their text only. |
 | CSV and Excel (`.xlsx`)                            | Select cells, send a range to chat, or edit a single cell.                                                                                                                                                                     | Saving goes through the workspace server, which checks the version of the file.                                                                                                                                                                                                                                                                                                                                                                       |
 | Other Excel and OpenDocument spreadsheets (`.xlsm`, `.xlam`, `.xlsb`, `.xls`, `.xla`, `.ods`) | Browse the sheets and cells, copy a range, or send it to chat. | These previews are read-only. Password-protected workbooks open in the default app. |
-| PowerPoint (`.pptx`, `.ppt`)                       | Browse slides in the grid or filmstrip. In .pptx files, edit slide text and existing notes, or change slide order. Legacy .ppt is preview-only.                                                                                | The workspace server uses managed LibreOffice and Poppler. When rendering is unavailable, `.pptx` can fall back to text-only SVG slides. This fallback omits images and layout.                                                                                                                                                                                                                                                                       |
+| PowerPoint (`.pptx`, `.pptm`, `.ppsx`, `.potx`, `.ppt`) | Browse slides in the grid or filmstrip. Edit slides, shapes, text, tables, and notes, and present full screen. Legacy .ppt is preview-only. | Slides are drawn by Cowork with their theme, layouts, shapes, tables, and charts. No Office application is needed. |
 | Markdown and source files                          | Switch between editing and previewing supported text files.                                                                                                                                                                    | Choose **Edit** in the preview. Turn on **Canvas** in **Settings → Desktop → Optional features** to open supported files in Canvas automatically.                                                                                                                                                                                                                                                                                                     |
 
 ### Edit a Word document or PowerPoint deck
@@ -21,8 +21,13 @@ Open the file and choose **Edit**. Changes stay in the editor until you save the
 
 - In Word, click in the page and type. The toolbar sets the paragraph style, font, size, bold, italic, underline, strikethrough, colors, lists, alignment, and indents. **Insert** adds a table, a picture, a link, a comment, or a page break. When the caret is in a table, **Table** adds and deletes rows and columns, and Tab goes to the next cell. Undo and redo cover the whole document. Cmd/Ctrl+F opens find and replace.
 - In Word, **Review** turns on change tracking, shows or hides tracked changes, and accepts or rejects all of them. Comments and tracked changes carry the name of the account that is signed in to the computer. Comments are listed beside the pages, or below them in a narrow window. Text copied in the same document keeps its look when it is pasted. Cmd/Ctrl+Shift+V pastes it plain, and text from other apps always takes on the look of the text around it.
-- In PowerPoint, use the filmstrip or Page Up and Page Down to change slides. Click a text area to focus its field below the preview. Use the up and down controls to move the slide. A rendered slide shows the saved version until the next save. When the managed renderer is unavailable, you can still edit the text.
-- Cowork keeps the other contents of the Office file as they were, including parts that it does not draw. An edit that it cannot make is refused with a reason. Use the original application to move graphics or to change text boxes, protected controls, and dynamic fields.
+- In PowerPoint, click a shape on the slide to select it. Drag to move it, use the handles to resize or turn it, and use the arrow keys to nudge it. Shift-click selects several shapes. A second click on a group selects the shape inside it. Guides show when a shape lines up with the slide or with another shape.
+- Double-click a shape, a text box, or a table cell to type in it. Tab goes to the next cell, or changes the level of a list item. Escape returns to the shape. While you type, the text has one size and simple line spacing. The slide shows the exact look when you finish.
+- The toolbar has slides and layouts, text boxes, shapes, lines, pictures, tables, charts, fonts, colors, alignment, and the order of shapes. Right-click a slide in the list to duplicate, hide, move, or delete it. Alt with the up or down arrow also moves a slide.
+- Type speaker notes below the slide. The play button starts the slide show from the current slide, and Escape ends it. Undo and redo cover the whole presentation and keep working after a save.
+- Chart data, theme colors and fonts, transitions, crops, and alternative text are changed through the agent. Animations and media stay in the file but do not play.
+- Files over 28 MB can be viewed but not edited.
+- Cowork keeps the other contents of the Office file as they were, including parts that it does not draw. An edit that it cannot make is refused with a reason. In Word documents, use the original application to move graphics or to change text boxes, protected controls, and dynamic fields.
 
 ### Edit Markdown and code
 
@@ -38,7 +43,7 @@ Select a cell and start typing to replace its value, or press F2 to edit it. Ent
 
 If your slides are JavaScript modules, edit the source in Canvas and export a PowerPoint deck from your slide project. Open the exported deck in the explorer to view it. Opening a source file never runs the module.
 
-A text-only slide can still help you inspect the words. Use the original presentation to check graphics and placement. The server handles `cowork/workspace/presentation/preview` with its managed Office runtime. The LibreOffice runtime diagnostic checks availability in the selected workspace. PDF and Word previews run locally in the desktop viewer and do not require Office conversion.
+The server draws slides for `cowork/workspace/presentation/preview` with the same code as the editor and the agent tools. A notice under the preview names anything that a slide leaves out. A font that is not installed is replaced by a similar one, which can move line breaks. The old `.ppt` format shows text and pictures only, and cannot be edited.
 
 ## Agent tools
 
@@ -85,5 +90,6 @@ The [`cowork-office`](../../crates/cowork-office/) crate reads and writes the fo
 - [Authorized workspace reads](../../crates/cowork-desktop/src/native/file_preview_read.rs) check and cap file reads.
 - [Native preview components](../../crates/cowork-desktop/src/views/preview/) render documents, spreadsheets, and presentations.
 - [Word editing](../../crates/cowork-office/src/docs/session/) holds the caret, the selection, undo, and every edit, without any user interface. The [desktop editor](../../crates/cowork-desktop/src/views/preview/office/word/) draws its pages and sends it keys and clicks. It gets the whole file from the workspace server, and sends the whole edited file back, which the server checks before it replaces the original.
+- [Slide editor](../../crates/cowork-desktop/src/views/preview/office/slides/) keeps the whole presentation in the app and saves it through the workspace server.
 - [Workspace RPC handlers](../../crates/cowork-server/src/office_backups_imports_routes.rs) handle document saves, spreadsheet patches, and presentation rendering.
 - The [task artifact service](../../crates/cowork-harness/src/tasks/preview_diff.rs) separately previews and compares saved artifact versions.

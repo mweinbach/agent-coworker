@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 
 - **Office and PDF tools for agents:** Agents read, edit, create, and render Word, Excel, and PowerPoint files with built-in tools, and save them as PDF with `office_to_pdf`. LibreOffice, Python, and Node are not needed for this. `read` returns the text of Office and PDF files, and `grep` searches in it.
 - **Built-in document skills:** The `documents`, `spreadsheets`, `presentations`, and `pdfs` skills ship with the app and use these tools.
+- **Slide editor:** PowerPoint decks open with a slide list, notes, and the slide itself. Select, move, resize, and turn shapes, type in place, change fonts and colors, add pictures, tables, and charts, and present full screen. Slide previews no longer need LibreOffice.
 
 ### Changes to know about
 

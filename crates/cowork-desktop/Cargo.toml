@@ -25,7 +25,7 @@ hot = ["rune/hot"]
 [dependencies]
 anyhow.workspace = true
 calamine = "0.39"
-cfb = "0.16"
+cfb.workspace = true
 chrono.workspace = true
 cowork-config.workspace = true
 cowork-office.workspace = true

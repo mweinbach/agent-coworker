@@ -63,7 +63,9 @@ pub fn classify_file_preview_kind(file_path: &Path) -> FilePreviewKind {
         ".doc" | ".odt" | ".rtf" => FilePreviewKind::WordText,
         ".csv" => FilePreviewKind::Csv,
         ".xlsx" | ".xlsm" | ".xlam" | ".xlsb" | ".xls" | ".xla" | ".ods" => FilePreviewKind::Xlsx,
-        ".pptx" | ".ppt" | ".odp" => FilePreviewKind::Pptx,
+        ".pptx" | ".pptm" | ".ppsx" | ".ppsm" | ".potx" | ".potm" | ".ppt" | ".odp" => {
+            FilePreviewKind::Pptx
+        }
         ".png" | ".jpg" | ".jpeg" | ".webp" | ".gif" | ".bmp" | ".ico" | ".avif" | ".svg" => {
             FilePreviewKind::Image
         }

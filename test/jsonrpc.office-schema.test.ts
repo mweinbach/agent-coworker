@@ -24,8 +24,12 @@ describe("Native Office editor protocol", () => {
       saveAs: "Minutes.docx",
     };
     expect(jsonRpcControlRequestSchemas[open].parse({ path })).toEqual({ path });
+    const whole = { path: "Plan.pptx", includeFile: true };
+    expect(jsonRpcControlRequestSchemas[open].parse(whole)).toEqual(whole);
     const schema = jsonRpcControlRequestSchemas[save];
     expect(schema.parse(request)).toEqual(request);
+    const deck = { path: "Plan.pptx", expectedFileVersion: version, changes: [], file: "UEsDBA==" };
+    expect(schema.parse(deck)).toEqual(deck);
     for (const invalid of [
       { path, changes: [] },
       { ...request, changes: [{ id: "  ", text: "a" }] },
@@ -86,6 +90,8 @@ describe("Native Office editor protocol", () => {
     for (const method of [open, save] as const) {
       const schema = jsonRpcControlResultSchemas[method];
       expect(schema.parse(snapshot)).toEqual(snapshot);
+      const whole = { ...snapshot, blocks: [], file: "UEsDBA==" };
+      expect(schema.parse(whole)).toEqual(whole);
       expect(schema.parse(conflict)).toEqual(conflict);
       expect(schema.safeParse({ ...snapshot, version: null }).success).toBe(false);
       expect(schema.safeParse({ ok: true, ...conflict.error }).success).toBe(false);

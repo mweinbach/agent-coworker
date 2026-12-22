@@ -839,6 +839,17 @@ fn dispatch_reload_presentation(s: &mut AppState, workspace_id: &str, path: &str
     }));
 }
 
+/// A color from a slide, as the interface paints it.
+pub(super) fn slide_color(c: cowork_office::render::Color) -> Color {
+    let part = |v: u8| rune::color::srgb_decode(f32::from(v) / 255.0);
+    Color {
+        r: part(c.r),
+        g: part(c.g),
+        b: part(c.b),
+        a: f32::from(c.a) / 255.0,
+    }
+}
+
 pub(super) fn presentation_theme_sig(s: &AppState, t: &ThemeTokens) -> u64 {
     let mut h = DefaultHasher::new();
     (

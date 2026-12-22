@@ -750,6 +750,17 @@ mod tests {
             icons::file_type_icon("README.md").0.name,
             "cowork-file-markdown"
         );
+        // Files with macros and templates look like any other of their kind.
+        for (name, icon) in [
+            ("memo.docm", "cowork-file-doc"),
+            ("memo.dotx", "cowork-file-doc"),
+            ("book.xlsm", "cowork-file-spreadsheet"),
+            ("book.xltx", "cowork-file-spreadsheet"),
+            ("deck.pptm", "cowork-file-presentation"),
+            ("deck.pot", "cowork-file-presentation"),
+        ] {
+            assert_eq!(icons::file_type_icon(name).0.name, icon, "{name}");
+        }
         assert_eq!(icons::file_type_icon("main.rs").0.name, "cowork-file-code");
         assert_eq!(
             icons::file_type_icon("config.json").0.name,

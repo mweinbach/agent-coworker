@@ -337,12 +337,13 @@ pub fn file_type_icon(path: &str) -> (&'static Icon, FileIconTone) {
         | "heif" | "avif" => (&FILE_IMAGE, FileIconTone::Accent),
         "svg" | "ai" | "eps" | "fig" => (&FILE_SVG, FileIconTone::Accent),
         "pdf" => (&FILE_PDF, FileIconTone::Danger),
-        "doc" | "docx" | "rtf" | "odt" | "pages" => (&FILE_DOC, FileIconTone::Info),
-        "xls" | "xla" | "xlsx" | "xlsm" | "xlam" | "xlsb" | "csv" | "tsv" | "ods" | "numbers"
-        | "parquet" => (&FILE_SPREADSHEET, FileIconTone::Success),
-        "ppt" | "pps" | "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "key" | "odp" => {
-            (&FILE_PRESENTATION, FileIconTone::Warning)
+        "doc" | "dot" | "docx" | "docm" | "dotx" | "dotm" | "rtf" | "odt" | "pages" => {
+            (&FILE_DOC, FileIconTone::Info)
         }
+        "xls" | "xla" | "xlt" | "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xlsb" | "csv"
+        | "tsv" | "ods" | "numbers" | "parquet" => (&FILE_SPREADSHEET, FileIconTone::Success),
+        "ppt" | "pps" | "pot" | "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "key"
+        | "odp" => (&FILE_PRESENTATION, FileIconTone::Warning),
         "md" | "markdown" | "mdx" => (&FILE_MARKDOWN, FileIconTone::Info),
         "txt" | "log" => (&FILE_TEXT, FileIconTone::Muted),
         "json" | "jsonc" | "jsonl" | "yaml" | "yml" | "toml" | "xml" | "ini" | "env" | "lock" => {

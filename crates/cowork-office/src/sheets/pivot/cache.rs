@@ -317,7 +317,7 @@ pub fn from_source(
     let mut dates: HashMap<u32, bool> = HashMap::new();
     let empty = Value::Empty;
     for row in area.top + 1..=area.bottom {
-        let cells = book.sheets[sheet].rows.get(&row);
+        let cells = book.sheets[sheet].rows.get(row);
         for (at, col) in (area.left..=area.right).enumerate() {
             let cell = cells.and_then(|r| r.cell(col));
             let is_date = cell.is_some_and(|c| {

@@ -5,6 +5,7 @@ use serde_json::Value as Json;
 
 use super::cells::{Content, read_color, read_content, read_look};
 use super::chart::{KINDS, NewChart, NewSeries};
+use super::drawings::new_anchor;
 use super::ops::{Action, BorderSpec, Look, Rule, SeriesSpec};
 use super::sheets::WORKBOOK_ORDER;
 use super::structure::{bounds, each_rule, resize_columns};
@@ -14,13 +15,14 @@ use crate::sheets::formula::parse::parse;
 use crate::sheets::formula::rewrite::{rename_columns, to_file, uses_name, wrapping_shift};
 use crate::sheets::formula::token::{Tok, same_name, tokenize};
 use crate::sheets::model::{Area, MAX_COLS, Value, cell_name, col_name};
+use crate::sheets::read_cells::unescape_text;
 use crate::sheets::sheet_xml::ORDER;
 use crate::sheets::styles::{Change, to_hex};
-use crate::sheets::xlsx::unescape_text;
 use crate::sheets::xml::{Document, Element};
 
 pub const EMU_PER_POINT: f64 = 12_700.0;
-const DRAWING_SPACE: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+pub const DRAWING_SPACE: &str =
+    "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
 pub const DRAWING_MAIN: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 pub const CHART_SPACE: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 
@@ -43,6 +45,19 @@ pub struct TableFile {
     pub header_rows: u32,
     pub totals_rows: u32,
     columns: Vec<String>,
+}
+
+/// How an element below this one names a relationship, such as `r:id`.
+pub fn relationship_attribute(root: &mut Element) -> String {
+    let known = root
+        .attrs()
+        .find(|(_, value)| value.contains("officeDocument") && value.ends_with("/relationships"))
+        .and_then(|(key, _)| key.strip_prefix("xmlns:").map(str::to_owned));
+    let prefix = known.unwrap_or_else(|| {
+        root.set_attr("xmlns:r", crate::sheets::package::RELATIONSHIPS);
+        "r".into()
+    });
+    format!("{prefix}:id")
 }
 
 /// An area with dollar signs, as names and charts store it.
@@ -193,6 +208,24 @@ impl Editor<'_> {
             Action::AddChart { .. } => self.add_chart(action),
             Action::ChangeChart { .. } => self.change_chart(action),
             Action::PlaceDrawing { .. } => self.place_drawing(action),
+            Action::CopyDrawing {
+                sheet,
+                name,
+                nth,
+                to,
+                dx,
+                dy,
+                from_file: None,
+            } => self.copy_drawing(sheet, name, *nth, to, (*dx, *dy)),
+            Action::CopyDrawing { .. } => Err("Another workbook cannot be read from here.".into()),
+            Action::PasteDrawing {
+                sheet,
+                at,
+                dx,
+                dy,
+                clip,
+            } => self.paste_drawing(sheet, at, (*dx, *dy), clip),
+            Action::AddPicture { .. } => self.add_picture(action),
             Action::DeleteDrawing { sheet, name, nth } => {
                 let sheet = self.sheet(sheet)?;
                 self.delete_drawing(sheet, name, *nth)
@@ -362,7 +395,7 @@ impl Editor<'_> {
             let filter = xml.doc.root.child("autoFilter");
             let area = filter.and_then(|f| Area::parse(&f.attr("ref")?));
             if let Some(area) = area.filter(|a| a.top < a.bottom) {
-                for (_, data) in xml.rows.range_mut(area.top + 1..=area.bottom) {
+                for (_, data) in xml.rows_mut(area.top + 1..=area.bottom) {
                     // Rows a filter hid would stay out of sight for good.
                     data.element.remove_attr("hidden");
                 }
@@ -699,18 +732,7 @@ impl Editor<'_> {
 
     /// The name of the attribute that links a sheet to other parts.
     pub fn link_attribute(&mut self, sheet: usize) -> Result<String, String> {
-        let root = &mut self.xml_mut(sheet)?.doc.root;
-        let known = root
-            .attrs()
-            .find(|(_, value)| {
-                value.contains("officeDocument") && value.ends_with("/relationships")
-            })
-            .and_then(|(key, _)| key.strip_prefix("xmlns:").map(str::to_owned));
-        let prefix = known.unwrap_or_else(|| {
-            root.set_attr("xmlns:r", crate::sheets::package::RELATIONSHIPS);
-            "r".into()
-        });
-        Ok(format!("{prefix}:id"))
+        Ok(relationship_attribute(&mut self.xml_mut(sheet)?.doc.root))
     }
 
     /// Takes an area out of the rules of one kind, and drops rules that have nothing left.
@@ -1324,14 +1346,8 @@ impl Editor<'_> {
         ))
     }
 
-    /// Puts a chart on a sheet and returns the name it got.
-    fn place_chart(
-        &mut self,
-        sheet: usize,
-        part: &str,
-        from: (u32, u32),
-        size: (f64, f64),
-    ) -> Result<String, String> {
+    /// The part that holds the drawings of a sheet, which is made when it is missing.
+    pub fn drawing_part(&mut self, sheet: usize) -> Result<String, String> {
         const TYPE: &str = "application/vnd.openxmlformats-officedocument.drawing+xml";
         let owner = self.file.sheets[sheet].part.clone();
         let links = self.file.package.relationships(&owner)?;
@@ -1339,7 +1355,7 @@ impl Editor<'_> {
             .iter()
             .find(|l| l.kind == "drawing" && !l.external)
             .map(|l| l.target.clone());
-        let drawing = match known {
+        Ok(match known {
             Some(part) => part,
             None => {
                 let part = self.file.package.free_name("xl/drawings/drawing", "xml");
@@ -1359,7 +1375,18 @@ impl Editor<'_> {
                 xml.doc.root.insert_ordered(link, ORDER);
                 part
             }
-        };
+        })
+    }
+
+    /// Puts a chart on a sheet and returns the name it got.
+    fn place_chart(
+        &mut self,
+        sheet: usize,
+        part: &str,
+        from: (u32, u32),
+        size: (f64, f64),
+    ) -> Result<String, String> {
+        let drawing = self.drawing_part(sheet)?;
         let id = self
             .file
             .package
@@ -1372,10 +1399,7 @@ impl Editor<'_> {
             }
         });
         let name = format!("Chart {last}");
-        let x = |name: &str| element("xdr:", name).with("xmlns:xdr", DRAWING_SPACE);
         let e = |name: &str| element("xdr:", name);
-        let number = |name: &str, value: u32| e(name).with_text(&value.to_string());
-        let emu = |points: f64| (points * EMU_PER_POINT).round() as i64;
         let frame = e("graphicFrame")
             .with("macro", "")
             .with_child(
@@ -1400,18 +1424,7 @@ impl Editor<'_> {
                         ),
                 ),
             );
-        let anchor = x("oneCellAnchor")
-            .with("xmlns:a", DRAWING_MAIN)
-            .with_child(
-                e("from")
-                    .with_child(number("col", from.1))
-                    .with_child(number("colOff", 0))
-                    .with_child(number("row", from.0))
-                    .with_child(number("rowOff", 0)),
-            )
-            .with_child(e("ext").with("cx", emu(size.0)).with("cy", emu(size.1)))
-            .with_child(frame)
-            .with_child(e("clientData"));
+        let anchor = new_anchor(frame, from, size);
         doc.root.push(anchor);
         self.file.package.set(&drawing, doc.to_xml());
         Ok(name)
@@ -1751,7 +1764,7 @@ impl Editor<'_> {
     }
 }
 
-fn required_color(text: &str) -> Result<String, String> {
+pub fn required_color(text: &str) -> Result<String, String> {
     match read_color(text)? {
         Change::Set(color) => Ok(format!("FF{}", &to_hex(color)[1..])),
         _ => Err("A color is needed here, such as \"#1F4E78\".".into()),

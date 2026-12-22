@@ -2,7 +2,9 @@
 
 use super::edit::format_number;
 use super::formula::rewrite::{quote_sheet, to_file};
-use super::model::{Area, CellFill, Sheet, Style, Theme, Value, Visibility, Workbook, cell_name};
+use super::model::{
+    Area, CellFill, Row, Sheet, Style, Theme, Value, Visibility, Workbook, cell_name,
+};
 use super::package::{Package, RELATIONSHIPS};
 use super::sheet_xml::text_element;
 use super::styles::{Change, StylePatch, StyleSheet, to_hex};
@@ -307,60 +309,9 @@ fn sheet_xml(book: &Workbook, sheet: &Sheet, index: usize, styles: &[u32]) -> St
         cols.write(&mut out);
     }
     out.push_str("<sheetData>");
-    for (&row, data) in &sheet.rows {
-        let mut head = Element::new("row").with("r", row + 1);
-        if let Some(own) = data.style.map(style) {
-            head.set_attr("s", &own.to_string());
-            head.set_attr("customFormat", "1");
-        }
-        if let Some(height) = data.height {
-            head.set_attr("ht", &height.to_string());
-        }
-        if data.custom_height {
-            head.set_attr("customHeight", "1");
-        }
-        if data.hidden {
-            head.set_attr("hidden", "1");
-        }
-        for (col, cell) in &data.cells {
-            let mut e = Element::new("c").with("r", cell_name(row, *col));
-            let own = style(cell.style);
-            if own > 0 {
-                e.set_attr("s", &own.to_string());
-            }
-            if let Some(formula) = &cell.formula {
-                let mut f = Element::new("f");
-                if let Some(area) = cell.array() {
-                    f.set_attr("t", "array");
-                    f.set_attr("ref", &area.to_string());
-                }
-                let table = sheet.tables.iter().find(|t| t.area.contains(row, *col));
-                let text = to_file(formula, table.map(|t| t.name.as_str()));
-                e.push(f.with_text(&text));
-            }
-            let (kind, text) = match &cell.value {
-                Value::Empty => (None, None),
-                Value::Number(v) => (None, Some(format_number(*v))),
-                Value::Bool(v) => (Some("b"), Some(u8::from(*v).to_string())),
-                Value::Error(error) => (Some("e"), Some(error.as_str().to_owned())),
-                Value::Text(text) if cell.formula.is_some() => {
-                    (Some("str"), Some(text.to_string()))
-                }
-                Value::Text(text) => {
-                    e.set_attr("t", "inlineStr");
-                    e.push(Element::new("is").with_child(text_element("t".into(), text)));
-                    (None, None)
-                }
-            };
-            if let Some(kind) = kind {
-                e.set_attr("t", kind);
-            }
-            if let Some(text) = text {
-                e.push(text_element("v".into(), &text));
-            }
-            head.push(e);
-        }
-        head.write(&mut out);
+    let blocks = sheet.rows.blocks();
+    for text in crate::parallel::map(blocks, |block| rows_xml(sheet, block.rows(), styles)) {
+        out.push_str(&text);
     }
     out.push_str("</sheetData>");
     if let Some(filter) = sheet.auto_filter {
@@ -396,5 +347,69 @@ fn sheet_xml(book: &Workbook, sheet: &Sheet, index: usize, styles: &[u32]) -> St
     );
     page.write(&mut out);
     out.push_str("</worksheet>");
+    out
+}
+
+fn rows_xml(sheet: &Sheet, rows: &[(u32, Row)], styles: &[u32]) -> String {
+    let style = |i: u32| styles.get(i as usize).copied().unwrap_or(0);
+    let mut out = String::with_capacity(rows.len() * 128);
+    for (row, data) in rows {
+        out.push_str(&format!("<row r=\"{}\"", row + 1));
+        if let Some(own) = data.style.map(style) {
+            out.push_str(&format!(" s=\"{own}\" customFormat=\"1\""));
+        }
+        if let Some(height) = data.height {
+            out.push_str(&format!(" ht=\"{height}\""));
+        }
+        if data.custom_height {
+            out.push_str(" customHeight=\"1\"");
+        }
+        if data.hidden {
+            out.push_str(" hidden=\"1\"");
+        }
+        out.push('>');
+        for (col, cell) in &data.cells {
+            out.push_str(&format!("<c r=\"{}\"", cell_name(*row, *col)));
+            let own = style(cell.style);
+            if own > 0 {
+                out.push_str(&format!(" s=\"{own}\""));
+            }
+            let kind = match &cell.value {
+                Value::Empty | Value::Number(_) => "",
+                Value::Bool(_) => " t=\"b\"",
+                Value::Error(_) => " t=\"e\"",
+                Value::Text(_) if cell.formula.is_some() => " t=\"str\"",
+                Value::Text(_) => " t=\"inlineStr\"",
+            };
+            out.push_str(kind);
+            out.push('>');
+            if let Some(formula) = &cell.formula {
+                let mut f = Element::new("f");
+                if let Some(area) = cell.array() {
+                    f.set_attr("t", "array");
+                    f.set_attr("ref", &area.to_string());
+                }
+                let table = sheet.tables.iter().find(|t| t.area.contains(*row, *col));
+                let text = to_file(formula, table.map(|t| t.name.as_str()));
+                f.with_text(&text).write(&mut out);
+            }
+            match &cell.value {
+                Value::Empty => {}
+                Value::Number(v) => out.push_str(&format!("<v>{}</v>", format_number(*v))),
+                Value::Bool(v) => out.push_str(&format!("<v>{}</v>", u8::from(*v))),
+                Value::Error(error) => out.push_str(&format!("<v>{}</v>", error.as_str())),
+                Value::Text(text) if cell.formula.is_some() => {
+                    text_element("v".into(), text).write(&mut out);
+                }
+                Value::Text(text) => {
+                    out.push_str("<is>");
+                    text_element("t".into(), text).write(&mut out);
+                    out.push_str("</is>");
+                }
+            }
+            out.push_str("</c>");
+        }
+        out.push_str("</row>");
+    }
     out
 }

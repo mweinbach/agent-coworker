@@ -121,7 +121,8 @@ fn build_toast_region(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
         .filter(|toast| !is_toast_claimed_inline(s, &toast.key))
         .collect();
 
-    if visible.is_empty() {
+    let opening = crate::views::preview::opening::notice(s, k, t);
+    if visible.is_empty() && opening.is_none() {
         return None;
     }
 
@@ -178,6 +179,9 @@ fn build_toast_region(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
         }
         let el_toast = built.build(k);
         region = region.toast(el_toast);
+    }
+    if let Some(opening) = opening {
+        region = region.toast(opening);
     }
 
     Some(region.build(k))

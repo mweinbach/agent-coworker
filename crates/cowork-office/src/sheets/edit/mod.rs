@@ -5,8 +5,11 @@
 
 mod cells;
 mod chart;
+mod chart_look;
+mod clip;
 mod drawings;
 pub mod live;
+mod notes;
 mod objects;
 mod ops;
 mod pivots;
@@ -17,14 +20,16 @@ mod structure;
 mod tests;
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use super::formula::rewrite::quote_sheet;
 use super::formula::{ArrayNeed, Scope, array_need, recalculate};
 use super::model::{Area, ErrorKind, Value, Workbook, cell_name, col_name};
 use super::sheet_xml::{SheetXml, text_element};
 use super::styles::StyleSheet;
-use super::xlsx::XlsxFile;
+use super::xlsx::{KnownParts, XlsxFile};
 use super::xml::{Document, Element};
+pub use clip::{DrawingClip, Which, link_address};
 use objects::TableFile;
 pub use ops::{EditOp, USAGE, parse_ops};
 pub use pivots::is_in_the_way;
@@ -32,7 +37,7 @@ pub use pivots::is_in_the_way;
 /// Operations in one call.
 pub const MAX_OPS: usize = 50_000;
 /// Cells one operation may touch.
-const MAX_AREA: u64 = 1_000_000;
+const MAX_AREA: u64 = 12_000_000;
 const MAX_LISTED: usize = 200;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -62,9 +67,53 @@ pub struct Edited {
     pub report: EditReport,
 }
 
+/// What is known about the contents of a file, so that changing it again is faster.
+#[derive(Debug, Clone)]
+pub struct Known {
+    pub book: Arc<Workbook>,
+    pub(super) parts: KnownParts,
+}
+
 /// Applies all operations, or none when one of them fails.
 pub fn edit_xlsx(bytes: &[u8], ops: &[EditOp]) -> Result<Edited, String> {
-    super::formula::on_large_stack(|| Editor::open(bytes)?.run(ops))
+    let (edited, _known) = edit_known_xlsx(bytes, &KnownParts::default(), ops, false)?;
+    #[cfg(test)]
+    if let Some(known) = &_known {
+        assert_eq!(*known.book, super::read(&edited.bytes, "a.xlsx")?);
+    }
+    Ok(edited)
+}
+
+/// The same for a file that is already known, or that will change again. `keep` asks for what is
+/// known about the result.
+fn edit_known_xlsx(
+    bytes: &[u8],
+    parts: &KnownParts,
+    ops: &[EditOp],
+    keep: bool,
+) -> Result<(Edited, Option<Known>), String> {
+    super::formula::on_large_stack(|| {
+        let mut editor = Editor::open(bytes, parts)?;
+        let edited = editor.run(ops)?;
+        let known = match keep || cfg!(test) {
+            true => Some(editor.file.into_known()?),
+            false => None,
+        };
+        Ok((edited, known))
+    })
+}
+
+impl Known {
+    /// Reads an .xlsx.
+    pub fn read(bytes: &[u8]) -> Result<Self, String> {
+        XlsxFile::open(bytes)?.into_known()
+    }
+
+    /// Changes the file that this describes, and describes the result.
+    pub fn edit(&self, bytes: &[u8], ops: &[EditOp]) -> Result<(Edited, Self), String> {
+        let (edited, known) = edit_known_xlsx(bytes, &self.parts, ops, true)?;
+        Ok((edited, known.ok_or("The change is lost.")?))
+    }
 }
 
 /// An area filled by one formula, and the cell that holds the formula.
@@ -118,7 +167,7 @@ struct Editor<'a> {
     shared: HashMap<usize, HashMap<String, (u32, u32, String)>>,
     shared_cells: HashMap<usize, SharedCells>,
     /// The number formats of cell styles.
-    formats: HashMap<u32, std::sync::Arc<str>>,
+    formats: HashMap<u32, Arc<str>>,
     merge_areas: HashMap<usize, Vec<Area>>,
     tables: HashMap<usize, Vec<TableFile>>,
     pivots: HashMap<usize, std::sync::Arc<Vec<pivots::PivotPlace>>>,
@@ -131,8 +180,8 @@ pub fn full_name(sheet: &str, area: Area) -> String {
 }
 
 impl<'a> Editor<'a> {
-    fn open(bytes: &'a [u8]) -> Result<Self, String> {
-        let file = XlsxFile::open(bytes)?;
+    fn open(bytes: &'a [u8], known: &KnownParts) -> Result<Self, String> {
+        let file = XlsxFile::open_with(bytes, known)?;
         if file.truncated {
             return Err(format!(
                 "The workbook has more than {} cells, which is too large to edit here.",
@@ -157,7 +206,7 @@ impl<'a> Editor<'a> {
         })
     }
 
-    fn run(mut self, ops: &[EditOp]) -> Result<Edited, String> {
+    fn run(&mut self, ops: &[EditOp]) -> Result<Edited, String> {
         if ops.is_empty() {
             return Err("There are no operations. Give at least one.".into());
         }
@@ -276,6 +325,14 @@ impl<'a> Editor<'a> {
                 return;
             }
         }
+        // Several columns that change row by row become one area too.
+        if let [.., (first_sheet, first), (next_sheet, next)] = self.touched.as_mut_slice()
+            && first_sheet == next_sheet
+            && (first.left, first.right, first.bottom + 1) == (next.left, next.right, next.top)
+        {
+            *first = first.union(*next);
+            self.touched.pop();
+        }
         self.touched.push((sheet, area));
     }
 
@@ -286,10 +343,10 @@ impl<'a> Editor<'a> {
             return Ok(None);
         }
         let xml = self.xml(sheet)?;
-        let has_formulas = self
-            .stored_cells(sheet, area)?
+        let has_formulas = xml
+            .formula_cells()
             .into_iter()
-            .any(|(r, c)| xml.cell(r, c).is_some_and(|e| e.child("f").is_some()));
+            .any(|(r, c)| area.contains(r, c));
         if !has_formulas
             && !self.typed.iter().any(|t| t.0 == sheet)
             && self.formula_areas(sheet)?.is_empty()
@@ -479,13 +536,17 @@ impl<'a> Editor<'a> {
         self.workbook_changed = true;
     }
 
-    fn save(mut self) -> Result<Vec<u8>, String> {
+    fn save(&mut self) -> Result<Vec<u8>, String> {
         self.save_strings()?;
         for sheet in std::mem::take(&mut self.dirty_sheets) {
+            let Some(mut xml) = self.file.sheets[sheet].xml.take() else {
+                continue;
+            };
+            update_dimension(&mut xml);
+            let packed = xml.pack(self.file.context())?;
             let file = &mut self.file.sheets[sheet];
-            let Some(xml) = &mut file.xml else { continue };
-            update_dimension(xml);
-            self.file.package.set(&file.part, xml.to_xml());
+            self.file.package.set_packed(&file.part, packed);
+            file.xml = Some(xml);
         }
         if self.file.styles.changed {
             self.save_styles()?;
@@ -573,14 +634,7 @@ pub fn format_number(value: f64) -> String {
 }
 
 fn update_dimension(xml: &mut SheetXml) {
-    let mut area: Option<Area> = None;
-    for (&row, data) in &xml.rows {
-        if let (Some(first), Some(last)) = (data.cells.keys().next(), data.cells.keys().next_back())
-        {
-            let own = Area::new((row, *first), (row, *last));
-            area = Some(area.map_or(own, |a| a.union(own)));
-        }
-    }
+    let area = xml.bounds();
     if let Some(dimension) = xml.doc.root.child_mut("dimension") {
         dimension.set_attr("ref", &area.unwrap_or_default().to_string());
     }
@@ -594,19 +648,23 @@ fn new_errors(before: &Workbook, after: &Workbook) -> Vec<(String, String)> {
         let old = before.sheets.iter().find(|s| s.name == sheet.name);
         let known: std::collections::HashSet<&str> = old
             .into_iter()
-            .flat_map(|s| s.rows.values().flat_map(|r| &r.cells))
+            .flat_map(|s| s.rows.blocks())
+            .filter(|b| b.facts().has_errors)
+            .flat_map(|b| b.rows().iter().flat_map(|r| &r.1.cells))
             .filter(|(_, c)| matches!(c.value, Value::Error(_)))
             .filter_map(|(_, c)| c.formula.as_deref())
             .collect();
-        for (&row, data) in &sheet.rows {
+        let blocks = sheet.rows.blocks().iter();
+        let blocks = blocks.filter(|b| b.facts().has_errors);
+        for (row, data) in blocks.flat_map(|b| b.rows()) {
             for (col, cell) in &data.cells {
                 let Value::Error(error) = cell.value else {
                     continue;
                 };
-                let was = old.and_then(|s| s.cell(row, *col)).map(|c| &c.value);
+                let was = old.and_then(|s| s.cell(*row, *col)).map(|c| &c.value);
                 let is_known = cell.formula.as_deref().is_some_and(|f| known.contains(f));
                 if was != Some(&cell.value) && !is_known && found.len() < MAX_LISTED {
-                    let name = format!("{}!{}", quote_sheet(&sheet.name), cell_name(row, *col));
+                    let name = format!("{}!{}", quote_sheet(&sheet.name), cell_name(*row, *col));
                     found.push((name, error.as_str().to_owned()));
                 }
             }

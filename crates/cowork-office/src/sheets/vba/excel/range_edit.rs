@@ -626,7 +626,7 @@ impl Machine<'_> {
         let rows = sheet.rows.range(area.top..=area.bottom);
         let filled = rows.flat_map(|(row, data)| {
             let cells = data.cells_in(area.left, area.right).iter();
-            cells.filter(|c| c.1.has_content()).map(|c| (*row, c.0))
+            cells.filter(|c| c.1.has_content()).map(move |c| (row, c.0))
         });
         let filled: Vec<(u32, u32)> = filled.collect();
         let first = (area.top, area.left);
@@ -649,7 +649,7 @@ impl Machine<'_> {
         let filled: Vec<(u32, u32)> = rows
             .flat_map(|(row, data)| {
                 let cells = data.cells_in(area.left, area.right).iter();
-                cells.filter(|c| c.1.has_content()).map(|c| (*row, c.0))
+                cells.filter(|c| c.1.has_content()).map(move |c| (row, c.0))
             })
             .collect();
         self.charge_steps(filled.len())?;
@@ -1144,7 +1144,7 @@ pub(super) fn visible_rows(sheet: &Sheet, areas: &[Area]) -> Vec<Area> {
             .rows
             .range(area.top..=area.bottom)
             .filter(|r| r.1.hidden)
-            .map(|r| *r.0);
+            .map(|r| r.0);
         for row in hidden {
             if row > start {
                 out.push(Area {

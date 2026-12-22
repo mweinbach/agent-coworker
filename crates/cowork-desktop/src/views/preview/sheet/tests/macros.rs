@@ -124,7 +124,7 @@ fn nothing_runs_until_a_person_starts_it_and_says_yes() {
     assert!(plain.find("sheet-macros").is_none());
 
     let mut rt = open_book(json!([["a", "b"]]));
-    let before = sheet(&rt).bytes.clone();
+    let before = sheet(&rt).file.bytes().clone();
     // Neither opening the file nor changing it runs its events.
     assert_eq!(input(&rt, "A1"), "a");
     press(&mut rt, "sheet-macros");
@@ -140,7 +140,7 @@ fn nothing_runs_until_a_person_starts_it_and_says_yes() {
     // Return presses the safe button, which has the keyboard.
     key(&mut rt, Key::Enter, NONE);
     assert!(sheet(&rt).shown_macros.is_none());
-    assert_eq!(sheet(&rt).bytes, before);
+    assert_eq!(*sheet(&rt).file.bytes(), before);
     assert!(sent(&rt).is_empty());
 }
 
@@ -165,7 +165,7 @@ fn what_a_macro_changes_is_one_step_and_one_save() {
         ("a".into(), "b".into())
     );
     let code = |bytes: &[u8]| vba::read_project(bytes).unwrap().unwrap();
-    assert_eq!(code(&sheet(&rt).bytes), code(&file(json!([["a"]]))));
+    assert_eq!(code(sheet(&rt).file.bytes()), code(&file(json!([["a"]]))));
 }
 
 #[test]

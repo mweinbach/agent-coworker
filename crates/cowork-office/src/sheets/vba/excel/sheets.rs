@@ -484,7 +484,7 @@ impl Machine<'_> {
             let height = data.height.filter(|_| data.custom_height).map(f64::from);
             self.excel
                 .book
-                .rows(new, *row, *row, height, Some(data.hidden))?;
+                .rows(new, row, row, height, Some(data.hidden))?;
         }
         if source.freeze != (0, 0) {
             let (rows, columns) = source.freeze;

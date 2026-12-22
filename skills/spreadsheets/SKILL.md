@@ -56,7 +56,7 @@ sheet_edit {"file": "contacts.csv", "in_place": true, "operations": [{"op": "set
 | Looks | `format`, `merge`, `unmerge`, `conditional_format`, `clear_conditional_formats` |
 | Data | `add_table`, `resize_table`, `auto_filter`, `validation`, `clear_validation`, `define_name`, `delete_name` |
 | Pivot tables | `create_pivot`, `change_pivot`, `refresh_pivot`, `delete_pivot` |
-| Charts and printing | `add_chart`, `change_chart`, `place_drawing`, `delete_drawing`, `page_setup` |
+| Charts and printing | `add_chart`, `change_chart`, `add_picture`, `copy_drawing` (also from another workbook), `place_drawing`, `delete_drawing`, `page_setup` |
 
 [references/operations.md](references/operations.md) has an example of each.
 
@@ -134,6 +134,8 @@ office_to_pdf {"file": "budget-may.xlsx", "output": "budget-may.pdf"}
 
 - Line for change over time, column or bar for comparison, pie only for a few parts of a whole.
 - Give each chart a title that says what it shows. Put it beside the data, not on top.
+- To give several charts the same look, make one, copy it with `copy_drawing`, and change its data with `change_chart`.
+- A chart from another workbook shows its values from now and stays linked to that file. Tell the user, or copy the data too and point the chart at it.
 
 **Printing**
 

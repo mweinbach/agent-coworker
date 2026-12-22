@@ -177,7 +177,7 @@ mod tests {
     fn merged_and_hidden_cells_are_passed_as_one() {
         let (mut book, _) = sheet(&["A1", "E5"]);
         book.sheets[0].merges.push(Area::parse("B2:C3").unwrap());
-        book.sheets[0].rows.entry(3).or_default().hidden = true;
+        book.sheets[0].rows.row_mut(3).hidden = true;
         let metrics = Metrics::new(&book, &book.sheets[0]);
         let sheet = &book.sheets[0];
         assert_eq!(step(sheet, &metrics, at("B2"), Way::Right), at("D2"));
@@ -199,7 +199,7 @@ mod tests {
 
         // Covered and hidden cells are passed by.
         book.sheets[0].merges.push(Area::parse("A2:C2").unwrap());
-        book.sheets[0].rows.entry(2).or_default().hidden = true;
+        book.sheets[0].rows.row_mut(2).hidden = true;
         let metrics = Metrics::new(&book, &book.sheets[0]);
         let area = Area::parse("A1:C4").unwrap();
         let go =

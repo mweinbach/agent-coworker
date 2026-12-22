@@ -43,6 +43,7 @@ pub fn read_ods(mut package: Package<'_>) -> Result<Workbook, String> {
             return Err(PASSWORD_PROTECTED.to_owned());
         }
     }
+    package.expect_cells();
     let content = package
         .text("content.xml")?
         .ok_or("The file has no spreadsheet in it.")?;
@@ -588,6 +589,7 @@ impl OdsReader {
             }
             if is_whole {
                 let end = reader.buffer_position() as usize;
+                crate::progress::add(end - start)?;
                 let e = Document::parse(&content[start..end])?.root;
                 match (name.as_str(), &mut table) {
                     ("office:automatic-styles", _) => self.styles.add(&e),
@@ -795,7 +797,7 @@ impl OdsReader {
             if is_done && !(has_looks && count <= 10_000) {
                 break;
             }
-            let data = table.sheet.rows.entry(row).or_default();
+            let data = table.sheet.rows.row_mut(row);
             data.height = height;
             data.custom_height = custom && height.is_some();
             data.hidden = hidden;

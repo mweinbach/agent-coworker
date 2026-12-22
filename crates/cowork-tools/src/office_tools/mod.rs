@@ -7,6 +7,7 @@
 
 mod docs;
 mod macros;
+mod sheet_files;
 mod sheets;
 mod slides;
 mod to_pdf;

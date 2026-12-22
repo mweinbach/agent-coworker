@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use super::layout::Metrics;
 use super::looks::Looks;
-use super::model::{Area, CellFill, Font, HAlign, Rgb, Style, VAlign, Value};
+use super::model::{Area, CellFill, Edge, Font, HAlign, LineStyle, Rgb, Style, VAlign, Value};
 
 /// Cells one table may have. Larger blocks are copied as text only.
 pub const MAX_CELLS: u64 = 50_000;
@@ -87,6 +87,23 @@ pub fn table(looks: &Looks, metrics: &Metrics, area: Area) -> Option<String> {
                 let value = sheet.cell(from.0, from.1).map(|c| &c.value);
                 let mut css = String::new();
                 cell_css(&mut css, &look.style, value, look.text.color, normal);
+                // The far sides of a merge are those of its last cells.
+                let own = look.style.borders;
+                let edges = match merge.filter(|m| m.1 != (1, 1)) {
+                    Some(((top, left), _)) => {
+                        let last = sheet.merge_at(*top, *left);
+                        let last = last.unwrap_or(Area::cell(*top, *left));
+                        let borders = |row, col| looks.at(row, col).map(|l| l.style.borders);
+                        [
+                            own.top,
+                            borders(*top, last.right).and_then(|b| b.right),
+                            borders(last.bottom, *left).and_then(|b| b.bottom),
+                            own.left,
+                        ]
+                    }
+                    None => [own.top, own.right, own.bottom, own.left],
+                };
+                border_css(&mut css, edges);
                 if !css.is_empty() {
                     let _ = write!(html, " style=\"{css}\"");
                 }
@@ -118,6 +135,27 @@ fn font_css(css: &mut String, font: &Font, around: Option<&Font>) {
     }
     if around.is_none_or(|a| a.size != font.size) {
         let _ = write!(css, "font-size:{}pt;", font.size);
+    }
+}
+
+/// The lines at the top, right, bottom, and left. Their widths are those on a screen, which is what
+/// other spreadsheet programs tell them apart by.
+fn border_css(css: &mut String, edges: [Option<Edge>; 4]) {
+    for (side, edge) in ["top", "right", "bottom", "left"].iter().zip(edges) {
+        let Some(edge) = edge else { continue };
+        let look = match edge.style {
+            LineStyle::Thin => "1px solid",
+            LineStyle::Medium => "2px solid",
+            LineStyle::Thick => "3px solid",
+            LineStyle::Double => "3px double",
+            LineStyle::Hair | LineStyle::Dotted => "1px dotted",
+            LineStyle::Dashed | LineStyle::DashDot | LineStyle::DashDotDot => "1px dashed",
+            LineStyle::MediumDashed
+            | LineStyle::MediumDashDot
+            | LineStyle::MediumDashDotDot
+            | LineStyle::SlantDashDot => "2px dashed",
+        };
+        let _ = write!(css, "border-{side}:{look} {};", hex(edge.color));
     }
 }
 

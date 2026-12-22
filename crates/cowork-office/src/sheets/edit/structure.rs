@@ -205,16 +205,17 @@ impl Editor<'_> {
 
     /// Refuses changes that would tear something apart.
     fn check_shift(&mut self, sheet: usize, shift: Shift) -> Result<(), String> {
-        let everywhere = Area::new((0, 0), (MAX_ROWS - 1, MAX_COLS - 1));
         if !shift.delete {
-            let limit = if shift.columns { MAX_COLS } else { MAX_ROWS };
+            // The cells that would end up past the last row or column.
+            let mut end = Area::new((0, 0), (MAX_ROWS - 1, MAX_COLS - 1));
+            if shift.columns {
+                end.left = MAX_COLS.saturating_sub(shift.count).max(shift.at);
+            } else {
+                end.top = MAX_ROWS.saturating_sub(shift.count).max(shift.at);
+            }
             let xml = self.xml(sheet)?;
-            for (row, col) in self.stored_cells(sheet, everywhere)? {
-                let index = if shift.columns { col } else { row };
-                if index >= shift.at
-                    && index + shift.count >= limit
-                    && xml.cell(row, col).is_some_and(|c| !c.children.is_empty())
-                {
+            for (row, col) in self.stored_cells(sheet, end)? {
+                if xml.cell(row, col).is_some_and(|c| !c.children.is_empty()) {
                     return Err(format!(
                         "{} would be pushed off the sheet.",
                         cell_name(row, col)
@@ -282,9 +283,12 @@ impl Editor<'_> {
                 continue;
             };
             let mut wanted = HashSet::new();
-            for (row, col) in xml.special_formula_cells() {
-                let Some(f) = xml
-                    .formula(row, col)
+            for (row, col) in xml.marked_formula_cells() {
+                let Some(e) = xml.cell(row, col) else {
+                    continue;
+                };
+                let Some(f) = e
+                    .child("f")
                     .filter(|f| f.attr("t").as_deref() == Some("shared"))
                 else {
                     continue;
@@ -461,8 +465,7 @@ impl Editor<'_> {
         let prefix = xml.prefix().to_owned();
         let styled = |style: usize| element(&prefix, "c").with("s", style);
         if shift.columns {
-            let rows: Vec<u32> = xml.rows.keys().copied().collect();
-            for row in rows {
+            for row in xml.row_numbers() {
                 let style = xml.cell(row, before).and_then(|c| c.index("s"));
                 if let Some(style) = style.filter(|s| *s > 0) {
                     for col in shift.at..shift.at + shift.count.min(1_000) {
@@ -472,7 +475,7 @@ impl Editor<'_> {
             }
             return Ok(());
         }
-        let Some(model) = xml.rows.get(&before) else {
+        let Some(model) = xml.row(before) else {
             return Ok(());
         };
         let mut look = element(&prefix, "row");
@@ -718,11 +721,12 @@ impl Editor<'_> {
             let new = Area::new((row, own.left), (row, own.right));
             link.set_attr("ref", &new.to_string());
         }
-        let mut cells = self.stored_cells(sheet, area)?;
-        cells.retain(|(row, _)| moved.contains_key(row));
         let mut groups = HashSet::new();
         let xml = self.xml(sheet)?;
-        for &(row, col) in &cells {
+        for (row, col) in xml.marked_formula_cells() {
+            if !area.contains(row, col) || !moved.contains_key(&row) {
+                continue;
+            }
             let formula = xml.cell(row, col).and_then(|e| e.child("f").cloned());
             if let Some(f) = formula.filter(|f| f.attr("t").as_deref() == Some("shared")) {
                 groups.insert(f.attr("si"));
@@ -731,23 +735,8 @@ impl Editor<'_> {
         if !groups.is_empty() {
             self.expand_shared(sheet, |id| groups.contains(&id.map(str::to_owned)))?;
         }
-        let xml = self.xml_mut(sheet)?;
-        let taken: Vec<(u32, u32, Element)> = cells
-            .into_iter()
-            .filter_map(|(row, col)| {
-                let e = xml.cell(row, col)?;
-                xml.remove_cell(row, col);
-                Some((row, col, e))
-            })
-            .collect();
-        for (from, col, mut e) in taken {
-            let to = moved[&from];
-            if let Some(f) = e.child_mut("f") {
-                let text = copy_shift(&f.text(), i64::from(to) - i64::from(from), 0);
-                f.set_text(&text);
-            }
-            xml.set_cell(to, col, e);
-        }
+        self.xml_mut(sheet)?
+            .reorder(area, moved, |formula, rows| copy_shift(formula, rows, 0));
         let typed = self.typed.iter().map(|&(s, row, col)| match s == sheet {
             true => (s, place(row, col), col),
             false => (s, row, col),

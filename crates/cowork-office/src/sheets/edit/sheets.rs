@@ -834,7 +834,7 @@ impl Editor<'_> {
     /// `affects_values` is set.
     pub fn rewrite_formulas(
         &mut self,
-        change: impl Fn(Option<usize>, &str) -> String,
+        change: impl Fn(Option<usize>, &str) -> String + Sync,
         affects_values: bool,
     ) -> Result<(), String> {
         for sheet in 0..self.file.sheets.len() {
@@ -882,18 +882,18 @@ impl Editor<'_> {
     fn rewrite_cells(
         &mut self,
         sheet: usize,
-        change: impl Fn(&str) -> String,
+        change: impl Fn(&str) -> String + Sync,
         affects_values: bool,
     ) -> Result<(), String> {
         // A group can only stay together when nothing in it changes.
         let xml = self.xml(sheet)?;
         let mut masters = std::collections::HashMap::new();
         let mut split = std::collections::HashSet::new();
-        let cells = xml.formula_cells();
-        for (row, col) in xml.special_formula_cells() {
-            let Some(f) = xml.formula(row, col) else {
+        for (row, col) in xml.marked_formula_cells() {
+            let Some(e) = xml.cell(row, col) else {
                 continue;
             };
+            let Some(f) = e.child("f") else { continue };
             if f.attr("t").as_deref() != Some("shared") {
                 continue;
             }
@@ -910,25 +910,17 @@ impl Editor<'_> {
         if !split.is_empty() {
             self.expand_shared(sheet, |id| id.is_some_and(|id| split.contains(id)))?;
         }
-        for (row, col) in cells {
-            let xml = self.xml(sheet)?;
-            let Some(old) = xml.formula(row, col).map(|f| f.text()) else {
-                continue;
-            };
-            if old.trim().is_empty() {
-                continue;
-            }
-            let new = change(&old);
-            if new != old {
-                let Some(mut e) = xml.cell(row, col) else {
-                    continue;
-                };
-                let Some(f) = e.child_mut("f") else { continue };
-                f.set_text(&new);
-                self.xml_mut(sheet)?.set_cell(row, col, e);
-                if affects_values {
-                    self.touch(sheet, Area::cell(row, col));
-                }
+        if self.file.sheets[sheet].xml.is_none() {
+            return Ok(());
+        }
+        let was_dirty = self.dirty_sheets.contains(&sheet);
+        let changed = self.xml_mut(sheet)?.change_formulas(|f| Some(change(f)));
+        if changed.is_empty() && !was_dirty {
+            self.dirty_sheets.remove(&sheet);
+        }
+        if affects_values {
+            for (row, col) in changed {
+                self.touch(sheet, Area::cell(row, col));
             }
         }
         Ok(())

@@ -9,7 +9,7 @@ mod tests;
 use std::collections::BTreeSet;
 
 pub use canvas::SheetCanvas;
-pub use chart::{draw as draw_chart, resolve as resolve_chart};
+pub use chart::{draw as draw_chart, named_colors as chart_colors, resolve as resolve_chart};
 use chrono::Local;
 pub use grid::{Metrics, drawing_rect};
 use grid::{Options, Painter, Pictures};
@@ -94,7 +94,7 @@ fn visible_area(book: &Workbook, sheet: &Sheet, metrics: &Metrics) -> Option<Are
             s.fill.is_some() || edges.iter().any(Option::is_some)
         })
         .collect();
-    for (&row, data) in &sheet.rows {
+    for (row, data) in sheet.rows.iter() {
         let mut cells = data.cells.iter().filter(|(_, c)| {
             c.has_content() || shows.get(c.style as usize).copied().unwrap_or(false)
         });

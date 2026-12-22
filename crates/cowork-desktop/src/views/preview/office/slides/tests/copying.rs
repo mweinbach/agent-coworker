@@ -397,3 +397,25 @@ fn web_pages_and_cells_paste_with_their_formatting() {
     assert_eq!(deck(&rt).shape(&only(&rt)).unwrap().kind, "text");
     assert_eq!(undo_all(&mut rt), 3);
 }
+
+#[test]
+fn a_chart_from_a_sheet_stays_a_chart() {
+    let (copied, board) = crate::views::preview::sheet::tests::clips::a_copied_chart();
+    let mut rt = boxes();
+    rt.use_clipboard(&board);
+    rt.state.preview_ui.copied_drawing = Some(copied);
+    let before = deck(&rt).shapes().len();
+    chord(&mut rt, 'v');
+    assert_eq!(deck(&rt).shapes().len(), before + 1);
+    let read = deck(&rt).now.deck.read_slide(0, Default::default());
+    let read = read.unwrap().to_string();
+    for part in ["\"type\":\"chart\"", "column", "Plan", "Jan", "Actual"] {
+        assert!(read.contains(part), "{part}: {read}");
+    }
+    assert_eq!(undo_all(&mut rt), 1);
+
+    // Without what the app remembers, the picture is left.
+    rt.state.preview_ui.copied_drawing = None;
+    chord(&mut rt, 'v');
+    assert_eq!(deck(&rt).shapes().len(), before + 1);
+}

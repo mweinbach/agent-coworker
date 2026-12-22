@@ -89,3 +89,25 @@ fn a_font_name_cannot_add_other_styles() {
     assert!(html.contains("font-size:20pt;"), "{html}");
     assert!(!html.contains("url(") && !html.contains("<img") && !html.contains("';b"));
 }
+
+#[test]
+fn borders_are_those_that_the_sheet_shows() {
+    let ops = json!([
+        {"op": "set", "range": "Data!A1", "values": [["Title", null], [1, 2]]},
+        {"op": "merge", "range": "Data!A1:B1"},
+        {"op": "format", "range": "Data!A1:B1", "borders": {"outline": "medium #112233"}},
+        {"op": "format", "range": "Data!A2", "borders": {"bottom": "double #000000", "left": "dotted #FF0000"}},
+    ]);
+    let html = html(ops, "A1:B2").unwrap();
+    let cells = cells(&html);
+    for side in ["top", "right", "bottom", "left"] {
+        let line = format!("border-{side}:2px solid #112233;");
+        assert!(cells[0][0].contains(&line), "{line} in {}", cells[0][0]);
+    }
+    assert!(
+        cells[1][0].contains("border-bottom:3px double #000000;border-left:1px dotted #ff0000;"),
+        "{}",
+        cells[1][0]
+    );
+    assert!(!cells[1][1].contains("border-bottom"), "{}", cells[1][1]);
+}

@@ -11,6 +11,7 @@ pub mod csv;
 pub mod describe;
 mod drawings;
 pub mod edit;
+pub mod find;
 pub mod formula;
 pub mod html;
 pub mod input;
@@ -21,10 +22,15 @@ pub mod model;
 pub mod numfmt;
 mod ods;
 mod package;
+mod packed;
 pub mod pivot;
+mod read_cells;
+mod rows;
+pub mod session;
 mod sheet_xml;
 pub mod styles;
 pub mod text;
+pub mod text_file;
 pub mod vba;
 pub mod write;
 mod xlsx;
@@ -38,7 +44,11 @@ use package::Package;
 /// extension of another one.
 pub fn read(bytes: &[u8], file_name: &str) -> Result<Workbook, String> {
     match kind(bytes, file_name)? {
-        FileKind::Csv => Ok(csv::read_csv(bytes, file_name)),
+        FileKind::Csv => {
+            let book = csv::read_csv(bytes, file_name);
+            crate::progress::add(0)?;
+            Ok(book)
+        }
         FileKind::Xls => binary::read_xls(bytes),
         FileKind::Xlsb => binary::read_xlsb(bytes),
         FileKind::Ods => ods::read_ods(Package::open(bytes)?),

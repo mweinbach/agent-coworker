@@ -17,6 +17,33 @@ pub const MAX_OOXML_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OOXML_TOTAL_READ_BYTES: usize = MAX_OOXML_UNCOMPRESSED_BYTES * 2;
 pub const MAX_OOXML_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_OOXML_TEXT_CHARS: usize = 8 * 1024 * 1024;
+/// A sheet with a million rows and ten columns is about half a gigabyte of XML.
+const MAX_SHEET_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_WORKBOOK_BYTES: usize = 3 * 512 * 1024 * 1024;
+/// How much smaller compression can make the cells of a real sheet. Every row and cell has its own
+/// address, so even a sheet full of zeros stays below this. Files made to fill up memory shrink a
+/// thousand times.
+const MAX_SHEET_RATIO: u64 = 60;
+
+/// How much a package may unpack to.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    total: u64,
+    part: fn(&str) -> usize,
+    /// How many times smaller a part above the usual size may be in the package.
+    ratio: Option<u64>,
+}
+
+const OFFICE: Limits = Limits {
+    total: MAX_OOXML_UNCOMPRESSED_BYTES as u64,
+    part: max_part_bytes,
+    ratio: None,
+};
+const WORKBOOK: Limits = Limits {
+    total: MAX_WORKBOOK_BYTES as u64,
+    part: max_workbook_part_bytes,
+    ratio: Some(MAX_SHEET_RATIO),
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +72,7 @@ pub struct OoxmlRelationship {
 /// [`MAX_OOXML_TOTAL_READ_BYTES`]. Header sizes are never trusted on their own.
 pub struct BoundedZipArchive<'a> {
     archive: ZipArchive<Cursor<&'a [u8]>>,
+    limits: Limits,
     part_names: Vec<String>,
     decompressed_bytes: u64,
     total_read_bytes: u64,
@@ -78,22 +106,55 @@ impl BoundedZipArchive<'_> {
     }
 }
 
-/// Largest size of a text part. The cells of a workbook are data more than markup, and a sheet
-/// with 100,000 rows is common. The data of pivot tables is as large as the cells it came from.
-pub fn max_text_bytes(part: &str) -> usize {
-    if part.starts_with("xl/worksheets/sheet")
+/// How much of a part is read before the progress is reported.
+const READ_BYTES: u64 = 4 << 20;
+
+/// The size of the parts that hold cells.
+pub fn cell_bytes(archive: &mut BoundedZipArchive<'_>) -> u64 {
+    let names = archive.part_names.iter().filter(|n| has_cells(n));
+    let sizes = names.filter_map(|n| Some(archive.archive.by_name(n).ok()?.size()));
+    sizes.sum()
+}
+
+/// Whether a part holds the cells of a workbook, which are data more than markup. The data of pivot
+/// tables is as large as the cells it came from.
+fn has_cells(part: &str) -> bool {
+    part.starts_with("xl/worksheets/sheet")
         || part.starts_with("xl/pivotCache/")
         || part == "xl/sharedStrings.xml"
-    {
+        || part == "content.xml"
+}
+
+fn max_part_bytes(part: &str) -> usize {
+    if !is_xml_or_rels_part(part) || (has_cells(part) && part != "content.xml") {
         MAX_OOXML_ENTRY_BYTES
     } else {
         MAX_OOXML_TEXT_CHARS
     }
 }
 
+/// Largest size of a part in a file opened with [`open_workbook_zip`].
+pub fn max_workbook_part_bytes(part: &str) -> usize {
+    if has_cells(part) {
+        MAX_SHEET_BYTES
+    } else {
+        max_part_bytes(part)
+    }
+}
+
 /// Validates and opens an OOXML ZIP archive, enforcing entry count, path confinement,
 /// cumulative uncompressed size, per-entry byte limits, and XML/rels text limits before extraction.
 pub fn open_bounded_zip(bytes: &[u8]) -> Result<BoundedZipArchive<'_>, String> {
+    open_zip(bytes, OFFICE)
+}
+
+/// Opens a spreadsheet, whose parts with cells may be much larger than any other part. They have to
+/// take up space in the file too, so a small file cannot fill up memory.
+pub fn open_workbook_zip(bytes: &[u8]) -> Result<BoundedZipArchive<'_>, String> {
+    open_zip(bytes, WORKBOOK)
+}
+
+fn open_zip(bytes: &[u8], limits: Limits) -> Result<BoundedZipArchive<'_>, String> {
     if bytes.len() > MAX_OOXML_COMPRESSED_BYTES {
         return Err(format!(
             "Office package exceeds the {MAX_OOXML_COMPRESSED_BYTES}-byte compressed-size limit."
@@ -126,27 +187,32 @@ pub fn open_bounded_zip(bytes: &[u8]) -> Result<BoundedZipArchive<'_>, String> {
         }
 
         let declared = entry.size();
-        if declared > MAX_OOXML_ENTRY_BYTES as u64 {
+        let limit = (limits.part)(&raw_name);
+        if declared > limit as u64 {
             return Err(format!(
-                "Office package part {raw_name} exceeds the {MAX_OOXML_ENTRY_BYTES}-byte limit."
+                "Office package part {raw_name} exceeds the {limit}-byte limit."
             ));
         }
-        if is_xml_or_rels_part(&raw_name) && declared > max_text_bytes(&raw_name) as u64 {
+        if let Some(ratio) = limits.ratio
+            && declared > max_part_bytes(&raw_name) as u64
+            && declared / ratio > entry.compressed_size()
+        {
             return Err(format!(
-                "Office package XML part {raw_name} exceeds the {}-character text limit.",
-                max_text_bytes(&raw_name)
+                "Office package part {raw_name} unpacks to far more than its size in the file."
             ));
         }
         total_uncompressed = total_uncompressed.saturating_add(declared);
-        if total_uncompressed > MAX_OOXML_UNCOMPRESSED_BYTES as u64 {
+        if total_uncompressed > limits.total {
             return Err(format!(
-                "Office package exceeds the {MAX_OOXML_UNCOMPRESSED_BYTES}-byte uncompressed-size limit."
+                "Office package exceeds the {}-byte uncompressed-size limit.",
+                limits.total
             ));
         }
     }
 
     Ok(BoundedZipArchive {
         archive,
+        limits,
         part_names,
         decompressed_bytes: 0,
         total_read_bytes: 0,
@@ -201,34 +267,46 @@ fn is_xml_or_rels_part(name: &str) -> bool {
 pub fn read_zip_bytes(archive: &mut BoundedZipArchive<'_>, part: &str) -> Result<Vec<u8>, String> {
     validate_zip_entry_name(part)?;
     let already_counted = archive.counted_parts.contains(part);
-    let remaining =
-        (MAX_OOXML_UNCOMPRESSED_BYTES as u64).saturating_sub(archive.decompressed_bytes);
-    let remaining_total =
-        (MAX_OOXML_TOTAL_READ_BYTES as u64).saturating_sub(archive.total_read_bytes);
+    let limits = archive.limits;
+    let remaining = limits.total.saturating_sub(archive.decompressed_bytes);
+    let remaining_total = (limits.total * 2).saturating_sub(archive.total_read_bytes);
     let file = archive
         .archive
         .by_name(part)
         .map_err(|_| format!("Missing Office package part: {part}"))?;
     let declared = file.size();
-    if declared > MAX_OOXML_ENTRY_BYTES as u64 {
+    let limit = (limits.part)(part);
+    if declared > limit as u64 {
         return Err(format!(
-            "Office package part {part} exceeds the {MAX_OOXML_ENTRY_BYTES}-byte limit."
+            "Office package part {part} exceeds the {limit}-byte limit."
         ));
     }
     if !already_counted && declared > remaining {
         return Err(format!(
-            "Office package exceeds the {MAX_OOXML_UNCOMPRESSED_BYTES}-byte uncompressed-size limit."
+            "Office package exceeds the {}-byte uncompressed-size limit.",
+            limits.total
         ));
     }
     if declared > remaining_total {
         return Err(format!(
-            "Office package exceeds the {MAX_OOXML_TOTAL_READ_BYTES}-byte cumulative read limit."
+            "Office package exceeds the {}-byte cumulative read limit.",
+            limits.total * 2
         ));
     }
     let mut buf = Vec::with_capacity((declared as usize).min(4 * 1024 * 1024));
-    file.take(declared + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Failed reading Office part {part}: {e}"))?;
+    let mut file = file.take(declared + 1);
+    loop {
+        let read = (&mut file)
+            .take(READ_BYTES)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed reading Office part {part}: {e}"))?;
+        if has_cells(part) {
+            crate::progress::add(read)?;
+        }
+        if read < READ_BYTES as usize {
+            break;
+        }
+    }
     let actual = buf.len() as u64;
     archive.total_read_bytes = archive.total_read_bytes.saturating_add(actual);
     if actual != declared {
@@ -273,6 +351,14 @@ pub fn try_read_zip_text(
 pub fn decode_utf8(bytes: &[u8]) -> Result<String, String> {
     let s = std::str::from_utf8(bytes).map_err(|e| format!("Invalid UTF-8 text: {e}"))?;
     Ok(s.strip_prefix('\u{feff}').unwrap_or(s).to_owned())
+}
+
+/// The same for bytes that are not needed any more, which can be a gigabyte.
+pub fn into_utf8(bytes: Vec<u8>) -> Result<String, String> {
+    if bytes.starts_with("\u{feff}".as_bytes()) {
+        return decode_utf8(&bytes);
+    }
+    String::from_utf8(bytes).map_err(|e| format!("Invalid UTF-8 text: {}", e.utf8_error()))
 }
 
 pub fn local_tag_name(raw: &str) -> String {
@@ -484,6 +570,38 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use super::*;
+
+    #[test]
+    fn large_sheets_open_as_workbooks_unless_they_are_bombs() {
+        let package = |name: &str, content: &[u8]| {
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(content).unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+        let mut cells = String::new();
+        for row in 0.. {
+            if cells.len() > MAX_OOXML_ENTRY_BYTES {
+                break;
+            }
+            cells.push_str(&format!(
+                "<row r=\"{row}\"><c r=\"A{row}\"><v>0</v></c></row>"
+            ));
+        }
+        let sheet = package("xl/worksheets/sheet1.xml", cells.as_bytes());
+        assert!(open_bounded_zip(&sheet).is_err());
+        let mut archive = open_workbook_zip(&sheet).unwrap();
+        let read = read_zip_bytes(&mut archive, "xl/worksheets/sheet1.xml").unwrap();
+        assert_eq!(read.len(), cells.len());
+
+        let spaces = vec![b' '; MAX_OOXML_ENTRY_BYTES + 1];
+        let bomb = package("xl/worksheets/sheet1.xml", &spaces);
+        assert!(open_workbook_zip(&bomb).unwrap_err().contains("far more"));
+        let other = package("xl/media/image1.png", &spaces);
+        assert!(open_workbook_zip(&other).unwrap_err().contains("limit"));
+    }
 
     #[test]
     fn repeated_reads_enforce_cumulative_total_read_cap() {

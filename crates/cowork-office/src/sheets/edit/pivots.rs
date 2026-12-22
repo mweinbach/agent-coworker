@@ -1040,7 +1040,8 @@ impl Editor<'_> {
         }
         let (data, origin) = (&update.data, &update.origin);
         pivot_xml::cache(&mut doc, cache, data, origin, date1904, self.styles());
-        let limit = crate::zip_guard::max_text_bytes("xl/pivotCache/pivotCacheRecords1.xml");
+        let limit =
+            crate::zip_guard::max_workbook_part_bytes("xl/pivotCache/pivotCacheRecords1.xml");
         let package = &mut self.file.package;
         let known = package
             .relationships(&cache.part)?

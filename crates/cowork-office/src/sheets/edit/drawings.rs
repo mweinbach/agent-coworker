@@ -1,16 +1,18 @@
 //! Changing, moving, and deleting charts, pictures, and shapes.
 
-use super::Editor;
 use super::chart::{self, KINDS, NewChart, NewSeries};
-use super::objects::{CHART_SPACE, ChartSource, DRAWING_MAIN, EMU_PER_POINT};
+use super::chart_look::{Look, axes_of};
+use super::objects::{CHART_SPACE, ChartSource, DRAWING_MAIN, DRAWING_SPACE, EMU_PER_POINT};
 use super::ops::Action;
+use super::{Editor, element};
 use crate::sheets::drawings::{is_shown, name_of};
 use crate::sheets::layout::{Metrics, drawing_rect};
 use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, Value, Workbook};
+use crate::sheets::package::Package;
 use crate::sheets::xml::Element;
 
 /// The order of what is in a series, for all types of chart.
-const SERIES: &[&str] = &[
+pub const SERIES: &[&str] = &[
     "idx",
     "order",
     "tx",
@@ -33,7 +35,7 @@ const SERIES: &[&str] = &[
     "shape",
     "extLst",
 ];
-const CHART: &[&str] = &[
+pub const CHART: &[&str] = &[
     "title",
     "autoTitleDeleted",
     "pivotFmts",
@@ -52,17 +54,192 @@ const CHART: &[&str] = &[
 const SIZES: std::ops::RangeInclusive<f64> = 5.0..=10_000.0;
 
 /// Where a drawing is written.
-struct Found {
-    part: String,
+pub struct Found {
+    pub part: String,
     /// Its position among the entries of that part.
-    index: usize,
+    pub index: usize,
 }
 
-fn is_plot(e: &Element) -> bool {
+/// A place on a sheet, in points.
+pub struct Place {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Finds a drawing by its name on the sheet that `owner` holds. `nth` counts from 1 among those of
+/// the same name.
+pub fn find(
+    package: &mut Package<'_>,
+    owner: &str,
+    name: &str,
+    nth: Option<usize>,
+) -> Result<Found, String> {
+    let mut names = Vec::new();
+    let mut matching = Vec::new();
+    for link in package.relationships(owner)? {
+        if link.kind != "drawing" || link.external {
+            continue;
+        }
+        let doc = package.document(&link.target)?;
+        let doc = doc.ok_or_else(|| format!("The file is missing its part {}.", link.target))?;
+        for (index, entry) in doc.root.elements().enumerate() {
+            let own = name_of(entry);
+            if own == name {
+                let found = Found {
+                    part: link.target.clone(),
+                    index,
+                };
+                matching.push((is_shown(entry), found));
+            } else {
+                names.push(own);
+            }
+        }
+    }
+    // Hidden ones are not counted, because nothing lists them.
+    matching.sort_by_key(|(is_shown, _)| !is_shown);
+    let count = matching.len();
+    let nth = nth.unwrap_or(1);
+    if let Some(found) = nth.checked_sub(1).and_then(|n| matching.into_iter().nth(n)) {
+        return Ok(found.1);
+    }
+    if count > 0 {
+        return Err(format!("The sheet has {count} of the name \"{name}\"."));
+    }
+    let list = if names.is_empty() {
+        "It has none.".into()
+    } else {
+        format!("It has {}.", names.join(", "))
+    };
+    Err(format!(
+        "The sheet has no picture or chart \"{name}\". {list}"
+    ))
+}
+
+/// The entry for something new, with its corner in a cell.
+pub fn new_anchor(content: Element, from: (u32, u32), size: (f64, f64)) -> Element {
+    let e = |name: &str| element("xdr:", name);
+    let number = |name: &str, value: u32| e(name).with_text(&value.to_string());
+    e("oneCellAnchor")
+        .with("xmlns:xdr", DRAWING_SPACE)
+        .with("xmlns:a", DRAWING_MAIN)
+        .with_child(
+            e("from")
+                .with_child(number("col", from.1))
+                .with_child(number("colOff", 0))
+                .with_child(number("row", from.0))
+                .with_child(number("rowOff", 0)),
+        )
+        .with_child(e("ext").with("cx", emu(size.0)).with("cy", emu(size.1)))
+        .with_child(content)
+        .with_child(e("clientData"))
+}
+
+fn emu(points: f64) -> i64 {
+    (points * EMU_PER_POINT).round() as i64
+}
+
+/// Writes the place of a drawing. Its corner stays in the same cell unless it moved.
+pub fn put(anchor: &mut Element, metrics: &Metrics, place: &Place, has_moved: bool) {
+    let write = |anchor: &mut Element, name: &str, at: (f64, f64)| {
+        if let Some(e) = anchor.child_mut(name) {
+            for (part, value) in corner(metrics, at) {
+                if let Some(e) = e.child_mut(part) {
+                    e.set_text(&value.to_string());
+                }
+            }
+        }
+    };
+    if has_moved {
+        write(anchor, "from", (place.x, place.y));
+        if let Some(e) = anchor.child_mut("pos") {
+            e.set_attr("x", &emu(place.x).to_string());
+            e.set_attr("y", &emu(place.y).to_string());
+        }
+    }
+    let end = (place.x + place.width, place.y + place.height);
+    write(anchor, "to", end);
+    if let Some(e) = anchor.child_mut("ext") {
+        e.set_attr("cx", &emu(place.width).to_string());
+        e.set_attr("cy", &emu(place.height).to_string());
+    }
+}
+
+/// Gives a copy ids that the drawing does not have yet, and a name of its own, which is returned.
+pub fn number(anchor: &mut Element, root: &Element, stem: &str, name: &str) -> String {
+    let mut last = 1;
+    let mut names = Vec::new();
+    root.walk(&mut |e| {
+        if e.local() == "cNvPr" {
+            last = last.max(e.index("id").unwrap_or(0));
+            names.extend(e.attr("name"));
+        }
+    });
+    let is_free = |name: &String| !names.contains(name);
+    let name = Some(name.to_owned()).filter(is_free).unwrap_or_else(|| {
+        let numbered = (2..).map(|n| format!("{stem} {n}"));
+        numbered.into_iter().find(is_free).unwrap_or_default()
+    });
+    // Ids beyond what the format allows are not continued.
+    let mut next = last.min(1 << 30) + 1;
+    let mut ids = Vec::new();
+    let mut is_first = true;
+    anchor.walk_mut(&mut |e| {
+        if e.local() != "cNvPr" {
+            return;
+        }
+        if let Some(old) = e.attr("id") {
+            ids.push((old, next.to_string()));
+        }
+        e.set_attr("id", &next.to_string());
+        next += 1;
+        if std::mem::take(&mut is_first) {
+            e.set_attr("name", &name);
+        }
+    });
+    // Lines that connect two shapes name them.
+    anchor.walk_mut(&mut |e| {
+        if matches!(e.local(), "stCxn" | "endCxn")
+            && let Some(old) = e.attr("id")
+            && let Some((_, new)) = ids.iter().find(|(known, _)| *known == old)
+        {
+            e.set_attr("id", new);
+        }
+    });
+    name
+}
+
+/// The size of a new picture in points. One side follows from the other, and without either the
+/// picture has its own size as long as that is not huge.
+pub fn picture_size(
+    (width, height): (f64, f64),
+    wanted: (Option<f64>, Option<f64>),
+) -> Result<(f64, f64), String> {
+    const LARGEST: f64 = 480.0;
+    let ratio = width / height;
+    let size = match wanted {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, w / ratio),
+        (None, Some(h)) => (h * ratio, h),
+        (None, None) => {
+            // Pixels are three quarters of a point.
+            let scale = (LARGEST / width.max(height)).min(0.75);
+            (width * scale, height * scale)
+        }
+    };
+    let is_given = wanted.0.is_some() || wanted.1.is_some();
+    if is_given && (!SIZES.contains(&size.0) || !SIZES.contains(&size.1)) {
+        return Err("\"width\" and \"height\" are points between 5 and 10000.".into());
+    }
+    Ok((size.0.max(1.0), size.1.max(1.0)))
+}
+
+pub fn is_plot(e: &Element) -> bool {
     e.local().ends_with("Chart")
 }
 
-fn is_axis(e: &Element) -> bool {
+pub fn is_axis(e: &Element) -> bool {
     e.local().ends_with("Ax")
 }
 
@@ -81,7 +258,7 @@ fn kind_of(plot: &Element) -> Option<&'static str> {
 }
 
 /// Declares the namespaces of a new element when the chart has other names for them.
-fn fitting(mut e: Element, root: &Element) -> Element {
+pub fn fitting(mut e: Element, root: &Element) -> Element {
     for (name, space) in [("xmlns:c", CHART_SPACE), ("xmlns:a", DRAWING_MAIN)] {
         if root.attr(name).as_deref() != Some(space) {
             e.set_attr(name, space);
@@ -228,11 +405,8 @@ fn change_kind(area: &mut Element, new: &mut NewChart<'_>, points: usize, root: 
         && axes.len() == 2
         && old_kind.is_some_and(is_upright)
         && is_upright(new.kind);
-    let (first, second) = {
-        let is_values = |e: &&Element| e.local() == "valAx";
-        let of = |wanted: bool| axes.iter().find(|e| is_values(e) == wanted);
-        (of(false).or(axes.first()), of(true))
-    };
+    let (first, second) = axes_of(area);
+    let (first, second) = (first.map(|i| &axes[i]), second.map(|i| &axes[i]));
     let titles = [first, second].map(|a| title_text(a.and_then(|a| a.child("title"))));
     let format = second
         .and_then(|a| a.child("numFmt"))
@@ -297,41 +471,55 @@ fn change_kind(area: &mut Element, new: &mut NewChart<'_>, points: usize, root: 
     all.into_iter().for_each(|e| area.push(e));
 }
 
-/// Writes a title into a chart. The look of the one it had stays.
-fn change_title(body: &mut Element, text: Option<&str>, root: &Element) {
-    let text = text.map(str::trim).filter(|t| !t.is_empty());
-    let prefix = body.prefix().to_owned();
+/// Writes or removes the title of a chart or an axis. The look of the one it had stays, and `fresh`
+/// makes one when there was none.
+pub fn set_title(
+    holder: &mut Element,
+    text: Option<&str>,
+    order: &[&str],
+    fresh: impl FnOnce(&str) -> Element,
+) {
     let has_run = |e: &Element| e.path(&["tx", "rich", "p", "r", "t"]).is_some();
-    match text {
-        None => body.remove_all("title"),
-        Some(text) => {
-            if let Some(rich) = body
-                .child_mut("title")
-                .filter(|t| has_run(t))
-                .and_then(|t| t.child_mut("tx")?.child_mut("rich"))
-            {
-                let mut is_first = true;
-                rich.retain_elements(|e| e.local() != "p" || std::mem::take(&mut is_first));
-                let mut is_first = true;
-                if let Some(p) = rich.child_mut("p") {
-                    p.retain_elements(|e| match e.local() {
-                        "r" => std::mem::take(&mut is_first),
-                        kind => !matches!(kind, "fld" | "br"),
-                    });
-                    if let Some(t) = p.child_mut("r").and_then(|r| r.child_mut("t")) {
-                        t.set_text(text);
-                    }
-                }
-            } else {
-                body.remove_all("title");
-                let title = chart::title(text, 1400, true, false);
-                body.insert_ordered(fitting(title, root), CHART);
-            }
+    let Some(text) = text else {
+        holder.remove_all("title");
+        return;
+    };
+    let Some(rich) = holder
+        .child_mut("title")
+        .filter(|t| has_run(t))
+        .and_then(|t| t.child_mut("tx")?.child_mut("rich"))
+    else {
+        holder.remove_all("title");
+        holder.insert_ordered(fresh(text), order);
+        return;
+    };
+    let mut is_first = true;
+    rich.retain_elements(|e| e.local() != "p" || std::mem::take(&mut is_first));
+    let mut is_first = true;
+    if let Some(p) = rich.child_mut("p") {
+        p.retain_elements(|e| match e.local() {
+            "r" => std::mem::take(&mut is_first),
+            kind => !matches!(kind, "fld" | "br"),
+        });
+        if let Some(t) = p.child_mut("r").and_then(|r| r.child_mut("t")) {
+            t.set_text(text);
         }
     }
+}
+
+/// The text of a title that has something to show.
+pub fn wanted_title(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|t| !t.is_empty())
+}
+
+fn change_title(body: &mut Element, text: Option<&str>, root: &Element) {
+    let text = wanted_title(text);
+    set_title(body, text, CHART, |text| {
+        fitting(chart::title(text, 1400, true, false), root)
+    });
     body.remove_all("autoTitleDeleted");
-    let deleted =
-        Element::new(format!("{prefix}autoTitleDeleted")).with("val", u8::from(text.is_none()));
+    let deleted = Element::new(format!("{}autoTitleDeleted", body.prefix()))
+        .with("val", u8::from(text.is_none()));
     body.insert_ordered(deleted, CHART);
 }
 
@@ -370,44 +558,7 @@ impl Editor<'_> {
         nth: Option<usize>,
     ) -> Result<Found, String> {
         let owner = self.file.sheets[sheet].part.clone();
-        let mut names = Vec::new();
-        let mut matching = Vec::new();
-        for link in self.file.package.relationships(&owner)? {
-            if link.kind != "drawing" || link.external {
-                continue;
-            }
-            let doc = self.document(&link.target)?;
-            for (index, entry) in doc.root.elements().enumerate() {
-                let own = name_of(entry);
-                if own == name {
-                    let found = Found {
-                        part: link.target.clone(),
-                        index,
-                    };
-                    matching.push((is_shown(entry), found));
-                } else {
-                    names.push(own);
-                }
-            }
-        }
-        // Hidden ones are not counted, because nothing lists them.
-        matching.sort_by_key(|(is_shown, _)| !is_shown);
-        let count = matching.len();
-        let nth = nth.unwrap_or(1);
-        if let Some(found) = nth.checked_sub(1).and_then(|n| matching.into_iter().nth(n)) {
-            return Ok(found.1);
-        }
-        if count > 0 {
-            return Err(format!("The sheet has {count} of the name \"{name}\"."));
-        }
-        let list = if names.is_empty() {
-            "It has none.".into()
-        } else {
-            format!("It has {}.", names.join(", "))
-        };
-        Err(format!(
-            "The sheet has no picture or chart \"{name}\". {list}"
-        ))
+        find(&mut self.file.package, &owner, name, nth)
     }
 
     pub fn delete_drawing(
@@ -496,28 +647,13 @@ impl Editor<'_> {
         }
         let (x, y) = (x.max(0.0), y.max(0.0));
         let (w, h) = (width.unwrap_or(w), height.unwrap_or(h));
-        let emu = |points: f64| (points * EMU_PER_POINT).round() as i64;
-        let place = |anchor: &mut Element, name: &str, at: (f64, f64)| {
-            if let Some(e) = anchor.child_mut(name) {
-                for (part, value) in corner(&metrics, at) {
-                    if let Some(e) = e.child_mut(part) {
-                        e.set_text(&value.to_string());
-                    }
-                }
-            }
+        let place = Place {
+            x,
+            y,
+            width: w,
+            height: h,
         };
-        if at.is_some() {
-            place(anchor, "from", (x, y));
-            if let Some(e) = anchor.child_mut("pos") {
-                e.set_attr("x", &emu(x).to_string());
-                e.set_attr("y", &emu(y).to_string());
-            }
-        }
-        place(anchor, "to", (x + w, y + h));
-        if let Some(e) = anchor.child_mut("ext") {
-            e.set_attr("cx", &emu(w).to_string());
-            e.set_attr("cy", &emu(h).to_string());
-        }
+        put(anchor, &metrics, &place, at.is_some());
         self.file.package.set(&found.part, doc.to_xml());
         let at = Area::cell(metrics.row_at(y), metrics.col_at(x));
         Ok(format!(
@@ -536,6 +672,12 @@ impl Editor<'_> {
             range,
             series,
             categories,
+            legend,
+            x_title,
+            y_title,
+            labels,
+            colors,
+            number_format,
         } = action
         else {
             return Err("This does not change a chart.".into());
@@ -586,8 +728,23 @@ impl Editor<'_> {
             _ => None,
         };
         let has_data = range.is_some() || series.is_some() || categories.is_some();
-        if kind.is_none() && title.is_none() && !has_data {
-            return Err("Give \"type\", \"title\", or \"range\".".into());
+        // A round chart has colors for its slices and not for the series.
+        let is_round = matches!(kind.as_deref().or(old_kind), Some("pie" | "doughnut"));
+        let of_series = series.iter().flatten().filter(|_| !is_round);
+        let of_series = of_series.map(|s| s.color.as_deref());
+        let look = Look {
+            legend: legend.as_deref(),
+            x_title: x_title.as_ref().map(Option::as_deref),
+            y_title: y_title.as_ref().map(Option::as_deref),
+            labels: *labels,
+            colors: match colors {
+                Some(colors) => colors.iter().map(Option::as_deref).collect(),
+                None => of_series.collect(),
+            },
+            number_format: number_format.as_ref().map(Option::as_deref),
+        };
+        if kind.is_none() && title.is_none() && !has_data && look.is_empty() {
+            return Err("Say what to change, such as \"type\", \"title\", or \"range\".".into());
         }
         let is_same_kind = kind.is_none() || kind.as_deref() == old_kind;
         if has_data || !is_same_kind {
@@ -632,6 +789,7 @@ impl Editor<'_> {
         if let Some(title) = title {
             change_title(body, title.as_deref(), &root);
         }
+        look.apply(body, &root)?;
         self.file.package.set(&part, doc.to_xml());
         Ok(format!(
             "Changed \"{name}\" on sheet \"{}\".",

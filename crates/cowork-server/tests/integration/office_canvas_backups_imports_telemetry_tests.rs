@@ -1031,6 +1031,29 @@ async fn websocket_ooxml_artifact_previews_diffs_canvas_spreadsheet_and_presenta
             .contains("180")
     );
 
+    // A file that is too large to send is taken from the prepared copy, and from nowhere else.
+    let whole = b"region,total\nNorth,1\n";
+    let staged = cowork_office::spreadsheet_staging::stage(&iso.cowork_home, whole).unwrap();
+    let outside = iso.workspace.join("other.csv");
+    fs::write(&outside, whole).unwrap();
+    for (id, path, is_taken) in [("no", &outside, false), ("yes", &staged, true)] {
+        let answer = ws_call_collecting(
+            &mut ws,
+            &format!("ss-replace-{id}"),
+            "cowork/workspace/spreadsheet/patch",
+            json!({
+                "cwd": cwd_str,
+                "path": "table.csv",
+                "operations": [{ "type": "replace", "path": path, "size": whole.len() }]
+            }),
+            &mut notifs,
+        )
+        .await;
+        assert_eq!(answer["result"]["ok"], is_taken, "{answer}");
+    }
+    assert_eq!(fs::read(iso.workspace.join("table.csv")).unwrap(), whole);
+    assert!(outside.exists() && !staged.exists());
+
     // Write v2 of .docx and .pptx on disk and capture v2 for all 3 OOXML task artifacts
     fs::write(iso.workspace.join("memo.docx"), &docx_v2).unwrap();
     fs::write(iso.workspace.join("deck.pptx"), &pptx_v2).unwrap();

@@ -6,6 +6,7 @@ use crate::sheets::package::Package;
 use crate::sheets::write::blank_xlsx;
 
 mod charts;
+mod clips;
 mod html;
 mod moving;
 mod pivot_files;
@@ -378,7 +379,10 @@ fn looks_and_sizes_are_applied() {
     assert!(sheet.column(3).unwrap().hidden);
     let fitted = sheet.column(2).unwrap().width.unwrap();
     assert!((5.0..12.0).contains(&fitted), "{fitted}");
-    assert_eq!((sheet.rows[&0].height, sheet.freeze), (Some(30.0), (1, 1)));
+    assert_eq!(
+        (sheet.rows.get(0).unwrap().height, sheet.freeze),
+        (Some(30.0), (1, 1))
+    );
 }
 
 #[test]
@@ -686,6 +690,11 @@ fn the_example_of_every_operation_works() {
         ]},
     ]);
     let mut ops = parse_ops(&first).unwrap();
+    // Tools read the picture that the example names.
+    let mut examples = examples;
+    for example in examples.iter_mut().filter(|e| e["path"].is_string()) {
+        example["data"] = json!(data_encoding::BASE64.encode(&clips::picture(1)));
+    }
     ops.extend(parse_ops(&json!(examples)).unwrap());
     edit_xlsx(&blank, &ops).unwrap_or_else(|e| panic!("{e}"));
 }
@@ -907,7 +916,7 @@ fn removing_a_filter_shows_only_the_rows_it_covered() {
         .rows
         .iter()
         .filter(|r| r.1.hidden)
-        .map(|r| *r.0)
+        .map(|r| r.0)
         .collect();
     assert_eq!(hidden, [19]);
 }

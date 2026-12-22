@@ -74,7 +74,7 @@ fn values(book: &Workbook, reference: &str) -> Option<(Vec<Option<f64>>, String)
     let (sheet, area) = cells_of(book, reference)?;
     let mut out = Vec::new();
     for row in area.top..=area.bottom {
-        if sheet.rows.get(&row).is_some_and(|r| r.hidden) {
+        if sheet.rows.get(row).is_some_and(|r| r.hidden) {
             continue;
         }
         for col in area.left..=area.right {
@@ -491,6 +491,15 @@ fn colors(chart: &Chart, theme: &Theme) -> Vec<Vec<Color>> {
         .plots
         .iter()
         .map(|p| p.series.iter().map(&mut next).collect())
+        .collect()
+}
+
+/// The name and color of each series, or of each slice of a round chart.
+pub fn named_colors(chart: &Chart, book: &Workbook) -> Vec<(String, Rgb)> {
+    let entries = entries(&resolve(chart, book), &book.theme);
+    let parts = entries.into_iter();
+    parts
+        .map(|e| (e.name, [e.color.r, e.color.g, e.color.b]))
         .collect()
 }
 

@@ -255,7 +255,7 @@ impl Machine<'_> {
                         }
                     };
                     if fits {
-                        found.push((*row, *col));
+                        found.push((row, *col));
                     }
                 }
             }

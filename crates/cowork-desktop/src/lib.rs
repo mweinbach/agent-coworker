@@ -497,7 +497,7 @@ fn scene_comparison_csv(state: &mut AppState) {
 }
 
 /// The spreadsheet editor with a small workbook. `COWORK_SCENE_SHEET` poses it: `select`, `type`,
-/// `menu`, `numbers`, `fill`, `chart`, `chart-kinds`, or `chart-insert`.
+/// `menu`, `numbers`, `fill`, `chart`, `chart-kinds`, `chart-insert`, `find`, or `opening`.
 fn scene_sheet_editor(state: &mut AppState) {
     scene_comparison(state);
     let pose = std::env::var("COWORK_SCENE_SHEET").unwrap_or_default();
@@ -1542,6 +1542,7 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         state.shared_dirty = true;
     }
     changed |= views::preview::pdf::poll(state, tx);
+    changed |= views::preview::opening::poll(state, tx);
     changed |= views::preview::sheet::poll(state, tx);
     changed |= views::preview::office::poll(state, tx);
     let (html_changed, html_actions) = state.chat_ui.html_renders.poll(

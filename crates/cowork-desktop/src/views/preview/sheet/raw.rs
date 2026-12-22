@@ -10,7 +10,7 @@ use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
 
 /// The lines of a text file, found once for each version of it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Lines {
     text: Arc<str>,
     ranges: Arc<[(usize, usize)]>,

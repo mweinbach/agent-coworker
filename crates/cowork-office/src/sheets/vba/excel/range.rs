@@ -214,7 +214,7 @@ impl Machine<'_> {
                 Ok(Value::Bool(if area.is_all_rows() {
                     sheet.column(area.left).is_some_and(|c| c.hidden)
                 } else {
-                    sheet.rows.get(&area.top).is_some_and(|r| r.hidden)
+                    sheet.rows.get(area.top).is_some_and(|r| r.hidden)
                 }))
             }
             "columnwidth" => {
@@ -870,7 +870,7 @@ pub(super) fn is_equal(a: &Value, b: &Value) -> bool {
 }
 
 pub(super) fn row_height(sheet: &Sheet, row: u32) -> f64 {
-    let data = sheet.rows.get(&row);
+    let data = sheet.rows.get(row);
     if data.is_some_and(|r| r.hidden) {
         return 0.0;
     }
@@ -893,7 +893,7 @@ fn end_of(sheet: &Sheet, row: u32, col: u32, direction: i32) -> Res<(u32, u32)> 
                     .rows
                     .range(range)
                     .filter(move |(_, r)| r.cell(col).is_some_and(Cell::has_content))
-                    .map(|r| *r.0)
+                    .map(|r| r.0)
             };
             filled = if is_down {
                 rows(row..=MAX_ROWS - 1).collect()
@@ -904,7 +904,7 @@ fn end_of(sheet: &Sheet, row: u32, col: u32, direction: i32) -> Res<(u32, u32)> 
         }
         LEFT | RIGHT => {
             let is_right = direction == RIGHT;
-            let cells = sheet.rows.get(&row).map_or(&[][..], |r| &r.cells);
+            let cells = sheet.rows.get(row).map_or(&[][..], |r| &r.cells);
             let cells = cells.iter().filter(|c| c.1.has_content()).map(|c| c.0);
             filled = cells
                 .filter(|c| if is_right { *c >= col } else { *c <= col })
@@ -946,7 +946,7 @@ fn end_of(sheet: &Sheet, row: u32, col: u32, direction: i32) -> Res<(u32, u32)> 
 pub(super) fn region(sheet: &Sheet, start: Area) -> Area {
     let mut area = Area::cell(start.top, start.left);
     let filled_row = |row: u32, left: u32, right: u32| {
-        let data = sheet.rows.get(&row);
+        let data = sheet.rows.get(row);
         data.is_some_and(|r| r.cells_in(left, right).iter().any(|c| c.1.has_content()))
     };
     loop {

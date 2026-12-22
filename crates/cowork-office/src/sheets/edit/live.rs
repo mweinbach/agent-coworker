@@ -9,12 +9,13 @@ use super::{Editor, parse_ops};
 use crate::sheets::formula::{Scope, recalculate};
 use crate::sheets::model::{Borders, CellFill, Edge, Style, Workbook};
 use crate::sheets::styles::Change;
+use crate::sheets::xlsx::KnownParts;
 
 pub struct LiveEdit<'a>(Editor<'a>);
 
 impl<'a> LiveEdit<'a> {
     pub fn open(bytes: &'a [u8]) -> Result<Self, String> {
-        Editor::open(bytes).map(Self)
+        Editor::open(bytes, &KnownParts::default()).map(Self)
     }
 
     /// Applies one operation. After an error the workbook can be half changed, so it has to be

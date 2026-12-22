@@ -604,7 +604,7 @@ impl<'a> Book<'a> {
     fn can_shift_here(&self, id: u32, shift: Shift) -> Res<bool> {
         let index = self.index(id)?;
         let sheet = &self.model.sheets[index];
-        let last = sheet.rows.last_key_value().map_or(0, |r| *r.0);
+        let last = sheet.rows.last().map_or(0, |r| r.0);
         let fits = shift.delete || last + shift.count < MAX_ROWS;
         let has_arrays = self.arrays.iter().any(|a| a.0 == index);
         // The file refuses some changes to tables, and gives other tables new rows.
@@ -633,9 +633,9 @@ impl<'a> Book<'a> {
             known.formula = structure_shift(&known.formula, &name, false, shift);
         }
         let sheet = &mut self.model.sheets[index];
-        let below = sheet.rows.split_off(&shift.at);
+        let below = sheet.rows.split_off(shift.at);
         // New rows look like the row above, as in the file.
-        let above = sheet.rows.get(&shift.at.wrapping_sub(1)).cloned();
+        let above = sheet.rows.get(shift.at.wrapping_sub(1)).cloned();
         for (row, mut data) in below {
             if let Some(row) = shift.position(row) {
                 for (_, cell) in &mut data.cells {
@@ -692,17 +692,11 @@ impl<'a> Book<'a> {
     /// Lets the formulas follow rows that move, and marks what has to be calculated again.
     fn shift_formulas(&mut self, index: usize, name: &str, shift: Shift) {
         for (i, sheet) in self.model.sheets.iter_mut().enumerate() {
-            for (_, cell) in sheet.rows.values_mut().flat_map(|r| &mut r.cells) {
-                let Some(formula) = &cell.formula else {
-                    continue;
-                };
-                if i == index || formula.contains('!') {
-                    let new = structure_shift(formula, name, i == index, shift);
-                    if new != **formula {
-                        cell.formula = Some(new.into());
-                    }
-                }
-            }
+            sheet.rows.change_formulas(|formula| {
+                let is_known = i == index || formula.contains('!');
+                let new = is_known.then(|| structure_shift(formula, name, i == index, shift));
+                new.filter(|new| new != formula)
+            });
         }
         let place = |(sheet, area): (usize, Area)| {
             let area = if sheet == index {
@@ -938,7 +932,7 @@ impl<'a> Book<'a> {
         }
         let index = self.index(id)?;
         for row in first..=last {
-            let row = self.model.sheets[index].rows.entry(row).or_default();
+            let row = self.model.sheets[index].rows.row_mut(row);
             if let Some(height) = height {
                 (row.height, row.custom_height) = (Some(height as f32), true);
             }

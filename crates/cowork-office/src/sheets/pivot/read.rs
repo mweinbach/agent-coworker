@@ -11,8 +11,8 @@ use super::{
 use crate::sheets::model::{Area, ErrorKind, Workbook};
 use crate::sheets::numfmt::serial_from_date;
 use crate::sheets::package::{Package, Relationship};
+use crate::sheets::read_cells::unescape_text;
 use crate::sheets::styles::StyleSheet;
-use crate::sheets::xlsx::unescape_text;
 use crate::sheets::xml::{Document, Element};
 
 /// Pivot tables read from one workbook.

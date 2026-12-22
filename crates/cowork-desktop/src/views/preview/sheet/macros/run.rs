@@ -13,7 +13,7 @@ use rune::{TextEdit, Tx};
 
 use super::{Shown, close, dialogs, show};
 use crate::state::{AppState, NotificationRecord, NotificationTone};
-use crate::views::preview::sheet::{Change, INPUT, SheetView, change, view, view_mut};
+use crate::views::preview::sheet::{Change, INPUT, SheetView, change, view, view_mut, waker};
 
 /// How many lines of output are taken over between two frames.
 const MAX_EVENTS: usize = 20_000;
@@ -155,11 +155,6 @@ pub(super) fn start(s: &mut AppState, name: String, tx: &mut Tx) {
     }
 }
 
-fn waker(s: &AppState) -> Option<rune::Waker> {
-    let services = &s.services;
-    (services.poll_waker.clone()).or_else(|| services.waker.clone())
-}
-
 fn running(v: &mut SheetView) -> Option<&mut Run> {
     match v.shown_macros.as_mut() {
         Some(Shown::Run(run)) => Some(run),
@@ -185,7 +180,7 @@ impl SheetView {
         if self.is_changing() {
             return;
         }
-        let (bytes, file) = (self.bytes.clone(), self.name.clone());
+        let (bytes, file) = (self.file.bytes().clone(), self.name.clone());
         let Some(run) = running(self).filter(|r| r.worker.is_none()) else {
             return;
         };

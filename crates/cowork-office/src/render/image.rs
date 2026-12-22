@@ -41,6 +41,24 @@ impl fmt::Debug for ImageData {
     }
 }
 
+/// The file type of a picture that Office can show.
+pub fn picture_type(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    let types: [(&[u8], _); 8] = [
+        (b"\x89PNG", ("png", "image/png")),
+        (b"\xff\xd8", ("jpeg", "image/jpeg")),
+        (b"GIF8", ("gif", "image/gif")),
+        (b"BM", ("bmp", "image/bmp")),
+        (b"II*\0", ("tiff", "image/tiff")),
+        (b"MM\0*", ("tiff", "image/tiff")),
+        (b"\x01\0\0\0", ("emf", "image/x-emf")),
+        (b"\xd7\xcd\xc6\x9a", ("wmf", "image/x-wmf")),
+    ];
+    types
+        .into_iter()
+        .find(|(head, _)| bytes.starts_with(head))
+        .map(|(_, kind)| kind)
+}
+
 fn check(width: u32, height: u32) -> Result<(), String> {
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(format!(

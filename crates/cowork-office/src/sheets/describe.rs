@@ -118,7 +118,7 @@ fn describe_sheet(book: &Workbook, sheet: &Sheet, preview: bool, out: &mut Strin
     line("Comments", list(comments, sheet.comments.len()));
     let mut formulas = 0;
     let mut errors = Vec::new();
-    for (&row, data) in &sheet.rows {
+    for (row, data) in sheet.rows.iter() {
         for (col, cell) in &data.cells {
             formulas += usize::from(cell.formula.is_some());
             if let Value::Error(e) = &cell.value {
@@ -283,7 +283,7 @@ pub fn formats(book: &Workbook, sheet: &Sheet, area: Area) -> String {
     let mut runs: Vec<(Area, u32)> = Vec::new();
     let mut open: Vec<usize> = Vec::new();
     let mut left = MAX_FORMAT_CELLS;
-    for (&row, data) in sheet.rows.range(area.top..=area.bottom) {
+    for (row, data) in sheet.rows.range(area.top..=area.bottom) {
         let mut now: Vec<(Area, u32)> = Vec::new();
         for (col, cell) in data.cells_in(area.left, area.right) {
             left = left.saturating_sub(1);
@@ -377,7 +377,7 @@ pub fn find(book: &Workbook, query: &str, only: Option<(usize, Area)>, limit: us
         if only.is_some_and(|o| o.0 != index) {
             continue;
         }
-        for (&row, data) in &sheet.rows {
+        for (row, data) in sheet.rows.iter() {
             for (col, cell) in data.cells.iter().filter(|c| c.1.has_content()) {
                 if only.is_some_and(|o| !o.1.contains(row, *col)) {
                     continue;

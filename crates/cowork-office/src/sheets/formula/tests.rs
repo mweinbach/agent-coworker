@@ -610,7 +610,7 @@ fn only_formulas_that_depend_on_a_change_are_calculated() {
     }
     sheet.cell_mut(0, 0).value = Value::Number(5.0);
     let outcome = recalculate(&mut book, Scope::Changed(&[(0, Area::cell(0, 0))]));
-    let row = &book.sheets[0].rows[&0];
+    let row = book.sheets[0].rows.get(0).unwrap();
     let values: Vec<String> = row.cells.iter().map(|c| show(&c.1.value)).collect();
     assert_eq!(values, ["5", "6", "11", "99", "99", "99"]);
     assert_eq!(outcome.changed, [(0, 0, 1), (0, 0, 2)]);

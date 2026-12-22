@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::sheets::chart_data::range_of;
-use crate::sheets::charts::{Chart, PlotKind};
+use crate::sheets::charts::{Chart, LegendPlace, PlotKind};
 use crate::sheets::layout::{Metrics, drawing_rect};
 
 const PART: &str = "xl/charts/chart1.xml";
@@ -301,4 +301,138 @@ fn drawings_of_the_same_name_are_told_apart() {
     check_package(&bytes);
     assert_eq!(rect(&bytes, 0), first);
     assert_eq!(read(&bytes).sheets[0].drawings.len(), 1);
+}
+
+#[test]
+fn the_look_of_a_chart_changes_and_the_rest_stays() {
+    let bytes = with_part(&with_chart(), PART, |xml| {
+        xml.replacen("<c:gapWidth", "<c:gapWidth o=\"1\"", 1)
+            .replacen(
+                "<c:legendPos val=\"b\"/>",
+                "<c:legendPos val=\"b\"/><c:layout><c:manualLayout/></c:layout>",
+                1,
+            )
+    });
+    let new = changed(
+        &bytes,
+        json!({"legend": "right", "x_title": "Item", "y_title": "Cost", "labels": true, "number_format": "#,##0", "colors": [null, "#FF8000"]}),
+    );
+    let own = chart(&new);
+    assert_eq!(own.legend, Some(LegendPlace::Right));
+    assert_eq!(
+        (
+            own.category_axis.title.as_str(),
+            own.value_axis.title.as_str()
+        ),
+        ("Item", "Cost")
+    );
+    assert_eq!(own.value_axis.format, "#,##0");
+    assert_eq!(own.title, "Costs");
+    let [first, second] = own.plots[0].series.as_slice() else {
+        panic!("series");
+    };
+    assert!(first.labels && second.labels);
+    assert_eq!(first.color, chart(&bytes).plots[0].series[0].color);
+    assert_eq!(second.color, Some([255, 128, 0]));
+    let xml = text(&new, PART);
+    assert!(
+        xml.contains("<c:gapWidth o=\"1\"") && !xml.contains("manualLayout"),
+        "{xml}"
+    );
+    // The upright title of the value axis is still upright.
+    assert_eq!(xml.matches("rot=\"-5400000\"").count(), 1);
+
+    let plain = changed(
+        &new,
+        json!({"legend": "none", "x_title": null, "y_title": null, "labels": false, "number_format": null}),
+    );
+    let own = chart(&plain);
+    assert_eq!(
+        (
+            own.legend,
+            own.category_axis.title.as_str(),
+            own.value_axis.title.as_str()
+        ),
+        (None, "", "")
+    );
+    assert!(!own.plots[0].series[0].labels);
+    assert_eq!(own.value_axis.format, "");
+    assert_eq!(own.plots[0].series[1].color, Some([255, 128, 0]));
+
+    // The settings have to fit the chart.
+    for (change, expected) in [
+        (
+            json!({"colors": ["#FF0000", null, "#00FF00"]}),
+            "more colors",
+        ),
+        (json!({"colors": ["red-ish"]}), "not a color"),
+        (json!({"legend": "above"}), "none, top"),
+        (json!({"type": "pie", "x_title": "Item"}), "no axes"),
+        (json!({}), "Say what to change"),
+    ] {
+        let mut op = json!({"op": "change_chart", "sheet": "Budget", "name": "Chart 1"});
+        op.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let error = try_edit(&bytes, json!([op])).err().unwrap();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn every_type_takes_colors_and_labels() {
+    for kind in ["column", "bar", "line", "area", "scatter"] {
+        let bytes = changed(
+            &with_chart(),
+            json!({"type": kind, "x_title": "Across", "y_title": "Up"}),
+        );
+        let own = chart(&changed(
+            &bytes,
+            json!({"colors": ["#112233"], "labels": true}),
+        ));
+        let first = &own.plots[0].series[0];
+        assert_eq!(
+            (first.color, first.labels),
+            (Some([17, 34, 51]), true),
+            "{kind}"
+        );
+        assert_eq!(
+            (
+                own.category_axis.title.as_str(),
+                own.value_axis.title.as_str()
+            ),
+            ("Across", "Up"),
+            "{kind}"
+        );
+        // Both titles come along to another type.
+        let own = chart(&changed(&bytes, json!({"type": "bar"})));
+        assert_eq!(
+            (
+                own.category_axis.title.as_str(),
+                own.value_axis.title.as_str()
+            ),
+            ("Across", "Up"),
+            "{kind}"
+        );
+    }
+    for kind in ["pie", "doughnut"] {
+        let bytes = changed(&with_chart(), json!({"type": kind, "range": "A1:B4"}));
+        let bytes = with_part(&bytes, PART, |xml| {
+            let (start, end) = (xml.find("<c:dPt>").unwrap(), xml.rfind("</c:dPt>").unwrap());
+            format!("{}{}", &xml[..start], &xml[end + "</c:dPt>".len()..])
+        });
+        let new = changed(
+            &bytes,
+            json!({"colors": [null, null, "#112233"], "labels": true}),
+        );
+        let new = changed(&new, json!({"colors": ["#445566"]}));
+        let own = chart(&new);
+        let first = &own.plots[0].series[0];
+        assert_eq!(
+            first.point_colors,
+            [(0, [68, 85, 102]), (2, [17, 34, 51])],
+            "{kind}"
+        );
+        assert!(first.percent_labels, "{kind}");
+    }
 }

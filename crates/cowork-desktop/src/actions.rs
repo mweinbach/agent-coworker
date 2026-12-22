@@ -959,6 +959,7 @@ pub enum NativeCommand {
         workspace_id: String,
         workspace_root: String,
         path: String,
+        progress: crate::views::preview::opening::ReadProgress,
     },
     SavePdfPreview {
         request_id: String,

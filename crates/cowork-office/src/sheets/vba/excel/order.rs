@@ -409,8 +409,7 @@ impl Machine<'_> {
                 end += 1;
             }
             let sheet = self.excel.book.sheet(id)?;
-            let is_so =
-                (start..=end).all(|r| sheet.rows.get(&r).is_some_and(|r| r.hidden) != shown);
+            let is_so = (start..=end).all(|r| sheet.rows.get(r).is_some_and(|r| r.hidden) != shown);
             if !is_so {
                 self.excel.book.rows(id, start, end, None, Some(!shown))?;
             }

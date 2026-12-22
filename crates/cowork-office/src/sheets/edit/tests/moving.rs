@@ -181,7 +181,7 @@ fn looks_merges_links_and_notes_go_along() {
 }
 
 #[test]
-fn links_reach_another_sheet_and_notes_are_refused() {
+fn links_and_notes_reach_another_sheet() {
     let bytes = edit(
         &budget(),
         json!([{"op": "link", "range": "Budget!A2", "address": "https://example.com/desk"}]),
@@ -198,8 +198,40 @@ fn links_reach_another_sheet_and_notes_are_refused() {
     let links = text(&bytes, "xl/worksheets/_rels/sheet2.xml.rels");
     assert!(links.contains("https://example.com/desk"), "{links}");
 
-    let error = refused(&annotated(), "Budget!A2:B2", "Notes!A5");
-    assert!(error.contains("Budget!A2 has a note"), "{error}");
+    let noted = |sheet: &Sheet| -> Vec<(u32, u32, String, String)> {
+        let list = sheet.comments.iter();
+        list.map(|c| (c.row, c.col, c.author.clone(), c.text.clone()))
+            .collect()
+    };
+    let start = annotated();
+    let bytes = moved(&start, "Budget!A2:B2", "Notes!B5");
+    let book = read(&bytes);
+    let own = |row, col| (row, col, "A".to_owned(), "About the desk".to_owned());
+    assert_eq!(noted(sheet(&book, "Budget")), []);
+    assert_eq!(noted(sheet(&book, "Notes")), [own(4, 1)]);
+    let note = text(&bytes, "xl/drawings/vmlDrawing2.vml");
+    assert!(
+        note.contains("<x:Row>4</x:Row><x:Column>1</x:Column>"),
+        "{note}"
+    );
+    assert!(!text(&bytes, "xl/drawings/vmlDrawing1.vml").contains("ClientData"));
+    assert!(text(&bytes, "xl/worksheets/sheet2.xml").contains("legacyDrawing"));
+    let talk = text(&bytes, "xl/threadedComments/threadedComment2.xml");
+    assert!(talk.contains(r#"ref="B5" id="{1}""#), "{talk}");
+
+    // Back again, in the parts that are there now. A note under the cells is replaced.
+    let back = moved(&bytes, "Notes!B5", "Budget!A2");
+    assert_eq!(noted(sheet(&read(&back), "Budget")), [own(1, 0)]);
+    assert_eq!(
+        text(&back, "xl/drawings/vmlDrawing1.vml")
+            .matches("ClientData>")
+            .count(),
+        1
+    );
+    let names = Package::open(&back).unwrap().part_names();
+    assert_eq!(names.iter().filter(|n| n.contains("omments")).count(), 4);
+    let covered = moved(&bytes, "Budget!A3", "Notes!B5");
+    assert_eq!(noted(sheet(&read(&covered), "Notes")), []);
 }
 
 #[test]
@@ -375,4 +407,87 @@ fn small_charts_and_newer_rules_follow_to_another_sheet() {
     assert!(other.contains("<xm:sqref>F5</xm:sqref>"), "{other}");
     assert!(other.contains("<xm:f>Notes!B5:C5</xm:f>"), "{other}");
     assert!(other.contains(r#"type="column""#), "{other}");
+}
+
+#[test]
+fn many_notes_move_to_another_sheet_quickly() {
+    const COUNT: usize = 20_000;
+    let list = |entry: &dyn Fn(usize) -> String| (0..COUNT).map(entry).collect::<String>();
+    let bytes = with_part(&annotated(), "xl/comments1.xml", |_| {
+        let authors = list(&|i| format!("<author>Desk {i}</author>"));
+        let notes = list(&|i| {
+            let row = i + 1;
+            format!(
+                r#"<comment ref="F{row}" authorId="{i}"><text><t>Note {i}</t></text></comment>"#
+            )
+        });
+        format!(
+            r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors>{authors}</authors><commentList>{notes}</commentList></comments>"#
+        )
+    });
+    // The last number that a box can have must not stop the count.
+    let bytes = with_part(&bytes, "xl/drawings/vmlDrawing1.vml", |xml| {
+        let start = xml.find("<v:shape ").unwrap();
+        let end = xml.rfind("</v:shape>").unwrap() + "</v:shape>".len();
+        let one = &xml[start..end];
+        let boxes = list(&|i| {
+            one.replace("<x:Row>1<", &format!("<x:Row>{i}<"))
+                .replace("<x:Column>0<", "<x:Column>5<")
+        });
+        let odd = r#"<v:shape id="_x0000_s18446744073709551615"/>"#;
+        format!("{}{odd}{boxes}{}", &xml[..start], &xml[end..])
+    });
+    let start = std::time::Instant::now();
+    let bytes = moved(&bytes, "Budget!F1:F20000", "Notes!B1");
+    let took = start.elapsed();
+    assert!(took.as_secs() < 20, "{took:?}");
+    let book = read(&bytes);
+    let notes = &sheet(&book, "Notes").comments;
+    assert_eq!(notes.len(), COUNT);
+    let last = notes.iter().find(|c| c.row == 19_999).unwrap();
+    assert_eq!((last.col, last.author.as_str()), (1, "Desk 19999"));
+    let boxes = text(&bytes, "xl/drawings/vmlDrawing2.vml");
+    assert_eq!(boxes.matches("</x:ClientData>").count(), COUNT);
+}
+
+#[test]
+fn broken_notes_are_refused_or_leave_a_sound_file() {
+    let bytes = annotated();
+    let mut seed = 5u64;
+    let mut random = |below: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % below
+    };
+    let mut made = 0;
+    for round in 0..300 {
+        let part = [
+            "xl/comments1.xml",
+            "xl/drawings/vmlDrawing1.vml",
+            "xl/threadedComments/threadedComment1.xml",
+        ][round % 3];
+        let broken = with_part(&bytes, part, |xml| {
+            let mut xml = xml.into_bytes();
+            for _ in 0..=random(2) {
+                let at = random(xml.len());
+                match random(3) {
+                    0 => xml[at] = b' ' + random(90) as u8,
+                    1 => drop(xml.drain(at..(at + random(20)).min(xml.len()))),
+                    _ => {
+                        let piece = xml[at..(at + random(60)).min(xml.len())].to_vec();
+                        xml.splice(at..at, piece);
+                    }
+                }
+            }
+            String::from_utf8_lossy(&xml).into_owned()
+        });
+        let op = json!([{"op": "move", "from": "Budget!A2:B2", "to": "Notes!B5"}]);
+        if let Ok(new) = try_edit(&broken, op) {
+            made += 1;
+            Package::open(&new.bytes).unwrap();
+            read(&new.bytes);
+        }
+    }
+    assert!(made > 20, "{made}");
 }

@@ -1,11 +1,11 @@
 //! One model of a workbook, whatever format it was read from.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use super::charts::Chart;
 use super::numfmt::{self, Formatted, NumberFormat};
+use super::rows::Rows;
 use crate::xlsx::{MAX_SPREADSHEET_COLS, MAX_SPREADSHEET_ROWS, encode_col_name};
 
 pub const MAX_ROWS: u32 = MAX_SPREADSHEET_ROWS as u32;
@@ -788,7 +788,7 @@ pub struct Sheet {
     pub visibility: Visibility,
     /// The part of the file that holds the sheet, when it has one.
     pub part: String,
-    pub rows: BTreeMap<u32, Row>,
+    pub rows: Rows,
     /// Sorted and without overlaps.
     pub columns: Vec<ColumnSpan>,
     pub default_col_width: Option<f64>,
@@ -815,43 +815,23 @@ pub struct Sheet {
 
 impl Sheet {
     pub fn cell(&self, row: u32, col: u32) -> Option<&Cell> {
-        self.rows.get(&row)?.cell(col)
+        self.rows.get(row)?.cell(col)
     }
 
     pub fn cell_mut(&mut self, row: u32, col: u32) -> &mut Cell {
-        self.rows.entry(row).or_default().cell_mut(col)
+        self.rows.row_mut(row).cell_mut(col)
     }
 
     /// The smallest area from the first to the last cell with a value or formula.
     pub fn used_area(&self) -> Option<Area> {
-        self.area_of(Cell::has_content)
+        let blocks = self.rows.blocks().iter();
+        blocks.filter_map(|b| b.facts().used).reduce(Area::union)
     }
 
     /// The smallest area with every stored cell, including empty ones that only have a style.
     pub fn stored_area(&self) -> Option<Area> {
-        self.area_of(|_| true)
-    }
-
-    fn area_of(&self, counts: impl Fn(&Cell) -> bool) -> Option<Area> {
-        let mut found: Option<Area> = None;
-        for (&row, data) in &self.rows {
-            let mut cols = data.cells.iter().filter(|c| counts(&c.1)).map(|c| c.0);
-            let Some(first) = cols.next() else { continue };
-            let last = data
-                .cells
-                .iter()
-                .rev()
-                .find(|c| counts(&c.1))
-                .map_or(first, |c| c.0);
-            let area = Area {
-                top: row,
-                bottom: row,
-                left: first,
-                right: last,
-            };
-            found = Some(found.map_or(area, |f| f.union(area)));
-        }
-        found
+        let blocks = self.rows.blocks().iter();
+        blocks.filter_map(|b| b.facts().stored).reduce(Area::union)
     }
 
     pub fn column(&self, col: u32) -> Option<&ColumnSpan> {
@@ -874,7 +854,7 @@ impl Sheet {
 
     /// The style of a cell, falling back to its row and column.
     pub fn style_at(&self, row: u32, col: u32) -> u32 {
-        let data = self.rows.get(&row);
+        let data = self.rows.get(row);
         data.and_then(|r| r.cell(col))
             .map(|c| c.style)
             .or_else(|| data.and_then(|r| r.style))

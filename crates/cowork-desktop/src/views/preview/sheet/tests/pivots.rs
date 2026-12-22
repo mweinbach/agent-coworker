@@ -43,7 +43,7 @@ fn with_pivot(more: Value) -> AppState {
         .unwrap()
         .extend(more.as_object().unwrap().clone());
     let state = sales();
-    let bytes = &view(&state).unwrap().bytes;
+    let bytes = view(&state).unwrap().file.bytes();
     let ops = parse_ops(&json!([op])).unwrap();
     let file = edit_file(bytes, "a.xlsx", "a.xlsx", &ops, None).unwrap();
     super::state("book.xlsx", file.bytes)

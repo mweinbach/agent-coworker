@@ -8,11 +8,12 @@ use std::path::Path;
 use cowork_office::html::{self, Rich};
 use cowork_office::slides::Clip;
 use rune::{ClipboardContent, ClipboardOffer, Tx};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{DeckEditor, Reach, keys, media, rich, with};
 use crate::state::AppState;
+use crate::views::preview::sheet::{DRAWING_TOKEN, copied_chart};
 
 const TOKEN: &str = "application/x-cowork-slides";
 /// Text beyond this would not fit on a slide in any size.
@@ -51,11 +52,31 @@ pub(super) fn paste(tx: &mut Tx, is_plain: bool) {
             with(s, |e| e.paste(&clip));
             keys::show_pasted(s, tx);
         } else {
-            tx.read_clipboard(move |s: &mut AppState, content, tx| {
-                with(s, |e| e.paste_content(content, is_plain));
-                keys::show_pasted(s, tx);
-            });
+            paste_foreign(s, tx, is_plain);
         }
+    });
+}
+
+/// Pastes a chart from a sheet as a chart, and anything else as what another app would paste.
+fn paste_foreign(s: &AppState, tx: &mut Tx, is_plain: bool) {
+    if is_plain || s.preview_ui.copied_drawing.is_none() {
+        read_foreign(tx, is_plain);
+        return;
+    }
+    tx.read_clipboard_format(DRAWING_TOKEN, |s: &mut AppState, token, tx| {
+        let chart = copied_chart(s, token.as_deref());
+        if chart.is_some_and(|op| with(s, |e| e.paste_chart(op)) == Some(true)) {
+            keys::show_pasted(s, tx);
+        } else {
+            read_foreign(tx, false);
+        }
+    });
+}
+
+fn read_foreign(tx: &mut Tx, is_plain: bool) {
+    tx.read_clipboard(move |s: &mut AppState, content, tx| {
+        with(s, |e| e.paste_content(content, is_plain));
+        keys::show_pasted(s, tx);
     });
 }
 
@@ -144,6 +165,17 @@ impl DeckEditor {
         } else if let Some(image) = content.image() {
             self.place_picture(Path::new("Pasted picture.png"), Ok(image.png().to_vec()));
         }
+    }
+
+    /// False when the slide can only take a picture of the chart.
+    fn paste_chart(&mut self, mut op: Value) -> bool {
+        if !self.finish_editing() || self.part().is_none() {
+            return false;
+        }
+        for (name, value) in self.middle(0.6, 0.6).as_object().into_iter().flatten() {
+            op[name] = value.clone();
+        }
+        self.select_new(vec![op])
     }
 
     fn is_too_long(&mut self, text: &str) -> bool {

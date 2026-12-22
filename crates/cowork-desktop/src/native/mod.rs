@@ -64,7 +64,7 @@ use crash_reporting::CrashReportingService;
 use diagnostics::{CreatedDiagnosticsBundle, DiagnosticsService, UploadedDiagnosticsBundle};
 use explorer::{copy_dropped_paths_to_workspace, list_workspace_directory, rename_workspace_entry};
 use file_entry_rename::FileEntryRenamer;
-use file_preview_read::{DEFAULT_PREVIEW_MAX_BYTES, load_file_preview_state};
+use file_preview_read::{load_file_preview_state, preview_max_bytes};
 use local_logs::{LocalLogFileName, LocalLogLevel, LocalLogger, strip_url_secrets};
 use notifications::DesktopNotificationService;
 use persistence::{
@@ -1807,6 +1807,7 @@ impl NativeWorkerContext {
                 workspace_id,
                 workspace_root,
                 path,
+                progress,
             } => {
                 let authorized_root =
                     match self.authorize_explorer_workspace_root(&workspace_id, &workspace_root) {
@@ -1833,12 +1834,9 @@ impl NativeWorkerContext {
                 let ws_id = workspace_id.clone();
                 tokio::spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
-                        load_file_preview_state(
-                            &roots,
-                            &ws_id,
-                            &target_path,
-                            DEFAULT_PREVIEW_MAX_BYTES,
-                        )
+                        let limit = preview_max_bytes(&target_path);
+                        let read = || load_file_preview_state(&roots, &ws_id, &target_path, limit);
+                        progress.0.follow(read)
                     })
                     .await;
                     let result = match res {

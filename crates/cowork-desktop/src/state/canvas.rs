@@ -1349,11 +1349,13 @@ fn refresh_editor_preview_impl(state: &mut AppState, workspace_id: &str, path: &
     } else {
         let request_id = state.next_tag("preview");
         state.active_file_preview_request_id = Some(request_id.clone());
+        let progress = crate::views::preview::opening::begin(state, &request_id, path);
         state.send_native(NativeCommand::ReadFilePreview {
             request_id,
             workspace_id: workspace_id.to_string(),
             workspace_root: root,
             path: path.to_owned(),
+            progress,
         });
     }
 }

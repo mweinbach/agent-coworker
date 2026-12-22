@@ -10,8 +10,8 @@ use serde_json::json;
 
 use super::select::{self, Cell};
 use super::{
-    Change, INPUT, Menu, Mode, SheetView, ask, change, commit, drawings, format, icons, keys,
-    macros, menus, pivots, raw, redo, reload, retry, rgb, undo, view, view_mut,
+    Change, INPUT, Menu, Mode, SheetView, ask, change, commit, drawings, find, format, icons, keys,
+    macros, menus, pivots, redo, reload, retry, rgb, undo, view, view_mut,
 };
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
@@ -131,7 +131,7 @@ pub(super) fn toolbar(s: &AppState, v: &SheetView, k: &Kit, t: &ThemeTokens) -> 
                     if commit(s)
                         && let Some(v) = view_mut(s)
                     {
-                        v.raw = (index == 1).then(|| raw::Lines::of(&v.bytes));
+                        v.show_raw(index == 1);
                     }
                     tx.settle();
                 }),
@@ -140,6 +140,7 @@ pub(super) fn toolbar(s: &AppState, v: &SheetView, k: &Kit, t: &ThemeTokens) -> 
     }
     let is_active = s.active_workspace().is_some_and(|w| w.id == v.workspace);
     bar.child(el().grow(1.0))
+        .child(find::button(k, t))
         .children(macros::toolbar_button(v, k, t))
         .child(
             base::quiet_button("Ask agent")

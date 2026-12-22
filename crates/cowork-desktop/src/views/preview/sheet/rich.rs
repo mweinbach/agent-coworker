@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cowork_office::html::{self, Align, Block, Inline, Look, VerticalAlign};
+use cowork_office::html::{self, Align, Block, Inline, Line, LineKind, Lines, Look, VerticalAlign};
 use cowork_office::sheets::model::Area;
 use serde_json::{Map, Value, json};
 
@@ -22,11 +22,91 @@ pub(super) struct Cells {
     looks: Vec<(Area, Map<String, Value>)>,
     links: Vec<(Cell, String)>,
     merges: Vec<Area>,
-    bordered: Vec<Area>,
+    /// Lines around cells, as fields of the `format` operation.
+    borders: Vec<(Area, Map<String, Value>)>,
 }
 
 fn hex([r, g, b]: [u8; 3]) -> Value {
     json!(format!("#{r:02X}{g:02X}{b:02X}"))
+}
+
+/// A line as the `format` operation takes it.
+fn border(line: Line) -> String {
+    let name = match line.kind {
+        LineKind::Double => "double",
+        LineKind::Dotted => "dotted",
+        LineKind::Dashed if line.width > 1.0 => "mediumDashed",
+        LineKind::Dashed => "dashed",
+        // Word gives its thinnest lines a width of one point.
+        LineKind::Solid if line.width <= 1.0 => "thin",
+        LineKind::Solid if line.width < 2.0 => "medium",
+        LineKind::Solid => "thick",
+    };
+    let [r, g, b] = line.color;
+    format!("{name} #{r:02X}{g:02X}{b:02X}")
+}
+
+fn borders(side: &str, line: &str) -> Map<String, Value> {
+    Map::from_iter([("borders".to_owned(), json!({ side: line }))])
+}
+
+/// The lines around the cells of a table. Cells with the same line on all sides are one area, and
+/// others give the pieces of the lines.
+fn borders_of(cells: &[(Area, Lines)]) -> Vec<(Area, Map<String, Value>)> {
+    let mut grids = Vec::new();
+    let mut across = Vec::new();
+    let mut down = Vec::new();
+    for (area, lines) in cells {
+        let [top, right, bottom, left] = lines.map(|l| l.map(border));
+        if let Some(line) = &top
+            && [&right, &bottom, &left].iter().all(|l| **l == top)
+        {
+            grids.push((*area, borders("all", line)));
+            continue;
+        }
+        for (side, line, row) in [("top", top, area.top), ("bottom", bottom, area.bottom)] {
+            if let Some(line) = line {
+                let edge = Area {
+                    top: row,
+                    bottom: row,
+                    ..*area
+                };
+                across.push((edge, side, line));
+            }
+        }
+        for (side, line, col) in [("left", left, area.left), ("right", right, area.right)] {
+            if let Some(line) = line {
+                let edge = Area {
+                    left: col,
+                    right: col,
+                    ..*area
+                };
+                down.push((edge, side, line));
+            }
+        }
+    }
+    let mut out = joined(grids);
+    across.sort_by_key(|(a, side, _)| (*side, a.top, a.left));
+    down.sort_by_key(|(a, side, _)| (*side, a.left, a.top));
+    let mut pieces: Vec<(Area, &str, String)> = Vec::new();
+    for (area, side, line) in across.into_iter().chain(down) {
+        if let Some((last, same_side, same)) = pieces.last_mut()
+            && (*same_side, same.as_str()) == (side, line.as_str())
+        {
+            let is_next = match side {
+                "top" | "bottom" => (last.top, last.right + 1) == (area.top, area.left),
+                _ => (last.left, last.bottom + 1) == (area.left, area.top),
+            };
+            if is_next {
+                *last = last.union(area);
+                continue;
+            }
+        }
+        pieces.push((area, side, line));
+    }
+    let pieces = pieces.into_iter();
+    out.extend(pieces.map(|(area, side, line)| (area, borders(side, &line))));
+    out
 }
 
 fn is_light([r, g, b]: [u8; 3]) -> bool {
@@ -204,6 +284,7 @@ impl Cells {
         let top = self.rows.len() as u32;
         let count = table.rows.len() as u32;
         let mut taken: HashSet<Cell> = HashSet::new();
+        let mut lined = Vec::new();
         let mut width = 0;
         for (r, row) in (top..).zip(&table.rows) {
             let mut col = 0;
@@ -224,6 +305,9 @@ impl Cells {
                     taken.extend((area.left..=area.right).map(|c| (r, c)));
                 }
                 self.put(cell, cell.text().trim().replace('\t', " "), area);
+                if cell.lines.iter().any(Option::is_some) {
+                    lined.push((area, cell.lines));
+                }
                 width = width.max(area.right + 1);
                 col = area.right + 1;
             }
@@ -236,13 +320,16 @@ impl Cells {
         {
             row.resize(width as usize, String::new());
         }
-        if table.has_borders && width > 0 && count > 0 {
-            self.bordered.push(Area {
+        if !lined.is_empty() {
+            self.borders.extend(borders_of(&lined));
+        } else if table.has_borders && width > 0 && count > 0 {
+            let whole = Area {
                 top,
                 left: 0,
                 bottom: top + count - 1,
                 right: width - 1,
-            });
+            };
+            self.borders.push((whole, borders("all", "thin #BFBFBF")));
         }
         Some(())
     }
@@ -252,7 +339,7 @@ impl Cells {
     pub(super) fn looks(&self, v: &SheetView, to: Area) -> Vec<Value> {
         let (rows, cols) = (self.rows.len() as u32, self.rows[0].len() as u32);
         let times = (to.rows() / rows).max(1) * (to.cols() / cols).max(1);
-        let each = self.looks.len() + self.links.len() + self.merges.len() + self.bordered.len();
+        let each = self.looks.len() + self.links.len() + self.merges.len() + self.borders.len();
         if v.is_text_file() || each * times as usize > MAX_LOOKS {
             return Vec::new();
         }
@@ -280,14 +367,11 @@ impl Cells {
                     let range = place(&Area::cell(*row, *col))?;
                     Some(json!({"op": "link", "range": range, "address": link}))
                 }));
-                ops.extend(self.looks.iter().filter_map(|(area, look)| {
+                let looks = self.looks.iter().chain(&self.borders);
+                ops.extend(looks.filter_map(|(area, look)| {
                     let mut op = json!({"op": "format", "range": place(area)?});
                     op.as_object_mut()?.extend(look.clone());
                     Some(op)
-                }));
-                ops.extend(self.bordered.iter().filter_map(|area| {
-                    let borders = json!({"all": "thin #BFBFBF"});
-                    Some(json!({"op": "format", "range": place(area)?, "borders": borders}))
                 }));
             }
         }

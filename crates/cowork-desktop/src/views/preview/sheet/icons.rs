@@ -102,3 +102,13 @@ line_icon!(
     "sheet-macro",
     r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="m9 8 6 4-6 4Z"/>"#
 );
+line_icon!(
+    LOOK,
+    "sheet-look",
+    r#"<path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M1 14h6"/><path d="M9 8h6"/><path d="M17 16h6"/>"#
+);
+line_icon!(
+    LABELS,
+    "sheet-labels",
+    r#"<path d="M6 21v-9"/><path d="M12 21v-6"/><path d="M18 21V11"/><path d="M4 7h4"/><path d="M10 10h4"/><path d="M16 6h4"/>"#
+);

@@ -1,6 +1,7 @@
 //! `doc_read`, `doc_edit`, `doc_create`, and `doc_render`.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -72,9 +73,9 @@ async fn edit_options(
 ) -> ToolResult<EditOptions> {
     let mut loaded: HashMap<String, Arc<[u8]>> = HashMap::new();
     for path in pictures {
-        if !loaded.contains_key(&path) {
-            let bytes = with_file(ctx, &path, |bytes, _| Ok(bytes)).await?;
-            loaded.insert(path, bytes.into());
+        if let Entry::Vacant(slot) = loaded.entry(path) {
+            let bytes = with_file(ctx, slot.key(), |bytes, _| Ok(bytes)).await?;
+            slot.insert(bytes.into());
         }
     }
     Ok(EditOptions {

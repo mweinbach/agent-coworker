@@ -1284,6 +1284,7 @@ dependencies = [
  "ttf-noto-sans",
  "unicode-bidi",
  "unicode-linebreak",
+ "unicode-segmentation",
  "uuid",
  "zip",
  "zune-jpeg",

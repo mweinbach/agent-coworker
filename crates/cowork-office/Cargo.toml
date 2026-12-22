@@ -36,6 +36,7 @@ tiny-skia.workspace = true
 ttf-noto-sans.workspace = true
 unicode-bidi.workspace = true
 unicode-linebreak.workspace = true
+unicode-segmentation.workspace = true
 uuid.workspace = true
 zip.workspace = true
 zune-jpeg.workspace = true

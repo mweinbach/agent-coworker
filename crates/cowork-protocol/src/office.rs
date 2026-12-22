@@ -77,6 +77,9 @@ pub struct OfficeOpenParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     pub path: String,
+    /// Returns the Word file itself, for a client that edits it, instead of its blocks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_file: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema)]
@@ -89,6 +92,9 @@ pub struct OfficeSaveParams {
     pub changes: Vec<OfficeChange>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slide_order: Option<Vec<usize>>,
+    /// The whole edited Word file in base64, in place of `changes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_as: Option<String>,
 }
@@ -101,4 +107,7 @@ pub struct OfficeSnapshot {
     pub version: FileChangeVersion,
     #[serde(flatten)]
     pub content: OfficeContent,
+    /// The Word file in base64, when it was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }

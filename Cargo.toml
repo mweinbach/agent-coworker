@@ -240,6 +240,7 @@ tiny-skia = "0.12"
 ttf-noto-sans = { version = "0.1.2", features = ["bold", "italic", "bold_italic"] }
 unicode-bidi = "0.3"
 unicode-linebreak = "0.1"
+unicode-segmentation = "1"
 zune-jpeg = "0.5"
 
 # Storage, locks, runtime crypto & archives

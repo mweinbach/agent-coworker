@@ -7,13 +7,14 @@ mod view;
 pub(crate) mod word;
 
 use std::path::Path;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use cowork_office::docs::session::{self, Session};
+use cowork_office::slides::{Deck, SlideRef};
 use cowork_protocol::file_change::FileChangeVersion;
 use cowork_protocol::office::{OfficeSaveParams, OfficeSnapshot};
 use data_encoding::BASE64;
-use rune::{El, Key, KeyEvent, Tx};
+use rune::{El, Key, KeyEvent, Tx, Waker};
 use rune_kit::Kit;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,7 +39,13 @@ enum Leave {
 /// The file travels as base64 in one WebSocket frame.
 const MAX_FILE_BYTES: usize = 28 * 1024 * 1024;
 
-/// A Word document being packed for saving.
+/// A file that was opened in the background.
+enum Opened {
+    Word(Box<Session>),
+    Slides(Deck, Vec<SlideRef>),
+}
+
+/// An edited file being packed for saving.
 struct Encoding {
     save_as: Option<String>,
     file: Option<Receiver<Result<String, String>>>,
@@ -52,7 +59,7 @@ pub(crate) struct OfficeEditor {
     deck: Option<Box<slides::DeckEditor>>,
     version: Option<FileChangeVersion>,
     word: Option<Box<word::Word>>,
-    opening: Option<Receiver<Result<Session, String>>>,
+    opening: Option<Receiver<Result<Opened, String>>>,
     encoding: Option<Encoding>,
     /// The revision of the Word document that was sent to be saved.
     sent: u64,
@@ -84,24 +91,45 @@ impl OfficeEditor {
     fn busy(&self) -> bool {
         self.pending.is_some() || self.encoding.is_some() || self.opening.is_some()
     }
-    /// Takes in a presentation that was opened, or remembers that it was saved.
-    fn apply_deck(&mut self, snapshot: OfficeSnapshot, saved: bool) -> Result<(), String> {
-        if let Some(file) = &snapshot.file {
-            let bytes = BASE64
-                .decode(file.as_bytes())
-                .map_err(|_| "The presentation did not arrive whole.")?;
-            self.deck = Some(Box::new(slides::DeckEditor::open(&bytes, self.page)?));
-        } else if let Some(deck) = self.deck.as_deref_mut().filter(|_| saved) {
-            deck.accept_saved();
-        } else {
-            return Err("This workspace cannot open presentations for editing.".into());
-        }
-        self.version = Some(snapshot.version);
-        self.stale = false;
-        self.error = None;
-        self.saved = saved;
-        Ok(())
+    /// Whether leaving now would lose edits, or interrupt a save.
+    fn has_edits(&self) -> bool {
+        self.dirty()
+            || (self.version.is_some() && (self.pending.is_some() || self.encoding.is_some()))
     }
+}
+
+/// Runs slow work on a thread of its own, or at once in a scene, which has no later frame.
+fn background<T: Send + 'static>(
+    now: bool,
+    waker: Option<Waker>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Receiver<T> {
+    let (send, receive) = mpsc::channel();
+    if now {
+        let _ = send.send(work());
+        return receive;
+    }
+    // Without a thread the sender is dropped, which the receiver reports as lost work.
+    let _ = std::thread::Builder::new()
+        .name("cowork-office".into())
+        .spawn(move || {
+            let _ = send.send(work());
+            if let Some(waker) = waker {
+                waker();
+            }
+        });
+    receive
+}
+
+/// The result of finished work, taken out of its slot. `Err` when the work was lost.
+fn finished<T>(job: &mut Option<Receiver<T>>) -> Option<Result<T, ()>> {
+    let result = match job.as_ref()?.try_recv() {
+        Ok(value) => Ok(value),
+        Err(TryRecvError::Empty) => return None,
+        Err(TryRecvError::Disconnected) => Err(()),
+    };
+    *job = None;
+    Some(result)
 }
 
 fn is_word(path: &str) -> bool {
@@ -172,30 +200,32 @@ fn save(s: &mut AppState, save_as: Option<String>) {
     if e.busy() || e.version.is_none() || (save_as.is_none() && !dirty) {
         return;
     }
-    if let Some(deck) = e.deck.as_deref_mut() {
-        match deck.encode() {
-            Ok(file) => send(s, save_as, Some(file)),
-            Err(message) => e.error = Some(message),
-        }
+    type Pack = Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>;
+    let pack: Pack = if let Some(deck) = e.deck.as_deref_mut() {
+        let deck = deck.snapshot();
+        Box::new(move || deck.save())
     } else if let Some(word) = e.word.as_deref() {
         e.sent = word.session().revision();
         if !dirty {
             send(s, save_as, None);
             return;
         }
-        // Packing runs on a worker, and typing can go on. [`poll`] sends the result.
         let document = word.session().snapshot();
-        e.encoding = Some(Encoding {
-            save_as,
-            file: Some(word::background(now, waker, move || {
-                let bytes = session::save(document)?;
-                if bytes.len() > MAX_FILE_BYTES {
-                    return Err("This document is larger than 28 MB, which is too large to save here. Remove or shrink some pictures.".into());
-                }
-                Ok(BASE64.encode(&bytes))
-            })),
-        });
-    }
+        Box::new(move || session::save(document))
+    } else {
+        return;
+    };
+    // Packing runs on a worker, and typing can go on. [`poll`] sends the result.
+    e.encoding = Some(Encoding {
+        save_as,
+        file: Some(background(now, waker, move || {
+            let bytes = pack()?;
+            if bytes.len() > MAX_FILE_BYTES {
+                return Err("This file is larger than 28 MB, which is too large to save here. Remove or shrink some pictures.".into());
+            }
+            Ok(BASE64.encode(&bytes))
+        })),
+    });
 }
 
 /// Asks the workspace to save the edited file, or to copy the one it has.
@@ -227,34 +257,44 @@ fn send(s: &mut AppState, save_as: Option<String>, file: Option<String>) {
     }
 }
 
+/// Shows a file that was opened in the background. Returns whether one was ready.
+fn finish_opening(s: &mut AppState) -> bool {
+    let Some(e) = s.preview_ui.office.as_deref_mut() else {
+        return false;
+    };
+    let Some(opened) = finished(&mut e.opening) else {
+        return false;
+    };
+    match opened.unwrap_or_else(|()| Err("Could not open this document.".into())) {
+        Ok(Opened::Word(session)) => e.word = Some(word::Word::editor(*session)),
+        Ok(Opened::Slides(deck, slides)) => {
+            e.deck = Some(Box::new(slides::DeckEditor::new(deck, slides, e.page)));
+            slides::start(s);
+        }
+        Err(problem) => {
+            e.version = None;
+            e.error = Some(problem);
+        }
+    }
+    true
+}
+
 /// Takes in work that finished in the background.
 pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
     let mut changed = slides::poll(s) | word::poll(s, tx);
+    let has_opened = finish_opening(s);
+    changed |= has_opened;
     let Some(e) = s.preview_ui.office.as_deref_mut() else {
         return changed;
     };
-    if let Some(opened) = word::finished(&mut e.opening) {
-        match opened.unwrap_or_else(|()| Err("Could not open this document.".into())) {
-            Ok(session) => {
-                e.word = Some(word::Word::editor(session));
-                tx.focus_when_shown("office-pages", false);
-            }
-            Err(problem) => {
-                e.version = None;
-                e.error = Some(problem);
-            }
-        }
-        changed = true;
+    if has_opened && e.word.is_some() {
+        tx.focus_when_shown("office-pages", false);
     }
-    let packed = e
-        .encoding
-        .as_mut()
-        .and_then(|j| word::finished(&mut j.file));
+    let packed = e.encoding.as_mut().and_then(|j| finished(&mut j.file));
     if let Some(packed) = packed
         && let Some(job) = e.encoding.take()
     {
-        match packed.unwrap_or_else(|()| Err("Could not prepare this document for saving.".into()))
-        {
+        match packed.unwrap_or_else(|()| Err("Could not prepare this file for saving.".into())) {
             Ok(file) => send(s, job.save_as, Some(file)),
             Err(problem) => {
                 e.leave = None;
@@ -317,7 +357,7 @@ fn request_leave(s: &mut AppState, exit: Leave) {
     let Some(e) = s.preview_ui.office.as_deref_mut() else {
         return;
     };
-    if e.dirty() || (e.busy() && e.version.is_some()) {
+    if e.has_edits() {
         e.leave = Some(exit);
     } else {
         finish(s, exit);
@@ -329,7 +369,7 @@ impl AppState {
         self.preview_ui
             .office
             .as_deref()
-            .is_some_and(|e| e.dirty() || (e.busy() && e.version.is_some()))
+            .is_some_and(OfficeEditor::has_edits)
     }
 
     pub(crate) fn defer_editor_navigation(&mut self, action: &Action) -> bool {
@@ -404,36 +444,37 @@ impl AppState {
                 self.preview_ui.active_path = path.clone();
             }
         }
-        if e.slides {
-            if let Err(message) = e.apply_deck(snapshot, saved) {
-                e.error = Some(message);
-                return true;
-            }
-            slides::start(self);
-        } else {
-            e.version = Some(snapshot.version);
-            e.stale = false;
-            e.error = None;
-            if saved {
-                if let Some(word) = e.word.as_deref_mut() {
-                    word.session_mut().mark_saved(e.sent);
+        e.version = Some(snapshot.version);
+        e.stale = false;
+        e.error = None;
+        if !saved {
+            let file = snapshot.file.unwrap_or_default();
+            let is_deck = e.slides;
+            e.opening = Some(background(now, waker, move || {
+                let bytes = BASE64
+                    .decode(file.as_bytes())
+                    .map_err(|_| "Could not read this document from the workspace.")?;
+                if is_deck {
+                    let deck = Deck::open(&bytes)?;
+                    let slides = deck.slides()?;
+                    return Ok(Opened::Slides(deck, slides));
                 }
-                e.saved = true;
-            } else {
-                let file = snapshot.file.unwrap_or_default();
-                e.opening = Some(word::background(now, waker, move || {
-                    let bytes = BASE64
-                        .decode(file.as_bytes())
-                        .map_err(|_| "Could not read this document from the workspace.")?;
-                    // Comments and changes carry the name of whoever is signed in to this computer.
-                    let author = ["USER", "USERNAME"]
-                        .iter()
-                        .find_map(|name| std::env::var(name).ok())
-                        .unwrap_or_else(|| "Cowork".into());
-                    Session::open(&bytes, &author)
-                }));
-                return true;
-            }
+                // Comments and changes carry the name of whoever is signed in to this computer.
+                let author = ["USER", "USERNAME"]
+                    .iter()
+                    .find_map(|name| std::env::var(name).ok())
+                    .unwrap_or_else(|| "Cowork".into());
+                Session::open(&bytes, &author).map(|s| Opened::Word(Box::new(s)))
+            }));
+            return true;
+        }
+        e.saved = true;
+        if let Some(word) = e.word.as_deref_mut() {
+            word.session_mut().mark_saved(e.sent);
+        }
+        if let Some(deck) = e.deck.as_deref_mut() {
+            deck.accept_saved();
+            slides::start(self);
         }
         let Some(e) = self.preview_ui.office.as_deref_mut() else {
             return true;
@@ -515,6 +556,7 @@ pub(crate) fn open_sample(s: &mut AppState, bytes: &[u8]) {
         "file": BASE64.encode(bytes)
     });
     s.handle_office_response(&workspace, id, OPEN, Ok(&snapshot));
+    finish_opening(s);
     if let Ok(pose) = std::env::var("COWORK_SCENE_SLIDES") {
         slides::pose(s, &pose);
     }

@@ -11,17 +11,18 @@ mod tests;
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, Weak};
 
 use cowork_office::docs::session::{Clip, Match, Session};
-use rune::{El, TextEdit, Tx, Waker, col};
+use rune::{El, TextEdit, Tx, col};
 use rune_kit::{Kit, Spinner};
 
 pub(in crate::views) use bar::push_overlays;
 pub(crate) use input::on_ime;
 pub(super) use panels::editor;
 
+use super::finished;
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::base::hairline;
@@ -232,40 +233,6 @@ impl Word {
                 .map(|(id, _)| id)
         });
     }
-}
-
-/// Runs slow work on a thread of its own, or at once in a scene, which has no later frame.
-pub(super) fn background<T: Send + 'static>(
-    now: bool,
-    waker: Option<Waker>,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Receiver<T> {
-    let (send, receive) = mpsc::channel();
-    if now {
-        let _ = send.send(work());
-        return receive;
-    }
-    // Without a thread the sender is dropped, which the receiver reports as lost work.
-    let _ = std::thread::Builder::new()
-        .name("cowork-word".into())
-        .spawn(move || {
-            let _ = send.send(work());
-            if let Some(waker) = waker {
-                waker();
-            }
-        });
-    receive
-}
-
-/// The result of finished work, taken out of its slot. `Err` when the work was lost.
-pub(super) fn finished<T>(job: &mut Option<Receiver<T>>) -> Option<Result<T, ()>> {
-    let result = match job.as_ref()?.try_recv() {
-        Ok(value) => Ok(value),
-        Err(TryRecvError::Empty) => return None,
-        Err(TryRecvError::Disconnected) => Err(()),
-    };
-    *job = None;
-    Some(result)
 }
 
 /// After any change: search again, draw what changed, and keep the caret in sight.

@@ -5,8 +5,9 @@ use cowork_office::docs::session::{Look, Session, TableEdit, Toggle};
 use rune::{Align, El, FileDialogOptions, Icon, Side, Tx, el, row, text};
 use rune_kit::{ControlSize, Kit, glyphs};
 
+use super::super::background;
 use super::pages::Zoom;
-use super::{Menu, Slot, Word, background, choose, input, panels, settle};
+use super::{Menu, Slot, Word, choose, input, panels, settle};
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, document_color};
 use crate::views::base::trailing::Trailing;

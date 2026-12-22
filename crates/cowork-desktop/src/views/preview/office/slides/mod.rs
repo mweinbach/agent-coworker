@@ -15,15 +15,15 @@ use std::sync::Arc;
 use cowork_office::slides::{
     Deck, Files, Look, ParagraphLook, ShapeBox, SlideRef, Source, Words, WordsOf,
 };
-use data_encoding::BASE64;
 use rune::{Cursor, Mark, MarkRange, TextEdit, Waker, edit::Block};
 use serde_json::{Value, json};
 
 use self::canvas::Gesture;
 use self::view::Menu;
 use self::worker::{Picture, Want, Worker};
-use super::{MAX_FILE_BYTES, OfficeEditor};
+use super::OfficeEditor;
 use crate::state::AppState;
+use crate::views::preview::pdf::waker_for;
 
 pub(super) use keys::{escape, handle_key};
 pub(super) use show::show;
@@ -197,9 +197,8 @@ fn plain(message: String) -> String {
 }
 
 impl DeckEditor {
-    pub fn open(bytes: &[u8], page: usize) -> Result<Self, String> {
-        let deck = Deck::open(bytes)?;
-        let slides = deck.slides()?;
+    /// Starts on the slide at `page`.
+    pub fn new(deck: Deck, slides: Vec<SlideRef>, page: usize) -> Self {
         let mut out = Self {
             now: State {
                 stamps: slides.iter().map(|s| (s.id.clone(), 1)).collect(),
@@ -236,7 +235,7 @@ impl DeckEditor {
         let page = page.min(out.count().saturating_sub(1));
         out.slide = out.id_at(page).unwrap_or_default();
         out.read_notes();
-        Ok(out)
+        out
     }
 
     fn count(&self) -> usize {
@@ -663,16 +662,12 @@ impl DeckEditor {
 
     // Saving
 
-    /// The file with every change so far, as base64.
-    pub fn encode(&mut self) -> Result<String, String> {
+    /// The presentation with every change so far, to be saved.
+    pub fn snapshot(&mut self) -> Arc<Deck> {
         self.commit_typing();
         self.keep_notes();
-        let bytes = self.now.deck.save()?;
-        if bytes.len() > MAX_FILE_BYTES {
-            return Err("This presentation is larger than 28 MB, which is too large to save here. Remove or shrink some pictures.".into());
-        }
         self.sent = Some(self.now.mark);
-        Ok(BASE64.encode(&bytes))
+        self.now.deck.clone()
     }
 
     pub fn accept_saved(&mut self) {
@@ -810,15 +805,6 @@ impl DeckEditor {
         }
         changed
     }
-}
-
-fn waker_for(s: &AppState) -> Option<Waker> {
-    let services = &s.services;
-    services
-        .poll_waker
-        .as_ref()
-        .or(services.waker.as_ref())
-        .cloned()
 }
 
 fn editor(s: &mut AppState) -> Option<&mut OfficeEditor> {

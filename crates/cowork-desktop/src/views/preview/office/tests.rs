@@ -70,6 +70,8 @@ fn editor(rt: &Runtime<AppState>) -> &OfficeEditor {
 }
 
 fn answer_save(rt: &mut Runtime<AppState>, reply: Value) {
+    // The packed file is sent once it is ready.
+    rt.update(|s, tx| assert!(poll(s, tx)));
     let id = editor(rt).pending.expect("a save request");
     assert!(
         rt.state
@@ -88,6 +90,27 @@ fn edit_opens_a_live_markdown_session_without_changing_the_canvas_preference() {
     assert!(s.canvas_document.is_some() && !s.is_canvas_enabled());
     assert!(s.active_file_preview.is_none());
     assert!(s.chat_ui.canvas.source_edit.focused);
+}
+
+#[test]
+fn closing_a_file_that_is_still_opening_asks_nothing() {
+    for (name, kind) in [("Deck.pptx", "slides"), ("Brief.docx", "word")] {
+        let mut s = state(name);
+        start(&mut s);
+        let id = s.preview_ui.office.as_deref().unwrap().pending.unwrap();
+        let reply = json!({"ok": true, "kind": kind, "pageCount": 1, "path": format!("/demo/{name}"),
+            "version": {"fingerprint": "one", "size": 1, "modifiedAtMs": 1, "changeTimeMs": 1},
+            "blocks": [], "file": "bm90IGEgemlw"});
+        assert!(s.handle_office_response("ws", id, OPEN, Ok(&reply)));
+        let e = s.preview_ui.office.as_deref().unwrap();
+        assert!(e.busy() && !s.office_has_edits(), "{name}");
+        // A damaged file shows why, and offers another try.
+        assert!(finish_opening(&mut s));
+        let e = s.preview_ui.office.as_deref().unwrap();
+        assert!(e.error.is_some() && e.version.is_none() && !e.busy());
+        done(&mut s);
+        assert!(s.preview_ui.office.is_none());
+    }
 }
 
 #[test]

@@ -332,8 +332,32 @@ fn tracked_edits_can_be_rejected() {
         old.is_some() && old < new,
         "new text goes after the text it replaces: {page}"
     );
-    s.settle_changes(false).unwrap();
+    s.settle_changes(false, Vec::new()).unwrap();
     assert_eq!(text(&s), "one two\n\nthree");
+}
+
+#[test]
+fn one_tracked_replacement_is_settled_and_the_others_stay() {
+    let mut s = open("one two three");
+    s.set_tracking(true).unwrap();
+    for (old, new) in [("one", "1"), ("three", "3")] {
+        let found = s.matches(old)[0].clone();
+        s.replace(&found, new).unwrap();
+    }
+    let changes = s.changes();
+    let joined: Vec<bool> = changes.iter().map(|c| c.joined).collect();
+    assert_eq!(joined, [false, true, false, true], "{changes:?}");
+    let spot = s.change_spot(&changes[3]).unwrap();
+    assert_eq!((spot.start, spot.end), (6, 7), "the 3 in \"1 two 3\"");
+
+    let ids = |of: &[Tracked]| of.iter().map(|c| c.id.clone()).collect();
+    s.settle_changes(false, ids(&changes[2..])).unwrap();
+    assert_eq!(text(&s), "1 two three");
+    s.settle_changes(true, ids(&changes[..2])).unwrap();
+    assert!(s.changes().is_empty());
+    s.undo().unwrap();
+    s.undo().unwrap();
+    assert_eq!(s.changes(), changes);
 }
 
 #[test]

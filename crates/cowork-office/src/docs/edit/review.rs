@@ -37,6 +37,9 @@ pub struct Tracked {
     pub date: String,
     pub block: Option<String>,
     pub text: String,
+    /// Directly after the change before it and by the same author, like the two halves of a
+    /// replacement.
+    pub joined: bool,
 }
 
 fn last_para(xml: &Xml, comment: NodeId) -> Option<NodeId> {
@@ -138,10 +141,16 @@ pub fn changes(docx: &Docx) -> Vec<Tracked> {
     let mut out = Vec::new();
     for part in docx.parts.values() {
         let xml = &part.xml;
+        let mut before = None;
         for node in xml.descendants(xml.root()) {
             let Some(kind) = change_kind(xml, node) else {
                 continue;
             };
+            let joined = matches!(kind, "insertion" | "deletion")
+                && before.is_some()
+                && neighbor(xml, node) == before
+                && before.and_then(|b| xml.attr(b, "author")) == xml.attr(node, "author");
+            before = Some(node);
             let para = std::iter::once(node)
                 .chain(xml.ancestors(node))
                 .find(|a| xml.is(*a, "p"));
@@ -174,13 +183,29 @@ pub fn changes(docx: &Docx) -> Vec<Tracked> {
                 date: attr("date"),
                 block: para.and_then(|p| part.ids.get(&p).cloned()),
                 text,
+                joined,
             });
         }
     }
     out
 }
 
-fn change_kind(xml: &Xml, node: NodeId) -> Option<&'static str> {
+/// The element before a change in its paragraph, past marks that show nothing.
+fn neighbor(xml: &Xml, node: NodeId) -> Option<NodeId> {
+    let parent = xml.parent(node).filter(|p| xml.is(*p, "p"))?;
+    xml.children(parent)[..xml.index_in_parent(node)]
+        .iter()
+        .rev()
+        .copied()
+        .find(|n| {
+            !matches!(
+                xml.tag(*n),
+                "" | "proofErr" | "bookmarkStart" | "bookmarkEnd"
+            )
+        })
+}
+
+pub(in crate::docs) fn change_kind(xml: &Xml, node: NodeId) -> Option<&'static str> {
     let added = match xml.tag(node) {
         "ins" | "moveTo" => true,
         "del" | "moveFrom" => false,

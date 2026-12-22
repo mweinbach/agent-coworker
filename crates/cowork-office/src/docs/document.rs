@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::content::{Block, ContentReader};
+use super::edit::change_kind;
 use super::numbering::Numbering;
 use super::package::{Package, Relationship};
 use super::props::{Border, border, flag, twips};
@@ -137,8 +138,36 @@ impl Docx {
                 docx.load(&rel.target)?;
             }
         }
+        docx.separate_changes();
         docx.refresh_formats();
         Ok(docx)
+    }
+
+    /// Some programs give every tracked change the same id, and then one could not be told from
+    /// the others. Such ids are replaced, in the same way every time the file is opened.
+    fn separate_changes(&mut self) {
+        let mut seen = HashSet::new();
+        let mut highest = 0;
+        let mut again = Vec::new();
+        for (name, part) in &self.parts {
+            let xml = &part.xml;
+            for node in xml.descendants(xml.root()) {
+                if change_kind(xml, node).is_none() {
+                    continue;
+                }
+                let id = xml.attr(node, "id").unwrap_or_default().into_owned();
+                highest = highest.max(id.parse::<u32>().unwrap_or(0));
+                if id.is_empty() || !seen.insert(id) {
+                    again.push((name.clone(), node));
+                }
+            }
+        }
+        for (name, node) in again {
+            highest = highest.saturating_add(1);
+            if let Some(part) = self.parts.get_mut(&name) {
+                part.xml.set_attr(node, "w:id", &highest.to_string());
+            }
+        }
     }
 
     /// Reads styles, numbering, theme, and settings again after they changed.

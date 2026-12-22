@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, Weak};
 
+use cowork_office::docs::edit::Tracked;
 use cowork_office::docs::session::{Clip, Match, Session};
 use rune::{El, TextEdit, Tx, col};
 use rune_kit::{Kit, Spinner};
@@ -140,8 +141,13 @@ pub(crate) struct Word {
     draft: Option<Draft>,
     /// What was copied last, with its formatting.
     clip: Option<Clip>,
-    /// Whether the user opened or closed the comments. Without a choice they show if there are any.
+    /// The tracked changes of an edited document, and the revision they were read at.
+    changes: Vec<Tracked>,
+    changes_of: u64,
+    /// Whether the user opened or closed the comments and changes. Without a choice they show if
+    /// there are comments, or if the file came with changes.
     comments: Option<bool>,
+    came_with_changes: bool,
     /// The width around the pages, once it is known.
     wide: Option<f32>,
     active_comment: Option<String>,
@@ -152,7 +158,15 @@ pub(crate) struct Word {
 
 impl Word {
     fn new(session: Session, editable: bool) -> Self {
+        let changes = if editable {
+            session.changes()
+        } else {
+            Vec::new()
+        };
         Self {
+            came_with_changes: !changes.is_empty(),
+            changes,
+            changes_of: session.revision(),
             session,
             preview: 0,
             file: Weak::new(),
@@ -194,7 +208,7 @@ impl Word {
 
     fn comments_shown(&self) -> bool {
         self.comments
-            .unwrap_or_else(|| !self.session.comments().is_empty())
+            .unwrap_or_else(|| self.came_with_changes || !self.session.comments().is_empty())
     }
 
     /// Closes the topmost thing that is open. False when nothing is.
@@ -215,6 +229,14 @@ impl Word {
             find.found = self.session.matches(&of.0);
             find.at = find.at.min(find.found.len().saturating_sub(1));
             find.of = of;
+        }
+    }
+
+    fn note_changes(&mut self) {
+        let revision = self.session.revision();
+        if self.editable && self.changes_of != revision {
+            self.changes = self.session.changes();
+            self.changes_of = revision;
         }
     }
 
@@ -243,6 +265,7 @@ fn settle(s: &mut AppState, slot: Slot, reveal: bool, tx: &mut Tx) {
     };
     word.search();
     word.note_comment();
+    word.note_changes();
     word.view.ask(&word.session, now, waker);
     if reveal && let Some(caret) = word.session.caret() {
         word.view

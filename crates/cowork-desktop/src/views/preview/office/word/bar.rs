@@ -368,8 +368,8 @@ pub(super) fn toolbar(word: &Word, k: &Kit, t: &ThemeTokens) -> El {
     bar = bar
         .child(opener(word, slot, Menu::Review, &REVIEW, "Review", k, t))
         .child(
-            ToolbarButton::new(&icons::MESSAGE_SQUARE, "Comments")
-                .help("Comments")
+            ToolbarButton::new(&icons::MESSAGE_SQUARE, "Comments and changes")
+                .help("Comments and changes")
                 .toggled(word.comments_shown())
                 .on_click_tx(|s, tx| {
                     if let Some(word) = Slot::Editor.get_mut(s) {
@@ -676,8 +676,14 @@ fn review_rows(doc: &Session, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         })
         .build(k, t),
         menu_separator(t),
-        pick("Accept all changes", false, |doc| doc.settle_changes(true)).build(k, t),
-        pick("Reject all changes", false, |doc| doc.settle_changes(false)).build(k, t),
+        pick("Accept all changes", false, |doc| {
+            doc.settle_changes(true, Vec::new())
+        })
+        .build(k, t),
+        pick("Reject all changes", false, |doc| {
+            doc.settle_changes(false, Vec::new())
+        })
+        .build(k, t),
     ]
 }
 

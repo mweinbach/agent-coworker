@@ -302,6 +302,43 @@ fn a_comment_is_written_beside_the_page() {
 }
 
 #[test]
+fn a_tracked_change_is_accepted_or_rejected_beside_the_page() {
+    let mut rt = open("Pay one or two coins.");
+    rt.update(|s, tx| {
+        edit(s, tx, |doc| {
+            doc.set_tracking(true)?;
+            for (old, new) in [("one", "1"), ("two", "2")] {
+                let found = doc.matches(old)[0].clone();
+                doc.replace(&found, new)?;
+            }
+            Ok(())
+        });
+    });
+    settle(&mut rt);
+    let first = word(&rt).changes[0].id.clone();
+    let card = format!("office-change-{first}");
+    assert!(
+        rt.presented(&card).is_none(),
+        "the panel does not open while typing"
+    );
+    click(&mut rt, "office-comments-toggle");
+    settle(&mut rt);
+    assert!(rt.presented(&card).is_some());
+    click(&mut rt, &format!("office-reject-{first}"));
+    settle(&mut rt);
+    let second = word(&rt).changes[0].id.clone();
+    assert_ne!(first, second);
+    click(&mut rt, &format!("office-accept-{second}"));
+    settle(&mut rt);
+    assert!(word(&rt).changes.is_empty());
+    let shown = word(&rt).text();
+    assert!(
+        shown.contains("one") && shown.contains('2') && !shown.contains("two"),
+        "{shown}"
+    );
+}
+
+#[test]
 fn an_input_method_shows_its_draft_and_commits_it() {
     let mut rt = open("Hello.");
     press_words(&mut rt, "Hello");

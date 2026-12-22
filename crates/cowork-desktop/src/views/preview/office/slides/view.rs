@@ -853,8 +853,8 @@ fn rows(e: &DeckEditor, menu: Menu, k: &Kit, t: &ThemeTokens) -> Vec<El> {
             out.push(menu_separator(t));
             let (width, height) = e.now.deck.size();
             for (label, size, ratio) in [
-                ("Widescreen slides (16:9)", "16:9", 16.0 / 9.0),
-                ("Standard slides (4:3)", "4:3", 4.0 / 3.0),
+                ("Widescreen (16:9)", "16:9", 16.0 / 9.0),
+                ("Standard (4:3)", "4:3", 4.0 / 3.0),
             ] {
                 out.push(build(
                     item(label, move |e| {

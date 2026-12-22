@@ -76,6 +76,7 @@ Registered scenes (`crates/cowork-desktop/src/lib.rs`):
 - `comparison` — the opened report. Enlarge the figure or select **Differences only** to hide matching rows. Use **Back to chat** or Escape to return to the conversation. In a live workspace you can also preview the original files.
   The offline `comparison-csv` scene opens the same report with [Comparison.csv](examples/vendor-review/Comparison.csv) loaded by the native preview reader. Widen the window to see both panes together.
   For bespoke HTML visuals beyond inline `ui` JSX blocks and `<svg>` (Canvas, WebGL, Web Audio, or full custom HTML/CSS mini-apps), build a self-contained HTML document such as [`Timeline.html`](examples/vendor-review/Timeline.html), inspect it with `html_preview` when available (currently macOS offscreen `WKWebView`), and publish it with `html_render`. Inline renders mount in `WKWebView` on macOS and `WebView2` on Windows, with an open-in-browser fallback on Linux.
+- `slides-editor` — the presentation editor with a small sample deck. `COWORK_SCENE_SLIDES=select|type|insert|layout|fill|show` selects a shape, types in it, opens a menu, or starts the slide show. Add `--settle` to a snapshot so that the slide is drawn at its final size.
 - `thread-window` — a focused chat in its popout shell.
 - `quick-chat` — compact Quick Chat shell (`WindowMode::QuickChat`)
 - `utility` — compact Menu Bar Utility shell (`WindowMode::Utility`)

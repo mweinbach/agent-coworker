@@ -148,6 +148,35 @@ fn dragging_a_shape_moves_it_and_undo_puts_it_back() {
 }
 
 #[test]
+fn slides_drawn_in_the_background_arrive_once() {
+    let mut rt = open_deck();
+    rt.state.scene_mode = false;
+    let before = deck(&rt).shapes()[0].rect;
+    with(&mut rt.state, |e| {
+        let op = json!({
+            "op": "set_position", "slide": e.slide, "shape": e.shapes()[0].id, "x": before.x + 25.0
+        });
+        e.edit(Reach::Slide, vec![op]);
+    });
+    let is_new = |rt: &Runtime<AppState>| {
+        let e = deck(rt);
+        e.shapes()[0].rect.x > before.x && e.main.as_ref().map(|p| &p.want) == e.asked.as_ref()
+    };
+    assert!(!is_new(&rt));
+    for _ in 0..500 {
+        super::super::poll(&mut rt.state);
+        if is_new(&rt) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(is_new(&rt));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    super::super::poll(&mut rt.state);
+    assert!(!super::super::poll(&mut rt.state));
+}
+
+#[test]
 fn a_corner_handle_resizes_and_keeps_the_opposite_corner() {
     let mut rt = open_deck();
     click(&mut rt, "slides-thumb-1");

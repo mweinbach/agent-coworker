@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use cowork_office::docs::edit::Tracked;
 use cowork_office::docs::session::{Match, Session};
-use rune::{El, TextEdit, Tx, col};
+use rune::{El, TextEdit, Tx, Waker, col};
 use rune_kit::{Kit, Spinner};
 
 pub(in crate::views) use bar::push_overlays;
@@ -164,6 +164,8 @@ pub(crate) struct Word {
     /// The width around the pages, once it is known.
     wide: Option<f32>,
     active_comment: Option<String>,
+    /// The caret is on a page that is not laid out yet.
+    reveal_later: bool,
     table_size: [usize; 2],
     problem: Option<String>,
     picture: Option<Receiver<Result<Picture, String>>>,
@@ -194,6 +196,7 @@ impl Word {
             comments: None,
             wide: None,
             active_comment: None,
+            reveal_later: false,
             table_size: [0, 0],
             problem: None,
             picture: None,
@@ -220,8 +223,9 @@ impl Word {
 
     #[cfg(test)]
     pub(in crate::views::preview) fn text(&self) -> String {
-        let pages = &self.session.placed().pages;
-        pages.iter().map(|p| p.page.text() + "\n").collect()
+        let pages = self.session.pages();
+        let pages = (0..pages.len()).filter_map(|i| pages.page(i));
+        pages.map(|p| p.page.text() + "\n").collect()
     }
 
     fn comments_shown(&self) -> bool {
@@ -263,15 +267,40 @@ impl Word {
         self.active_comment = caret.and_then(|at| {
             let y = at.rect.y + at.rect.h / 2.;
             self.session
-                .comment_rects()
+                .comments_on(at.page)
                 .into_iter()
-                .find(|(_, spot)| {
-                    spot.page == at.page
-                        && (spot.rect.x..=spot.rect.x + spot.rect.w).contains(&at.rect.x)
-                        && (spot.rect.y..=spot.rect.y + spot.rect.h).contains(&y)
+                .find(|(_, area)| {
+                    (area.x..=area.x + area.w).contains(&at.rect.x)
+                        && (area.y..=area.y + area.h).contains(&y)
                 })
                 .map(|(id, _)| id)
         });
+    }
+
+    /// Asks for what is in view to be drawn, and to be told when a long document has more pages.
+    /// `now` waits for all of it.
+    fn draw(&mut self, now: bool, waker: Option<Waker>) {
+        self.session.set_waker(waker.clone());
+        if now {
+            self.session.finish_pages();
+        } else {
+            self.session.take_pages();
+        }
+        self.view.ask(&self.session, now, waker);
+    }
+
+    /// Whether the caret was on a page that was not laid out, and now can be shown.
+    fn is_revealed(&self) -> bool {
+        self.reveal_later && self.session.caret().is_some()
+    }
+
+    /// Takes in pages and drawings that are done. False when there are none.
+    fn land(&mut self, waker: Option<&Waker>) -> bool {
+        let has_pages = self.session.take_pages();
+        if has_pages {
+            self.view.ask(&self.session, false, waker.cloned());
+        }
+        self.view.land() || has_pages
     }
 }
 
@@ -284,10 +313,12 @@ fn settle(s: &mut AppState, slot: Slot, reveal: bool, tx: &mut Tx) {
     word.search();
     word.note_comment();
     word.note_changes();
-    word.view.ask(&word.session, now, waker);
-    if reveal && let Some(caret) = word.session.caret() {
+    word.draw(now, waker);
+    let caret = word.session.caret().filter(|_| reveal);
+    word.reveal_later = reveal && caret.is_none();
+    if let Some(caret) = caret {
         word.view
-            .reveal(word.session.placed(), &caret, slot.key("pages"), tx);
+            .reveal(word.session.pages(), &caret, slot.key("pages"), tx);
     }
     tx.instant();
 }
@@ -331,14 +362,23 @@ fn choose(s: &mut AppState, tx: &mut Tx, change: impl FnOnce(&mut Session) -> Re
 /// Takes in finished drawings, files, and pictures.
 pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
     let mut changed = false;
+    let waker = waker_for(s);
     s.preview_ui.word.retain(|w| w.file.strong_count() > 0);
+    let mut reveal = Vec::new();
     for word in &mut s.preview_ui.word {
-        changed |= word.view.land();
+        changed |= word.land(waker.as_ref());
+        reveal.extend(word.is_revealed().then_some(Slot::Preview(word.preview)));
+    }
+    if let Some(word) = Slot::Editor.get_mut(s) {
+        changed |= word.land(waker.as_ref());
+        reveal.extend(word.is_revealed().then_some(Slot::Editor));
+    }
+    for slot in reveal {
+        settle(s, slot, true, tx);
     }
     let Some(word) = Slot::Editor.get_mut(s) else {
         return changed;
     };
-    changed |= word.view.land();
     if let Some(picture) = finished(&mut word.picture) {
         match picture.unwrap_or_else(|()| Err("Could not read this picture.".into())) {
             Ok((name, bytes)) => edit(s, tx, |doc| doc.insert_picture(&name, bytes)),

@@ -19,16 +19,13 @@ impl Engine<'_> {
         rect: Rect,
         context: &Context,
     ) {
-        if !self.wanted(self.on) {
-            return;
-        }
         if self.options.places {
             let block = para.id.clone();
             let number = para.pieces[..piece]
                 .iter()
                 .filter(|p| matches!(p.kind, super::PieceKind::Object(_)))
                 .count();
-            self.sheet().boxes.push(PlacedBox {
+            self.canvas.boxes.push(PlacedBox {
                 block,
                 kind: BoxKind::Object(number),
                 rect,
@@ -64,25 +61,17 @@ impl Engine<'_> {
     }
 
     fn image(&mut self, part: &str) -> Option<Arc<ImageData>> {
-        if let Some(done) = self.images.get(part) {
-            return done.clone();
+        let package = &self.docx.package;
+        let image = self.cache.image(part, package.holder(part), || {
+            let bytes = package.read(part).ok()?;
+            ImageData::decode(&bytes).ok().map(Arc::new)
+        });
+        if image.is_none() {
+            let kind = part.rsplit('.').next().unwrap_or_default().to_uppercase();
+            self.note(format!(
+                "A picture in {kind} format could not be drawn; a gray box stands in for it."
+            ));
         }
-        let decoded = self
-            .docx
-            .package
-            .read(part)
-            .and_then(|bytes| ImageData::decode(&bytes));
-        let image = match decoded {
-            Ok(image) => Some(Arc::new(image)),
-            Err(_) => {
-                let kind = part.rsplit('.').next().unwrap_or_default().to_uppercase();
-                self.note(format!(
-                    "A picture in {kind} format could not be drawn; a gray box stands in for it."
-                ));
-                None
-            }
-        };
-        self.images.insert(part.to_owned(), image.clone());
         image
     }
 

@@ -123,12 +123,23 @@ impl ReadRows {
         self.block.as_ref()
     }
 
+    /// Gives away its hold on the rows, when they are the same in the model and nothing else needs
+    /// them. [`Self::take_back`] has to follow.
+    pub fn lend(&mut self) -> Option<Arc<Block>> {
+        let is_whole = self.followers.is_empty() && !self.has_short_names;
+        self.block.take_if(|_| is_whole)
+    }
+
+    pub fn take_back(&mut self, block: Arc<Block>) {
+        self.block = Some(block);
+    }
+
     /// The cells that have a formula.
     pub fn formula_cells(&self) -> Vec<(u32, u32)> {
         let rows = self.block.iter().flat_map(|b| b.rows());
         let written = rows.flat_map(|(row, data)| {
             let cells = data.cells.iter().filter(|c| c.1.formula.is_some());
-            cells.map(|c| (*row, c.0))
+            cells.map(move |c| (row, c.0))
         });
         let mut cells: Vec<_> = written
             .chain(self.followers.iter().map(|f| (f.0, f.1)))

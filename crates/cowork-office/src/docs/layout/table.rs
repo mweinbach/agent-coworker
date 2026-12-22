@@ -10,7 +10,7 @@ use crate::render::{Op, Rect, Transform};
 use super::super::content::{Block, Cell, CellAlign, Table, TableWidth};
 use super::super::props::{Border, Justify};
 use super::text::{self, Context};
-use super::{BoxKind, Engine, PlacedBox, Strips};
+use super::{BoxKind, Engine, LaidPara, PlacedBox, StripItem, Strips, each_para};
 
 /// Cells measured to fit columns to their contents.
 const MAX_MEASURED_CELLS: usize = 1500;
@@ -47,6 +47,17 @@ pub struct LaidTable {
     down: Vec<Vec<Option<Border>>>,
 }
 
+/// How far the text of vertically merged cells got on earlier pages, by row and cell.
+pub type Carried = HashMap<(usize, usize), usize>;
+
+/// The text of a cell that goes on a page.
+struct Shown {
+    row: usize,
+    cell: usize,
+    area: Rect,
+    strips: Range<usize>,
+}
+
 /// A row, or the part of it that goes on one page.
 #[derive(Debug, Clone)]
 pub struct RowPart {
@@ -59,6 +70,125 @@ pub struct RowPart {
 }
 
 impl LaidTable {
+    fn tops(&self, parts: &[RowPart], y: f32) -> Vec<f32> {
+        let mut tops = vec![y];
+        for part in parts {
+            tops.push(tops.last().copied().unwrap_or(y) + part.height);
+        }
+        tops
+    }
+
+    /// The cells of some rows that are together on a page, with the table's left edge at `x`.
+    fn contents(&self, parts: &[RowPart], x: f32, y: f32, carried: &mut Carried) -> Vec<Shown> {
+        let tops = self.tops(parts, y);
+        let table = &self.table;
+        let mut contents = Vec::new();
+        for (p, part) in parts.iter().enumerate() {
+            for (c, cell) in table.rows[part.row].cells.iter().enumerate() {
+                // The cell that holds the text: this one, or the one it is merged into.
+                let (row, index, cell) = if cell.rows > 0 {
+                    (part.row, c, cell)
+                } else if p == 0 {
+                    let origin = (0..part.row).rev().find_map(|r| {
+                        let (i, origin) = table.rows[r]
+                            .cells
+                            .iter()
+                            .enumerate()
+                            .find(|(_, o)| o.column == cell.column && o.rows > 0)?;
+                        Some((r, i, origin))
+                    });
+                    let Some(origin) = origin else {
+                        continue;
+                    };
+                    origin
+                } else {
+                    continue;
+                };
+                let end_row = row + cell.rows;
+                let last = parts
+                    .iter()
+                    .rposition(|p| p.row < end_row)
+                    .unwrap_or(p)
+                    .max(p);
+                let (left, right) = self.span(cell);
+                let area = Rect::new(x + left, tops[p], right - left, tops[last + 1] - tops[p]);
+                let own = &self.rows[row].cells[index];
+                let from = part
+                    .starts
+                    .get(c)
+                    .copied()
+                    .filter(|_| row == part.row)
+                    .or_else(|| carried.get(&(row, index)).copied())
+                    .unwrap_or(0);
+                let list = &own.strips.list;
+                let room = area.h - own.padding[0] - own.padding[2];
+                let to = if let Some(end) = part.ends.get(c).filter(|_| row == part.row) {
+                    *end
+                } else if parts[last].row + 1 < end_row {
+                    let mut used = 0.0;
+                    let fits = list[from..].iter().take_while(|s| {
+                        used += s.gap + s.height;
+                        used <= room + 0.05
+                    });
+                    let to = from + fits.count();
+                    carried.insert((row, index), to);
+                    to
+                } else {
+                    list.len()
+                };
+                contents.push(Shown {
+                    row,
+                    cell: index,
+                    area,
+                    strips: from..to,
+                });
+            }
+        }
+        contents
+    }
+
+    /// Goes past rows that end up on a page, for the merged cells that go on below them.
+    pub fn pass(&self, parts: &[RowPart], carried: &mut Carried) {
+        self.contents(parts, 0.0, 0.0, carried);
+    }
+
+    /// The lines and inner rows of some rows that are together on a page.
+    pub fn strips(&self, parts: &[RowPart], carried: &mut Carried) -> Vec<&StripItem> {
+        let contents = self.contents(parts, 0.0, 0.0, carried).into_iter();
+        contents
+            .flat_map(|shown| {
+                let list = &self.rows[shown.row].cells[shown.cell].strips.list;
+                list[shown.strips].iter().map(|s| &s.item)
+            })
+            .collect()
+    }
+
+    /// Whether these rows have a line of a paragraph that `wanted` accepts.
+    pub fn any_para(
+        &self,
+        parts: &[RowPart],
+        carried: &mut Carried,
+        wanted: &impl Fn(&LaidPara) -> bool,
+    ) -> bool {
+        self.strips(parts, carried)
+            .into_iter()
+            .any(|item| match item {
+                StripItem::Line(laid, _) => wanted(laid),
+                StripItem::Row(laid, row) => {
+                    let parts = laid.whole_rows(*row..*row + 1);
+                    laid.any_para(&parts, &mut Carried::new(), wanted)
+                }
+            })
+    }
+
+    pub fn has_objects(&self) -> bool {
+        let mut found = false;
+        for cell in self.table.rows.iter().flat_map(|r| &r.cells) {
+            each_para(&cell.blocks, &mut |p| found |= p.has_objects());
+        }
+        found
+    }
+
     pub fn height(&self) -> f32 {
         self.rows.iter().map(|r| r.height).sum()
     }
@@ -429,83 +559,23 @@ impl Engine<'_> {
         x: f32,
         y: f32,
         context: &Context,
-        carried: &mut HashMap<(usize, usize), usize>,
+        carried: &mut Carried,
     ) {
-        let mut tops = vec![y];
-        for part in parts {
-            tops.push(tops.last().copied().unwrap_or(y) + part.height);
-        }
+        let tops = laid.tops(parts, y);
         let table = laid.table.clone();
-        let mut contents = Vec::new();
-        for (p, part) in parts.iter().enumerate() {
-            for (c, cell) in table.rows[part.row].cells.iter().enumerate() {
-                // The cell that holds the text: this one, or the one it is merged into.
-                let (row, index, cell) = if cell.rows > 0 {
-                    (part.row, c, cell)
-                } else if p == 0 {
-                    let origin = (0..part.row).rev().find_map(|r| {
-                        let (i, origin) = table.rows[r]
-                            .cells
-                            .iter()
-                            .enumerate()
-                            .find(|(_, o)| o.column == cell.column && o.rows > 0)?;
-                        Some((r, i, origin))
-                    });
-                    let Some(origin) = origin else {
-                        continue;
-                    };
-                    origin
-                } else {
-                    continue;
-                };
-                let end_row = row + cell.rows;
-                let last = parts
-                    .iter()
-                    .rposition(|p| p.row < end_row)
-                    .unwrap_or(p)
-                    .max(p);
-                let (left, right) = laid.span(cell);
-                let area = Rect::new(x + left, tops[p], right - left, tops[last + 1] - tops[p]);
-                if let Some(color) = cell.fill
-                    && self.wanted(self.on)
-                {
-                    self.ops().extend(Op::fill_rect(area, color));
-                }
-                let own = &laid.rows[row].cells[index];
-                let from = part
-                    .starts
-                    .get(c)
-                    .copied()
-                    .filter(|_| row == part.row)
-                    .or_else(|| carried.get(&(row, index)).copied())
-                    .unwrap_or(0);
-                let list = &own.strips.list;
-                let room = area.h - own.padding[0] - own.padding[2];
-                let to = if let Some(end) = part.ends.get(c).filter(|_| row == part.row) {
-                    *end
-                } else if parts[last].row + 1 < end_row {
-                    let mut used = 0.0;
-                    let fits = list[from..].iter().take_while(|s| {
-                        used += s.gap + s.height;
-                        used <= room + 0.05
-                    });
-                    let to = from + fits.count();
-                    carried.insert((row, index), to);
-                    to
-                } else {
-                    list.len()
-                };
-                contents.push((row, index, area, from, to));
+        let contents = laid.contents(parts, x, y, carried);
+        for shown in &contents {
+            if let Some(color) = table.rows[shown.row].cells[shown.cell].fill {
+                self.ops().extend(Op::fill_rect(shown.area, color));
             }
         }
-        if self.wanted(self.on) {
-            self.paint_table_borders(laid, parts, &tops, x);
-        }
-        for (row, index, area, from, to) in contents {
+        self.paint_table_borders(laid, parts, &tops, x);
+        for shown in contents {
+            let (row, index, area) = (shown.row, shown.cell, shown.area);
             let cell = &table.rows[row].cells[index];
             let own = &laid.rows[row].cells[index];
             let room = area.h - own.padding[0] - own.padding[2];
-            let whole = from == 0 && to == own.strips.list.len();
+            let whole = shown.strips == (0..own.strips.list.len());
             let free = if whole { room - own.strips.height } else { 0.0 };
             let down = match cell.align {
                 CellAlign::Top => 0.0,
@@ -517,7 +587,7 @@ impl Engine<'_> {
                 background: cell.fill.or(context.background),
                 ..context.clone()
             };
-            let strips = &own.strips.list[from..to];
+            let strips = &own.strips.list[shown.strips];
             if laid.rows[row].exact && own.strips.height > room {
                 self.grouped(Transform::identity(), area.to_path(), |engine| {
                     engine.paint_strips(strips, at.0, at.1, &inner);
@@ -525,9 +595,9 @@ impl Engine<'_> {
             } else {
                 self.paint_strips(strips, at.0, at.1, &inner);
             }
-            if self.options.places && self.wanted(self.on) {
+            if self.options.places {
                 let block = table.id.clone();
-                self.sheet().boxes.push(PlacedBox {
+                self.canvas.boxes.push(PlacedBox {
                     block,
                     kind: BoxKind::Cell(row, index),
                     rect: area,

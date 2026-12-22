@@ -1,17 +1,19 @@
 //! An open Word document: its parts, block ids, and sections.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use super::content::{Block, ContentReader};
 use super::edit::change_kind;
 use super::numbering::Numbering;
 use super::package::{Package, Relationship};
 use super::props::{Border, border, flag, twips};
+use super::shared::Ids;
 use super::styles::{Formats, Settings, Styles};
 use super::theme::Theme;
 use super::xml::{NodeId, Xml};
 
-const MAX_PARAGRAPHS: usize = 200_000;
+const MAX_PARAGRAPHS: usize = 1_000_000;
 
 /// An XML part that is read as a tree.
 #[derive(Debug, Clone)]
@@ -19,7 +21,7 @@ pub struct Part {
     pub xml: Xml,
     /// Paragraph ids. They match `w14:paraId` when the file has it, and are otherwise worked out
     /// from the paragraph's place, then written to the file with the first edit.
-    pub ids: HashMap<NodeId, String>,
+    pub ids: Ids,
     pub changed: bool,
 }
 
@@ -29,8 +31,9 @@ pub struct Docx {
     pub parts: BTreeMap<String, Part>,
     /// The part with the document's body.
     pub main: String,
-    pub formats: Formats,
-    used_ids: HashSet<String>,
+    /// Replaced, never changed in place, so readers can tell when the formats are others.
+    pub formats: Arc<Formats>,
+    used_ids: Arc<HashSet<String>>,
     next_id: u32,
 }
 
@@ -84,6 +87,17 @@ pub struct Section {
     pub borders_from_text: bool,
 }
 
+/// The blocks of notes by id.
+pub type Notes = HashMap<String, Vec<Block>>;
+
+/// The body and the notes, read from the file.
+#[derive(Debug, Clone, Default)]
+pub struct Content {
+    pub blocks: Arc<Vec<Block>>,
+    pub footnotes: Arc<Notes>,
+    pub endnotes: Arc<Notes>,
+}
+
 /// A paragraph id for a paragraph that has none.
 fn derived_id(seed: &str) -> u32 {
     let hash = seed.bytes().fold(0x811c_9dc5_u32, |h, b| {
@@ -110,8 +124,8 @@ impl Docx {
             package,
             parts: BTreeMap::new(),
             main: main.clone(),
-            formats: Formats::default(),
-            used_ids: HashSet::new(),
+            formats: Arc::default(),
+            used_ids: Arc::default(),
             next_id: 0,
         };
         docx.load(&main)?;
@@ -176,7 +190,7 @@ impl Docx {
             .related("theme")
             .map(|n| Theme::read(self.xml(&n)))
             .unwrap_or_default();
-        self.formats = Formats {
+        self.formats = Arc::new(Formats {
             styles: self
                 .related("styles")
                 .map(|n| Styles::read(self.xml(&n), &theme))
@@ -190,7 +204,7 @@ impl Docx {
                 .map(|n| Settings::read(self.xml(&n)))
                 .unwrap_or_default(),
             theme,
-        };
+        });
     }
 
     /// Parses a part and gives its paragraphs ids.
@@ -200,7 +214,7 @@ impl Docx {
         }
         let xml = self.package.read_xml(name)?;
         self.package.rels(name);
-        let mut ids = HashMap::new();
+        let mut ids = Ids::default();
         let mut missing = Vec::new();
         for (index, node) in paragraphs(&xml).into_iter().enumerate() {
             if index >= MAX_PARAGRAPHS {
@@ -208,14 +222,14 @@ impl Docx {
             }
             let own = xml.attr(node, "paraId").map(|v| v.to_ascii_uppercase());
             match own.filter(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
-                Some(id) if self.used_ids.insert(id.clone()) => {
-                    ids.insert(node, id);
+                Some(id) if Arc::make_mut(&mut self.used_ids).insert(id.clone()) => {
+                    ids.insert(node, &id);
                 }
                 _ => missing.push((index, node)),
             }
         }
         for (index, node) in missing {
-            ids.insert(node, self.unused_id(&format!("{name}:{index}")));
+            ids.insert(node, &self.unused_id(&format!("{name}:{index}")));
         }
         self.parts.insert(
             name.to_owned(),
@@ -232,7 +246,7 @@ impl Docx {
         let mut value = derived_id(seed);
         loop {
             let id = format!("{value:08X}");
-            if self.used_ids.insert(id.clone()) {
+            if Arc::make_mut(&mut self.used_ids).insert(id.clone()) {
                 return id;
             }
             value = (value + 1).clamp(1, 0x7fff_fffe);
@@ -248,7 +262,7 @@ impl Docx {
             .xml
             .descendants(under)
             .into_iter()
-            .filter(|n| p.xml.is(*n, "p") && !p.ids.contains_key(n))
+            .filter(|n| p.xml.is(*n, "p") && !p.ids.contains(*n))
             .collect();
         for node in new {
             self.next_id += 1;
@@ -256,7 +270,7 @@ impl Docx {
             if let Some(p) = self.parts.get_mut(part) {
                 p.xml.set_attr(node, "w14:paraId", &id);
                 p.xml.remove_attr(node, "textId");
-                p.ids.insert(node, id);
+                p.ids.insert(node, &id);
             }
         }
     }
@@ -299,6 +313,26 @@ impl Docx {
         )
     }
 
+    /// Everything that is laid out on pages, except headers and footers.
+    pub fn content(&self) -> Content {
+        Content {
+            blocks: Arc::new(self.body_blocks()),
+            footnotes: Arc::new(self.notes("footnotes")),
+            endnotes: Arc::new(self.notes("endnotes")),
+        }
+    }
+
+    /// Roughly the memory that this version of the document needs on top of another one.
+    pub fn not_shared_with(&self, other: &Self) -> usize {
+        self.parts
+            .iter()
+            .filter_map(|(name, part)| {
+                let other = other.parts.get(name)?;
+                Some(part.xml.not_shared_with(&other.xml))
+            })
+            .sum()
+    }
+
     pub fn body_blocks(&self) -> Vec<Block> {
         self.reader(&self.main).blocks(self.body(), None)
     }
@@ -312,7 +346,7 @@ impl Docx {
     }
 
     /// The blocks of each note or comment in a part, by id.
-    pub fn notes(&self, kind: &str) -> HashMap<String, Vec<Block>> {
+    pub fn notes(&self, kind: &str) -> Notes {
         let Some(part) = self.related(kind) else {
             return HashMap::new();
         };
@@ -334,11 +368,8 @@ impl Docx {
     /// The part and paragraph with this id.
     pub fn find_paragraph(&self, id: &str) -> Option<(&str, NodeId)> {
         self.parts.iter().find_map(|(name, part)| {
-            let (node, _) = part
-                .ids
-                .iter()
-                .find(|(node, own)| *own == id && part.xml.attached(**node))?;
-            Some((name.as_str(), *node))
+            let node = part.ids.find(id, |node| part.xml.attached(node))?;
+            Some((name.as_str(), node))
         })
     }
 
@@ -516,13 +547,12 @@ impl Docx {
                 .ids
                 .iter()
                 .filter(|(node, id)| {
-                    part.xml.attached(**node)
+                    part.xml.attached(*node)
                         && part
                             .xml
-                            .attr(**node, "paraId")
+                            .attr(*node, "paraId")
                             .is_none_or(|own| !own.eq_ignore_ascii_case(id))
                 })
-                .map(|(node, id)| (*node, id.clone()))
                 .collect();
             part.changed |= !missing.is_empty();
             for (node, id) in missing {

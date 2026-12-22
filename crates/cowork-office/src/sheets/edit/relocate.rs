@@ -974,12 +974,12 @@ impl Editor<'_> {
         for (sheet, area) in [(cut.source, cut.from), (cut.target, cut.to)] {
             let xml = self.xml_mut(sheet)?;
             let plain = element(xml.prefix(), "row");
-            for (row, data) in xml.rows_mut(area.top..=area.bottom) {
+            xml.change_rows(area.top..=area.bottom, |row, data| {
                 let old = std::mem::replace(&mut data.element, plain.clone());
                 if sheet == cut.source && area == cut.from {
                     rows.push((row - cut.from.top + cut.to.top, old));
                 }
-            }
+            });
         }
         let xml = self.xml_mut(cut.target)?;
         let name = format!("{}row", xml.prefix());

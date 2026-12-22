@@ -18,7 +18,7 @@ pub(crate) use self::shapes::{crop, preset_of, transform};
 
 use roxmltree::{Document, ParsingOptions};
 
-use crate::zip_guard::{BoundedZipArchive, open_bounded_zip, read_zip_bytes, read_zip_text};
+use crate::zip_guard::{BoundedZipArchive, open_document_zip, read_zip_bytes, read_zip_text};
 
 use super::convert::left_out;
 use super::wml::{Parts, Properties};
@@ -32,7 +32,7 @@ const PASSWORD: &str = "The document has a password. Save it without one first."
 
 /// The archive, when it holds an OpenDocument text.
 fn open(bytes: &[u8]) -> Option<BoundedZipArchive<'_>> {
-    let mut zip = open_bounded_zip(bytes).ok()?;
+    let mut zip = open_document_zip(bytes).ok()?;
     if zip.contains_part("word/document.xml") || !zip.contains_part("mimetype") {
         return None;
     }

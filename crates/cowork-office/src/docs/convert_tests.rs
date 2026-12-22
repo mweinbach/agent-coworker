@@ -1,7 +1,7 @@
 //! What the tests of all these formats need, and what is the same for them.
 
 use super::super::Docx;
-use super::super::layout::{Cache, Options, lay_out};
+use super::super::layout::{Options, lay_out};
 use super::*;
 
 /// The words, with a line for each paragraph.
@@ -26,7 +26,7 @@ pub fn around<'a>(xml: &'a str, text: &str, open: &str) -> &'a str {
 pub fn drawn(bytes: &[u8]) -> usize {
     let made = to_docx(bytes).unwrap().unwrap();
     let docx = Docx::open(&made.bytes).unwrap();
-    let pages = lay_out(&docx, Options::default(), &mut Cache::default()).unwrap();
+    let pages = lay_out(&docx, Options::default());
     pages.total
 }
 

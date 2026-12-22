@@ -8,8 +8,8 @@ use super::edit::{EditOp, EditReport, Known};
 use super::model::{FileKind, Workbook};
 use super::text_file::TextFile;
 
-/// What is known about the contents. It is found with the first change, because most files are only
-/// looked at.
+/// What is known about the contents. Most of it is found with the first change, because most files
+/// are only looked at.
 #[derive(Debug, Clone)]
 enum Parts {
     Unread,
@@ -35,13 +35,21 @@ impl OpenFile {
     /// Opens a file. One in an older format becomes an .xlsx in memory.
     pub fn read(bytes: Arc<[u8]>, name: &str) -> Result<Self, String> {
         let (new, notes) = super::older::modern(&bytes, name)?;
-        let mut book = super::read(&new, name)?;
-        book.notes.splice(..0, notes);
         let bytes = match new {
             Cow::Owned(new) => new.into(),
             Cow::Borrowed(_) => bytes.clone(),
         };
-        Ok(Self::new(bytes, name, Arc::new(book)))
+        if super::kind(&bytes, name)? != FileKind::Xlsx {
+            let book = Arc::new(super::read(&bytes, name)?);
+            return Ok(Self::new(bytes, name, book));
+        }
+        let mut known = Known::show(&bytes)?;
+        if !notes.is_empty() {
+            Arc::make_mut(&mut known.book).notes.splice(..0, notes);
+        }
+        let mut file = Self::new(bytes, name, known.book.clone());
+        file.parts = Parts::Workbook(known);
+        Ok(file)
     }
 
     /// A file whose workbook was read already.

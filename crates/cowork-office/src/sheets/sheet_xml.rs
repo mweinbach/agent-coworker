@@ -3,11 +3,14 @@
 //! The rows are kept in blocks of text, and only the blocks an edit works on are taken apart. The
 //! others are neither parsed, nor written, nor compressed again.
 
+mod order;
+mod room;
+
 use std::collections::BTreeMap;
 use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, OnceLock};
 
-use memchr::{memchr_iter, memmem};
+use memchr::{memchr, memchr_iter, memmem};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -16,7 +19,10 @@ use super::model::{Area, MAX_COLS, MAX_ROWS, Table, cell_name, parse_row};
 use super::packed::Packed;
 use super::read_cells::{Collector, Context, ReadRows, Scan, Tags, finish, read_text};
 use super::rows::Rows;
-use super::xml::{Document, Element, Node, local};
+use super::xml::{Document, Element, Node, escape, local};
+use crate::zip_guard::unescape_xml_str;
+pub use order::Order;
+use room::{Room, Slot};
 
 /// The order the format prescribes for the parts of a worksheet.
 pub const ORDER: &[&str] = &[
@@ -66,6 +72,8 @@ pub const ORDER: &[&str] = &[
 const BLOCK_BYTES: usize = 256 << 10;
 /// Rows in a block that was built cell by cell.
 const BLOCK_ROWS: usize = 1024;
+/// Rows added to one block before it is divided.
+const LARGE_BLOCK_ROWS: usize = 16 * BLOCK_ROWS;
 /// Blocks read before the number of their cells is checked.
 const BLOCKS_AT_ONCE: usize = 64;
 
@@ -75,8 +83,7 @@ enum Source {
     Read(Range<usize>),
     /// A piece of the text of another block.
     From(Arc<String>, Range<usize>),
-    New(Box<Element>),
-    /// A changed cell as text, which takes less memory when there are many.
+    /// A new or changed cell. Text takes far less memory than a tree.
     Written(Box<str>),
 }
 
@@ -112,14 +119,43 @@ enum Text {
     /// A piece of the part as it was read.
     Plain(Arc<String>, Range<usize>),
     Packed(Arc<Packed>),
+    /// Compressed only to take less memory, and once more before it is saved.
+    Draft(Arc<Packed>),
+    /// A piece of the part in the file, for [`SheetXml::load_text`].
+    Stored(Range<usize>),
 }
 
 impl Text {
     fn with<T>(&self, run: impl FnOnce(&str) -> T) -> T {
         match self {
             Self::Plain(text, range) => run(&text[range.clone()]),
-            Self::Packed(packed) => run(&unpacked(packed)),
+            Self::Packed(packed) | Self::Draft(packed) => run(&unpacked(packed)),
+            // The rows of such a sheet are all read, and its text is loaded before it changes.
+            Self::Stored(_) => run(""),
         }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Plain(_, range) | Self::Stored(range) => range.len(),
+            Self::Packed(packed) | Self::Draft(packed) => packed.len(),
+        }
+    }
+
+    fn whole(&self) -> (Arc<String>, Range<usize>) {
+        match self {
+            Self::Plain(text, range) => (text.clone(), range.clone()),
+            _ => {
+                let text = Arc::new(self.with(str::to_owned));
+                let range = 0..text.len();
+                (text, range)
+            }
+        }
+    }
+
+    fn of(text: String) -> Self {
+        let range = 0..text.len();
+        Self::Plain(Arc::new(text), range)
     }
 }
 
@@ -135,20 +171,16 @@ struct Opened {
 }
 
 impl Opened {
-    fn text_of<'t>(&'t self, cell: &'t RawCell) -> Option<&'t str> {
+    fn text_of<'t>(&'t self, cell: &'t RawCell) -> &'t str {
         match &cell.source {
-            Source::Read(range) => Some(&self.text[range.clone()]),
-            Source::From(text, range) => Some(&text[range.clone()]),
-            Source::Written(text) => Some(text),
-            Source::New(_) => None,
+            Source::Read(range) => &self.text[range.clone()],
+            Source::From(text, range) => &text[range.clone()],
+            Source::Written(text) => text,
         }
     }
 
     fn element(&self, row: u32, col: u32, cell: &RawCell) -> Option<Element> {
-        let mut element = match &cell.source {
-            Source::New(element) => Element::clone(element),
-            _ => parse_cell(self.text_of(cell)?).ok()?,
-        };
+        let mut element = parse_cell(self.text_of(cell)).ok()?;
         if cell.at != (row, col) {
             element.set_attr("r", &cell_name(row, col));
         }
@@ -160,12 +192,49 @@ impl Opened {
     }
 
     fn has_formula(&self, cell: &RawCell) -> bool {
-        match &cell.source {
-            Source::New(element) => element.child("f").is_some(),
-            _ => self
-                .text_of(cell)
-                .is_some_and(|text| text.contains("<f") || text.contains(":f")),
+        let text = self.text_of(cell);
+        text.contains("<f") || text.contains(":f")
+    }
+
+    /// A cell with another formula, or none when `change` leaves it alone.
+    fn with_formula(
+        &self,
+        (row, col): (u32, u32),
+        cell: &RawCell,
+        change: impl Fn(&str) -> Option<String>,
+    ) -> Option<RawCell> {
+        let text = self.text_of(cell);
+        let at_home = cell.at == (row, col);
+        let changed = match formula_in(text).filter(|_| at_home) {
+            Some(range) => {
+                let new = change(&unescape_xml_str(&text[range.clone()]))?;
+                format!(
+                    "{}{}{}",
+                    &text[..range.start],
+                    escape(&new),
+                    &text[range.end..]
+                )
+            }
+            None => {
+                let mut e = self.element(row, col, cell)?;
+                let f = e.child_mut("f")?;
+                let new = change(&f.text())?;
+                f.set_text(&new);
+                e.to_xml()
+            }
+        };
+        Some(RawCell {
+            source: Source::Written(changed.into()),
+            at: (row, col),
+        })
+    }
+
+    fn write(&self) -> String {
+        let mut out = String::with_capacity(self.text.len().min(4 * BLOCK_BYTES));
+        for (&row, data) in &self.rows {
+            self.write_row(row, data, &mut out);
         }
+        out
     }
 
     fn write_row(&self, row: u32, data: &RawRow, out: &mut String) {
@@ -191,14 +260,13 @@ impl Opened {
         out.push_str(&tag);
         out.push('>');
         for (&col, cell) in &data.cells {
-            match self.text_of(cell) {
-                Some(text) if cell.at == (row, col) => out.push_str(text),
-                Some(text) if write_moved(text, cell.at, (row, col), out) => {}
-                _ => {
-                    if let Some(element) = self.element(row, col, cell) {
-                        element.write(out);
-                    }
-                }
+            let text = self.text_of(cell);
+            if cell.at == (row, col) {
+                out.push_str(text);
+            } else if !write_moved(text, cell.at, (row, col), out)
+                && let Some(element) = self.element(row, col, cell)
+            {
+                element.write(out);
             }
         }
         out.push_str(&data.rest);
@@ -218,6 +286,46 @@ fn write_moved(text: &str, from: (u32, u32), to: (u32, u32), out: &mut String) -
     true
 }
 
+/// Where the text of the formula is in the text of a cell. None when anything about the cell is not
+/// as it is usually written, so that it takes the tree to change it.
+fn formula_in(text: &str) -> Option<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut found = None;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'<' {
+            at += 1;
+            continue;
+        }
+        let end = at + memchr(b'>', &bytes[at..])?;
+        let tag = &bytes[at + 1..end];
+        // Attributes with one space before them and double quotes around their value.
+        let is_plain = !tag.starts_with(b"!")
+            && !tag.contains(&b'\'')
+            && !tag.ends_with(b" ")
+            && !tag.ends_with(b" /")
+            && !tag.iter().any(|b| matches!(b, b'\t' | b'\n' | b'\r'))
+            && memmem::find(tag, b"  ").is_none()
+            && memmem::find(tag, b" =").is_none()
+            && memmem::find(tag, b"= ").is_none()
+            && tag.iter().filter(|b| **b == b'"').count() % 2 == 0;
+        if !is_plain || bytes[end..].starts_with(b"></") {
+            return None;
+        }
+        let name = tag.split(|b| *b == b' ').next()?;
+        let is_formula = name == b"f" || name.ends_with(b":f") && !name.starts_with(b"/");
+        if is_formula && !tag.ends_with(b"/") {
+            let close = end + 1 + memchr(b'<', &bytes[end + 1..])?;
+            if found.is_some() || !bytes[close..].starts_with(b"</") {
+                return None;
+            }
+            found = Some(end + 1..close);
+        }
+        at = end + 1;
+    }
+    found
+}
+
 /// Some rows in a row.
 #[derive(Debug, Clone)]
 struct Block {
@@ -226,7 +334,7 @@ struct Block {
     text: Text,
     /// How far its rows moved since the text was written.
     moved: i64,
-    opened: OnceLock<Opened>,
+    opened: Slot,
     /// Whether `opened` says more than the text.
     edited: bool,
     read: OnceLock<Arc<ReadRows>>,
@@ -239,7 +347,7 @@ impl Block {
             first,
             text,
             moved: 0,
-            opened: OnceLock::new(),
+            opened: Slot::default(),
             edited: false,
             read: OnceLock::new(),
             failed: OnceLock::new(),
@@ -248,34 +356,37 @@ impl Block {
 
     fn from_rows(first: u32, opened: Opened) -> Self {
         let mut block = Self::new(first, Text::Plain(Arc::default(), 0..0));
-        block.opened = OnceLock::from(opened);
+        block.opened.set(opened);
         block.edited = true;
         block
     }
 
-    fn open(&self) -> &Opened {
-        self.opened.get_or_init(|| {
-            let (text, range) = match &self.text {
-                Text::Plain(text, range) => (text.clone(), range.clone()),
-                Text::Packed(packed) => {
-                    let text = Arc::new(unpacked(packed));
-                    let range = 0..text.len();
-                    (text, range)
-                }
-            };
-            let place = |row: u32| (i64::from(row) + self.moved) as u32;
-            match read_rows(&text, range, usize::MAX) {
-                Ok((rows, _)) => {
-                    let rows = rows.into_iter().map(|(r, row)| (place(r), row));
-                    let rows = rows.collect();
-                    Opened { text, rows }
-                }
-                Err(e) => {
-                    let _ = self.failed.set(e);
-                    Opened::default()
-                }
+    /// Takes the rows apart.
+    fn take_apart(&self) -> Opened {
+        let (text, range) = self.text.whole();
+        let place = |row: u32| (i64::from(row) + self.moved) as u32;
+        match read_rows(&text, range, usize::MAX) {
+            Ok((rows, _)) => {
+                let rows = rows.into_iter().map(|(r, row)| (place(r), row));
+                let rows = rows.collect();
+                Opened { text, rows }
             }
-        })
+            Err(e) => {
+                let _ = self.failed.set(e);
+                Opened::default()
+            }
+        }
+    }
+
+    /// The rows taken apart, which stay so for the next cells that are asked for.
+    fn open(&self) -> Arc<Opened> {
+        self.opened.get_or_set(|| self.take_apart())
+    }
+
+    /// The same for something that is done once with all of them.
+    fn look(&self) -> Arc<Opened> {
+        let opened = self.opened.get();
+        opened.unwrap_or_else(|| Arc::new(self.take_apart()))
     }
 
     fn open_mut(&mut self) -> &mut Opened {
@@ -285,18 +396,26 @@ impl Block {
         self.opened.get_mut().expect("just opened")
     }
 
+    /// Whether the text is not what goes into the file.
+    fn is_ahead(&self) -> bool {
+        self.edited || self.moved != 0
+    }
+
     fn write(&self) -> String {
-        let opened = self.open();
-        let mut out = String::with_capacity(opened.text.len().min(4 * BLOCK_BYTES));
-        for (&row, data) in &opened.rows {
-            opened.write_row(row, data, &mut out);
-        }
-        out
+        self.look().write()
+    }
+
+    /// Puts other rows in place of what is in the block.
+    fn replace(&mut self, text: Text) {
+        self.text = text;
+        (self.edited, self.moved) = (false, 0);
+        self.opened.clear();
+        self.read = OnceLock::new();
     }
 
     /// The text as it goes into the file.
     fn with_text<T>(&self, run: impl FnOnce(&str) -> T) -> T {
-        if self.edited || self.moved != 0 {
+        if self.is_ahead() {
             run(&self.write())
         } else {
             self.text.with(run)
@@ -323,7 +442,7 @@ impl Block {
     /// Reads the rows one element at a time, whatever is in them.
     fn read_tree(&self, context: Context) -> ReadRows {
         let mut rows = Collector::new(context);
-        let opened = self.open();
+        let opened = self.look();
         for (&row, data) in &opened.rows {
             rows.add_row(row, data.element.attrs());
             for &col in data.cells.keys() {
@@ -338,8 +457,21 @@ impl Block {
     fn last(&self) -> Option<u32> {
         match self.read.get() {
             Some(read) => read.block().map(|b| b.last()),
-            None => self.open().rows.keys().next_back().copied(),
+            None => self.look().rows.keys().next_back().copied(),
         }
+    }
+
+    fn formula_cells(&self) -> Vec<(u32, u32)> {
+        if let Some(read) = self.read.get() {
+            return read.formula_cells();
+        }
+        let opened = self.look();
+        let mut found = Vec::new();
+        for (&row, data) in &opened.rows {
+            let cells = data.cells.iter().filter(|c| opened.has_formula(c.1));
+            found.extend(cells.map(|(&col, _)| (row, col)));
+        }
+        found
     }
 }
 
@@ -348,6 +480,8 @@ impl Block {
 pub struct SheetXml {
     pub doc: Document,
     blocks: Vec<Block>,
+    /// Keeps the number of blocks low that are taken apart.
+    room: Room,
 }
 
 impl SheetXml {
@@ -362,6 +496,7 @@ impl SheetXml {
         let mut sheet = Self {
             doc,
             blocks: Vec::new(),
+            room: Room::default(),
         };
         let truncated;
         match split(&text, range.clone(), &Tags::new(sheet.prefix()), max_cells)? {
@@ -441,7 +576,7 @@ impl SheetXml {
         blocks
             .map(|block| match block.read.get() {
                 Some(read) => read.block().map_or(0, |b| b.facts().cells),
-                None => block.open().rows.values().map(|r| r.cells.len()).sum(),
+                None => block.look().rows.values().map(|r| r.cells.len()).sum(),
             })
             .sum()
     }
@@ -459,27 +594,47 @@ impl SheetXml {
         self.block_of(*range.start())..self.block_of(*range.end()) + 1
     }
 
-    pub fn row(&self, row: u32) -> Option<&RawRow> {
-        self.blocks.get(self.block_of(row))?.open().rows.get(&row)
+    /// The block a row belongs to, taken apart.
+    fn opened(&self, row: u32) -> Option<Arc<Opened>> {
+        let at = self.block_of(row);
+        self.make_room(at);
+        Some(self.blocks.get(at)?.open())
+    }
+
+    /// The attributes of a row.
+    pub fn row_element(&self, row: u32) -> Option<Element> {
+        Some(self.opened(row)?.rows.get(&row)?.element.clone())
     }
 
     pub fn row_numbers(&self) -> Vec<u32> {
-        let blocks = self.blocks.iter();
-        blocks
-            .flat_map(|block| block.open().rows.keys().copied())
-            .collect()
+        let numbers = crate::parallel::map(&self.blocks, |block| match block.read.get() {
+            Some(read) => {
+                let rows = read.block().into_iter().flat_map(|b| b.rows());
+                rows.map(|r| r.0).collect::<Vec<_>>()
+            }
+            None => block.look().rows.keys().copied().collect(),
+        });
+        numbers.concat()
     }
 
-    /// Rows that are about to change.
-    pub fn rows_mut(
+    /// Changes the rows in a range.
+    pub fn change_rows(
         &mut self,
         range: RangeInclusive<u32>,
-    ) -> impl Iterator<Item = (u32, &mut RawRow)> {
-        let blocks = self.blocks_in(&range);
-        self.blocks[blocks].iter_mut().flat_map(move |block| {
+        mut change: impl FnMut(u32, &mut RawRow),
+    ) {
+        let mut next = Some(*range.start());
+        while let Some(row) = next.filter(|row| range.contains(row)) {
+            // This can divide blocks.
+            self.make_room_mut(self.block_of(row));
+            let at = self.block_of(row);
+            let Some(block) = self.blocks.get_mut(at) else {
+                return;
+            };
             let rows = block.open_mut().rows.range_mut(range.clone());
-            rows.map(|(row, data)| (*row, data))
-        })
+            rows.for_each(|(row, data)| change(*row, data));
+            next = self.blocks.get(at + 1).map(|b| b.first);
+        }
     }
 
     /// The addresses of the cells in an area.
@@ -487,17 +642,14 @@ impl SheetXml {
         let mut found = Vec::new();
         for block in &self.blocks[self.blocks_in(&(area.top..=area.bottom))] {
             if let Some(read) = block.read.get() {
-                let rows = read.block().map_or(&[][..], |b| b.rows());
-                let rows = rows
-                    .iter()
-                    .filter(|r| (area.top..=area.bottom).contains(&r.0));
-                for (row, data) in rows {
+                let rows = read.block().into_iter().flat_map(|b| b.rows());
+                for (row, data) in rows.filter(|r| (area.top..=area.bottom).contains(&r.0)) {
                     let cells = data.cells_in(area.left, area.right);
-                    found.extend(cells.iter().map(|c| (*row, c.0)));
+                    found.extend(cells.iter().map(|c| (row, c.0)));
                 }
                 continue;
             }
-            for (&row, data) in block.open().rows.range(area.top..=area.bottom) {
+            for (&row, data) in block.look().rows.range(area.top..=area.bottom) {
                 let cells = data.cells.range(area.left..=area.right);
                 found.extend(cells.map(|c| (row, *c.0)));
             }
@@ -512,8 +664,8 @@ impl SheetXml {
             if let Some(read) = block.read.get() {
                 return read.block()?.facts().stored;
             }
-            let rows = block.open().rows.iter();
-            let areas = rows.filter_map(|(&row, data)| {
+            let opened = block.look();
+            let areas = opened.rows.iter().filter_map(|(&row, data)| {
                 let (first, last) = (data.cells.first_key_value()?, data.cells.last_key_value()?);
                 Some(Area::new((row, *first.0), (row, *last.0)))
             });
@@ -524,7 +676,7 @@ impl SheetXml {
 
     /// A cell as an element with its current address.
     pub fn cell(&self, row: u32, col: u32) -> Option<Element> {
-        self.blocks.get(self.block_of(row))?.open().cell(row, col)
+        self.opened(row)?.cell(row, col)
     }
 
     /// The addresses of all cells that have a formula.
@@ -538,28 +690,17 @@ impl SheetXml {
     }
 
     fn formulas_in(&self, wanted: impl Fn(&ReadRows) -> bool) -> Vec<(u32, u32)> {
-        let mut found = Vec::new();
-        for block in &self.blocks {
-            if let Some(read) = block.read.get() {
-                if wanted(read) {
-                    found.extend(read.formula_cells());
-                }
-                continue;
-            }
-            let opened = block.open();
-            for (&row, data) in &opened.rows {
-                let cells = data.cells.iter().filter(|c| opened.has_formula(c.1));
-                found.extend(cells.map(|(&col, _)| (row, col)));
-            }
-        }
-        found
+        let blocks = self.blocks.iter();
+        let blocks = blocks.filter(|block| block.read.get().is_none_or(|read| wanted(read)));
+        blocks.flat_map(Block::formula_cells).collect()
     }
 
     pub fn row_mut(&mut self, row: u32) -> &mut RawRow {
-        let prefix = self.doc.root.prefix();
         if self.blocks.is_empty() {
             self.blocks.push(Block::from_rows(row, Opened::default()));
         }
+        self.make_room_mut(self.block_of(row));
+        let prefix = self.doc.root.prefix();
         let at = self.block_of(row);
         let block = &mut self.blocks[at];
         block.first = block.first.min(row);
@@ -570,7 +711,7 @@ impl SheetXml {
     pub fn set_cell(&mut self, row: u32, col: u32, mut element: Element) {
         element.set_attr("r", &cell_name(row, col));
         let cell = RawCell {
-            source: Source::New(Box::new(element)),
+            source: Source::Written(element.to_xml().into()),
             at: (row, col),
         };
         self.row_mut(row).cells.insert(col, cell);
@@ -583,6 +724,7 @@ impl SheetXml {
     }
 
     pub fn remove_cell(&mut self, row: u32, col: u32) {
+        self.make_room_mut(self.block_of(row));
         let at = self.block_of(row);
         if let Some(block) = self.blocks.get_mut(at)
             && let Some(data) = block.open_mut().rows.get_mut(&row)
@@ -596,97 +738,36 @@ impl SheetXml {
         &mut self,
         change: impl Fn(&str) -> Option<String> + Sync,
     ) -> Vec<(u32, u32)> {
+        let change = |old: &str| {
+            let new = (!old.trim().is_empty()).then(|| change(old)).flatten();
+            new.filter(|new| new != old)
+        };
         let changed = crate::parallel::map_mut(&mut self.blocks, |block| {
-            let cells = match block.read.get() {
-                Some(read) => read.formula_cells(),
-                None => {
-                    let opened = block.open();
-                    let rows = opened.rows.iter();
-                    rows.flat_map(|(&row, data)| {
-                        let cells = data.cells.iter().filter(|c| opened.has_formula(c.1));
-                        cells.map(move |c| (row, *c.0))
-                    })
-                    .collect()
-                }
-            };
+            let cells = block.formula_cells();
+            if cells.is_empty() {
+                return cells;
+            }
+            let mut opened = block.look();
             let mut new = Vec::new();
             for (row, col) in cells {
-                let Some(mut e) = block.open().cell(row, col) else {
-                    continue;
-                };
-                if let Some(f) = e.child_mut("f")
-                    && let old = f.text()
-                    && !old.trim().is_empty()
-                    && let Some(text) = change(&old).filter(|t| *t != old)
-                {
-                    f.set_text(&text);
-                    new.push((row, col, e.to_xml()));
-                }
+                let cell = opened.rows.get(&row).and_then(|r| r.cells.get(&col));
+                let cell = cell.and_then(|c| opened.with_formula((row, col), c, change));
+                new.extend(cell.map(|cell| (row, col, cell)));
             }
             if new.is_empty() {
-                if !block.edited {
-                    block.opened = OnceLock::new();
-                }
                 return Vec::new();
             }
-            let rows = &mut block.open_mut().rows;
-            let new = new.into_iter().map(|(row, col, text)| {
-                let cell = RawCell {
-                    source: Source::Written(text.into()),
-                    at: (row, col),
-                };
+            let mut places = Vec::with_capacity(new.len());
+            let rows = &mut Arc::make_mut(&mut opened).rows;
+            for (row, col, cell) in new {
                 let data = rows.get_mut(&row).expect("the cell was read from it");
                 data.cells.insert(col, cell);
-                (row, col)
-            });
-            new.collect()
+                places.push((row, col));
+            }
+            block.replace(Text::draft(&opened.write()));
+            places
         });
         changed.into_iter().flatten().collect()
-    }
-
-    /// Moves the cells of an area to other rows, from old to new. Formulas are as far from the cells
-    /// they name as before: `shift` gets their text and the number of rows they moved.
-    pub fn reorder(
-        &mut self,
-        area: Area,
-        moved: &BTreeMap<u32, u32>,
-        shift: impl Fn(&str, i64) -> String + Sync,
-    ) {
-        let blocks = self.blocks_in(&(area.top..=area.bottom));
-        let taken = crate::parallel::map_mut(&mut self.blocks[blocks], |block| {
-            let mut taken = Vec::new();
-            let mut rows = std::mem::take(&mut block.open_mut().rows);
-            let opened = block.open_mut();
-            for (from, data) in rows.range_mut(area.top..=area.bottom) {
-                let Some(&to) = moved.get(from) else { continue };
-                let mut rest = data.cells.split_off(&area.left);
-                data.cells.append(&mut rest.split_off(&(area.right + 1)));
-                let by = i64::from(to) - i64::from(*from);
-                let cells = rest.into_iter().map(|(col, cell)| {
-                    let changed = opened.has_formula(&cell).then(|| {
-                        let mut e = opened.element(*from, col, &cell)?;
-                        let f = e.child_mut("f")?;
-                        let text = shift(&f.text(), by);
-                        f.set_text(&text);
-                        Some(Source::Written(e.to_xml().into()))
-                    });
-                    let source = changed.flatten().map(|source| (source, (*from, col)));
-                    let (source, at) = source.unwrap_or_else(|| match cell.source {
-                        Source::Read(range) => (Source::From(opened.text.clone(), range), cell.at),
-                        source => (source, cell.at),
-                    });
-                    (col, RawCell { source, at })
-                });
-                taken.push((to, cells.collect::<Vec<_>>()));
-            }
-            opened.rows = rows;
-            taken
-        });
-        for (to, cells) in taken.into_iter().flatten() {
-            if !cells.is_empty() {
-                self.row_mut(to).cells.extend(cells);
-            }
-        }
     }
 
     /// What comes before and after the rows.
@@ -720,17 +801,14 @@ impl SheetXml {
 
     /// Splits blocks that many rows were added to.
     fn split_large(&mut self) {
-        let is_large = |b: &Block| b.edited && b.open().rows.len() > 16 * BLOCK_ROWS;
+        let is_large = |b: &Block| b.edited && b.look().rows.len() > LARGE_BLOCK_ROWS;
         if !self.blocks.iter().any(is_large) {
             return;
         }
         for mut block in std::mem::take(&mut self.blocks) {
-            match block.opened.take() {
-                Some(opened) if block.edited => self.add_rows(opened.rows, &opened.text),
-                opened => {
-                    block.opened = opened.map_or_else(OnceLock::new, OnceLock::from);
-                    self.blocks.push(block);
-                }
+            match block.opened.take().filter(|_| block.edited) {
+                Some(opened) => self.add_rows(opened.rows, &opened.text),
+                None => self.blocks.push(block),
             }
         }
     }
@@ -749,23 +827,16 @@ impl SheetXml {
         self.split_large();
         let tags = Tags::new(self.prefix());
         let packed = crate::parallel::map_mut(&mut self.blocks, |block| {
-            let is_new = block.edited || block.moved != 0;
-            if is_new {
-                let text = Arc::new(block.write());
+            if block.is_ahead() || matches!(block.text, Text::Draft(_)) {
+                let text = block.with_text(str::to_owned);
                 block.check()?;
-                let range = 0..text.len();
-                block.text = Text::Plain(text, range);
-                (block.edited, block.moved) = (false, 0);
-                block.opened = OnceLock::new();
+                let read = std::mem::take(&mut block.read);
+                block.replace(Text::of(text));
+                block.read = read;
                 block.read(&tags, context)?;
             }
-            block.opened = OnceLock::new();
-            if let Text::Packed(packed) = &block.text {
-                return Ok(packed.clone());
-            }
-            let packed = Arc::new(block.text.with(|t| Packed::new(t.as_bytes())));
-            block.text = Text::Packed(packed.clone());
-            Ok(packed)
+            block.opened.clear();
+            block.pack()
         });
         packed.into_iter().collect()
     }
@@ -791,14 +862,14 @@ impl SheetXml {
                         if let Some(read) = block.read.take() {
                             block.read = OnceLock::from(Arc::new(read.moved(by)));
                         }
-                        match block.opened.take() {
-                            Some(mut opened) if block.edited => {
+                        match block.opened.take().filter(|_| block.edited) {
+                            Some(mut opened) => {
                                 let rows = opened.rows.into_iter();
                                 let rows = rows.map(|(r, d)| ((i64::from(r) + by) as u32, d));
                                 opened.rows = rows.collect();
-                                block.opened = OnceLock::from(opened);
+                                block.opened.set(opened);
                             }
-                            _ => block.moved += by,
+                            None => block.moved += by,
                         }
                     }
                     None => *block = Block::from_rows(block.first, Opened::default()),
@@ -815,7 +886,7 @@ impl SheetXml {
             }
         }
         self.blocks
-            .retain(|b| !b.edited || !b.open().rows.is_empty());
+            .retain(|b| !b.edited || !b.look().rows.is_empty());
     }
 
     /// Moves whole columns. Columns for which `place` returns none are dropped.
@@ -828,6 +899,9 @@ impl SheetXml {
                     .filter_map(|(col, cell)| Some((place(col)?, cell)))
                     .collect();
                 data.element.remove_attr("spans");
+            }
+            if block.failed.get().is_none() {
+                block.replace(Text::draft(&block.write()));
             }
         });
     }
@@ -1038,7 +1112,7 @@ fn read_rows(
         if !is_placed {
             let mut element = parse_cell(&text[start..end])?;
             element.set_attr("r", &cell_name(*row, col));
-            cell.source = Source::New(Box::new(element));
+            cell.source = Source::Written(element.to_xml().into());
         }
         data.cells.insert(col, cell);
     }
@@ -1175,6 +1249,116 @@ mod tests {
         assert!(sheet.to_xml().contains(r#"<c r="E1"/>"#));
         let (_, truncated) = SheetXml::parse(xml.into(), 2).unwrap();
         assert!(truncated);
+    }
+
+    /// A sheet of several blocks with a number, a text, and a formula in each row.
+    fn long_sheet(rows: u32) -> SheetXml {
+        let row = |r: u32| {
+            let height = if r.is_multiple_of(7) {
+                r#" ht="30""#
+            } else {
+                ""
+            };
+            format!(
+                r#"<row r="{r}"{height}><c r="A{r}"><v>{}</v></c><c r="B{r}" t="str"><v>t{r}</v></c><c r="D{r}"><f>A{r}*2</f><v>0</v></c></row>"#,
+                r * 3
+            )
+        };
+        let rows: String = (1..=rows).map(row).collect();
+        SheetXml::parse(sheet_with(&rows), usize::MAX).unwrap().0
+    }
+
+    fn texts(sheet: &SheetXml) -> BTreeMap<(u32, u32), String> {
+        let all = Area::new((0, 0), (MAX_ROWS - 1, MAX_COLS - 1));
+        let cells = sheet.cells_in(all).into_iter();
+        cells
+            .map(|(r, c)| ((r, c), sheet.cell(r, c).unwrap().to_xml()))
+            .collect()
+    }
+
+    #[test]
+    fn changes_all_over_a_long_sheet_are_kept_when_its_blocks_go_back_to_text() {
+        let mut sheet = long_sheet(12_000);
+        assert!(sheet.blocks.len() > 4);
+        let mut known = texts(&sheet);
+        let mut seed = 3u32;
+        for i in 0..4000 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let (row, col) = ((seed >> 8) % 13_000, i % 6);
+            if i % 5 == 0 {
+                sheet.remove_cell(row, col);
+                known.remove(&(row, col));
+                continue;
+            }
+            let mut cell = sheet.cell_or_new(row, col);
+            let old = known.get(&(row, col));
+            assert_eq!(old.cloned(), sheet.cell(row, col).map(|c| c.to_xml()));
+            cell.set_attr("s", &i.to_string());
+            cell.set_attr("r", &cell_name(row, col));
+            known.insert((row, col), cell.to_xml());
+            sheet.set_cell(row, col, cell);
+        }
+        assert!(texts(&sheet) == known);
+        let (again, _) = SheetXml::parse(sheet.to_xml(), usize::MAX).unwrap();
+        assert!(texts(&again) == known);
+        assert_eq!(sheet.row_element(6).unwrap().attr("ht").unwrap(), "30");
+    }
+
+    #[test]
+    fn sorting_moves_the_cells_of_an_area_and_leaves_the_rest() {
+        for (left, right) in [(0, 5), (0, 1), (3, 3)] {
+            let mut sheet = long_sheet(9_000);
+            let old = texts(&sheet);
+            // Every row goes far away, but for the first and the last ones.
+            let (top, bottom) = (10, 8_900);
+            let count = bottom - top + 1;
+            let rows: Vec<u32> = (0..count).map(|i| top + i * 1_009 % count).collect();
+            let order = Order::new(top, &rows);
+            let area = Area::new((top, left), (bottom, right));
+            let shift = |f: &str, by: i64| format!("{f}+{by}");
+            sheet.reorder(area, &order, shift).unwrap();
+            let new = texts(&sheet);
+            assert_eq!(new.len(), old.len());
+            for ((row, col), text) in &old {
+                let to = match (left..=right).contains(col) {
+                    true => order.place(*row),
+                    false => *row,
+                };
+                let at = |row| format!("r=\"{}\"", cell_name(row, *col));
+                let mut moved = text.replace(&at(*row), &at(to));
+                if to != *row {
+                    let by = i64::from(to) - i64::from(*row);
+                    moved = moved.replace("*2<", &format!("*2+{by}<"));
+                }
+                assert_eq!(new[&(to, *col)], moved);
+            }
+            assert_eq!(sheet.row_element(13).unwrap().attr("ht").unwrap(), "30");
+        }
+    }
+
+    #[test]
+    fn formulas_change_in_the_text_as_they_do_in_the_tree() {
+        for (cell, new) in [
+            (r#"<c r="A1"><f>B1&amp;"&lt;"</f><v>1</v></c>"#, true),
+            (r#"<c r="A1" s="2"><f t="array" ref="A1">B1</f></c>"#, true),
+            (r#"<c r='A1'><f>B1</f></c>"#, true),
+            (r#"<c r="A1"><f>B1</f ><v>2</v></c>"#, true),
+            (r#"<c r="A1"><f><![CDATA[B1<2]]></f></c>"#, true),
+            (r#"<c r="A1"><!-- <f>B1</f> --><f>B1</f></c>"#, true),
+            (r#"<c r="A1"><f t="shared" si="1"/><v>2</v></c>"#, false),
+            (r#"<c r="A1"><f></f><v>2</v></c>"#, false),
+        ] {
+            let row = format!(r#"<row r="1">{cell}</row>"#);
+            let (mut sheet, _) = SheetXml::parse(sheet_with(&row), 9).unwrap();
+            let mut tree = sheet.cell(0, 0).unwrap();
+            let change = |f: &str| f.contains("B1").then(|| f.replace("B1", "C9&\">\""));
+            let changed = sheet.change_formulas(change);
+            assert_eq!(changed.len(), usize::from(new), "{cell}");
+            if let Some(f) = tree.child_mut("f").filter(|_| new) {
+                f.set_text(&change(&f.text()).unwrap());
+            }
+            assert_eq!(sheet.cell(0, 0).unwrap(), tree, "{cell}");
+        }
     }
 
     const ROWS: &str = r#"<row r="1" ht="20" customHeight="1"><c r="A1" s="1"><v>1</v></c><c r="B1" t="s"><v>0</v></c><c r="C1" t="b"><v>1</v></c><c r="D1" t="e"><v>#N/A</v></c></row>

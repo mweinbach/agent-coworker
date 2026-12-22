@@ -5,9 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::zip_guard::MAX_OOXML_TEXT_CHARS;
-
-use super::super::convert::TOO_LONG;
+use super::super::convert::{MAX_BODY, TOO_LONG};
 use super::super::wml::{
     Change, Chars, Comment, Finished, ListUse, Look, Media, Note, Para, Stamp, Story, para_beyond,
     text_beyond,
@@ -19,10 +17,10 @@ use super::values::{Node, attr, child, date, elements, text_of};
 
 /// Elements inside each other. Real files stay far below this.
 const MAX_DEPTH: usize = 60;
-const MAX_USES: usize = 5000;
-const MAX_NAMES: usize = 20_000;
+const MAX_USES: usize = 50_000;
+const MAX_NAMES: usize = 200_000;
 /// XML of all parts together.
-const MAX_XML: usize = 8 * MAX_OOXML_TEXT_CHARS;
+const MAX_XML: usize = 2 * MAX_BODY;
 
 /// The formatting of text at some place.
 pub(super) struct Here {
@@ -232,7 +230,7 @@ impl<'a, 'r> Reader<'a, 'r> {
 
     pub(super) fn check_size(&mut self) {
         let size = self.story.size();
-        self.is_full |= size > MAX_OOXML_TEXT_CHARS || self.written + size > MAX_XML;
+        self.is_full |= size > MAX_BODY || self.written + size > MAX_XML;
     }
 
     // --- Paragraphs and lists --------------------------------------------------------------

@@ -1,8 +1,12 @@
 //! Where the caret and the selection are on the pages, and how keys and clicks move them.
 
+use std::ops::Range;
+use std::sync::Arc;
+
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::{Match, Session, Spot};
+use crate::docs::content::Para;
 use crate::docs::layout::{BoxKind, PlacedPage, TextLine};
 use crate::render::Rect;
 
@@ -37,6 +41,37 @@ pub struct PageRect {
 const DESCENT: f32 = 0.27;
 /// Width drawn for a selected line end or empty paragraph.
 const LINE_END: f32 = 4.0;
+
+/// A line on a page.
+#[derive(Debug, Clone)]
+struct Here {
+    page: Arc<PlacedPage>,
+    line: usize,
+}
+
+impl Here {
+    fn line(&self) -> &TextLine {
+        &self.page.lines[self.line]
+    }
+}
+
+/// The area of the text between two offsets that is on this line. `through` also marks the end of
+/// the paragraph.
+fn covered(line: &TextLine, start: usize, end: usize, through: bool) -> Option<Rect> {
+    let (from, to) = (start.max(line.start), end.min(line.end));
+    let tail = through && line.last;
+    if from > to || from == to && !tail {
+        return None;
+    }
+    // Text in two directions has carets out of order, so take the whole span.
+    let carets = line.carets.iter().filter(|c| from <= c.0 && c.0 <= to);
+    let xs = carets.map(|c| c.1);
+    let left = xs.clone().fold(f32::INFINITY, f32::min);
+    let right = xs.fold(f32::NEG_INFINITY, f32::max);
+    let width = right - left + if tail { LINE_END } else { 0.0 };
+    left.is_finite()
+        .then(|| Rect::new(left, line.rect.y, width, line.rect.h))
+}
 
 fn caret_x(line: &TextLine, offset: usize) -> f32 {
     line.carets
@@ -158,119 +193,197 @@ impl Session {
         found
     }
 
-    /// The line a spot is on. A header is on many pages, so the page last clicked decides.
-    fn line_of(&self, spot: &Spot, upstream: bool) -> Option<(usize, usize)> {
-        let lines = self.lines.get(&spot.block)?;
-        let line = |at: &(usize, usize)| &self.placed.pages[at.0].lines[at.1];
-        let holds = |at: &&(usize, usize)| {
-            let l = line(at);
-            l.start <= spot.offset && spot.offset <= l.end
+    /// The lines of a paragraph. A header is on many pages, so the page last clicked decides.
+    fn lines_of(&self, block: &str) -> Vec<Here> {
+        let on = |page: usize| -> Vec<Here> {
+            let Some(page) = self.pages.page(page) else {
+                return Vec::new();
+            };
+            let lines = page.lines.iter().enumerate();
+            let own = lines.filter(|(_, l)| l.block == block);
+            own.map(|(line, _)| Here {
+                page: page.clone(),
+                line,
+            })
+            .collect()
         };
-        let main = self.part == self.docx().main;
-        let mut found = lines
-            .iter()
-            .filter(holds)
-            .filter(|at| main || at.0 == self.page)
-            .copied();
-        let first = found.next();
-        let second = found.next();
-        match (first, second) {
-            // The end of one line is also the start of the next.
-            (Some(a), Some(b)) if !upstream && line(&a).end == spot.offset => Some(b),
-            (Some(a), _) => Some(a),
-            _ => lines
-                .iter()
-                .rfind(|at| line(at).start <= spot.offset)
-                .copied(),
+        if self.part == self.docx().main
+            && let Some(index) = self.index.get(block)
+        {
+            let span = self.pages.span(self.blocks[*index]);
+            let pages = span.map_or(0..0, |(first, last)| first..last + 1);
+            // A long table has many paragraphs, each on few of its pages.
+            let is_long = pages.len() > 2;
+            return pages
+                .filter(|p| !is_long || self.pages.shows(*p, block))
+                .flat_map(on)
+                .collect();
         }
+        let here = on(self.page);
+        if !here.is_empty() {
+            return here;
+        }
+        // The page that was clicked can be gone, or have another header now.
+        (0..self.pages.len())
+            .map(on)
+            .find(|lines| !lines.is_empty())
+            .unwrap_or_default()
     }
 
-    /// Where to draw the caret.
+    /// The line a spot is on.
+    fn line_of(&self, spot: &Spot, upstream: bool) -> Option<Here> {
+        let mut lines = self.lines_of(&spot.block);
+        let holds = |h: &Here| {
+            let l = h.line();
+            l.start <= spot.offset && spot.offset <= l.end
+        };
+        let mut found = (0..lines.len()).filter(|i| holds(&lines[*i]));
+        let first = found.next();
+        let second = found.next();
+        let at = match (first, second) {
+            // The end of one line is also the start of the next.
+            (Some(a), Some(b)) if !upstream && lines[a].line().end == spot.offset => b,
+            (Some(a), _) => a,
+            _ => lines.iter().rposition(|h| h.line().start <= spot.offset)?,
+        };
+        Some(lines.swap_remove(at))
+    }
+
+    /// Where to draw the caret. `None` while its page is not laid out.
     pub fn caret(&self) -> Option<PageRect> {
         self.caret_of(&self.focus, self.upstream)
     }
 
     fn caret_of(&self, spot: &Spot, upstream: bool) -> Option<PageRect> {
-        let (page, line) = self.line_of(spot, upstream)?;
-        let line = &self.placed.pages[page].lines[line];
+        let here = self.line_of(spot, upstream)?;
+        let line = here.line();
         let above = line.baseline - line.rect.y;
         let height = (above * (1.0 + DESCENT)).min(line.rect.h).max(4.0);
         Some(PageRect {
-            page,
+            page: here.page.index,
             rect: Rect::new(caret_x(line, spot.offset), line.rect.y, 1.0, height),
         })
     }
 
-    pub fn selection(&self) -> Vec<PageRect> {
+    /// The lines of a page that the caret can go to now, with the numbers of their paragraphs.
+    fn own_lines(&self, page: usize) -> Vec<(usize, TextLine)> {
+        if self.part != self.docx().main && page != self.page {
+            return Vec::new();
+        }
+        let page = self.pages.page(page);
+        let lines = page.iter().flat_map(|p| &p.lines);
+        lines
+            .filter_map(|l| Some((*self.index.get(&l.block)?, l.clone())))
+            .collect()
+    }
+
+    /// The selected areas of a page.
+    pub fn selection_on(&self, page: usize) -> Vec<Rect> {
+        let (from, to) = self.range();
+        let (Some(first), Some(last)) = (self.index.get(&from.block), self.index.get(&to.block))
+        else {
+            return Vec::new();
+        };
         if !self.has_selection() {
             return Vec::new();
         }
-        let selected = self.selected();
-        let last = selected.len().saturating_sub(1);
+        let area = |(para, line): (usize, TextLine)| {
+            if !(first..=last).contains(&&para) {
+                return None;
+            }
+            let start = if para == *first { from.offset } else { 0 };
+            let end = if para == *last { to.offset } else { usize::MAX };
+            covered(&line, start, end, para < *last)
+        };
+        self.own_lines(page).into_iter().filter_map(area).collect()
+    }
+
+    /// Where the selection begins, or the caret when nothing is selected.
+    pub fn selection_start(&self) -> Option<PageRect> {
+        let (from, to) = self.range();
+        if self.has_selection() {
+            let end = if from.block == to.block {
+                to.offset
+            } else {
+                usize::MAX
+            };
+            let found = self.cover(&from.block, from.offset..end, from.block != to.block);
+            if let Some(first) = found.first() {
+                return Some(*first);
+            }
+        }
+        self.caret()
+    }
+
+    /// The areas of matches on a page, with their numbers in `found`, which is in reading order.
+    pub fn matches_on(&self, page: usize, found: &[Match]) -> Vec<(usize, Rect)> {
+        let of = |m: &Match| self.index.get(&m.block).copied().unwrap_or(0);
         let mut out = Vec::new();
-        for (i, (block, start, end)) in selected.iter().enumerate() {
-            self.cover(block, *start, *end, i < last, &mut out);
+        for (para, line) in self.own_lines(page) {
+            let first = found.partition_point(|m| of(m) < para);
+            let own = found[first..].iter().take_while(|m| of(m) == para);
+            for (index, m) in own.enumerate() {
+                let area = covered(&line, m.start, m.end, false);
+                out.extend(area.map(|area| (first + index, area)));
+            }
         }
         out
     }
 
     pub fn match_rects(&self, found: &Match) -> Vec<PageRect> {
-        let mut out = Vec::new();
-        self.cover(&found.block, found.start, found.end, false, &mut out);
-        out
+        self.cover(&found.block, found.start..found.end, false)
     }
 
-    /// The text that comments are about: comment id and area.
-    pub fn comment_rects(&self) -> Vec<(String, PageRect)> {
+    /// The text on a page that comments are about: comment id and area.
+    pub fn comments_on(&self, page: usize) -> Vec<(String, Rect)> {
+        let lines = self.own_lines(page);
         let mut out = Vec::new();
-        for para in &self.paras {
+        for same in lines.chunk_by(|a, b| a.0 == b.0) {
+            let para = &self.paras[same[0].0];
             for (id, start, end) in &para.comments {
-                let mut rects = Vec::new();
-                self.cover(&para.id, *start, *end, false, &mut rects);
-                if rects.is_empty() {
-                    let spot = Spot {
-                        block: para.id.clone(),
-                        offset: *start,
-                    };
-                    rects.extend(self.caret_of(&spot, false));
+                let areas = same
+                    .iter()
+                    .filter_map(|l| covered(&l.1, *start, *end, false));
+                let before = out.len();
+                out.extend(areas.map(|area| (id.clone(), area)));
+                // A comment on no text is where its mark is.
+                if out.len() == before {
+                    let mark = self.comment_mark(para, *start).filter(|p| p.page == page);
+                    out.extend(mark.map(|mark| (id.clone(), mark.rect)));
                 }
-                out.extend(rects.into_iter().map(|r| (id.clone(), r)));
             }
         }
         out
+    }
+
+    fn comment_mark(&self, para: &Para, offset: usize) -> Option<PageRect> {
+        let spot = Spot {
+            block: para.id.clone(),
+            offset,
+        };
+        self.caret_of(&spot, false)
+    }
+
+    /// Where the text of a comment begins.
+    pub fn comment_spot(&self, id: &str) -> Option<PageRect> {
+        self.paras.iter().find_map(|para| {
+            let (_, start, end) = para.comments.iter().find(|c| c.0 == id)?;
+            let areas = self.cover(&para.id, *start..*end, false);
+            areas
+                .first()
+                .copied()
+                .or_else(|| self.comment_mark(para, *start))
+        })
     }
 
     /// Areas of part of a paragraph. `through` also marks the end of the paragraph.
-    fn cover(&self, block: &str, start: usize, end: usize, through: bool, out: &mut Vec<PageRect>) {
-        let main = self.part == self.docx().main;
-        for &(page, line) in self.lines.get(block).into_iter().flatten() {
-            if !main && page != self.page {
-                continue;
-            }
-            let line = &self.placed.pages[page].lines[line];
-            let (from, to) = (start.max(line.start), end.min(line.end));
-            let tail = through && line.last;
-            if from > to || from == to && !tail {
-                continue;
-            }
-            // Text in two directions has carets out of order, so take the whole span.
-            let xs = || {
-                line.carets
-                    .iter()
-                    .filter(|c| from <= c.0 && c.0 <= to)
-                    .map(|c| c.1)
-            };
-            let left = xs().fold(f32::INFINITY, f32::min);
-            let right = xs().fold(f32::NEG_INFINITY, f32::max);
-            if !left.is_finite() {
-                continue;
-            }
-            let width = right - left + if tail { LINE_END } else { 0.0 };
-            out.push(PageRect {
-                page,
-                rect: Rect::new(left, line.rect.y, width, line.rect.h),
-            });
-        }
+    fn cover(&self, block: &str, text: Range<usize>, through: bool) -> Vec<PageRect> {
+        let area = |here: Here| {
+            let rect = covered(here.line(), text.start, text.end, through)?;
+            let page = here.page.index;
+            Some(PageRect { page, rect })
+        };
+        self.lines_of(block).into_iter().filter_map(area).collect()
     }
 
     fn part_of(&self, block: &str) -> Option<String> {
@@ -279,8 +392,8 @@ impl Session {
 
     /// The place in the text nearest to a point on a page. `any_part` includes headers and notes.
     fn nearest(&self, page: usize, x: f32, y: f32, part: &str) -> Option<(Spot, bool)> {
-        let placed = self.placed.pages.get(page)?;
-        let cell = cell_at(placed, x, y).map(|c| c.1);
+        let placed = self.pages.page(page)?;
+        let cell = cell_at(&placed, x, y).map(|c| c.1);
         let main = self.docx().main == part;
         let in_part = |l: &&TextLine| {
             if main {
@@ -333,7 +446,7 @@ impl Session {
     pub fn press(&mut self, page: usize, x: f32, y: f32, clicks: u32, extend: bool) {
         let main = self.docx().main.clone();
         if clicks == 2 && !extend {
-            let near = self.placed.pages.get(page).and_then(|p| {
+            let near = self.pages.page(page).and_then(|p| {
                 p.lines
                     .iter()
                     .find(|l| off(y, l.rect.y, l.rect.h) == 0.0)
@@ -378,9 +491,7 @@ impl Session {
 
     /// Whether the point is in the selection.
     pub fn selects(&self, page: usize, x: f32, y: f32) -> bool {
-        self.selection()
-            .iter()
-            .any(|r| r.page == page && inside(&r.rect, x, y))
+        self.selection_on(page).iter().any(|r| inside(r, x, y))
     }
 
     pub fn select_all(&mut self) {
@@ -403,7 +514,7 @@ impl Session {
         let mut goal = None;
         let mut upstream = false;
         let line = self.line_of(&self.focus, self.upstream);
-        let line = line.map(|(p, l)| self.placed.pages[p].lines[l].clone());
+        let line = line.map(|here| here.line().clone());
         let collapse = self.has_selection() && !extend;
         let (from, to) = self.range();
         let next = match motion {
@@ -497,8 +608,9 @@ impl Session {
 
     /// The place above or below the caret.
     fn vertical(&self, down: bool, x: f32) -> Option<(usize, Spot, bool)> {
-        let (page, at) = self.line_of(&self.focus, self.upstream)?;
-        let placed = &self.placed.pages[page];
+        let here = self.line_of(&self.focus, self.upstream)?;
+        let (placed, at) = (&here.page, here.line);
+        let page = placed.index;
         let line = &placed.lines[at];
         let (mx, my) = middle(line);
         let ours = |l: &&TextLine| self.index.contains_key(&l.block);
@@ -567,20 +679,21 @@ impl Session {
                 .any(|b| b.block == table && inside(&b.rect, mx, my))
         };
         let mut at = (page, at);
+        let mut next_page = placed.clone();
         loop {
             at = if down {
-                if at.1 + 1 < self.placed.pages[at.0].lines.len() {
+                if at.1 + 1 < next_page.lines.len() {
                     (at.0, at.1 + 1)
                 } else {
+                    next_page = self.pages.page(at.0 + 1)?;
                     (at.0 + 1, 0)
                 }
             } else if at.1 > 0 {
                 (at.0, at.1 - 1)
             } else {
-                let page = at.0.checked_sub(1)?;
-                (page, self.placed.pages[page].lines.len())
+                next_page = self.pages.page(at.0.checked_sub(1)?)?;
+                (at.0 - 1, next_page.lines.len())
             };
-            let next_page = self.placed.pages.get(at.0)?;
             let Some(next) = next_page.lines.get(at.1) else {
                 continue;
             };
@@ -596,7 +709,7 @@ impl Session {
                 continue;
             }
             let (nx, ny) = middle(next);
-            let Some((table, cell)) = cell_at(next_page, nx, ny) else {
+            let Some((table, cell)) = cell_at(&next_page, nx, ny) else {
                 return pick(next, at.0);
             };
             // Into a table: the cell under the caret rather than the first or last one.
@@ -606,7 +719,7 @@ impl Session {
                 .filter(|b| b.block == table && matches!(b.kind, BoxKind::Cell(..)))
                 .filter(|b| off(b.rect.y + b.rect.h / 2.0, cell.y, cell.h) == 0.0)
                 .min_by(|a, b| off(x, a.rect.x, a.rect.w).total_cmp(&off(x, b.rect.x, b.rect.w)))
-                .and_then(|b| first_in(next_page, &b.rect));
+                .and_then(|b| first_in(&next_page, &b.rect));
             return pick(beside.as_ref().unwrap_or(next), at.0);
         }
     }

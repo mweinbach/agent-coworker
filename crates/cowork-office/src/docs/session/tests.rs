@@ -31,6 +31,33 @@ fn at(session: &Session) -> (usize, usize) {
     (session.index[&session.focus.block], session.focus.offset)
 }
 
+/// After an edit only what changed is read and laid out. That must give what the whole gives.
+fn assert_up_to_date(session: &Session) {
+    let kept = &session.reading.content;
+    let fresh = session.docx().content();
+    assert_eq!(format!("{:?}", kept.blocks), format!("{:?}", fresh.blocks));
+    for (kept, fresh) in [
+        (&kept.footnotes, &fresh.footnotes),
+        (&kept.endnotes, &fresh.endnotes),
+    ] {
+        assert_eq!(kept.len(), fresh.len());
+        for (id, blocks) in fresh.iter() {
+            assert_eq!(format!("{:?}", kept[id]), format!("{blocks:?}"));
+        }
+    }
+    let options = Options {
+        show_changes: session.show_changes,
+        places: true,
+        ..Options::default()
+    };
+    let pages = Pages::all(session.docx(), options);
+    assert_eq!(session.pages().len(), pages.len());
+    for i in 0..pages.len() {
+        let page = |pages: &Pages| format!("{:?}", pages.page(i));
+        assert_eq!(page(session.pages()), page(&pages), "page {i}");
+    }
+}
+
 #[test]
 fn typing_is_undone_a_word_at_a_time() {
     let mut s = open("One");
@@ -198,7 +225,7 @@ fn a_click_finds_the_character_under_it() {
     s.press(0, 80.0, 0.0, 3, false);
     assert_eq!(s.selected_text(), "Some words here");
     s.press(caret.page, caret.rect.x, caret.rect.y, 1, true);
-    assert_eq!(s.selection().len(), 5);
+    assert_eq!(s.selection_on(0).len(), 5);
 }
 
 #[test]
@@ -269,12 +296,118 @@ fn comments_mark_the_text_they_are_about() {
     s.comment("Really?").unwrap();
     let comment = s.comments().remove(0);
     assert_eq!((&*comment.quote, &*comment.author), ("one", "Ada Editor"));
-    assert_eq!(s.comment_rects().len(), 1);
+    assert_eq!(s.comments_on(0).len(), 1);
     s.reply(&comment.id, "Yes").unwrap();
     s.resolve(&comment.id, true).unwrap();
     assert!(s.comments()[0].resolved);
     s.delete_comment(&comment.id).unwrap();
     assert!(s.comments().is_empty());
+}
+
+/// Comments and fields that begin in one paragraph and end in another, and numbers, all depend on
+/// paragraphs that an edit did not touch.
+#[test]
+fn an_edit_reaches_the_paragraphs_that_depend_on_it() {
+    let mark = |what: &str| format!(r#"<w:comment{what} w:id="7"/>"#);
+    let code = r#"<w:r><w:instrText xml:space="preserve"> HYPERLINK "https://example.com" </w:instrText></w:r>"#;
+    let inner = [
+        para(&(mark("RangeStart") + &words("one"))),
+        para(&(field_mark("begin") + code + &field_mark("separate") + &words("two"))),
+        para(&words("three")),
+        para(&(words("four") + &field_mark("end") + &mark("RangeEnd"))),
+        para(&words("five")),
+    ]
+    .concat();
+    let mut s = Session::open(&with_body(&document("x"), &inner), "Ada").unwrap();
+    let comments = |s: &Session| s.paras.iter().filter(|p| !p.comments.is_empty()).count();
+    assert_eq!(comments(&s), 4);
+    // The paragraph with the start of the field goes, then the one with the start of the comment.
+    for left in [3, 0] {
+        let from = place(&s, usize::from(left == 3), 0);
+        s.anchor = from.clone();
+        s.focus = Spot {
+            offset: s.text(&from.block).len(),
+            ..from
+        };
+        s.moved();
+        s.delete(Side::Back, false).unwrap();
+        s.delete(Side::Forward, false).unwrap();
+        assert_up_to_date(&s);
+        assert!(comments(&s) >= left);
+    }
+    s.select_all();
+    s.toggle_list(ListKind::Number).unwrap();
+    assert_up_to_date(&s);
+    let last = |s: &Session| s.paras.last().unwrap().label.clone().unwrap().text;
+    let before = last(&s);
+    s.go(Motion::Document(Side::Back), false);
+    s.go(Motion::Line(Side::Forward), false);
+    s.enter().unwrap();
+    s.insert("new").unwrap();
+    assert_up_to_date(&s);
+    assert_ne!(last(&s), before);
+    while s.undo().unwrap() {
+        assert_up_to_date(&s);
+    }
+    assert_eq!(comments(&s), 4);
+}
+
+fn long(paras: usize) -> String {
+    (0..paras)
+        .map(|i| format!("Paragraph {i} has a few words about the plan for this quarter.\n\n"))
+        .collect()
+}
+
+/// The first pages of a long document do not wait for the others.
+#[test]
+fn pages_of_a_long_document_arrive_later() {
+    let docx = Docx::open(&document(&long(2500))).unwrap();
+    let cache = Arc::default();
+    let content = docx.content();
+    let lay = |least, cancel| {
+        let limits = Limits {
+            until: Some(Instant::now()),
+            least,
+            cancel,
+        };
+        Pages::lay_out(&docx, &content, Options::default(), &cache, limits)
+    };
+    let some = lay(5, None);
+    let all = Pages::all(&docx, Options::default());
+    assert!(!some.is_complete() && all.is_complete());
+    assert!((5..20).contains(&some.len()), "{}", some.len());
+    for i in 0..some.done() {
+        let page = |pages: &Pages| format!("{:?}", pages.page(i));
+        assert_eq!(page(&some), page(&all), "page {i}");
+    }
+    assert!(lay(usize::MAX, None).is_complete());
+    let stopped = std::sync::atomic::AtomicBool::new(true);
+    assert!(!lay(usize::MAX, Some(&stopped)).is_complete());
+}
+
+#[test]
+fn an_edit_keeps_later_pages_until_new_ones_are_there() {
+    let mut s = open(&long(2500));
+    s.finish_pages();
+    assert!(s.pages().is_complete());
+    let count = s.pages().len();
+    assert!(count > 60);
+    let (send, news) = std::sync::mpsc::channel();
+    s.set_waker(Some(Arc::new(move || send.send(()).unwrap())));
+    for text in ["a", "b\n", "c"] {
+        s.insert(text).unwrap();
+        // Whatever is not laid out again yet is still there as it was.
+        assert!(s.pages().len().abs_diff(count) <= 1);
+        assert!(s.pages().page(count - 2).is_some());
+    }
+    s.go(Motion::Document(Side::Forward), false);
+    while !s.pages().is_complete() {
+        news.recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap();
+        s.take_pages();
+    }
+    assert_eq!(s.caret().unwrap().page, s.pages().len() - 1);
+    assert_up_to_date(&s);
 }
 
 #[test]
@@ -328,7 +461,7 @@ fn tracked_edits_can_be_rejected() {
     s.insert("1").unwrap();
     s.insert("!").unwrap();
     assert_eq!(text(&s), "1! two\n\nthree");
-    let page = s.placed().pages[0].page.text();
+    let page = s.pages().page(0).unwrap().page.text();
     let (old, new) = (page.find("one"), page.find("1!"));
     assert!(
         old.is_some() && old < new,
@@ -441,9 +574,12 @@ fn random_edits_can_all_be_undone() {
             assert!(s.index.contains_key(&s.focus.block));
             assert!(s.text(&s.focus.block).is_char_boundary(s.focus.offset));
             assert!(s.caret().is_some(), "{:?}", s.focus);
+            assert_up_to_date(&s);
         }
         save(s.snapshot()).unwrap();
-        while s.undo().unwrap() {}
+        while s.undo().unwrap() {
+            assert_up_to_date(&s);
+        }
         assert_eq!(text(&s), before);
         assert!(!s.dirty());
     }
@@ -760,6 +896,7 @@ fn random_tracked_edits_can_all_be_rejected_or_accepted() {
                 _ => clip.as_ref().map_or(Ok(()), |c| s.paste(c).map(drop)),
             };
             drop(done);
+            assert_up_to_date(&s);
         }
         if s.changes().is_empty() {
             continue;

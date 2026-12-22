@@ -4,7 +4,7 @@
 //! deleted or hidden text are not, and a picture, note mark, or equation is one
 //! [`OBJECT_CHAR`]. Offsets into it are what edits and the page layout use.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::render::Color;
@@ -13,6 +13,7 @@ use crate::render::text::OBJECT_CHAR;
 use super::numbering::{Counters, Suffix, symbol_char};
 use super::package::Relationship;
 use super::props::{Border, Justify, ParaProps, RunProps, flag, shading, twips};
+use super::shared::Ids;
 use super::styles::{Borders, CellText, Formats, Margins, TableFormat, margins};
 use super::xml::{NodeId, Xml};
 
@@ -113,6 +114,14 @@ pub struct Para {
     /// Comments on this paragraph: id and byte range.
     pub comments: Vec<(String, usize, usize)>,
     pub bookmarks: Vec<(String, usize)>,
+}
+
+impl Para {
+    /// Whether it has pictures or shapes.
+    pub fn has_objects(&self) -> bool {
+        let objects = |p: &Piece| matches!(p.kind, PieceKind::Object(_));
+        self.pieces.iter().any(objects)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -264,7 +273,7 @@ pub enum ShapeKind {
 }
 
 /// A field being read. Complex fields can run over several paragraphs.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct Field {
     code: String,
     in_result: bool,
@@ -277,12 +286,36 @@ pub struct ContentReader<'a> {
     pub formats: &'a Formats,
     pub xml: &'a Xml,
     pub rels: &'a [Relationship],
-    pub ids: &'a HashMap<NodeId, String>,
+    pub ids: &'a Ids,
     pub counters: Counters,
-    fields: Vec<Field>,
+    /// What the blocks before this one began and did not end.
+    pub open: Open,
+    /// The numbers given to list items so far, until someone takes them.
+    pub numbers: Vec<Number>,
+    /// Numbers that were worked out before, for the next list items.
+    pub known_numbers: VecDeque<String>,
     depth: usize,
-    /// Comments open at this point.
+}
+
+/// The number of a list item, with its list and level.
+#[derive(Debug, Clone)]
+pub struct Number {
+    pub list: i64,
+    pub level: usize,
+    pub text: String,
+}
+
+/// Fields and comments that go on in the next block.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Open {
+    fields: Vec<Field>,
     comments: Vec<String>,
+}
+
+impl Open {
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.comments.is_empty()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -337,21 +370,17 @@ fn field_link(code: &str) -> Option<Arc<str>> {
 }
 
 impl<'a> ContentReader<'a> {
-    pub fn new(
-        formats: &'a Formats,
-        xml: &'a Xml,
-        rels: &'a [Relationship],
-        ids: &'a HashMap<NodeId, String>,
-    ) -> Self {
+    pub fn new(formats: &'a Formats, xml: &'a Xml, rels: &'a [Relationship], ids: &'a Ids) -> Self {
         Self {
             formats,
             xml,
             rels,
             ids,
             counters: Counters::default(),
-            fields: Vec::new(),
+            open: Open::default(),
+            numbers: Vec::new(),
+            known_numbers: VecDeque::new(),
             depth: 0,
-            comments: Vec::new(),
         }
     }
 
@@ -371,28 +400,33 @@ impl<'a> ContentReader<'a> {
     }
 
     fn read_blocks(&mut self, parent: NodeId, cell: Option<&CellText>, out: &mut Vec<Block>) {
+        for node in self.xml.elements(parent) {
+            self.read_child(node, cell, out);
+        }
+    }
+
+    /// Reads one element among blocks, which can hold several of them.
+    pub fn read_child(&mut self, node: NodeId, cell: Option<&CellText>, out: &mut Vec<Block>) {
         let xml = self.xml;
-        for node in xml.elements(parent) {
-            match xml.tag(node) {
-                "p" => out.push(Block::Para(Arc::new(self.para(node, cell)))),
-                "tbl" if self.depth < MAX_NESTING => {
-                    self.depth += 1;
-                    out.push(Block::Table(Arc::new(self.table(node))));
-                    self.depth -= 1;
-                }
-                "sdt" => {
-                    if let Some(content) = xml.child(node, "sdtContent") {
-                        self.read_blocks(content, cell, out);
-                    }
-                }
-                "customXml" | "ins" | "moveTo" => self.read_blocks(node, cell, out),
-                "commentRangeStart" => self.comments.extend(self.id_of(node)),
-                "commentRangeEnd" => {
-                    let id = self.id_of(node);
-                    self.comments.retain(|c| Some(c) != id.as_ref());
-                }
-                _ => {}
+        match xml.tag(node) {
+            "p" => out.push(Block::Para(Arc::new(self.para(node, cell)))),
+            "tbl" if self.depth < MAX_NESTING => {
+                self.depth += 1;
+                out.push(Block::Table(Arc::new(self.table(node))));
+                self.depth -= 1;
             }
+            "sdt" => {
+                if let Some(content) = xml.child(node, "sdtContent") {
+                    self.read_blocks(content, cell, out);
+                }
+            }
+            "customXml" | "ins" | "moveTo" => self.read_blocks(node, cell, out),
+            "commentRangeStart" => self.open.comments.extend(self.id_of(node)),
+            "commentRangeEnd" => {
+                let id = self.id_of(node);
+                self.open.comments.retain(|c| Some(c) != id.as_ref());
+            }
+            _ => {}
         }
     }
 
@@ -430,7 +464,7 @@ impl<'a> ContentReader<'a> {
             _ => None,
         };
         let mut para = Para {
-            id: self.ids.get(&node).cloned().unwrap_or_default(),
+            id: self.ids.get(node).unwrap_or_default(),
             node,
             mark,
             text: String::new(),
@@ -442,7 +476,7 @@ impl<'a> ContentReader<'a> {
             bookmarks: Vec::new(),
             props: resolved.para,
         };
-        let open_before = self.comments.clone();
+        let open_before = self.open.comments.clone();
         let mut started: Vec<(String, usize)> = open_before.into_iter().map(|c| (c, 0)).collect();
         let context = RunContext {
             field: self.field_code(),
@@ -459,7 +493,15 @@ impl<'a> ContentReader<'a> {
     fn label(&mut self, num_id: i64, level: usize, mark: &RunProps) -> Option<Label> {
         let formats = self.formats;
         let definition = formats.numbering.level(num_id, level)?;
-        let text = self.counters.next(&formats.numbering, num_id, level)?;
+        let text = match self.known_numbers.pop_front() {
+            Some(text) => text,
+            None => self.counters.next(&formats.numbering, num_id, level)?,
+        };
+        self.numbers.push(Number {
+            list: num_id,
+            level,
+            text: text.clone(),
+        });
         let mut run = definition.run.clone().over(&RunProps {
             // Underlining the text does not underline its number.
             underline: None,
@@ -491,11 +533,11 @@ impl<'a> ContentReader<'a> {
     }
 
     fn in_code(&self) -> bool {
-        self.fields.iter().any(|f| !f.in_result)
+        self.open.fields.iter().any(|f| !f.in_result)
     }
 
     fn field_code(&self) -> Option<Arc<str>> {
-        self.fields.last().map(|f| {
+        self.open.fields.last().map(|f| {
             f.code
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -505,7 +547,11 @@ impl<'a> ContentReader<'a> {
     }
 
     fn field_target(&self) -> Option<Arc<str>> {
-        self.fields.iter().rev().find_map(|f| field_link(&f.code))
+        self.open
+            .fields
+            .iter()
+            .rev()
+            .find_map(|f| field_link(&f.code))
     }
 
     fn inline(
@@ -569,14 +615,14 @@ impl<'a> ContentReader<'a> {
                 }
                 "commentRangeStart" => {
                     if let Some(id) = self.id_of(node) {
-                        self.comments.push(id.clone());
+                        self.open.comments.push(id.clone());
                         comments.push((id, para.text.len()));
                     }
                     continue;
                 }
                 "commentRangeEnd" => {
                     let id = self.id_of(node);
-                    self.comments.retain(|c| Some(c) != id.as_ref());
+                    self.open.comments.retain(|c| Some(c) != id.as_ref());
                     if let Some(at) = comments.iter().position(|c| Some(&c.0) == id.as_ref()) {
                         let (id, from) = comments.remove(at);
                         para.comments.push((id, from, para.text.len()));
@@ -662,7 +708,7 @@ impl<'a> ContentReader<'a> {
     ) {
         let xml = self.xml;
         for node in xml.elements(parent) {
-            if !self.fields.is_empty() {
+            if !self.open.fields.is_empty() {
                 context.field = self.field_code();
                 context.link = self.field_target().or_else(|| outer.link.clone());
             } else {
@@ -737,18 +783,18 @@ impl<'a> ContentReader<'a> {
                     }
                 }
                 "fldChar" => match xml.attr(node, "fldCharType").as_deref() {
-                    Some("begin") if self.fields.len() < 32 => self.fields.push(Field {
+                    Some("begin") if self.open.fields.len() < 32 => self.open.fields.push(Field {
                         start: Some((para.node, para.pieces.len())),
                         ..Field::default()
                     }),
                     Some("separate") => {
-                        if let Some(field) = self.fields.last_mut() {
+                        if let Some(field) = self.open.fields.last_mut() {
                             field.in_result = true;
                         }
                     }
                     Some("end") => {
                         let code = self.field_code();
-                        if let Some(field) = self.fields.pop()
+                        if let Some(field) = self.open.fields.pop()
                             && field.start == Some((para.node, para.pieces.len()))
                         {
                             context.field = code;
@@ -758,7 +804,7 @@ impl<'a> ContentReader<'a> {
                     _ => {}
                 },
                 "instrText" => {
-                    if let Some(field) = self.fields.last_mut()
+                    if let Some(field) = self.open.fields.last_mut()
                         && !field.in_result
                         && field.code.len() < 4096
                     {
@@ -1332,8 +1378,8 @@ impl<'a> ContentReader<'a> {
         }
         self.depth += 1;
         // A text box is separate from the field and comments around it.
-        let fields = std::mem::take(&mut self.fields);
-        let comments = std::mem::take(&mut self.comments);
+        let fields = std::mem::take(&mut self.open.fields);
+        let comments = std::mem::take(&mut self.open.comments);
         let text = CellText {
             para: ParaProps::default(),
             run: RunProps {
@@ -1342,8 +1388,8 @@ impl<'a> ContentReader<'a> {
             },
         };
         let blocks = self.blocks(content, Some(&text));
-        self.fields = fields;
-        self.comments = comments;
+        self.open.fields = fields;
+        self.open.comments = comments;
         self.depth -= 1;
         blocks
     }
@@ -1471,13 +1517,13 @@ impl<'a> ContentReader<'a> {
 }
 
 /// A table goes by the id of the first paragraph directly in it.
-pub fn table_id(xml: &Xml, ids: &HashMap<NodeId, String>, table: NodeId) -> String {
+pub fn table_id(xml: &Xml, ids: &Ids, table: NodeId) -> String {
     let first = xml
         .descendants(table)
         .into_iter()
         .find(|n| xml.is(*n, "p") && xml.ancestors(*n).find(|a| xml.is(*a, "tbl")) == Some(table));
     first
-        .and_then(|p| ids.get(&p))
+        .and_then(|p| ids.get(p))
         .map_or_else(String::new, |id| format!("t{id}"))
 }
 

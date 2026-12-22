@@ -415,10 +415,10 @@ impl Editor<'_> {
             let filter = xml.doc.root.child("autoFilter");
             let area = filter.and_then(|f| Area::parse(&f.attr("ref")?));
             if let Some(area) = area.filter(|a| a.top < a.bottom) {
-                for (_, data) in xml.rows_mut(area.top + 1..=area.bottom) {
-                    // Rows a filter hid would stay out of sight for good.
+                // Rows a filter hid would stay out of sight for good.
+                xml.change_rows(area.top + 1..=area.bottom, |_, data| {
                     data.element.remove_attr("hidden");
-                }
+                });
             }
             xml.doc.root.remove_all("autoFilter");
             if let Some(area) = area {

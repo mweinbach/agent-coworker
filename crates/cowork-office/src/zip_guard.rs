@@ -17,6 +17,10 @@ pub const MAX_OOXML_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_OOXML_TOTAL_READ_BYTES: usize = MAX_OOXML_UNCOMPRESSED_BYTES * 2;
 pub const MAX_OOXML_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_OOXML_TEXT_CHARS: usize = 8 * 1024 * 1024;
+/// Largest XML part of a Word document. A page takes 5 to 20 KB, so this holds a book of 6000 pages
+/// even when every word has a format of its own.
+pub const MAX_DOCUMENT_TEXT: usize = 128 * 1024 * 1024;
+const MAX_DOCUMENT_BYTES: usize = 512 * 1024 * 1024;
 /// A sheet with a million rows and ten columns is about half a gigabyte of XML.
 const MAX_SHEET_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_WORKBOOK_BYTES: usize = 3 * 512 * 1024 * 1024;
@@ -30,6 +34,8 @@ const MAX_SHEET_RATIO: u64 = 60;
 struct Limits {
     total: u64,
     part: fn(&str) -> usize,
+    /// Characters of a part that is read as text.
+    text: usize,
     /// How many times smaller a part above the usual size may be in the package.
     ratio: Option<u64>,
 }
@@ -37,11 +43,19 @@ struct Limits {
 const OFFICE: Limits = Limits {
     total: MAX_OOXML_UNCOMPRESSED_BYTES as u64,
     part: max_part_bytes,
+    text: MAX_OOXML_TEXT_CHARS,
+    ratio: None,
+};
+const DOCUMENT: Limits = Limits {
+    total: MAX_DOCUMENT_BYTES as u64,
+    part: max_document_part_bytes,
+    text: MAX_DOCUMENT_TEXT,
     ratio: None,
 };
 const WORKBOOK: Limits = Limits {
     total: MAX_WORKBOOK_BYTES as u64,
     part: max_workbook_part_bytes,
+    text: MAX_OOXML_TEXT_CHARS,
     ratio: Some(MAX_SHEET_RATIO),
 };
 
@@ -133,6 +147,14 @@ fn max_part_bytes(part: &str) -> usize {
     }
 }
 
+fn max_document_part_bytes(part: &str) -> usize {
+    if is_xml_or_rels_part(part) {
+        MAX_DOCUMENT_TEXT
+    } else {
+        MAX_OOXML_ENTRY_BYTES
+    }
+}
+
 /// Largest size of a part in a file opened with [`open_workbook_zip`].
 pub fn max_workbook_part_bytes(part: &str) -> usize {
     if has_cells(part) {
@@ -146,6 +168,11 @@ pub fn max_workbook_part_bytes(part: &str) -> usize {
 /// cumulative uncompressed size, per-entry byte limits, and XML/rels text limits before extraction.
 pub fn open_bounded_zip(bytes: &[u8]) -> Result<BoundedZipArchive<'_>, String> {
     open_zip(bytes, OFFICE)
+}
+
+/// Opens a text document, whose text may be much longer than that of other files.
+pub fn open_document_zip(bytes: &[u8]) -> Result<BoundedZipArchive<'_>, String> {
+    open_zip(bytes, DOCUMENT)
 }
 
 /// Opens a spreadsheet, whose parts with cells may be much larger than any other part. They have to
@@ -321,19 +348,18 @@ pub fn read_zip_bytes(archive: &mut BoundedZipArchive<'_>, part: &str) -> Result
     Ok(buf)
 }
 
-/// Reads and UTF-8 decodes a bounded XML/text part, enforcing `MAX_OOXML_TEXT_CHARS`.
+/// Reads and UTF-8 decodes a bounded XML/text part, enforcing the limit on characters.
 pub fn read_zip_text(archive: &mut BoundedZipArchive<'_>, part: &str) -> Result<String, String> {
+    let limit = archive.limits.text;
+    let too_long =
+        || format!("Office package XML part {part} exceeds the {limit}-character text limit.");
     let bytes = read_zip_bytes(archive, part)?;
-    if bytes.len() > MAX_OOXML_TEXT_CHARS * 4 {
-        return Err(format!(
-            "Office package XML part {part} exceeds the {MAX_OOXML_TEXT_CHARS}-character text limit."
-        ));
+    if bytes.len() > limit * 4 {
+        return Err(too_long());
     }
     let text = decode_utf8(&bytes)?;
-    if text.len() > MAX_OOXML_TEXT_CHARS && text.chars().count() > MAX_OOXML_TEXT_CHARS {
-        return Err(format!(
-            "Office package XML part {part} exceeds the {MAX_OOXML_TEXT_CHARS}-character text limit."
-        ));
+    if text.len() > limit && text.chars().count() > limit {
+        return Err(too_long());
     }
     Ok(text)
 }

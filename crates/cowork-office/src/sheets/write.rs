@@ -2,10 +2,9 @@
 
 use super::edit::format_number;
 use super::formula::rewrite::{quote_sheet, to_file};
-use super::model::{
-    Area, CellFill, Row, Sheet, Style, Theme, Value, Visibility, Workbook, cell_name,
-};
+use super::model::{Area, CellFill, Sheet, Style, Theme, Value, Visibility, Workbook, cell_name};
 use super::package::{Package, RELATIONSHIPS};
+use super::rows::Block;
 use super::sheet_xml::text_element;
 use super::styles::{Change, StylePatch, StyleSheet, to_hex};
 use super::xml::{Document, Element, escape};
@@ -310,7 +309,7 @@ fn sheet_xml(book: &Workbook, sheet: &Sheet, index: usize, styles: &[u32]) -> St
     }
     out.push_str("<sheetData>");
     let blocks = sheet.rows.blocks();
-    for text in crate::parallel::map(blocks, |block| rows_xml(sheet, block.rows(), styles)) {
+    for text in crate::parallel::map(blocks, |block| rows_xml(sheet, block, styles)) {
         out.push_str(&text);
     }
     out.push_str("</sheetData>");
@@ -350,10 +349,10 @@ fn sheet_xml(book: &Workbook, sheet: &Sheet, index: usize, styles: &[u32]) -> St
     out
 }
 
-fn rows_xml(sheet: &Sheet, rows: &[(u32, Row)], styles: &[u32]) -> String {
+fn rows_xml(sheet: &Sheet, block: &Block, styles: &[u32]) -> String {
     let style = |i: u32| styles.get(i as usize).copied().unwrap_or(0);
-    let mut out = String::with_capacity(rows.len() * 128);
-    for (row, data) in rows {
+    let mut out = String::with_capacity(block.len() * 128);
+    for (row, data) in block.rows() {
         out.push_str(&format!("<row r=\"{}\"", row + 1));
         if let Some(own) = data.style.map(style) {
             out.push_str(&format!(" s=\"{own}\" customFormat=\"1\""));
@@ -369,7 +368,7 @@ fn rows_xml(sheet: &Sheet, rows: &[(u32, Row)], styles: &[u32]) -> String {
         }
         out.push('>');
         for (col, cell) in &data.cells {
-            out.push_str(&format!("<c r=\"{}\"", cell_name(*row, *col)));
+            out.push_str(&format!("<c r=\"{}\"", cell_name(row, *col)));
             let own = style(cell.style);
             if own > 0 {
                 out.push_str(&format!(" s=\"{own}\""));
@@ -389,7 +388,7 @@ fn rows_xml(sheet: &Sheet, rows: &[(u32, Row)], styles: &[u32]) -> String {
                     f.set_attr("t", "array");
                     f.set_attr("ref", &area.to_string());
                 }
-                let table = sheet.tables.iter().find(|t| t.area.contains(*row, *col));
+                let table = sheet.tables.iter().find(|t| t.area.contains(row, *col));
                 let text = to_file(formula, table.map(|t| t.name.as_str()));
                 f.with_text(&text).write(&mut out);
             }

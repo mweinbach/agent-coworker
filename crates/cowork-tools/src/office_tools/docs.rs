@@ -8,7 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use cowork_office::docs::create::{self, NewDocument};
 use cowork_office::docs::edit::{self, EditOptions, Edited};
-use cowork_office::docs::layout::{Cache, Options, lay_out};
+use cowork_office::docs::layout::{Options, Pages};
 use cowork_office::docs::read::{self, ReadOptions};
 use cowork_office::docs::{fit_file_kind, open_any, to_docx, to_text};
 use cowork_office::render::PageSelection;
@@ -463,20 +463,15 @@ impl BuiltinTool for DocRenderTool {
         let name = file.clone();
         with_file(ctx, &file, move |bytes, _| {
             let (docx, notes) = open_any(&bytes)?;
-            let mut cache = Cache::default();
-            let mut lay = |pages| {
-                let options = Options {
-                    pages,
-                    show_changes,
-                    ..Options::default()
-                };
-                lay_out(&docx, options, &mut cache)
+            let options = Options {
+                show_changes,
+                ..Options::default()
             };
-            let first = PageSelection { first: 0, count: 4 };
+            let all = Pages::all(&docx, options);
             let mut laid_out = match pages.as_deref() {
-                None => lay(first)?.into_laid_out(),
+                None => all.paint(PageSelection { first: 0, count: 4 }).into_laid_out(),
                 Some(raw) => {
-                    let total = lay(PageSelection { first: 0, count: 0 })?.total;
+                    let total = all.len();
                     let chosen = reader_core::parse_page_range(raw, total)
                         .map_err(|_| {
                             format!("'pages' is \"{raw}\", but the document has {total} page(s). Pass pages such as '1-3,5' or '2-last'.")
@@ -487,21 +482,15 @@ impl BuiltinTool for DocRenderTool {
                             chosen.len()
                         ));
                     }
-                    let mut all: Option<cowork_office::render::LaidOut> = None;
-                    for index in chosen {
-                        let one = lay(PageSelection::one(index))?.into_laid_out();
-                        match &mut all {
-                            Some(all) => {
-                                all.pages.extend(one.pages);
-                                all.notes.extend(one.notes);
-                            }
-                            None => all = Some(one),
-                        }
+                    let mut chosen = chosen.into_iter().map(PageSelection::one);
+                    let first = chosen.next().ok_or("'pages' names no page.")?;
+                    let mut laid_out = all.paint(first).into_laid_out();
+                    for page in chosen {
+                        let page = all.paint(page).into_laid_out();
+                        laid_out.pages.extend(page.pages);
+                        laid_out.notes = page.notes;
                     }
-                    let mut all = all.ok_or("'pages' names no page.")?;
-                    all.notes.sort();
-                    all.notes.dedup();
-                    all
+                    laid_out
                 }
             };
             laid_out.notes.extend(notes);

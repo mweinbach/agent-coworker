@@ -208,25 +208,9 @@ pub(super) fn open_find(s: &mut AppState, slot: Slot, tx: &mut Tx) {
     find.query.set_selection(0, find.query.text.len());
     word.menu = None;
     word.search();
-    let caret = word
-        .session
-        .selection()
-        .into_iter()
-        .next()
-        .or(word.session.caret());
-    if let (Some(caret), Some(find)) = (caret, &word.find) {
+    if let Some(find) = &mut word.find {
         // Start with the first match that isn't above the caret.
-        let place =
-            |spot: &cowork_office::docs::session::PageRect| (spot.page, spot.rect.y, spot.rect.x);
-        let next = find.found.iter().position(|m| {
-            word.session
-                .match_rects(m)
-                .first()
-                .is_some_and(|at| place(at) >= place(&caret))
-        });
-        if let Some(find) = &mut word.find {
-            find.at = next.unwrap_or(0);
-        }
+        find.at = word.session.next_match(&find.found).unwrap_or(0);
     }
     tx.focus_when_shown(slot.key("find"), false);
 }
@@ -261,8 +245,7 @@ pub(super) fn drag(s: &mut AppState, slot: Slot, page: usize, d: &mut Drag, tx: 
     let Some(word) = slot.get_mut(s) else {
         return;
     };
-    let placed = Arc::clone(word.session.placed());
-    let (page, x, y) = word.view.place(&placed, page, d.x, d.y);
+    let (page, x, y) = word.view.place(word.session.pages(), page, d.x, d.y);
     match d.phase {
         Phase::Down => {
             word.menu = None;
@@ -312,8 +295,7 @@ pub(super) fn context_menu(
     let Some(word) = slot.get_mut(s) else {
         return;
     };
-    let placed = Arc::clone(word.session.placed());
-    let (page, x, y) = word.view.place(&placed, page, at.x, at.y);
+    let (page, x, y) = word.view.place(word.session.pages(), page, at.x, at.y);
     // A press on the selection keeps it.
     if !word.session.selects(page, x, y) {
         word.session.press(page, x, y, 1, false);

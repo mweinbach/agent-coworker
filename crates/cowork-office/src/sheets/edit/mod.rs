@@ -5,8 +5,10 @@
 
 mod cells;
 mod chart;
+mod drawings;
 mod objects;
 mod ops;
+mod relocate;
 mod sheets;
 mod structure;
 #[cfg(test)]

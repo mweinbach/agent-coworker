@@ -6,6 +6,7 @@
 
 mod bars;
 mod clipboard;
+mod drawings;
 mod fill;
 mod grid;
 mod icons;
@@ -23,6 +24,7 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use cowork_office::sheets::html;
 use cowork_office::sheets::layout::SheetCanvas;
 use cowork_office::sheets::model::{Area, FileKind, Sheet, Style, Visibility, Workbook};
 use cowork_office::sheets::{self, convert::edit_file, edit::full_name, edit::parse_ops};
@@ -130,6 +132,11 @@ enum Drag {
         row: u32,
         points: f32,
     },
+    /// A chart or picture, or an edge of it, from where it was to where it would be.
+    Drawing {
+        from: drawings::Frame,
+        now: drawings::Frame,
+    },
     /// A scroll bar, from where the sheet was scrolled to.
     Bar {
         is_vertical: bool,
@@ -141,6 +148,9 @@ enum Drag {
 enum Menu {
     Cells { x: f32, y: f32 },
     Tab { index: usize, x: f32, y: f32 },
+    Drawing { x: f32, y: f32 },
+    Chart,
+    ChartKind,
     Numbers,
     TextColor,
     FillColor,
@@ -205,6 +215,8 @@ struct Change {
     typed: Option<Typed>,
     /// Whether the cells that were copied stay the same.
     keeps_copy: bool,
+    /// Whether this adds a chart, which is chosen then.
+    picks_new: bool,
 }
 
 impl Change {
@@ -216,6 +228,7 @@ impl Change {
             from: None,
             typed: None,
             keeps_copy: false,
+            picks_new: false,
         }
     }
 
@@ -286,6 +299,7 @@ pub(crate) struct SheetView {
     renaming: Option<(usize, TextEdit)>,
     menu: Option<Menu>,
     copied: Option<Copied>,
+    picked: Option<drawings::Picked>,
     /// The lines of a text file, while it is shown as text.
     raw: Option<raw::Lines>,
     /// The sum and more of the chosen cells.
@@ -402,6 +416,7 @@ impl SheetView {
             renaming: None,
             menu: None,
             copied: None,
+            picked: None,
             raw: None,
             summary: String::new(),
             hides_notes: false,
@@ -498,6 +513,7 @@ impl SheetView {
         self.head = head;
         self.cursor = self.anchor;
         self.row_start = None;
+        self.picked = None;
         self.show_value();
     }
 
@@ -597,7 +613,7 @@ impl SheetView {
     }
 
     fn has_edits(&self) -> bool {
-        !self.is_ready() || self.saves()
+        !self.is_ready() || self.has_typed_chart() || self.saves()
     }
 
     fn step(&self) -> Step {
@@ -752,6 +768,7 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
             v.unsent = vec![json!({"type": "restore", "content": BASE64.encode(&changed.bytes)})];
         }
     }
+    let picked = v.picked_name();
     v.accept(changed, has_moved);
     if !v.is_refused && (!has_moved || v.is_ready()) {
         v.error = None;
@@ -768,6 +785,12 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
         }
     } else if v.is_ready() {
         v.show_value();
+    }
+    v.pick_again(picked.filter(|_| v.sheet().name == now.sheet));
+    if change.picks_new && !has_moved {
+        let last = v.sheet().drawings.len().saturating_sub(1);
+        v.pick(last);
+        v.reveal_drawing(last);
     }
     send(s);
     true
@@ -855,7 +878,7 @@ fn reload(s: &mut AppState) {
 fn commit(s: &mut AppState) -> bool {
     let Some(v) = view_mut(s) else { return true };
     if v.is_ready() {
-        return true;
+        return drawings::commit_chart(s);
     }
     let text = v.input.text.clone();
     if text == v.content(v.cursor) {
@@ -1000,7 +1023,11 @@ fn copy(s: &mut AppState, is_cut: bool, tx: &mut Tx) {
     let area = v.area();
     match clipboard::to_text(&v.book, v.sheet(), area) {
         Ok(text) => {
-            tx.copy(text.clone());
+            let mut content = ClipboardContent::new(text.clone());
+            if let Some(table) = html::table(&v.canvas.looks(), v.canvas.metrics(), area) {
+                content = content.with_html(table);
+            }
+            tx.copy_rich(content);
             v.error = None;
             // A change on its way can still move these cells, and then only the text is right.
             v.copied = (!v.is_changing()).then(|| Copied {
@@ -1060,19 +1087,18 @@ fn paste(s: &mut AppState, content: &ClipboardContent, is_plain: bool) {
     };
     let from = copied.area;
     let is_cut = copied.is_cut && !is_plain;
-    let what = if is_plain || v.is_text_file() {
-        "values"
-    } else {
-        "all"
-    };
     let source = full_name(&copied.sheet, from);
     let (to, ops) = if is_cut {
         let to = target(Area::cell(area.top, area.left), from.rows(), from.cols());
-        let index = v.book.sheet_index(&copied.sheet).unwrap_or_default();
-        let moved = moved(v, index, from, to, &source);
-        (to, moved)
+        let place = v.named(Area::cell(to.top, to.left));
+        (to, vec![json!({"op": "move", "from": source, "to": place})])
     } else {
         let to = target(area, from.rows(), from.cols());
+        let what = if is_plain || v.is_text_file() {
+            "values"
+        } else {
+            "all"
+        };
         let op = json!({"op": "copy", "from": source, "to": v.named(to), "what": what});
         (to, vec![op])
     };
@@ -1110,61 +1136,6 @@ fn target(area: Area, rows: u32, cols: u32) -> Area {
         bottom: (area.top + height - 1).min(MAX_ROWS - 1),
         right: (area.left + width - 1).min(MAX_COLS - 1),
     }
-}
-
-/// Moves cells. Their formulas keep naming the same cells, unlike those of a copy.
-fn moved(v: &SheetView, sheet: usize, from: Area, to: Area, source: &str) -> Vec<Value> {
-    let source_sheet = &v.book.sheets[sheet];
-    let mut formulas = Vec::new();
-    for (row, data) in source_sheet.rows.range(from.top..=from.bottom) {
-        for (col, cell) in data.cells_in(from.left, from.right) {
-            if let Some(formula) = &cell.formula {
-                let place = Area::cell(row - from.top + to.top, col - from.left + to.left);
-                formulas.push((v.named(place), json!(format!("={formula}"))));
-            }
-        }
-    }
-    let what = if v.is_text_file() { "values" } else { "all" };
-    let mut ops = vec![json!({"op": "copy", "from": source, "to": v.named(to), "what": what})];
-    if !formulas.is_empty() {
-        let cells: serde_json::Map<String, Value> = formulas.into_iter().collect();
-        ops.push(json!({"op": "set", "cells": cells}));
-    }
-    let kept = (sheet == v.index()).then(|| from.intersect(to)).flatten();
-    let clear = |area: Area| {
-        json!({
-            "op": "clear",
-            "range": full_name(&source_sheet.name, area),
-            "what": if v.is_text_file() { "contents" } else { "all" },
-        })
-    };
-    match kept {
-        None => ops.push(clear(from)),
-        Some(kept) => {
-            let around = [
-                (from.top < kept.top).then(|| Area {
-                    bottom: kept.top - 1,
-                    ..from
-                }),
-                (from.bottom > kept.bottom).then(|| Area {
-                    top: kept.bottom + 1,
-                    ..from
-                }),
-                (from.left < kept.left).then(|| Area {
-                    right: kept.left - 1,
-                    left: from.left,
-                    ..kept
-                }),
-                (from.right > kept.right).then(|| Area {
-                    left: kept.right + 1,
-                    right: from.right,
-                    ..kept
-                }),
-            ];
-            ops.extend(around.into_iter().flatten().map(clear));
-        }
-    }
-    ops
 }
 
 fn clear_contents(s: &mut AppState) {
@@ -1544,7 +1515,7 @@ pub fn render_spreadsheet_preview(s: &AppState, k: &Kit, t: &ThemeTokens) -> El 
         if let Some(notice) = bars::notice(v, k, t) {
             root = root.child(notice);
         }
-        root = root.child(grid::grid(v, t));
+        root = root.child(grid::grid(v, k, t));
     }
     root.child(base::hairline(t)).child(bars::footer(v, k, t))
 }

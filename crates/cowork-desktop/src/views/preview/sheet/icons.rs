@@ -81,4 +81,9 @@ line_icon!(
     "sheet-more-decimals",
     r#"<path d="M3 11h.01"/><rect x="6" y="3" width="5" height="8" rx="2.5"/><rect x="15" y="3" width="5" height="8" rx="2.5"/><path d="m17 21 3-3-3-3"/><path d="M20 18H10"/>"#
 );
+line_icon!(
+    CHART,
+    "sheet-chart",
+    r#"<path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M8 17v-5"/><path d="M13 17V7"/><path d="M18 17v-8"/>"#
+);
 line_icon!(SUM, "sheet-sum", r#"<path d="M18 7V4H6l6 8-6 8h12v-3"/>"#);

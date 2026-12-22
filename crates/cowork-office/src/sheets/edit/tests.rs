@@ -5,6 +5,10 @@ use crate::sheets::model::{CondKind, DrawingKind, HAlign, LineStyle, Sheet};
 use crate::sheets::package::Package;
 use crate::sheets::write::blank_xlsx;
 
+mod charts;
+mod html;
+mod moving;
+
 fn new_book(sheets: &[&str]) -> Vec<u8> {
     let names: Vec<String> = sheets.iter().map(|s| (*s).to_owned()).collect();
     blank_xlsx(&names).unwrap()
@@ -1278,4 +1282,82 @@ fn names_can_fill_several_cells() {
         [array(0), array(1), array(2), array(3)],
         [true, true, false, false]
     );
+}
+
+#[test]
+fn a_blocked_array_fills_its_cells_once_they_are_free() {
+    let bytes = edit(
+        &new_book(&["S"]),
+        json!([
+            {"op": "set", "cells": {"B2": "taken", "D1": "=SUM(B1:B2)"}},
+            {"op": "set", "cells": {"B1": "=SEQUENCE(2)"}}
+        ]),
+    )
+    .bytes;
+    assert_eq!(shown(&read(&bytes), "S", "B1:B2"), ["#SPILL!", "taken"]);
+    let bytes = edit(&bytes, json!([{"op": "clear", "range": "B2"}])).bytes;
+    let book = read(&bytes);
+    assert_eq!(shown(&book, "S", "B1:B2"), ["1", "2"]);
+    assert_eq!(shown(&book, "S", "D1"), ["3"]);
+}
+
+#[test]
+fn sheet_numbers_follow_the_order_of_the_sheets() {
+    let bytes = edit(
+        &new_book(&["A", "B", "C"]),
+        json!([{"op": "set", "cells": {"C!A1": "=SHEET()", "C!A2": "=A1*10", "B!A1": "=SHEET(C!A1)"}}]),
+    )
+    .bytes;
+    assert_eq!(shown(&read(&bytes), "C", "A1:A2"), ["3", "30"]);
+    for (op, expected) in [
+        (
+            json!({"op": "move_sheet", "sheet": "C", "position": 1}),
+            "1",
+        ),
+        (
+            json!({"op": "add_sheet", "name": "New", "position": 1}),
+            "4",
+        ),
+        (json!({"op": "delete_sheet", "sheet": "A"}), "2"),
+    ] {
+        let book = read(&edit(&bytes, json!([op])).bytes);
+        assert_eq!(
+            shown(&book, "C", "A1:A2"),
+            [expected, &format!("{expected}0")]
+        );
+        assert_eq!(shown(&book, "B", "A1"), [expected]);
+    }
+}
+
+#[test]
+fn totals_without_hidden_rows_follow_what_is_hidden() {
+    let bytes = edit(
+        &new_book(&["S", "T"]),
+        json!([
+            {"op": "set", "range": "S!A1", "values": [[10], [20], [30]]},
+            {"op": "set", "cells": {"S!C5": "=SUBTOTAL(109,A1:A3)", "S!C6": "=AGGREGATE(9,5,A1:A3)", "S!C7": "=SUBTOTAL(9,A1:A3)", "T!A1": "=S!C5*2"}}
+        ]),
+    )
+    .bytes;
+    let totals = |bytes: &[u8]| {
+        let book = read(bytes);
+        let mut all = shown(&book, "S", "C5:C7");
+        all.extend(shown(&book, "T", "A1"));
+        all
+    };
+    assert_eq!(totals(&bytes), ["60", "60", "60", "120"]);
+    let hide = json!([{"op": "rows", "rows": "S!2", "hidden": true}]);
+    let bytes = edit(&bytes, hide).bytes;
+    assert_eq!(totals(&bytes), ["40", "40", "60", "80"]);
+    // A filter leaves its hidden rows out of every subtotal.
+    let filter = json!([{"op": "auto_filter", "range": "S!A1:A3"}]);
+    let filtered = edit(&bytes, filter).bytes;
+    assert_eq!(totals(&filtered), ["40", "40", "40", "80"]);
+    let remove = json!([{"op": "auto_filter", "sheet": "S", "remove": true}]);
+    assert_eq!(
+        totals(&edit(&filtered, remove).bytes),
+        ["60", "60", "60", "120"]
+    );
+    let show = json!([{"op": "rows", "rows": "S!2", "hidden": false}]);
+    assert_eq!(totals(&edit(&bytes, show).bytes), ["60", "60", "60", "120"]);
 }

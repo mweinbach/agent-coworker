@@ -7,8 +7,8 @@ use rune_kit::Kit;
 use serde_json::{Value as Json, json};
 
 use super::{
-    Change, INPUT, Menu, SheetView, ask, bars, change, clear_contents, copy, format, icons, paste,
-    rgb, view, view_mut,
+    Change, INPUT, Menu, SheetView, ask, bars, change, clear_contents, copy, drawings, format,
+    icons, paste, rgb, view, view_mut,
 };
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
@@ -401,6 +401,17 @@ fn tab_rows(v: &SheetView, index: usize, k: &Kit, t: &ThemeTokens) -> Vec<El> {
     rows
 }
 
+/// The types that the chosen chart can have.
+fn kind_rows(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
+    let own = drawings::picked_kind(v);
+    let rows = drawings::KINDS.iter().map(|&(kind, name)| {
+        item(name, move |s, _| drawings::set_kind(s, kind))
+            .selected(own == Some(kind))
+            .build(k, t)
+    });
+    rows.collect()
+}
+
 /// Adds the open menu of the spreadsheet editor to the window's top layer.
 pub(crate) fn push_menus(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
     let Some(v) = view(s) else { return };
@@ -417,6 +428,34 @@ pub(crate) fn push_menus(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec
             base::push_context_menu_at("sheet-tab-menu", *x, *y, rows, close, motion, k, t, layer);
             return;
         }
+        Menu::Drawing { x, y } => {
+            let mut rows = Vec::new();
+            if drawings::has_picked_chart(v) {
+                rows = kind_rows(v, k, t);
+                rows.push(base::menu_separator(t));
+            }
+            let delete = item("Delete", |s, _| drawings::delete(s)).danger(true);
+            rows.push(delete.build(k, t));
+            base::push_context_menu_at(
+                "sheet-drawing-menu",
+                *x,
+                *y,
+                rows,
+                close,
+                motion,
+                k,
+                t,
+                layer,
+            );
+            return;
+        }
+        Menu::Chart => {
+            let rows = drawings::KINDS
+                .iter()
+                .map(|&(kind, name)| item(name, move |s, _| drawings::insert(s, kind)).build(k, t));
+            ("sheet-chart", rows.collect())
+        }
+        Menu::ChartKind => (drawings::KIND, kind_rows(v, k, t)),
         Menu::Numbers => {
             let own = &v.style().number_format;
             let rows = FORMATS.iter().map(|&(name, code, example)| {

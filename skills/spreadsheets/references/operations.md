@@ -28,6 +28,14 @@ Each of these goes into the `operations` list of `sheet_edit` or `sheet_create`.
 
 Fills the target and adjusts formulas. "what" as in clear.
 
+`move`
+
+```json
+{"op":"move","from":"Budget!C2:C20","to":"Budget!E2"}
+```
+
+Cuts and pastes, also to another sheet. Formulas, names, charts, and rules that use the cells follow them, and what was in the new place is replaced.
+
 `replace`
 
 ```json
@@ -228,7 +236,23 @@ Types: list (a list of choices or a range), whole, decimal, date, time, text_len
 {"op":"add_chart","sheet":"Budget","type":"column","title":"Costs by month","categories":"Budget!A2:A13","series":[{"name":"Budget!B1","values":"Budget!B2:B13"}],"at":"H2","width":480,"height":280}
 ```
 
-Types: column, bar, line, area, pie, doughnut, scatter. Optional: x_title, y_title, legend (top, bottom, left, right, none), stacked, labels, number_format, and a "color" for a series. Sizes are in points.
+Types: column, bar, line, area, pie, doughnut, scatter. Instead of "series" and "categories", "range" can name a block such as "Budget!A1:C13" with labels in its first column and names in its first row, or parts of it such as "Budget!A1:A13,C1:C13". Optional: x_title, y_title, legend (top, bottom, left, right, none), stacked, labels, number_format, and a "color" for a series. Sizes are in points.
+
+`change_chart`
+
+```json
+{"op":"change_chart","sheet":"Budget","name":"Chart 1","type":"line","title":"Costs so far","range":"Budget!A1:B13"}
+```
+
+Give only what changes: "type", "title" (null removes it), and the data as in add_chart. Colors, axes, and other settings stay where the new type has them.
+
+`place_drawing`
+
+```json
+{"op":"place_drawing","sheet":"Budget","name":"Chart 1","at":"H4","width":520,"height":300}
+```
+
+Moves or resizes a chart, picture, or shape. "dx" and "dy" are points from the corner of the cell "at". Without "at" it stays where it is. When several have the same name, "nth" (1, 2, ...) says which one, also in change_chart and delete_drawing.
 
 `delete_drawing`
 

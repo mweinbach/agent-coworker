@@ -4,6 +4,7 @@
 //! .xlsx instead of the model, so that whatever the model leaves out stays in the file.
 
 mod binary;
+pub mod chart_data;
 pub mod charts;
 pub mod convert;
 pub mod csv;
@@ -11,6 +12,7 @@ pub mod describe;
 mod drawings;
 pub mod edit;
 pub mod formula;
+pub mod html;
 pub mod input;
 pub mod layout;
 pub mod looks;

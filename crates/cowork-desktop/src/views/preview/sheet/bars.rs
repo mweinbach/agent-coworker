@@ -10,8 +10,8 @@ use serde_json::json;
 
 use super::select::{self, Cell};
 use super::{
-    Change, INPUT, Menu, Mode, SheetView, ask, change, commit, format, icons, keys, menus, raw,
-    redo, reload, retry, rgb, undo, view, view_mut,
+    Change, INPUT, Menu, Mode, SheetView, ask, change, commit, drawings, format, icons, keys,
+    menus, raw, redo, reload, retry, rgb, undo, view, view_mut,
 };
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
@@ -275,6 +275,7 @@ fn looks(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
             .on_click_tx(add_sum)
             .build(k, t)
             .key("sheet-sum"),
+        drawings::insert_button(v, k, t),
     ]
 }
 

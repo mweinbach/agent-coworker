@@ -6,8 +6,8 @@ use serde_json::json;
 
 use super::select::{Cell, Way, cycle, jump, step};
 use super::{
-    Mode, SheetView, clear_contents, commit, commit_with, copy, fill_selection, format, paste,
-    redo, settle_up, undo, view, view_mut,
+    Mode, SheetView, clear_contents, commit, commit_with, copy, drawings, fill_selection, format,
+    paste, redo, settle_up, undo, view, view_mut,
 };
 use crate::state::AppState;
 
@@ -73,6 +73,12 @@ pub(super) fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if v.input.is_composing() || ev.mods.alt {
         return false;
     }
+    if let Some(is_used) = drawings::handle(s, ev) {
+        settle_up(s);
+        tx.settle();
+        return is_used;
+    }
+    let Some(v) = view_mut(s) else { return false };
     // Clicking into the field to place the caret starts a correction.
     if v.is_ready() && v.input.range() != (0, v.input.text.len()) {
         v.mode = Mode::Edit;

@@ -60,6 +60,7 @@ impl Editor<'_> {
                 sheet,
                 what,
             } => self.copy(from, to, sheet, *what),
+            Action::Move { from, to, sheet } => self.move_cells(from, to, sheet),
             Action::Replace {
                 find,
                 replace,
@@ -606,7 +607,13 @@ impl Editor<'_> {
             .collect())
     }
 
-    fn set_style(&mut self, sheet: usize, row: u32, col: u32, style: u32) -> Result<(), String> {
+    pub fn set_style(
+        &mut self,
+        sheet: usize,
+        row: u32,
+        col: u32,
+        style: u32,
+    ) -> Result<(), String> {
         let xml = self.xml_mut(sheet)?;
         let mut e = xml.cell_or_new(row, col);
         if style == 0 {

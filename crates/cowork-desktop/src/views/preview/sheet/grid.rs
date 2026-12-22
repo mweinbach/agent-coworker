@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use cowork_office::sheets::edit::full_name;
 use cowork_office::sheets::model::{Area, MAX_COLS, MAX_ROWS, col_name};
 use rune::{Align, Cursor, El, Phase, Pixels, PointerEvent, Tx, WheelEvent, col, el, row, text};
+use rune_kit::Kit;
 use serde_json::json;
 
 use super::{
@@ -61,12 +62,12 @@ impl Tiles {
 /// A part of the grid that scrolls on its own. Frozen rows and columns make up to four of them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Pane {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
     /// The place in the sheet at the top left corner, in screen points.
-    from: (f64, f64),
+    pub from: (f64, f64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,7 +93,25 @@ pub(super) enum Hit {
 }
 
 impl Geometry {
-    fn panes(&self) -> Vec<Pane> {
+    pub fn unit(&self) -> f64 {
+        self.unit
+    }
+
+    pub fn size(&self) -> (f32, f32) {
+        self.size
+    }
+
+    /// The width of the row headings and the height of the column headings.
+    pub fn heading(&self) -> (f32, f32) {
+        (self.left, self.top)
+    }
+
+    /// The first place that scrolls and is in view, in screen points.
+    pub fn scrolled(&self) -> (f64, f64) {
+        (self.frozen.0 + self.scroll.0, self.frozen.1 + self.scroll.1)
+    }
+
+    pub fn panes(&self) -> Vec<Pane> {
         let (w, h) = (self.size.0 - self.left, self.size.1 - self.top);
         let (fw, fh) = (self.frozen.0 as f32, self.frozen.1 as f32);
         let across = [
@@ -970,7 +989,7 @@ impl SheetView {
     }
 }
 
-pub(super) fn grid(v: &SheetView, t: &ThemeTokens) -> El {
+pub(super) fn grid(v: &SheetView, k: &Kit, t: &ThemeTokens) -> El {
     let g = v.geometry();
     let mut root = el()
         .key("spreadsheet-grid")
@@ -1000,8 +1019,9 @@ pub(super) fn grid(v: &SheetView, t: &ThemeTokens) -> El {
         })
         .on_drag(drag)
         .on_secondary_press_local(right_click);
-    for pane in g.panes() {
-        root = root.child(v.pane(&g, &pane, t));
+    for (number, pane) in g.panes().iter().enumerate() {
+        let drawings = v.drawings_in(&g, pane, number, t);
+        root = root.child(v.pane(&g, pane, t).children(drawings));
     }
     root = root
         .children(v.headings(&g, true, t))
@@ -1037,6 +1057,7 @@ pub(super) fn grid(v: &SheetView, t: &ThemeTokens) -> El {
     let area = v.area();
     if v.can_edit
         && v.is_ready()
+        && v.picked.is_none()
         && !area.is_all_rows()
         && !area.is_all_cols()
         && let Some((x, y)) = v.corner(area)
@@ -1080,6 +1101,7 @@ pub(super) fn grid(v: &SheetView, t: &ThemeTokens) -> El {
     }
     root.children(v.scroll_bar(&g, true, t))
         .children(v.scroll_bar(&g, false, t))
+        .children(v.drawing_card(&g, k, t))
 }
 
 /// How far from the left of the grid a cell ends.

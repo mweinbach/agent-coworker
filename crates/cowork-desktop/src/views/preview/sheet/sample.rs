@@ -93,6 +93,12 @@ pub(crate) fn pose_sample(s: &mut AppState, pose: &str) {
             v.point((1, 1), (6, 1));
         }
         "menu" => v.menu = Some(Menu::Cells { x: 420.0, y: 220.0 }),
+        "chart" => v.pick(0),
+        "chart-kinds" => {
+            v.pick(0);
+            v.menu = Some(Menu::ChartKind);
+        }
+        "chart-insert" => v.menu = Some(Menu::Chart),
         "numbers" => v.menu = Some(Menu::Numbers),
         "fill" => v.menu = Some(Menu::FillColor),
         _ => {}

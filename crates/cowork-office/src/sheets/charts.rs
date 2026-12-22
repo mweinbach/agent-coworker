@@ -205,7 +205,9 @@ fn read_series(e: &Element, palette: &Palette, by_line: bool) -> Series {
     series.values_ref = formula;
     series.values = numbers(values);
     series.format = format;
-    series.color = color_of(e);
+    // Points without a line between them have only the color of their marks.
+    let mark = || e.path(&["marker", "spPr", "solidFill"]);
+    series.color = color_of(e).or_else(|| palette.drawing_color(mark().filter(|_| by_line)?));
     series.point_colors = e
         .all("dPt")
         .take(1000)

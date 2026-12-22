@@ -149,6 +149,11 @@ pub enum Action {
         #[serde(default)]
         what: What,
     },
+    Move {
+        from: String,
+        to: String,
+        sheet: Option<String>,
+    },
     Replace {
         find: String,
         replace: String,
@@ -289,7 +294,8 @@ pub enum Action {
         sheet: Option<String>,
         #[serde(rename = "type")]
         kind: String,
-        series: Vec<SeriesSpec>,
+        range: Option<String>,
+        series: Option<Vec<SeriesSpec>>,
         categories: Option<String>,
         title: Option<String>,
         x_title: Option<String>,
@@ -304,9 +310,32 @@ pub enum Action {
         labels: bool,
         number_format: Option<String>,
     },
+    ChangeChart {
+        sheet: Option<String>,
+        name: String,
+        nth: Option<usize>,
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        #[serde(default, deserialize_with = "present")]
+        title: Option<Option<String>>,
+        range: Option<String>,
+        series: Option<Vec<SeriesSpec>>,
+        categories: Option<String>,
+    },
+    PlaceDrawing {
+        sheet: Option<String>,
+        name: String,
+        nth: Option<usize>,
+        at: Option<String>,
+        dx: Option<f64>,
+        dy: Option<f64>,
+        width: Option<f64>,
+        height: Option<f64>,
+    },
     DeleteDrawing {
         sheet: Option<String>,
         name: String,
+        nth: Option<usize>,
     },
     DefineName {
         name: String,
@@ -390,6 +419,11 @@ pub const USAGE: &[(&str, &str, &str)] = &[
         "copy",
         r#"{"op":"copy","from":"Budget!C2:C2","to":"Budget!C3:C20","what":"all"}"#,
         r#"Fills the target and adjusts formulas. "what" as in clear."#,
+    ),
+    (
+        "move",
+        r#"{"op":"move","from":"Budget!C2:C20","to":"Budget!E2"}"#,
+        r#"Cuts and pastes, also to another sheet. Formulas, names, charts, and rules that use the cells follow them, and what was in the new place is replaced."#,
     ),
     (
         "replace",
@@ -510,7 +544,17 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "add_chart",
         r#"{"op":"add_chart","sheet":"Budget","type":"column","title":"Costs by month","categories":"Budget!A2:A13","series":[{"name":"Budget!B1","values":"Budget!B2:B13"}],"at":"H2","width":480,"height":280}"#,
-        r#"Types: column, bar, line, area, pie, doughnut, scatter. Optional: x_title, y_title, legend (top, bottom, left, right, none), stacked, labels, number_format, and a "color" for a series. Sizes are in points."#,
+        r#"Types: column, bar, line, area, pie, doughnut, scatter. Instead of "series" and "categories", "range" can name a block such as "Budget!A1:C13" with labels in its first column and names in its first row, or parts of it such as "Budget!A1:A13,C1:C13". Optional: x_title, y_title, legend (top, bottom, left, right, none), stacked, labels, number_format, and a "color" for a series. Sizes are in points."#,
+    ),
+    (
+        "change_chart",
+        r#"{"op":"change_chart","sheet":"Budget","name":"Chart 1","type":"line","title":"Costs so far","range":"Budget!A1:B13"}"#,
+        r#"Give only what changes: "type", "title" (null removes it), and the data as in add_chart. Colors, axes, and other settings stay where the new type has them."#,
+    ),
+    (
+        "place_drawing",
+        r#"{"op":"place_drawing","sheet":"Budget","name":"Chart 1","at":"H4","width":520,"height":300}"#,
+        r#"Moves or resizes a chart, picture, or shape. "dx" and "dy" are points from the corner of the cell "at". Without "at" it stays where it is. When several have the same name, "nth" (1, 2, ...) says which one, also in change_chart and delete_drawing."#,
     ),
     (
         "delete_drawing",

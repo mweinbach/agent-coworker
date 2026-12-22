@@ -439,6 +439,244 @@ fn cells_paste_from_other_programs_and_copies_adjust_formulas() {
 }
 
 #[test]
+fn copied_cells_keep_their_look_in_other_programs() {
+    let mut rt = workbook(json!([["Name", "Cost"], ["Desk", 1200]]));
+    edit(
+        &mut rt,
+        json!({"op": "format", "range": "Data!B1:B2", "bold": true, "number_format": "#,##0"}),
+    );
+    let board = rune::clipboard::memory();
+    rt.use_clipboard(&board);
+    choose(&mut rt, "A1:B2");
+    key(&mut rt, Key::Command('c'), CMD);
+    let content = board.content().unwrap();
+    assert_eq!(content.text(), "Name\tCost\nDesk\t1,200");
+    let html = content.html().unwrap();
+    assert!(html.contains("<table") && html.contains("font-weight:bold;"));
+    assert!(html.contains(">1,200</td>"));
+
+    // The app still knows its own cells, and pastes them with all they have.
+    click(&mut rt, "D4");
+    rt.paste(content.text().to_owned());
+    settle(&mut rt);
+    assert_eq!(
+        (input(&rt, "E5"), shown(&rt, "E5")),
+        ("1200".into(), "1,200".into())
+    );
+}
+
+#[test]
+fn cut_cells_take_their_references_along_in_one_step() {
+    let mut rt = workbook(json!([[1, "=A1*2", "=SUM(A1:A2)"], [5, null, null]]));
+    let cut = |rt: &mut Rt, from: (&str, &str), to: &str| {
+        let area = (place(rt, from.0), place(rt, from.1));
+        drag(rt, area.0, area.1);
+        rt.update(|s, tx| copy(s, true, tx));
+        let text = sheet(rt).copied.as_ref().unwrap().text.clone();
+        click(rt, to);
+        rt.paste(text);
+        settle(rt);
+    };
+    cut(&mut rt, ("A1", "A2"), "E3");
+    assert_eq!(chosen(&rt), "E3:E4");
+    assert_eq!(
+        (input(&rt, "B1").as_str(), input(&rt, "C1").as_str()),
+        ("=E3*2", "=SUM(E3:E4)")
+    );
+    assert_eq!(
+        (input(&rt, "A1").as_str(), shown(&rt, "C1").as_str()),
+        ("", "6")
+    );
+    key(&mut rt, Key::Command('z'), CMD);
+    settle(&mut rt);
+    assert_eq!(
+        (input(&rt, "B1").as_str(), input(&rt, "C1").as_str()),
+        ("=A1*2", "=SUM(A1:A2)")
+    );
+    assert_eq!(
+        (input(&rt, "A2").as_str(), input(&rt, "E4").as_str()),
+        ("5", "")
+    );
+
+    // What cannot move stays, with the reason.
+    edit(&mut rt, json!({"op": "merge", "range": "Data!E3:F4"}));
+    cut(&mut rt, ("A1", "A1"), "F4");
+    assert_eq!(input(&rt, "A1"), "1");
+    let error = sheet(&rt).error.clone().unwrap_or_default();
+    assert!(error.contains("merged cells E3:F4"), "{error}");
+}
+
+/// A sheet with two columns of numbers beside their labels.
+fn plan() -> Rt {
+    workbook(json!([
+        ["Month", "Plan", "Actual"],
+        ["Jan", 5, 6],
+        ["Feb", 7, 4],
+        ["Mar", 6, 9]
+    ]))
+}
+
+fn chart(rt: &Rt) -> cowork_office::sheets::charts::Chart {
+    use cowork_office::sheets::model::DrawingKind;
+    match &sheet(rt).sheet().drawings[0].kind {
+        DrawingKind::Chart(chart) => (**chart).clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Left, top, width, and height of an element in the window.
+fn seen(rt: &Rt, key: &str) -> [f32; 4] {
+    rt.presented(key).unwrap_or_else(|| panic!("no {key}")).0
+}
+
+fn middle(rt: &Rt, key: &str) -> (f32, f32) {
+    let [x, y, w, h] = seen(rt, key);
+    (x + w / 2.0, y + h / 2.0)
+}
+
+fn press_on(rt: &mut Rt, key: &str) {
+    let at = middle(rt, key);
+    drag(rt, at, at);
+}
+
+fn write_over(rt: &mut Rt, key_name: &str, value: &str) {
+    press_on(rt, key_name);
+    key(rt, Key::Command('a'), CMD);
+    write_text(rt, value);
+    key(rt, Key::Enter, NONE);
+}
+
+#[test]
+fn a_chart_is_made_changed_and_deleted_by_hand() {
+    let mut rt = plan();
+    click(&mut rt, "B2");
+    rt.update(|s, _| drawings::insert(s, "column"));
+    settle(&mut rt);
+    let own = chart(&rt);
+    assert_eq!(own.plots[0].series.len(), 2);
+    assert_eq!(own.plots[0].series[1].name, "Actual");
+    assert!(sheet(&rt).picked.is_some());
+    assert_eq!(
+        sent(&rt).last().unwrap()["operations"][0]["operation"]["op"],
+        "add_chart"
+    );
+
+    rt.update(|s, _| drawings::set_kind(s, "line"));
+    settle(&mut rt);
+    assert!(matches!(
+        chart(&rt).plots[0].kind,
+        cowork_office::sheets::charts::PlotKind::Line(_)
+    ));
+    write_over(&mut rt, "sheet-chart-title", "Plan and actual");
+    assert_eq!(chart(&rt).title, "Plan and actual");
+    write_over(&mut rt, "sheet-chart-range", "A1:B4");
+    assert_eq!(chart(&rt).plots[0].series.len(), 1);
+
+    // A range that cannot be used stays in its field with the reason.
+    write_over(&mut rt, "sheet-chart-range", "nowhere");
+    assert!(sheet(&rt).error.as_ref().unwrap().contains("not a range"));
+    assert!(sheet(&rt).has_typed_chart());
+    key(&mut rt, Key::Escape, NONE);
+    assert!(!sheet(&rt).has_typed_chart() && sheet(&rt).error.is_none());
+
+    key(&mut rt, Key::Delete, NONE);
+    assert!(sheet(&rt).sheet().drawings.is_empty());
+    assert_eq!(input(&rt, "B2"), "5");
+    for expected in [1, 2, 2, 2, 0] {
+        key(&mut rt, Key::Command('z'), CMD);
+        let drawings = &sheet(&rt).sheet().drawings;
+        let count = if drawings.is_empty() {
+            0
+        } else {
+            chart(&rt).plots[0].series.len()
+        };
+        assert_eq!(count, expected);
+    }
+}
+
+#[test]
+fn charts_are_dragged_to_another_place_and_size() {
+    let mut rt = plan();
+    edit(
+        &mut rt,
+        json!({"op": "add_chart", "sheet": "Data", "type": "bar", "range": "A1:C4", "at": "E3", "width": 200, "height": 120}),
+    );
+    click(&mut rt, "A1");
+    let before = seen(&rt, "sheet-drawing-0-0");
+    let from = middle(&rt, "sheet-drawing-0-0");
+    // A click only chooses it, and nothing is saved.
+    let count = sent(&rt).len();
+    drag(&mut rt, from, from);
+    assert!(sheet(&rt).picked.is_some());
+    assert_eq!(sent(&rt).len(), count);
+    assert_eq!(chosen(&rt), "A1");
+
+    drag(&mut rt, from, (from.0 - 90.0, from.1 + 35.0));
+    let after = seen(&rt, "sheet-drawing-0-0");
+    let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+    assert!(
+        near(after[0], before[0] - 90.0) && near(after[1], before[1] + 35.0),
+        "{before:?} {after:?}"
+    );
+    assert!(near(after[2], before[2]) && near(after[3], before[3]));
+
+    let corner = middle(&rt, "sheet-grip-1-1-0");
+    drag(&mut rt, corner, (corner.0 + 40.0, corner.1 - 30.0));
+    let sized = seen(&rt, "sheet-drawing-0-0");
+    assert!(near(sized[0], after[0]) && near(sized[2], after[2] + 40.0));
+    assert!(near(sized[3], after[3] - 30.0), "{sized:?}");
+
+    // Keys do the same, and undo takes back one step at a time.
+    key(&mut rt, Key::Right, NONE);
+    key(&mut rt, Key::Down, SHIFT);
+    let moved = seen(&rt, "sheet-drawing-0-0");
+    assert!(moved[0] > sized[0] + 5.0 && moved[3] > sized[3] + 5.0);
+    for _ in 0..3 {
+        key(&mut rt, Key::Command('z'), CMD);
+    }
+    let undone = seen(&rt, "sheet-drawing-0-0");
+    assert!(
+        near(undone[0], after[0]) && near(undone[2], after[2]),
+        "{undone:?}"
+    );
+    assert!(sheet(&rt).picked.is_some());
+
+    // Other cells end the choice, and typing goes to the cell.
+    key(&mut rt, Key::Escape, NONE);
+    assert!(sheet(&rt).picked.is_none());
+    write_text(&mut rt, "x");
+    key(&mut rt, Key::Enter, NONE);
+    assert_eq!(input(&rt, "A1"), "x");
+}
+
+#[test]
+fn charts_have_names_and_buttons_for_everyone() {
+    let mut rt = plan();
+    edit(
+        &mut rt,
+        json!({"op": "add_chart", "sheet": "Data", "type": "pie", "range": "A1:B4", "title": "Parts", "at": "E2", "width": 200, "height": 120}),
+    );
+    press_on(&mut rt, "sheet-drawing-0-0");
+    for name in [
+        KIND_KEY,
+        "sheet-chart-title",
+        "sheet-chart-range",
+        "sheet-drawing-delete",
+    ] {
+        assert!(rt.presented(name).is_some(), "{name}");
+    }
+    press_on(&mut rt, KIND_KEY);
+    assert_eq!(sheet(&rt).menu, Some(Menu::ChartKind));
+    rt.update(|s, _| view_mut(s).unwrap().menu = None);
+    settle(&mut rt);
+    press_on(&mut rt, "sheet-drawing-delete");
+    assert!(sheet(&rt).sheet().drawings.is_empty());
+    assert!(rt.presented("sheet-drawing-card").is_none());
+}
+
+const KIND_KEY: &str = drawings::KIND;
+
+#[test]
 fn clicking_cells_puts_them_into_the_formula() {
     let mut rt = workbook(json!([[1, 2], [3, 4]]));
     click(&mut rt, "D1");

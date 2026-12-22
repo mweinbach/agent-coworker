@@ -268,7 +268,7 @@ impl Editor<'_> {
             .is_some_and(|a| (a.rows(), a.cols()) != (area.rows(), area.cols()))
     }
 
-    fn pivot_places(&mut self, sheet: usize) -> Result<Vec<(String, Area)>, String> {
+    pub fn pivot_places(&mut self, sheet: usize) -> Result<Vec<(String, Area)>, String> {
         let part = self.file.sheets[sheet].part.clone();
         let mut places = Vec::new();
         for link in self.file.package.relationships(&part)? {
@@ -284,9 +284,10 @@ impl Editor<'_> {
         Ok(places)
     }
 
-    fn shift_sheet(&mut self, sheet: usize, shift: Shift) -> Result<(), String> {
+    /// Writes out the shared formulas on a sheet and those that name it. Followers of a shared
+    /// formula can cross a change while its first cell does not.
+    pub fn expand_users(&mut self, sheet: usize) -> Result<(), String> {
         let name = self.sheet_name(sheet).to_owned();
-        // Followers of a shared formula can cross the change while its first cell does not.
         for i in 0..self.file.sheets.len() {
             let Some(xml) = &self.file.sheets[i].xml else {
                 continue;
@@ -311,6 +312,12 @@ impl Editor<'_> {
                 self.expand_shared(i, |id| wanted.contains(&id.map(str::to_owned)))?;
             }
         }
+        Ok(())
+    }
+
+    fn shift_sheet(&mut self, sheet: usize, shift: Shift) -> Result<(), String> {
+        let name = self.sheet_name(sheet).to_owned();
+        self.expand_users(sheet)?;
         let rules = self.shifted_rules(sheet, shift)?;
         self.rewrite_formulas(
             |own, f| structure_shift(f, &name, own == Some(sheet), shift),
@@ -655,8 +662,12 @@ impl Editor<'_> {
                     root.retain_elements(|e| !e.name.is_empty());
                 })?,
                 "vmlDrawing" => self.shift_document(&link.target, |root| {
-                    move_notes(root, shift.columns, |row, col| {
-                        shift.position(if shift.columns { col } else { row })
+                    move_notes(root, |row, col| {
+                        if shift.columns {
+                            Some((row, shift.position(col)?))
+                        } else {
+                            Some((shift.position(row)?, col))
+                        }
                     });
                 })?,
                 "drawing" => self.shift_document(&link.target, |root| {
@@ -674,7 +685,7 @@ impl Editor<'_> {
         Ok(())
     }
 
-    fn shift_document(
+    pub fn shift_document(
         &mut self,
         part: &str,
         change: impl FnOnce(&mut Element),
@@ -777,9 +788,25 @@ impl Editor<'_> {
                     root.elements_mut().for_each(move_ref);
                 })?,
                 "vmlDrawing" => self.shift_document(&link.target, |root| {
-                    move_notes(root, false, |row, col| Some(place(row, col)));
+                    move_notes(root, |row, col| Some((place(row, col), col)));
                 })?,
                 _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes a table off a sheet and leaves its part alone.
+    pub fn unlink_table(&mut self, sheet: usize, id: &str) -> Result<(), String> {
+        let owner = self.file.sheets[sheet].part.clone();
+        self.file.package.remove_relationship(&owner, id)?;
+        let list = &mut self.xml_mut(sheet)?.doc.root;
+        if let Some(parts) = list.child_mut("tableParts") {
+            parts.retain_elements(|p| p.rel_id("id").as_deref() != Some(id));
+            let count = parts.elements().count();
+            parts.set_attr("count", &count.to_string());
+            if count == 0 {
+                list.remove_all("tableParts");
             }
         }
         Ok(())
@@ -799,19 +826,8 @@ impl Editor<'_> {
             .and_then(|r| Area::parse(&r))
             .unwrap_or_default();
         let Some(new) = shift.area(old) else {
-            let owner = self.file.sheets[sheet].part.clone();
             self.file.package.remove(part);
-            self.file.package.remove_relationship(&owner, id)?;
-            let list = &mut self.xml_mut(sheet)?.doc.root;
-            if let Some(parts) = list.child_mut("tableParts") {
-                parts.retain_elements(|p| p.rel_id("id").as_deref() != Some(id));
-                let count = parts.elements().count();
-                parts.set_attr("count", &count.to_string());
-                if count == 0 {
-                    list.remove_all("tableParts");
-                }
-            }
-            return Ok(());
+            return self.unlink_table(sheet, id);
         };
         root.set_attr("ref", &new.to_string());
         if root
@@ -940,30 +956,31 @@ fn shift_anchor(anchor: &mut Element, shift: Shift) {
     }
 }
 
-/// Moves the boxes that show comments to the row, or the column, that `place` gives for their cell.
-fn move_notes(root: &mut Element, columns: bool, place: impl Fn(u32, u32) -> Option<u32>) {
-    let own = if columns { "Column" } else { "Row" };
-    // Left, top, right, and bottom, each followed by an offset.
-    let (first, last) = if columns { (0, 4) } else { (2, 6) };
+/// Moves the boxes that show comments to where `place` says their cell is now.
+pub fn move_notes(root: &mut Element, place: impl Fn(u32, u32) -> Option<(u32, u32)>) {
     for shape in root.elements_mut() {
         let Some(data) = shape.child_mut("ClientData") else {
             continue;
         };
         let read = |name: &str| data.child(name)?.text().trim().parse::<u32>().ok();
-        let (row, col) = (read("Row"), read("Column"));
-        let Some(cell) = (if columns { col } else { row }) else {
+        let (Some(row), Some(col)) = (read("Row"), read("Column")) else {
             continue;
         };
-        let Some(new) = place(row.unwrap_or(0), col.unwrap_or(0)) else {
+        let Some((new_row, new_col)) = place(row, col) else {
             shape.name.clear();
             continue;
         };
-        let delta = i64::from(new) - i64::from(cell);
-        if delta == 0 {
+        let by = (
+            i64::from(new_row) - i64::from(row),
+            i64::from(new_col) - i64::from(col),
+        );
+        if by == (0, 0) {
             continue;
         }
-        if let Some(e) = data.child_mut(own) {
-            e.set_text(&new.to_string());
+        for (name, value) in [("Row", new_row), ("Column", new_col)] {
+            if let Some(e) = data.child_mut(name) {
+                e.set_text(&value.to_string());
+            }
         }
         if let Some(e) = data.child_mut("Anchor") {
             let mut numbers: Vec<i64> = e
@@ -972,8 +989,10 @@ fn move_notes(root: &mut Element, columns: bool, place: impl Fn(u32, u32) -> Opt
                 .filter_map(|n| n.trim().parse().ok())
                 .collect();
             if numbers.len() == 8 {
-                numbers[first] = (numbers[first] + delta).max(0);
-                numbers[last] = (numbers[last] + delta).max(0);
+                // Left, top, right, and bottom, each followed by an offset.
+                for (at, by) in [(0, by.1), (2, by.0), (4, by.1), (6, by.0)] {
+                    numbers[at] = (numbers[at] + by).max(0);
+                }
                 let numbers: Vec<String> = numbers.iter().map(i64::to_string).collect();
                 e.set_text(&numbers.join(", "));
             }

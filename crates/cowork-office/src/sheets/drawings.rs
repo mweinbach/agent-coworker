@@ -29,7 +29,7 @@ fn read_point(e: &Element) -> AnchorPoint {
     }
 }
 
-fn read_anchor(e: &Element) -> Anchor {
+pub fn read_anchor(e: &Element) -> Anchor {
     let size = e
         .child("ext")
         .map(|x| (emu(x.number("cx")), emu(x.number("cy"))));
@@ -47,6 +47,40 @@ fn read_anchor(e: &Element) -> Anchor {
         to: e.child("to").map(read_point),
         size,
     }
+}
+
+fn is_hidden(content: &Element) -> bool {
+    let properties = content.elements().find_map(|e| e.child("cNvPr"));
+    properties.is_some_and(|p| p.flag("hidden", false))
+}
+
+/// The name of a picture, chart, or shape. Content for newer programs comes first and has it, while
+/// what stands in for it can be without one.
+pub fn name_of(anchor: &Element) -> String {
+    let mut found = None;
+    anchor.walk(&mut |e| {
+        if e.local() == "cNvPr" && found.is_none() {
+            found = e.attr("name");
+        }
+    });
+    found.unwrap_or_default()
+}
+
+/// Whether an entry of a drawing is one that `read_drawings` lists.
+pub fn is_shown(anchor: &Element) -> bool {
+    anchor.local().ends_with("Anchor") && content_of(anchor).is_some_and(|c| !is_hidden(c))
+}
+
+/// Newer kinds of content come with a picture of themselves for older programs.
+fn content_of(anchor: &Element) -> Option<&Element> {
+    anchor.elements().find_map(|e| match e.local() {
+        "AlternateContent" => e
+            .path(&["Fallback"])
+            .and_then(|f| f.elements().next())
+            .or_else(|| e.path(&["Choice"])?.elements().next()),
+        "pic" | "graphicFrame" | "sp" | "grpSp" | "cxnSp" => Some(e),
+        _ => None,
+    })
 }
 
 pub fn read_drawings(
@@ -70,21 +104,13 @@ pub fn read_drawings(
             continue;
         }
         let place = read_anchor(anchor);
-        // Newer kinds of content come with a picture of themselves for older programs.
-        let content = anchor.elements().find_map(|e| match e.local() {
-            "AlternateContent" => e
-                .path(&["Fallback"])
-                .and_then(|f| f.elements().next())
-                .or_else(|| e.path(&["Choice"])?.elements().next()),
-            "pic" | "graphicFrame" | "sp" | "grpSp" | "cxnSp" => Some(e),
-            _ => None,
-        });
-        let Some(content) = content else { continue };
-        let properties = content.elements().find_map(|e| e.child("cNvPr"));
-        if properties.is_some_and(|p| p.flag("hidden", false)) {
+        let Some(content) = content_of(anchor) else {
+            continue;
+        };
+        if is_hidden(content) {
             continue;
         }
-        let name = properties.and_then(|p| p.attr("name")).unwrap_or_default();
+        let name = name_of(anchor);
         let kind = match content.local() {
             "pic" => read_picture(content, target),
             "graphicFrame" => {

@@ -5,10 +5,11 @@ use serde_json::Value as Json;
 
 use super::cells::{Content, read_color, read_content, read_look};
 use super::chart::{KINDS, NewChart, NewSeries};
-use super::ops::{Action, BorderSpec, Look, Rule};
+use super::ops::{Action, BorderSpec, Look, Rule, SeriesSpec};
 use super::sheets::WORKBOOK_ORDER;
 use super::structure::{bounds, each_rule, resize_columns};
 use super::{Editor, element, format_number, split_range};
+use crate::sheets::chart_data;
 use crate::sheets::formula::parse::parse;
 use crate::sheets::formula::rewrite::{rename_columns, to_file, uses_name, wrapping_shift};
 use crate::sheets::formula::token::{Tok, same_name, tokenize};
@@ -18,10 +19,20 @@ use crate::sheets::styles::{Change, to_hex};
 use crate::sheets::xlsx::unescape_text;
 use crate::sheets::xml::{Document, Element};
 
-const EMU_PER_POINT: f64 = 12_700.0;
+pub const EMU_PER_POINT: f64 = 12_700.0;
 const DRAWING_SPACE: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
-const DRAWING_MAIN: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
-const CHART_SPACE: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+pub const DRAWING_MAIN: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+pub const CHART_SPACE: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+
+const MAX_SERIES: usize = 50;
+
+/// What a chart shows.
+pub struct ChartSource {
+    pub series: Vec<NewSeries>,
+    pub categories: Option<String>,
+    /// The most values that a series has.
+    pub points: u64,
+}
 
 /// What the editor has to know about a table.
 #[derive(Debug, Clone)]
@@ -144,9 +155,11 @@ impl Editor<'_> {
                 ))
             }
             Action::AddChart { .. } => self.add_chart(action),
-            Action::DeleteDrawing { sheet, name } => {
+            Action::ChangeChart { .. } => self.change_chart(action),
+            Action::PlaceDrawing { .. } => self.place_drawing(action),
+            Action::DeleteDrawing { sheet, name, nth } => {
                 let sheet = self.sheet(sheet)?;
-                self.delete_drawing(sheet, name)
+                self.delete_drawing(sheet, name, *nth)
             }
             Action::DefineName { name, refers_to } => self.define_name(name, refers_to),
             Action::DeleteName { name } => self.delete_name(name),
@@ -319,6 +332,10 @@ impl Editor<'_> {
                 }
             }
             xml.doc.root.remove_all("autoFilter");
+            if let Some(area) = area {
+                // Totals leave out the rows a filter hides.
+                self.touch(sheet, area);
+            }
             self.set_name("_xlnm._FilterDatabase", Some(sheet), None)?;
             return Ok(format!("Removed the filter of sheet \"{name}\"."));
         }
@@ -330,6 +347,7 @@ impl Editor<'_> {
         xml.doc.root.remove_all("autoFilter");
         let filter = element(xml.prefix(), "autoFilter").with("ref", area);
         xml.doc.root.insert_ordered(filter, ORDER);
+        self.touch(sheet, area);
         let target = format!("{}!{}", self.quoted_name(sheet), absolute(area));
         self.set_name("_xlnm._FilterDatabase", Some(sheet), Some(&target))?;
         Ok(format!("Added a filter to {}.", self.name_of(sheet, area)))
@@ -642,7 +660,7 @@ impl Editor<'_> {
     }
 
     /// The name of the attribute that links a sheet to other parts.
-    fn link_attribute(&mut self, sheet: usize) -> Result<String, String> {
+    pub fn link_attribute(&mut self, sheet: usize) -> Result<String, String> {
         let root = &mut self.xml_mut(sheet)?.doc.root;
         let known = root
             .attrs()
@@ -1069,45 +1087,31 @@ impl Editor<'_> {
         ))
     }
 
-    fn add_chart(&mut self, action: &Action) -> Result<String, String> {
-        let Action::AddChart {
-            sheet,
-            kind,
-            series,
-            categories,
-            title,
-            x_title,
-            y_title,
-            at,
-            width,
-            height,
-            legend,
-            stacked,
-            labels,
-            number_format,
-        } = action
-        else {
-            return Err("This is not a chart.".into());
-        };
-        if !KINDS.contains(&kind.as_str()) {
-            return Err(format!(
-                "There is no chart type \"{kind}\". Use one of: {}.",
-                KINDS.join(", ")
-            ));
+    /// What a chart shows, from a block of cells or from series that are given one by one.
+    pub fn chart_series(
+        &mut self,
+        sheet: usize,
+        is_scatter: bool,
+        range: &Option<String>,
+        series: &Option<Vec<SeriesSpec>>,
+        categories: &Option<String>,
+    ) -> Result<Option<ChartSource>, String> {
+        if let Some(range) = range {
+            if series.is_some() || categories.is_some() {
+                return Err("Give either \"range\" or \"series\", not both.".into());
+            }
+            return self.block_series(sheet, is_scatter, range).map(Some);
         }
-        if series.is_empty() || series.len() > 50 {
+        let Some(series) = series else {
+            return if categories.is_some() {
+                Err("\"categories\" needs \"series\" as well.".into())
+            } else {
+                Ok(None)
+            };
+        };
+        if series.is_empty() || series.len() > MAX_SERIES {
             return Err("\"series\" needs between 1 and 50 entries, each with \"values\".".into());
         }
-        if matches!(kind.as_str(), "pie" | "doughnut") && series.len() > 1 {
-            return Err("A round chart shows one series.".into());
-        }
-        if let Some(legend) = legend
-            && !["none", "top", "bottom", "left", "right"].contains(&legend.as_str())
-        {
-            return Err("\"legend\" is none, top, bottom, left, or right.".into());
-        }
-        let sheet = self.sheet(sheet)?;
-        self.xml(sheet)?;
         let mut points = 0;
         let mut new = Vec::new();
         for item in series {
@@ -1143,10 +1147,105 @@ impl Editor<'_> {
             .as_ref()
             .map(|c| self.chart_range(c, sheet))
             .transpose()?;
-        let chart = NewChart {
-            kind,
+        Ok(Some(ChartSource {
             series: new,
             categories: categories.map(|c| c.0),
+            points,
+        }))
+    }
+
+    /// Reads the labels, names, and values of a block of cells.
+    fn block_series(
+        &mut self,
+        sheet: usize,
+        is_scatter: bool,
+        range: &str,
+    ) -> Result<ChartSource, String> {
+        let mut own = sheet;
+        let mut blocks = Vec::new();
+        for part in chart_data::parts(range.trim().trim_start_matches('=')) {
+            let near = Some(self.sheet_name(own).to_owned());
+            let (place, area) = self.place(&part.replace('$', ""), &near)?;
+            if !blocks.is_empty() && place != own {
+                return Err("The parts of \"range\" have to be on one sheet.".into());
+            }
+            own = place;
+            blocks.push(area);
+        }
+        let known = match blocks.iter().copied().reduce(Area::union) {
+            Some(all) => self.current_values(own, all)?,
+            None => None,
+        };
+        let book = match known {
+            Some(book) => book,
+            None => self.file.read()?,
+        };
+        let data = chart_data::read_block(&book, own, &blocks, is_scatter)?;
+        if data.series.len() > MAX_SERIES {
+            return Err(format!(
+                "\"{range}\" has {} series, and a chart can show {MAX_SERIES}.",
+                data.series.len()
+            ));
+        }
+        let name = self.quoted_name(own);
+        let full = |area: Area| format!("{name}!{}", absolute(area));
+        let points = data.series.iter().map(|s| s.1.cells()).max();
+        let series = data.series.into_iter().map(|(name, values)| NewSeries {
+            name: name.map(|n| Ok(full(n))),
+            values: full(values),
+            color: None,
+        });
+        Ok(ChartSource {
+            series: series.collect(),
+            categories: data.categories.map(full),
+            points: points.unwrap_or(0),
+        })
+    }
+
+    fn add_chart(&mut self, action: &Action) -> Result<String, String> {
+        let Action::AddChart {
+            sheet,
+            kind,
+            range,
+            series,
+            categories,
+            title,
+            x_title,
+            y_title,
+            at,
+            width,
+            height,
+            legend,
+            stacked,
+            labels,
+            number_format,
+        } = action
+        else {
+            return Err("This is not a chart.".into());
+        };
+        if !KINDS.contains(&kind.as_str()) {
+            return Err(format!(
+                "There is no chart type \"{kind}\". Use one of: {}.",
+                KINDS.join(", ")
+            ));
+        }
+        if let Some(legend) = legend
+            && !["none", "top", "bottom", "left", "right"].contains(&legend.as_str())
+        {
+            return Err("\"legend\" is none, top, bottom, left, or right.".into());
+        }
+        let sheet = self.sheet(sheet)?;
+        self.xml(sheet)?;
+        let data = self.chart_series(sheet, kind == "scatter", range, series, categories)?;
+        let data = data.ok_or("A chart needs a \"range\", or \"series\" with \"values\".")?;
+        if range.is_none() && matches!(kind.as_str(), "pie" | "doughnut") && data.series.len() > 1 {
+            return Err("A round chart shows one series.".into());
+        }
+        let points = data.points;
+        let chart = NewChart {
+            kind,
+            series: data.series,
+            categories: data.categories,
             title: title.as_deref(),
             x_title: x_title.as_deref(),
             y_title: y_title.as_deref(),
@@ -1278,66 +1377,6 @@ impl Editor<'_> {
         doc.root.push(anchor);
         self.file.package.set(&drawing, doc.to_xml());
         Ok(name)
-    }
-
-    fn delete_drawing(&mut self, sheet: usize, name: &str) -> Result<String, String> {
-        let owner = self.file.sheets[sheet].part.clone();
-        let links = self.file.package.relationships(&owner)?;
-        let mut names = Vec::new();
-        for link in links.iter().filter(|l| l.kind == "drawing" && !l.external) {
-            let mut doc = self.document(&link.target)?;
-            let title = |anchor: &Element| {
-                let mut found = None;
-                anchor.walk(&mut |e| {
-                    if e.local() == "cNvPr" && found.is_none() {
-                        found = e.attr("name");
-                    }
-                });
-                found.unwrap_or_default()
-            };
-            let own: Vec<String> = doc.root.elements().map(title).collect();
-            let Some(at) = own.iter().position(|n| n == name) else {
-                names.extend(own);
-                continue;
-            };
-            let mut ids = Vec::new();
-            if let Some(anchor) = doc.root.elements().nth(at) {
-                anchor.walk(&mut |e| {
-                    ids.extend(["id", "embed", "link"].iter().filter_map(|a| e.rel_id(a)))
-                });
-            }
-            let mut index = 0;
-            doc.root.retain_elements(|_| {
-                index += 1;
-                index - 1 != at
-            });
-            let rest = doc.to_xml();
-            self.file.package.set(&link.target, rest.clone());
-            for part in self.file.package.relationships(&link.target)? {
-                // Two pictures can share one file.
-                if !ids.contains(&part.id) || rest.contains(&format!("\"{}\"", part.id)) {
-                    continue;
-                }
-                self.file
-                    .package
-                    .remove_relationship(&link.target, &part.id)?;
-                if !part.external && !self.is_used(&part.target)? {
-                    self.remove_with_children(&part.target)?;
-                }
-            }
-            return Ok(format!(
-                "Deleted \"{name}\" from sheet \"{}\".",
-                self.sheet_name(sheet)
-            ));
-        }
-        let list = if names.is_empty() {
-            "It has none.".into()
-        } else {
-            format!("It has {}.", names.join(", "))
-        };
-        Err(format!(
-            "The sheet has no picture or chart \"{name}\". {list}"
-        ))
     }
 
     fn link(
@@ -1682,7 +1721,7 @@ fn required_color(text: &str) -> Result<String, String> {
 }
 
 /// What is left of an area after another one is cut out.
-fn subtract(area: Area, cut: Area) -> Vec<Area> {
+pub fn subtract(area: Area, cut: Area) -> Vec<Area> {
     let Some(cut) = area.intersect(cut) else {
         return vec![area];
     };

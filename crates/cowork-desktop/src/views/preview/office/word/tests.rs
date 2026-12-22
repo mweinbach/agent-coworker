@@ -1,0 +1,460 @@
+//! The Word editor as someone uses it: with the pointer, the keyboard, and the toolbar.
+
+use cowork_office::docs::create::{NewDocument, create};
+use cowork_office::docs::edit::EditOptions;
+use rune::{Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, clipboard};
+use serde_json::{Value, json};
+
+use super::*;
+use crate::state::{FilePreviewState, PreviewImage, WorkspaceRecord};
+use crate::views::preview::office::{BASE64, OPEN, OfficeEditor, SAVE, poll, start};
+
+const SIZE: (f32, f32) = (640., 760.);
+
+fn docx(markdown: &str) -> Vec<u8> {
+    let spec = NewDocument {
+        markdown: Some(markdown.into()),
+        ..Default::default()
+    };
+    create(&spec, EditOptions::default()).unwrap().bytes
+}
+
+fn state() -> AppState {
+    let mut s = AppState {
+        scene_mode: true,
+        workspaces: vec![WorkspaceRecord::new("ws", "Demo", "/demo", 1)],
+        active_workspace_id: Some("ws".into()),
+        active_file_preview: Some(FilePreviewState {
+            workspace_id: "ws".into(),
+            path: "/demo/Brief.docx".into(),
+            title: "Brief.docx".into(),
+            is_binary: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    s.sync_preview_ui();
+    s
+}
+
+fn root(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let (kit, t) = crate::theme::build_kit(cx.system_dark(), false, false);
+    cx.foreground(t.text_base);
+    let Some(p) = s.active_file_preview.as_ref() else {
+        return rune::el();
+    };
+    let mut layer = Vec::new();
+    push_overlays(s, &kit, &t, &mut layer);
+    let pane = crate::views::shell::banners::build_inline_file_preview(s, p, &kit, &t, true);
+    rune_kit::root(pane, layer)
+}
+
+fn reply(version: &str, file: Option<&[u8]>) -> Value {
+    let mut reply = json!({"ok": true, "kind": "word", "pageCount": 1, "path": "/demo/Brief.docx",
+        "version": {"fingerprint": version, "size": 1, "modifiedAtMs": 1, "changeTimeMs": 2}, "blocks": []});
+    if let Some(file) = file {
+        reply["file"] = BASE64.encode(file).into();
+    }
+    reply
+}
+
+fn answer(rt: &mut Runtime<AppState>, method: &str, reply: &Value) {
+    let id = editor(rt).pending.expect("a request");
+    assert!(rt.state.handle_office_response("ws", id, method, Ok(reply)));
+    settle(rt);
+}
+
+/// Takes in finished work and draws until the layout has settled.
+fn settle(rt: &mut Runtime<AppState>) {
+    for _ in 0..4 {
+        rt.update(|s, tx| {
+            poll(s, tx);
+        });
+        rt.frame(0.016);
+    }
+}
+
+fn open(markdown: &str) -> Runtime<AppState> {
+    let mut s = state();
+    start(&mut s);
+    let mut rt = Runtime::new(s, root, SIZE, Env::new(false, 1.));
+    rt.use_clipboard(&clipboard::memory());
+    rt.frame(0.);
+    answer(&mut rt, OPEN, &reply("one", Some(&docx(markdown))));
+    assert!(word(&rt).focused, "the pages take the keyboard at once");
+    rt
+}
+
+fn editor(rt: &Runtime<AppState>) -> &OfficeEditor {
+    rt.state
+        .preview_ui
+        .office
+        .as_deref()
+        .expect("an open editor")
+}
+
+fn word(rt: &Runtime<AppState>) -> &Word {
+    editor(rt).word.as_deref().expect("an open document")
+}
+
+/// Where the first of these words are on screen: their left edge, right edge, and middle height.
+fn find(rt: &Runtime<AppState>, slot: Slot, words: &str) -> [f32; 3] {
+    let word = slot.get(&rt.state).unwrap();
+    let found = word.session.matches(words);
+    let spot = word
+        .session
+        .match_rects(found.first().unwrap_or_else(|| panic!("no {words}")))[0];
+    let key = slot.key(&format!("page-{}", spot.page));
+    let [x, y, ..] = rt.presented(&key).unwrap_or_else(|| panic!("no {key}")).0;
+    let scale = word.view.scale(word.session.placed());
+    let r = spot.rect;
+    [
+        x + r.x * scale,
+        x + (r.x + r.w) * scale,
+        y + (r.y + r.h / 2.) * scale,
+    ]
+}
+
+fn press(rt: &mut Runtime<AppState>, x: f32, y: f32) {
+    // Far enough apart that two presses are not a double click.
+    rt.frame(1.);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
+
+fn click(rt: &mut Runtime<AppState>, key: &str) {
+    let [x, y, w, h] = rt
+        .presented(key)
+        .unwrap_or_else(|| panic!("missing {key}"))
+        .0;
+    press(rt, x + w / 2., y + h / 2.);
+}
+
+fn chord(rt: &mut Runtime<AppState>, key: Key, mods: Mods) {
+    rt.key(KeyEvent { key, mods });
+    settle(rt);
+}
+
+fn key(rt: &mut Runtime<AppState>, key: Key) {
+    chord(rt, key, Mods::default());
+}
+
+fn command(rt: &mut Runtime<AppState>, c: char) {
+    let mods = Mods {
+        cmd: true,
+        ctrl: !cfg!(target_os = "macos"),
+        ..Default::default()
+    };
+    chord(rt, Key::Command(c), mods);
+}
+
+fn write(rt: &mut Runtime<AppState>, words: &str) {
+    for c in words.chars() {
+        key(rt, Key::Text(c.to_string()));
+    }
+}
+
+#[test]
+fn typing_in_the_page_splits_and_joins_paragraphs() {
+    let mut rt = open("The first line.\n\nThe second line.");
+    let [_, right, y] = find(&rt, Slot::Editor, "first");
+    press(&mut rt, right, y);
+    write(&mut rt, " new");
+    assert_eq!(word(&rt).session.paragraph(), "The first new line.");
+    key(&mut rt, Key::Enter);
+    assert_eq!(word(&rt).session.paragraph(), " line.");
+    write(&mut rt, "X");
+    key(&mut rt, Key::Backspace);
+    key(&mut rt, Key::Backspace);
+    assert_eq!(word(&rt).session.paragraph(), "The first new line.");
+    assert!(rt.state.has_unsaved_or_busy_work());
+}
+
+#[test]
+fn the_toolbar_formats_the_selection_and_leaves_the_keyboard_in_the_page() {
+    let mut rt = open("One bold word.");
+    let [left, right, y] = find(&rt, Slot::Editor, "bold");
+    let middle = (left + right) / 2.;
+    rt.pointer_move(middle, y);
+    for _ in 0..2 {
+        rt.pointer_down(middle, y);
+        rt.pointer_up(middle, y);
+    }
+    settle(&mut rt);
+    assert_eq!(word(&rt).session.selected_text(), "bold");
+    click(&mut rt, "office-Bold");
+    assert!(word(&rt).session.look().bold);
+    click(&mut rt, "office-Undo");
+    assert!(!word(&rt).session.look().bold && !editor(&rt).dirty());
+    click(&mut rt, "office-Redo");
+    assert!(word(&rt).session.look().bold && editor(&rt).dirty());
+    write(&mut rt, "big");
+    assert_eq!(word(&rt).session.paragraph(), "One big word.");
+}
+
+#[test]
+fn menus_set_a_style_and_add_a_table() {
+    let mut rt = open("A title\n\nSome words.");
+    press_words(&mut rt, "title");
+    click(&mut rt, "office-style");
+    click(&mut rt, "office-style-heading 2");
+    assert!(word(&rt).menu.is_none());
+    assert_eq!(word(&rt).session.look().style, "heading 2");
+    click(&mut rt, "office-insert");
+    click(&mut rt, "office-insert-table");
+    click(&mut rt, "table-1-2");
+    let table = word(&rt)
+        .session
+        .table()
+        .expect("the caret is in the new table");
+    assert_eq!((table.row, table.column), (0, 0));
+    write(&mut rt, "a");
+    key(&mut rt, Key::Tab);
+    write(&mut rt, "b");
+    assert_eq!(word(&rt).session.table().unwrap().column, 1);
+}
+
+fn press_words(rt: &mut Runtime<AppState>, words: &str) {
+    let [left, right, y] = find(rt, Slot::Editor, words);
+    press(rt, (left + right) / 2., y);
+}
+
+#[test]
+fn a_drag_selects_and_cut_and_paste_move_the_words() {
+    let mut rt = open("Take **these** words away.\n\nPut them here:");
+    let [left, _, y] = find(&rt, Slot::Editor, "these");
+    let [_, right, _] = find(&rt, Slot::Editor, "words ");
+    rt.pointer_move(left, y);
+    rt.pointer_down(left, y);
+    rt.pointer_move(left + 20., y);
+    rt.pointer_move(right, y);
+    rt.pointer_up(right, y);
+    settle(&mut rt);
+    assert_eq!(word(&rt).session.selected_text(), "these words ");
+    command(&mut rt, 'x');
+    assert!(word(&rt).text().contains("Take away."));
+    let [_, right, y] = find(&rt, Slot::Editor, "here:");
+    press(&mut rt, right + 30., y);
+    command(&mut rt, 'v');
+    assert_eq!(word(&rt).session.paragraph(), "Put them here:these words ");
+    press_words(&mut rt, "here:these");
+    chord(
+        &mut rt,
+        Key::Right,
+        Mods {
+            alt: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Default::default()
+        },
+    );
+    assert!(
+        word(&rt).session.look().bold,
+        "the pasted word is still bold"
+    );
+}
+
+#[test]
+fn find_steps_through_matches_and_replaces_them() {
+    let mut rt = open("A cat, a cat, and one more cat.");
+    command(&mut rt, 'f');
+    write(&mut rt, "cat");
+    let find = word(&rt).find.as_ref().unwrap();
+    assert_eq!((find.query.text.as_str(), find.found.len()), ("cat", 3));
+    key(&mut rt, Key::Enter);
+    key(&mut rt, Key::Enter);
+    assert_eq!(word(&rt).session.selected_text(), "cat");
+    assert_eq!(word(&rt).find.as_ref().unwrap().at, 1);
+    click(&mut rt, "office-replace-with");
+    write(&mut rt, "dog");
+    click(&mut rt, "office-replace");
+    assert!(word(&rt).text().contains("A cat, a dog, and one more cat."));
+    click(&mut rt, "office-replace-all");
+    assert!(word(&rt).text().contains("A dog, a dog, and one more dog."));
+    key(&mut rt, Key::Escape);
+    assert!(word(&rt).find.is_none() && word(&rt).focused);
+    assert!(editor(&rt).leave.is_none(), "Escape only closes the search");
+}
+
+#[test]
+fn a_comment_is_written_beside_the_page() {
+    let mut rt = open("Please check this number.");
+    let [left, right, y] = find(&rt, Slot::Editor, "number");
+    rt.pointer_move((left + right) / 2., y);
+    for _ in 0..2 {
+        rt.pointer_down((left + right) / 2., y);
+        rt.pointer_up((left + right) / 2., y);
+    }
+    settle(&mut rt);
+    rt.update(|s, tx| panels::write_comment(s, None, tx));
+    settle(&mut rt);
+    write(&mut rt, "Is it right?");
+    click(&mut rt, "office-comment-put");
+    let comments = word(&rt).session.comments();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].text, "Is it right?");
+    assert!(word(&rt).draft.is_none());
+    assert!(
+        rt.presented(&format!("office-comment-{}", comments[0].id))
+            .is_some()
+    );
+}
+
+#[test]
+fn an_input_method_shows_its_draft_and_commits_it() {
+    let mut rt = open("Hello.");
+    press_words(&mut rt, "Hello");
+    rt.update(|s, tx| assert!(on_ime(s, &Ime::Preedit("に".into(), None, Vec::new()), tx)));
+    settle(&mut rt);
+    assert_eq!(word(&rt).composing.as_deref(), Some("に"));
+    assert!(!editor(&rt).dirty());
+    rt.update(|s, tx| assert!(on_ime(s, &Ime::Commit("日本".into()), tx)));
+    settle(&mut rt);
+    assert!(word(&rt).composing.is_none() && word(&rt).text().contains("日本"));
+}
+
+#[test]
+fn typing_goes_on_during_a_save() {
+    let mut rt = open("Words.");
+    write(&mut rt, "a");
+    command(&mut rt, 's');
+    write(&mut rt, "b");
+    answer(&mut rt, SAVE, &reply("two", None));
+    assert!(editor(&rt).dirty(), "b is not saved yet");
+    assert_eq!(editor(&rt).version.as_ref().unwrap().fingerprint, "two");
+    assert!(word(&rt).text().contains("abWords."));
+    command(&mut rt, 's');
+    answer(&mut rt, SAVE, &reply("three", None));
+    assert!(!editor(&rt).dirty() && editor(&rt).saved);
+    click(&mut rt, "office-Undo");
+    assert!(editor(&rt).dirty(), "the file still has what was undone");
+    click(&mut rt, "office-Redo");
+    assert!(!editor(&rt).dirty());
+}
+
+#[test]
+fn a_conflict_keeps_the_edits_and_leaving_asks_first() {
+    let mut rt = open("Words.");
+    write(&mut rt, "new ");
+    command(&mut rt, 's');
+    let id = editor(&rt).pending.expect("a save");
+    assert!(
+        rt.state
+            .handle_office_response("ws", id + 1, SAVE, Err("another request"))
+    );
+    assert_eq!(editor(&rt).pending, Some(id));
+    answer(
+        &mut rt,
+        SAVE,
+        &json!({"ok": false, "error": {"kind": "conflict", "message": "File changed."}}),
+    );
+    assert!(editor(&rt).dirty() && editor(&rt).stale);
+    assert!(word(&rt).text().contains("new Words."));
+    click(&mut rt, "file-preview-close");
+    assert!(editor(&rt).leave.is_some());
+    click(&mut rt, "office-stay");
+    assert!(editor(&rt).leave.is_none() && editor(&rt).dirty());
+    click(&mut rt, "file-preview-close");
+    click(&mut rt, "office-discard");
+    assert!(rt.state.active_file_preview.is_none());
+}
+
+#[test]
+fn a_file_that_is_not_a_document_says_so() {
+    let mut s = state();
+    start(&mut s);
+    let mut rt = Runtime::new(s, root, SIZE, Env::new(false, 1.));
+    rt.frame(0.);
+    answer(&mut rt, OPEN, &reply("one", Some(b"not a zip")));
+    assert!(editor(&rt).word.is_none() && editor(&rt).error.is_some());
+    assert!(!rt.state.office_has_edits());
+}
+
+#[test]
+fn a_long_document_draws_only_pages_in_view_and_follows_the_caret() {
+    let text: String = (0..900)
+        .map(|i| format!("Paragraph {i} has a few words about the plan for this quarter.\n\n"))
+        .collect();
+    let mut rt = open(&text);
+    let pages = word(&rt).session.placed().pages.len();
+    assert!(pages > 20);
+    assert!(word(&rt).view.drawn.len() <= 5);
+    assert!(
+        rt.presented(&format!("office-page-{}", pages - 1))
+            .is_none()
+    );
+    let mut samples = Vec::new();
+    for _ in 0..30 {
+        let start = std::time::Instant::now();
+        rt.key(KeyEvent {
+            key: Key::Text("a".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.016);
+        samples.push(start.elapsed().as_secs_f64() * 1000.);
+    }
+    samples.sort_by(f64::total_cmp);
+    eprintln!(
+        "{pages} pages, 30 keystrokes: median {:.1} ms, p95 {:.1} ms",
+        samples[15], samples[28]
+    );
+    let end = Mods {
+        cmd: true,
+        ctrl: true,
+        ..Default::default()
+    };
+    chord(&mut rt, Key::End, end);
+    settle(&mut rt);
+    let last = format!("office-page-{}", pages - 1);
+    let [_, y, _, h] = rt.presented(&last).expect("the last page").0;
+    assert!(y < SIZE.1 && y + h > 0.);
+    write(&mut rt, "!");
+    assert!(
+        word(&rt).text().trim_end().ends_with(&pages.to_string())
+            || word(&rt).text().contains("quarter.!")
+    );
+}
+
+#[test]
+fn a_preview_selects_copies_and_searches_but_never_changes() {
+    let mut s = state();
+    let file = WordPreview::open(&docx("Read these words.")).unwrap();
+    let slot = Slot::Preview(file.0.id);
+    s.active_file_preview.as_mut().unwrap().image = Some(PreviewImage::Word(file));
+    let mut rt = Runtime::new(s, root, SIZE, Env::new(false, 1.));
+    let board = clipboard::memory();
+    rt.use_clipboard(&board);
+    rt.frame(0.);
+    settle(&mut rt);
+    let [left, right, y] = find(&rt, slot, "these");
+    rt.pointer_move((left + right) / 2., y);
+    for _ in 0..2 {
+        rt.pointer_down((left + right) / 2., y);
+        rt.pointer_up((left + right) / 2., y);
+    }
+    settle(&mut rt);
+    command(&mut rt, 'c');
+    assert_eq!(board.text().unwrap().as_str(), "these");
+    write(&mut rt, "x");
+    key(&mut rt, Key::Backspace);
+    let shown = slot.get(&rt.state).unwrap();
+    assert!(shown.text().contains("Read these words.") && !shown.session.dirty());
+    command(&mut rt, 'f');
+    assert_eq!(
+        slot.get(&rt.state)
+            .unwrap()
+            .find
+            .as_ref()
+            .unwrap()
+            .found
+            .len(),
+        1
+    );
+    rt.state.active_file_preview = None;
+    settle(&mut rt);
+    assert!(
+        rt.state.preview_ui.word.is_empty(),
+        "a closed preview is let go"
+    );
+}

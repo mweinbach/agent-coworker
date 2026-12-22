@@ -5,25 +5,7 @@ use rune::{Mark, MarkRange, TextEdit, edit::Block};
 
 const MARKS: [Mark; 3] = [Mark::Bold, Mark::Italic, Mark::Underline];
 
-fn paragraph(style: Option<&str>) -> Block {
-    match style {
-        Some("Title") => Block::Heading(1),
-        Some("Heading1" | "Heading 1") => Block::Heading(2),
-        Some("Heading2" | "Heading 2") => Block::Heading(3),
-        _ => Block::Paragraph,
-    }
-}
-
-pub(super) fn style_name(kind: Block) -> &'static str {
-    match kind {
-        Block::Heading(1) => "Title",
-        Block::Heading(2) => "Heading1",
-        Block::Heading(3..) => "Heading2",
-        _ => "Normal",
-    }
-}
-
-pub(super) fn input(block: &OfficeBlock, slides: bool) -> TextEdit {
+pub(super) fn input(block: &OfficeBlock) -> TextEdit {
     let mut marks = Vec::new();
     let mut add = |start, end, flags: [bool; 3]| {
         if start < end {
@@ -53,19 +35,9 @@ pub(super) fn input(block: &OfficeBlock, slides: bool) -> TextEdit {
         pos = r.end;
     }
     add(pos, block.text.len(), base);
-    let kind = if slides {
-        Block::Paragraph
-    } else {
-        paragraph(block.style.as_deref())
-    };
-    let mut e = TextEdit::from_parts(&block.text, marks, vec![kind])
+    let mut e = TextEdit::from_parts(&block.text, marks, vec![Block::Paragraph])
         .allow_marks(MARKS)
-        .allow_blocks([
-            Block::Paragraph,
-            Block::Heading(1),
-            Block::Heading(2),
-            Block::Heading(3),
-        ]);
+        .allow_blocks([Block::Paragraph]);
     e.set_caret(0);
     e
 }
@@ -73,41 +45,32 @@ pub(super) fn input(block: &OfficeBlock, slides: bool) -> TextEdit {
 pub(super) struct Field {
     pub(super) edit: TextEdit,
     saved_marks: Vec<MarkRange>,
-    saved_style: Block,
 }
 
 impl Field {
-    pub(super) fn new(block: &OfficeBlock, slides: bool) -> Self {
-        let edit = input(block, slides);
+    pub(super) fn new(block: &OfficeBlock) -> Self {
+        let edit = input(block);
         Self {
             saved_marks: edit.marks().to_vec(),
-            saved_style: edit.current_block(),
             edit,
         }
     }
 
-    pub(super) fn accept_saved(&mut self, block: &OfficeBlock, slides: bool) -> bool {
+    pub(super) fn accept_saved(&mut self, block: &OfficeBlock) -> bool {
         if self.edit.text != block.text {
             return false;
         }
-        let saved = input(block, slides);
-        if self.edit.marks() != saved.marks() || self.style() != saved.current_block() {
+        let saved = input(block);
+        if self.edit.marks() != saved.marks() {
             return false;
         }
         self.saved_marks = saved.marks().to_vec();
-        self.saved_style = saved.current_block();
         self.edit.break_history_group();
         true
     }
 
-    fn style(&self) -> Block {
-        self.edit.blocks().first().copied().unwrap_or_default()
-    }
-
     pub(super) fn dirty(&self, block: &OfficeBlock) -> bool {
-        self.edit.text != block.text
-            || self.saved_marks != self.edit.marks()
-            || self.saved_style != self.style()
+        self.edit.text != block.text || self.saved_marks != self.edit.marks()
     }
 
     pub(super) fn change(&self, block: &OfficeBlock) -> OfficeChange {
@@ -117,9 +80,6 @@ impl Field {
         };
         if self.edit.text != block.text {
             change.text = Some(self.edit.text.clone());
-        }
-        if self.style() != self.saved_style {
-            change.style = Some(style_name(self.style()).into());
         }
         let marks = self.edit.marks();
         if marks == self.saved_marks || self.edit.text.is_empty() {
@@ -184,7 +144,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let mut f = Field::new(&b, false);
+        let mut f = Field::new(&b);
         assert!(!f.dirty(&b));
         assert_eq!(f.edit.marks(), &[MarkRange::new(0..5, Mark::Bold)]);
         f.edit.set_selection(3, 5);
@@ -198,21 +158,5 @@ mod tests {
         assert!(!f.dirty(&b));
         f.edit.redo();
         assert!(f.dirty(&b));
-    }
-
-    #[test]
-    fn heading_uses_native_history_and_emits_style_only() {
-        let b = OfficeBlock {
-            text: "An overview".into(),
-            style: Some("Heading1".into()),
-            ..Default::default()
-        };
-        let mut f = Field::new(&b, false);
-        f.edit.set_block(Block::Paragraph);
-        let change = f.change(&b);
-        assert_eq!(change.style.as_deref(), Some("Normal"));
-        assert_eq!(change.text, None);
-        f.edit.undo();
-        assert!(!f.dirty(&b));
     }
 }

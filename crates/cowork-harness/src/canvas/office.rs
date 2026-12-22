@@ -64,7 +64,7 @@ impl From<ConfigError> for OfficeError {
 
 fn document_kind(path: &Path) -> Result<&'static str, OfficeError> {
     match path.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) if ext.eq_ignore_ascii_case("docx") => Ok("word"),
+        Some(ext) if ["docx", "docm"].iter().any(|w| ext.eq_ignore_ascii_case(w)) => Ok("word"),
         Some(ext) if ext.eq_ignore_ascii_case("pptx") => Ok("slides"),
         _ => Err(OfficeError::new(
             "unsupported_format",

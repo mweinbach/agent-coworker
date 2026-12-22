@@ -201,6 +201,8 @@ static SCENES: &[SceneEntry] = &[
     ("handoff", scene_handoff),
     ("comparison", scene_comparison),
     ("comparison-csv", scene_comparison_csv),
+    ("word", scene_word),
+    ("word-editor", scene_word_editor),
     ("file-starters", scene_file_starters),
     ("quick-chat", scene_quick_chat),
     ("thread-window", scene_thread_window),
@@ -489,6 +491,22 @@ fn scene_comparison_csv(state: &mut AppState) {
             preview,
         )))),
         Err(err) => eprintln!("Could not load the sample spreadsheet: {err}"),
+    }
+}
+
+fn scene_word(state: &mut AppState) {
+    show_sample_document(state, false);
+}
+
+/// `COWORK_SCENE_POPUP` opens something: style, color, table, insert, context, or find.
+fn scene_word_editor(state: &mut AppState) {
+    show_sample_document(state, true);
+}
+
+fn show_sample_document(state: &mut AppState, edit: bool) {
+    seed_vendor_handoff(state, false);
+    if let Err(err) = views::preview::office::word::example::show(state, edit) {
+        eprintln!("Could not open the sample document: {err}");
     }
 }
 
@@ -1422,6 +1440,7 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         state.shared_dirty = true;
     }
     changed |= views::preview::pdf::poll(state, tx);
+    changed |= views::preview::office::poll(state, tx);
     let (html_changed, html_actions) = state.chat_ui.html_renders.poll(
         state
             .services
@@ -1963,6 +1982,7 @@ pub fn run() {
     let main_tl_y = ((main_titlebar_h - 14.0) / 2.0).max(0.0).round();
     let mut app = App::new(app_spec())
         .modifier_keys()
+        .on_ime(views::preview::office::word::on_ime)
         .titlebar(Titlebar::new(main_titlebar_h).traffic_lights(16.0, main_tl_y))
         .keep_running()
         // ProMotion: cap motion no one is steering (streamed word fades and other ambient

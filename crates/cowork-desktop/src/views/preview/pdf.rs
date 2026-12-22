@@ -534,14 +534,14 @@ struct LatestSlot<J> {
 }
 
 /// Lazily-started single-thread worker whose pending slot keeps only the newest job.
-struct LatestWorker<J: Send + 'static> {
+pub(super) struct LatestWorker<J: Send + 'static> {
     name: &'static str,
     shared: Arc<(Mutex<LatestSlot<J>>, Condvar)>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl<J: Send + 'static> LatestWorker<J> {
-    fn new(name: &'static str) -> Self {
+    pub(super) fn new(name: &'static str) -> Self {
         Self {
             name,
             shared: Arc::new((
@@ -563,7 +563,7 @@ impl<J: Send + 'static> LatestWorker<J> {
             .pending = None;
     }
 
-    fn submit(&mut self, job: J, run: fn(J)) {
+    pub(super) fn submit(&mut self, job: J, run: fn(J)) {
         if self
             .handle
             .as_ref()
@@ -1691,7 +1691,7 @@ fn tiles_in(
     }
 }
 
-fn waker_for(s: &AppState) -> Option<Waker> {
+pub(super) fn waker_for(s: &AppState) -> Option<Waker> {
     s.services
         .poll_waker
         .as_ref()

@@ -2,71 +2,37 @@
 use std::borrow::Cow;
 
 use rune::{
-    El, Icon, Key, KeyEvent, Mark, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, col,
-    edit::Block as Paragraph, el, row, text, text_input,
+    El, Icon, Key, KeyEvent, Mark, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
+    text_input,
 };
 use rune_kit::{ControlSize, Kit, Spinner};
 
 use super::{
-    Block, Leave, OfficeEditor, finish, handle_key, request_leave, rich, save, save_as,
-    select_block, slides,
+    Leave, OfficeEditor, finish, handle_key, request_leave, rich, save, save_as, select_block,
+    slides,
 };
-use crate::state::{AppState, PreviewImage};
+use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::base::{
     ToolbarButton, danger_button, ghost_button, hairline, primary_button, secondary_button,
 };
 use crate::views::chat::icons;
 
-static UNDERLINE: Icon = Icon {
+pub(super) static UNDERLINE: Icon = Icon {
     name: "office-underline",
     view: 24.,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 3v7a6 6 0 0 0 12 0V3M4 21h16"/></g>"#,
 };
-static UNDO: Icon = Icon {
+pub(super) static UNDO: Icon = Icon {
     name: "office-undo",
     view: 24.,
     body: r#"<path d="m9 5-5 5 5 5M4 10h10a6 6 0 0 1 6 6v2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
-static REDO: Icon = Icon {
+pub(super) static REDO: Icon = Icon {
     name: "office-redo",
     view: 24.,
     body: r#"<path d="m15 5 5 5-5 5m5-5H10a6 6 0 0 0-6 6v2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
-
-pub(super) struct Row {
-    first: usize,
-    len: usize,
-    table: bool,
-}
-
-// One virtual row per paragraph or table row, with a real editable field in
-// each cell. A table cell containing several paragraphs retains each field.
-pub(super) fn rows(blocks: &[Block]) -> Vec<Row> {
-    let mut rows: Vec<Row> = Vec::new();
-    let mut last = None;
-    for (i, b) in blocks.iter().enumerate() {
-        let table_row = b
-            .label
-            .strip_prefix("Table ")
-            .and_then(|v| v.rsplit_once(','))
-            .map(|(key, _)| key);
-        if table_row.is_some()
-            && table_row == last
-            && let Some(row) = rows.last_mut()
-        {
-            row.len += 1;
-        } else {
-            rows.push(Row {
-                first: i,
-                len: 1,
-                table: table_row.is_some(),
-            });
-        }
-        last = table_row;
-    }
-    rows
-}
 
 fn focus(s: &mut AppState, i: usize, tx: &mut Tx) {
     if let Some(e) = s.preview_ui.office.as_deref_mut()
@@ -147,7 +113,7 @@ fn field_key(s: &mut AppState, i: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-fn field(s: &AppState, e: &OfficeEditor, i: usize, table: bool, t: &ThemeTokens) -> El {
+fn field(e: &OfficeEditor, i: usize, t: &ThemeTokens) -> El {
     let Some(b) = e.blocks.get(i) else {
         return el();
     };
@@ -155,14 +121,11 @@ fn field(s: &AppState, e: &OfficeEditor, i: usize, table: bool, t: &ThemeTokens)
     let edit = if let Some(f) = e.fields.get(&i) {
         &f.edit
     } else {
-        tmp = rich::input(b, e.slides);
+        tmp = rich::input(b);
         &tmp
     };
-    let title = e.slides && b.label == "Title";
-    let style = if title {
+    let style = if b.label == "Title" {
         t.title_sm
-    } else if table {
-        t.ui_small
     } else {
         TextStyle {
             line_height: 23.,
@@ -175,38 +138,17 @@ fn field(s: &AppState, e: &OfficeEditor, i: usize, table: bool, t: &ThemeTokens)
         .w_full()
         .min_w(0.)
         .gap(3.);
-    let images = s
-        .active_file_preview
-        .as_ref()
-        .and_then(|p| p.image.as_ref());
-    let mut has_picture = false;
-    if let Some(PreviewImage::Word(images)) = images {
-        for image in images.for_block(&b.id) {
-            has_picture = true;
-            let [w, h] = image.size().unwrap_or([480, 200]);
-            line = line.child(
-                el().w_full()
-                    .max_h(360.)
-                    .aspect_ratio(w as f32 / h.max(1) as f32)
-                    .pixels_fit(image.pixels(), SurfaceFit::Fit)
-                    .role("image")
-                    .label("Embedded picture"),
-            );
-        }
-    }
-    if e.slides {
-        line = line.child(
-            text(if e.block_dirty(i) {
-                format!("{} · Edited", b.label)
-            } else {
-                b.label.clone()
-            })
-            .font(t.caption)
-            .color(if selected { t.accent } else { t.text_muted })
-            .truncate(),
-        );
-    }
-    let mut edit_view = text_input(edit, style)
+    line = line.child(
+        text(if e.block_dirty(i) {
+            format!("{} · Edited", b.label)
+        } else {
+            b.label.clone()
+        })
+        .font(t.caption)
+        .color(if selected { t.accent } else { t.text_muted })
+        .truncate(),
+    );
+    let edit_view = text_input(edit, style)
         .key(format!("office-field-{i}"))
         .label(b.label.clone())
         .color(t.text_base)
@@ -246,19 +188,12 @@ fn field(s: &AppState, e: &OfficeEditor, i: usize, table: bool, t: &ThemeTokens)
             }
             modify(s, tx, |edit| edit.insert("\n"));
         })
-        .on_input_key(move |s: &mut AppState, ev, tx| field_key(s, i, ev, tx));
-    if e.slides || (e.blocks.len() == 1 && !has_picture) {
-        edit_view = edit_view.placeholder(
-            if e.slides {
-                "Add text…"
-            } else {
-                "Start writing…"
-            },
-            t.text_faint,
-        );
-    }
-    if e.slides {
-        edit_view = edit_view.padding(9.).radius(7.).fill(t.input_bg).border(
+        .on_input_key(move |s: &mut AppState, ev, tx| field_key(s, i, ev, tx))
+        .placeholder("Add text…", t.text_faint)
+        .padding(9.)
+        .radius(7.)
+        .fill(t.input_bg)
+        .border(
             1.,
             if selected && edit.focused {
                 t.focus_ring
@@ -266,49 +201,11 @@ fn field(s: &AppState, e: &OfficeEditor, i: usize, table: bool, t: &ThemeTokens)
                 t.border_muted
             },
         );
-    }
     line.child(edit_view)
 }
 
-fn word_row(s: &AppState, e: &OfficeEditor, idx: usize, t: &ThemeTokens) -> El {
-    let Some(r) = e.rows.get(idx) else {
-        return el();
-    };
-    let key = format!("office-row-{idx}");
-    if !r.table {
-        return col()
-            .key(key)
-            .w_full()
-            .py(4.)
-            .child(field(s, e, r.first, false, t));
-    }
-    let mut cells = row().key(key).w_full().min_w(0.).items_stretch();
-    let mut i = r.first;
-    while i < r.first + r.len {
-        let mut cell = col()
-            .grow(1.)
-            .shrink()
-            .w(0.)
-            .min_w(0.)
-            .padding(7.)
-            .gap(3.)
-            .border(0.5, t.border);
-        let label = &e.blocks[i].label;
-        while i < r.first + r.len && &e.blocks[i].label == label {
-            cell = cell.child(field(s, e, i, true, t));
-            i += 1;
-        }
-        cells = cells.child(cell);
-    }
-    if r.len > 4 {
-        cells = cells.min_w(128. * r.len as f32);
-        return row().w_full().min_w(0.).scroll_x().child(cells);
-    }
-    cells
-}
-
 fn body(s: &AppState, e: &OfficeEditor, t: &ThemeTokens) -> El {
-    let mut scroll = col()
+    let scroll = col()
         .key("office-body")
         .grow(1.)
         .shrink()
@@ -320,22 +217,14 @@ fn body(s: &AppState, e: &OfficeEditor, t: &ThemeTokens) -> El {
         })
         .scroll_edge_fade(8.)
         .items_center();
-    let count = if e.slides {
-        e.page_blocks().len()
-    } else {
-        e.rows.len()
-    };
+    let count = e.page_blocks().len();
     if count == 0 {
         return scroll.child(
-            text(if e.slides {
-                "This slide has no editable text."
-            } else {
-                "This document has no editable text."
-            })
-            .font(t.body)
-            .color(t.text_muted)
-            .padding(20.)
-            .wrap(),
+            text("This slide has no editable text.")
+                .font(t.body)
+                .color(t.text_muted)
+                .padding(20.)
+                .wrap(),
         );
     }
     let mut page = col()
@@ -343,46 +232,28 @@ fn body(s: &AppState, e: &OfficeEditor, t: &ThemeTokens) -> El {
         .w_full()
         .min_w(0.)
         .max_w(800.)
-        .px(if e.slides { 16. } else { 26. })
-        .py(18.);
-    if e.slides {
-        page = page.gap(12.);
-    } else {
-        scroll = scroll.fill(t.sidebar_bg).padding(10.);
-        page = page
-            .fill(t.panel_bg)
-            .radius(5.)
-            .border(1., t.border_muted)
-            .min_h(560.);
-    }
+        .px(16.)
+        .py(18.)
+        .gap(12.);
     if count > 60 {
-        let is_slides = e.slides;
         let page_index = e.page;
         let tokens = *t;
         page = page.growth(s.motion_tokens().growth_spec()).virtual_rows(
             count,
-            if is_slides { 84. } else { 40. },
+            84.,
             move |_: &AppState, i| Cow::Owned(format!("office-row-{page_index}-{i}")),
             move |s: &AppState, i| {
                 let Some(e) = s.preview_ui.office.as_deref() else {
                     return el();
                 };
-                if is_slides {
-                    e.page_blocks()
-                        .get(i)
-                        .map_or_else(el, |&idx| field(s, e, idx, false, &tokens))
-                } else {
-                    word_row(s, e, i, &tokens)
-                }
+                e.page_blocks()
+                    .get(i)
+                    .map_or_else(el, |&idx| field(e, idx, &tokens))
             },
         );
-    } else if e.slides {
-        for &i in e.page_blocks() {
-            page = page.child(field(s, e, i, false, t));
-        }
     } else {
-        for i in 0..count {
-            page = page.child(word_row(s, e, i, t));
+        for &i in e.page_blocks() {
+            page = page.child(field(e, i, t));
         }
     }
     scroll.child(page)
@@ -401,34 +272,6 @@ fn toolbar(e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {
         .px(8.)
         .py(5.);
     let sep = || el().w(1.).h(16.).mx(3.).fill(t.border_muted);
-    if !e.slides {
-        for (label, kind) in [
-            ("Body", Paragraph::Paragraph),
-            ("Title", Paragraph::Heading(1)),
-            ("H1", Paragraph::Heading(2)),
-            ("H2", Paragraph::Heading(3)),
-        ] {
-            let active = edit.is_some_and(|f| f.current_block() == kind);
-            bar = bar.child(
-                ghost_button(label)
-                    .control_size(ControlSize::Small)
-                    .expanded(active)
-                    .help(format!("Paragraph style · {}", rich::style_name(kind)))
-                    .disabled(off)
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        modify(s, tx, |field| {
-                            let (a, f) = (field.anchor, field.focus);
-                            field.set_selection(0, field.text.len());
-                            field.set_block(kind);
-                            field.set_selection(a, f);
-                        })
-                    })
-                    .build(k)
-                    .key(format!("office-style-{label}")),
-            );
-        }
-        bar = bar.child(sep());
-    }
     for (glyph, label, shortcut, mark) in [
         (&icons::BOLD, "Bold", "cmd+b", Mark::Bold),
         (&icons::ITALIC, "Italic", "cmd+i", Mark::Italic),
@@ -480,7 +323,7 @@ fn toolbar(e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {
         )
 }
 
-fn notice(e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {
+pub(super) fn notice(e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {
     let mut banner = col()
         .key("office-notice")
         .w_full()
@@ -564,6 +407,9 @@ fn notice(e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {
 }
 
 pub(crate) fn render(s: &AppState, e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {
+    if !e.slides {
+        return super::word::editor(s, e, k, t);
+    }
     let mut pane = col()
         .key("office-editor")
         .w_full()
@@ -583,9 +429,7 @@ pub(crate) fn render(s: &AppState, e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -
     if e.leave.is_some() || e.error.is_some() {
         pane = pane.child(notice(e, k, t));
     }
-    if e.slides {
-        pane = pane.child(slides::stage(s, e, k, t));
-    }
+    pane = pane.child(slides::stage(s, e, k, t));
     let status = if e.busy() {
         "Saving…"
     } else if e.dirty() {

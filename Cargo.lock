@@ -1075,6 +1075,7 @@ dependencies = [
  "cfb",
  "chrono",
  "cowork-config",
+ "cowork-office",
  "cowork-protocol",
  "cowork-visualization",
  "data-encoding",

@@ -55,6 +55,7 @@ pub fn build_overlays(
 ) -> Vec<El> {
     let scene = scene_shell_overlay(s);
     let scene = scene.as_deref();
+    crate::views::preview::office::word::push_overlays(s, k, t, &mut subview_overlays);
     if s.window_mode == WindowMode::Main {
         palette::push_command_palette(s, k, t, scene == Some("palette"), &mut subview_overlays);
         push_sidebar_search_overlay(s, k, t, scene == Some("search"), &mut subview_overlays);

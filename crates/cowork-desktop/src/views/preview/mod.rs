@@ -9,7 +9,6 @@ pub(crate) mod pdf_ocr;
 pub mod presentation;
 pub mod spreadsheet;
 pub mod state;
-pub(crate) mod word;
 
 #[cfg(test)]
 mod tests;

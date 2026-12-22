@@ -1,16 +1,21 @@
-//! Inline Word and PowerPoint editing. The workspace owns the archive and
-//! returns a versioned set of editable blocks. The UI only sends changed blocks.
+//! Inline Word and PowerPoint editing. The workspace owns the file. It sends a Word document whole,
+//! and takes the edited one back. For slides it returns a versioned set of editable blocks, and the
+//! UI only sends the changed ones.
 mod rich;
 mod slides;
 #[cfg(test)]
 mod tests;
 mod view;
+pub(crate) mod word;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::mpsc::Receiver;
 
+use cowork_office::docs::session::{self, Session};
 use cowork_protocol::file_change::FileChangeVersion;
 use cowork_protocol::office::{OfficeBlock as Block, OfficeSaveParams, OfficeSnapshot};
+use data_encoding::BASE64;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,6 +23,7 @@ use serde_json::{Value, json};
 use crate::actions::{Action, ChatAction, NativeAction, ShellAction};
 use crate::native::dialogs::build_save_canvas_dialog;
 use crate::state::{AppState, FilePreviewState};
+use crate::views::preview::pdf::waker_for;
 
 pub(crate) use view::render;
 
@@ -30,18 +36,29 @@ enum Leave {
     Navigate(Box<Action>),
 }
 
+/// A Word document being packed for saving.
+struct Encoding {
+    revision: u64,
+    save_as: Option<String>,
+    file: Option<Receiver<Result<String, String>>>,
+}
+
 #[derive(Default)]
 pub(crate) struct OfficeEditor {
     workspace: String,
     path: String,
     slides: bool,
     version: Option<FileChangeVersion>,
+    word: Option<Box<word::Word>>,
+    opening: Option<Receiver<Result<Session, String>>>,
+    encoding: Option<Encoding>,
+    /// The revision of the Word document that was sent to be saved.
+    sent: u64,
     blocks: Vec<Block>,
     // Create text buffers (including undo history) only for visited blocks.
     fields: HashMap<usize, rich::Field>,
     changed: BTreeSet<usize>,
     pages: Vec<Vec<usize>>,
-    rows: Vec<view::Row>,
     order: Vec<usize>,
     reordered: bool,
     page: usize,
@@ -63,10 +80,12 @@ impl OfficeEditor {
         }
     }
     fn dirty(&self) -> bool {
-        self.reordered || !self.changed.is_empty()
+        self.reordered
+            || !self.changed.is_empty()
+            || self.word.as_deref().is_some_and(|w| w.session().dirty())
     }
     fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.encoding.is_some() || self.opening.is_some()
     }
     fn page_blocks(&self) -> &[usize] {
         self.order
@@ -87,7 +106,7 @@ impl OfficeEditor {
         &mut self
             .fields
             .entry(i)
-            .or_insert_with(|| rich::Field::new(&self.blocks[i], self.slides))
+            .or_insert_with(|| rich::Field::new(&self.blocks[i]))
             .edit
     }
     fn did_edit(&mut self, i: usize) {
@@ -106,7 +125,7 @@ impl OfficeEditor {
     fn apply(&mut self, snapshot: OfficeSnapshot, saved: bool) {
         let content = snapshot.content;
         let old = self.blocks.get(self.selected).map(|b| b.id.as_str());
-        let mut cursor = self
+        let cursor = self
             .fields
             .get(&self.selected)
             .map(|f| (f.edit.anchor, f.edit.focus, f.edit.focused));
@@ -119,45 +138,13 @@ impl OfficeEditor {
             }
         }
         // Keep local undo stacks when the server confirmed the same paragraph.
-        // A reordered deck or a paragraph split can reassign the source IDs.
+        // A reordered deck can reassign the source IDs.
         if saved && !self.reordered && self.blocks.len() == content.blocks.len() {
             self.fields.retain(|&i, field| {
                 let block = &content.blocks[i];
-                self.blocks[i].id == block.id && field.accept_saved(block, self.slides)
+                self.blocks[i].id == block.id && field.accept_saved(block)
             });
         } else {
-            if saved
-                && !self.slides
-                && let Some((_, end, focus)) = cursor
-                && let Some(index) = selected
-            {
-                // Word turns newlines into distinct paragraphs on disk. Restore
-                // the caret in the correct new paragraph when editing resumes.
-                let offset = self
-                    .changed
-                    .range(..self.selected)
-                    .map(|&i| {
-                        self.text(i)
-                            .matches('\n')
-                            .count()
-                            .saturating_sub(self.blocks[i].text.matches('\n').count())
-                    })
-                    .sum::<usize>();
-                let text = self.text(self.selected);
-                if let Some(prefix) = text.get(..end) {
-                    let line = prefix.matches('\n').count();
-                    let target = index + offset + line;
-                    if content
-                        .blocks
-                        .get(target)
-                        .is_some_and(|b| Some(b.text.as_str()) == text.split('\n').nth(line))
-                    {
-                        selected = Some(target);
-                        let pos = prefix.rsplit('\n').next().unwrap_or_default().len();
-                        cursor = Some((pos, pos, focus));
-                    }
-                }
-            }
             self.fields.clear();
         }
         self.order = (0..pages.len()).collect();
@@ -165,7 +152,6 @@ impl OfficeEditor {
         self.pages = pages;
         self.version = Some(snapshot.version);
         self.blocks = content.blocks;
-        self.rows = view::rows(&self.blocks);
         self.changed.clear();
         self.reordered = false;
         self.stale = false;
@@ -200,14 +186,19 @@ impl OfficeEditor {
                 .map(|&i| self.fields[&i].change(&self.blocks[i]))
                 .collect(),
             slide_order: self.reordered.then(|| self.order.clone()),
+            file: None,
             save_as,
         })
     }
 }
 
+fn is_word(lower: &str) -> bool {
+    lower.ends_with(".docx") || lower.ends_with(".docm")
+}
+
 pub(crate) fn editable(p: &FilePreviewState) -> bool {
     let lower = p.path.to_ascii_lowercase();
-    lower.ends_with(".docx")
+    is_word(&lower)
         || lower.ends_with(".pptx")
         || (!p.is_binary
             && p.content.is_some()
@@ -222,7 +213,7 @@ pub(crate) fn start(s: &mut AppState) {
     let workspace_id = p.workspace_id.clone();
     let path = p.path.clone();
     let lower = path.to_ascii_lowercase();
-    if !lower.ends_with(".docx") && !lower.ends_with(".pptx") {
+    if !is_word(&lower) && !lower.ends_with(".pptx") {
         s.dispatch(Action::Chat(ChatAction::OpenCanvasDocument {
             workspace_id,
             path,
@@ -243,7 +234,7 @@ pub(crate) fn start(s: &mut AppState) {
     let id = s.send_ws_request(
         &workspace_id,
         OPEN,
-        json!({"cwd":ws.path,"path":path}),
+        json!({"cwd":ws.path,"path":path,"includeFile":!slides}),
         false,
     );
     s.preview_ui.office = Some(Box::new(OfficeEditor {
@@ -260,6 +251,10 @@ fn save(s: &mut AppState, save_as: Option<String>) {
     let Some(e) = s.preview_ui.office.as_deref() else {
         return;
     };
+    if !e.slides {
+        save_word(s, save_as);
+        return;
+    }
     let Some(ws) = s.workspaces.iter().find(|w| w.id == e.workspace) else {
         return;
     };
@@ -274,6 +269,99 @@ fn save(s: &mut AppState, save_as: Option<String>) {
             .is_none()
             .then(|| "Could not prepare these edits for saving.".into());
     }
+}
+
+/// Packs the Word document on a worker. [`poll`] sends it. Typing can go on meanwhile.
+fn save_word(s: &mut AppState, save_as: Option<String>) {
+    let (now, waker) = (s.scene_mode, waker_for(s));
+    let Some(e) = s.preview_ui.office.as_deref_mut() else {
+        return;
+    };
+    let dirty = e.dirty();
+    let Some(word) = e.word.as_deref().filter(|_| !e.busy()) else {
+        return;
+    };
+    let revision = word.session().revision();
+    if dirty {
+        let document = word.session().snapshot();
+        e.encoding = Some(Encoding {
+            revision,
+            save_as,
+            file: Some(word::background(now, waker, move || {
+                session::save(document).map(|bytes| BASE64.encode(&bytes))
+            })),
+        });
+    } else if save_as.is_some() {
+        send_word(s, revision, save_as, None);
+    }
+}
+
+fn send_word(s: &mut AppState, revision: u64, save_as: Option<String>, file: Option<String>) {
+    let Some(e) = s.preview_ui.office.as_deref() else {
+        return;
+    };
+    let workspace = e.workspace.clone();
+    let request = s
+        .workspaces
+        .iter()
+        .find(|w| w.id == workspace)
+        .zip(e.version.clone())
+        .map(|(ws, version)| OfficeSaveParams {
+            cwd: Some(ws.path.clone()),
+            path: e.path.clone(),
+            expected_file_version: version,
+            changes: Vec::new(),
+            slide_order: None,
+            file,
+            save_as,
+        });
+    let id = request.and_then(|r| s.send_ws_typed(&workspace, SAVE, &r, false));
+    if let Some(e) = s.preview_ui.office.as_deref_mut() {
+        e.pending = id;
+        e.sent = revision;
+        e.error = id
+            .is_none()
+            .then(|| "Could not prepare these edits for saving.".into());
+    }
+}
+
+/// Takes in work that finished in the background.
+pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
+    let mut changed = word::poll(s, tx);
+    let Some(e) = s.preview_ui.office.as_deref_mut() else {
+        return changed;
+    };
+    if let Some(opened) = word::finished(&mut e.opening) {
+        match opened.unwrap_or_else(|()| Err("Could not open this document.".into())) {
+            Ok(session) => {
+                e.word = Some(word::Word::editor(session));
+                tx.focus_when_shown("office-pages", false);
+            }
+            Err(problem) => {
+                e.version = None;
+                e.error = Some(problem);
+            }
+        }
+        changed = true;
+    }
+    let packed = e
+        .encoding
+        .as_mut()
+        .and_then(|j| word::finished(&mut j.file));
+    if let Some(packed) = packed
+        && let Some(job) = e.encoding.take()
+    {
+        match packed.unwrap_or_else(|()| Err("Could not prepare this document for saving.".into()))
+        {
+            Ok(file) => send_word(s, job.revision, job.save_as, Some(file)),
+            Err(problem) => {
+                e.leave = None;
+                e.error = Some(problem);
+            }
+        }
+        changed = true;
+    }
+    changed
 }
 
 fn save_as(s: &mut AppState, tx: &mut Tx) {
@@ -372,6 +460,7 @@ impl AppState {
         if !matches!(method, OPEN | SAVE) {
             return false;
         }
+        let (now, waker) = (self.scene_mode, waker_for(self));
         let Some(e) = self
             .preview_ui
             .office
@@ -421,7 +510,37 @@ impl AppState {
                 self.preview_ui.active_path = path.clone();
             }
         }
-        e.apply(snapshot, saved);
+        if e.slides {
+            e.apply(snapshot, saved);
+        } else {
+            e.version = Some(snapshot.version);
+            e.stale = false;
+            e.error = None;
+            if saved {
+                if let Some(word) = e.word.as_deref_mut() {
+                    word.session_mut().mark_saved(e.sent);
+                }
+                e.saved = true;
+            } else {
+                let file = snapshot.file.unwrap_or_default();
+                e.opening = Some(word::background(now, waker, move || {
+                    let bytes = BASE64
+                        .decode(file.as_bytes())
+                        .map_err(|_| "Could not read this document from the workspace.")?;
+                    // Comments and changes carry the name of whoever is signed in to this computer.
+                    let author = ["USER", "USERNAME"]
+                        .iter()
+                        .find_map(|name| std::env::var(name).ok())
+                        .unwrap_or_else(|| "Cowork".into());
+                    Session::open(&bytes, &author)
+                }));
+                return true;
+            }
+        }
+        // Typing went on while the file was being saved.
+        if e.dirty() {
+            e.leave = None;
+        }
         let next = e.leave.take();
         if saved && !matches!(next, Some(Leave::Navigate(_))) {
             self.refresh_editor_preview(workspace, &path);
@@ -486,6 +605,7 @@ pub(crate) fn done(s: &mut AppState) {
 pub(crate) fn escape(s: &mut AppState) {
     if let Some(e) = s.preview_ui.office.as_deref_mut()
         && e.leave.take().is_none()
+        && !e.word.as_deref_mut().is_some_and(word::Word::close_one)
     {
         done(s);
     }
@@ -505,6 +625,14 @@ pub(crate) fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.key == Key::Escape {
         escape(s);
+        // What was closed can have had the keyboard.
+        if s.preview_ui
+            .office
+            .as_deref()
+            .is_some_and(|e| e.word.is_some())
+        {
+            tx.focus("office-pages", false);
+        }
         return true;
     }
     if e.slides && matches!(ev.key, Key::PageUp | Key::PageDown) {

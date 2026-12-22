@@ -61,6 +61,8 @@ pub struct SpreadsheetPreviewData {
     pub book: Arc<Workbook>,
     /// Whether only the start of the file was read.
     pub is_partial: bool,
+    /// Whether this computer lets the file be read but not changed.
+    pub is_read_only: bool,
 }
 
 impl PartialEq for SpreadsheetPreviewData {
@@ -90,6 +92,7 @@ pub fn read_spreadsheet(
         bytes: bytes.into(),
         book: Arc::new(book),
         is_partial,
+        is_read_only: !cowork_office::spreadsheet::can_write(path),
     })
 }
 
@@ -257,6 +260,7 @@ pub(crate) struct SheetView {
     book: Arc<Workbook>,
     canvas: SheetCanvas,
     can_edit: bool,
+    is_read_only: bool,
 
     /// Where the chosen cells start and end.
     anchor: Cell,
@@ -378,7 +382,8 @@ impl SheetView {
             bytes: data.bytes.clone(),
             book: data.book.clone(),
             canvas: canvas_of(&data.book, &data.bytes, shown),
-            can_edit: can_write && is_whole && data.file_version.is_some(),
+            can_edit: can_write && is_whole && !data.is_read_only && data.file_version.is_some(),
+            is_read_only: data.is_read_only,
             anchor: (0, 0),
             head: (0, 0),
             cursor: (0, 0),

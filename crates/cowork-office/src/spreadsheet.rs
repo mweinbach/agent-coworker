@@ -28,6 +28,7 @@ use super::zip_guard::MAX_OOXML_COMPRESSED_BYTES;
 
 pub const OUTSIDE_WORKSPACE_MESSAGE: &str = "Path is outside the workspace root.";
 pub const FILE_CHANGED_MESSAGE: &str = "Spreadsheet file changed on disk; reload before saving.";
+pub const FILE_READ_ONLY_MESSAGE: &str = "This file is read-only, so it was not changed.";
 pub const MAX_WORKBOOK_SNAPSHOT_CELLS: usize = 50_000;
 pub const MAX_SNAPSHOT_ROWS_PER_SHEET: usize = 2_000;
 pub const MAX_SNAPSHOT_COLS_PER_SHEET: usize = 200;
@@ -384,6 +385,30 @@ struct FileStatIdentity {
     size: u64,
     mtime_ns: i128,
     ctime_ns: i128,
+}
+
+/// Whether this process may change a file. A save replaces the file, which would work even for one
+/// that is marked read-only.
+pub fn can_write(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `path` is a string that ends in NUL and lives until the call returns.
+        let denied = unsafe { libc::access(path.as_ptr(), libc::W_OK) } != 0;
+        // Other problems, such as a missing file, are for the reader and the writer to report.
+        !denied
+            || !matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EACCES | libc::EPERM | libc::EROFS)
+            )
+    }
+    #[cfg(not(unix))]
+    {
+        fs::metadata(path).map_or(true, |meta| !meta.permissions().readonly())
+    }
 }
 
 fn stat_identity(meta: &fs::Metadata) -> FileStatIdentity {
@@ -1071,6 +1096,9 @@ fn write_file_atomic_checked(
         .unwrap_or("spreadsheet");
     let tmp = parent.join(format!(".{base}.{}.tmp", Uuid::new_v4()));
     let write_res = (|| -> Result<FileChangeVersion, String> {
+        if !can_write(file_path) {
+            return Err(FILE_READ_ONLY_MESSAGE.to_owned());
+        }
         let orig_meta = fs::symlink_metadata(file_path).map_err(|e| e.to_string())?;
         if orig_meta.file_type().is_symlink()
             || !orig_meta.is_file()
@@ -1096,6 +1124,9 @@ fn write_file_atomic_checked(
             || stat_identity(&current_meta) != source_id
         {
             return Err(FILE_CHANGED_MESSAGE.to_owned());
+        }
+        if !can_write(file_path) {
+            return Err(FILE_READ_ONLY_MESSAGE.to_owned());
         }
         // Renaming changes the version, and the open file still is the one that was written.
         fs::rename(&tmp, file_path).map_err(|e| e.to_string())?;
@@ -1350,6 +1381,17 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), b"new");
         let after = fs::symlink_metadata(&file).unwrap();
         assert_eq!(after.permissions().mode() & 0o777, 0o640);
+
+        // Replacing the file would work, but it is marked read-only.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        // A superuser may change every file.
+        if !can_write(&file) {
+            let id = stat_identity(&fs::symlink_metadata(&file).unwrap());
+            let refused = write_file_atomic_checked(&file, b"newer", id).unwrap_err();
+            assert_eq!(refused.message, FILE_READ_ONLY_MESSAGE);
+            assert_eq!(fs::read(&file).unwrap(), b"new");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
 
         let target = dir.path().join("target.csv");
         fs::write(&target, b"target").unwrap();

@@ -537,6 +537,8 @@ pub(super) fn status(v: &SheetView) -> &'static str {
         "Saved"
     } else if v.can_edit {
         ""
+    } else if v.is_read_only {
+        "This file is read-only"
     } else if v.book.kind == FileKind::Xlsx || v.is_text_file() {
         "Only part of this file is open, so it can only be read"
     } else {

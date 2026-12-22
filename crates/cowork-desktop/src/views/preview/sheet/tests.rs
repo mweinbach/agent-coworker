@@ -825,3 +825,31 @@ fn nothing_can_change_while_the_file_is_loaded_again() {
     key(&mut rt, Key::Enter, NONE);
     assert_eq!(sent(&rt).last().unwrap()["expectedFileVersion"], "v9");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_marked_read_only_cannot_be_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.csv");
+    std::fs::write(&path, "a,1\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if cowork_office::spreadsheet::can_write(&path) {
+        // A superuser may change every file.
+        return;
+    }
+    let mut data = read_spreadsheet(&path, b"a,1\n".to_vec(), false).unwrap();
+    data.file_version = Some(json!("v0"));
+    let mut state = state("a.csv", b"a,1\n".to_vec());
+    state.active_file_preview.as_mut().unwrap().spreadsheet = Some(data);
+    state.preview_ui.sheet = None;
+    state.sync_preview_ui();
+    let mut rt = runtime(state);
+    click(&mut rt, "A1");
+    write_text(&mut rt, "x");
+    key(&mut rt, Key::Enter, NONE);
+    key(&mut rt, Key::Delete, NONE);
+    assert_eq!(input(&rt, "A1"), "a");
+    assert!(sent(&rt).is_empty());
+    assert_eq!(bars::status(sheet(&rt)), "This file is read-only");
+}

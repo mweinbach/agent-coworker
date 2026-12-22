@@ -267,3 +267,25 @@ async fn plain_text_is_not_written_into_documents() {
     assert_eq!(fs::read(f.ws.join("plan.docx")).unwrap(), original);
     assert!(!f.ws.join("new.XLSX").exists());
 }
+
+#[tokio::test]
+async fn office_to_pdf_never_replaces_a_file_and_explains_bad_paths() {
+    let f = fixture();
+    fs::write(f.ws.join("plan.docx"), docx(&["First"])).unwrap();
+    fs::write(f.ws.join("taken.pdf"), "mine").unwrap();
+    for (file, output, says) in [
+        ("plan.docx", "taken.pdf", "already exists"),
+        ("plan.docx", "plan.txt", "must end in .pdf"),
+        ("taken.pdf", "new.pdf", "already a PDF"),
+        ("notes.txt", "new.pdf", "office_to_pdf opens"),
+    ] {
+        let error = f
+            .run("office_to_pdf", json!({ "file": file, "output": output }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(says), "{error}");
+    }
+    assert_eq!(fs::read(f.ws.join("taken.pdf")).unwrap(), b"mine");
+    assert!(!f.ws.join("new.pdf").exists());
+}

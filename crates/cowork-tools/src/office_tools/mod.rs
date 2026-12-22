@@ -11,6 +11,7 @@
 mod docs;
 mod sheets;
 mod slides;
+mod to_pdf;
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,7 @@ pub fn all_office_tools() -> Vec<Arc<dyn BuiltinTool>> {
     let mut tools = sheets::tools();
     tools.extend(docs::tools());
     tools.extend(slides::tools());
+    tools.extend(to_pdf::tools());
     tools
 }
 

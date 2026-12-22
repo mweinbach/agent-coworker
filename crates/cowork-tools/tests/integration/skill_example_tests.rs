@@ -217,6 +217,21 @@ async fn pdf_skill_examples_run() {
     assert!(text("report-full.pdf").await.contains("Appendix"));
 }
 
+/// A workbook with the macro that the examples run.
+fn orders() -> Vec<u8> {
+    use cowork_office::sheets::vba::{ModuleKind, sample::with_macros};
+    let code = "Sub AddTotals()
+    Dim title As String
+    title = InputBox(\"Title of the total?\", , \"Total\")
+    If MsgBox(\"Add \" & title & \"?\", vbYesNo) = vbNo Then Exit Sub
+    Range(\"A1\").Value = title
+    Range(\"B1\").Formula = \"=SUM(B2:B9)\"
+End Sub
+";
+    let plain = cowork_office::sheets::write::blank_xlsx(&["Orders".to_owned()]).unwrap();
+    with_macros(&plain, &[("Module1", ModuleKind::Standard, code)]).unwrap()
+}
+
 #[tokio::test]
 async fn spreadsheet_skill_examples_run() {
     let tmp = tempfile::tempdir().unwrap();
@@ -224,12 +239,15 @@ async fn spreadsheet_skill_examples_run() {
     let (home, ws) = (base.join("home"), base.join("ws"));
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&ws).unwrap();
-    let ctx =
+    let mut ctx =
         ToolExecutionContext::new_for_tests(home, ws.clone(), ProviderName::Openai, "gpt-5.4");
+    // Running a macro needs an approval, and nobody can be asked here.
+    ctx.yolo = true;
     let tools = create_builtin_tools(&ctx);
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let old = root.join("crates/cowork-office/tests/fixtures/workbook.xls");
     fs::copy(old, ws.join("old.xls")).unwrap();
+    fs::write(ws.join("orders.xlsm"), orders()).unwrap();
 
     let examples = examples("spreadsheets");
     assert!(examples.len() >= 15, "{}", examples.len());

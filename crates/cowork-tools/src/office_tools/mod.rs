@@ -6,6 +6,7 @@
 //! so that text and pictures taken from a file are always marked as untrusted.
 
 mod docs;
+mod macros;
 mod sheets;
 mod slides;
 mod to_pdf;
@@ -33,6 +34,7 @@ pub(crate) const MAX_RENDERED_PAGES: usize = 8;
 /// Every Office tool. Tools that write check `read_only_role` themselves through [`write_file`].
 pub fn all_office_tools() -> Vec<Arc<dyn BuiltinTool>> {
     let mut tools = sheets::tools();
+    tools.extend(macros::tools());
     tools.extend(docs::tools());
     tools.extend(slides::tools());
     tools.extend(to_pdf::tools());

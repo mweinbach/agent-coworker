@@ -143,7 +143,16 @@ fn edit_text(bytes: &[u8], source: &str, output: &str, ops: &[EditOp]) -> Result
     if book.sheets[0].truncated {
         return Err("The file is too large to edit.".into());
     }
-    let edited = edit_xlsx(&write::to_xlsx(&book)?, ops)?;
+    let workbook = write::to_xlsx(&book)?;
+    // Without operations, only the kind of text file changes.
+    let edited = if ops.is_empty() {
+        Edited {
+            bytes: workbook,
+            report: EditReport::default(),
+        }
+    } else {
+        edit_xlsx(&workbook, ops)?
+    };
     let result = read(&edited.bytes, "book.xlsx")?;
     let sheet = &result.sheets[0];
     let mut notes = Vec::new();
@@ -215,6 +224,20 @@ mod tests {
         assert_eq!(sheet.cell(1, 0).unwrap().value, Value::text("001"));
         assert_eq!(book.shown(sheet.cell(1, 2).unwrap()).text, "10.50");
         assert!(book.style(sheet.cell(0, 0).unwrap().style).font.bold);
+    }
+
+    #[test]
+    fn text_files_change_their_kind_without_operations() {
+        let to = |source, bytes: &[u8], output| {
+            let saved = save(source, bytes, output, json!([])).unwrap();
+            String::from_utf8(saved.bytes).unwrap()
+        };
+        let tabs = to("a.csv", b"id,name\n001,\"Red, big\"\n", "a.tsv");
+        assert_eq!(tabs, "id\tname\n001\tRed, big\n");
+        assert_eq!(
+            to("a.tsv", tabs.as_bytes(), "b.csv"),
+            "id,name\n001,\"Red, big\"\n"
+        );
     }
 
     #[test]

@@ -751,3 +751,29 @@ fn random_tracked_edits_can_all_be_rejected_or_accepted() {
         assert!(s.changes().is_empty());
     }
 }
+
+#[test]
+fn blocks_go_where_the_caret_is() {
+    for (offset, above, below) in [(0, "", "abcd"), (2, "ab", "cd"), (4, "abcd", "")] {
+        let mut s = open("abcd");
+        times(offset, || s.go(Motion::Character(Side::Forward), false));
+        s.insert_table(1, 1).unwrap();
+        let shown = text(&s);
+        let (first, last) = (shown.find('|').unwrap(), shown.rfind('|').unwrap());
+        assert_eq!(shown[..first].trim(), above, "{shown}");
+        assert_eq!(shown[last + 1..].trim(), below, "{shown}");
+    }
+    let mut s = open("abcd");
+    s.insert_page_break().unwrap();
+    s.insert("x").unwrap();
+    assert!(text(&s).ends_with("xabcd"), "{}", text(&s));
+    let mut s = open("abcd");
+    times(2, || s.go(Motion::Character(Side::Forward), false));
+    s.insert_page_break().unwrap();
+    s.insert("x").unwrap();
+    assert!(
+        text(&s).starts_with("ab\n") && text(&s).ends_with("\nxcd"),
+        "{}",
+        text(&s)
+    );
+}

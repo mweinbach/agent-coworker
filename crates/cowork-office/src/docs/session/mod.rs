@@ -885,7 +885,9 @@ impl Session {
         Ok(())
     }
 
-    fn insert_block(&mut self, block: serde_json::Value) -> Result<(), String> {
+    /// Says whether a paragraph from the caret on stays below the new block.
+    fn insert_block(&mut self, block: serde_json::Value) -> Result<bool, String> {
+        let mut is_before = false;
         self.change(None, |s| {
             s.remove_selection()?;
             let here = s.focus.block.clone();
@@ -895,12 +897,9 @@ impl Session {
             if half {
                 s.split()?;
             }
-            // An empty paragraph, or the second half, stays below for text that follows.
-            let side = if half || text.is_empty() {
-                "before"
-            } else {
-                "after"
-            };
+            // The text after the caret stays below. So does an empty paragraph, for text to come.
+            is_before = half || s.focus.offset == 0;
+            let side = if is_before { "before" } else { "after" };
             let op = json!({"op": "insert", side: s.focus.block, "blocks": [block]});
             let op = Op::deserialize(&op).map_err(|e| e.to_string())?;
             let new = s.run(&op)?;
@@ -912,7 +911,8 @@ impl Session {
             };
             s.anchor = s.focus.clone();
             Ok(())
-        })
+        })?;
+        Ok(is_before)
     }
 
     fn first_paragraph(&self, at: &super::edit::At) -> Result<String, String> {
@@ -926,19 +926,24 @@ impl Session {
 
     pub fn insert_table(&mut self, rows: usize, columns: usize) -> Result<(), String> {
         let cells = vec![vec![""; columns.clamp(1, 63)]; rows.clamp(1, 500)];
-        self.insert_block(json!({"type": "table", "rows": cells}))
+        self.insert_block(json!({"type": "table", "rows": cells}))?;
+        Ok(())
     }
 
     pub fn insert_picture(&mut self, name: &str, bytes: Arc<[u8]>) -> Result<(), String> {
         self.editor.options.pictures.insert(name.to_owned(), bytes);
         let done = self.insert_block(json!({"type": "image", "path": name}));
         self.editor.options.pictures.remove(name);
-        done
+        done.map(|_| ())
     }
 
     pub fn insert_page_break(&mut self) -> Result<(), String> {
-        self.insert_block(json!({"type": "page_break"}))?;
+        let is_before = self.insert_block(json!({"type": "page_break"}))?;
         self.go(Motion::Character(Side::Forward), false);
+        if is_before {
+            // From the end of the break's own paragraph to the text that moved to the next page
+            self.go(Motion::Character(Side::Forward), false);
+        }
         Ok(())
     }
 

@@ -1233,3 +1233,49 @@ fn cleared_formats_do_not_return_from_rows_and_columns() {
     );
     assert_eq!(shown(&read(&edited.bytes), "S", "A2:B2"), ["7", "7%"]);
 }
+
+#[test]
+fn random_numbers_change_with_every_edit() {
+    let ops = json!([{"op": "set", "cells": {"A1": "=RAND()", "B1": "=A1*2", "C1": "=SEQUENCE(RANDBETWEEN(1,40))"}}]);
+    let mut bytes = edit(&new_book(&["S"]), ops).bytes;
+    let mut seen = std::collections::BTreeSet::new();
+    for i in 0..8 {
+        let edited = edit(&bytes, json!([{"op": "set", "range": "F1", "value": i}]));
+        assert_eq!(edited.report.kept_total, 0);
+        bytes = edited.bytes;
+        let book = read(&bytes);
+        let number = |col| {
+            book.sheets[0]
+                .cell(0, col)
+                .unwrap()
+                .value
+                .as_number()
+                .unwrap()
+        };
+        assert!((number(1) - number(0) * 2.0).abs() < 1e-12);
+        seen.insert(number(0).to_bits());
+    }
+    assert_eq!(seen.len(), 8);
+}
+
+#[test]
+fn names_can_fill_several_cells() {
+    let edited = edit(
+        &new_book(&["S"]),
+        json!([
+            {"op": "define_name", "name": "Nums", "refers_to": "=LAMBDA(n,SEQUENCE(n))"},
+            {"op": "define_name", "name": "Three", "refers_to": "=SEQUENCE(3)"},
+            {"op": "define_name", "name": "Rate", "refers_to": "=0.5"},
+            {"op": "set", "cells": {"A1": "=Nums(3)", "B1": "=Three", "C1": "=Rate*2", "D1": "=SUM(Nums(4))"}},
+        ]),
+    );
+    let book = read(&edited.bytes);
+    assert_eq!(shown(&book, "S", "A1:A3"), ["1", "2", "3"]);
+    assert_eq!(shown(&book, "S", "B1:B3"), ["1", "2", "3"]);
+    assert_eq!(shown(&book, "S", "C1:D1"), ["1", "10"]);
+    let array = |col| book.sheets[0].cell(0, col).unwrap().array().is_some();
+    assert_eq!(
+        [array(0), array(1), array(2), array(3)],
+        [true, true, false, false]
+    );
+}

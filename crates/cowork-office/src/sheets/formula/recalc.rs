@@ -185,7 +185,7 @@ impl<'a> Calculation<'a> {
         }
         let dirty = match scope {
             Scope::All => vec![true; formulas.len()],
-            Scope::Changed(places) => find_dirty(book, &formulas, places),
+            Scope::Changed(places) => find_dirty(book, &formulas, places, false),
         };
         let mut waiting = Waiting {
             sheets: vec![BTreeMap::new(); book.sheets.len()],
@@ -226,7 +226,7 @@ impl<'a> Calculation<'a> {
                 }
                 break;
             }
-            let dirty = find_dirty(self.book, &self.formulas, &grown);
+            let dirty = find_dirty(self.book, &self.formulas, &grown, true);
             for (key, id) in &self.owners {
                 if dirty[*id] {
                     self.waiting.insert(*key);
@@ -571,32 +571,40 @@ fn places_in(book: &Workbook, key: Key, expr: &Expr, depth: u32, places: &mut Ve
     }
 }
 
-/// Whether the formula's result can change although no cell it names did.
-fn is_volatile(book: &Workbook, key: Key, expr: &Expr, depth: u32) -> bool {
-    let check = |expr: &Expr| is_volatile(book, key, expr, depth);
+/// Whether the formula's result can change although no cell it names did. `random` says whether
+/// new random numbers count.
+fn is_volatile(book: &Workbook, key: Key, expr: &Expr, depth: u32, random: bool) -> bool {
+    let check = |expr: &Expr| is_volatile(book, key, expr, depth, random);
     match expr {
         Expr::Value(_) | Expr::Missing | Expr::Array(_) | Expr::Reference(..) => false,
         Expr::Table(..) => false,
         Expr::Name(prefix, name) => named(book, key, prefix.as_ref(), name).is_some_and(|expr| {
-            depth >= MAX_NAME_DEPTH || is_volatile(book, key, &expr, depth + 1)
+            depth >= MAX_NAME_DEPTH || is_volatile(book, key, &expr, depth + 1, random)
         }),
         Expr::Range(..) | Expr::Spill(_) => true,
         Expr::Negate(a) | Expr::Plus(a) | Expr::Percent(a) | Expr::Single(a) => check(a),
         Expr::Binary(_, a, b) | Expr::Intersect(a, b) => check(a) || check(b),
         Expr::Union(parts) => parts.iter().any(check),
         Expr::Call(name, args) => {
-            matches!(
-                name.as_str(),
-                "TODAY" | "NOW" | "OFFSET" | "INDIRECT" | "CELL" | "SHEETS"
-            ) || args.iter().any(check)
-                || (find(name).is_none() && check(&Expr::Name(None, name.clone())))
+            let changes = match name.as_str() {
+                "TODAY" | "NOW" | "OFFSET" | "INDIRECT" | "CELL" | "SHEETS" => true,
+                "RAND" | "RANDBETWEEN" => random,
+                _ => find(name).is_none() && check(&Expr::Name(None, name.clone())),
+            };
+            changes || args.iter().any(check)
         }
         Expr::Invoke(callee, args) => check(callee) || args.iter().any(check),
     }
 }
 
-/// The formulas that need a new value after cells changed.
-fn find_dirty(book: &Workbook, formulas: &[Formula], places: &[(usize, Area)]) -> Vec<bool> {
+/// The formulas that need a new value after cells changed. With `again`, the places are filled by
+/// arrays that are up to date, and random numbers stay as they are.
+fn find_dirty(
+    book: &Workbook,
+    formulas: &[Formula],
+    places: &[(usize, Area)],
+    again: bool,
+) -> Vec<bool> {
     let mut dirty = vec![false; formulas.len()];
     let mut queue = Vec::new();
     let mut by_cell: HashMap<Key, Vec<usize>> = HashMap::new();
@@ -607,13 +615,14 @@ fn find_dirty(book: &Workbook, formulas: &[Formula], places: &[(usize, Area)]) -
         let has_no_value = book.sheets[sheet]
             .cell(row, col)
             .is_none_or(|c| c.value.is_empty());
-        let touched = places
-            .iter()
-            .any(|(s, area)| *s == sheet && area.intersect(own).is_some());
+        let touched = !again
+            && places
+                .iter()
+                .any(|(s, area)| *s == sheet && area.intersect(own).is_some());
         let volatile = formula
             .expr
             .as_ref()
-            .map_or(true, |expr| is_volatile(book, formula.key, expr, 0));
+            .map_or(true, |expr| is_volatile(book, formula.key, expr, 0, !again));
         if has_no_value || touched || volatile || uses_any(formula, places) {
             dirty[id] = true;
             queue.push(id);
@@ -751,11 +760,12 @@ fn need_of(book: &Workbook, key: Key, expr: &Expr, scalar: bool) -> ArrayNeed {
         Expr::Binary(_, a, b) => of(a, true).max(of(b, true)),
         Expr::Call(name, args) => {
             let Some(function) = find(name) else {
-                return args
-                    .iter()
-                    .map(|a| of(a, false))
-                    .max()
-                    .unwrap_or(ArrayNeed::No);
+                // A name can stand for a LAMBDA, which can give an array.
+                let own = match named(book, key, None, name) {
+                    Some(_) => ArrayNeed::IfLarge,
+                    None => ArrayNeed::No,
+                };
+                return args.iter().map(|a| of(a, false)).fold(own, Ord::max);
             };
             const MANY: &[&str] = &[
                 "FREQUENCY",
@@ -792,6 +802,10 @@ fn need_of(book: &Workbook, key: Key, expr: &Expr, scalar: bool) -> ArrayNeed {
             .max()
             .unwrap_or(ArrayNeed::No)
             .max(ArrayNeed::IfLarge),
+        Expr::Name(prefix, name) if scalar => match named(book, key, prefix.as_ref(), name) {
+            None | Some(Expr::Value(_) | Expr::Reference(..)) => ArrayNeed::No,
+            Some(_) => ArrayNeed::IfLarge,
+        },
         _ => ArrayNeed::No,
     }
 }

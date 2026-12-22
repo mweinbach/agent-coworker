@@ -8,7 +8,7 @@ use unicode_bidi::{BidiInfo, Level};
 use unicode_linebreak::{BreakOpportunity, linebreaks};
 
 use super::fonts::{Face, FontBook};
-use super::{Color, Op, Rect, Stroke};
+use super::{Color, Op, Rect, Stroke, symbols};
 
 /// Stands for an inline object in run text. Give the run an [`InlineObject`] with its size.
 pub const OBJECT_CHAR: char = '\u{FFFC}';
@@ -167,6 +167,8 @@ pub struct Glyph {
     pub x: f32,
     pub y: f32,
     pub advance: f32,
+    /// Where the characters it draws start in the run's text, in bytes.
+    pub text: u32,
 }
 
 /// Glyphs that share a face, size, and color. `x` and `y` place the start of the baseline.
@@ -391,6 +393,18 @@ fn joins_previous(c: char) -> bool {
         | 0x1f3fb..=0x1f3ff | 0xe0100..=0xe01ef)
 }
 
+/// The character to draw for one written in a symbol font: its private code when `face` is that
+/// font, or the real character it stands for.
+fn drawn_symbol(face: &Face, style: &TextStyle, c: char) -> char {
+    if face.family.eq_ignore_ascii_case(style.family.trim())
+        && let Some(private) = symbols::private(c)
+        && face.has_char(private)
+    {
+        return private;
+    }
+    symbols::unicode(&style.family, c).unwrap_or(c)
+}
+
 fn shape_segment(
     book: &FontBook,
     joined: &StyledText<'_>,
@@ -416,8 +430,14 @@ fn shape_segment(
             Some(family) if is_east_asian(c) => family,
             _ => &style.family,
         };
+        let symbols = symbols::is_symbol_family(&style.family);
         let pick = |c: char| {
             let main = book.face(family(c), style.bold, style.italic);
+            let c = if symbols {
+                drawn_symbol(&main, style, c)
+            } else {
+                c
+            };
             if main.has_char(c) || c.is_control() || c.is_whitespace() {
                 main
             } else {
@@ -458,7 +478,7 @@ fn shape_segment(
                 && bidi.levels[next] == level
                 && c != '\t'
                 && !(c == OBJECT_CHAR && joined.runs[run].object.is_some())
-                && (joins_previous(c) || c.is_whitespace() || pick(c).id == face.id);
+                && (joins_previous(c) || pick(c).id == face.id);
             if !same {
                 break;
             }
@@ -496,7 +516,13 @@ fn shape_item(
     clusters: &mut Vec<Cluster>,
 ) {
     let mut buffer = Buffer::new();
-    buffer.push_str(text);
+    if symbols::is_symbol_family(&style.family) {
+        for (at, c) in text.char_indices() {
+            buffer.push(drawn_symbol(&face, style, c).into(), at as u32);
+        }
+    } else {
+        buffer.push_str(text);
+    }
     buffer.set_direction(if level.is_rtl() {
         Direction::RightToLeft
     } else {
@@ -520,6 +546,7 @@ fn shape_item(
     .is_ok();
     let scale = style.size / face.units_per_em();
     let x_scale = scale * face.x_scale;
+    let has_bitmaps = face.has_bitmaps();
     let mut glyphs = Vec::new();
     // Glyph clusters as (byte offset, glyph range), in visual order.
     let mut groups: Vec<(usize, Range<usize>)> = Vec::new();
@@ -530,11 +557,19 @@ fn shape_item(
                 Some((cluster, range)) if *cluster == at => range.end += 1,
                 _ => groups.push((at, glyphs.len()..glyphs.len() + 1)),
             }
+            let mut advance = position.x_advance as f32 * x_scale;
+            if has_bitmaps
+                && advance > 0.0
+                && let Some(drawn) = face.bitmap_advance(info.glyph_id)
+            {
+                advance = advance.min(drawn * style.size);
+            }
             glyphs.push(Glyph {
                 id: info.glyph_id,
                 x: position.x_offset as f32 * x_scale,
                 y: -(position.y_offset as f32) * scale - style.baseline_shift,
-                advance: position.x_advance as f32 * x_scale,
+                advance,
+                text: 0,
             });
         }
     }
@@ -856,14 +891,19 @@ fn place_line(
                     for glyph in &item.glyphs[cluster.glyphs.clone()] {
                         run.glyphs.glyphs.push(Glyph {
                             x: pen + glyph.x,
+                            text: run.glyphs.text.len() as u32,
                             ..*glyph
                         });
                         pen += glyph.advance;
                     }
                     run.glyphs.width = x + cluster.advance + extra - run.glyphs.x;
-                    run.glyphs
-                        .text
-                        .push_str(&joined.text[cluster.range.clone()]);
+                    let source = &joined.text[cluster.range.clone()];
+                    if symbols::is_symbol_family(&style.family) {
+                        let real = |c| symbols::unicode(&style.family, c).unwrap_or(c);
+                        run.glyphs.text.extend(source.chars().map(real));
+                    } else {
+                        run.glyphs.text.push_str(source);
+                    }
                 }
                 placed[index].width += extra;
                 x += extra;
@@ -925,6 +965,7 @@ fn leader_run(
             x: at - x,
             y: 0.0,
             advance: step,
+            text: 0,
         });
         at += step;
     }

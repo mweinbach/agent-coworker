@@ -15,7 +15,9 @@ use crate::context::{
     assert_read_path_allowed, assert_write_path_allowed, lexical_tool_path,
     normalize_and_validate_args, resolve_tool_path,
 };
+use crate::document_text::{DocumentKind, stream_document_text};
 use crate::mutation::{ExistingRead, StagedContent, with_file_mutation_staged};
+use crate::office_tools::file_text;
 use crate::text_codec::{
     LineEnding, TextEncoding, decode_text_buffer, detect_bom, detect_dominant_eol,
     encode_text_buffer, normalize_to_lf, replace_respecting_eol,
@@ -59,7 +61,6 @@ impl ReadTool {
             "mov" => Some("video/quicktime"),
             "avi" => Some("video/x-msvideo"),
             "mkv" => Some("video/x-matroska"),
-            "pdf" => Some("application/pdf"),
             _ => None,
         }
     }
@@ -73,13 +74,6 @@ impl ReadTool {
             "wasm" => Some("application/wasm"),
             "sqlite" | "db" => Some("application/vnd.sqlite3"),
             "exe" | "dll" | "so" | "dylib" => Some("application/octet-stream"),
-            "docx" => {
-                Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-            }
-            "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-            "pptx" => {
-                Some("application/vnd.openxmlformats-officedocument.presentationml.presentation")
-            }
             _ => None,
         }
     }
@@ -88,7 +82,7 @@ impl ReadTool {
 /// TS `binaryMediaGuardMessage` (`src/tools/read.ts`).
 fn binary_media_guard_message(file_name: &str, mime: &str) -> String {
     format!(
-        "Cannot read {file_name} as text ({mime}). This file is binary media (image, audio, video, or PDF). The read tool does not return audio, video, or PDF bytes because large tool results can exceed provider response limits. If the file was attached to the turn, use the already-attached media content; otherwise use a dedicated transcription or extraction workflow and write large output to a workspace file."
+        "Cannot read {file_name} as text ({mime}). This file is binary media (image, audio, or video). The read tool does not return audio or video bytes because large tool results can exceed provider response limits. If the file was attached to the turn, use the already-attached media content; otherwise use a dedicated transcription or extraction workflow and write large output to a workspace file."
     )
 }
 
@@ -639,6 +633,21 @@ fn read_text_window_streaming(
     Ok(ToolOutput::Text(lines.finish()))
 }
 
+/// The text of an Office or PDF file, in the same numbered window as a text file.
+fn read_document(
+    ctx: &ToolExecutionContext,
+    path: &Path,
+    kind: DocumentKind,
+    offset: usize,
+    column_offset: usize,
+    limit: usize,
+) -> ToolResult<ToolOutput> {
+    let mut lines = LineWindowReader::new(offset, column_offset, limit);
+    stream_document_text(ctx, path, kind, &mut |text| lines.consume(text))?;
+    let header = kind.read_header(&display_file_name(path));
+    Ok(file_text(format!("{header}\n\n{}", lines.finish())))
+}
+
 #[async_trait]
 impl BuiltinTool for ReadTool {
     fn name(&self) -> &str {
@@ -646,7 +655,7 @@ impl BuiltinTool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a concrete file from the filesystem, not a directory. Returns line-numbered text for text files (UTF-8 and UTF-16 BOM). Use offset/limit for large files and columnOffset to continue a source line longer than 2,000 characters. For images, returns visual content when the model supports image input. Audio, video, and PDF files are binary media and are not returned through read; use attached media or dedicated extraction/transcription workflows."
+        "Read a concrete file from the filesystem, not a directory. Returns line-numbered text for text files (UTF-8 and UTF-16 BOM). Use offset/limit for large files and columnOffset to continue a source line longer than 2,000 characters. For images, returns visual content when the model supports image input. For Word, Excel, PowerPoint, and PDF files, returns their text; to see pages, keep structure, or edit them, use the doc_*, sheet_*, slides_*, and pdf_* tools. Audio and video files are not returned through read; use attached media or a transcription workflow."
     }
 
     fn input_schema(&self) -> Value {
@@ -655,12 +664,12 @@ impl BuiltinTool for ReadTool {
             "properties": {
                 "filePath": {
                     "type": "string",
-                    "description": "Path to the file to read (absolute or relative to the working directory)."
+                    "description": "Path to the file to read (absolute or relative to the working directory). Text files, images, .docx, .xlsx, .pptx, and .pdf are supported."
                 },
                 "offset": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "1-based starting line number (default: 1)."
+                    "description": "1-based starting line number (default: 1). For Office and PDF files, lines are those of the extracted text."
                 },
                 "columnOffset": {
                     "type": "integer",
@@ -798,13 +807,27 @@ impl BuiltinTool for ReadTool {
                     },
                 ]));
             }
-            // Images the model cannot see, audio, video and PDF.
+            // Images the model cannot see, audio, and video.
             return Ok(ToolOutput::Text(binary_media_guard_message(
                 &file_name, mime,
             )));
         }
 
+        if let Some(kind) = DocumentKind::from_path(&path) {
+            let ctx = ctx.clone();
+            return tokio::task::spawn_blocking(move || {
+                read_document(&ctx, &path, kind, offset, column_offset, limit)
+            })
+            .await
+            .map_err(|e| ToolError::Execution(format!("Read task failed: {e}")))?;
+        }
+
         let file_size = meta.len();
+        if matches!(ext.as_str(), "doc" | "ppt") {
+            return Ok(ToolOutput::Text(format!(
+                "Cannot read {file_name}: the old .{ext} format is not supported. Ask for a copy saved as .{ext}x."
+            )));
+        }
         if let Some(mime) = Self::known_binary_mime_for_ext(&ext) {
             return Ok(ToolOutput::Text(format!(
                 "Cannot read {file_name} as text ({mime}, {file_size} bytes). Use dedicated tools or python/bash scripts to inspect this file."
@@ -853,7 +876,7 @@ impl BuiltinTool for WriteTool {
     }
 
     fn description(&self) -> &str {
-        "Create a new file or atomically overwrite an existing file (default), or append a chunk with mode \"append\" (creating the file if needed). Creates parent directories if needed. Preserves an existing text file's BOM/encoding and dominant CRLF/LF line endings."
+        "Create a new file or atomically overwrite an existing file (default), or append a chunk with mode \"append\" (creating the file if needed). Creates parent directories if needed. Plain text only: use doc_create, sheet_create, or slides_create for Word, Excel, and PowerPoint files. Preserves an existing text file's BOM/encoding and dominant CRLF/LF line endings."
     }
 
     fn input_schema(&self) -> Value {
@@ -903,6 +926,9 @@ impl BuiltinTool for WriteTool {
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::InvalidArguments("content is required".to_owned()))?
             .to_owned();
+        if let Some(kind) = DocumentKind::from_path(Path::new(raw_path)) {
+            return Err(kind.plain_text_refusal(Path::new(raw_path), "write"));
+        }
         // Schema validation restricts `mode` to the enum; absent means overwrite (TS default).
         let append = args.get("mode").and_then(Value::as_str) == Some("append");
 
@@ -1109,6 +1135,9 @@ impl BuiltinTool for EditTool {
             .get("replaceAll")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        if let Some(kind) = DocumentKind::from_path(Path::new(raw_path)) {
+            return Err(kind.plain_text_refusal(Path::new(raw_path), "edit"));
+        }
 
         let target = resolve_tool_path(raw_path, &ctx.working_directory)?;
         let display = target.display().to_string();

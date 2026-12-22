@@ -23,6 +23,7 @@ use cowork_storage::{
     PersistedSessionSnapshotData, SessionDb, SessionKind, SessionPersistenceStatus,
     SessionTitleSource,
 };
+use cowork_tools::replaced_skills::current_skill_name;
 use cowork_tools::{
     AgentControlBridge, resolve_context_mode_and_briefing, validate_and_resolve_target_paths,
 };
@@ -1917,7 +1918,12 @@ fn profile_allowlists(
             profile.map(|p| p.allowed_built_in_tools.as_slice()),
         ),
         profile.map(|p| p.allowed_mcp_servers.iter().cloned().collect()),
-        profile.map(|p| p.skill_names.iter().cloned().collect()),
+        profile.map(|p| {
+            // A profile may still name a skill that a built-in one has replaced since.
+            let renamed = p.skill_names.iter().filter_map(|n| current_skill_name(n));
+            let renamed: Vec<String> = renamed.map(str::to_owned).collect();
+            p.skill_names.iter().cloned().chain(renamed).collect()
+        }),
     )
 }
 

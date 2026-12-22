@@ -10,6 +10,9 @@ use crate::context::{
     ASK_SKIP_TOKEN, BuiltinTool, StructuredQuestionOption, StructuredUserQuestion, ToolError,
     ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult, normalize_and_validate_args,
 };
+use crate::replaced_skills::{
+    current_skill_name, global_skill_replacement, plugin_skill_replacement,
+};
 
 pub struct AskUserQuestionTool;
 
@@ -874,6 +877,7 @@ pub fn is_builtin_skill_feature_gated(name: &str, config: &cowork_config::AgentC
 
 /// Discovers active standalone + plugin skills across all layers:
 /// `Bundled < User/Global < User-Plugin < Workspace (.claude / .agents / .cowork) < Workspace-Plugin / .cowork/skills`.
+/// Skills that the built-in Office and PDF skills replace are left out (see [`crate::replaced_skills`]).
 pub fn discover_skills_for_config(
     config: &cowork_config::AgentConfig,
 ) -> BTreeMap<String, DiscoveredSkill> {
@@ -904,7 +908,7 @@ pub fn discover_skills_for_config(
         &config.user_cowork_dir.join("skills"),
         SkillScope::Global,
         true,
-        None,
+        Some(config),
         &mut map,
     );
 
@@ -960,6 +964,11 @@ pub fn discover_skills_for_config(
                 {
                     let ov_key = cowork_mcp::plugin_skill_override_key(&plugin.id, &disc.raw_name);
                     if overrides.skills.get(&ov_key).is_some_and(|o| !o.enabled) {
+                        continue;
+                    }
+                    if plugin_skill_replacement(config, plugin, &overrides, &disc.raw_name)
+                        .is_some()
+                    {
                         continue;
                     }
                     let namespaced = format!("{}:{}", plugin.name, disc.raw_name);
@@ -1018,11 +1027,14 @@ fn scan_skill_dir_into(
         else {
             continue;
         };
-        if scope == SkillScope::Bundled
-            && let Some(cfg) = gate_cfg
-            && is_builtin_skill_feature_gated(&disc.name, cfg)
-        {
-            continue;
+        if let Some(cfg) = gate_cfg {
+            let hidden = match scope {
+                SkillScope::Bundled => is_builtin_skill_feature_gated(&disc.name, cfg),
+                _ => global_skill_replacement(cfg, &dir_path, &disc.name).is_some(),
+            };
+            if hidden {
+                continue;
+            }
         }
         out.insert(disc.name.clone(), disc);
     }
@@ -1052,18 +1064,6 @@ pub fn discover_skills(
         scan_skill_dir_into(&ws_dir, SkillScope::Project, true, None, &mut map);
     }
     map
-}
-
-pub fn skill_policy_overlay(skill_name: &str) -> Option<&'static str> {
-    match skill_name {
-        "presentations" => Some(concat!(
-            "## Cowork Addendum\n\n",
-            "- Keep slide task folders clean. For one-off deck work, do not create `package.json`, lockfiles, or `node_modules` in the user's deck/output folder just to run PptxGenJS.\n",
-            "- If JavaScript dependencies are truly unavoidable, stage them outside the user's requested workspace/output folder (for example a shared Cowork cache) instead of next to the deliverable.\n",
-            "- The deliverable folder should usually contain only the `.pptx`, the authoring `.js`, copied helper/assets that are actually needed, and review outputs the user asked to keep."
-        )),
-        _ => None,
-    }
 }
 
 /// Frames workspace-originated (`SkillScope::Project`) skill bodies as untrusted project instructions,
@@ -1126,16 +1126,11 @@ pub fn render_skill_body_for_model(skill: &DiscoveredSkill) -> ToolResult<String
         skill.dir_path.display()
     );
     let content = format!("{header}{}", body.trim());
-    let framed = if skill.scope == SkillScope::Project {
+    Ok(if skill.scope == SkillScope::Project {
         frame_untrusted_skill_body(&skill.name, &content)
     } else {
         content
-    };
-    if let Some(overlay) = skill_policy_overlay(&skill.name) {
-        Ok(format!("{framed}\n\n{overlay}"))
-    } else {
-        Ok(framed)
-    }
+    })
 }
 
 /// Synthetic index names cannot collide with valid skill slugs. Only the caller's
@@ -1264,7 +1259,8 @@ impl BuiltinTool for SkillTool {
             }
             return Ok(ToolOutput::Json(json!({"skills":members})));
         }
-        let Some(skill) = catalog.get(skill_name) else {
+        let renamed = || catalog.get(current_skill_name(skill_name)?);
+        let Some(skill) = catalog.get(skill_name).or_else(renamed) else {
             let available: Vec<_> = skill_prompt_index(&catalog).into_keys().collect();
             return Err(ToolError::Execution(format!(
                 "Skill '{skill_name}' not found. Available skills: {}",

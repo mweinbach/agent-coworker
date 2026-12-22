@@ -13,7 +13,6 @@
 //! - **Mobile TLS & OpenTunnel**: `--mobile-h3` `rustls` + P-256 X.509 pairing metadata and admin routes.
 
 pub mod apple_title;
-pub mod default_global_skills;
 pub mod desktop_state_normalize;
 pub mod desktop_state_watcher;
 pub mod desktop_transcript_inbox;

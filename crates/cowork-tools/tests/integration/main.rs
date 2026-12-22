@@ -34,9 +34,11 @@ mod mcp_profile_allowlist_tests;
 mod mcp_skill_overflow_exemption_tests;
 mod memory_require_approval_tests;
 mod memory_sandbox_policy_tests;
+mod office_tool_search_tests;
 mod overflow_spill_task_lock_tests;
 mod path_lexical_gate_and_confinement_tests;
 mod read_directory_glob_hint_tests;
+mod read_documents_tests;
 #[cfg(unix)]
 mod read_non_regular_file_tests;
 mod read_open_checked_and_parity_tests;
@@ -44,6 +46,7 @@ mod read_past_conversation_workspace_match_tests;
 mod search_tools_ts_parity_tests;
 #[cfg(unix)]
 mod skill_discovery_confinement_tests;
+mod skill_example_tests;
 mod task_tools_tests;
 mod thread_tools_fork_turn_index_tests;
 mod thread_tools_sandbox_gate_and_environment_tests;

@@ -22,7 +22,7 @@ Project Task mode is also distinct from the legacy per-session harness context. 
 - `runbook.md`: operator guide for running harness scenarios and viewing artifacts.
 - `tool-calling.md`: native Rust provider transports, Codex hybrid ownership, cross-platform `cowork-js-vm` (psychoscript + `oxc`) `codeMode`, and `deferredToolSearch`.
 
-- [Document previews and Office rendering](office-conversion.md) covers the native viewer, spreadsheet editing, and the managed presentation renderer.
+- [Office and PDF files](office-files.md) covers the desktop viewer and editors, the agent tools and skills, and how pages are drawn.
 
 See also:
 

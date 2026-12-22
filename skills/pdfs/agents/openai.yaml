@@ -1,0 +1,5 @@
+interface:
+  display_name: "PDFs"
+  short_description: "Read, edit, sign, fill, and create PDF files"
+  brand_color: "#B91C1C"
+  default_prompt: "Use $pdfs to read, change, or create a PDF file and check how it looks."

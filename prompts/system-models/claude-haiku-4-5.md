@@ -72,7 +72,7 @@ Rules:
 </tool>
 
 <tool name="read">
-Read a file from the local filesystem and return its content with line numbers. Use this whenever you need to examine a file's contents — for code review, understanding context before editing, reading configuration, or inspecting user-uploaded files. Do NOT use bash (cat, head, tail) for reading files; always use this tool instead. This tool can also read images (returned as visual content when supported). Audio, video, and PDF files are not returned through read; use attached media or a dedicated extraction/transcription workflow. If this tool returns an image, inspect it directly; do not claim you cannot view it and do not ask the user to re-upload it just because it is visual.
+Read a file from the local filesystem and return its content with line numbers. Use this whenever you need to examine a file's contents — for code review, understanding context before editing, reading configuration, or inspecting user-uploaded files. Do NOT use bash (cat, head, tail) for reading files; always use this tool instead. This tool can also read images (returned as visual content when supported). PDF, Word, Excel, and PowerPoint files are returned as text. Audio and video are not returned through read; use attached media or a dedicated transcription workflow. If this tool returns an image, inspect it directly; do not claim you cannot view it and do not ask the user to re-upload it just because it is visual.
 
 - File path must be absolute.
 - Lines longer than 2,000 characters are returned in bounded segments; use columnOffset to continue the line.

@@ -140,12 +140,10 @@ impl ReadRows {
     /// The rows after they moved up or down. Their formulas stay as they are.
     pub fn moved(&self, by: i64) -> Self {
         let place = |row: u32| (i64::from(row) + by) as u32;
-        let rows = self.block.iter().flat_map(|b| b.rows());
         let masters = self.masters.iter();
         let followers = self.followers.iter();
         Self {
-            block: Block::new(rows.map(|(r, row)| (place(*r), row.clone())).collect())
-                .map(Arc::new),
+            block: self.block.as_ref().map(|b| Arc::new(b.moved(by))),
             masters: masters
                 .map(|(id, (r, c, text))| (id.clone(), (place(*r), *c, text.clone())))
                 .collect(),

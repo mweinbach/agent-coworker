@@ -1,10 +1,10 @@
 //! Reads comma, tab, semicolon, and pipe separated text.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use cowork_protocol::spreadsheet_csv::{CsvDialect, read_csv_dialect, visit_rows};
 
-use super::edit::EditOp;
 use super::input::{Input, formatted_input, parse_input};
 use super::measure::fitting_widths;
 use super::model::{
@@ -12,10 +12,13 @@ use super::model::{
     Workbook,
 };
 use super::numfmt::{NumberFormat, full_precision};
-use super::package::{from_windows, to_windows, utf16_units};
+use super::package::{from_windows, utf16_units};
+use super::rows::{Block, Rows};
 use super::xlsx::MAX_CELLS;
 
 const ROWS_TO_FIT: u32 = 500;
+/// Rows that are read as one piece of work.
+const PIECE_ROWS: usize = 512;
 
 /// Text files come in many encodings. The usual ones are told apart by their first bytes, and
 /// anything that is not Unicode is read as Windows text from Western Europe.
@@ -52,7 +55,7 @@ pub fn field_value(text: &str) -> (Value, Option<String>) {
     }
 }
 
-fn dialect<'a>(text: &'a str, file_name: &str) -> CsvDialect<'a> {
+pub fn dialect<'a>(text: &'a str, file_name: &str) -> CsvDialect<'a> {
     let mut dialect = read_csv_dialect(text);
     if file_name.to_ascii_lowercase().ends_with(".tsv") && dialect.preamble.is_empty() {
         dialect.delimiter = '\t';
@@ -66,62 +69,152 @@ pub fn read_csv(bytes: &[u8], file_name: &str) -> Workbook {
     book
 }
 
+/// A workbook around the rows of a text file.
+pub fn finish_book(sheet: Sheet, styles: Vec<Style>) -> Workbook {
+    let mut book = Workbook::new(FileKind::Csv);
+    book.styles = styles;
+    book.sheets.push(sheet);
+    fit_columns(&mut book);
+    book
+}
+
+/// The fields of a line as cells. Their style is the place in `formats` plus one, or zero.
+fn field_row(fields: Vec<String>, formats: &mut Vec<String>) -> Row {
+    let mut data = Row::default();
+    let fields = fields.into_iter().enumerate();
+    for (col, field) in fields.filter(|(_, f)| !f.is_empty()) {
+        let cell = data.cell_mut(col as u32);
+        let format;
+        (cell.value, format) = field_value(&field);
+        if let Some(format) = format {
+            let known = formats.iter().position(|f| *f == format);
+            cell.style = known.unwrap_or_else(|| {
+                formats.push(format);
+                formats.len() - 1
+            }) as u32
+                + 1;
+        }
+    }
+    data.cells.shrink_to_fit();
+    data
+}
+
+/// The style with a number format, added when it is new.
+fn style_of(styles: &mut Vec<Style>, format: &str) -> u32 {
+    let known = styles.iter().position(|s| *s.number_format == *format);
+    known.unwrap_or_else(|| {
+        styles.push(Style {
+            number_format: format.into(),
+            ..Style::default()
+        });
+        styles.len() - 1
+    }) as u32
+}
+
 /// The file without column widths, which take most of the time and are not kept in it.
 pub fn read_values(bytes: &[u8], file_name: &str) -> Workbook {
     let text = decode(bytes);
     let dialect = dialect(&text, file_name);
+    let raw = raw_rows(dialect.content);
     let mut book = Workbook::new(FileKind::Csv);
-    let stem = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let mut sheet = Sheet {
-        name: sheet_name(stem.rsplit_once('.').map_or(stem, |s| s.0)),
+        name: sheet_name(file_name),
         ..Sheet::default()
     };
-    let mut row = 0u32;
-    let mut count = 0usize;
-    let limit = MAX_COLS as usize;
-    visit_rows(
-        dialect.content,
-        dialect.delimiter,
-        limit,
-        |fields, columns| {
-            let is_full = row >= MAX_ROWS || count > MAX_CELLS;
-            sheet.truncated |= columns > limit || is_full;
-            if is_full {
-                return;
-            }
-            let mut data = Row::default();
-            for (col, field) in fields
-                .into_iter()
-                .enumerate()
-                .filter(|(_, f)| !f.is_empty())
-            {
-                count += 1;
-                let cell = data.cell_mut(col as u32);
-                let (value, format) = field_value(&field);
-                cell.value = value;
-                if let Some(format) = format {
-                    let known = book.styles.iter().position(|s| *s.number_format == *format);
-                    cell.style = known.unwrap_or_else(|| {
-                        book.styles.push(Style {
-                            number_format: format.into(),
-                            ..Style::default()
-                        });
-                        book.styles.len() - 1
-                    }) as u32;
-                }
-            }
-            if !data.cells.is_empty() {
-                sheet.rows.insert(row, data);
-            }
-            row += 1;
-        },
-    );
+    let rows = &raw[..raw.len().min(MAX_ROWS as usize)];
+    sheet.truncated = rows.len() < raw.len();
+    let pieces: Vec<_> = rows.chunks(PIECE_ROWS).enumerate().collect();
+    let read = crate::parallel::map(&pieces, |(i, lines)| {
+        read_piece(lines, (i * PIECE_ROWS) as u32, dialect.delimiter)
+    });
+    let mut count = 0;
+    let mut blocks = Vec::with_capacity(read.len());
+    for piece in read {
+        sheet.truncated |= piece.is_cut || count > MAX_CELLS;
+        if count > MAX_CELLS {
+            break;
+        }
+        count += piece.cells();
+        blocks.extend(piece.finish(&mut book.styles));
+    }
+    sheet.rows = Rows::from_blocks(blocks);
     if sheet.truncated {
         book.notes
             .push("The file is too large, so its end was not read.".into());
     }
     book.sheets.push(sheet);
     book
+}
+
+/// The text of each row. A line break inside quotes does not end a row.
+pub fn raw_rows(content: &str) -> Vec<&str> {
+    let mut rows = Vec::new();
+    let bytes = content.as_bytes();
+    let (mut start, mut from, mut is_quoted) = (0, 0, false);
+    while let Some(at) = memchr::memchr3(b'"', b'\n', b'\r', &bytes[from..]) {
+        let at = from + at;
+        from = at + 1;
+        if bytes[at] == b'"' {
+            if is_quoted && bytes.get(from) == Some(&b'"') {
+                from += 1;
+            } else {
+                is_quoted = !is_quoted;
+            }
+        } else if !is_quoted {
+            rows.push(&content[start..at]);
+            if bytes[at] == b'\r' && bytes.get(from) == Some(&b'\n') {
+                from += 1;
+            }
+            start = from;
+        }
+    }
+    if start < content.len() {
+        rows.push(&content[start..]);
+    }
+    rows
+}
+
+/// Rows of a text file with their values, before the styles have their final numbers.
+pub struct ReadPiece {
+    rows: Vec<(u32, Row)>,
+    formats: Vec<String>,
+    /// Whether a row has more columns than a sheet.
+    is_cut: bool,
+}
+
+pub fn read_piece(lines: &[&str], first: u32, delimiter: char) -> ReadPiece {
+    let mut piece = ReadPiece {
+        rows: Vec::with_capacity(lines.len()),
+        formats: Vec::new(),
+        is_cut: false,
+    };
+    for (row, line) in (first..).zip(lines) {
+        visit_rows(line, delimiter, MAX_COLS as usize, |fields, columns| {
+            piece.is_cut |= columns > MAX_COLS as usize;
+            let data = field_row(fields, &mut piece.formats);
+            if !data.cells.is_empty() {
+                piece.rows.push((row, data));
+            }
+        });
+    }
+    piece
+}
+
+impl ReadPiece {
+    fn cells(&self) -> usize {
+        self.rows.iter().map(|r| r.1.cells.len()).sum()
+    }
+
+    /// Adds the styles that are missing.
+    pub fn finish(mut self, styles: &mut Vec<Style>) -> Option<Arc<Block>> {
+        let known: Vec<u32> = self.formats.iter().map(|f| style_of(styles, f)).collect();
+        for (_, cell) in self.rows.iter_mut().flat_map(|r| &mut r.1.cells) {
+            if cell.style > 0 {
+                cell.style = known[cell.style as usize - 1];
+            }
+        }
+        Block::new(self.rows).map(Arc::new)
+    }
 }
 
 /// The file has no widths, so columns get the room that their first rows need.
@@ -141,7 +234,9 @@ fn fit_columns(book: &mut Workbook) {
 }
 
 /// A file name as a sheet name, which has fewer characters to choose from.
-fn sheet_name(stem: &str) -> String {
+pub fn sheet_name(file_name: &str) -> String {
+    let stem = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    let stem = stem.rsplit_once('.').map_or(stem, |s| s.0);
     let allowed = stem
         .chars()
         .map(|c| if r"[]:*?/\".contains(c) { '_' } else { c });
@@ -152,41 +247,6 @@ fn sheet_name(stem: &str) -> String {
     } else {
         name.into()
     }
-}
-
-/// The lines of the content, one for each row. A line break inside quotes does not end a row.
-fn raw_rows(content: &str, delimiter: char) -> Vec<&str> {
-    let mut rows = Vec::new();
-    let mut start = 0;
-    let mut is_quoted = false;
-    let mut at_field_start = true;
-    let mut chars = content.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '"' if is_quoted => {
-                if chars.next_if(|n| n.1 == '"').is_none() {
-                    is_quoted = false;
-                }
-            }
-            '"' if at_field_start => is_quoted = true,
-            '\n' | '\r' if !is_quoted => {
-                rows.push(&content[start..i]);
-                let mut end = i + 1;
-                if c == '\r' && chars.next_if(|n| n.1 == '\n').is_some() {
-                    end += 1;
-                }
-                start = end;
-                at_field_start = true;
-                continue;
-            }
-            _ => {}
-        }
-        at_field_start = c == delimiter;
-    }
-    if start < content.len() {
-        rows.push(&content[start..]);
-    }
-    rows
 }
 
 fn quote(field: &str, delimiter: char) -> String {
@@ -225,36 +285,40 @@ fn cell_text(book: &Workbook, sheet: &Sheet, row: u32, col: u32, exact: bool) ->
     shown
 }
 
-fn encode_rows(
+/// The fields of a row up to the last one with something in it.
+fn row_fields(book: &Workbook, sheet: &Sheet, row: u32, exact: bool) -> Vec<String> {
+    let cells = sheet.rows.get(row).map_or(&[][..], |r| &r.cells);
+    let last = cells.iter().rfind(|c| c.1.has_content());
+    (0..last.map_or(0, |c| c.0 + 1))
+        .map(|col| cell_text(book, sheet, row, col, exact))
+        .collect()
+}
+
+fn write_fields(mut fields: Vec<String>, cols: usize, delimiter: char, out: &mut String) {
+    fields.resize(cols, String::new());
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(delimiter);
+        }
+        out.push_str(&quote(field, delimiter));
+    }
+}
+
+/// Writes a row without rounding its values. A row in `known` is written as it is there.
+pub fn encode_row(
     book: &Workbook,
     sheet: &Sheet,
+    row: u32,
+    cols: usize,
     delimiter: char,
-    end: &str,
-    exact: bool,
-    mut known: HashMap<Vec<String>, &str>,
-) -> String {
-    let used = sheet.used_area();
-    let (rows, cols) = used.map_or((0, 0), |a| (a.bottom + 1, a.right + 1));
-    let mut out = String::new();
-    for row in 0..rows {
-        let last = sheet
-            .rows
-            .get(row)
-            .and_then(|r| r.cells.iter().rev().find(|c| c.1.has_content()));
-        let mut fields: Vec<String> = (0..last.map_or(0, |c| c.0 + 1))
-            .map(|col| cell_text(book, sheet, row, col, exact))
-            .collect();
-        if let Some(raw) = known.get_mut(&fields) {
-            // A row that is as it was keeps its quotes and its empty fields.
-            out.push_str(raw);
-        } else {
-            fields.resize(cols as usize, String::new());
-            let fields: Vec<String> = fields.iter().map(|f| quote(f, delimiter)).collect();
-            out.push_str(&fields.join(&delimiter.to_string()));
-        }
-        out.push_str(end);
+    known: &HashMap<Vec<String>, &str>,
+    out: &mut String,
+) {
+    let fields = row_fields(book, sheet, row, true);
+    match known.get(&fields) {
+        Some(raw) => out.push_str(raw),
+        None => write_fields(fields, cols, delimiter, out),
     }
-    out
 }
 
 /// A sheet as a new file, with values as they are shown, or with `exact` without rounding them.
@@ -264,79 +328,20 @@ pub fn write_csv(book: &Workbook, sheet: &Sheet, file_name: &str, exact: bool) -
     } else {
         ','
     };
-    encode_rows(book, sheet, delimiter, "\n", exact, HashMap::new()).into_bytes()
-}
-
-/// The file with the cells of `sheet` after `ops`. Rows that did not change stay as they are written,
-/// and so do the separator, line ends, blank rows at the end, and encoding.
-pub fn rewrite_csv(
-    bytes: &[u8],
-    file_name: &str,
-    book: &Workbook,
-    sheet: &Sheet,
-    ops: &[EditOp],
-) -> Vec<u8> {
-    let text = decode(bytes);
-    let dialect = dialect(&text, file_name);
-    let raw = raw_rows(dialect.content, dialect.delimiter);
-    let mut known: HashMap<Vec<String>, &str> = HashMap::new();
-    let mut lines = raw.iter();
-    let mut blank = 0;
-    visit_rows(
-        dialect.content,
-        dialect.delimiter,
-        usize::MAX,
-        |mut fields, _| {
-            let line = lines.next();
-            while fields.last().is_some_and(String::is_empty) {
-                fields.pop();
-            }
-            blank = if fields.is_empty() { blank + 1 } else { 0 };
-            if let Some(line) = line {
-                known.entry(fields).or_insert(line);
-            }
-        },
-    );
-    let content = dialect.content;
-    let end = if content.contains("\r\n") {
-        "\r\n"
-    } else if content.contains('\r') && !content.contains('\n') {
-        "\r"
-    } else {
-        "\n"
-    };
-    let mut body = encode_rows(book, sheet, dialect.delimiter, end, true, known);
-    let rows = ops.iter().fold(raw.len(), |rows, op| op.rows_after(rows));
-    let used = sheet.used_area().map_or(0, |a| a.bottom as usize + 1);
-    for line in &raw[raw.len() - blank.min(rows.saturating_sub(used)).min(raw.len())..] {
-        body.push_str(line);
-        body.push_str(end);
+    let used = sheet.used_area();
+    let (rows, cols) = used.map_or((0, 0), |a| (a.bottom + 1, a.right as usize + 1));
+    let mut out = String::new();
+    for row in 0..rows {
+        let fields = row_fields(book, sheet, row, exact);
+        write_fields(fields, cols, delimiter, &mut out);
+        out.push('\n');
     }
-    if !content.is_empty() && !content.ends_with(['\n', '\r']) {
-        body.truncate(body.len() - end.len().min(body.len()));
-    }
-    let start = text.len() - content.len();
-    let result = format!("{}{body}", &text[..start]);
-    match bytes {
-        [0xFF, 0xFE, ..] => wide(&result, [0xFF, 0xFE], u16::to_le_bytes),
-        [0xFE, 0xFF, ..] => wide(&result, [0xFE, 0xFF], u16::to_be_bytes),
-        // Characters the old encoding does not have turn the file into Unicode.
-        _ if std::str::from_utf8(bytes).is_err() => {
-            let old: Option<Vec<u8>> = result.chars().map(to_windows).collect();
-            old.unwrap_or_else(|| result.into_bytes())
-        }
-        _ => result.into_bytes(),
-    }
-}
-
-fn wide(text: &str, mark: [u8; 2], write: fn(u16) -> [u8; 2]) -> Vec<u8> {
-    let mut out = mark.to_vec();
-    out.extend(text.encode_utf16().flat_map(write));
-    out
+    out.into_bytes()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::package::to_windows;
     use super::*;
 
     #[test]
@@ -413,52 +418,6 @@ mod tests {
         assert_eq!(decode(b"\x80 \x93a\x94 \x96\x81"), "€ “a” –\u{81}");
         for code in 0..=255 {
             assert_eq!(to_windows(from_windows(code)), Some(code));
-        }
-    }
-
-    #[test]
-    fn windows_text_stays_in_its_encoding() {
-        let source = b"name,note\n\x80 5,\x93old\x94 \x96\nx,y\n";
-        let set = |text: &str| changed(source, |s| s.cell_mut(2, 1).value = Value::text(text));
-        assert_eq!(
-            set("Crème – €"),
-            b"name,note\n\x80 5,\x93old\x94 \x96\nx,Cr\xE8me \x96 \x80\n"
-        );
-        // Text it has no room for makes the file Unicode, with the old text intact.
-        assert_eq!(
-            String::from_utf8(set("→")).unwrap(),
-            "name,note\n€ 5,“old” –\nx,→\n"
-        );
-    }
-
-    fn changed(source: &[u8], change: impl FnOnce(&mut Sheet)) -> Vec<u8> {
-        let mut book = read_csv(source, "a.csv");
-        let mut sheet = book.sheets.remove(0);
-        change(&mut sheet);
-        rewrite_csv(source, "a.csv", &book, &sheet, &[])
-    }
-
-    #[test]
-    fn rows_that_did_not_change_stay_as_they_were() {
-        let source = b"sep=;\r\n\"a\";1.50;\r\n\r\n\"two\nlines\";\"x\"\"y\";3\r\nlast;007";
-        assert_eq!(changed(source, |_| {}), source);
-        let edited = changed(source, |s| {
-            s.cell_mut(3, 2).value = Value::text("new; \"text\"")
-        });
-        let expected = b"sep=;\r\n\"a\";1.50;\r\n\r\n\"two\nlines\";\"x\"\"y\";3\r\nlast;007;\"new; \"\"text\"\"\"";
-        assert_eq!(
-            String::from_utf8(edited).unwrap(),
-            String::from_utf8_lossy(expected)
-        );
-        for other in [
-            &b"\xFF\xFEa\0,\0b\0\n\0"[..],
-            b"caf\xE9,1\n",
-            b"",
-            b"a,b\rc,d\r",
-            b"a,b\n,\n\n,",
-            b"\n\n",
-        ] {
-            assert_eq!(changed(other, |_| {}), other);
         }
     }
 }

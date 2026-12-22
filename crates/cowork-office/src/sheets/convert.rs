@@ -2,6 +2,7 @@
 
 use super::edit::{EditOp, EditReport, Edited, edit_xlsx};
 use super::model::{FileKind, Visibility, Workbook};
+use super::text_file::TextFile;
 use super::{csv, kind, read, write};
 
 /// What a text file such as .csv can keep.
@@ -140,41 +141,29 @@ fn edit_text(bytes: &[u8], source: &str, output: &str, ops: &[EditOp]) -> Result
             ));
         }
     }
-    let book = csv::read_values(bytes, source);
-    if book.sheets[0].truncated {
-        return Err("The file is too large to edit.".into());
-    }
-    let workbook = write::to_xlsx(&book)?;
+    let file = TextFile::read(bytes, source)?;
+    let mut saved = Saved {
+        bytes: bytes.to_vec(),
+        report: EditReport::default(),
+        notes: Vec::new(),
+    };
+    let mut values = file.values().clone();
     // Without operations, only the kind of text file changes.
-    let edited = if ops.is_empty() {
-        Edited {
-            bytes: workbook,
-            report: EditReport::default(),
-        }
-    } else {
-        edit_xlsx(&workbook, ops)?
-    };
-    let result = read(&edited.bytes, "book.xlsx")?;
-    let sheet = &result.sheets[0];
-    let mut notes = Vec::new();
-    if sheet
-        .rows
-        .values()
-        .any(|r| r.cells.iter().any(|c| c.1.formula.is_some()))
-    {
-        notes
-            .push("Text files hold values, so only the results of the formulas were saved.".into());
+    if !ops.is_empty() {
+        let changed = file.edit(ops)?;
+        (saved.bytes, saved.report) = (changed.bytes, changed.report);
+        values = changed.values;
     }
-    let bytes = if extension(source) == extension(output) {
-        csv::rewrite_csv(bytes, source, &result, sheet, ops)
-    } else {
-        csv::write_csv(&result, sheet, output, true)
-    };
-    Ok(Saved {
-        bytes,
-        report: edited.report,
-        notes,
-    })
+    let book = values;
+    let mut blocks = book.sheets[0].rows.blocks().iter();
+    if blocks.any(|b| b.facts().has_formulas) {
+        let note = "Text files hold values, so only the results of the formulas were saved.";
+        saved.notes.push(note.into());
+    }
+    if extension(source) != extension(output) {
+        saved.bytes = csv::write_csv(&book, &book.sheets[0], output, true);
+    }
+    Ok(saved)
 }
 
 #[cfg(test)]

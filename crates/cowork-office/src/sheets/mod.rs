@@ -27,6 +27,7 @@ mod rows;
 mod sheet_xml;
 pub mod styles;
 pub mod text;
+pub mod text_file;
 pub mod write;
 mod xlsx;
 pub mod xml;

@@ -4,6 +4,7 @@
 //! change copies only the block it is in, so earlier states cost little to keep.
 
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::formula::BlockUses;
@@ -12,8 +13,15 @@ use super::model::{Area, Cell, Row};
 /// Rows in one block, unless a reader made it.
 const BLOCK_ROWS: usize = 512;
 
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Block {
+    /// Another number whenever the cells change. Moving all of them does not count.
+    id: u64,
     /// Sorted by row, never empty.
     rows: Vec<(u32, Row)>,
     facts: OnceLock<Facts>,
@@ -35,9 +43,25 @@ impl Block {
     pub fn new(rows: Vec<(u32, Row)>) -> Option<Self> {
         debug_assert!(rows.is_sorted_by(|a, b| a.0 < b.0));
         (!rows.is_empty()).then(|| Self {
+            id: next_id(),
             rows,
             ..Self::default()
         })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The same cells further down, or up.
+    pub fn moved(&self, by: i64) -> Self {
+        let place = |row: u32| (i64::from(row) + by) as u32;
+        let rows = self.rows.iter();
+        Self {
+            id: self.id,
+            rows: rows.map(|(r, row)| (place(*r), row.clone())).collect(),
+            ..Self::default()
+        }
     }
 
     pub fn rows(&self) -> &[(u32, Row)] {
@@ -88,6 +112,7 @@ impl Block {
 
     /// The rows, about to change.
     pub fn rows_mut(&mut self) -> &mut Vec<(u32, Row)> {
+        self.id = next_id();
         self.facts = OnceLock::new();
         self.uses = OnceLock::new();
         &mut self.rows

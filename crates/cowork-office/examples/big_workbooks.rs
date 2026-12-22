@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cowork_office::sheets::layout::SheetCanvas;
-use cowork_office::sheets::{convert::edit_file, edit::Known, edit::parse_ops, model::col_name};
+use cowork_office::sheets::{
+    convert::edit_file, edit::Known, edit::parse_ops, model::col_name, text_file::TextFile,
+};
 use serde_json::json;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -208,6 +210,14 @@ fn time(path: &Path) -> Outcome {
             json!([{"op": "sort", "range": format!("{sheet}!A1:F{last}"), "by": [{"column": "D"}], "header": true}]),
         ),
     ];
+    if name.ends_with(".csv") {
+        let mut file = step("take apart", || TextFile::read(&bytes, &name))?;
+        for (label, ops) in &edits {
+            let changed = step(&format!("{label}, again"), || file.edit(&parse_ops(ops)?))?;
+            file = changed.file;
+            step("show", || file.show());
+        }
+    }
     let known = step("take apart", || Known::read(&bytes));
     if let Ok(mut known) = known {
         let mut now = bytes.to_vec();

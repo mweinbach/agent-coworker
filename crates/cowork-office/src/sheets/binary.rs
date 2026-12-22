@@ -73,6 +73,21 @@ fn set_formula(sheet: &mut Sheet, row: u32, col: u32, formula: &str, unread: &mu
     }
 }
 
+/// Every cell of an array formula was read with the formula. Only the first one keeps it.
+fn join_array(sheet: &mut Sheet, area: Area) {
+    for (&row, data) in sheet.rows.range_mut(area.top..=area.bottom) {
+        for (col, cell) in &mut data.cells {
+            if (row, *col) == (area.top, area.left) {
+                if cell.formula.is_some() {
+                    cell.extra_mut().array = Some(area);
+                }
+            } else if (area.left..=area.right).contains(col) {
+                cell.formula = None;
+            }
+        }
+    }
+}
+
 fn note_unread(book: &mut Workbook, unread: usize) {
     if unread > 0 {
         book.notes.push(format!(
@@ -260,6 +275,9 @@ fn read_xls_file(bytes: &[u8]) -> Result<Workbook, String> {
                 );
             }
         }
+        look.arrays
+            .into_iter()
+            .for_each(|area| join_array(&mut sheet, area));
         // Row heights and looks are only useful near cells that are there.
         sheet
             .rows
@@ -312,6 +330,7 @@ const MERGED_CELLS: u16 = 0x00E5;
 const BLANK: u16 = 0x0201;
 const TEXT_RESULT: u16 = 0x0207;
 const ROW: u16 = 0x0208;
+const ARRAY: u16 = 0x0221;
 const WINDOW: u16 = 0x023E;
 const FORMAT: u16 = 0x041E;
 const BEGIN: u16 = 0x0809;
@@ -539,6 +558,8 @@ struct SheetLook {
     sheet: Sheet,
     /// Where the records with content are, and the cells they fill.
     records: Vec<(usize, Area)>,
+    /// Areas filled by one formula.
+    arrays: Vec<Area>,
 }
 
 /// Reads how every sheet looks, and turns cells that are too far away into unused blank ones.
@@ -632,6 +653,17 @@ fn read_look(stream: &[u8], start: usize, formats: usize) -> (SheetLook, usize) 
                     formula_cell = Some(area);
                 }
                 look.records.push((record, area));
+            }
+            ARRAY => {
+                let row = |i: usize| u16_at(body, i).map(u32::from);
+                let col = |i: usize| body.get(i).map(|c| u32::from(*c));
+                if let (Some(top), Some(bottom), Some(left), Some(right)) =
+                    (row(0), row(2), col(4), col(5))
+                    && top <= bottom
+                    && left <= right
+                {
+                    look.arrays.push(Area::new((top, left), (bottom, right)));
+                }
             }
             ROW => {
                 let (Some(row), Some(height), Some(flags)) =
@@ -768,6 +800,37 @@ mod tests {
         assert_eq!(
             read_xls(&xls(9, &cells)).err().unwrap(),
             "The workbook's sheets overlap."
+        );
+    }
+
+    #[test]
+    fn array_formulas_keep_the_area_they_fill() {
+        // Both cells point at the record with the formula, A1:B1*A1:B1.
+        let formula = |col: u16| {
+            let mut body = [[0, 0], col.to_le_bytes(), [0, 0]].concat();
+            body.extend(49.0f64.to_le_bytes());
+            body.extend([0; 6]);
+            body.extend([5, 0, 1, 0, 0, 2, 0]);
+            record(FORMULA, &body)
+        };
+        let area = [0x65, 0, 0, 0, 0, 0, 0xC0, 1, 0xC0];
+        let mut array = vec![0, 0, 0, 0, 2, 3, 0, 0, 0, 0, 0, 0, 19, 0];
+        array.extend([area, area].concat());
+        array.push(5);
+        let cells = [
+            number(0, 0),
+            number(0, 1),
+            formula(2),
+            record(ARRAY, &array),
+            formula(3),
+        ];
+        let book = read_xls(&xls(1, &cells)).unwrap();
+        let cell = |col| book.sheets[0].cell(0, col).unwrap();
+        assert_eq!(cell(2).formula.as_deref(), Some("A1:B1*A1:B1"));
+        assert_eq!(cell(2).array().unwrap().to_string(), "C1:D1");
+        assert_eq!(
+            (&cell(3).formula, &cell(3).value),
+            (&None, &Value::Number(49.0))
         );
     }
 

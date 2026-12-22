@@ -483,15 +483,21 @@ impl Docx {
         }
     }
 
+    /// Refuses a document that no edit can be saved in.
+    pub fn check_unsigned(&self) -> Result<(), String> {
+        if self.package.signed() {
+            return Err(
+                "This document is digitally signed, and any change would break the signature. Remove the signature in Word first."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     /// Writes the document. Without edits this returns the original bytes.
     pub fn save(&mut self) -> Result<Vec<u8>, String> {
         if self.parts.values().any(|p| p.changed) {
-            if self.package.signed() {
-                return Err(
-                    "This document is digitally signed, and editing it would break the signature. Save a copy without the signature first."
-                        .into(),
-                );
-            }
+            self.check_unsigned()?;
             self.write_ids();
         }
         for (name, part) in &mut self.parts {

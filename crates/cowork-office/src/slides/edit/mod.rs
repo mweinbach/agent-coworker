@@ -140,7 +140,8 @@ impl Deck {
         Ok(changes)
     }
 
-    fn check_unsigned(&self) -> Result<(), String> {
+    /// Refuses a presentation that no edit can be saved in.
+    pub fn check_unsigned(&self) -> Result<(), String> {
         if self.package.is_signed() {
             return Err(
                 "This presentation is digitally signed, and any change would break the signature. Remove the signature in PowerPoint first."

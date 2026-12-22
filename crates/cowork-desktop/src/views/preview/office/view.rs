@@ -1,8 +1,8 @@
 //! What the document and slide editors share: icons, the notice bar, and the wait for a file.
-use rune::{El, Icon, col, row, text};
+use rune::{El, Icon, Tx, col, row, text};
 use rune_kit::{ControlSize, Kit, Spinner};
 
-use super::{Leave, OfficeEditor, finish, request_leave, save, slides, word};
+use super::{Leave, OfficeEditor, finish, request_leave, save, save_as, slides, word};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::base::{danger_button, primary_button, secondary_button};
@@ -89,21 +89,32 @@ pub(super) fn notice(e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {
         .error
         .as_deref()
         .unwrap_or("The document changed on disk.");
+    let mut actions = row().items_center().flex_wrap().gap(6.);
+    if e.version.is_some() {
+        // A copy keeps the edits when the original changed or is gone.
+        actions = actions.child(
+            primary_button("Save a copy")
+                .control_size(ControlSize::Small)
+                .disabled(e.busy())
+                .on_press(|s: &mut AppState, tx: &mut Tx| save_as(s, tx))
+                .build(k)
+                .key("office-save-copy"),
+        );
+    }
+    actions = actions.child(
+        secondary_button(if e.version.is_none() {
+            "Retry"
+        } else {
+            "Reload"
+        })
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut AppState| request_leave(s, Leave::Reload))
+        .build(k)
+        .key("office-reload"),
+    );
     banner
         .child(text(msg).font(t.ui_small).color(t.danger).wrap())
-        .child(
-            row().items_center().gap(6.).child(
-                secondary_button(if e.version.is_none() {
-                    "Retry"
-                } else {
-                    "Reload"
-                })
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| request_leave(s, Leave::Reload))
-                .build(k)
-                .key("office-reload"),
-            ),
-        )
+        .child(actions)
 }
 
 pub(crate) fn render(s: &AppState, e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {

@@ -6,10 +6,16 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value as Json;
 
 use super::DrawingClip;
+use super::filter::ColumnFilter;
+use super::checks::CheckMore;
+use super::page::PageMore;
+use super::shapes::ShapeLook;
+use super::view::ViewMore;
+use super::outline::OutlineChange;
 use crate::sheets::pivot::change::Wish;
 
 /// Tells a field that is null from one that is missing.
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+pub fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<Option<T>>, D::Error> {
     Option::<T>::deserialize(d).map(Some)
@@ -73,6 +79,23 @@ pub struct Look {
     pub indent: Option<u8>,
     pub rotation: Option<i16>,
     pub borders: Option<BorderSpec>,
+    /// Whether the cell stays as it is while its sheet is protected.
+    pub locked: Option<bool>,
+    pub hide_formula: Option<bool>,
+    /// Lines or dots over the fill, by their name in the file.
+    pub pattern: Option<String>,
+    pub pattern_color: Option<String>,
+    pub gradient: Option<Gradient>,
+}
+
+/// Colors that run into each other.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gradient {
+    /// Degrees clockwise from left to right.
+    #[serde(default)]
+    pub angle: f64,
+    pub colors: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -173,6 +196,11 @@ pub enum Action {
         by: Vec<SortKey>,
         #[serde(default)]
         header: bool,
+        #[serde(default)]
+        match_case: bool,
+        /// Sorts columns from left to right.
+        #[serde(default)]
+        across: bool,
     },
     InsertRows {
         sheet: Option<String>,
@@ -215,6 +243,54 @@ pub enum Action {
         tab_color: Option<String>,
         gridlines: Option<bool>,
         active: Option<bool>,
+        #[serde(default)]
+        view: Box<ViewMore>,
+    },
+    /// Another copy with its tables, drawings, and notes.
+    CopySheet {
+        sheet: String,
+        name: Option<String>,
+        position: Option<usize>,
+    },
+    ProtectSheet {
+        sheet: Option<String>,
+        password: Option<String>,
+        allow: Option<Vec<String>>,
+    },
+    UnprotectSheet {
+        sheet: Option<String>,
+        password: Option<String>,
+    },
+    ProtectWorkbook {
+        password: Option<String>,
+    },
+    UnprotectWorkbook {
+        password: Option<String>,
+    },
+    /// Names cells that a protected sheet lets people change.
+    AllowEdits {
+        sheet: Option<String>,
+        name: String,
+        range: Option<String>,
+        password: Option<String>,
+    },
+    DocumentProperties {
+        title: Option<String>,
+        subject: Option<String>,
+        keywords: Option<String>,
+        comments: Option<String>,
+        category: Option<String>,
+        custom: Option<BTreeMap<String, Json>>,
+    },
+    Note {
+        range: String,
+        sheet: Option<String>,
+        #[serde(default, deserialize_with = "present")]
+        text: Option<Option<String>>,
+        author: Option<String>,
+        visible: Option<bool>,
+        width: Option<f64>,
+        height: Option<f64>,
     },
     Format {
         range: String,
@@ -243,6 +319,8 @@ pub enum Action {
         height: Option<Size>,
         hidden: Option<bool>,
     },
+    /// Groups of rows and columns that can be closed.
+    Outline(Box<OutlineChange>),
     Freeze {
         sheet: Option<String>,
         #[serde(default)]
@@ -255,6 +333,7 @@ pub enum Action {
         sheet: Option<String>,
         #[serde(default)]
         remove: bool,
+        columns: Option<Vec<ColumnFilter>>,
     },
     AddTable {
         range: String,
@@ -265,6 +344,32 @@ pub enum Action {
     ResizeTable {
         name: String,
         range: String,
+    },
+    ChangeTable {
+        name: String,
+        new_name: Option<String>,
+        style: Option<String>,
+        row_stripes: Option<bool>,
+        column_stripes: Option<bool>,
+        first_column: Option<bool>,
+        last_column: Option<bool>,
+        filter_button: Option<bool>,
+        totals: Option<bool>,
+        column_totals: Option<BTreeMap<String, String>>,
+    },
+    AddTableColumn {
+        name: String,
+        /// Counted from 1. Without it the column goes to the end.
+        at: Option<u32>,
+        header: Option<String>,
+    },
+    DeleteTableColumn {
+        name: String,
+        column: String,
+    },
+    /// Leaves the cells and takes the table away.
+    DeleteTable {
+        name: String,
     },
     ConditionalFormat {
         range: String,
@@ -288,6 +393,8 @@ pub enum Action {
         message: Option<String>,
         #[serde(default)]
         allow_other: bool,
+        #[serde(default)]
+        more: Box<CheckMore>,
     },
     ClearValidation {
         range: String,
@@ -377,6 +484,35 @@ pub enum Action {
         /// Whoever has the files reads this one and gives its `data`.
         path: Option<String>,
     },
+    AddShape {
+        sheet: Option<String>,
+        #[serde(rename = "type")]
+        kind: String,
+        at: String,
+        dx: Option<f64>,
+        dy: Option<f64>,
+        width: Option<f64>,
+        height: Option<f64>,
+        name: Option<String>,
+        #[serde(default)]
+        look: Box<ShapeLook>,
+    },
+    ChangeShape {
+        sheet: Option<String>,
+        name: String,
+        nth: Option<usize>,
+        new_name: Option<String>,
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        order: Option<String>,
+        at: Option<String>,
+        dx: Option<f64>,
+        dy: Option<f64>,
+        width: Option<f64>,
+        height: Option<f64>,
+        #[serde(default)]
+        look: Box<ShapeLook>,
+    },
     DeleteDrawing {
         sheet: Option<String>,
         name: String,
@@ -417,10 +553,15 @@ pub enum Action {
     },
     DefineName {
         name: String,
-        refers_to: String,
+        refers_to: Option<String>,
+        /// The sheet it belongs to, when it is not for the whole workbook.
+        sheet: Option<String>,
+        hidden: Option<bool>,
+        comment: Option<String>,
     },
     DeleteName {
         name: String,
+        sheet: Option<String>,
     },
     Link {
         range: String,
@@ -428,6 +569,7 @@ pub enum Action {
         #[serde(default, deserialize_with = "present")]
         address: Option<Option<String>>,
         text: Option<String>,
+        tip: Option<String>,
     },
     PageSetup {
         sheet: Option<String>,
@@ -443,15 +585,26 @@ pub enum Action {
         center: Option<bool>,
         header: Option<String>,
         footer: Option<String>,
+        #[serde(default)]
+        more: Box<PageMore>,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SortKey {
-    pub column: Column,
+    pub column: Option<Column>,
+    pub row: Option<u32>,
     #[serde(default)]
     pub descending: bool,
+    /// Values in an own order, before all others.
+    #[serde(default)]
+    pub order: Vec<String>,
+    /// Cells with this color come first.
+    pub fill: Option<String>,
+    pub font_color: Option<String>,
+    #[serde(default)]
+    pub text_as_numbers: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -511,7 +664,7 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "sort",
         r#"{"op":"sort","range":"Budget!A1:F40","by":[{"column":"C","descending":true}],"header":true}"#,
-        "Notes, comments, and links move with their row.",
+        r##"Notes, comments, and links move with their row. An item of "by" can also have "order": ["Low","Medium","High"] for an own order, "fill": "#FFFF00" or "font_color" to put cells of that color first (or "none"), and "text_as_numbers". Optional: "match_case", and "across": true to sort columns by {"row": 1}."##,
     ),
     (
         "insert_rows",
@@ -556,12 +709,52 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "sheet_view",
         r##"{"op":"sheet_view","sheet":"Budget","gridlines":false,"tab_color":"#1F3864","active":true,"hidden":false}"##,
-        "",
+        r#"Also: "zoom" in percent, "headings", "zeros", and "formulas" (true shows them), "mode" (normal, page_breaks, page_layout), "corner" (the first cell in view), "tabs" for the whole window, and "very_hidden": true with "hidden": true, which only a macro undoes."#,
+    ),
+    (
+        "copy_sheet",
+        r#"{"op":"copy_sheet","sheet":"Budget","name":"Budget 2027","position":2}"#,
+        r#"Copies everything: cells, tables, charts, pictures, notes, rules, and print settings. Tables get new names. Without "name" it is called "Budget (2)"."#,
+    ),
+    (
+        "protect_sheet",
+        r#"{"op":"protect_sheet","sheet":"Budget","allow":["select_locked","select_unlocked","format_cells"]}"#,
+        r#"Excel then lets people change only cells with the format "locked": false. Optional: "password". "allow" can have select_locked, select_unlocked (both are usual), format_cells, format_columns, format_rows, insert_columns, insert_rows, insert_links, delete_columns, delete_rows, sort, filter, pivot_tables, objects, scenarios. Operations here still work on a protected sheet."#,
+    ),
+    (
+        "unprotect_sheet",
+        r#"{"op":"unprotect_sheet","sheet":"Budget"}"#,
+        r#"Needs the "password" when there is one."#,
+    ),
+    (
+        "protect_workbook",
+        r#"{"op":"protect_workbook"}"#,
+        r#"Excel then lets nobody add, delete, rename, move, or hide sheets. Optional: "password"."#,
+    ),
+    (
+        "unprotect_workbook",
+        r#"{"op":"unprotect_workbook"}"#,
+        r#"Needs the "password" when there is one."#,
+    ),
+    (
+        "allow_edits",
+        r#"{"op":"allow_edits","name":"Input","range":"Budget!B2:B9"}"#,
+        r#"Cells that can be changed while the sheet is protected. Optional: "password". "sheet" without a "range" removes the name."#,
+    ),
+    (
+        "document_properties",
+        r#"{"op":"document_properties","title":"Budget 2026","keywords":"costs","custom":{"Version":3}}"#,
+        r#"Also: subject, comments, category. An empty text removes one. In "custom", a value is a text, a number, or true or false, and null removes it."#,
+    ),
+    (
+        "note",
+        r#"{"op":"note","range":"Budget!C4","text":"Checked with the bank.","author":"Finance"}"#,
+        r#"Adds or changes the note of a cell; null as "text" removes the notes and comments of a range. Optional: "visible" (keeps its box open), "width" and "height" of the box in points."#,
     ),
     (
         "format",
         r##"{"op":"format","range":"Budget!A1:F1","bold":true,"fill":"#1F3864","color":"#FFFFFF","align":"center"}"##,
-        r#"Also: number_format, italic, underline, strike, font, size, valign (top, center, bottom), wrap, shrink, indent, rotation, and borders such as {"bottom": "thin #808080"} with all, outline, inside, inside_horizontal, inside_vertical, top, bottom, left, or right."#,
+        r##"Also: number_format, italic, underline, strike, font, size, valign (top, center, bottom), wrap, shrink, indent, rotation, and borders such as {"bottom": "thin #808080"} with all, outline, inside, inside_horizontal, inside_vertical, top, bottom, left, or right. "locked" and "hide_formula" count once the sheet is protected. "pattern" (gray125, gray0625, lightGray, mediumGray, darkGray, lightHorizontal, lightVertical, lightDown, lightUp, lightGrid, lightTrellis, or the same with dark) with "pattern_color" goes over the fill. "gradient" is a fill such as {"angle": 90, "colors": ["#FFFFFF", "#1F3864"]}."##,
     ),
     (
         "merge",
@@ -580,6 +773,11 @@ pub const USAGE: &[(&str, &str, &str)] = &[
         r#""height" in points or "auto". Optional: "hidden"."#,
     ),
     (
+        "outline",
+        r#"{"op":"outline","rows":"Budget!2:5"}"#,
+        r#"Groups rows, or "columns" such as "Budget!B:D", one level deeper. "by": -1 takes them out of a group, and "level" 0 to 7 sets how deep they are. "collapsed": true closes the group of these lines, false opens it. For the whole sheet, with "sheet": "show_rows" and "show_columns" show the lines up to a level (1 is only the lines without a group), "clear": true takes all groups apart, and "summary_below" or "summary_right": false says that totals stand above or left of their group."#,
+    ),
+    (
         "freeze",
         r#"{"op":"freeze","sheet":"Budget","rows":1,"columns":0}"#,
         "",
@@ -587,7 +785,7 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "auto_filter",
         r#"{"op":"auto_filter","range":"Budget!A1:F40"}"#,
-        r#""remove": true with a sheet takes it away."#,
+        r#""remove": true with a sheet takes it away. "columns" hides the rows that do not fit, also in a table: [{"column":"B","values":["North","South"]},{"column":"C","where":[">=10","<20"]}]. A column has one of: "values" as the cells show them, with "blanks": true for empty cells and "dates" such as "2024-05" for all days in it; "where" with one or two conditions such as "<>North*", where "any": true needs only one of them; "top" or "bottom": 10, with "percent": true; "average": "above" or "below"; "period" such as today, last_week, this_month, next_quarter, year_to_date, quarter_1, or january; "fill" or "font_color" with a color or "none". A column alone shows all again, columns not named keep their rule, and [] looks at the rows again. "hide_button": true hides the button of a column."#,
     ),
     (
         "add_table",
@@ -598,6 +796,26 @@ pub const USAGE: &[(&str, &str, &str)] = &[
         "resize_table",
         r#"{"op":"resize_table","name":"Costs","range":"Budget!A1:F60"}"#,
         "",
+    ),
+    (
+        "change_table",
+        r#"{"op":"change_table","name":"Costs","totals":true,"column_totals":{"Item":"Total","Cost":"sum"}}"#,
+        r#"Give only what changes: "new_name" (formulas follow), "style" ("none" for no style), "row_stripes", "column_stripes", "first_column", "last_column", "filter_button", "totals" (a row of totals below), and "column_totals", which has for each column sum, average, count, count_numbers, max, min, std_dev, var, none, a formula that starts with =, or a text."#,
+    ),
+    (
+        "add_table_column",
+        r#"{"op":"add_table_column","name":"Costs","at":2,"header":"Region"}"#,
+        r#"The cells to the right make room. Without "at" it goes to the end."#,
+    ),
+    (
+        "delete_table_column",
+        r#"{"op":"delete_table_column","name":"Costs","column":"Region"}"#,
+        r#"Deletes the cells too, and the cells to the right close the gap."#,
+    ),
+    (
+        "delete_table",
+        r#"{"op":"delete_table","name":"Costs"}"#,
+        r#"The cells stay, without the look that the style of the table gave them. Formulas then name the cells."#,
     ),
     (
         "conditional_format",
@@ -612,7 +830,7 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "validation",
         r#"{"op":"validation","range":"Budget!E2:E40","type":"list","list":["Open","Paid"],"message":"Choose a status."}"#,
-        r#"Types: list (a list of choices or a range), whole, decimal, date, time, text_length (operator, value, value2), custom (value is a formula)."#,
+        r#"Types: list (a list of choices or a range), whole, decimal, date, time, text_length (operator, value, value2), custom (value is a formula), any (only shows the message). Optional: "title" of the message, "error" and "error_title" for a wrong value, "style" (stop, warning, information), "ignore_blank", "dropdown", "show_message", and "allow_other" to accept other values."#,
     ),
     (
         "clear_validation",
@@ -645,6 +863,16 @@ pub const USAGE: &[(&str, &str, &str)] = &[
         r#"PNG, JPEG, GIF, BMP, TIFF, WebP, EMF, or WMF. Sizes are in points; with only one of "width" and "height" the other follows. Optional: "name", "dx", "dy"."#,
     ),
     (
+        "add_shape",
+        r##"{"op":"add_shape","sheet":"Budget","type":"rounded_rectangle","at":"H2","width":140,"height":40,"text":"Check this","fill":"#1F3864","color":"#FFFFFF"}"##,
+        r#"Types: rectangle, rounded_rectangle, oval, text_box, button, line, arrow, elbow, curve, right_arrow, left_arrow, up_arrow, down_arrow, star, callout, note, or a name of the file format such as chevron or flowChartDecision. Sizes are in points. Optional: "name", "dx", "dy", and the looks of change_shape."#,
+    ),
+    (
+        "change_shape",
+        r##"{"op":"change_shape","sheet":"Budget","name":"Shape 1","text":"Done","fill":"#C6EFCE","line":"none"}"##,
+        r#"For shapes, text boxes, lines, pictures, charts, and groups; give only what changes. Text: text, font, size, bold, italic, underline, color, align (left, center, right, justify), valign. Look: fill, transparency (0 to 1), line, line_width, dash (solid, dash, dot, dashDot, sysDash, ...), start_arrow, end_arrow, rotation in degrees, flip_horizontal, flip_vertical. Place: at, dx, dy, width, height, order (front, back, forward, backward), placement (move_and_size, move, free). Also: new_name, type, hidden, alt_text, keep_ratio, link with link_tip, and macro, the name of the macro that a click runs. null removes a link or a macro. "nth" as in place_drawing."#,
+    ),
+    (
         "delete_drawing",
         r#"{"op":"delete_drawing","sheet":"Budget","name":"Chart 1"}"#,
         r#"Removes a chart, picture, or shape."#,
@@ -657,7 +885,7 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "change_pivot",
         r#"{"op":"change_pivot","name":"PivotTable1","rows":["Region"],"values":["Sales",{"field":"Sales","name":"Share","show_as":"percent_of_total"}],"fields":{"Region":{"sort":"descending","sort_by":"Sum of Sales","hide":["North"]}}}"#,
-        r#"Give only what changes. "rows", "columns", "filters", and "values" are complete lists, and a field that is not in them is taken out only from the lists given. Functions: sum, count, average, max, min, product, count_numbers, std_dev, std_dev_p, var, var_p. "show_as": normal, percent_of_total, percent_of_row, percent_of_column, percent_of, difference, percent_difference, running_total, rank_ascending, rank_descending, index, and others, with "base_field" and "base_item" where one is needed. "fields" has settings by field: sort (ascending, descending, manual), sort_by, show or hide (items), order, collapsed, subtotals, caption, show_empty, and group: {"by": ["years","months"]} for dates, {"by": 10, "start": 0, "end": 100} for numbers, {"groups": {"West": ["CA","OR"]}} for others, or null. Also: "source", "new_name", "calculated": {"Margin": "=Sales-Costs"}, "layout" (compact, outline, tabular), "total_row", "total_column", "subtotals" (top, bottom, none), "repeat_labels", "blank_lines", "style", "row_stripes", "column_stripes"."#,
+        r#"Give only what changes. "rows", "columns", "filters", and "values" are complete lists, and a field that is not in them is taken out only from the lists given. Functions: sum, count, average, max, min, product, count_numbers, std_dev, std_dev_p, var, var_p. "show_as": normal, percent_of_total, percent_of_row, percent_of_column, percent_of, difference, percent_difference, running_total, rank_ascending, rank_descending, index, and others, with "base_field" and "base_item" where one is needed. "fields" has settings by field: sort (ascending, descending, manual), sort_by, show or hide (items), order, collapsed, subtotals, caption, show_empty, layout, subtotals_at (top, bottom), repeat_labels, blank_lines, and group: {"by": ["years","months"]} for dates, {"by": 10, "start": 0, "end": 100} for numbers, {"groups": {"West": ["CA","OR"]}} for others, or null. Also: "source", "new_name", "calculated": {"Margin": "=Sales-Costs"}, "layout" (compact, outline, tabular), "total_row", "total_column", "subtotals" (top, bottom, none), "repeat_labels", "blank_lines", "style", "row_stripes", "column_stripes"."#,
     ),
     (
         "refresh_pivot",
@@ -672,22 +900,22 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "define_name",
         r#"{"op":"define_name","name":"TaxRate","refers_to":"=Budget!$B$1"}"#,
-        "",
+        r#"Optional: "sheet" for a name that only one sheet knows, "hidden", and "comment". To change only these, leave "refers_to" out."#,
     ),
     (
         "delete_name",
         r#"{"op":"delete_name","name":"TaxRate"}"#,
-        "",
+        r#"Give the "sheet" for a name that belongs to one."#,
     ),
     (
         "link",
         r#"{"op":"link","range":"Budget!A5","address":"https://example.com","text":"Source"}"#,
-        r##"An address such as "#Notes!A1" leads to a cell. null removes the link."##,
+        r##"An address such as "#Notes!A1" leads to a cell. null removes the link. Optional: "tip", which shows when the pointer is over it."##,
     ),
     (
         "page_setup",
         r#"{"op":"page_setup","sheet":"Budget","orientation":"landscape","fit_width":1,"fit_height":0,"repeat_rows":"1:1"}"#,
-        r#"Optional: paper (letter, a4, ...), scale, print_area, repeat_columns, gridlines, center, header, footer. 0 pages means as many as needed."#,
+        r#"Optional: paper (letter, a4, ...), scale, print_area, repeat_columns, gridlines, center, center_vertically, header, footer, margins in inches such as {"left": 0.5, "header": 0.3}, headings, black_and_white, draft, across_first, first_page, row_breaks such as [20, 40] and column_breaks such as ["F"] for the rows and columns that start a page (they replace the old ones), and no_fit to use scale again. 0 pages means as many as needed. "none" ends repeat_rows and repeat_columns."#,
     ),
 ];
 
@@ -719,6 +947,57 @@ fn parse_op(json: &Json) -> Result<EditOp, String> {
     // Looks and pivot settings stand next to the rest, which is easier to write.
     let inner: Option<(&str, &[&str])> = match name {
         "format" => Some(("look", &["op", "range", "sheet"])),
+        "sheet_view" => Some((
+            "view",
+            &["op", "sheet", "hidden", "tab_color", "gridlines", "active"],
+        )),
+        "validation" => Some((
+            "more",
+            &[
+                "op",
+                "range",
+                "sheet",
+                "type",
+                "list",
+                "operator",
+                "value",
+                "value2",
+                "message",
+                "allow_other",
+            ],
+        )),
+        "page_setup" => Some((
+            "more",
+            &[
+                "op",
+                "sheet",
+                "orientation",
+                "paper",
+                "fit_width",
+                "fit_height",
+                "scale",
+                "print_area",
+                "repeat_rows",
+                "repeat_columns",
+                "gridlines",
+                "center",
+                "header",
+                "footer",
+            ],
+        )),
+        "add_shape" => Some((
+            "look",
+            &[
+                "op", "sheet", "type", "at", "dx", "dy", "width", "height", "name",
+            ],
+        )),
+        "change_shape" => Some((
+            "look",
+            &[
+                "op", "sheet", "name", "nth", "new_name", "type", "order", "at", "dx", "dy",
+                "width", "height",
+            ],
+        )),
         "create_pivot" => Some((
             "wish",
             &["op", "source", "at", "sheet", "name", "overwrite"],

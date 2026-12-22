@@ -7,7 +7,7 @@ use super::cells::{read_edge, read_look};
 use super::ops::Look;
 use super::{Editor, parse_ops};
 use crate::sheets::formula::{Scope, recalculate};
-use crate::sheets::model::{Borders, CellFill, Edge, Style, Workbook};
+use crate::sheets::model::{Borders, Edge, Style, Workbook};
 use crate::sheets::styles::Change;
 use crate::sheets::xlsx::KnownParts;
 
@@ -42,6 +42,7 @@ pub fn restyled(style: &Style, look: &Json, edges: [bool; 4]) -> Result<Style, S
     let look: Look = serde_json::from_value(look.clone()).map_err(|e| e.to_string())?;
     let patch = read_look(&look)?;
     let mut style = style.clone();
+    style.fill = patch.filled(style.fill.as_ref());
     let font = &mut style.font;
     font.bold = patch.bold.unwrap_or(font.bold);
     font.italic = patch.italic.unwrap_or(font.italic);
@@ -58,11 +59,8 @@ pub fn restyled(style: &Style, look: &Json, edges: [bool; 4]) -> Result<Style, S
         Change::Clear => font.color = None,
         Change::Set(color) => font.color = Some(color),
     }
-    match patch.fill {
-        Change::Keep => {}
-        Change::Clear => style.fill = None,
-        Change::Set(color) => style.fill = Some(CellFill::Solid(color)),
-    }
+    style.unlocked = patch.locked.map_or(style.unlocked, |locked| !locked);
+    style.hides_formula = patch.hides_formula.unwrap_or(style.hides_formula);
     if let Some(format) = patch.number_format {
         style.number_format = format.into();
     }

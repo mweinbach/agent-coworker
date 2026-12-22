@@ -93,12 +93,14 @@ fn sales() -> Workbook {
         sheet: None,
         formula: "0.25".into(),
         hidden: false,
+        comment: String::new(),
     });
     book.names.push(DefinedName {
         name: "Units".into(),
         sheet: None,
         formula: "Data!$B$2:$B$5".into(),
         hidden: false,
+        comment: String::new(),
     });
     book
 }
@@ -770,6 +772,7 @@ fn names_without_dollar_signs_count_from_their_cell() {
         sheet: None,
         formula: "S!XFC1".into(),
         hidden: false,
+        comment: String::new(),
     });
     // Seen from A1, two columns to the left runs over the edge and comes back on the right.
     recalculate(&mut book, Scope::All);

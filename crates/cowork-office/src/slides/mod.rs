@@ -6,7 +6,7 @@ mod create;
 mod deck;
 mod draw;
 mod edit;
-mod geometry;
+pub(crate) mod geometry;
 mod motion;
 mod number;
 mod package;

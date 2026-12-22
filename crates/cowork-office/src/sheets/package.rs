@@ -243,6 +243,35 @@ impl<'a> Package<'a> {
         self.set(&part, Document::new(root).to_xml());
     }
 
+    /// Connects a copy of a part to what the original is connected to. `new` has the parts, by the
+    /// id of their connection, that the copy has for itself.
+    pub fn copy_relationships(
+        &mut self,
+        from: &str,
+        to: &str,
+        new: &std::collections::HashMap<String, String>,
+    ) -> Result<(), String> {
+        let Some(mut doc) = self.document(&relationship_part_path(from))? else {
+            return Ok(());
+        };
+        for link in doc.root.elements_mut() {
+            let target = link.attr("Target").unwrap_or_default();
+            let is_outside = link.attr("TargetMode").as_deref() == Some("External");
+            // A place in the workbook is not a part.
+            if is_outside || target.starts_with('#') {
+                continue;
+            }
+            let own = link.attr("Id").and_then(|id| new.get(&id));
+            let part = match own {
+                Some(part) => part.clone(),
+                None => resolve_relationship_target(from, &target),
+            };
+            link.set_attr("Target", &format!("/{part}"));
+        }
+        self.set(&relationship_part_path(to), doc.to_xml());
+        Ok(())
+    }
+
     fn add_link(
         &mut self,
         owner: &str,
@@ -296,6 +325,16 @@ impl<'a> Package<'a> {
         address: &str,
     ) -> Result<String, String> {
         self.add_link(owner, kind, address, true)
+    }
+
+    /// A link to a place in the same workbook, such as `#Data!A1`.
+    pub fn add_place_link(
+        &mut self,
+        owner: &str,
+        kind: &str,
+        place: &str,
+    ) -> Result<String, String> {
+        self.add_link(owner, kind, place, false)
     }
 
     pub fn remove_relationship(&mut self, owner: &str, id: &str) -> Result<(), String> {

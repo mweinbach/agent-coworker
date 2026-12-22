@@ -9,6 +9,7 @@ mod charts;
 mod clips;
 mod html;
 mod moving;
+mod objects;
 mod pivot_files;
 mod pivots;
 

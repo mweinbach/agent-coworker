@@ -110,6 +110,10 @@ fn style_patch(style: &Style) -> StylePatch {
         shrink: Some(style.align.shrink),
         indent: Some(style.align.indent),
         rotation: Some(style.align.rotation),
+        locked: style.unlocked.then_some(false),
+        hides_formula: style.hides_formula.then_some(true),
+        pattern: None,
+        gradient: None,
         left: edge(style.borders.left),
         right: edge(style.borders.right),
         top: edge(style.borders.top),
@@ -300,6 +304,12 @@ fn sheet_xml(book: &Workbook, sheet: &Sheet, index: usize, styles: &[u32]) -> St
         if span.hidden {
             col.set_attr("hidden", "1");
         }
+        if span.level > 0 {
+            col.set_attr("outlineLevel", &span.level.to_string());
+        }
+        if span.collapsed {
+            col.set_attr("collapsed", "1");
+        }
         if span.width.is_some() {
             col.set_attr("customWidth", "1");
         }
@@ -366,6 +376,12 @@ fn rows_xml(sheet: &Sheet, rows: &[(u32, Row)], styles: &[u32]) -> String {
         }
         if data.hidden {
             out.push_str(" hidden=\"1\"");
+        }
+        if data.level > 0 {
+            out.push_str(&format!(" outlineLevel=\"{}\"", data.level));
+        }
+        if data.collapsed {
+            out.push_str(" collapsed=\"1\"");
         }
         out.push('>');
         for (col, cell) in &data.cells {

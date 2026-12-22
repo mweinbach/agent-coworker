@@ -4,7 +4,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::charts::Chart;
+use super::filter::Rule;
 use super::numfmt::{self, Formatted, NumberFormat};
+use super::properties::Properties;
+use super::protection::{EditRange, Protection, WorkbookLock};
 use super::rows::Rows;
 use crate::xlsx::{MAX_SPREADSHEET_COLS, MAX_SPREADSHEET_ROWS, encode_col_name};
 
@@ -467,6 +470,10 @@ pub struct Style {
     pub borders: Borders,
     pub align: Alignment,
     pub number_format: Arc<str>,
+    /// Whether the cell can be changed on a protected sheet.
+    pub unlocked: bool,
+    /// Whether a protected sheet keeps the formula to itself.
+    pub hides_formula: bool,
 }
 
 impl Default for Style {
@@ -477,6 +484,8 @@ impl Default for Style {
             borders: Borders::default(),
             align: Alignment::default(),
             number_format: "General".into(),
+            unlocked: false,
+            hides_formula: false,
         }
     }
 }
@@ -523,6 +532,9 @@ pub struct Row {
     /// Whether a person set the height, so it no longer follows the content.
     pub custom_height: bool,
     pub hidden: bool,
+    /// How many groups the row is in, and whether it closes the one beside it.
+    pub level: u8,
+    pub collapsed: bool,
     /// The style of cells that are not in `cells`.
     pub style: Option<u32>,
     /// Sorted by column.
@@ -564,6 +576,9 @@ pub struct ColumnSpan {
     /// Characters, including the padding Excel adds. Missing for the sheet's default.
     pub width: Option<f64>,
     pub hidden: bool,
+    /// How many groups the columns are in, and whether they close the one beside them.
+    pub level: u8,
+    pub collapsed: bool,
     pub style: Option<u32>,
 }
 
@@ -589,6 +604,8 @@ pub struct Table {
     pub first_column: bool,
     pub last_column: bool,
     pub part: String,
+    /// What columns of its filter show, counted from its first one.
+    pub filter_rules: Vec<(u32, Rule)>,
 }
 
 impl Default for Area {
@@ -675,6 +692,16 @@ pub struct Validation {
     pub operator: String,
     pub formula1: Option<String>,
     pub formula2: Option<String>,
+    /// stop, warning, or information: what happens with other values.
+    pub alert: String,
+    pub ignore_blank: bool,
+    pub hide_dropdown: bool,
+    pub show_message: bool,
+    pub show_error: bool,
+    pub title: String,
+    pub message: String,
+    pub error_title: String,
+    pub error: String,
 }
 
 /// Where a drawing sits: cells with offsets in points, and its size when it does not stretch.
@@ -701,15 +728,52 @@ pub enum DrawingKind {
         crop: Option<[f32; 4]>,
     },
     Chart(Box<Chart>),
-    Shape {
-        text: String,
-        fill: Option<Rgb>,
-        line: Option<Rgb>,
-        ellipse: bool,
-        color: Option<Rgb>,
-    },
+    Shape(Box<Shape>),
     /// Something the drawing leaves out, in plain words.
     Other(String),
+}
+
+/// A shape, a text box, or a line.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Shape {
+    /// The name of a built-in outline, such as `roundRect`, or nothing for one that was drawn.
+    pub outline: String,
+    /// What the handles of the outline are set to.
+    pub handles: Vec<(String, f64)>,
+    pub is_text_box: bool,
+    pub is_line: bool,
+    pub text: String,
+    pub font: Option<String>,
+    /// Points.
+    pub size: Option<f32>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    /// The color of the text.
+    pub color: Option<Rgb>,
+    pub align: HAlign,
+    /// Text starts at the top, as in the file when it says nothing.
+    pub is_centered: bool,
+    pub is_at_bottom: bool,
+    pub fill: Option<Rgb>,
+    /// From 0 to 1.
+    pub transparency: f32,
+    pub line: Option<Rgb>,
+    /// Points.
+    pub weight: f32,
+    /// The pattern of the line, by its name in the file.
+    pub dash: Option<String>,
+    /// Arrows at the start and at the end of a line.
+    pub arrows: [bool; 2],
+}
+
+/// Whether a drawing follows the cells below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Placement {
+    #[default]
+    MoveAndSize,
+    Move,
+    Free,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -717,6 +781,20 @@ pub struct Drawing {
     pub name: String,
     pub anchor: Anchor,
     pub kind: DrawingKind,
+    pub setup: DrawingSetup,
+}
+
+/// What every kind of drawing can have.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DrawingSetup {
+    /// Degrees clockwise.
+    pub rotation: f32,
+    pub flips: [bool; 2],
+    pub alt_text: String,
+    pub placement: Placement,
+    pub keeps_ratio: bool,
+    /// The macro that a click runs, as the file names it.
+    pub macro_name: Option<String>,
 }
 
 /// A shape or a button on a sheet that runs a macro.
@@ -745,6 +823,13 @@ pub struct PageSetup {
     pub headings: bool,
     pub center_horizontally: bool,
     pub over_then_down: bool,
+    pub center_vertically: bool,
+    pub black_and_white: bool,
+    pub draft: bool,
+    /// The number of the first page, when it is not 1.
+    pub first_page: Option<u32>,
+    /// Inches from the edges of the paper to the header and to the footer.
+    pub edges: [f32; 2],
     /// First rows and columns of new pages.
     pub row_breaks: Vec<u32>,
     pub col_breaks: Vec<u32>,
@@ -764,6 +849,11 @@ impl Default for PageSetup {
             headings: false,
             center_horizontally: false,
             over_then_down: false,
+            center_vertically: false,
+            black_and_white: false,
+            draft: false,
+            first_page: None,
+            edges: [0.3, 0.3],
             row_breaks: Vec::new(),
             col_breaks: Vec::new(),
             header: String::new(),
@@ -778,6 +868,35 @@ pub struct Comment {
     pub col: u32,
     pub author: String,
     pub text: String,
+    /// Whether its box stays open.
+    pub is_shown: bool,
+    /// Width and height of the box in points.
+    pub size: Option<(f32, f32)>,
+    /// The conversation, when it is not a plain note: the comment and the replies to it.
+    pub talk: Vec<Remark>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Remark {
+    pub author: String,
+    pub text: String,
+    /// As in the file, such as `2024-05-01T09:30:00.00`.
+    pub date: String,
+    pub is_done: bool,
+}
+
+/// How a sheet is shown.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct View {
+    /// Percent, when it is not 100.
+    pub zoom: Option<u32>,
+    pub hide_headings: bool,
+    pub hide_zeros: bool,
+    pub show_formulas: bool,
+    /// The name of a view other than the normal one: pageBreakPreview or pageLayout.
+    pub mode: Option<String>,
+    /// The row and column in the corner.
+    pub corner: (u32, u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -793,6 +912,9 @@ pub struct Sheet {
     pub columns: Vec<ColumnSpan>,
     pub default_col_width: Option<f64>,
     pub default_row_height: Option<f32>,
+    /// Whether totals stand above and left of the rows and columns that are grouped.
+    pub summary_above: bool,
+    pub summary_left: bool,
     pub merges: Vec<Area>,
     /// Rows and columns that stay in place when scrolling.
     pub freeze: (u32, u32),
@@ -800,15 +922,24 @@ pub struct Sheet {
     pub right_to_left: bool,
     pub tab_color: Option<Rgb>,
     pub auto_filter: Option<Area>,
+    /// What columns of the filter show, counted from its first one.
+    pub filter_rules: Vec<(u32, Rule)>,
     pub tables: Vec<Table>,
     pub pivots: Vec<Arc<super::pivot::Pivot>>,
     pub conditional: Vec<CondRule>,
     pub validations: Vec<Validation>,
     pub drawings: Vec<Drawing>,
+    /// Drawings that are not shown.
+    pub hidden_drawings: Vec<Drawing>,
     pub buttons: Vec<MacroButton>,
     pub links: Vec<(Area, String)>,
+    /// What links show when the pointer is over them.
+    pub link_tips: Vec<(Area, String)>,
     pub comments: Vec<Comment>,
     pub page: PageSetup,
+    pub view: View,
+    pub protection: Option<Protection>,
+    pub edit_ranges: Vec<EditRange>,
     /// Whether the sheet had more cells than were read.
     pub truncated: bool,
 }
@@ -879,6 +1010,7 @@ pub struct DefinedName {
     pub sheet: Option<usize>,
     pub formula: String,
     pub hidden: bool,
+    pub comment: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -924,6 +1056,8 @@ pub struct Workbook {
     /// Never empty. The first one is the default.
     pub styles: Vec<Style>,
     pub names: Vec<DefinedName>,
+    pub lock: WorkbookLock,
+    pub properties: Properties,
     pub theme: Theme,
     /// What was not read, in plain words.
     pub notes: Vec<String>,
@@ -939,6 +1073,8 @@ impl Workbook {
             code_name: None,
             styles: vec![Style::default()],
             names: Vec::new(),
+            lock: WorkbookLock::default(),
+            properties: Properties::default(),
             theme: Theme::default(),
             notes: Vec::new(),
         }

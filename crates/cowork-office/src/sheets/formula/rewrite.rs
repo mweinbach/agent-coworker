@@ -4,7 +4,7 @@ use super::functions::prefix_of;
 use super::token::{Corner, Reference, SheetPrefix, Tok, Token, brackets_end, same_name, tokenize};
 use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS};
 
-const LOST: &str = "#REF!";
+pub(super) const LOST: &str = "#REF!";
 
 /// Rows or columns that were added or removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,7 +119,10 @@ impl Shift {
 
 /// Rebuilds a formula, replacing the tokens for which `change` returns text. A formula that cannot
 /// be read stays as it is.
-fn replace(formula: &str, mut change: impl FnMut(&Tok, &str) -> Option<String>) -> String {
+pub(super) fn replace(
+    formula: &str,
+    mut change: impl FnMut(&Tok, &str) -> Option<String>,
+) -> String {
     let Ok(tokens) = tokenize(formula) else {
         return formula.to_owned();
     };
@@ -641,7 +644,7 @@ fn unescape_column(text: &str) -> String {
     out
 }
 
-fn escape_column(text: &str) -> String {
+pub fn escape_column(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         if matches!(c, '[' | ']' | '#' | '\'') {

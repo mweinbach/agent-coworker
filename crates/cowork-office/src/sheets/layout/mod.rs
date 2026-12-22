@@ -3,6 +3,7 @@
 mod canvas;
 mod chart;
 mod grid;
+mod shapes;
 #[cfg(test)]
 mod tests;
 

@@ -6,18 +6,32 @@
 mod cells;
 mod chart;
 mod chart_look;
+mod checks;
 mod clip;
+mod comments;
+mod copy_sheet;
 mod drawings;
+mod filter;
+mod links;
 pub mod live;
+mod names;
 mod notes;
 mod objects;
 mod ops;
+mod outline;
+mod page;
 mod pivots;
+mod properties;
+mod protect;
 mod relocate;
+mod shapes;
 mod sheets;
+mod sort;
 mod structure;
+mod tables;
 #[cfg(test)]
 mod tests;
+mod view;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;

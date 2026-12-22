@@ -3,12 +3,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::{chart, path_of};
+use super::{chart, path_of, shapes};
 use crate::render::fonts::FontBook;
 use crate::render::image::ImageData;
 use crate::render::text::{
-    Align, LineHeight, ParagraphLayout, ParagraphOptions, TextRun, TextStyle, layout_paragraph,
-    measure,
+    Align, LineHeight, ParagraphLayout, ParagraphOptions, TextRun, layout_paragraph, measure,
 };
 use crate::render::{Color, Fill, GradientStop, Op, PathBuilder, Rect, Stroke, Transform};
 use crate::sheets::looks::{Bar, CellLook, Icon, IconShape, Looks};
@@ -32,7 +31,7 @@ const MAX_MEASURED: usize = 20_000;
 const MAX_OVERFLOW: u32 = 200;
 const MAX_PICTURE_PIXELS: u64 = 150_000_000;
 
-fn rgb([r, g, b]: Rgb) -> Color {
+pub fn rgb([r, g, b]: Rgb) -> Color {
     Color::rgb(r, g, b)
 }
 
@@ -861,7 +860,9 @@ impl<'a> Painter<'a, '_> {
             let rect = Rect::new((x - x0) as f32, (y - y0) as f32, w as f32, h as f32);
             let is_seen =
                 rect.x < width && rect.y < height && rect.x + rect.w > 0.0 && rect.y + rect.h > 0.0;
-            if !is_seen || rect.w <= 0.0 || rect.h <= 0.0 {
+            // A line across or down has no height or no width.
+            let is_line = matches!(&drawing.kind, DrawingKind::Shape(s) if s.is_line);
+            if !is_seen || (!is_line && (rect.w <= 0.0 || rect.h <= 0.0)) {
                 continue;
             }
             let mut ops = self.drawing(drawing, rect);
@@ -915,43 +916,9 @@ impl<'a> Painter<'a, '_> {
                 let live = chart::resolve(source, self.looks.book);
                 chart::draw(&live, &self.looks.book.theme, rect, &mut ops);
             }
-            DrawingKind::Shape {
-                text,
-                fill,
-                line,
-                ellipse,
-                color,
-            } => {
-                let mut path = PathBuilder::new();
-                if let Some(bounds) = tiny_skia::Rect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
-                    if *ellipse {
-                        path.push_oval(bounds)
-                    } else {
-                        path.push_rect(bounds)
-                    }
-                }
-                ops.extend(path.finish().map(|path| Op::Path {
-                    path,
-                    fill: fill.map(|c| Fill::Solid(rgb(c))),
-                    even_odd: false,
-                    stroke: line.map(|c| Stroke::solid(rgb(c), 1.0)),
-                }));
-                if !text.trim().is_empty() {
-                    let style = TextStyle {
-                        family: self.looks.book.theme.minor_font.to_string(),
-                        color: color.map_or(Color::BLACK, rgb),
-                        ..TextStyle::default()
-                    };
-                    let options = ParagraphOptions {
-                        width: (rect.w - 14.4).max(1.0),
-                        ..ParagraphOptions::default()
-                    };
-                    let runs = [TextRun::new(text.as_str(), style)];
-                    let layout = layout_paragraph(FontBook::shared(), &runs, &options);
-                    let mut inner = Vec::new();
-                    layout.draw(rect.x + 7.2, rect.y + 3.6, &mut inner);
-                    ops.push(clipped(rect, inner));
-                }
+            DrawingKind::Shape(shape) => {
+                let font = &self.looks.book.theme.minor_font;
+                ops = shapes::draw(shape, &drawing.setup, rect, font);
             }
             DrawingKind::Other(what) => {
                 self.notes

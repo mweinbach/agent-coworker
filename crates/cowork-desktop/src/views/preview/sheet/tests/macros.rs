@@ -387,7 +387,9 @@ fn a_button_on_the_sheet_asks_before_it_runs_its_macro() {
 
 #[test]
 fn a_shape_with_a_macro_runs_it_with_one_button_and_is_chosen_with_the_other() {
-    use cowork_office::sheets::model::{Anchor, AnchorPoint, Drawing, DrawingKind, MacroButton};
+    use cowork_office::sheets::model::{
+        Anchor, AnchorPoint, Drawing, DrawingKind, MacroButton, Shape,
+    };
     let mut state = state("book.xlsm", file(json!([["a"]])));
     let preview = state.active_file_preview.as_mut().unwrap();
     let book = &mut preview.spreadsheet.as_mut().unwrap().book;
@@ -404,13 +406,11 @@ fn a_shape_with_a_macro_runs_it_with_one_button_and_is_chosen_with_the_other() {
     sheet_model.drawings.push(Drawing {
         name: "Arrow".into(),
         anchor,
-        kind: DrawingKind::Shape {
+        kind: DrawingKind::Shape(Box::new(Shape {
             text: "Go".into(),
-            fill: None,
-            line: None,
-            ellipse: false,
-            color: None,
-        },
+            ..Shape::default()
+        })),
+        setup: Default::default(),
     });
     sheet_model.buttons.push(MacroButton {
         macro_name: "Module1.Fill".into(),

@@ -151,7 +151,7 @@ pub(super) fn title_of(drawing: &Drawing) -> String {
     let (what, title) = match &drawing.kind {
         DrawingKind::Chart(chart) => ("Chart", chart.title.as_str()),
         DrawingKind::Picture { .. } => ("Picture", drawing.name.as_str()),
-        DrawingKind::Shape { text, .. } => ("Shape", text.as_str()),
+        DrawingKind::Shape(shape) => ("Shape", shape.text.as_str()),
         DrawingKind::Other(_) => ("Drawing", drawing.name.as_str()),
     };
     if title.is_empty() {
@@ -184,7 +184,7 @@ impl SheetView {
         Some(match self.picked_drawing()?.kind {
             DrawingKind::Chart(_) => "Chart",
             DrawingKind::Picture { .. } => "Picture",
-            DrawingKind::Shape { .. } => "Shape",
+            DrawingKind::Shape(_) => "Shape",
             DrawingKind::Other(_) => "Drawing",
         })
     }

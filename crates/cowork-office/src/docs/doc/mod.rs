@@ -5,12 +5,15 @@
 //! and [`walk`] goes through it all.
 
 mod bytes;
+mod commands;
 mod details;
 mod file;
 #[cfg(test)]
 mod fixture;
 mod lists;
 mod looks;
+#[cfg(test)]
+mod macro_tests;
 mod old;
 mod pictures;
 mod rows;
@@ -52,7 +55,9 @@ pub fn read(bytes: &[u8]) -> Result<(Parts, Vec<String>), String> {
     let comments = walker.comments()?;
     let bands = walker.bands(&mut sections, settings.separators)?;
     let body = walker.body(&sections)?;
-    let notes = left_out(drawings.skipped(), walker.has_objects);
+    let mut notes = left_out(drawings.skipped(), walker.has_objects);
+    let (macros, missing) = commands::macros(bytes, &file);
+    notes.extend(missing);
     let styles_out = styles.write(&|list, level| walker.lists.number(list, level));
     let page = sections.pop().unwrap_or_default().page;
     let parts = Parts {
@@ -74,6 +79,7 @@ pub fn read(bytes: &[u8]) -> Result<(Parts, Vec<String>), String> {
         gutter_at_top: settings.gutter_at_top,
         note_formats: settings.note_formats.map(|f| f.map(number_format)),
         properties: details::properties(bytes),
+        macros,
     };
     Ok((parts, notes))
 }

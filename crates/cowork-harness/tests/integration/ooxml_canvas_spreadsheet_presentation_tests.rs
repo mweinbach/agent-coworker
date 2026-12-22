@@ -595,6 +595,7 @@ fn spreadsheet_csv_and_lossless_xlsx_batch_patching_enforce_versions_and_preserv
             raw_input: "99".to_owned(),
         }],
         expected_file_version: Some(wb.file_version.clone()),
+        save_as: None,
     });
     assert!(patch_ok.is_ok(), "{patch_ok:?}");
     let updated_csv = std::fs::read_to_string(&csv_path).unwrap();
@@ -611,6 +612,7 @@ fn spreadsheet_csv_and_lossless_xlsx_batch_patching_enforce_versions_and_preserv
             raw_input: "100".to_owned(),
         }],
         expected_file_version: Some(wb.file_version),
+        save_as: None,
     });
     match stale_res {
         SpreadsheetEditResult::Err { error, .. } => {
@@ -697,6 +699,7 @@ fn spreadsheet_csv_and_lossless_xlsx_batch_patching_enforce_versions_and_preserv
             },
         ],
         expected_file_version: None,
+        save_as: None,
     });
     assert!(patch_xlsx.is_ok(), "{patch_xlsx:?}");
 

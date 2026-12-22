@@ -72,8 +72,12 @@ fn file(values: Value) -> Vec<u8> {
     with_macros(&file.bytes, &modules).unwrap()
 }
 
-fn open_state(state: AppState) -> Rt {
-    let mut rt = Runtime::new(state, root, (900.0, 700.0), rune::Env::new(true, 1.0));
+pub(super) fn open_state(state: AppState) -> Rt {
+    open_window(state, (900.0, 700.0))
+}
+
+pub(super) fn open_window(state: AppState, size: (f32, f32)) -> Rt {
+    let mut rt = Runtime::new(state, root, size, rune::Env::new(true, 1.0));
     settle(&mut rt);
     settle(&mut rt);
     rt
@@ -83,17 +87,17 @@ fn open_book(values: Value) -> Rt {
     open_state(state("book.xlsm", file(values)))
 }
 
-fn press(rt: &mut Rt, key: &str) {
+pub(super) fn press(rt: &mut Rt, key: &str) {
     let at = rt.find(key).unwrap_or_else(|| panic!("{key} is shown"));
     drag(rt, at, at);
 }
 
-fn text(rt: &Rt) -> String {
+pub(super) fn text(rt: &Rt) -> String {
     rt.accessibility_json().to_string()
 }
 
 /// Lets the macro work until it asks something or ends.
-fn work(rt: &mut Rt) {
+pub(super) fn work(rt: &mut Rt) {
     let start = Instant::now();
     while let Some(Shown::Run(run)) = &sheet(rt).shown_macros
         && run.asked.is_none()
@@ -292,14 +296,11 @@ fn an_error_says_where_it_happened_and_changes_nothing() {
     assert_eq!(input(&rt, "A1"), "a");
     assert!(sheet(&rt).undo.is_empty() && sent(&rt).is_empty());
     press(&mut rt, "macro-view");
-    assert!(matches!(
-        sheet(&rt).shown_macros,
-        Some(Shown::Code {
-            module: 1,
-            line: Some(24)
-        })
-    ));
-    assert!(rt.find("macro-line-24").is_some());
+    let Some(Shown::Code(code)) = &sheet(&rt).shown_macros else {
+        panic!("the code is shown");
+    };
+    let caret = code.text().map(|t| t.line_of_byte(t.focus));
+    assert_eq!((&*code.module, caret), ("Module1", Some(23)));
 }
 
 #[test]
@@ -346,7 +347,7 @@ fn a_file_that_can_only_be_read_shows_its_macros_without_running_them() {
     assert!(matches!(sheet(&rt).shown_macros, Some(Shown::List)));
     press(&mut rt, "macro-all-code");
     assert!(text(&rt).contains("Workbook_Open"));
-    press(&mut rt, "macro-module-1");
+    press(&mut rt, "macro-module-Module1");
     assert!(text(&rt).contains("Public Sub Fill()"));
 }
 

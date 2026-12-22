@@ -1235,6 +1235,7 @@ dependencies = [
  "roxmltree",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "similar",
  "skrifa 0.49.0",

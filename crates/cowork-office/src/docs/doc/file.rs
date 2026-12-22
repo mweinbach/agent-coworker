@@ -26,6 +26,7 @@ pub enum Table {
     BookmarkNames = 21,
     BookmarkStarts = 22,
     BookmarkEnds = 23,
+    Commands = 24,
     Settings = 31,
     Pieces = 33,
     CommentAuthors = 36,

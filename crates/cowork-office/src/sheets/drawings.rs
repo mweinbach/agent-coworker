@@ -3,6 +3,7 @@
 use super::charts::read_chart;
 use super::model::{Anchor, AnchorPoint, Comment, Drawing, DrawingKind, MAX_COLS, MAX_ROWS, Sheet};
 use super::package::Package;
+use super::slicers::Slicer;
 use super::styles::Palette;
 use super::xml::Element;
 
@@ -71,6 +72,15 @@ pub fn is_shown(anchor: &Element) -> bool {
     anchor.local().ends_with("Anchor") && content_of(anchor).is_some_and(|c| !is_hidden(c))
 }
 
+/// The slicer or timeline that an entry of a drawing stands for.
+pub fn slicer_name(anchor: &Element) -> Option<String> {
+    let choice = anchor.path(&["AlternateContent", "Choice", "graphicFrame"]);
+    let frame = choice.or_else(|| anchor.child("graphicFrame"))?;
+    let data = frame.path(&["graphic", "graphicData"])?;
+    let own = data.child("slicer").or_else(|| data.child("timeslicer"))?;
+    own.attr("name").map(super::read_cells::unescape_text)
+}
+
 /// Newer kinds of content come with a picture of themselves for older programs.
 fn content_of(anchor: &Element) -> Option<&Element> {
     anchor.elements().find_map(|e| match e.local() {
@@ -112,6 +122,15 @@ pub fn read_drawings(
             continue;
         }
         let name = name_of(anchor);
+        if let Some(own) = slicer_name(anchor) {
+            // Its own parts say the rest, which are read last.
+            sheet.drawings.push(Drawing {
+                name,
+                anchor: place,
+                kind: DrawingKind::Slicer(Box::new(Slicer::named(own))),
+            });
+            continue;
+        }
         let kind = match content.local() {
             "pic" => read_picture(content, target),
             "graphicFrame" => {

@@ -3,6 +3,7 @@
 mod canvas;
 mod chart;
 mod grid;
+pub mod slicer;
 #[cfg(test)]
 mod tests;
 
@@ -17,7 +18,7 @@ use grid::{Options, Painter, Pictures};
 use super::edit::split_range;
 use super::looks::Looks;
 use super::model::{
-    Area, FileKind, MAX_COLS, MAX_ROWS, PageSetup, Sheet, Visibility, Workbook, col_name,
+    Area, FileKind, MAX_COLS, MAX_ROWS, PageSetup, Rgb, Sheet, Visibility, Workbook, col_name,
 };
 use super::package::Package;
 use crate::render::fonts::FontBook;
@@ -34,6 +35,10 @@ const RANGE_HEIGHT: f64 = 900.0;
 /// A range that is a little too large is made smaller instead of split.
 const RANGE_SHRINK: f64 = 0.7;
 const HEADER_MARGIN: f32 = 21.6;
+
+fn rgb([r, g, b]: Rgb) -> Color {
+    Color::rgb(r, g, b)
+}
 
 fn path_of(rect: Rect) -> Option<Path> {
     // An empty clip would let everything through.

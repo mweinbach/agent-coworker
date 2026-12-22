@@ -53,6 +53,7 @@ use self::style::{Fonts, Levels, ThemeFont, levels_xml};
 use self::text::{Body, NEWER_STYLE};
 use super::deck::Deck;
 use super::edit::{THEME_TYPE, TREE_HEAD, XMLNS};
+use super::macros::{MACROS_LINK, MACROS_PART, MACROS_TYPE};
 use crate::pptx::MAX_PPTX_SLIDES;
 
 const TOO_LARGE: &str = "This presentation is too large to open.";
@@ -325,9 +326,20 @@ pub fn convert(bytes: &[u8]) -> Result<Converted, String> {
         .document()
         .ok_or("This PowerPoint 97-2003 file is damaged.")?;
     let mut book = book(&source, document);
-    if source.has_macros {
-        book.remarks.add(Remark::Macros);
-    }
+    let macros = match source.macros() {
+        Some(Err(())) => {
+            book.remarks.add(Remark::DamagedMacros);
+            None
+        }
+        Some(Ok(project)) => {
+            if crate::vba::is_signed(bytes) {
+                book.remarks.add(Remark::SignedMacros);
+            }
+            Some(project)
+        }
+        None => None,
+    };
+    book.links.has_macros = macros.is_some();
     let slides = entries(document, 0)?;
     book.links.slides = slides
         .iter()
@@ -367,7 +379,7 @@ pub fn convert(bytes: &[u8]) -> Result<Converted, String> {
         master.finish(book, i + 1)?;
     }
     authors.finish(book)?;
-    write_main(book, document, &masters, &pages, has_notes, &shows)?;
+    write_main(book, document, &masters, &pages, has_notes, &shows, macros)?;
     extras::properties(book)?;
     if book.pieces.get() == 0 {
         return Err(TOO_LARGE.into());
@@ -573,6 +585,7 @@ fn write_main(
     pages: &[Page],
     has_notes: bool,
     shows: &[show::CustomShow],
+    macros: Option<Vec<u8>>,
 ) -> Result<(), String> {
     const MAIN: &str = "ppt/presentation.xml";
     let atom = document.child(1001);
@@ -646,7 +659,14 @@ fn write_main(
             &|_| None
         )
     );
-    let kind = format!("{PRESENTATION}.presentation.main+xml");
+    let kind = match macros {
+        Some(project) => {
+            parts.add(MACROS_PART, MACROS_TYPE, project)?;
+            parts.relate(MAIN, MACROS_LINK, MACROS_PART);
+            "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml".to_owned()
+        }
+        None => format!("{PRESENTATION}.presentation.main+xml"),
+    };
     parts.add(MAIN, &kind, out.into_bytes())?;
     parts.relate(MAIN, "theme", "ppt/theme/theme1.xml");
     parts.relate("", "officeDocument", MAIN);

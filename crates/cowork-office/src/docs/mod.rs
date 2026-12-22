@@ -9,6 +9,7 @@ mod document;
 pub mod edit;
 pub mod layout;
 mod look;
+mod macros;
 mod markdown;
 mod numbering;
 pub(crate) mod odt;
@@ -27,6 +28,7 @@ mod xml;
 
 pub use self::convert::{Converted, is_convertible, to_docx};
 pub use self::document::Docx;
+pub use self::macros::fit_file_kind;
 
 use self::layout::{Cache, Options};
 use crate::render::{LaidOut, PageSelection};

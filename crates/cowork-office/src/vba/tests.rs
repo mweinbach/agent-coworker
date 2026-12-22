@@ -6,7 +6,7 @@ use crate::sheets::vba::{ModuleKind, parse_project, sample::project_bytes};
 type Entries = Vec<(String, uuid::Uuid, u32, Option<Vec<u8>>)>;
 
 /// All that is below a folder of a compound file.
-fn entries(bytes: &[u8], folder: &str) -> Entries {
+pub fn entries(bytes: &[u8], folder: &str) -> Entries {
     let mut file = cfb::CompoundFile::open_strict(Cursor::new(bytes)).unwrap();
     let list: Vec<_> = file.walk_storage(folder).unwrap().skip(1).collect();
     list.into_iter()
@@ -24,12 +24,9 @@ fn entries(bytes: &[u8], folder: &str) -> Entries {
         .collect()
 }
 
-/// Puts a project into a folder of a new compound file, next to other content.
-pub fn older_file(project: &[u8], folder: &str, others: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-    for (name, data) in others {
-        file.create_stream(name).unwrap().write_all(data).unwrap();
-    }
+/// Puts a project into a folder of an older file.
+pub fn add_project(file: &[u8], folder: &str, project: &[u8]) -> Vec<u8> {
+    let mut file = cfb::CompoundFile::open(Cursor::new(file.to_vec())).unwrap();
     file.create_storage_all(folder).unwrap();
     for (path, clsid, state, data) in entries(project, "/") {
         let path = format!("{folder}/{path}");
@@ -46,15 +43,37 @@ pub fn older_file(project: &[u8], folder: &str, others: &[(&str, &[u8])]) -> Vec
     file.into_inner().into_inner()
 }
 
+/// The start of a stream of properties with a signature in it.
+pub fn signed_properties() -> Vec<u8> {
+    let mut out = vec![0; 44];
+    for number in [48_u32, 24, 1, 0x18, 16, 0x41, 4] {
+        out.extend(number.to_le_bytes());
+    }
+    out
+}
+
+fn older_file(project: &[u8], folder: &str, others: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    for (name, data) in others {
+        file.create_stream(name).unwrap().write_all(data).unwrap();
+    }
+    file.flush().unwrap();
+    add_project(&file.into_inner().into_inner(), folder, project)
+}
+
 /// A project with a form, whose folder has a class and a name that starts with a control
 /// character.
-fn with_form() -> Vec<u8> {
+pub fn with_form() -> Vec<u8> {
     let plain = project_bytes(&[
         ("Module1", ModuleKind::Standard, "Sub Hello()\nEnd Sub"),
         ("UserForm1", ModuleKind::Form, "Sub Click()\nEnd Sub"),
     ])
     .unwrap();
     let mut file = cfb::CompoundFile::open(Cursor::new(plain)).unwrap();
+    file.create_stream("/VBA/_VBA_PROJECT")
+        .unwrap()
+        .write_all(b"compiled")
+        .unwrap();
     file.create_storage("/UserForm1").unwrap();
     let class = uuid::Uuid::from_u128(0xc62a_69f0_16dc_11ce_9e98_00aa_0057_4a4f);
     file.set_storage_clsid("/UserForm1", class).unwrap();
@@ -126,6 +145,21 @@ fn damaged_files_are_refused_and_never_panic() {
             assert!(extract_project(&new).unwrap().is_some());
             let _ = parse_project(&new);
         }
+    }
+}
+
+#[test]
+fn signatures_are_found_among_the_properties() {
+    let properties = signed_properties();
+    let name = "/\u{5}DocumentSummaryInformation";
+    let signed = |data: &[u8]| is_signed(&older_file(&with_form(), "/Macros", &[(name, data)]));
+    assert!(signed(&properties));
+    let mut empty = properties.clone();
+    let end = empty.len() - 4;
+    empty[end..].fill(0);
+    assert!(!signed(&empty) && !signed(b"") && !is_signed(b"x"));
+    for end in 0..properties.len() {
+        signed(&properties[..end]);
     }
 }
 

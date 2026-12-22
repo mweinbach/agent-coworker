@@ -59,6 +59,7 @@ fn first_cell_round_trip(raw_input: &str) -> (String, Option<String>) {
             raw_input: raw_input.to_owned(),
         }],
         expected_file_version: None,
+        save_as: None,
     });
     assert!(result.is_ok(), "{result:?}");
 

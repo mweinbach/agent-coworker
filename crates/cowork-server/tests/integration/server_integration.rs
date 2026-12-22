@@ -204,8 +204,27 @@ async fn http_security_gates_health_fs_confinement_and_desktop_routes() {
     let base = format!("http://127.0.0.1:{}", handle.port());
     let client = reqwest::Client::new();
 
-    // 1. Health endpoint works without Origin on loopback
-    let health = client
+    // 1. Health endpoint on loopback, without Origin: only for clients with the token
+    let stranger = client
+        .get(format!("{base}/cowork/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stranger.status(), 401);
+    assert_eq!(stranger.text().await.unwrap(), "Unauthorized server access");
+    let stranger_ws = tokio_tungstenite::connect_async(handle.ws_url()).await;
+    assert!(stranger_ws.is_err(), "a socket needs the token too");
+
+    let token = HeaderValue::from_static("secret-browser-token");
+    let own = reqwest::Client::builder()
+        .default_headers(
+            [("x-cowork-browser-token".parse().unwrap(), token)]
+                .into_iter()
+                .collect(),
+        )
+        .build()
+        .unwrap();
+    let health = own
         .get(format!("{base}/cowork/health"))
         .send()
         .await
@@ -253,7 +272,7 @@ async fn http_security_gates_health_fs_confinement_and_desktop_routes() {
     );
 
     // 5. /cowork/workspaces & /cowork/desktop/state
-    let ws_res: Value = client
+    let ws_res: Value = own
         .get(format!("{base}/cowork/workspaces"))
         .send()
         .await
@@ -263,7 +282,7 @@ async fn http_security_gates_health_fs_confinement_and_desktop_routes() {
         .unwrap();
     assert!(!ws_res["workspaces"].as_array().unwrap().is_empty());
 
-    let state_res: Value = client
+    let state_res: Value = own
         .get(format!("{base}/cowork/desktop/state"))
         .send()
         .await
@@ -285,7 +304,7 @@ async fn http_security_gates_health_fs_confinement_and_desktop_routes() {
     std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
 
     // Valid list, read & preview
-    let list_res: Value = client
+    let list_res: Value = own
         .get(url_with_query(
             &format!("{base}/cowork/fs/list"),
             &[(
@@ -307,7 +326,7 @@ async fn http_security_gates_health_fs_confinement_and_desktop_routes() {
             .any(|e| e["name"] == "hello.txt")
     );
 
-    let read_res: Value = client
+    let read_res: Value = own
         .get(url_with_query(
             &format!("{base}/cowork/fs/read"),
             &[("path", inside_file.to_string_lossy().as_ref())],
@@ -320,7 +339,7 @@ async fn http_security_gates_health_fs_confinement_and_desktop_routes() {
         .unwrap();
     assert_eq!(read_res["content"], "workspace data");
 
-    let preview_res = client
+    let preview_res = own
         .get(url_with_query(
             &format!("{base}/cowork/fs/preview"),
             &[("path", inside_file.to_string_lossy().as_ref())],
@@ -338,7 +357,7 @@ async fn http_security_gates_health_fs_confinement_and_desktop_routes() {
     assert_eq!(preview_res.text().await.unwrap(), "workspace data");
 
     // Path traversal blocked
-    let traversal = client
+    let traversal = own
         .get(url_with_query(
             &format!("{base}/cowork/fs/read"),
             &[(
@@ -357,7 +376,7 @@ async fn http_security_gates_health_fs_confinement_and_desktop_routes() {
     // Symlink escape blocked on read & preview
     #[cfg(unix)]
     {
-        let sym_read = client
+        let sym_read = own
             .get(url_with_query(
                 &format!("{base}/cowork/fs/read"),
                 &[("path", escape_link.to_string_lossy().as_ref())],
@@ -367,7 +386,7 @@ async fn http_security_gates_health_fs_confinement_and_desktop_routes() {
             .unwrap();
         assert!(sym_read.status().is_client_error());
 
-        let sym_preview = client
+        let sym_preview = own
             .get(url_with_query(
                 &format!("{base}/cowork/fs/preview"),
                 &[("path", escape_link.to_string_lossy().as_ref())],
@@ -379,7 +398,7 @@ async fn http_security_gates_health_fs_confinement_and_desktop_routes() {
     }
 
     // Create directory, rename, trash inside workspace
-    let mkdir = client
+    let mkdir = own
         .post(format!("{base}/cowork/fs/create-directory"))
         .json(&json!({
             "parentPath": iso.workspace_dir.to_string_lossy(),
@@ -391,7 +410,7 @@ async fn http_security_gates_health_fs_confinement_and_desktop_routes() {
     assert_eq!(mkdir.status(), 204);
     assert!(iso.workspace_dir.join("sub").is_dir());
 
-    let rename_resp = client
+    let rename_resp = own
         .post(format!("{base}/cowork/fs/rename"))
         .json(&json!({
             "path": iso.workspace_dir.join("sub").to_string_lossy(),
@@ -403,7 +422,7 @@ async fn http_security_gates_health_fs_confinement_and_desktop_routes() {
     assert_eq!(rename_resp.status(), 204);
     assert!(iso.workspace_dir.join("sub-renamed").is_dir());
 
-    let trash_resp = client
+    let trash_resp = own
         .post(format!("{base}/cowork/fs/trash"))
         .json(&json!({
             "path": iso.workspace_dir.join("sub-renamed").to_string_lossy()
@@ -993,8 +1012,10 @@ async fn binary_cold_starts_under_100ms_emits_ndjson_and_exits_0_on_stdin_eof() 
             .starts_with("ws://127.0.0.1:")
     );
 
+    let token = listening["browserAccessToken"].as_str().unwrap();
     let health = client
         .get(format!("http://127.0.0.1:{port}/cowork/health"))
+        .header("X-Cowork-Browser-Token", token)
         .send()
         .await
         .unwrap();
@@ -1048,14 +1069,17 @@ async fn sidecar_reports_real_download_progress_without_delaying_server_listenin
         "phase": "downloading", "version": cowork_env::DEFAULT_COWORK_RUNTIME_VERSION,
         "transferredBytes": 0, "totalBytes": null, "percent": null,
     });
-    let port = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut port = None;
+    let (port, token) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut listening = None;
         let mut saw_download = false;
         loop {
             let event: Value =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             match event["type"].as_str() {
-                Some("server_listening") => port = event["port"].as_u64(),
+                Some("server_listening") => {
+                    let token = event["browserAccessToken"].as_str().unwrap().to_owned();
+                    listening = Some((event["port"].as_u64().unwrap(), token));
+                }
                 Some("server_startup_progress") => {
                     assert_eq!(event["component"], "cowork-runtime");
                     assert_eq!(event["progress"], expected);
@@ -1063,17 +1087,18 @@ async fn sidecar_reports_real_download_progress_without_delaying_server_listenin
                 }
                 _ => panic!("unexpected startup event: {event}"),
             }
-            if let Some(port) = port
-                && saw_download
-            {
-                break port;
+            if saw_download && let Some(listening) = listening.take() {
+                break listening;
             }
         }
     })
     .await
     .expect("listening and real download progress must arrive before checksum response");
 
-    let health: Value = reqwest::get(format!("http://127.0.0.1:{port}/cowork/health"))
+    let health: Value = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/cowork/health"))
+        .header("X-Cowork-Browser-Token", token)
+        .send()
         .await
         .unwrap()
         .json()

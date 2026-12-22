@@ -49,7 +49,7 @@ impl Preview {
         self.of.slide == slide && self.of.media.shape == shape
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
     pub fn clip(&self) -> &Clip {
         &self.clip
     }

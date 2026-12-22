@@ -7,15 +7,17 @@ use rune::{El, ScrollSpec, Tx, col};
 use rune_kit::Kit;
 use serde_json::{Value, json};
 
+use super::form::{self, Kind};
 use super::{
-    Choice, Place, add, choose_items, choose_source, delete, field_at, names, open, put, set_field,
-    set_value, shift, wish,
+    Choice, Place, Task, add, choose_items, choose_source, delete, field_at, names, open, put,
+    set_field, set_value, shift, wish,
 };
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::base::{self, MenuRow, Trailing};
 use crate::views::preview::sheet::SheetView;
 use crate::views::preview::sheet::menus::item;
+use crate::views::preview::sheet::slicers;
 
 const WIDTH: f32 = 264.0;
 /// Values that the rows and columns can be sorted by, and fields that can be added, at most.
@@ -36,18 +38,22 @@ const FUNCTIONS: [(Function, &str); 11] = [
     (Function::VarP, "Variance"),
 ];
 
-const SHOWN_AS: [(ShowAs, &str); 11] = [
+pub(super) const SHOWN_AS: [(ShowAs, &str); 15] = [
     (ShowAs::Normal, "The value itself"),
     (ShowAs::PercentOfTotal, "% of the grand total"),
     (ShowAs::PercentOfColumn, "% of the column total"),
     (ShowAs::PercentOfRow, "% of the row total"),
+    (ShowAs::PercentOf, "% of another item"),
     (ShowAs::PercentOfParentRow, "% of the group above"),
+    (ShowAs::PercentOfParentColumn, "% of the group to the left"),
+    (ShowAs::PercentOfParent, "% of the group of a field"),
     (ShowAs::RunningTotal, "Running total"),
     (ShowAs::PercentRunningTotal, "% running total"),
     (ShowAs::Difference, "Change from the one before"),
     (ShowAs::PercentDifference, "% change from the one before"),
     (ShowAs::RankDescending, "Rank, largest first"),
     (ShowAs::RankAscending, "Rank, smallest first"),
+    (ShowAs::Index, "Index"),
 ];
 
 const GROUPS: [(&str, &[&str]); 6] = [
@@ -70,7 +76,14 @@ pub(in crate::views::preview::sheet) fn rows(
         Choice::Add(place) => format!("sheet-pivot-add-{}", place.key()),
         Choice::Field(place, at) | Choice::Group(place, at) => chip_key(place, at),
         Choice::Function(at) | Choice::ShowAs(at) => chip_key(Place::Values, at),
-        Choice::More => MORE.to_owned(),
+        Choice::Answer(at) => match v.task() {
+            Some(Task::Form(own)) => {
+                let (anchor, rows) = form::answers(own, at, k, t);
+                return (anchor, vec![list(rows)]);
+            }
+            _ => return (String::new(), Vec::new()),
+        },
+        Choice::More | Choice::Slicer => MORE.to_owned(),
     };
     let Some(pivot) = v.pivot() else {
         return (anchor, Vec::new());
@@ -78,13 +91,27 @@ pub(in crate::views::preview::sheet) fn rows(
     let rows = match choice {
         Choice::Add(place) => fields_to_add(pivot, place, k, t),
         Choice::Field(Place::Values, at) => value_rows(pivot, at, k, t),
-        Choice::Field(place, at) => field_rows(pivot, place, at, k, t),
+        Choice::Field(place, at) => {
+            let mut rows = field_rows(pivot, place, at, k, t);
+            if let Some(field) = field_at(pivot, place, at) {
+                rows.push(base::menu_separator(t));
+                rows.extend(slicers::add_rows(v, Some(field), k, t));
+            }
+            rows
+        }
         Choice::Group(place, at) => group_rows(pivot, place, at, k, t),
         Choice::Function(at) => function_rows(pivot, at, k, t),
         Choice::ShowAs(at) => show_as_rows(pivot, at, k, t),
+        // Answered above.
+        Choice::Answer(_) => Vec::new(),
+        Choice::Slicer => slicers::add_rows(v, None, k, t),
         Choice::More => more_rows(pivot, k, t),
     };
-    let list = col()
+    (anchor, vec![list(rows)])
+}
+
+fn list(rows: Vec<El>) -> El {
+    col()
         .key("list")
         .w(WIDTH)
         .shrink()
@@ -92,8 +119,12 @@ pub(in crate::views::preview::sheet) fn rows(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .children(rows);
-    (anchor, vec![list])
+        .children(rows)
+}
+
+/// A row that opens a form in the panel.
+fn asks(label: &str, kind: Kind, field: usize) -> MenuRow {
+    MenuRow::new(label).on_click_tx(move |s, tx: &mut Tx| form::ask(s, kind, field, tx))
 }
 
 pub(super) const MORE: &str = "sheet-pivot-more";
@@ -201,6 +232,15 @@ fn field_rows(pivot: &Pivot, place: Place, at: usize, k: &Kit, t: &ThemeTokens) 
             let smallest = format!("{}, smallest first", value.name);
             rows.push(sorts(smallest, Order::Ascending, Some(by)));
         }
+        if !pivot.data.is_empty() && !form::across(pivot, field).is_empty() {
+            let label = if place == Place::Rows {
+                "Sort by one column…"
+            } else {
+                "Sort by one row…"
+            };
+            let is_on = !own.order_in.is_empty();
+            rows.push(asks(label, Kind::Sort, field).selected(is_on).build(k, t));
+        }
         rows.push(base::menu_separator(t));
     }
     let choose = MenuRow::new("Choose items…").on_click_tx(move |s, tx: &mut Tx| {
@@ -208,6 +248,13 @@ fn field_rows(pivot: &Pivot, place: Place, at: usize, k: &Kit, t: &ThemeTokens) 
         choose_items(s, field, tx);
     });
     rows.push(choose.build(k, t));
+    if place != Place::Filters {
+        rows.push(asks("Filter…", Kind::Filter, field).build(k, t));
+        let cache = &pivot.cache.fields[field];
+        if cache.is_stored && cache.group.is_none() {
+            rows.push(asks("Calculated item…", Kind::CalculatedItem, field).build(k, t));
+        }
+    }
     let axis = match place {
         Place::Rows => &pivot.rows,
         _ => &pivot.columns,
@@ -310,6 +357,7 @@ fn group_rows(pivot: &Pivot, place: Place, at: usize, k: &Kit, t: &ThemeTokens) 
             sets(label, group).selected(is_on).build(k, t)
         })
         .collect();
+    rows.push(asks("Other groups…", Kind::Group, field).build(k, t));
     if now.is_some() {
         rows.push(base::menu_separator(t));
         rows.push(sets("Ungroup".into(), Value::Null).build(k, t));
@@ -374,15 +422,34 @@ fn show_as_rows(pivot: &Pivot, at: usize, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         let row = item(*label, move |s, _| set_value(s, at, settings.clone()));
         Some(row.selected(own.show_as == *show).build(k, t))
     };
-    SHOWN_AS.iter().filter_map(row).collect()
+    // The others make sense only with an answer of the person, which the form asks for.
+    let needs_answer = |show: ShowAs| {
+        use ShowAs::{Index, PercentOf, PercentOfParent, PercentOfParentColumn};
+        matches!(
+            show,
+            PercentOf | PercentOfParent | PercentOfParentColumn | Index
+        ) && show != own.show_as
+    };
+    let simple = SHOWN_AS.iter().filter(|s| !needs_answer(s.0));
+    let mut rows: Vec<El> = simple.filter_map(row).collect();
+    rows.push(base::menu_separator(t));
+    rows.push(asks("Choose what to compare with…", Kind::Compare(at), own.field).build(k, t));
+    rows
 }
 
 fn more_rows(pivot: &Pivot, k: &Kit, t: &ThemeTokens) -> Vec<El> {
     let delete = item("Delete pivot table", |s, _| delete(s))
         .danger(true)
         .build(k, t);
-    if pivot.why_fixed().is_some() {
+    let source = MenuRow::new("Change data…").on_click_tx(|s, tx: &mut Tx| {
+        close(s);
+        choose_source(s, tx);
+    });
+    if pivot.why_only_excel().is_some() {
         return vec![delete];
+    }
+    if pivot.lacks_data() {
+        return vec![source.build(k, t), delete];
     }
     let sets = |label: &str, is_on: bool, settings: Value| {
         item(label, move |s, _| wish(s, settings.clone()))
@@ -395,10 +462,6 @@ fn more_rows(pivot: &Pivot, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         (false, _) => "tabular",
     };
     let form = |label: &str, name: &str| sets(label, layout == name, json!({"layout": name}));
-    let source = MenuRow::new("Change data…").on_click_tx(|s, tx: &mut Tx| {
-        close(s);
-        choose_source(s, tx);
-    });
     vec![
         source.build(k, t),
         base::menu_separator(t),
@@ -416,6 +479,14 @@ fn more_rows(pivot: &Pivot, k: &Kit, t: &ThemeTokens) -> Vec<El> {
             pivot.total_column,
             json!({"total_column": !pivot.total_column}),
         ),
+        sets(
+            "Merged labels",
+            pivot.merge_labels,
+            json!({"merge_labels": !pivot.merge_labels}),
+        ),
+        base::menu_separator(t),
+        asks("Calculated field…", Kind::CalculatedField, 0).build(k, t),
+        leads_to("Add slicer", Choice::Slicer).build(k, t),
         base::menu_separator(t),
         delete,
     ]

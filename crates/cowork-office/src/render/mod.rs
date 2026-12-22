@@ -6,10 +6,12 @@
 //!
 //! - [`fonts`] finds a face for a family and falls back per character.
 //! - [`text`] shapes, wraps, aligns, and draws paragraphs.
-//! - [`image`] decodes embedded pictures.
+//! - [`image`] decodes and recolors embedded pictures.
+//! - [`pattern`] makes the two-color Office fill patterns.
 
 pub mod fonts;
 pub mod image;
+pub mod pattern;
 mod raster;
 pub mod text;
 
@@ -100,6 +102,14 @@ pub enum Fill {
         radius: f32,
         stops: Vec<GradientStop>,
     },
+    /// A repeated picture. [`pattern::fill`] makes the two-color Office patterns.
+    Tile {
+        image: Arc<ImageData>,
+        /// One copy of the picture. The others line up with it.
+        tile: Rect,
+        /// Blends pixels when scaled. Turn it off for patterns.
+        smooth: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,6 +156,15 @@ pub enum Op {
         clip: Option<Path>,
         opacity: f32,
         ops: Vec<Op>,
+    },
+    /// The outline of `ops` in one color, blurred. Put it before the ops it belongs to, which it
+    /// does not draw. With no offset it makes a glow.
+    Shadow {
+        ops: Vec<Op>,
+        color: Color,
+        offset: (f32, f32),
+        /// Points over which the edge fades.
+        blur: f32,
     },
     /// A clickable area. Draws nothing.
     Link {

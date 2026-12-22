@@ -443,7 +443,7 @@ fn shape_segment(
                 && bidi.levels[next] == level
                 && c != '\t'
                 && !(c == OBJECT_CHAR && joined.runs[run].object.is_some())
-                && (joins_previous(c) || c.is_whitespace() || pick(c).id == face.id);
+                && (joins_previous(c) || pick(c).id == face.id);
             if !same {
                 break;
             }
@@ -503,6 +503,7 @@ fn shape_item(
     .is_ok();
     let scale = style.size / face.units_per_em();
     let x_scale = scale * face.x_scale;
+    let has_bitmaps = face.has_bitmaps();
     let mut glyphs = Vec::new();
     // Glyph clusters as (byte offset, glyph range), in visual order.
     let mut groups: Vec<(usize, Range<usize>)> = Vec::new();
@@ -513,11 +514,18 @@ fn shape_item(
                 Some((cluster, range)) if *cluster == at => range.end += 1,
                 _ => groups.push((at, glyphs.len()..glyphs.len() + 1)),
             }
+            let mut advance = position.x_advance as f32 * x_scale;
+            if has_bitmaps
+                && advance > 0.0
+                && let Some(drawn) = face.bitmap_advance(info.glyph_id)
+            {
+                advance = advance.min(drawn * style.size);
+            }
             glyphs.push(Glyph {
                 id: info.glyph_id,
                 x: position.x_offset as f32 * x_scale,
                 y: -(position.y_offset as f32) * scale - style.baseline_shift,
-                advance: position.x_advance as f32 * x_scale,
+                advance,
             });
         }
     }

@@ -16,6 +16,7 @@ cowork-protocol.workspace = true
 data-encoding.workspace = true
 fontdb = "0.24"
 harfrust = "0.15"
+image.workspace = true
 memmap2 = "0.9"
 png.workspace = true
 quick-xml.workspace = true

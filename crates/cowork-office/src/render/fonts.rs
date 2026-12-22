@@ -6,6 +6,11 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use fontdb::{Database, Family, ID, Query, Source, Stretch, Style, Weight};
+use skrifa::GlyphId;
+use skrifa::font::glyph::bitmap::{BitmapGlyph, Pixels};
+
+use super::Rect;
+use super::image::ImageData;
 
 const BUNDLED_FAMILY: &str = "Noto Sans";
 
@@ -183,6 +188,62 @@ impl Face {
             descent: descent / em,
             line_gap: line_gap / em,
         }
+    }
+
+    /// Whether glyphs may be pictures, as in most emoji fonts.
+    pub(crate) fn has_bitmaps(&self) -> bool {
+        !self.font.bitmap_strikes().is_empty()
+    }
+
+    fn color_bitmap(&self, id: u32) -> Option<BitmapGlyph<'_>> {
+        let glyph = self
+            .font
+            .bitmap_strikes()
+            .select_bitmap(GlyphId::new(id), None)?;
+        // Black and white strikes are for small screen text; the outlines look better.
+        (!matches!(glyph.pixels(), Pixels::Mask(_))).then_some(glyph)
+    }
+
+    /// Where a glyph's picture goes, as fractions of the font size from the start of the baseline,
+    /// with y down.
+    fn bitmap_place(&self, glyph: &BitmapGlyph<'_>) -> Rect {
+        let em = self.units_per_em();
+        let ink = glyph.extents();
+        Rect::new(
+            ink.x_bearing / em,
+            -ink.y_bearing / em,
+            ink.width / em,
+            ink.height / em,
+        )
+    }
+
+    /// The picture for a glyph and its place.
+    pub(crate) fn bitmap(&self, id: u32) -> Option<(ImageData, Rect)> {
+        let glyph = self.color_bitmap(id)?;
+        let image = match glyph.pixels() {
+            Pixels::Png(bytes) => ImageData::decode(bytes).ok()?,
+            Pixels::Bgra(pixels) => ImageData {
+                width: pixels.width(),
+                height: pixels.height(),
+                rgba: pixels
+                    .rows()
+                    .flat_map(|row| row.as_chunks::<4>().0)
+                    .flat_map(|&[b, g, r, a]| {
+                        let straight = |c: u8| (u16::from(c) * 255 / u16::from(a.max(1))) as u8;
+                        [straight(r), straight(g), straight(b), a]
+                    })
+                    .collect(),
+            },
+            Pixels::Mask(_) => return None,
+        };
+        Some((image, self.bitmap_place(&glyph)))
+    }
+
+    /// The advance of a glyph drawn as a picture, as a fraction of the font size. Emoji fonts give
+    /// far more room than the picture needs.
+    pub(crate) fn bitmap_advance(&self, id: u32) -> Option<f32> {
+        let place = self.bitmap_place(&self.color_bitmap(id)?);
+        Some(place.x.max(0.0) * 2.0 + place.w + 0.06)
     }
 
     pub fn has_char(&self, c: char) -> bool {

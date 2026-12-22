@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use cowork_config::{AgentConfig, ChildModelRoutingMode, ProviderName, UserProfile};
 use cowork_providers::{ProviderCatalogEntry, ProviderCatalogSnapshot};
+use cowork_tools::replaced_skills::current_skill_name;
 use cowork_tools::{DiscoveredSkill, render_skill_body_for_model};
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -209,12 +210,15 @@ fn lookup_skill<'a>(
     skills: &'a BTreeMap<String, DiscoveredSkill>,
     name: &str,
 ) -> Option<&'a DiscoveredSkill> {
-    skills.get(name).or_else(|| {
-        skills
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, skill)| skill)
-    })
+    let find = |name: &str| {
+        skills.get(name).or_else(|| {
+            skills
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, skill)| skill)
+        })
+    };
+    find(name).or_else(|| find(current_skill_name(name)?))
 }
 
 /// Mention tokens may carry sentence punctuation (`@documents.`, `@documents:`); strip it.
@@ -332,10 +336,10 @@ impl<F: FnOnce() -> Vec<CatalogPlugin>> MentionResolver<'_, F> {
             skill_names: entry
                 .skills
                 .iter()
-                .filter(|(skill, enabled)| {
-                    *enabled && self.skills.get(skill).is_some_and(|s| s.enabled)
-                })
-                .map(|(skill, _)| skill.clone())
+                .filter(|(_, enabled)| *enabled)
+                .filter_map(|(skill, _)| lookup_skill(self.skills, skill))
+                .filter(|skill| skill.enabled)
+                .map(|skill| skill.name.clone())
                 .collect(),
         };
         let first = self.seen_plugins.insert(resolved.name.clone());

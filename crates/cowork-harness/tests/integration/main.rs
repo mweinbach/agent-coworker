@@ -31,6 +31,7 @@ mod memory_generator_batching_tests;
 mod memory_generator_note_identity_tests;
 mod memory_generator_storage_failure_tests;
 mod model_call_retry_budget_tests;
+mod office_skill_precedence_tests;
 mod ooxml_canvas_spreadsheet_presentation_tests;
 mod ooxml_spreadsheet_dollar_literal;
 mod plugin_install_path_safety;

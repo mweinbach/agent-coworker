@@ -21,6 +21,9 @@ use crate::sheets::{numfmt, package::Package};
 
 /// Space between a cell's edge and its text.
 const PAD: f32 = 2.0;
+/// How much smaller a number can get. The replacement for a missing font may be a little wider than
+/// the real one, and a number that fits in Excel has to fit here too.
+const MIN_NUMBER_SCALE: f32 = 0.87;
 const INDENT: f32 = 6.75;
 const GRIDLINE: Color = Color::rgb(0xD4, 0xD4, 0xD4);
 /// Cells whose wrapped text is measured to find the height of their row.
@@ -661,27 +664,17 @@ impl<'a> Painter<'a, '_> {
                 let style = text_style(&look.style.font);
                 let is_general =
                     numfmt::NumberFormat::cached(&look.style.number_format).is_general();
-                let fits = |text: &str| measure(fonts, text, &style) <= rect.w - 1.0;
-                // The replacement for a missing font may be a little wider than the real one.
-                let scale = (rect.w - 1.0) / layout.width;
-                let text = if scale > 0.87 {
-                    look.text.text.clone()
-                } else {
-                    is_general
-                        .then(|| shorter_number(*value, fits))
-                        .flatten()
-                        .unwrap_or_else(|| {
-                            let hash = measure(fonts, "#", &style).max(1.0);
-                            "#".repeat(((rect.w - 1.0) / hash).clamp(1.0, 250.0) as usize)
-                        })
-                };
+                let room = (rect.w - PAD - 0.5).max(1.0);
+                let scale = |text: &str| room / measure(fonts, text, &style).max(0.1);
                 let mut look = look.clone();
-                look.text.text = text;
-                layout = layout_paragraph(
-                    fonts,
-                    &self.runs(cell, &look, scale.clamp(0.87, 1.0)),
-                    &plain,
-                );
+                if is_general && let Some(text) = shorter_number(*value, scale) {
+                    look.text.text = text;
+                } else if scale(&look.text.text) < MIN_NUMBER_SCALE {
+                    let count = room / measure(fonts, "#", &style).max(1.0);
+                    look.text.text = "#".repeat(count.clamp(1.0, 250.0) as usize);
+                }
+                let scale = scale(&look.text.text).clamp(MIN_NUMBER_SCALE, 1.0);
+                layout = layout_paragraph(fonts, &self.runs(cell, &look, scale), &plain);
             }
         } else if align.shrink && layout.width > room {
             let scale = (room / layout.width).max(0.1);
@@ -1020,20 +1013,24 @@ fn place(
     }
 }
 
-/// A general number with as many digits as fit.
-fn shorter_number(value: f64, fits: impl Fn(&str) -> bool) -> Option<String> {
-    let whole = (0..=9).rev().map(|digits| {
+/// A general number with as many digits as fit. `scale` says how much smaller a text has to be to
+/// fit. Only the digits before the point are worth making it smaller.
+fn shorter_number(value: f64, scale: impl Fn(&str) -> f32) -> Option<String> {
+    let rounded = (0..=9).rev().map(|digits| {
         let power = 10f64.powi(digits);
-        numfmt::general((value * power).round() / power)
+        (numfmt::general((value * power).round() / power), 1.0)
+    });
+    let whole = (numfmt::general(value.round()), MIN_NUMBER_SCALE);
+    let short = (0..=5).rev().map(|digits| {
+        let text = format!("{value:.digits$E}").replace('E', "E+");
+        (text.replace("+-", "-"), 1.0)
     });
     let is_zero = |text: &str| text == "0" && value != 0.0;
-    whole
-        .chain((0..=5).rev().map(|digits| {
-            format!("{value:.digits$E}")
-                .replace('E', "E+")
-                .replace("+-", "-")
-        }))
-        .find(|text| !is_zero(text) && fits(text))
+    rounded
+        .chain([whole])
+        .chain(short)
+        .find(|(text, smallest)| !is_zero(text) && scale(text) >= *smallest)
+        .map(|(text, _)| text)
 }
 
 fn fill_path(path: PathBuilder, color: Color, out: &mut Vec<Op>) {

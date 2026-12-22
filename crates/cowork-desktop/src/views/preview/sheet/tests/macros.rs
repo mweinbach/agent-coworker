@@ -169,6 +169,31 @@ fn what_a_macro_changes_is_one_step_and_one_save() {
 }
 
 #[test]
+fn a_macro_works_on_a_workbook_that_is_changed_in_the_background() {
+    let rows: Vec<Value> = (0..=MAX_IMMEDIATE_CELLS).map(|i| json!([i, i])).collect();
+    let mut rt = open_book(json!(rows));
+    rt.state.services.poll_waker = Some(Arc::new(|| {}));
+    let before = sheet(&rt).file.bytes().clone();
+    // The macro waits for a change that is still being made.
+    click(&mut rt, "C1");
+    type_ahead(&mut rt, "typed");
+    press_key(&mut rt, Key::Enter, NONE);
+    assert!(sheet(&rt).job.is_some());
+    start_after_edit(&mut rt, 1);
+    wait(&mut rt);
+    assert_eq!(
+        (input(&rt, "A1"), input(&rt, "C1"), input(&rt, "B3")),
+        ("7".into(), "typed".into(), "2".into())
+    );
+    assert_eq!(sheet(&rt).undo.len(), 2);
+    for _ in 0..2 {
+        press_key(&mut rt, Key::Command('z'), CMD);
+        wait(&mut rt);
+    }
+    assert_eq!(*sheet(&rt).file.bytes(), before);
+}
+
+#[test]
 fn a_typed_value_is_finished_before_a_macro_runs() {
     let mut rt = open_book(json!([["a", "b"]]));
     click(&mut rt, "C1");

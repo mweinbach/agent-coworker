@@ -97,6 +97,43 @@ fn numbers_that_do_not_fit_never_look_like_other_numbers() {
 }
 
 #[test]
+fn general_numbers_are_rounded_to_their_column_at_full_size() {
+    let values = [
+        193_435.618_019,
+        46_321.999_004,
+        3_705.759_92,
+        236_048.089_737,
+        0.123_456_789_123,
+    ];
+    let rows: Vec<_> = values.iter().map(|v| json!(["x", v])).collect();
+    let bytes = made(json!([{"op": "set", "range": "Data!A1", "values": rows}]));
+    let page = &drawn(&bytes).pages[0].page;
+    let text = page.text();
+    let shown: Vec<f64> = (text.split_whitespace())
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    assert_eq!(shown.len(), values.len(), "{text}");
+    for (shown, value) in shown.iter().zip(values) {
+        assert!((shown - value).abs() < 0.06, "{shown} for {value}");
+    }
+    let mut sizes = Vec::new();
+    fn runs(ops: &[Op], sizes: &mut Vec<f32>) {
+        for op in ops {
+            match op {
+                Op::Glyphs(run) => sizes.push(run.size),
+                Op::Group { ops, .. } => runs(ops, sizes),
+                _ => {}
+            }
+        }
+    }
+    runs(&page.ops, &mut sizes);
+    assert!(
+        sizes.len() >= 10 && sizes.iter().all(|s| *s == sizes[0]),
+        "{sizes:?}"
+    );
+}
+
+#[test]
 fn fills_borders_and_merged_cells_are_where_they_belong() {
     let bytes = made(json!([
         {"op": "set", "range": "Data!B2", "value": "x"},

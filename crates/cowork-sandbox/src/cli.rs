@@ -391,8 +391,8 @@ macro_rules! install_sandbox_exec_test_hook {
 /// Credential directories every `__sandbox-exec` run hides from the wrapped command: provider/MCP
 /// credentials (`~/.cowork/auth`, `<cwd>/.cowork/auth`), the mobile pairing identity
 /// (`~/.cowork/mobile-pairing`), and the well-known SSH/cloud credential stores under the user's
-/// home. Mirrors `cowork_tools::protected_credential_roots` / `cowork_env::soffice_read_denied_roots`
-/// (which cannot be called from here without a dependency cycle).
+/// home. Mirrors `cowork_tools::protected_credential_roots` (which cannot be called from here
+/// without a dependency cycle).
 ///
 /// Both the Cowork-resolved home (`COWORK_HOME_OVERRIDE`, else `$HOME`) and the OS home
 /// (`$HOME` / `%USERPROFILE%`) are covered, so an override cannot un-hide the real credentials.

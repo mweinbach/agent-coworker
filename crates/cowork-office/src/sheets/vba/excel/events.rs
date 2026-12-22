@@ -411,7 +411,7 @@ impl Machine<'_> {
                 self.run_automatic("auto_open")?;
             }
             Event::BeforeClose => {
-                self.raise_workbook("beforeclose", &[answer.clone()])?;
+                self.raise_workbook("beforeclose", std::slice::from_ref(&answer))?;
                 if !is_set(&answer) {
                     self.run_automatic("auto_close")?;
                     self.raise_workbook("deactivate", &[])?;
@@ -453,7 +453,7 @@ impl Machine<'_> {
                 self.raise_sheet(active, "followhyperlink", &[link])?;
             }
             Event::Chart { name, nth, what } => {
-                let chart = Thing::Chart(active, name.clone(), *nth);
+                let chart = Thing::Chart(self.know_shape(active, name, *nth)?);
                 let (event, values): (_, &[_]) = match what {
                     ChartEvent::Activate => ("activate", &[]),
                     ChartEvent::Deactivate => ("deactivate", &[]),
@@ -465,7 +465,7 @@ impl Machine<'_> {
                         // The part of the chart is not known, so it is the chart area.
                         let part = || given(Value::Long(2));
                         let values = [part(), given(Value::Long(0)), given(Value::Long(0))];
-                        let values = [&values[..], &[answer.clone()]].concat();
+                        let values = [&values[..], std::slice::from_ref(&answer)].concat();
                         self.raise(&chart, "beforedoubleclick", &values)?;
                         return Ok(is_set(&answer));
                     }

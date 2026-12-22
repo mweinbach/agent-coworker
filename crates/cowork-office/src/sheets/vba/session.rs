@@ -115,7 +115,7 @@ fn serve(
     done: &mut dyn FnMut(Reply),
 ) {
     let mut next = tasks.recv().ok();
-    let program = loop {
+    let mut program = loop {
         let Some(task) = &next else { return };
         match Program::read(&task.bytes, file_name) {
             Ok(program) => break program,

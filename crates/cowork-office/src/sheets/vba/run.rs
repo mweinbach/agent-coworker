@@ -16,9 +16,7 @@ use super::host::Host;
 use super::machine::{self, Machine, Memory, STACK};
 use super::objects;
 use super::parser::parse;
-use super::project::{
-    Module, ModuleKind, Project, extract_project, is_editable, parse_project,
-};
+use super::project::{Module, ModuleKind, Project, extract_project, is_editable, parse_project};
 use crate::sheets::model::{Area, Workbook};
 
 /// How much a macro may do before it is stopped.
@@ -212,6 +210,7 @@ pub struct Program {
     file_name: String,
     /// The project as the file has it.
     content: Vec<u8>,
+    project: Project,
     forms: Rc<Vec<Form>>,
     pub modules: Rc<Vec<ast::Module>>,
     broken: Vec<Broken>,
@@ -253,12 +252,25 @@ impl Program {
             broken,
             macros: macros(&project),
             documents: documents.map(|m| m.name.to_lowercase()).collect(),
+            project,
         })
     }
 
     /// Whether a later version of the file has the same macros.
-    pub fn is_in(&self, bytes: &[u8]) -> bool {
-        matches!(extract_project(bytes), Ok(Some(content)) if *content == *self.content)
+    pub fn is_in(&mut self, bytes: &[u8]) -> bool {
+        let Ok(Some(content)) = extract_project(bytes) else {
+            return false;
+        };
+        if *content == *self.content {
+            return true;
+        }
+        // Another program can write the same code in another way.
+        let is_same = matches!(parse_project(&content), Ok(Some(new)) if new == self.project)
+            && read_forms(&content).is_ok_and(|new| new == *self.forms);
+        if is_same {
+            self.content = content.into_owned();
+        }
+        is_same
     }
 
     /// Why code of some modules does not run.
@@ -282,7 +294,14 @@ impl Program {
         excel.go_on(kept);
         let modules = self.modules.clone();
         memory.forms.designs = self.forms.clone();
-        let mut machine = Machine::new(modules, self.broken().collect(), excel, host, limits.0, memory);
+        let mut machine = Machine::new(
+            modules,
+            self.broken().collect(),
+            excel,
+            host,
+            limits.0,
+            memory,
+        );
         machine.prepare().map_err(|f| *f)?;
         Ok(machine)
     }
@@ -323,7 +342,6 @@ pub fn outcome<T: Default>(
         }
     };
     machine.settle_pivot().map_err(|f| *f)?;
-    machine.finish_charts();
     let (sheet, selection) = machine.excel.view();
     let outcome = Outcome {
         ops: machine.excel.book.finish().map_err(|f| *f)?,

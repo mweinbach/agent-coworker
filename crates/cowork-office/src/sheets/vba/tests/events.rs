@@ -312,8 +312,8 @@ Sub Finish()\nEnd\nEnd Sub";
     let line = book.lines();
     let words: Vec<_> = line.split_whitespace().collect();
     assert_eq!(words, ["2", "Renamed", "$B$2"]);
-    // What pointed into the changes of the first run is gone.
-    assert_eq!(book.run("UsePlot").result.unwrap_err().number, 424);
+    // A chart that the first run made is still the same one.
+    book.run("UsePlot").result.unwrap();
     book.run("Finish").result.unwrap();
     book.run("Main").result.unwrap();
     assert!(book.lines().trim_start().starts_with('1'));

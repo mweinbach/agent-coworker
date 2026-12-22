@@ -418,11 +418,16 @@ pub fn body_text(body: &Element) -> String {
 /// The text of every shape that has any, in drawing order. The stored text of a slide number is
 /// not what the slide shows.
 pub fn slide_text(doc: &XmlDoc) -> Vec<String> {
-    text_without(doc, &["sldNum"])
+    shape_tree(doc).map(tree_text).unwrap_or_default()
+}
+
+/// The same for a list of shapes.
+pub fn tree_text(tree: &Element) -> Vec<String> {
+    text_without(tree, &["sldNum"])
 }
 
 /// The text of the shapes that are not one of the `skipped` placeholders.
-fn text_without(doc: &XmlDoc, skipped: &[&str]) -> Vec<String> {
+fn text_without(tree: &Element, skipped: &[&str]) -> Vec<String> {
     fn collect(tree: &Element, skipped: &[&str], depth: usize, out: &mut Vec<String>) {
         if depth > 32 {
             return;
@@ -448,9 +453,7 @@ fn text_without(doc: &XmlDoc, skipped: &[&str]) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    if let Some(tree) = shape_tree(doc) {
-        collect(tree, skipped, 0, &mut out);
-    }
+    collect(tree, skipped, 0, &mut out);
     out.retain(|text| !text.trim().is_empty());
     out
 }
@@ -462,7 +465,7 @@ pub fn slide_title(doc: &XmlDoc) -> Option<String> {
         .map(body_text)
         .filter(|t| !t.trim().is_empty());
     title.or_else(|| {
-        let own = text_without(doc, &["sldNum", "dt", "ftr", "hdr"]);
+        let own = text_without(shape_tree(doc)?, &["sldNum", "dt", "ftr", "hdr"]);
         own.into_iter().next()
     })
 }

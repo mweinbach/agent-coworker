@@ -3,7 +3,7 @@
 use rune::{Key, KeyEvent, Tx};
 use serde_json::{Value, json};
 
-use super::{DeckEditor, Reach, with};
+use super::{DeckEditor, Reach, clipboard, with};
 use crate::state::AppState;
 
 /// Moves keyboard focus to the text being typed, or back to the slide.
@@ -24,6 +24,23 @@ pub(super) fn go_to(s: &mut AppState, index: usize, tx: &mut Tx) {
         e.go_to(index);
         reveal(e, tx);
     });
+}
+
+pub(super) fn choose_slide(s: &mut AppState, index: usize, tx: &mut Tx) {
+    with(s, |e| {
+        e.choose_slide(index);
+        reveal(e, tx);
+    });
+    focus(false, tx);
+}
+
+/// Brings what was just pasted into view, ready for the next key.
+pub(super) fn show_pasted(s: &mut AppState, tx: &mut Tx) {
+    let is_typing = with(s, |e| {
+        reveal(e, tx);
+        e.typing.is_some()
+    });
+    focus(is_typing == Some(true), tx);
 }
 
 /// Keys that work wherever the focus is.
@@ -90,30 +107,77 @@ impl DeckEditor {
         self.format(json!({ field: !is_on }));
     }
 
-    pub(super) fn delete_selected(&mut self) {
-        let shapes = std::mem::take(&mut self.selected);
-        if !shapes.is_empty() {
-            let op = json!({ "op": "delete_shape", "slide": self.slide, "shapes": shapes });
-            self.edit(Reach::Slide, vec![op]);
+    pub(super) fn delete_selected(&mut self) -> bool {
+        if self.selected.is_empty() {
+            return false;
         }
-    }
-
-    pub(super) fn duplicate_selected(&mut self) {
-        let operations = self
-            .selected
-            .iter()
-            .map(|id| json!({ "op": "duplicate_shape", "slide": self.slide, "shape": id }))
-            .collect();
-        self.select_new(operations);
+        let op = json!({ "op": "delete_shape", "slide": self.slide, "shapes": self.selected });
+        let is_done = self.edit(Reach::Slide, vec![op]).is_some();
+        if is_done {
+            self.selected.clear();
+        }
+        is_done
     }
 
     /// Runs operations that add shapes and selects what they added.
-    pub(super) fn select_new(&mut self, operations: Vec<Value>) {
-        if let Some(done) = self.edit(Reach::Slide, operations) {
-            self.selected = done
-                .iter()
-                .filter_map(|d| d["shape"].as_str().map(str::to_owned))
-                .collect();
+    pub(super) fn select_new(&mut self, operations: Vec<Value>) -> bool {
+        let Some(done) = self.edit(Reach::Slide, operations) else {
+            return false;
+        };
+        let id = |v: &Value| v["shape"].as_str().or(v.as_str()).map(str::to_owned);
+        self.selected = done
+            .iter()
+            .flat_map(|d| {
+                let many = d["shapes"].as_array().into_iter().flatten();
+                many.filter_map(id).chain(id(d))
+            })
+            .collect();
+        true
+    }
+
+    /// Runs an operation on all selected shapes, which stay selected.
+    pub(super) fn arrange(&mut self, mut op: Value) {
+        if self.selected.is_empty() {
+            return;
+        }
+        op["slide"] = self.slide.clone().into();
+        op["shapes"] = self.selected.clone().into();
+        if let Some(done) = self.edit(Reach::Slide, vec![op]) {
+            // Shapes that shared their number get new ones.
+            for id in &mut self.selected {
+                if let Some(new) = done[0]["new_ids"][id.as_str()].as_str() {
+                    *id = new.to_owned();
+                }
+            }
+        }
+    }
+
+    pub(super) fn order(&mut self, to: &str) {
+        self.arrange(json!({ "op": "order_shape", "to": to }));
+    }
+
+    pub(super) fn has_group(&self) -> bool {
+        let mut chosen = self.selected.iter().filter_map(|id| self.shape(id));
+        chosen.any(|shape| shape.kind == "group")
+    }
+
+    pub(super) fn group(&mut self) {
+        if self.selected.len() > 1 {
+            let op = json!({ "op": "group_shapes", "slide": self.slide, "shapes": self.selected });
+            self.select_new(vec![op]);
+        }
+    }
+
+    /// Takes the selected groups apart and selects what was in them, with the other shapes.
+    pub(super) fn ungroup(&mut self) {
+        let is_group = |id: &String| self.shape(id).is_some_and(|s| s.kind == "group");
+        let (groups, others): (Vec<_>, Vec<_>) = self.selected.iter().cloned().partition(is_group);
+        if groups.is_empty() {
+            return;
+        }
+        let op = json!({ "op": "ungroup_shapes", "slide": self.slide, "shapes": groups });
+        if self.select_new(vec![op]) {
+            self.selected.extend(others);
         }
     }
 
@@ -183,6 +247,15 @@ impl DeckEditor {
 /// Keys while the slide has the focus.
 pub(super) fn canvas_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
+    if !ev.mods.alt && (ev.is_command('c') || ev.is_command('x')) {
+        clipboard::copy(s, ev.is_command('x'), tx);
+        with(s, |e| reveal(e, tx));
+        return true;
+    }
+    if !ev.mods.alt && ev.is_command('v') {
+        clipboard::paste(tx);
+        return true;
+    }
     let done = with(s, |e| {
         let has_shapes = !e.selected.is_empty();
         let far = if ev.mods.shift { 10.0 } else { 1.0 };
@@ -195,12 +268,23 @@ pub(super) fn canvas_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 let shapes = e.shapes().iter().filter(|s| s.parent.is_none());
                 e.selected = shapes.map(|s| s.id.clone()).collect();
             }
+            _ if ev.is_command('g') && ev.mods.shift => e.ungroup(),
+            _ if ev.is_command('g') => e.group(),
+            _ if ev.is_command(']') && has_shapes => {
+                e.order(if ev.mods.shift { "front" } else { "forward" });
+            }
+            _ if ev.is_command('[') && has_shapes => {
+                e.order(if ev.mods.shift { "back" } else { "backward" });
+            }
             _ if !plain => return shared_key(e, ev),
-            Key::Delete | Key::Backspace if has_shapes => e.delete_selected(),
+            Key::Delete | Key::Backspace if has_shapes => {
+                e.delete_selected();
+            }
             Key::Left if has_shapes => e.nudge(-far, 0.0),
             Key::Right if has_shapes => e.nudge(far, 0.0),
             Key::Up if has_shapes => e.nudge(0.0, -far),
             Key::Down if has_shapes => e.nudge(0.0, far),
+            Key::Up | Key::Down if ev.mods.shift => e.extend_slides(ev.key == Key::Up),
             Key::Left | Key::Up => e.go_to(e.index().saturating_sub(1)),
             Key::Right | Key::Down => e.go_to(e.index() + 1),
             Key::Home => e.go_to(0),

@@ -10,7 +10,8 @@ use rune::{
 };
 use serde_json::{Value, json};
 
-use super::{DeckEditor, Typing, keys, with};
+use super::view::Menu;
+use super::{DeckEditor, Typing, clipboard, keys, with};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::preview::presentation::slide_color;
@@ -404,6 +405,20 @@ impl DeckEditor {
         self.gesture = Some(gesture);
     }
 
+    /// Selects the shape under a right click, unless it is selected already. Returns false when
+    /// typed text has to stay open.
+    fn point_out(&mut self, at: [f32; 2], zoom: f32) -> bool {
+        if !self.finish_editing() {
+            return false;
+        }
+        let path = self.shape_at(at, zoom).map(|shape| self.around(shape));
+        let path = path.unwrap_or_default();
+        if !path.iter().any(|id| self.selected.contains(id)) {
+            self.selected = path.last().cloned().into_iter().collect();
+        }
+        true
+    }
+
     /// Edges and centers of the slide and of the shapes that stay where they are.
     fn targets(&self) -> [Vec<f32>; 2] {
         let (width, height) = self.now.deck.size();
@@ -593,6 +608,7 @@ fn typing_view(e: &DeckEditor, typing: &Typing, size: (f32, f32), t: &ThemeToken
         .on_input_change(|s: &mut AppState, _: &mut Tx| {
             with(s, DeckEditor::typed);
         })
+        .on_input_paste(|_: &mut AppState, content, tx| clipboard::paste_in_text(content, tx))
         .on_input_key(keys::typing_key);
     let mut area = col()
         .absolute(0.0, 0.0)
@@ -639,6 +655,16 @@ pub(super) fn canvas(e: &DeckEditor, t: &ThemeTokens) -> El {
         .label(format!("Slide {}", e.index() + 1))
         .on_drag(on_drag)
         .on_key(keys::canvas_key)
+        .on_secondary_press_local(|s: &mut AppState, p, _| {
+            // The menu key opens the menu below the slide, for what is selected already.
+            let is_key = p.x <= 0.0 && p.y >= p.h;
+            with(s, |e| {
+                let zoom = (p.w / e.now.deck.size().0).max(0.01);
+                if is_key || e.point_out([p.x / zoom, p.y / zoom], zoom) {
+                    e.menu = Some(Menu::Shape(p.window_x, p.window_y));
+                }
+            });
+        })
         .on_pointer_move_local(|s: &mut AppState, p, tx| {
             let changed = with(s, |e| {
                 let zoom = (p.w / e.now.deck.size().0).max(0.01);

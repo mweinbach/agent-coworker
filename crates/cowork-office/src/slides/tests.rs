@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::render::{RasterOptions, encode_png, rasterize};
 
+mod copying;
+
 /// Draws every slide of `COWORK_SLIDES_IN` into the folder `COWORK_SLIDES_OUT` for checking by eye.
 /// A .json file holds a deck to create under "create", and operations for it, or for the file named
 /// by "open", under "edit".
@@ -18,7 +20,7 @@ fn draws_a_file_for_review() {
     let mut bytes = std::fs::read(&input).unwrap();
     if input.ends_with(".json") {
         let spec: Value = serde_json::from_slice(&bytes).unwrap();
-        let files = picture_paths(&spec)
+        let files = file_paths(&spec)
             .into_iter()
             .map(|path| (path.clone(), std::fs::read(path).unwrap()))
             .collect();

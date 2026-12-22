@@ -329,7 +329,7 @@ impl Editor<'_> {
                 "grid" => PLAIN_GRID,
                 "none" => NO_STYLE,
                 _ => {
-                    self.keep_minimal_style()?;
+                    self.keep_table_style(snippet(MINIMAL_XML)?)?;
                     MINIMAL_STYLE
                 }
             };
@@ -397,7 +397,8 @@ impl Editor<'_> {
         Ok(changed)
     }
 
-    fn keep_minimal_style(&mut self) -> Result<(), String> {
+    /// Adds a table style to the file unless it is there.
+    pub(super) fn keep_table_style(&mut self, style: Element) -> Result<(), String> {
         let main = self.deck.main.clone();
         let part = match self.deck.package.related(&main, "tableStyles") {
             Some(part) => part,
@@ -420,9 +421,9 @@ impl Editor<'_> {
         let root = self.root(&part)?;
         if !root
             .named("tblStyle")
-            .any(|s| s.attr("styleId") == Some(MINIMAL_STYLE))
+            .any(|s| s.attr("styleId") == style.attr("styleId"))
         {
-            root.push(snippet(MINIMAL_XML)?);
+            root.push(style);
         }
         Ok(())
     }

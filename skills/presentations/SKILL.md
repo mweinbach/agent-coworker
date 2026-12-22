@@ -51,6 +51,7 @@ slides_edit {"file": "review.pptx", "output": "review-new.pptx", "operations": [
 
 - All operations in one call are applied together or not at all.
 - Give new slides and shapes a `ref` to use them later in the same call.
+- `copy_slides` and `copy_shapes` can take from another deck: name it in `from_file`. Read that deck first for its ids.
 - `set_text` keeps the font, size, and bullets of the old text. Set formatting only where it should differ.
 - `fill`, `color`, and `line` take theme colors such as `accent1` or `accent1 lighter 60%`. Prefer them to fixed colors, so the slide follows the theme.
 

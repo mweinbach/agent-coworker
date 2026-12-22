@@ -537,7 +537,7 @@ fn show_sample_document(state: &mut AppState, edit: bool) {
 }
 
 /// The slide editor with a small deck. `COWORK_SCENE_SLIDES` poses it: `select`, `type`,
-/// `insert`, `layout`, `fill`, or `show` for the slide show.
+/// `insert`, `layout`, `fill`, `arrange`, `shape-menu`, `slides`, or `show` for the slide show.
 fn scene_slides_editor(state: &mut AppState) {
     scene_comparison(state);
     let spec = serde_json::json!({

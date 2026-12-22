@@ -5,18 +5,18 @@ use std::path::Path;
 use cowork_office::render::text::Align as TextAlign;
 use cowork_office::slides::Files;
 use rune::{
-    Align, Cursor, El, FileDialogOptions, Icon, Mark, ScrollSpec, Side, SurfaceFit, Tx, col, el,
-    row, text, text_input,
+    Align, Color, Cursor, El, FileDialogOptions, Icon, Mark, Mods, ScrollSpec, Side, SurfaceFit,
+    Tx, col, el, row, text, text_input,
 };
 use rune_kit::{ControlSize, Kit};
 use serde_json::{Value, json};
 
-use super::{DeckEditor, OfficeEditor, Reach, canvas, keys, show, with};
+use super::{DeckEditor, OfficeEditor, Reach, canvas, clipboard, keys, show, with};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::base::{
-    MenuRow, ToolbarButton, anchored_menu, ghost_button, hairline, menu_card, menu_separator,
-    primary_button, push_context_menu_at, vertical_hairline,
+    MenuRow, ToolbarButton, Trailing, anchored_menu, ghost_button, hairline, menu_card,
+    menu_separator, primary_button, push_context_menu_at, vertical_hairline,
 };
 use crate::views::chat::icons as chat_icons;
 use crate::views::preview::office::view::{REDO, UNDERLINE, UNDO, notice};
@@ -86,6 +86,8 @@ pub(super) enum Menu {
     Arrange,
     /// The menu of a slide in the list, at a window point.
     Slide(f32, f32),
+    /// The menu of the selected shapes, or of an empty place on the slide.
+    Shape(f32, f32),
 }
 
 impl Menu {
@@ -138,7 +140,9 @@ const FIXED_COLORS: [&str; 10] = [
 ];
 
 /// Runs a command from a button or menu, and puts the focus back where it belongs.
-fn run(work: impl Fn(&mut DeckEditor) + 'static) -> impl Fn(&mut AppState, &mut Tx) + 'static {
+fn run<R>(
+    work: impl Fn(&mut DeckEditor) -> R + 'static,
+) -> impl Fn(&mut AppState, &mut Tx) + 'static {
     move |s, tx| {
         let is_typing = with(s, |e| {
             e.menu = None;
@@ -150,6 +154,17 @@ fn run(work: impl Fn(&mut DeckEditor) + 'static) -> impl Fn(&mut AppState, &mut 
             "slides-list",
             format!("slides-thumb-{}", with(s, |e| e.index()).unwrap_or(0)),
         );
+    }
+}
+
+/// Cuts, copies, or pastes from a menu.
+fn use_clipboard(
+    work: impl Fn(&mut AppState, &mut Tx) + 'static,
+) -> impl Fn(&mut AppState, &mut Tx) + 'static {
+    let close = run(|_| ());
+    move |s, tx| {
+        work(s, tx);
+        close(s, tx);
     }
 }
 
@@ -165,7 +180,7 @@ fn open_menu(menu: Menu) -> impl Fn(&mut AppState) + 'static {
 
 impl DeckEditor {
     /// A place in the middle of the slide for something new.
-    fn middle(&self, width: f32, height: f32) -> Value {
+    pub(super) fn middle(&self, width: f32, height: f32) -> Value {
         let (w, h) = self.now.deck.size();
         let (width, height) = (width * w, height * h);
         json!({
@@ -293,54 +308,6 @@ impl DeckEditor {
         self.edit(Reach::Slide, operations);
     }
 
-    fn order(&mut self, to: &str) {
-        let operations = self
-            .selected
-            .iter()
-            .map(|id| json!({ "op": "order_shape", "slide": self.slide, "shape": id, "to": to }))
-            .collect();
-        // Shapes that shared their number get new ones.
-        self.select_new(operations);
-    }
-
-    /// Lines shapes up with each other, or one shape with the slide. `share` is 0, 0.5, or 1.
-    pub(super) fn line_up(&mut self, across: bool, share: f32) {
-        let chosen: Vec<_> = self
-            .selected
-            .iter()
-            .filter_map(|id| self.shape(id))
-            .collect();
-        let (width, height) = self.now.deck.size();
-        let span = |from: f32, size: f32| (from, from + size);
-        let (from, to) = if chosen.len() == 1 {
-            span(0.0, if across { width } else { height })
-        } else {
-            let spans = chosen.iter().map(|s| {
-                let r = s.bounds();
-                if across {
-                    span(r.x, r.w)
-                } else {
-                    span(r.y, r.h)
-                }
-            });
-            spans
-                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
-                .unwrap_or_default()
-        };
-        let operations = chosen
-            .iter()
-            .map(|s| {
-                let size = if across { s.rect.w } else { s.rect.h };
-                let field = if across { "x" } else { "y" };
-                json!({
-                    "op": "set_position", "slide": self.slide, "shape": s.id,
-                    field: from + (to - from - size) * share
-                })
-            })
-            .collect();
-        self.edit(Reach::Slide, operations);
-    }
-
     fn turn_right(&mut self) {
         let operations = self
             .selected
@@ -359,12 +326,12 @@ impl DeckEditor {
 
 fn choose_picture(s: &mut AppState, tx: &mut Tx) {
     with(s, |e| e.menu = None);
-    let kinds = [
-        "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "svg",
-    ];
     let options = FileDialogOptions {
         title: "Add a picture".into(),
-        filters: vec![("Pictures".into(), kinds.map(String::from).to_vec())],
+        filters: vec![(
+            "Pictures".into(),
+            clipboard::PICTURES.map(String::from).to_vec(),
+        )],
         ..Default::default()
     };
     tx.open_file(options, |s: &mut AppState, answer, _| {
@@ -519,6 +486,7 @@ fn thumb(e: &DeckEditor, index: usize, t: &ThemeTokens) -> El {
     };
     let size = e.now.deck.size();
     let is_open = slide.id == e.slide;
+    let is_picked = !is_open && e.is_picked(&slide.id);
     let is_hidden = e.is_hidden(index);
     let mut picture = el()
         .w(THUMB_WIDTH)
@@ -534,8 +502,12 @@ fn thumb(e: &DeckEditor, index: usize, t: &ThemeTokens) -> El {
             .size(THUMB_WIDTH + 4.0, THUMB_WIDTH * size.1 / size.0 + 4.0)
             .radius(3.0)
             .border(
-                if is_open { 2.0 } else { 1.0 },
-                if is_open { t.accent } else { t.border },
+                if is_open || is_picked { 2.0 } else { 1.0 },
+                if is_open || is_picked {
+                    t.accent
+                } else {
+                    t.border
+                },
             )
             .inert(),
     );
@@ -546,23 +518,39 @@ fn thumb(e: &DeckEditor, index: usize, t: &ThemeTokens) -> El {
         .gap(5.0)
         .px(6.0)
         .py(6.0)
+        .fill(if is_picked {
+            t.fill_soft
+        } else {
+            Color::TRANSPARENT
+        })
         .cursor(Cursor::Pointer)
         .focusable(true)
         .role("button")
         .checked(is_open)
         .label(format!(
-            "Slide {} of {}{}",
+            "Slide {} of {}{}{}",
             index + 1,
             e.count(),
+            if is_picked { ", selected" } else { "" },
             if is_hidden { ", hidden" } else { "" }
         ))
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            keys::go_to(s, index, tx);
+        .on_press(move |s: &mut AppState, tx: &mut Tx| keys::choose_slide(s, index, tx))
+        .on_press_with(Mods::SHIFT, move |s: &mut AppState, tx: &mut Tx| {
+            with(s, |e| e.pick_slide(index, true));
+            keys::focus(false, tx);
+        })
+        .on_press_with(Mods::CMD, move |s: &mut AppState, tx: &mut Tx| {
+            with(s, |e| e.pick_slide(index, false));
             keys::focus(false, tx);
         })
         .on_secondary_press(move |s: &mut AppState, at, _| {
             with(s, |e| {
-                e.go_to(index);
+                let is_picked = e.id_at(index).is_some_and(|id| e.is_picked(&id));
+                if is_picked {
+                    e.selected.clear();
+                } else {
+                    e.choose_slide(index);
+                }
                 e.menu = Some(Menu::Slide(at.x, at.y));
             });
         })
@@ -732,7 +720,10 @@ pub(in super::super) fn render(
     };
     let place = match e.selected.as_slice() {
         [id] => e.shape(id).map(|s| s.name.clone()).unwrap_or_default(),
-        [] => String::new(),
+        [] => match e.chosen_slides().len() {
+            0 | 1 => String::new(),
+            many => format!("{many} slides selected"),
+        },
         many => format!("{} shapes", many.len()),
     };
     let place = if place.is_empty() {
@@ -821,10 +812,44 @@ fn swatches(e: &DeckEditor, menu: Menu, k: &Kit, t: &ThemeTokens) -> Vec<El> {
 }
 
 fn rows(e: &DeckEditor, menu: Menu, k: &Kit, t: &ThemeTokens) -> Vec<El> {
-    fn item(label: impl Into<String>, work: impl Fn(&mut DeckEditor) + 'static) -> MenuRow {
+    fn item<R>(label: impl Into<String>, work: impl Fn(&mut DeckEditor) -> R + 'static) -> MenuRow {
         MenuRow::new(label).on_click_tx(run(work))
     }
     let build = |row: MenuRow| row.build(k, t);
+    let keyed = |row: MenuRow, keys: &str| build(row.trailing(Trailing::Shortcut(keys.into())));
+    let clip = |cut: bool, label: &str| {
+        let work = use_clipboard(move |s, tx| clipboard::copy(s, cut, tx));
+        keyed(
+            MenuRow::new(label).on_click_tx(work),
+            if cut { "Cmd+X" } else { "Cmd+C" },
+        )
+    };
+    let paste = || {
+        let work = use_clipboard(|_, tx| clipboard::paste(tx));
+        keyed(MenuRow::new("Paste").on_click_tx(work), "Cmd+V")
+    };
+    let order = || {
+        let mut out: Vec<El> = [
+            ("Bring to front", "front", "Cmd+Shift+]"),
+            ("Bring forward", "forward", "Cmd+]"),
+            ("Send backward", "backward", "Cmd+["),
+            ("Send to back", "back", "Cmd+Shift+["),
+        ]
+        .into_iter()
+        .map(|(label, to, keys)| keyed(item(label, move |e| e.order(to)), keys))
+        .collect();
+        out.push(menu_separator(t));
+        out.push(keyed(
+            item("Group", DeckEditor::group).disabled(e.selected.len() < 2),
+            "Cmd+G",
+        ));
+        out.push(keyed(
+            item("Ungroup", DeckEditor::ungroup).disabled(!e.has_group()),
+            "Cmd+Shift+G",
+        ));
+        out.push(menu_separator(t));
+        out
+    };
     let look = e.look();
     match menu {
         Menu::TextColor | Menu::Fill | Menu::Line => swatches(e, menu, k, t),
@@ -962,32 +987,59 @@ fn rows(e: &DeckEditor, menu: Menu, k: &Kit, t: &ThemeTokens) -> Vec<El> {
             out
         }
         Menu::Arrange => {
-            let mut out = vec![
-                build(item("Bring to front", |e| e.order("front"))),
-                build(item("Bring forward", |e| e.order("forward"))),
-                build(item("Send backward", |e| e.order("backward"))),
-                build(item("Send to back", |e| e.order("back"))),
-                menu_separator(t),
-            ];
-            for (label, across, share) in [
-                ("Align left", true, 0.0),
-                ("Align center", true, 0.5),
-                ("Align right", true, 1.0),
-                ("Align top", false, 0.0),
-                ("Align middle", false, 0.5),
-                ("Align bottom", false, 1.0),
+            let mut out = order();
+            for (label, to) in [
+                ("Align left", "left"),
+                ("Align center", "center"),
+                ("Align right", "right"),
+                ("Align top", "top"),
+                ("Align middle", "middle"),
+                ("Align bottom", "bottom"),
             ] {
-                out.push(build(item(label, move |e| e.line_up(across, share))));
+                out.push(build(item(label, move |e| {
+                    e.arrange(json!({ "op": "align_shapes", "to": to }));
+                })));
+            }
+            for (label, direction) in [
+                ("Distribute horizontally", "horizontal"),
+                ("Distribute vertically", "vertical"),
+            ] {
+                let work = move |e: &mut DeckEditor| {
+                    e.arrange(json!({ "op": "distribute_shapes", "direction": direction }));
+                };
+                // Between two shapes there is nothing to share out.
+                out.push(build(item(label, work).disabled(e.selected.len() < 3)));
             }
             out.push(menu_separator(t));
             out.push(build(item("Turn right", DeckEditor::turn_right)));
-            out.push(build(item("Duplicate", DeckEditor::duplicate_selected)));
+            out.push(keyed(
+                item("Duplicate", DeckEditor::duplicate_selected),
+                "Cmd+D",
+            ));
+            out.push(build(
+                item("Delete", DeckEditor::delete_selected).danger(true),
+            ));
+            out
+        }
+        Menu::Shape(..) if e.selected.is_empty() => vec![paste()],
+        Menu::Shape(..) => {
+            let mut out = vec![
+                clip(true, "Cut"),
+                clip(false, "Copy"),
+                paste(),
+                keyed(item("Duplicate", DeckEditor::duplicate_selected), "Cmd+D"),
+                menu_separator(t),
+            ];
+            out.extend(order());
             out.push(build(
                 item("Delete", DeckEditor::delete_selected).danger(true),
             ));
             out
         }
         Menu::Slide(..) => {
+            let chosen = e.chosen_slides().len();
+            let is_all = chosen >= e.count();
+            let named = |one: &str, many: &str| if chosen > 1 { many } else { one }.to_owned();
             let index = e.index();
             let is_hidden = e.is_hidden(index);
             let hide = if is_hidden {
@@ -996,19 +1048,35 @@ fn rows(e: &DeckEditor, menu: Menu, k: &Kit, t: &ThemeTokens) -> Vec<El> {
                 "Hide in slide show"
             };
             vec![
-                build(item("Duplicate slide", DeckEditor::duplicate_slide)),
-                build(item(hide, move |e| {
-                    let op = json!({
-                        "op": "hide_slide", "slide": e.slide, "hidden": !is_hidden
-                    });
-                    e.edit(Reach::Slide, vec![op]);
-                })),
-                build(item("Move up", |e| e.move_slide(-1)).disabled(index == 0)),
-                build(item("Move down", |e| e.move_slide(1)).disabled(index + 1 >= e.count())),
+                if is_all {
+                    build(MenuRow::new("Cut").disabled(true))
+                } else {
+                    clip(true, "Cut")
+                },
+                clip(false, "Copy"),
+                paste(),
+                keyed(
+                    item(
+                        named("Duplicate slide", "Duplicate slides"),
+                        DeckEditor::duplicate_slide,
+                    ),
+                    "Cmd+D",
+                ),
+                menu_separator(t),
+                build(item(hide, move |e| e.hide_slide(!is_hidden))),
+                build(item("Move up", |e| e.move_slide(-1)).disabled(index == 0 || chosen > 1)),
                 build(
-                    item("Delete slide", DeckEditor::delete_slide)
-                        .danger(true)
-                        .disabled(e.count() < 2),
+                    item("Move down", |e| e.move_slide(1))
+                        .disabled(index + 1 >= e.count() || chosen > 1),
+                ),
+                menu_separator(t),
+                build(
+                    item(
+                        named("Delete slide", "Delete slides"),
+                        DeckEditor::delete_slide,
+                    )
+                    .danger(true)
+                    .disabled(is_all),
                 ),
             ]
         }
@@ -1029,8 +1097,13 @@ pub(in super::super) fn menus(
     };
     let rows = rows(e, menu, k, t);
     let motion = s.motion_tokens();
-    if let Menu::Slide(x, y) = menu {
-        push_context_menu_at("slides-slide-menu", x, y, rows, close, motion, k, t, layer);
+    if let Menu::Slide(x, y) | Menu::Shape(x, y) = menu {
+        let key = if matches!(menu, Menu::Slide(..)) {
+            "slides-slide-menu"
+        } else {
+            "slides-shape-menu"
+        };
+        push_context_menu_at(key, x, y, rows, close, motion, k, t, layer);
         return;
     }
     let before = layer.len();

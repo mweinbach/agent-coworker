@@ -27,7 +27,7 @@ pub use check::Issue;
 pub use create::{THEMES, create};
 pub use deck::{Deck, SlideRef};
 pub use draw::{DrawOptions, DrawnSlide, ShapeBox, TextFit};
-pub use edit::{Files, OPERATIONS, Source, picture_paths};
+pub use edit::{Clip, Files, OPERATIONS, Source, file_paths};
 pub use read::ReadOptions;
 pub use text::Anchor;
 pub use words::{Look, ParagraphLook, Words, WordsOf};

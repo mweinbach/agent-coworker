@@ -4,7 +4,9 @@
 //! stays in the file. All lengths are in points.
 
 mod args;
+mod arrange;
 mod charts;
+mod clip;
 mod inherit;
 mod lines;
 mod look;
@@ -19,6 +21,7 @@ use std::collections::{BTreeSet, HashMap};
 use serde_json::{Map, Value, json};
 
 pub(super) use self::args::{Args, color_element};
+pub use self::clip::Clip;
 pub(super) use self::pages::{THEME_TYPE, TREE_HEAD, XMLNS, part_with};
 pub(super) use self::shapes::to_emu;
 pub use self::typing::Source;
@@ -36,6 +39,7 @@ const MAX_OPERATIONS: usize = 1_000;
 pub const OPERATIONS: &[&str] = &[
     "add_slide",
     "duplicate_slide",
+    "copy_slides",
     "delete_slide",
     "move_slide",
     "set_layout",
@@ -65,7 +69,12 @@ pub const OPERATIONS: &[&str] = &[
     "format_shape",
     "order_shape",
     "duplicate_shape",
+    "copy_shapes",
     "delete_shape",
+    "align_shapes",
+    "distribute_shapes",
+    "group_shapes",
+    "ungroup_shapes",
     "set_alt_text",
     "set_slide_size",
     "set_theme_colors",
@@ -78,12 +87,14 @@ enum Named {
     Shape(String, String),
 }
 
-/// Pictures an operation may use, by the path the operation names.
+/// Pictures and decks an operation may use, by the path the operation names.
 pub type Files = HashMap<String, Vec<u8>>;
 
 pub(super) struct Editor<'a> {
     pub deck: Deck,
     files: &'a Files,
+    /// Decks from `files` that operations copied from.
+    sources: HashMap<String, Deck>,
     names: HashMap<String, Named>,
     /// Shapes whose text or size changed, by slide part and shape id.
     refit: BTreeSet<(String, String)>,
@@ -95,15 +106,15 @@ pub(super) struct Editor<'a> {
     before: HashMap<String, Vec<ShapeBox>>,
 }
 
-/// The picture files that operations, or the outline of a new deck, name.
-pub fn picture_paths(value: &Value) -> Vec<String> {
+/// The pictures and decks that operations, or the outline of a new deck, name.
+pub fn file_paths(value: &Value) -> Vec<String> {
     fn collect(value: &Value, out: &mut Vec<String>) {
         match value {
             Value::Array(list) => list.iter().for_each(|v| collect(v, out)),
             Value::Object(map) => {
                 for (key, value) in map {
                     match value.as_str() {
-                        Some(path) if matches!(key.as_str(), "path" | "picture") => {
+                        Some(path) if matches!(key.as_str(), "path" | "picture" | "from_file") => {
                             if !out.iter().any(|p| p == path) {
                                 out.push(path.to_owned());
                             }
@@ -294,6 +305,7 @@ impl<'a> Editor<'a> {
         Self {
             deck,
             files,
+            sources: HashMap::new(),
             names: HashMap::new(),
             refit: BTreeSet::new(),
             renamed: HashMap::new(),
@@ -312,6 +324,7 @@ impl<'a> Editor<'a> {
         let mut done = match name {
             "add_slide" => self.add_slide(&args),
             "duplicate_slide" => self.duplicate_slide(&args),
+            "copy_slides" => self.copy_slides(&args),
             "delete_slide" => self.delete_slide(&args),
             "move_slide" => self.move_slide(&args),
             "set_layout" => self.set_layout(&args),
@@ -341,7 +354,12 @@ impl<'a> Editor<'a> {
             "format_shape" => self.format_shape(&args),
             "order_shape" => self.order_shape(&args),
             "duplicate_shape" => self.duplicate_shape(&args),
+            "copy_shapes" => self.copy_shapes(&args),
             "delete_shape" => self.delete_shape(&args),
+            "align_shapes" => self.align_shapes(&args),
+            "distribute_shapes" => self.distribute_shapes(&args),
+            "group_shapes" => self.group_shapes(&args),
+            "ungroup_shapes" => self.ungroup_shapes(&args),
             "set_alt_text" => self.set_alt_text(&args),
             "set_slide_size" => self.set_slide_size(&args),
             "set_theme_colors" => self.set_theme_colors(&args),

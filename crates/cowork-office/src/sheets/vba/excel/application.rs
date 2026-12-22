@@ -164,7 +164,7 @@ fn international(index: i32) -> Res {
         // The order of a date: month, day, year.
         32 => Value::Long(0),
         33 | 35 => Value::Bool(false),
-        37 | 38 | 39 | 40 | 41 | 42 | 43 => Value::Bool(true),
+        37..=43 => Value::Bool(true),
         _ => return Err(Fault::new(1004)),
     })
 }

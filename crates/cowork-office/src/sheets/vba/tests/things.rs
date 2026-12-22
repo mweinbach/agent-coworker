@@ -660,14 +660,14 @@ fn sheets_are_copied_hidden_and_filled() {
         Debug.Print ActiveSheet.Name, ActiveWindow.SelectedSheets.Count
         Sheets(Array("Data", "Other", "Last")).FillAcrossSheets Sheets("Data").Range("A1:B2"), xlFillWithContents
         Sheets("Other").Visible = xlVeryHidden
-        Debug.Print Sheets("Other").Visible, ActiveSheet.Name
+        Debug.Print Sheets("Other").Visible, ActiveSheet.Name, ActiveSheet.CodeName
     "#);
     assert_eq!(
         ran.lines,
         [
             "Data (2)       1             1 ",
             "Other          2 ",
-            " 2            Data"
+            " 2            Data          Sheet1"
         ]
     );
     let names: Vec<&str> = ran.book.sheets.iter().map(|s| &*s.name).collect();
@@ -885,4 +885,27 @@ fn clearing_cells_takes_their_notes_and_styles() {
     );
     let accent = crate::sheets::styles::tint(ran.book.theme.colors[4], 0.6);
     assert_eq!(first_style(&ran, "B2").fill, Some(CellFill::Solid(accent)));
+}
+
+#[test]
+fn rules_for_dates_and_cells_are_read_as_they_were_written() {
+    let ran = run(r#"
+        Range("B2").Validation.Add Type:=xlValidateDate, Operator:=xlBetween, Formula1:="1/2/2024", Formula2:=DateSerial(2024, 12, 31)
+        Range("B3").Validation.Add Type:=xlValidateList, Formula1:="=$A$2:$A$5"
+        Debug.Print Range("B2").Validation.Formula1, Range("B2").Validation.Formula2, Range("B3").Validation.Formula1
+        Sheets(Array("Data", "Other")).Select
+        Sheets("Other").Activate
+        Debug.Print ActiveWindow.SelectedSheets.Count, ActiveSheet.Name
+    "#);
+    assert_eq!(
+        ran.lines,
+        [
+            "1/2/2024      12/31/2024    =$A$2:$A$5",
+            " 2            Other"
+        ]
+    );
+    let rule = &sheet(&ran, "Data").validations;
+    let days = rule.iter().find(|v| v.kind == "date").unwrap();
+    assert_eq!(days.formula1.as_deref(), Some("45293"));
+    assert_eq!(days.formula2.as_deref(), Some("45657"));
 }

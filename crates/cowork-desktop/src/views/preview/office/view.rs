@@ -2,7 +2,7 @@
 use rune::{El, Icon, Tx, col, row, text};
 use rune_kit::{ControlSize, Kit, Spinner};
 
-use super::{Leave, OfficeEditor, finish, older, request_leave, save, save_as, slides, word};
+use super::{Leave, OfficeEditor, finish, request_leave, save, save_as, slides, word};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::base::{danger_button, ghost_button, primary_button, secondary_button};
@@ -131,15 +131,13 @@ pub(super) fn save_buttons(e: &OfficeEditor, k: &Kit) -> El {
                 .key("office-save-as"),
         )
         .child(
-            primary_button(if e.busy() {
-                "Saving…"
-            } else if older::is_older(&e.path) {
-                "Save as .docx"
-            } else {
-                "Save"
+            primary_button(match e.old {
+                _ if e.busy() => "Saving…",
+                Some(_) => "Save as new file",
+                None => "Save",
             })
             .control_size(ControlSize::Small)
-            .disabled(!e.dirty() || e.busy())
+            .disabled((!e.dirty() && e.old.is_none()) || e.busy())
             .on_press(|s: &mut AppState| save(s, None))
             .build(k)
             .key("office-save"),

@@ -16,8 +16,8 @@ use crate::pptx::MAX_PPTX_SLIDES;
 use crate::render::Rect;
 use crate::slides::deck::{Deck, Placeholder, SlideRef, shape_tree, tree_text};
 use crate::slides::draw::ShapeBox;
+use crate::slides::open_any;
 use crate::slides::package::{Package, Rel};
-use crate::slides::ppt::is_compound_file;
 use crate::slides::xml::{Element, Node, XmlDoc};
 
 /// How far a copy moves away from a shape it would cover, in points.
@@ -442,12 +442,7 @@ impl Editor<'_> {
             .files
             .get(path)
             .ok_or_else(|| format!("The file '{path}' was not found."))?;
-        if is_compound_file(bytes) {
-            return Err(format!(
-                "'{path}' has the old .ppt format. Save it as .pptx first."
-            ));
-        }
-        let deck = Deck::open(bytes).map_err(|e| format!("Cannot copy from '{path}': {e}"))?;
+        let (deck, _) = open_any(bytes).map_err(|e| format!("Cannot copy from '{path}': {e}"))?;
         self.sources.insert(path.to_owned(), deck.clone());
         Ok(Some(deck))
     }

@@ -1182,6 +1182,7 @@ fn apply_store_event_tracked_impl(app_state: &mut AppState, event: StoreEvent) -
                 }
             }
             app_state.sync_preview_ui();
+            app_state.request_missing_slides();
         }
         StoreEvent::PdfPreviewSaved {
             request_id,

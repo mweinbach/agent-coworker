@@ -893,7 +893,7 @@ fn header_length(data: Bytes<'_>) -> Option<usize> {
     size.checked_add(masks + colors * 4)
 }
 
-fn packed_bitmap(data: &[u8]) -> Option<ImageData> {
+pub(super) fn packed_bitmap(data: &[u8]) -> Option<ImageData> {
     let (header, pixels) = data.split_at_checked(header_length(Bytes(data))?)?;
     bitmap(header, pixels)
 }

@@ -50,9 +50,8 @@ const MAX_FILE_BYTES: usize = 28 * 1024 * 1024;
 
 /// A file that was opened in the background.
 enum Opened {
-    /// With what was left out of a file of an older format.
-    Word(Box<Session>, Vec<String>),
-    Slides(Deck, Vec<SlideRef>),
+    Word(Box<Session>, Option<older::Old>),
+    Slides(Box<Deck>, Vec<SlideRef>, Option<older::Old>),
 }
 
 /// An edited file being packed for saving.
@@ -67,6 +66,8 @@ pub(crate) struct OfficeEditor {
     path: String,
     slides: bool,
     deck: Option<Box<slides::DeckEditor>>,
+    /// Set while the open file has an old format, so that saving makes a new one.
+    old: Option<older::Old>,
     version: Option<FileChangeVersion>,
     word: Option<Box<word::Word>>,
     opening: Option<Receiver<Result<Opened, String>>>,
@@ -88,8 +89,6 @@ pub(crate) struct OfficeEditor {
     looking: Option<u64>,
     /// The newer version of the file, while it is being opened.
     newer: Option<(FileChangeVersion, Receiver<Result<Opened, String>>)>,
-    /// What the .docx made from an older format leaves out.
-    left_out: Vec<String>,
     /// Which name next to an older file is being saved to, or 0 for a name someone chose.
     beside: u32,
     /// What happened last, such as "Saved", until the next edit.
@@ -168,17 +167,18 @@ fn is_word(path: &str) -> bool {
     lower.ends_with(".docx") || lower.ends_with(".docm")
 }
 
-/// Whether the slide editor can open the file. The old .ppt format can only be read.
-fn is_deck(path: &str) -> bool {
-    is_presentation_preview_path(path) && !path.to_ascii_lowercase().ends_with(".ppt")
+/// Whether the slide editor can open the file. Some names are only known to be a presentation's
+/// once the file was looked at.
+fn is_deck(p: &FilePreviewState) -> bool {
+    is_presentation_preview_path(&p.path) || p.presentation.is_some()
 }
 
 pub(crate) fn editable(p: &FilePreviewState) -> bool {
     // One that only shows as text, or not at all, can't be edited.
     let has_pages = matches!(p.image, Some(PreviewImage::Word(_)));
     is_word(&p.path)
-        || (older::is_older(&p.path) && (has_pages || p.truncated))
-        || is_deck(&p.path)
+        || (older::is_word(&p.path) && (has_pages || p.truncated))
+        || is_deck(p)
         || (!p.is_binary
             && p.content.is_some()
             && !p.truncated
@@ -191,8 +191,8 @@ pub(crate) fn start(s: &mut AppState) {
     };
     let workspace_id = p.workspace_id.clone();
     let path = p.path.clone();
-    let slides = is_deck(&path);
-    if !is_word(&path) && !older::is_older(&path) && !slides {
+    let slides = is_deck(p);
+    if !is_word(&path) && !older::is_word(&path) && !slides {
         s.dispatch(Action::Chat(ChatAction::OpenCanvasDocument {
             workspace_id,
             path,
@@ -237,11 +237,12 @@ fn save(s: &mut AppState, save_as: Option<String>) {
     let Some(e) = s.preview_ui.office.as_deref_mut() else {
         return;
     };
-    if e.busy() || e.version.is_none() || (save_as.is_none() && !e.dirty()) {
+    let is_old = e.old.is_some();
+    if e.busy() || e.version.is_none() || (save_as.is_none() && !is_old && !e.dirty()) {
         return;
     }
-    e.beside = u32::from(save_as.is_none() && older::is_older(&e.path));
-    let save_as = save_as.or_else(|| (e.beside > 0).then(|| older::beside(&e.path, e.beside)));
+    e.beside = u32::from(save_as.is_none() && is_old);
+    let save_as = save_as.or_else(|| is_old.then(|| older::new_path(&e.path, e.beside)));
     pack(s, save_as);
 }
 
@@ -346,12 +347,13 @@ fn renew(s: &mut AppState, tx: &mut Tx) -> bool {
     };
     let opened = opened.unwrap_or_else(|()| Err("Could not open this document.".into()));
     let shown = match (opened, e.word.as_deref_mut(), e.deck.as_deref_mut()) {
-        (Ok(Opened::Word(session, left_out)), Some(word), _) => {
-            e.left_out = left_out;
+        (Ok(Opened::Word(session, old)), Some(word), _) => {
+            e.old = old;
             word.renew(*session)
         }
-        (Ok(Opened::Slides(deck, slides)), _, Some(open)) => {
-            open.renew(deck, slides);
+        (Ok(Opened::Slides(deck, slides, old)), _, Some(open)) => {
+            open.renew(*deck, slides);
+            e.old = old;
             Ok(())
         }
         (Ok(_), ..) => return false,
@@ -373,14 +375,14 @@ fn renew(s: &mut AppState, tx: &mut Tx) -> bool {
 }
 
 /// Opens an Office file. Slow for a long one.
-fn open_file(file: &str, is_deck: bool) -> Result<Opened, String> {
+fn open_file(file: &str, path: &str, is_deck: bool) -> Result<Opened, String> {
     let bytes = BASE64
         .decode(file.as_bytes())
         .map_err(|_| "Could not read this document from the workspace.")?;
     if is_deck {
-        let deck = Deck::open(&bytes)?;
+        let (deck, old) = older::open_slides(&bytes, path)?;
         let slides = deck.slides()?;
-        return Ok(Opened::Slides(deck, slides));
+        return Ok(Opened::Slides(Box::new(deck), slides, old));
     }
     // Comments and changes carry the name of whoever is signed in to this computer.
     let author = ["USER", "USERNAME"]
@@ -388,9 +390,11 @@ fn open_file(file: &str, is_deck: bool) -> Result<Opened, String> {
         .find_map(|name| std::env::var(name).ok())
         .unwrap_or_else(|| "Cowork".into());
     let converted = to_docx(&bytes).transpose()?;
+    let is_old = converted.is_some() || older::is_word(path);
     let (bytes, left_out) = converted.map_or((bytes, Vec::new()), |c| (c.bytes, c.notes));
     let session = Session::open(&bytes, &author)?;
-    Ok(Opened::Word(Box::new(session), left_out))
+    let old = is_old.then(|| older::Old::new(left_out));
+    Ok(Opened::Word(Box::new(session), old))
 }
 
 /// Shows a file that was opened in the background. Returns whether one was ready.
@@ -402,12 +406,13 @@ fn finish_opening(s: &mut AppState) -> bool {
         return false;
     };
     match opened.unwrap_or_else(|()| Err("Could not open this document.".into())) {
-        Ok(Opened::Word(session, left_out)) => {
-            e.left_out = left_out;
+        Ok(Opened::Word(session, old)) => {
+            e.old = old;
             e.word = Some(word::Word::editor(*session));
         }
-        Ok(Opened::Slides(deck, slides)) => {
-            e.deck = Some(Box::new(slides::DeckEditor::new(deck, slides, e.page)));
+        Ok(Opened::Slides(deck, slides, old)) => {
+            e.old = old;
+            e.deck = Some(Box::new(slides::DeckEditor::new(*deck, slides, e.page)));
             let play = e.play.take();
             locate(s);
             slides::start(s);
@@ -460,14 +465,12 @@ fn save_as(s: &mut AppState, tx: &mut Tx) {
     }
     let source = e.path.clone();
     let workspace = e.workspace.clone();
-    let mut opts = build_save_canvas_dialog(Path::new(&source));
+    let suggested = match e.old {
+        Some(_) => older::new_path(&source, 1),
+        None => source.clone(),
+    };
+    let mut opts = build_save_canvas_dialog(Path::new(&suggested));
     opts.title = "Save a copy in this workspace".into();
-    if older::is_older(&source) {
-        let name = older::beside(&source, 1);
-        opts.file_name = Path::new(&name)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned());
-    }
     tx.save_file(opts, move |s: &mut AppState, result, _| {
         let Some(e) = s
             .preview_ui
@@ -627,14 +630,16 @@ impl AppState {
             && result.is_ok_and(|v| v["ok"] == false && v["error"]["kind"] == "conflict");
         if taken && let Some(number) = older::next_name(e) {
             e.beside = number;
-            let name = older::beside(&e.path, number);
+            let name = older::new_path(&e.path, number);
             pack(self, Some(name));
             return true;
         }
         let parsed = result.and_then(|v| {
             if v["ok"] != true {
                 if let Some(kind) = v["error"]["kind"].as_str() {
-                    e.stale |= matches!(kind, "conflict" | "file_changed" | "version_conflict");
+                    // A new file for an old one only conflicts with the name it wants.
+                    e.stale |= e.old.is_none()
+                        && matches!(kind, "conflict" | "file_changed" | "version_conflict");
                 }
                 return Err(v["error"]["message"]
                     .as_str()
@@ -656,9 +661,10 @@ impl AppState {
         };
         let saved = method == SAVE;
         let path = snapshot.path.clone();
-        let was_older = older::is_older(&e.path);
+        let mut replaced = None;
         if saved && path != e.path {
-            e.path = path.clone();
+            let before = std::mem::replace(&mut e.path, path.clone());
+            replaced = e.old.take().map(|_| before);
             if let Some(p) = self.active_file_preview.as_mut() {
                 p.path = path.clone();
                 p.title = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
@@ -674,14 +680,12 @@ impl AppState {
         if !saved {
             let file = snapshot.file.unwrap_or_default();
             let is_deck = e.slides;
-            e.opening = Some(background(now, waker, move || open_file(&file, is_deck)));
+            e.opening = Some(background(now, waker, move || {
+                open_file(&file, &path, is_deck)
+            }));
             return true;
         }
-        e.outcome = if was_older {
-            "Saved as a new Word file"
-        } else {
-            "Saved"
-        };
+        e.outcome = "Saved";
         if let Some(word) = e.word.as_deref_mut() {
             word.session_mut().mark_saved(e.sent);
         }
@@ -703,6 +707,9 @@ impl AppState {
         }
         if let Some(exit) = next {
             finish(self, exit);
+        }
+        if let Some(before) = replaced {
+            older::tell_saved(self, &before, &path);
         }
         look(self);
         true
@@ -742,7 +749,8 @@ impl AppState {
             } else {
                 let file = new.file.unwrap_or_default();
                 let is_deck = e.slides;
-                let work = move || open_file(&file, is_deck);
+                let path = e.path.clone();
+                let work = move || open_file(&file, &path, is_deck);
                 e.newer = Some((new.version, background(now, waker, work)));
             }
         }

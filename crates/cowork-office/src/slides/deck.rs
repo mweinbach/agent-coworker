@@ -86,6 +86,11 @@ impl Deck {
     /// Marks the deck as the kind of file that `name` ends with, such as a template or a show.
     pub fn set_file_kind(&mut self, name: &str) -> Result<(), String> {
         let extension = name.rsplit('.').next().unwrap_or_default().to_lowercase();
+        if let Some(new) = super::new_extension(&extension) {
+            return Err(format!(
+                "Presentations are not saved in the old .{extension} format. Use a name that ends in .{new}."
+            ));
+        }
         let kind = FILE_KINDS
             .iter()
             .find(|(own, _)| *own == extension)

@@ -40,8 +40,8 @@ pub(in crate::views::preview::office) fn editor(
         .child(hairline(t));
     if e.leave.is_some() || e.error.is_some() {
         pane = pane.child(notice(e, k, t));
-    } else if older::is_older(&e.path) {
-        pane = pane.child(older::banner(e, t));
+    } else if let Some(old) = &e.old {
+        pane = pane.children(older::banner(old, &e.path, k, t));
     }
     if let Some(problem) = &word.problem {
         pane = pane.child(problem_row(problem, Slot::Editor, k, t));

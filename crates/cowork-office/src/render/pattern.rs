@@ -35,6 +35,87 @@ pub fn fill(name: &str, foreground: Color, background: Color) -> Option<Fill> {
     })
 }
 
+/// The pattern that looks most like an 8 by 8 bitmap, row by row with the foreground as true.
+/// `None` when no pattern comes close.
+pub fn closest(bits: &[bool; 64]) -> Option<&'static str> {
+    let differences = |name: &str| {
+        // The same pattern may start at another corner.
+        (0..SIDE * SIDE)
+            .map(|shift| {
+                let (dx, dy) = (shift % SIDE, shift / SIDE);
+                (0..SIDE * SIDE)
+                    .filter(|i| {
+                        let (x, y) = ((i % SIDE + dx) % SIDE, (i / SIDE + dy) % SIDE);
+                        is_foreground(name, x, y) != Some(bits[*i as usize])
+                    })
+                    .count()
+            })
+            .min()
+            .unwrap_or(usize::MAX)
+    };
+    PRESETS
+        .iter()
+        .map(|name| (differences(name), *name))
+        .min_by_key(|(count, _)| *count)
+        .filter(|(count, _)| *count <= CLOSE)
+        .map(|(_, name)| name)
+}
+
+/// Pixels that may differ between a bitmap and the pattern it is taken for.
+const CLOSE: usize = 6;
+
+/// The names of DrawingML patterns.
+const PRESETS: [&str; 48] = [
+    "pct5",
+    "pct10",
+    "pct20",
+    "pct25",
+    "pct30",
+    "pct40",
+    "pct50",
+    "pct60",
+    "pct70",
+    "pct75",
+    "pct80",
+    "pct90",
+    "ltHorz",
+    "ltVert",
+    "ltDnDiag",
+    "ltUpDiag",
+    "dkHorz",
+    "dkVert",
+    "dkDnDiag",
+    "dkUpDiag",
+    "narHorz",
+    "narVert",
+    "wdDnDiag",
+    "wdUpDiag",
+    "dashHorz",
+    "dashVert",
+    "dashDnDiag",
+    "dashUpDiag",
+    "smGrid",
+    "lgGrid",
+    "dotGrid",
+    "smCheck",
+    "lgCheck",
+    "openDmnd",
+    "dotDmnd",
+    "solidDmnd",
+    "smConfetti",
+    "lgConfetti",
+    "horzBrick",
+    "diagBrick",
+    "plaid",
+    "sphere",
+    "weave",
+    "divot",
+    "shingle",
+    "wave",
+    "trellis",
+    "zigZag",
+];
+
 /// Spreads `percent` of the pixels evenly.
 fn dither(percent: u32, x: u32, y: u32) -> bool {
     // The rank of each pixel in an 8x8 ordered dither.
@@ -119,6 +200,18 @@ mod tests {
         };
         let dark = image.rgba.as_chunks::<4>().0.iter().filter(|p| p[0] == 0);
         dark.count() as f32 / 64.0
+    }
+
+    #[test]
+    fn a_bitmap_finds_its_pattern_again() {
+        for name in ["dkUpDiag", "lgGrid", "smCheck", "pct25", "wdDnDiag"] {
+            let bits = std::array::from_fn(|i| {
+                is_foreground(name, (i as u32 + 3) % 8, i as u32 / 8).unwrap()
+            });
+            assert_eq!(closest(&bits), Some(name));
+        }
+        let letter = std::array::from_fn(|i| i % 8 < 5 && i / 8 < 5 && (i % 8 == 0 || i / 8 != 2));
+        assert_eq!(closest(&letter), None);
     }
 
     #[test]

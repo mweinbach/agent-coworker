@@ -815,7 +815,8 @@ fn preview_width(s: &AppState) -> f32 {
 }
 
 fn format_badge_for_path(path: &str) -> &'static str {
-    if path.to_ascii_lowercase().ends_with(".ppt") {
+    let extension = path.rsplit('.').next().unwrap_or_default();
+    if cowork_office::slides::new_extension(extension).is_some() {
         "PPT"
     } else {
         "PPTX"

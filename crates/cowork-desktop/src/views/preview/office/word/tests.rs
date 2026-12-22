@@ -408,15 +408,13 @@ fn an_older_file_is_edited_and_saved_as_a_docx_next_to_it() {
     let mut opened = reply("one", Some(source));
     opened["path"] = "/demo/Plan.rtf".into();
     answer(&mut rt, OPEN, &opened);
-    let banner = |rt: &Runtime<AppState>| {
-        let all = rt.elements().into_iter().filter_map(|e| e.text);
-        all.into_iter().find(|t| t.contains("stays as it is"))
+    let says = |rt: &Runtime<AppState>, words: &str| {
+        let mut all = rt.elements().into_iter().filter_map(|e| e.text);
+        all.any(|t| t.contains(words))
     };
-    let words = banner(&rt).expect("words about saving");
-    assert!(
-        words.contains("Plan.docx") && words.contains("1 picture is left out"),
-        "{words}"
-    );
+    for words in ["Plan.docx", "stays as it is", "1 picture is left out"] {
+        assert!(says(&rt, words), "{words}");
+    }
 
     write(&mut rt, "New ");
     command(&mut rt, 's');
@@ -430,7 +428,8 @@ fn an_older_file_is_edited_and_saved_as_a_docx_next_to_it() {
     saved["path"] = "/demo/Plan 2.docx".into();
     answer(&mut rt, SAVE, &saved);
     let e = editor(&rt);
-    assert!(!e.dirty() && e.path == "/demo/Plan 2.docx" && e.outcome == "Saved as a new Word file");
+    assert!(!e.dirty() && e.path == "/demo/Plan 2.docx" && e.old.is_none());
+    assert_eq!(e.outcome, "Saved");
     let open = rt.state.active_file_preview.as_ref().unwrap();
     assert_eq!(
         (open.path.as_str(), open.title.as_str()),
@@ -439,7 +438,7 @@ fn an_older_file_is_edited_and_saved_as_a_docx_next_to_it() {
     // The words fade away.
     rt.frame(1.);
     rt.frame(1.);
-    assert_eq!(banner(&rt), None);
+    assert!(!says(&rt, "stays as it is"));
 
     // From now on it is a file like any other.
     rt.state.services.emitted_ws_commands.clear();

@@ -10,13 +10,13 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use super::raster::straight_alpha;
-use super::{Color, RasterOptions, metafile, rasterize, svg};
+use super::{Color, Page, RasterOptions, metafile, pict, rasterize, svg};
 
 /// Pixels in one picture. A larger one is skipped rather than decoded.
 const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 
 const MAX_VECTOR_BYTES: u64 = 64 * 1024 * 1024;
-/// Longest side in pixels of a drawn SVG, EMF, or WMF.
+/// Longest side in pixels of a drawn SVG, EMF, WMF, or PICT.
 const MAX_VECTOR_SIDE: f32 = 2000.0;
 const MIN_VECTOR_SIDE: f32 = 512.0;
 
@@ -52,7 +52,7 @@ fn check(width: u32, height: u32) -> Result<(), String> {
 
 impl ImageData {
     /// Decodes a picture, chosen by content rather than file name: PNG, JPEG, GIF (first frame),
-    /// BMP, WebP, TIFF (first page), SVG, EMF, or WMF. The last three have no pixels of their own
+    /// BMP, WebP, TIFF (first page), SVG, EMF, WMF, or PICT. The last four have no size in pixels
     /// and are drawn large enough to look sharp on a page.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.starts_with(&[0x1f, 0x8b]) {
@@ -80,22 +80,33 @@ impl ImageData {
         } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
             Self::decode_other(bytes, ImageFormat::Tiff)
         } else if metafile::is_emf(bytes) || metafile::is_wmf(bytes) {
-            let page = metafile::to_page(bytes)?;
-            let options = RasterOptions {
-                scale: vector_scale(page.width, page.height),
-                max_side: MAX_VECTOR_SIDE as u32,
-            };
-            let drawn = rasterize(&page, options)?;
-            Ok(Self {
-                width: drawn.width,
-                height: drawn.height,
-                rgba: drawn.rgba,
-            })
+            Self::draw(&metafile::to_page(bytes)?)
         } else if svg::is_svg(bytes) {
             svg::decode(bytes)
+        } else if pict::is_pict(bytes) {
+            Self::draw(&pict::to_page(bytes)?)
         } else {
             Err("The picture format is not supported.".into())
         }
+    }
+
+    /// Draws a picture that is made of drawing steps.
+    fn draw(page: &Page) -> Result<Self, String> {
+        let options = RasterOptions {
+            scale: vector_scale(page.width, page.height),
+            max_side: MAX_VECTOR_SIDE as u32,
+        };
+        let drawn = rasterize(page, options)?;
+        Ok(Self {
+            width: drawn.width,
+            height: drawn.height,
+            rgba: drawn.rgba,
+        })
+    }
+
+    /// Decodes a Windows bitmap without its file header, as older Office files store them.
+    pub fn decode_bitmap(bytes: &[u8]) -> Option<Self> {
+        metafile::packed_bitmap(bytes)
     }
 
     /// Makes each square of `factor` by `factor` pixels into one.

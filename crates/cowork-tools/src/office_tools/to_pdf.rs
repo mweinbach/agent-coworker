@@ -68,13 +68,14 @@ impl BuiltinTool for OfficeToPdfTool {
             let layout = match DocumentKind::from_path(&source) {
                 _ if matches!(&*extension, "csv" | "tsv") => sheets::layout,
                 _ if extension == "rtf" => docs::layout,
+                _ if extension == "pot" => slides::layout,
                 Some(DocumentKind::Word) => docs::layout,
                 Some(DocumentKind::Excel) => sheets::layout,
                 Some(DocumentKind::PowerPoint) => slides::layout,
                 Some(DocumentKind::Pdf) => return Err("The file is already a PDF.".into()),
                 None => {
                     return Err(
-                        "office_to_pdf opens .docx, .doc, .rtf, .odt, .xlsx, .xls, .xlsb, .ods, .csv, .tsv, .pptx, and .ppt files."
+                        "office_to_pdf opens .docx, .doc, .rtf, .odt, .xlsx, .xls, .xlsb, .ods, .csv, .tsv, .pptx, .ppt, .pps, and .pot files."
                             .into(),
                     );
                 }

@@ -53,6 +53,21 @@ impl AppState {
         request_presentation_preview_impl(self, workspace_id, workspace_root, resolved_path)
     }
 
+    /// Asks for the slides of a presentation that only its contents gave away.
+    pub(super) fn request_missing_slides(&mut self) {
+        let Some(preview) = self.active_file_preview.as_ref() else {
+            return;
+        };
+        let is_waiting = preview.presentation.as_ref().is_some_and(|p| p.loading);
+        if !is_waiting || is_presentation_preview_path(&preview.path) {
+            return;
+        }
+        let (workspace_id, path) = (preview.workspace_id.clone(), preview.path.clone());
+        if let Some(root) = self.workspace_path(&workspace_id) {
+            self.request_presentation_preview(workspace_id, root, path);
+        }
+    }
+
     pub(super) fn apply_presentation_preview_response(&mut self, request_id: u64, payload: &Value) {
         apply_presentation_preview_response_impl(self, request_id, payload)
     }

@@ -30,12 +30,16 @@ fn root(s: &AppState, cx: &mut Cx<AppState>) -> El {
 }
 
 fn open_deck() -> Runtime<AppState> {
-    let mut s = state("Deck.pptx");
     let spec =
         json!({"slides": [{"layout": "title", "title": "Plan", "subtitle": "For the board"}]});
     let files = Default::default();
     let (deck, _) = cowork_office::slides::create(spec.as_object().unwrap(), &files).unwrap();
-    open_sample(&mut s, &deck.save().unwrap());
+    open_file_named("Deck.pptx", &deck.save().unwrap())
+}
+
+fn open_file_named(name: &str, bytes: &[u8]) -> Runtime<AppState> {
+    let mut s = state(name);
+    open_sample(&mut s, bytes);
     let mut rt = Runtime::new(s, root, (1100., 800.), Env::new(false, 1.));
     rt.frame(0.);
     rt.frame(0.016);
@@ -179,4 +183,99 @@ fn a_deck_changed_by_another_program_waits_for_the_text_box_being_edited() {
     let e = editor(&rt);
     assert!(!e.dirty() && e.newer.is_none() && e.outcome == "Updated from disk");
     assert_eq!(e.version.as_ref().unwrap().fingerprint, "two");
+}
+
+#[test]
+fn an_old_presentation_is_edited_and_saved_next_to_the_original() {
+    let old = include_bytes!("../../../../../cowork-office/tests/fixtures/deck.ppt");
+    let mut rt = open_file_named("Board.PPT", old);
+    assert!(rt.presented("office-old").is_some());
+    let label = rt.presented("office-save").expect("a save button");
+    assert!(label.0[2] > 0.);
+    // What it says is read once, and gives its room to the slide.
+    click(&mut rt, "office-old-close");
+    rt.frame(1.);
+    assert!(rt.presented("office-old").is_none());
+
+    click(&mut rt, "slides-notes");
+    key(&mut rt, Key::Text("Say hello.".into()), false);
+    assert!(editor(&rt).dirty());
+    key(&mut rt, Key::Command('s'), true);
+    rt.update(|s, tx| assert!(poll(s, tx)));
+    let sent = sent_save(&rt.state);
+    assert_eq!(sent["path"], "/demo/Board.PPT");
+    assert_eq!(sent["saveAs"], "/demo/Board.pptx");
+    let file = BASE64
+        .decode(sent["file"].as_str().unwrap().as_bytes())
+        .unwrap();
+    assert!(!cowork_office::slides::is_old(&file) && Deck::open(&file).is_ok());
+
+    // Another file has that name already. It stays, and nobody has to think of a name.
+    let id = editor(&rt).pending.unwrap();
+    let taken =
+        json!({"ok": false, "error": {"kind": "conflict", "message": "That file already exists."}});
+    rt.update(move |s, _| assert!(s.handle_office_response("ws", id, SAVE, Ok(&taken))));
+    rt.frame(0.016);
+    let e = editor(&rt);
+    assert!(e.dirty() && !e.stale && e.error.is_none() && e.old.is_some());
+    rt.update(|s, tx| assert!(poll(s, tx)));
+    assert_eq!(sent_save(&rt.state)["saveAs"], "/demo/Board 2.pptx");
+
+    // A name that someone chose is not changed for them.
+    let id = editor(&rt).pending.unwrap();
+    let failed = json!({"ok": false, "error": {"kind": "write_error", "message": "Full."}});
+    rt.update(move |s, _| assert!(s.handle_office_response("ws", id, SAVE, Ok(&failed))));
+    rt.update(|s, _| save(s, Some("/demo/Mine.pptx".into())));
+    let taken = json!({"ok": false, "error": {"kind": "conflict", "message": "It exists."}});
+    answer_save(&mut rt, taken);
+    let e = editor(&rt);
+    assert!(e.error.as_deref() == Some("It exists.") && !e.stale && e.dirty() && !e.busy());
+
+    key(&mut rt, Key::Command('s'), true);
+    let version = json!({"fingerprint": "two", "size": 9, "modifiedAtMs": 2, "changeTimeMs": 2});
+    answer_save(
+        &mut rt,
+        json!({"ok": true, "kind": "slides", "pageCount": 3, "path": "/demo/Board.pptx",
+            "blocks": [], "version": version}),
+    );
+    let e = editor(&rt);
+    assert!(!e.dirty() && e.old.is_none() && e.path == "/demo/Board.pptx");
+    assert_eq!(
+        rt.state.active_file_preview.as_ref().unwrap().title,
+        "Board.pptx"
+    );
+    // From now on it is saved like any other.
+    key(&mut rt, Key::Text(" Bye.".into()), false);
+    key(&mut rt, Key::Command('s'), true);
+    rt.update(|s, tx| assert!(poll(s, tx)));
+    assert!(
+        sent_save(&rt.state)
+            .get("saveAs")
+            .is_none_or(Value::is_null)
+    );
+}
+
+/// The last request to save a file.
+fn sent_save(s: &AppState) -> Value {
+    let last = s.services.emitted_ws_commands.last();
+    match last {
+        Some(crate::ws::WsCommand::SendRequest { method, params, .. }) if method == SAVE => {
+            params.clone()
+        }
+        other => panic!("expected a request to save, got {other:?}"),
+    }
+}
+
+#[test]
+fn new_files_for_old_ones_never_get_the_old_name() {
+    for (path, number, new) in [
+        ("/a/Show.pps", 1, "/a/Show.ppsx"),
+        ("C:\\a.b\\Plan.POT", 1, "C:\\a.b\\Plan.potx"),
+        ("/a.b/Plan", 1, "/a.b/Plan converted.pptx"),
+        ("/a/Plan.pptx", 2, "/a/Plan converted 2.pptx"),
+        ("/a/Plan.DOC", 1, "/a/Plan.docx"),
+        ("/a/v1.2.odt", 3, "/a/v1.2 3.docx"),
+    ] {
+        assert_eq!(older::new_path(path, number), new);
+    }
 }

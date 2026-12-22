@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use cowork_config::{ConfigError, with_file_lock_sync};
 use cowork_office::docs::is_convertible;
-use cowork_office::slides::Deck;
+use cowork_office::slides::{self, Deck};
 use cowork_protocol::office::{OfficeContent, OfficeSaveParams, OfficeSnapshot};
 use data_encoding::BASE64;
 use serde::Serialize;
@@ -77,10 +77,10 @@ fn extension(path: &Path) -> String {
 fn document_kind(path: &Path) -> Result<&'static str, OfficeError> {
     match extension(path).as_str() {
         "docx" | "docm" => Ok("word"),
-        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => Ok("slides"),
+        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" | "ppt" | "pps" | "pot" => Ok("slides"),
         _ => Err(OfficeError::new(
             "unsupported_format",
-            "Choose a .docx or .pptx file.",
+            "Choose a .docx, .pptx, or .ppt file.",
         )),
     }
 }
@@ -138,12 +138,33 @@ fn decode(bytes: &[u8], kind: &str) -> Result<OfficeContent, OfficeError> {
     Ok(content)
 }
 
+/// The file as the editors change it. An old presentation is converted to the type that `target`
+/// names, if any.
+fn editable(bytes: Vec<u8>, kind: &str, target: Option<&Path>) -> Result<Vec<u8>, OfficeError> {
+    if kind != "slides" || !slides::is_old(&bytes) {
+        return Ok(bytes);
+    }
+    slides::open_any(&bytes)
+        .and_then(|(mut deck, _)| {
+            if let Some(target) = target {
+                deck.set_file_kind(&target.to_string_lossy())?;
+            }
+            deck.save()
+        })
+        .map_err(|m| OfficeError::new("parse_error", m))
+}
+
+/// Whether the result of an edit needs a new file, because its format is not that of the old one.
+fn needs_new_file(bytes: &[u8], path: &Path) -> bool {
+    slides::is_old(bytes) || slides::new_extension(&extension(path)).is_some()
+}
+
 /// Opens the file to check it, and describes it for an editor that holds the whole file. A file
 /// that could not be saved after an edit is refused here, before anyone works on it. An older
 /// Word format is made into a .docx by the editor, which also tells people what is left out.
 fn whole_file(bytes: &[u8], kind: &str) -> Result<OfficeContent, OfficeError> {
     let page_count = if kind == "slides" {
-        Deck::open(bytes).and_then(|deck| {
+        slides::open_any(bytes).and_then(|(deck, _)| {
             deck.check_unsigned()?;
             Ok(deck.slides()?.len())
         })
@@ -170,6 +191,12 @@ fn received_file(
     let bytes = BASE64
         .decode(file.as_bytes())
         .map_err(|_| OfficeError::new("parse_error", "The edited file did not arrive whole."))?;
+    if slides::is_old(&bytes) {
+        return Err(OfficeError::new(
+            "unsupported_format",
+            "Presentations are not saved in the old .ppt format. Send a .pptx file.",
+        ));
+    }
     let content = whole_file(&bytes, kind)?;
     if kind != "slides" {
         return Ok((bytes, content));
@@ -215,7 +242,7 @@ pub fn open(
         };
         (content, Some(BASE64.encode(&bytes)))
     } else {
-        (decode(&bytes, kind)?, None)
+        (decode(&editable(bytes, kind, None)?, kind)?, None)
     };
     Ok(OfficeSnapshot {
         ok: true,
@@ -226,7 +253,8 @@ pub fn open(
     })
 }
 
-/// Where a copy goes. It keeps the type of the original, and never replaces a file.
+/// Where a copy goes. It keeps the type of the original, except for an old presentation, and never
+/// replaces a file.
 fn copy_destination(
     cwd: &Path,
     target: &str,
@@ -244,12 +272,21 @@ fn copy_destination(
         ));
     }
     let kind = document_kind(source)?;
-    let same = if is_whole && kind == "slides" {
+    let (old, new) = (extension(source), extension(&path));
+    let fits = if is_whole && kind == "slides" {
         document_kind(&path)? == kind
+    } else if let Some(modern) = slides::new_extension(&old) {
+        if new != modern {
+            return Err(OfficeError::new(
+                "unsupported_format",
+                format!("Save changes to a .{old} file as a new file that ends in .{modern}."),
+            ));
+        }
+        true
     } else {
-        extension(&path) == extension(source)
+        new == old
     };
-    if !same {
+    if !fits {
         return Err(OfficeError::new(
             "unsupported_format",
             "Keep the original file extension when saving a copy.",
@@ -321,10 +358,18 @@ pub fn save(
             if base.fingerprint != req.expected_file_version.fingerprint {
                 return Err(CanvasOpError::Conflict.into());
             }
+            if req.save_as.is_none() && !unchanged && needs_new_file(&original, &source) {
+                return Err(OfficeError::new(
+                    "unsupported_format",
+                    "This file has an old PowerPoint format and is not changed. Save as a new .pptx file.",
+                ));
+            }
             // A failed edit or an oversized result must never replace a valid file.
             let (edited, content) = match received {
                 Some(received) => received,
                 None => {
+                    let target = req.save_as.is_some().then_some(&*destination);
+                    let original = editable(original, kind, target)?;
                     let edited = if has_blocks {
                         edit_office(&original, kind, &req.changes, req.slide_order.as_deref())
                             .map_err(|message| OfficeError::new("parse_error", message))?
@@ -362,7 +407,6 @@ pub fn save(
 mod tests {
     use cowork_office::docs::create::{NewDocument, create};
     use cowork_office::docs::edit::EditOptions;
-    use cowork_office::slides;
     use serde_json::json;
 
     use super::*;
@@ -464,6 +508,65 @@ mod tests {
 
         fs::write(cwd.join("bad.doc"), b"not a document").unwrap();
         assert_eq!(open(&cwd, "bad.doc", true).unwrap_err().kind, "parse_error");
+    }
+
+    #[test]
+    fn an_old_presentation_is_saved_as_a_new_file() {
+        let old: &[u8] = include_bytes!("../../../cowork-office/tests/fixtures/deck.ppt");
+        let (_dir, cwd, service) = workspace();
+        fs::write(cwd.join("old.pps"), old).unwrap();
+        let opened = open(&cwd, "old.pps", true).unwrap();
+        assert_eq!(opened.content.page_count, 3);
+        // The editor gets the file as it is, and converts it itself.
+        let sent = BASE64.decode(opened.file.unwrap().as_bytes()).unwrap();
+        assert_eq!(sent, old);
+        let (mut deck, _) = slides::open_any(old).unwrap();
+        let edits = [json!({"op": "delete_slide", "slide": 1})];
+        deck.edit(&edits, &slides::Files::new()).unwrap();
+        let edited = BASE64.encode(&deck.save().unwrap());
+        let try_save = |file: Option<&str>, save_as: Option<&str>| {
+            let request = OfficeSaveParams {
+                cwd: None,
+                path: "old.pps".into(),
+                expected_file_version: opened.version.clone(),
+                changes: Vec::new(),
+                slide_order: None,
+                save_as: save_as.map(Into::into),
+                file: file.map(Into::into),
+            };
+            save(&service, &cwd, &request)
+        };
+
+        let refused = |file: Option<&str>, name: Option<&str>| {
+            let error = try_save(file, name).unwrap_err();
+            assert_eq!(error.kind, "unsupported_format", "{name:?}");
+            error.message
+        };
+        assert!(refused(Some(&edited), None).contains(".pptx"));
+        for name in ["new.pps", "new.ppt", "new.docx"] {
+            refused(Some(&edited), Some(name));
+            assert!(!cwd.join(name).exists());
+        }
+        // The old bytes never get a new name.
+        refused(Some(&BASE64.encode(old)), Some("new.pptx"));
+        refused(None, Some("new.pps"));
+
+        let saved = try_save(Some(&edited), Some("old.ppsx")).unwrap();
+        assert!(saved.path.ends_with("old.ppsx"));
+        assert_eq!(open(&cwd, "old.ppsx", true).unwrap().content.page_count, 2);
+        assert_eq!(
+            try_save(Some(&edited), Some("old.ppsx")).unwrap_err().kind,
+            "conflict"
+        );
+        try_save(None, Some("copy.ppsx")).unwrap();
+        for name in ["old.ppsx", "copy.ppsx"] {
+            let bytes = fs::read(cwd.join(name)).unwrap();
+            let mut show = Deck::open(&bytes).unwrap();
+            // Already the type that its name asks for.
+            show.set_file_kind(name).unwrap();
+            assert_eq!(show.save().unwrap(), bytes, "{name}");
+        }
+        assert_eq!(fs::read(cwd.join("old.pps")).unwrap(), old);
     }
 
     #[test]

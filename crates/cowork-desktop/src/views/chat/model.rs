@@ -2740,7 +2740,8 @@ pub(super) fn attachment_display_info_meta(
         || lower_mime.contains("wordprocessing")
     {
         (AttachmentCategory::Word, "Word document")
-    } else if matches!(ext.as_str(), "ppt" | "pptx" | "key") || lower_mime.contains("presentation")
+    } else if matches!(ext.as_str(), "ppt" | "pps" | "pptx" | "key")
+        || lower_mime.contains("presentation")
     {
         (AttachmentCategory::Presentation, "Presentation")
     } else if lower_mime.starts_with("audio/")

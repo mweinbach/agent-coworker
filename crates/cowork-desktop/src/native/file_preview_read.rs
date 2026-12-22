@@ -12,7 +12,7 @@ pub use cowork_protocol::file_change::{
 
 use super::validation::assert_path_within_roots;
 use crate::state::{FilePreviewState, PreviewImage};
-use crate::views::preview::{office::word::WordPreview, pdf::PdfPreview};
+use crate::views::preview::{PresentationPreviewData, office::word::WordPreview, pdf::PdfPreview};
 
 pub const DEFAULT_PREVIEW_MAX_BYTES: usize = 15 * 1024 * 1024;
 
@@ -65,7 +65,7 @@ pub fn classify_file_preview_kind(file_path: &Path) -> FilePreviewKind {
         ".xlsx" | ".xlsm" | ".xltx" | ".xltm" | ".xlam" | ".xlsb" | ".xls" | ".xla" | ".ods" => {
             FilePreviewKind::Xlsx
         }
-        ".pptx" | ".pptm" | ".ppsx" | ".ppsm" | ".potx" | ".potm" | ".ppt" | ".odp" => {
+        ".pptx" | ".pptm" | ".ppsx" | ".ppsm" | ".potx" | ".potm" | ".ppt" | ".pps" | ".odp" => {
             FilePreviewKind::Pptx
         }
         ".png" | ".jpg" | ".jpeg" | ".webp" | ".gif" | ".bmp" | ".ico" | ".avif" | ".svg" => {
@@ -426,6 +426,10 @@ pub fn load_file_preview_state(
             presentation: None,
         })
     } else {
+        // As text, a .pot file is a list of translations. Otherwise it is an old PowerPoint
+        // template, and the workspace draws its slides.
+        let is_template = get_extension_lower(&safe_path) == ".pot"
+            && cowork_office::slides::is_old(&capped.bytes);
         Ok(FilePreviewState {
             workspace_id: workspace_id.to_string(),
             path: safe_path.to_string_lossy().into_owned(),
@@ -437,7 +441,7 @@ pub fn load_file_preview_state(
             error: None,
             spreadsheet: None,
             image: None,
-            presentation: None,
+            presentation: is_template.then(|| Box::new(PresentationPreviewData::loading())),
         })
     }
 }
@@ -656,6 +660,30 @@ mod tests {
                 .unwrap_or_default()
                 .contains("default app")
         );
+    }
+
+    #[test]
+    fn a_pot_file_is_a_template_or_a_list_of_translations() {
+        let tmp = tempdir().unwrap();
+        let roots = [tmp.path().to_path_buf()];
+        let path = tmp.path().join("plan.POT");
+        let read = || load_file_preview_state(&roots, "ws-1", &path, 1024).unwrap();
+        fs::write(&path, "msgid \"Save\"\nmsgstr \"\"\n").unwrap();
+        let text = read();
+        assert!(text.content.is_some() && text.presentation.is_none());
+
+        let deck = include_bytes!("../../../cowork-office/tests/fixtures/deck.ppt");
+        fs::write(&path, deck).unwrap();
+        let template = read();
+        assert!(template.presentation.as_ref().is_some_and(|p| p.loading));
+        // The workspace is asked for the slides.
+        let mut state = crate::state::AppState::default();
+        let root = tmp.path().to_string_lossy();
+        let workspace = crate::state::WorkspaceRecord::new("ws-1", "Demo", root, 1);
+        state.workspaces.push(workspace);
+        let open = crate::actions::ShellAction::OpenFilePreview(Box::new(template));
+        state.dispatch(crate::actions::Action::Shell(open));
+        assert_eq!(state.pending_presentation_rpcs.len(), 1);
     }
 
     #[test]

@@ -752,6 +752,7 @@ fn reduce_shell_impl(app_state: &mut AppState, action: ShellAction) {
                 crate::views::shell::side_tabs::open_file_tab(app_state, tab_path, tab_title);
             }
             app_state.sync_preview_ui();
+            app_state.request_missing_slides();
         }
         ShellAction::CloseFilePreview => {
             let closed = app_state

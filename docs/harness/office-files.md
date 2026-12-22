@@ -13,7 +13,7 @@ Open a file from the workspace explorer or a link in chat. Cowork can display a 
 | Older Word formats (`.doc`, `.rtf`, `.odt`) | The same as a `.docx`, including editing. Saving makes a new `.docx` next to the file, which is never changed. | Cowork makes a `.docx` from the file in memory and works on that. A note says what it leaves out, such as a picture that can't be read. Headers, footers, notes, comments, and tracked changes come along. Equations in a `.rtf` file become plain text, embedded objects become pictures, and macros are not carried over. Files with a password are refused. A document that is too long for this shows as text and can't be edited. |
 | Excel (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`), CSV, and TSV | Edit cells, formulas, and ranges, change formats, rows, columns, and sheets, and send a range to chat. | Sheets are drawn by Cowork with their formats, conditional formats, charts, and pictures. Each change is saved right away through the workspace server, which checks the version of the file. CSV and TSV files hold values only. |
 | Other Excel and OpenDocument spreadsheets (`.xlsb`, `.xls`, `.xlam`, `.xla`, `.ods`) | Browse the sheets and cells, copy a range, or send it to chat. | These files are read-only here. The agent can save one as `.xlsx`. Password-protected workbooks open in the default app. |
-| PowerPoint (`.pptx`, `.pptm`, `.ppsx`, `.potx`, `.ppt`) | Browse slides in the grid or filmstrip. Edit slides, shapes, text, tables, notes, animations, transitions, video, and sound, and present full screen. Legacy .ppt is preview-only. | Slides are drawn by Cowork with their theme, layouts, shapes, tables, and charts. No Office application is needed. |
+| PowerPoint (`.pptx`, `.pptm`, `.ppsx`, `.potx`, `.ppt`, `.pps`, `.pot`) | Browse slides in the grid or filmstrip. Edit slides, shapes, text, tables, notes, animations, transitions, video, and sound, and present full screen. Old files are [saved as new ones](#old-powerpoint-files). | Slides are drawn by Cowork with their theme, layouts, shapes, tables, and charts. No Office application is needed. |
 | Markdown and source files                          | Switch between editing and previewing supported text files.                                                                                                                                                                    | Choose **Edit** in the preview. Turn on **Canvas** in **Settings → Desktop → Optional features** to open supported files in Canvas automatically.                                                                                                                                                                                                                                                                                                     |
 
 ### Edit a Word document or PowerPoint deck
@@ -86,6 +86,16 @@ Each Office format has four tools. `<format>_read` returns structure and text, `
 - The Office and PDF tools mark text and pictures from a file as untrusted before a model sees them. Reads and writes go through the same sandbox rules, approvals, and locks as other files.
 - The tools are deferred, so a model finds them with tool search or through the skill. See [tool calling](tool-calling.md).
 
+### Old PowerPoint files
+
+Cowork opens the format of PowerPoint 97-2003 (`.ppt`, `.pps`, and `.pot`) by converting it to the current one in memory. The preview, the editor, and the agent tools all work on that converted deck, so shapes, text, tables, masters, notes, comments, links, sounds, transitions, and animations come along like in any other deck.
+
+- Cowork does not write the old format. **Save as new file** puts the deck into a `.pptx` next to the original (`.ppsx` for `.pps`, `.potx` for `.pot`), and editing goes on in the new file. The old file is never changed. When the name is taken, choose another one with **Save a copy**.
+- `slides_edit` takes an old file with an `output` that ends in `.pptx`, `.ppsx`, or `.potx`. It refuses `in_place`.
+- A line above the slide, and `left_out` in the answers of the tools, name what the new file does not keep. Macros are always left out, and so are animations that shapes only take over from a master in files from PowerPoint 97 and 2000. Charts and other embedded objects show the picture that the old file has of them, and can be opened in PowerPoint.
+- Files with a password are refused. Remove the password in PowerPoint first.
+- A `.pot` file can also be a list of translations. Cowork looks at the contents to tell them apart, and `read`, `write`, and `edit` treat it as text.
+
 ### Skills that the built-in ones replace
 
 Cowork used to install the `workspace-tools` plugin, whose skills need LibreOffice and Python. New installs no longer get it. In an existing install, the built-in skills take the place of its `documents`, `pdf`, `presentations`, and `spreadsheets` skills:
@@ -101,7 +111,7 @@ Cowork used to install the `workspace-tools` plugin, whose skills need LibreOffi
 The [`cowork-office`](../../crates/cowork-office/) crate reads and writes the formats. Each format turns a file into pages of simple drawing steps: paths, glyphs, pictures, groups, shadows, and links. [`render`](../../crates/cowork-office/src/render/) draws those steps as pixels, PNG, or PDF, so a preview, a picture for a model, and an exported PDF come from the same layout.
 
 - **Fonts:** Installed fonts are used first, then metric-compatible or similar ones, then the bundled Noto Sans. A missing font can move line and page breaks compared with Office.
-- **Pictures:** PNG, JPEG, GIF, BMP, WebP, TIFF, SVG, EMF, and WMF. EMF+ records, and metafile text that is stored as glyph numbers, are left out.
+- **Pictures:** PNG, JPEG, GIF, BMP, WebP, TIFF, SVG, EMF, WMF, and PICT. EMF+ records, and metafile text that is stored as glyph numbers, are left out.
 - **PDF:** Pictures are reduced to 220 dpi, and photos are stored as JPEG. Shadows become pictures. Links to web pages work, and so do links between slides when both are in the PDF. A font that cannot be embedded is drawn as shapes, so its text cannot be selected.
 - **Untrusted files:** Archive entries, picture sizes, nesting, and drawing steps are limited. Nothing in a file is run, and no external file or address is opened. The one exception is a video or sound in a presentation that links to a file inside the workspace.
 

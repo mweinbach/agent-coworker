@@ -24,6 +24,7 @@ const MAX_READ_CHARS: usize = 60_000;
 const MAX_ISSUES: usize = 40;
 const MAX_NAMED_BYTES: usize = 200 * 1024 * 1024;
 const DEFAULT_DPI: f32 = 96.0;
+const OLD_FORMAT: &str = "This file has the old PowerPoint 97-2003 format. slides_edit writes the result as a new .pptx file, so pass 'output', and the old file stays as it is.";
 
 pub(super) fn tools() -> Vec<Arc<dyn BuiltinTool>> {
     vec![
@@ -35,7 +36,7 @@ pub(super) fn tools() -> Vec<Arc<dyn BuiltinTool>> {
 }
 
 fn file_field() -> Value {
-    json!({ "type": "string", "description": "Path to the PowerPoint file (.pptx, .pptm, .ppsx, .potx, or .ppt)." })
+    json!({ "type": "string", "description": "Path to the PowerPoint file (.pptx, .pptm, .ppsx, .potx, .ppt, .pps, or .pot)." })
 }
 
 /// Reads a choice of slides such as `2-4,s258,last`: positions from 1, or slide ids.
@@ -116,12 +117,19 @@ fn put_issues(out: &mut Value, mut issues: Vec<Value>) {
 
 fn read_deck(bytes: &[u8], args: &Map<String, Value>) -> Result<Value, String> {
     let slides = Slides::open(bytes)?;
+    let mut out = read_slides(&slides, args)?;
+    if slides::is_old(bytes) {
+        out["old_format"] = OLD_FORMAT.into();
+        out["left_out"] = slides.left_out().into();
+    }
+    Ok(out)
+}
+
+fn read_slides(slides: &Slides, args: &Map<String, Value>) -> Result<Value, String> {
     let choice = args.get("slides").and_then(Value::as_str);
-    let Some(deck) = slides.deck() else {
-        return read_legacy(&slides, choice);
-    };
+    let deck = slides.deck();
     if args.get("check").and_then(Value::as_bool) == Some(true) {
-        let chosen = choose(&slides, choice.unwrap_or("all"))?;
+        let chosen = choose(slides, choice.unwrap_or("all"))?;
         let mut out = json!({ "slide_count": slides.len(), "checked": ranges(&chosen) });
         put_issues(&mut out, deck.issues(Some(&chosen))?);
         return Ok(out);
@@ -147,7 +155,7 @@ fn read_deck(bytes: &[u8], args: &Map<String, Value>) -> Result<Value, String> {
     let options = ReadOptions {
         formatting: args.get("formatting").and_then(Value::as_bool) == Some(true),
     };
-    let chosen = choose(&slides, choice)?;
+    let chosen = choose(slides, choice)?;
     let mut list = Vec::new();
     let mut length = 0;
     for index in chosen.iter().take(MAX_READ_SLIDES) {
@@ -168,30 +176,6 @@ fn read_deck(bytes: &[u8], args: &Map<String, Value>) -> Result<Value, String> {
         .into();
     }
     Ok(out)
-}
-
-/// The old binary format has text only.
-fn read_legacy(slides: &Slides, choice: Option<&str>) -> Result<Value, String> {
-    let chosen = choose(slides, choice.unwrap_or("all"))?;
-    let mut list = Vec::new();
-    let mut length = 0;
-    for index in &chosen {
-        let slide = json!({ "position": index + 1, "text": slides.text(*index) });
-        length += slide.to_string().len();
-        if length > MAX_READ_CHARS && !list.is_empty() {
-            break;
-        }
-        list.push(slide);
-    }
-    let rest = &chosen[list.len()..];
-    let mut note = "This is an old .ppt file. Its text can be read and drawn, but not edited. Ask the user to save it as .pptx in PowerPoint, or build a new deck with slides_create.".to_owned();
-    if !rest.is_empty() {
-        note.push_str(&format!(
-            " This answer stops before slides {}. Ask for them in another call.",
-            ranges(rest)
-        ));
-    }
-    Ok(json!({ "slide_count": slides.len(), "slides": list, "note": note }))
 }
 
 /// Reads the pictures, media, and decks that `value` names, with the same checks as any other
@@ -708,11 +692,7 @@ fn edit_deck(
     operations: &[Value],
     files: &Files,
 ) -> Result<(Vec<u8>, Value), String> {
-    let slides = Slides::open(bytes)?;
-    let Some(deck) = slides.deck() else {
-        return Err("Old .ppt files cannot be edited. Ask the user to save the file as .pptx in PowerPoint, or build a new deck with slides_create.".into());
-    };
-    let mut deck = deck.clone();
+    let (mut deck, left_out) = slides::open_any(bytes)?;
     let changes = deck.edit(operations, files)?;
     deck.set_file_kind(name)?;
     let touched: Option<BTreeSet<&str>> = changes
@@ -734,6 +714,9 @@ fn edit_deck(
         })
         .collect();
     let mut answer = json!({ "slide_count": after.len(), "changes": changes });
+    if !left_out.is_empty() {
+        answer["left_out"] = left_out.into();
+    }
     put_issues(&mut answer, deck.issues(Some(&checked))?);
     let bytes = deck.save()?;
     if bytes.len() as u64 > MAX_OFFICE_BYTES {
@@ -762,7 +745,7 @@ impl BuiltinTool for SlidesEditTool {
         json!({
             "type": "object",
             "properties": {
-                "file": { "type": "string", "description": "Path to the PowerPoint file (.pptx, .pptm, .ppsx, or .potx)." },
+                "file": { "type": "string", "description": "Path to the PowerPoint file (.pptx, .pptm, .ppsx, .potx, .ppt, .pps, or .pot)." },
                 "operations": {
                     "type": "array",
                     "minItems": 1,
@@ -772,7 +755,7 @@ impl BuiltinTool for SlidesEditTool {
                         list.join("\n")
                     )
                 },
-                "output": { "type": "string", "description": "Path for the edited copy. It must not exist yet." },
+                "output": { "type": "string", "description": "Path for the edited copy. It must not exist yet. Old files (.ppt, .pps, .pot) need this, with a name that ends in .pptx, .ppsx, or .potx." },
                 "in_place": { "type": "boolean", "description": "true changes the file itself. Pass this or 'output'." }
             },
             "required": ["file", "operations"],
@@ -796,9 +779,17 @@ impl BuiltinTool for SlidesEditTool {
                 ToolError::InvalidArguments("'operations' must list at least one operation.".into())
             })?;
         let files = named_files(ctx, args.get("operations").unwrap_or(&Value::Null)).await?;
+        let extension = file.rsplit('.').next().unwrap_or_default();
         let name = match &target {
             Target::New(output) => output.clone(),
-            Target::InPlace => file.clone(),
+            Target::InPlace => {
+                if let Some(new) = slides::new_extension(extension) {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "An old .{extension} file cannot be changed in place. Pass 'output' with a name that ends in .{new}. The old file stays as it is."
+                    )));
+                }
+                file.clone()
+            }
         };
         let (path, mut answer) = write_file(ctx, &file, target, move |bytes, _| {
             edit_deck(&bytes, &name, &operations, &files)
@@ -997,14 +988,12 @@ impl BuiltinTool for SlidesRenderTool {
             };
             let rest = chosen.split_off(chosen.len().min(MAX_RENDERED_PAGES));
             let mut laid_out = slides.layout_slides(&chosen)?;
-            if let Some(deck) = slides.deck() {
-                for issue in deck.issues(Some(&chosen))?.iter().take(MAX_ISSUES) {
-                    laid_out.notes.push(format!(
-                        "Check slide {}: {}",
-                        issue["position"],
-                        issue["message"].as_str().unwrap_or_default()
-                    ));
-                }
+            for issue in slides.deck().issues(Some(&chosen))?.iter().take(MAX_ISSUES) {
+                laid_out.notes.push(format!(
+                    "Check slide {}: {}",
+                    issue["position"],
+                    issue["message"].as_str().unwrap_or_default()
+                ));
             }
             if !rest.is_empty() {
                 laid_out.notes.push(format!(
@@ -1073,6 +1062,68 @@ mod tests {
             })
             .collect();
         assert!(unnamed.is_empty(), "no operation names {unnamed:?}");
+    }
+
+    const OLD: &[u8] = include_bytes!("../../../cowork-office/tests/fixtures/deck.ppt");
+
+    #[test]
+    fn an_old_file_is_read_like_a_new_one_and_edited_into_one() {
+        let args = |value: Value| value.as_object().unwrap().clone();
+        let read = read_deck(OLD, &args(json!({ "slides": "1" }))).unwrap();
+        let shapes = &read["slides"][0]["shapes"];
+        assert_eq!(shapes[0]["text"], "Plan", "{read}");
+        assert_eq!(read["old_format"], OLD_FORMAT);
+        assert!(read["left_out"].is_array(), "{read}");
+
+        let edits =
+            [json!({ "op": "set_text", "slide": 1, "shape": shapes[0]["id"], "text": "New plan" })];
+        let (bytes, answer) = edit_deck(OLD, "new.ppsx", &edits, &Files::new()).unwrap();
+        assert_eq!(answer["slide_count"], read["slide_count"]);
+        assert!(!slides::is_old(&bytes));
+        let read = read_deck(&bytes, &args(json!({ "slides": "1" }))).unwrap();
+        assert_eq!(read["slides"][0]["shapes"][0]["text"], "New plan");
+        assert!(read.get("old_format").is_none());
+
+        // The bytes of a new file never get the name of an old one.
+        let error = edit_deck(OLD, "new.ppt", &edits, &Files::new()).unwrap_err();
+        assert!(error.contains(".pptx"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_old_file_is_never_changed_in_place() {
+        let folder = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(folder.path()).unwrap();
+        let ctx = ToolExecutionContext::new_for_tests(
+            base.clone(),
+            base.clone(),
+            cowork_config::ProviderName::Openai,
+            "gpt-5.4",
+        );
+        let edit = |target: &str, value: Value| {
+            let mut args = json!({
+                "file": "Show.PPS",
+                "operations": [{ "op": "duplicate_slide", "slide": 1 }],
+            });
+            args[target] = value;
+            args.as_object().unwrap().clone()
+        };
+        std::fs::write(base.join("Show.PPS"), OLD).unwrap();
+        let refused = SlidesEditTool
+            .execute(edit("in_place", true.into()), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("ends in .ppsx"), "{refused}");
+        SlidesEditTool
+            .execute(edit("output", "Show.ppsx".into()), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(base.join("Show.PPS")).unwrap(), OLD);
+        let new = std::fs::read(base.join("Show.ppsx")).unwrap();
+        assert_eq!(
+            Slides::open(&new).unwrap().len(),
+            Slides::open(OLD).unwrap().len() + 1
+        );
     }
 
     #[test]

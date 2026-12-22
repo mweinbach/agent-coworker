@@ -139,7 +139,7 @@ fn edit_text(bytes: &[u8], source: &str, output: &str, ops: &[EditOp]) -> Result
             ));
         }
     }
-    let book = csv::read_csv(bytes, source);
+    let book = csv::read_values(bytes, source);
     if book.sheets[0].truncated {
         return Err("The file is too large to edit.".into());
     }

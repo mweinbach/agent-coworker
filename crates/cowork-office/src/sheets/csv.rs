@@ -61,6 +61,13 @@ fn dialect<'a>(text: &'a str, file_name: &str) -> CsvDialect<'a> {
 }
 
 pub fn read_csv(bytes: &[u8], file_name: &str) -> Workbook {
+    let mut book = read_values(bytes, file_name);
+    fit_columns(&mut book);
+    book
+}
+
+/// The file without column widths, which take most of the time and are not kept in it.
+pub fn read_values(bytes: &[u8], file_name: &str) -> Workbook {
     let text = decode(bytes);
     let dialect = dialect(&text, file_name);
     let mut book = Workbook::new(FileKind::Csv);
@@ -114,7 +121,6 @@ pub fn read_csv(bytes: &[u8], file_name: &str) -> Workbook {
             .push("The file is too large, so its end was not read.".into());
     }
     book.sheets.push(sheet);
-    fit_columns(&mut book);
     book
 }
 
@@ -332,6 +338,26 @@ fn wide(text: &str, mark: [u8; 2], write: fn(u16) -> [u8; 2]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn columns_with_long_text_are_as_wide_as_columns_get() {
+        let long = "word ".repeat(20_000);
+        let source = format!("{long},b,{long}\n{long},bb,c\nx,a text of some length,c\n");
+        let widths = |source: &str| {
+            let columns = &read_csv(source.as_bytes(), "a.csv").sheets[0].columns;
+            columns
+                .iter()
+                .map(|c| (c.first, c.width.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let wide = widths(&source);
+        let columns: Vec<_> = wide.iter().map(|w| w.0).collect();
+        assert_eq!(columns, [0, 1, 2]);
+        assert_eq!((wide[0].1, wide[2].1), (60.0, 60.0));
+        assert!((10.0..40.0).contains(&wide[1].1), "{wide:?}");
+        // The only column of a file is measured in the same way.
+        assert_eq!(widths(&long), [(0, 60.0)]);
+    }
 
     #[test]
     fn numbers_are_recognized_and_shown_as_written() {

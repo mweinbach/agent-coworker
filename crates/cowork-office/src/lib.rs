@@ -15,6 +15,7 @@ pub mod sheets;
 pub mod slides;
 pub mod spreadsheet;
 pub mod spreadsheet_staging;
+pub mod vba;
 pub mod xlsx;
 pub mod zip_guard;
 

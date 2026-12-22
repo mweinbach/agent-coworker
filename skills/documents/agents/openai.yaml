@@ -1,0 +1,5 @@
+interface:
+  display_name: "Documents"
+  short_description: "Read, edit, review, and create Word documents"
+  brand_color: "#1D4ED8"
+  default_prompt: "Use $documents to read, change, or create a Word document and check how it looks."

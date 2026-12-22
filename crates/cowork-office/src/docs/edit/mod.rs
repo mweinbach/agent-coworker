@@ -494,7 +494,7 @@ impl Editor {
                 find,
                 start,
                 end,
-                format,
+                text_format: format,
             } => {
                 let (part, nodes) = self.span(block, to.as_deref())?;
                 let paras: Vec<NodeId> = nodes
@@ -533,7 +533,11 @@ impl Editor {
                     self.ids(&part, &paras),
                 )
             }
-            Op::FormatParagraph { block, to, format } => {
+            Op::FormatParagraph {
+                block,
+                to,
+                paragraph_format: format,
+            } => {
                 let (part, nodes) = self.span(block, to.as_deref())?;
                 let paras: Vec<NodeId> = nodes
                     .iter()
@@ -588,8 +592,8 @@ impl Editor {
                 name,
                 based_on,
                 next,
-                text,
-                paragraph,
+                text_format: text,
+                paragraph_format: paragraph,
             } => {
                 self.untracked("Styles");
                 self.define_style(name, based_on.as_deref(), next.as_deref(), text, paragraph)?;
@@ -605,7 +609,7 @@ impl Editor {
             }
             Op::InsertRows {
                 table,
-                after,
+                after_row: after,
                 rows,
                 count,
             } => {
@@ -624,7 +628,7 @@ impl Editor {
             }
             Op::InsertColumns {
                 table,
-                after,
+                after_column: after,
                 columns,
                 count,
             } => {
@@ -673,9 +677,9 @@ impl Editor {
                 table,
                 row,
                 column,
-                rows,
-                columns,
-                format,
+                row_count: rows,
+                column_count: columns,
+                cell_format: format,
             } => {
                 let at = self.find_table(table)?;
                 let count = self.format_cells(&at, [*row, *column, *rows, *columns], format)?;
@@ -688,8 +692,8 @@ impl Editor {
                 table,
                 row,
                 column,
-                rows,
-                columns,
+                row_count: rows,
+                column_count: columns,
             } => {
                 self.untracked("Merged cells");
                 let at = self.find_table(table)?;
@@ -836,9 +840,9 @@ impl Editor {
             }
             Op::InsertText {
                 block,
-                at: offset,
+                offset,
                 text,
-                format,
+                text_format: format,
             } => {
                 let at = self.find_para(block)?;
                 let offset = byte_offset(&self.para(&at).text, *offset)?;
@@ -855,7 +859,7 @@ impl Editor {
                 self.delete_range(&at, start, end)?;
                 done("deleted text".into(), self.ids(&at.part, &[at.node]))
             }
-            Op::SplitBlock { block, at: offset } => {
+            Op::SplitBlock { block, offset } => {
                 let at = self.find_para(block)?;
                 let offset = byte_offset(&self.para(&at).text, *offset)?;
                 let new = self.split(&at, offset)?;

@@ -186,6 +186,7 @@ getrandom = "0.4"
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "tiff", "webp"] }
 jsonschema = { version = "0.63", default-features = false }
+cfb = "0.16"
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }

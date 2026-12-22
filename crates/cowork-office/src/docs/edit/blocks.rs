@@ -132,7 +132,7 @@ impl Editor {
                 text,
                 runs,
                 style,
-                format,
+                paragraph_format: format,
             } => {
                 let style = style.as_deref().or(format.style.as_deref());
                 let node = self.paragraph(part, style, &body(text, runs))?;
@@ -168,7 +168,7 @@ impl Editor {
                 rows,
                 header,
                 widths,
-                align,
+                column_align: align,
                 style,
                 caption,
             } => {
@@ -254,7 +254,7 @@ impl Editor {
                     .fragment(r#"<w:p><w:pPr><w:spacing w:after="0"/></w:pPr><w:r><w:br w:type="page"/></w:r></w:p>"#)?
                     .into(),
             ],
-            BlockSpec::SectionBreak { start, page } => vec![Built {
+            BlockSpec::SectionBreak { begins: start, page } => vec![Built {
                 node: self.docx.xml_mut(part).fragment("<w:p/>")?,
                 after: After::Section(start.clone(), page.clone()),
             }],

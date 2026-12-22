@@ -255,10 +255,9 @@ impl Xml {
         let mut stack: Vec<NodeId> = Vec::new();
         let mut roots = Vec::new();
         let mut scope = Scope::default();
-        if !document {
-            for (prefix, ..) in NAMESPACES {
-                scope.0.push((0, (*prefix).to_owned(), Some(prefix)));
-            }
+        // Files that never declare a usual prefix still mean the usual thing by it.
+        for (prefix, ..) in NAMESPACES {
+            scope.0.push((0, (*prefix).to_owned(), Some(prefix)));
         }
         let (mut prolog, mut epilog) = (String::new(), String::new());
         loop {

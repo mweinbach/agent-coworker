@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::render::symbols;
+
 use super::props::{Justify, ParaProps, RunProps, on};
 use super::theme::Theme;
 use super::xml::{NodeId, Xml};
@@ -315,62 +317,13 @@ fn letters(value: i64) -> String {
     std::iter::repeat_n(letter, index / 26 + 1).collect()
 }
 
-/// Bullets drawn with the Symbol or Wingdings font as characters any font has.
+/// Characters written in a symbol font as ones that any font has.
 pub fn symbol_char(font: &str, c: char) -> char {
-    let code = u32::from(c);
-    let code = if (0xf000..=0xf0ff).contains(&code) {
-        code - 0xf000
-    } else {
-        code
-    };
-    let font = font.to_ascii_lowercase();
-    if font.contains("wingdings") {
-        return match code {
-            0x6c | 0x9f => '\u{25cf}',
-            0x6e | 0xa7 => '\u{25aa}',
-            0x6f | 0xa8 | 0x71 | 0x72 => '\u{25a1}',
-            0x75..=0x77 => '\u{25c6}',
-            0xd8 => '\u{27a2}',
-            0xe0 | 0xe8 | 0xf0 => '\u{2192}',
-            0xfc => '\u{2713}',
-            0xfb => '\u{2717}',
-            0xfe => '\u{2611}',
-            0xfd => '\u{2612}',
-            0x4a => '\u{263a}',
-            0xab => '\u{2605}',
-            0xa1 => '\u{25cb}',
-            0x46 => '\u{261e}',
-            _ => '\u{25aa}',
-        };
-    }
-    if font == "symbol" || (0xf000..=0xf0ff).contains(&u32::from(c)) {
-        const GREEK: &str = "\u{391}\u{392}\u{3a7}\u{394}\u{395}\u{3a6}\u{393}\u{397}\u{399}\u{3d1}\u{39a}\u{39b}\u{39c}\u{39d}\u{39f}\u{3a0}\u{398}\u{3a1}\u{3a3}\u{3a4}\u{3a5}\u{3c2}\u{3a9}\u{39e}\u{3a8}\u{396}";
-        const SMALL: &str = "\u{3b1}\u{3b2}\u{3c7}\u{3b4}\u{3b5}\u{3c6}\u{3b3}\u{3b7}\u{3b9}\u{3d5}\u{3ba}\u{3bb}\u{3bc}\u{3bd}\u{3bf}\u{3c0}\u{3b8}\u{3c1}\u{3c3}\u{3c4}\u{3c5}\u{3d6}\u{3c9}\u{3be}\u{3c8}\u{3b6}";
-        return match code {
-            0x41..=0x5a => GREEK.chars().nth(code as usize - 0x41).unwrap_or(c),
-            0x61..=0x7a => SMALL.chars().nth(code as usize - 0x61).unwrap_or(c),
-            0xb7 => '\u{2022}',
-            0xb0 => '\u{b0}',
-            0xb1 => '\u{b1}',
-            0xb3 => '\u{2265}',
-            0xa3 => '\u{2264}',
-            0xb9 => '\u{2260}',
-            0xbb => '\u{2248}',
-            0xa5 => '\u{221e}',
-            0xb4 => '\u{d7}',
-            0xb8 => '\u{f7}',
-            0xae => '\u{2192}',
-            0xac => '\u{2190}',
-            0xde => '\u{21d2}',
-            0xe5 => '\u{2211}',
-            0xf2 => '\u{222b}',
-            0xd6 => '\u{221a}',
-            0x2d => '\u{2212}',
-            0x20..=0x7e => char::from_u32(code).unwrap_or(c),
-            _ => '\u{2022}',
-        };
-    }
-    c
+    let private = ('\u{f000}'..='\u{f0ff}').contains(&c);
+    symbols::unicode(font, c)
+        // Bullets are often stored with a private code but another font's name.
+        .or_else(|| private.then(|| symbols::unicode("symbol", c)).flatten())
+        .unwrap_or(if private { '\u{2022}' } else { c })
 }
 
 #[cfg(test)]

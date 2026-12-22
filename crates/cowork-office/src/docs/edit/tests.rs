@@ -201,7 +201,7 @@ fn a_failed_operation_says_which_and_why() {
     );
     let error = fails(
         &bytes,
-        json!([{"op": "format_paragraph", "block": id, "format": {"style": "Nope"}}]),
+        json!([{"op": "format_paragraph", "block": id, "paragraph_format": {"style": "Nope"}}]),
     );
     assert!(
         error.contains("Heading") || error.contains("Quote"),
@@ -216,9 +216,9 @@ fn typing_splitting_and_joining() {
     let edited = run(
         &bytes,
         json!([
-            {"op": "insert_text", "block": id, "at": 11, "text": "!"},
-            {"op": "insert_text", "block": id, "at": 0, "text": "Oh. "},
-            {"op": "split_block", "block": id, "at": 11},
+            {"op": "insert_text", "block": id, "offset": 11, "text": "!"},
+            {"op": "insert_text", "block": id, "offset": 0, "text": "Oh. "},
+            {"op": "split_block", "block": id, "offset": 11},
             {"op": "delete_text", "block": id, "start": 0, "end": 4},
         ]),
     );
@@ -245,13 +245,13 @@ fn enter_at_the_end_of_a_heading_starts_body_text() {
     let edited = run(
         &bytes,
         json!([
-            {"op": "split_block", "block": id, "at": 4},
+            {"op": "split_block", "block": id, "offset": 4},
         ]),
     );
     let new = &edited.outcomes[0].blocks[1];
     let typed = run(
         &edited.bytes,
-        json!([{"op": "insert_text", "block": new, "at": 0, "text": "After"}]),
+        json!([{"op": "insert_text", "block": new, "offset": 0, "text": "After"}]),
     );
     assert_eq!(text(&typed.bytes), "Intro\n\n## Head\n\nAfter\n\nBody\n");
 }
@@ -262,7 +262,7 @@ fn text_after_a_link_or_page_number_is_outside_it() {
     let id = &ids(&bytes)[0];
     let edited = run(
         &bytes,
-        json!([{"op": "insert_text", "block": id, "at": 8, "text": " now"}]),
+        json!([{"op": "insert_text", "block": id, "offset": 8, "text": " now"}]),
     );
     let docx = Docx::open(&edited.bytes).unwrap();
     let Block::Para(p) = &docx.body_blocks()[0] else {
@@ -284,10 +284,10 @@ fn tracked_changes_accept_and_reject_cleanly() {
         json!([{"op": "replace_text", "find": "paragraph", "replace": "passage"}, {"op": "delete", "block": b[2]}]),
         json!([{"op": "insert", "after": b[1], "markdown": "New one\n\nNew two"}, {"op": "delete", "block": b[0], "to": b[1]}]),
         json!([{"op": "move", "block": b[1], "after": b[3]}]),
-        json!([{"op": "set_cells", "table": b[4], "cells": [{"row": 2, "column": 1, "text": "one"}]}, {"op": "insert_rows", "table": b[4], "after": 2, "rows": [["5", "6"]]}, {"op": "delete_rows", "table": b[4], "row": 4}]),
-        json!([{"op": "split_block", "block": b[1], "at": 6}]),
+        json!([{"op": "set_cells", "table": b[4], "cells": [{"row": 2, "column": 1, "text": "one"}]}, {"op": "insert_rows", "table": b[4], "after_row": 2, "rows": [["5", "6"]]}, {"op": "delete_rows", "table": b[4], "row": 4}]),
+        json!([{"op": "split_block", "block": b[1], "offset": 6}]),
         json!([{"op": "join_blocks", "block": b[0]}]),
-        json!([{"op": "format_text", "block": b[0], "find": "Intro", "format": {"bold": true}}, {"op": "format_paragraph", "block": b[1], "format": {"align": "center"}}]),
+        json!([{"op": "format_text", "block": b[0], "find": "Intro", "text_format": {"bold": true}}, {"op": "format_paragraph", "block": b[1], "paragraph_format": {"align": "center"}}]),
         json!([{"op": "replace", "block": b[0], "markdown": "# Fresh"}]),
     ];
     for case in cases {
@@ -314,8 +314,8 @@ fn tables_can_be_reshaped() {
     let edited = run(
         &bytes,
         json!([
-            {"op": "insert_columns", "table": t, "after": 1, "columns": [["X", "x1", "x2"]]},
-            {"op": "insert_rows", "table": t, "after": 3, "rows": [["7", "", "8", {"text": "9", "fill": "FFEECC"}]]},
+            {"op": "insert_columns", "table": t, "after_column": 1, "columns": [["X", "x1", "x2"]]},
+            {"op": "insert_rows", "table": t, "after_row": 3, "rows": [["7", "", "8", {"text": "9", "fill": "FFEECC"}]]},
             {"op": "delete_columns", "table": t, "column": 3},
             {"op": "set_cells", "table": t, "cells": [{"row": 1, "column": 1, "text": "First"}]},
         ]),
@@ -327,7 +327,7 @@ fn tables_can_be_reshaped() {
     let merged = run(
         &edited.bytes,
         json!([
-            {"op": "merge_cells", "table": t, "row": 2, "column": 1, "rows": 2, "columns": 2},
+            {"op": "merge_cells", "table": t, "row": 2, "column": 1, "row_count": 2, "column_count": 2},
         ]),
     );
     let docx = Docx::open(&merged.bytes).unwrap();
@@ -340,7 +340,7 @@ fn tables_can_be_reshaped() {
     let grown = run(
         &merged.bytes,
         json!([
-            {"op": "insert_rows", "table": t, "after": 2, "count": 1},
+            {"op": "insert_rows", "table": t, "after_row": 2, "count": 1},
             {"op": "delete_rows", "table": t, "row": 2},
             {"op": "unmerge_cells", "table": t, "row": 2, "column": 1},
         ]),
@@ -364,7 +364,7 @@ fn a_table_id_works_through_a_list_of_operations() {
     let edited = run(
         &bytes,
         json!([
-            {"op": "insert_rows", "table": t, "after": 0, "rows": [["top"]]},
+            {"op": "insert_rows", "table": t, "after_row": 0, "rows": [["top"]]},
             {"op": "set_cells", "table": t, "cells": [{"row": 3, "column": 1, "text": "2"}]},
         ]),
     );
@@ -512,8 +512,8 @@ fn pictures_notes_and_styles() {
         json!([
             {"op": "insert", "after": id, "blocks": [{"type": "image", "path": "dot.png", "alt": "A dot", "caption": "Figure 1"}]},
             {"op": "add_footnote", "block": id, "text": "A source."},
-            {"op": "define_style", "name": "Lead", "based_on": "Normal", "text": {"size": 14, "color": "#336699"}, "paragraph": {"space_after": 20}},
-            {"op": "format_paragraph", "block": id, "format": {"style": "Lead"}},
+            {"op": "define_style", "name": "Lead", "based_on": "Normal", "text_format": {"size": 14, "color": "#336699"}, "paragraph_format": {"space_after": 20}},
+            {"op": "format_paragraph", "block": id, "paragraph_format": {"style": "Lead"}},
         ]),
     );
     let shown = text(&edited.bytes);

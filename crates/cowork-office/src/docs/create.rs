@@ -195,7 +195,7 @@ fn front(spec: &NewDocument, title: Option<&str>, look: &Look, out: &mut Vec<Blo
                 },
             }],
             style: style.map(str::to_owned),
-            format,
+            paragraph_format: format,
         }
     };
     let byline: Vec<&str> = [&spec.author, &spec.date]

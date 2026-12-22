@@ -74,7 +74,7 @@ impl Reader {
                 text: None,
                 runs,
                 style: None,
-                format: ParaFormat::default(),
+                paragraph_format: ParaFormat::default(),
             });
         }
     }
@@ -260,7 +260,7 @@ impl Reader {
                         rows,
                         header: true,
                         widths: Vec::new(),
-                        align,
+                        column_align: align,
                         style: None,
                         caption: None,
                     });

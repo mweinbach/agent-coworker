@@ -123,8 +123,27 @@ fn numbering_fields_and_changes_read_as_people_see_them() {
     let body = r#"<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>7</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:del w:id="1" w:author="a"><w:r><w:delText> gone</w:delText></w:r></w:del><w:ins w:id="2" w:author="a"><w:r><w:t xml:space="preserve"> new</w:t></w:r></w:ins><w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t></w:r><w:r><w:tab/><w:t>end</w:t><w:br/><w:sym w:font="Wingdings" w:char="F0FC"/></w:r></w:p>"#;
     assert_eq!(
         to_text(&with_body(body), "a.docx").unwrap(),
-        "Page 7 new\tend\n\u{2713}\n"
+        "Page 7 new\tend\n\u{2714}\n"
     );
+}
+
+/// Some programs write only the one part, or leave out the namespace.
+#[test]
+fn the_smallest_documents_open() {
+    use std::io::Write as _;
+    let namespace = r#" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+    for declared in [namespace, ""] {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("word/document.xml", options).unwrap();
+        let xml = format!(
+            "<w:document{declared}><w:body><w:p><w:r><w:t>Only text</w:t></w:r></w:p></w:body></w:document>"
+        );
+        zip.write_all(xml.as_bytes()).unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        assert_eq!(to_text(&bytes, "a.docx").unwrap(), "Only text\n");
+        assert_eq!(lay(&bytes).total, 1);
+    }
 }
 
 /// Damaged and hostile files give an error or a drawing, never a panic or a hang.

@@ -220,7 +220,7 @@ impl<'de> Deserialize<'de> for CellSpec {
                 .and_then(|v| v.as_u64())
                 .map_or(1, |v| v.clamp(1, 512) as usize)
         };
-        let (columns, rows) = (span("columns"), span("rows"));
+        let (columns, rows) = (span("column_span"), span("row_span"));
         let text = match map.remove("text") {
             Some(Value::String(text)) => Some(text),
             Some(Value::Number(n)) => Some(n.to_string()),
@@ -252,7 +252,7 @@ pub enum BlockSpec {
         #[serde(default)]
         style: Option<String>,
         #[serde(default)]
-        format: ParaFormat,
+        paragraph_format: ParaFormat,
     },
     Heading {
         #[serde(default)]
@@ -278,7 +278,7 @@ pub enum BlockSpec {
         widths: Vec<f32>,
         /// Alignment of each column.
         #[serde(default)]
-        align: Vec<Align>,
+        column_align: Vec<Align>,
         #[serde(default)]
         style: Option<String>,
         #[serde(default)]
@@ -318,8 +318,9 @@ pub enum BlockSpec {
     Divider {},
     PageBreak {},
     SectionBreak {
+        /// next_page, continuous, odd_page, or even_page.
         #[serde(default)]
-        start: Option<String>,
+        begins: Option<String>,
         #[serde(default)]
         page: PageSpec,
     },
@@ -443,13 +444,13 @@ pub enum Op {
         start: Option<usize>,
         #[serde(default)]
         end: Option<usize>,
-        format: TextFormat,
+        text_format: TextFormat,
     },
     FormatParagraph {
         block: String,
         #[serde(default)]
         to: Option<String>,
-        format: ParaFormat,
+        paragraph_format: ParaFormat,
     },
     SetList {
         block: String,
@@ -469,9 +470,9 @@ pub enum Op {
         #[serde(default)]
         next: Option<String>,
         #[serde(default)]
-        text: TextFormat,
+        text_format: TextFormat,
         #[serde(default)]
-        paragraph: ParaFormat,
+        paragraph_format: ParaFormat,
     },
     SetCells {
         table: String,
@@ -480,7 +481,7 @@ pub enum Op {
     InsertRows {
         table: String,
         /// The new rows go below this row; 0 puts them first.
-        after: usize,
+        after_row: usize,
         #[serde(default)]
         rows: Vec<Vec<CellSpec>>,
         #[serde(default)]
@@ -494,7 +495,7 @@ pub enum Op {
     },
     InsertColumns {
         table: String,
-        after: usize,
+        after_column: usize,
         /// One list of cells per new column, top to bottom.
         #[serde(default)]
         columns: Vec<Vec<CellSpec>>,
@@ -529,17 +530,17 @@ pub enum Op {
         #[serde(default)]
         column: Option<usize>,
         #[serde(default)]
-        rows: Option<usize>,
+        row_count: Option<usize>,
         #[serde(default)]
-        columns: Option<usize>,
-        format: CellFormat,
+        column_count: Option<usize>,
+        cell_format: CellFormat,
     },
     MergeCells {
         table: String,
         row: usize,
         column: usize,
-        rows: usize,
-        columns: usize,
+        row_count: usize,
+        column_count: usize,
     },
     UnmergeCells {
         table: String,
@@ -639,10 +640,10 @@ pub enum Op {
     /// Typing. Offsets are characters in the block's text.
     InsertText {
         block: String,
-        at: usize,
+        offset: usize,
         text: String,
         #[serde(default)]
-        format: Option<TextFormat>,
+        text_format: Option<TextFormat>,
     },
     DeleteText {
         block: String,
@@ -652,7 +653,7 @@ pub enum Op {
     /// Enter.
     SplitBlock {
         block: String,
-        at: usize,
+        offset: usize,
     },
     /// Backspace at the start of the next block.
     JoinBlocks {

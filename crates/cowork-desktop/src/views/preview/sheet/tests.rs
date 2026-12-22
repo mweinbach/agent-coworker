@@ -1414,6 +1414,48 @@ fn a_table_from_a_web_page_keeps_its_look() {
 }
 
 #[test]
+fn borders_come_along_to_another_workbook() {
+    let mut rt = workbook(json!([["a", "b", "c"], [1, 2, 3], [4, 5, 6]]));
+    let area = Area::parse("A1:C3").unwrap();
+    for (range, borders) in [
+        (
+            "A1:C1",
+            json!({"top": "medium #112233", "bottom": "double #000000"}),
+        ),
+        ("A2:B3", json!({"all": "thin #808080"})),
+        (
+            "C3",
+            json!({"left": "dotted #FF0000", "right": "mediumDashed #00FF00"}),
+        ),
+    ] {
+        let op = json!({"op": "format", "range": range, "borders": borders});
+        rt.update(move |s, _| assert!(change(s, Change::edit(vec![op]))));
+        settle(&mut rt);
+    }
+    let table = |rt: &Rt, area| {
+        let v = sheet(rt);
+        html::table(&v.canvas.looks(), v.canvas.metrics(), area).unwrap()
+    };
+    let first = table(&rt, area);
+    let page = copied(&first, "");
+    let mut other = workbook(json!([[null]]));
+    click(&mut other, "B2");
+    other.update(move |s, _| paste(s, &page, false));
+    settle(&mut other);
+    let lines = |html: &str| -> Vec<String> {
+        let cells = html.split("<td").skip(1);
+        let styles = cells.map(|c| c.split(';').filter(|p| p.contains("border-")).collect());
+        styles.collect()
+    };
+    let (first, second) = (
+        lines(&first),
+        lines(&table(&other, Area::parse("B2:D4").unwrap())),
+    );
+    assert!(first[0].contains("2px solid #112233"), "{first:?}");
+    assert_eq!(first, second);
+}
+
+#[test]
 fn pasted_values_leave_formulas_and_looks_behind() {
     let mut rt = workbook(json!([[2, "=A1*3"]]));
     click(&mut rt, "B1");

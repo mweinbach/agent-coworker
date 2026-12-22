@@ -787,6 +787,7 @@ impl Reader<'_> {
             fill: props.fill.flatten(),
             align: None,
             vertical_align: props.vertical_align,
+            lines: [None; 4],
         };
         for _ in 0..count("number-columns-repeated").min(MAX_COLUMNS) {
             self.items += 1;

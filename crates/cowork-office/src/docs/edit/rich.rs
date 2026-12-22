@@ -607,6 +607,7 @@ static BLANK: Cell = Cell {
     fill: None,
     align: None,
     vertical_align: None,
+    lines: [None; 4],
 };
 
 fn blank<'a>(column: usize) -> Placed<'a> {
@@ -919,6 +920,7 @@ impl Reading<'_> {
                         CellAlign::Center => Some(VerticalAlign::Middle),
                         CellAlign::Bottom => Some(VerticalAlign::Bottom),
                     },
+                    lines: [None; 4],
                 });
             }
             rows.push(cells);

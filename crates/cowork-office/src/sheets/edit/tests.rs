@@ -6,6 +6,7 @@ use crate::sheets::package::Package;
 use crate::sheets::write::blank_xlsx;
 
 mod charts;
+mod clips;
 mod html;
 mod moving;
 
@@ -681,6 +682,11 @@ fn the_example_of_every_operation_works() {
         {"op": "set", "range": "Budget!A2:F41", "value": 2025},
     ]);
     let mut ops = parse_ops(&first).unwrap();
+    // Tools read the picture that the example names.
+    let mut examples = examples;
+    for example in examples.iter_mut().filter(|e| e["path"].is_string()) {
+        example["data"] = json!(data_encoding::BASE64.encode(&clips::picture(1)));
+    }
     ops.extend(parse_ops(&json!(examples)).unwrap());
     edit_xlsx(&blank, &ops).unwrap_or_else(|e| panic!("{e}"));
 }

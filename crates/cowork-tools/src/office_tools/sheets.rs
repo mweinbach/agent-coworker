@@ -15,6 +15,7 @@ use cowork_office::sheets::text::{Show, grid};
 use cowork_office::sheets::{describe, layout, read, write};
 use serde_json::{Map, Value, json};
 
+use super::sheet_files::embed;
 use super::{
     MAX_RENDERED_PAGES, Target, create_file, file_text, rendered_pages, required_str, with_file,
     write_file,
@@ -56,7 +57,7 @@ fn place(args: &Map<String, Value>) -> Result<(Option<String>, Option<Area>), St
     Ok((named.or(sheet), Some(area)))
 }
 
-fn sheet_index(book: &Workbook, name: Option<&str>) -> Result<usize, String> {
+pub(super) fn sheet_index(book: &Workbook, name: Option<&str>) -> Result<usize, String> {
     match name {
         Some(name) => book
             .sheet_index(name)
@@ -256,6 +257,7 @@ fn report_text(report: &EditReport, notes: &[String]) -> String {
 /// Every field that some operation has. What each operation takes is in the text of "op".
 fn fields() -> Value {
     let text = || json!({ "type": "string" });
+    let or_null = || json!({ "type": ["string", "null"] });
     let flag = || json!({ "type": "boolean" });
     let whole = || json!({ "type": "integer", "minimum": 0 });
     let number = || json!({ "type": "number" });
@@ -264,7 +266,7 @@ fn fields() -> Value {
     let color = || json!({ "type": "string", "description": "Such as '#1F3864'." });
     let column = || json!({ "type": ["string", "integer"] });
     let looks = [
-        ("number_format", text()),
+        ("number_format", or_null()),
         ("bold", flag()),
         ("italic", flag()),
         ("underline", flag()),
@@ -383,10 +385,20 @@ fn fields() -> Value {
             }),
         ),
         ("categories", text()),
-        ("title", text()),
-        ("x_title", text()),
-        ("y_title", text()),
+        ("title", or_null()),
+        ("x_title", or_null()),
+        ("y_title", or_null()),
         ("legend", text()),
+        (
+            "colors",
+            json!({ "type": "array", "items": { "type": ["string", "null"] } }),
+        ),
+        ("nth", json!({ "type": "integer", "minimum": 1 })),
+        ("dx", number()),
+        ("dy", number()),
+        ("from_file", text()),
+        ("path", text()),
+        ("alt_text", text()),
         ("stacked", flag()),
         ("labels", flag()),
         ("refers_to", text()),
@@ -446,7 +458,7 @@ impl BuiltinTool for SheetEditTool {
     }
 
     fn description(&self) -> &str {
-        "Edit an Excel spreadsheet or workbook (.xlsx, .xlsm) or a CSV/TSV file: set cells and formulas, format, insert or delete rows and columns, sort, add sheets, tables, charts, conditional formatting, validation, and print settings. Formulas are recalculated, and everything else in the file stays as it is. Also converts: an .xls, .xlsb, .ods, or .csv file with an 'output' that ends in .xlsx, or a sheet to .csv."
+        "Edit an Excel spreadsheet or workbook (.xlsx, .xlsm) or a CSV/TSV file: set cells and formulas, format, insert or delete rows and columns, sort, add sheets, tables, charts, pictures, conditional formatting, validation, and print settings. Formulas are recalculated, and everything else in the file stays as it is. Also converts: an .xls, .xlsb, .ods, or .csv file with an 'output' that ends in .xlsx, or a sheet to .csv."
     }
 
     fn input_schema(&self) -> Value {
@@ -466,11 +478,16 @@ impl BuiltinTool for SheetEditTool {
 
     async fn execute(
         &self,
-        args: Map<String, Value>,
+        mut args: Map<String, Value>,
         ctx: &ToolExecutionContext,
     ) -> ToolResult<ToolOutput> {
         let file = required_str(&args, "file")?.to_owned();
         let target = Target::from_args(&args)?;
+        let result = match &target {
+            Target::InPlace => &file,
+            Target::New(path) => path,
+        };
+        embed(ctx, &mut args, result).await?;
         let ops = operations(&args)?;
         let sheet = text_arg(&args, "sheet").map(str::to_owned);
         let output = match &target {
@@ -607,10 +624,11 @@ impl BuiltinTool for SheetCreateTool {
 
     async fn execute(
         &self,
-        args: Map<String, Value>,
+        mut args: Map<String, Value>,
         ctx: &ToolExecutionContext,
     ) -> ToolResult<ToolOutput> {
         let output = required_str(&args, "output")?.to_owned();
+        embed(ctx, &mut args, &output).await?;
         let (names, ops) = new_sheets(&args)?;
         let target = output.clone();
         let (path, answer) = create_file(ctx, &output, move || {
@@ -1032,6 +1050,84 @@ mod tests {
             assert!(
                 answer.contains("error") && answer.contains(part),
                 "{args}: {answer}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn charts_and_pictures_are_copied_between_files() {
+        let bench = Bench::new();
+        let page = cowork_office::render::RasterPage {
+            width: 4,
+            height: 2,
+            rgba: vec![255; 32],
+        };
+        let png = cowork_office::render::encode_png(&page).unwrap();
+        fs::write(bench.path("logo.png"), png).unwrap();
+        fs::create_dir(bench.path("sub")).unwrap();
+        let made = bench.call("sheet_create", json!({
+            "output": "my costs.xlsx",
+            "sheets": [{ "name": "Costs", "values": [["Item", "Amount"], ["Rent", 1200], ["Power", 80.5]] }],
+            "operations": [
+                { "op": "add_chart", "sheet": "Costs", "type": "column", "range": "A1:B3", "at": "D2" },
+                { "op": "add_picture", "path": "logo.png", "at": "Costs!A8" }
+            ]
+        })).await;
+        has(&made, &["Added \"Picture 1\" at Costs!A8"]);
+        for (output, address) in [
+            ("b.xlsx", "Target=\"my%20costs.xlsx\""),
+            ("sub/c.xlsx", "Target=\"file:///"),
+        ] {
+            let copied = bench.call("sheet_create", json!({
+                "output": output,
+                "operations": [
+                    { "op": "copy_drawing", "from_file": "my costs.xlsx", "name": "Chart 1", "to": "Sheet1!B2" },
+                    { "op": "copy_drawing", "from_file": "my costs.xlsx", "name": "Picture 1", "to": "Sheet1!B30", "dx": 4 }
+                ]
+            })).await;
+            has(
+                &copied,
+                &[
+                    "Added \"Chart 1\" at Sheet1!B2",
+                    "stay in my costs.xlsx",
+                    "Added \"Picture 1\"",
+                ],
+            );
+            let bytes = fs::read(bench.path(output)).unwrap();
+            let part = "xl/externalLinks/_rels/externalLink1.xml.rels";
+            let links = cowork_office::sheets::part_bytes(&bytes, part).unwrap();
+            assert!(
+                String::from_utf8(links).unwrap().contains(address),
+                "{address}"
+            );
+        }
+        for (op, part) in [
+            (
+                json!({ "op": "add_picture", "path": "no.png", "at": "A1" }),
+                "no.png",
+            ),
+            (
+                json!({ "op": "add_picture", "path": "/etc/hosts", "at": "A1" }),
+                "readRoots",
+            ),
+            (
+                json!({ "op": "copy_drawing", "from_file": "my costs.xlsx", "name": "Chart 9", "to": "A1" }),
+                "Chart 1, Picture 1",
+            ),
+            (
+                json!({ "op": "copy_drawing", "from_file": "my costs.xlsx", "name": "Chart 1" }),
+                "Give the cell",
+            ),
+        ] {
+            let answer = bench
+                .call(
+                    "sheet_edit",
+                    json!({ "file": "b.xlsx", "in_place": true, "operations": [op] }),
+                )
+                .await;
+            assert!(
+                answer.contains("error") && answer.contains(part),
+                "{answer}"
             );
         }
     }

@@ -17,11 +17,11 @@ const EXTENDED: &[&str] = &[
 ];
 
 #[derive(Clone, Copy)]
-struct Cut {
-    source: usize,
-    target: usize,
-    from: Area,
-    to: Area,
+pub struct Cut {
+    pub source: usize,
+    pub target: usize,
+    pub from: Area,
+    pub to: Area,
 }
 
 impl Cut {
@@ -29,7 +29,7 @@ impl Cut {
         self.source == self.target
     }
 
-    fn moved(self, area: Area) -> Area {
+    pub fn moved(self, area: Area) -> Area {
         let row = |row: u32| row - self.from.top + self.to.top;
         let col = |col: u32| col - self.from.left + self.to.left;
         Area {
@@ -323,7 +323,7 @@ fn update_counts(root: &mut Element) {
 }
 
 /// Makes an element fit into another sheet, which can use other names for the same things.
-struct Fit {
+pub struct Fit {
     is_same_sheet: bool,
     old: String,
     new: String,
@@ -332,7 +332,7 @@ struct Fit {
 }
 
 impl Fit {
-    fn between(source: &Element, target: &Element, is_same_sheet: bool) -> Self {
+    pub fn between(source: &Element, target: &Element, is_same_sheet: bool) -> Self {
         let missing = source
             .attrs()
             .filter(|(name, value)| {
@@ -348,7 +348,7 @@ impl Fit {
         }
     }
 
-    fn apply(&self, item: &mut Element) {
+    pub fn apply(&self, item: &mut Element) {
         if self.is_same_sheet {
             return;
         }
@@ -537,13 +537,6 @@ impl Editor<'_> {
                 ));
             }
         }
-        if !cut.is_same_sheet()
-            && let Some(note) = self.note_in(source, from)?
-        {
-            return Err(format!(
-                "{note} has a note or comment, which cannot go to another sheet. Move the cells on their own sheet, or copy them."
-            ));
-        }
         Ok(())
     }
 
@@ -574,28 +567,6 @@ impl Editor<'_> {
             }
         }
         Ok(())
-    }
-
-    /// The first cell of an area that has a note or a comment.
-    fn note_in(&mut self, sheet: usize, area: Area) -> Result<Option<String>, String> {
-        let part = self.file.sheets[sheet].part.clone();
-        for link in self.file.package.relationships(&part)? {
-            let is_list = matches!(link.kind.as_str(), "comments" | "threadedComment");
-            if !is_list || link.external || !self.file.package.contains(&link.target) {
-                continue;
-            }
-            let mut found = None;
-            self.document(&link.target)?.root.walk(&mut |e| {
-                let at = e.attr("ref").and_then(|r| Area::parse(&r));
-                if let Some(at) = at.filter(|a| area.covers(*a)) {
-                    found.get_or_insert(at);
-                }
-            });
-            if let Some(at) = found {
-                return Ok(Some(self.name_of(sheet, at)));
-            }
-        }
-        Ok(None)
     }
 
     fn relocate(&mut self, cut: Cut) -> Result<(), String> {
@@ -673,6 +644,8 @@ impl Editor<'_> {
         self.move_tables(cut)?;
         if cut.is_same_sheet() {
             self.move_parts(cut)?;
+        } else {
+            self.move_notes_across(cut)?;
         }
         self.rewrite_pivots(&names[0], |source| {
             let area = source.attr("ref").and_then(|r| Area::parse(&r));

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use super::Align;
+use super::lines::{self, Line};
 
 /// Rules kept from the style sheets of one copy.
 const MAX_RULES: usize = 5_000;
@@ -47,6 +48,8 @@ pub(super) struct Css {
     pub right_to_left: Option<bool>,
     pub page_break: Option<bool>,
     pub border: Option<bool>,
+    /// `Some(None)` is a line that was taken away.
+    pub lines: [Option<Option<Line>>; 4],
 }
 
 impl Css {
@@ -69,6 +72,9 @@ impl Css {
         }
         take!(bold italic underline strike raised vertical color background font size align hidden
             pre width height marker mso_list right_to_left page_break border);
+        for (line, over) in self.lines.iter_mut().zip(over.lines) {
+            *line = over.or(*line);
+        }
     }
 
     fn set(&mut self, name: &str, value: &str) {
@@ -131,6 +137,9 @@ impl Css {
                     .any(|style| word.contains(style));
                 let is_drawn = is_drawn && !word.starts_with("0px") && !word.starts_with("0 ");
                 self.border = Some(is_drawn || self.border == Some(true));
+                for side in lines::sides(name).unwrap_or_default() {
+                    self.lines[*side] = Some(lines::line(word));
+                }
             }
             _ => {}
         }

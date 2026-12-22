@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value as Json;
 
+use super::DrawingClip;
+
 /// Tells a field that is null from one that is missing.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
@@ -321,6 +323,15 @@ pub enum Action {
         range: Option<String>,
         series: Option<Vec<SeriesSpec>>,
         categories: Option<String>,
+        legend: Option<String>,
+        #[serde(default, deserialize_with = "present")]
+        x_title: Option<Option<String>>,
+        #[serde(default, deserialize_with = "present")]
+        y_title: Option<Option<String>>,
+        labels: Option<bool>,
+        colors: Option<Vec<Option<String>>>,
+        #[serde(default, deserialize_with = "present")]
+        number_format: Option<Option<String>>,
     },
     PlaceDrawing {
         sheet: Option<String>,
@@ -331,6 +342,39 @@ pub enum Action {
         dy: Option<f64>,
         width: Option<f64>,
         height: Option<f64>,
+    },
+    /// Another copy in the same workbook.
+    CopyDrawing {
+        sheet: Option<String>,
+        name: String,
+        nth: Option<usize>,
+        to: Option<String>,
+        dx: Option<f64>,
+        dy: Option<f64>,
+        /// The workbook it comes from. Whoever has the files turns this into `paste_drawing`.
+        from_file: Option<String>,
+    },
+    /// Puts down what was taken out of a workbook, which can be another one.
+    PasteDrawing {
+        sheet: Option<String>,
+        at: String,
+        dx: Option<f64>,
+        dy: Option<f64>,
+        clip: Box<DrawingClip>,
+    },
+    AddPicture {
+        sheet: Option<String>,
+        at: String,
+        dx: Option<f64>,
+        dy: Option<f64>,
+        width: Option<f64>,
+        height: Option<f64>,
+        name: Option<String>,
+        alt_text: Option<String>,
+        /// The picture as base64.
+        data: Option<String>,
+        /// Whoever has the files reads this one and gives its `data`.
+        path: Option<String>,
     },
     DeleteDrawing {
         sheet: Option<String>,
@@ -549,12 +593,22 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "change_chart",
         r#"{"op":"change_chart","sheet":"Budget","name":"Chart 1","type":"line","title":"Costs so far","range":"Budget!A1:B13"}"#,
-        r#"Give only what changes: "type", "title" (null removes it), and the data as in add_chart. Colors, axes, and other settings stay where the new type has them."#,
+        r##"Give only what changes: "type", "title", "x_title", and "y_title" (null removes one), "legend", "labels" (true or false), "number_format", and the data as in add_chart. "colors" has one color for each series, or for each slice of a round chart, such as ["#1F4E78", null]; null keeps one. Everything else stays where the new type has it."##,
     ),
     (
         "place_drawing",
         r#"{"op":"place_drawing","sheet":"Budget","name":"Chart 1","at":"H4","width":520,"height":300}"#,
         r#"Moves or resizes a chart, picture, or shape. "dx" and "dy" are points from the corner of the cell "at". Without "at" it stays where it is. When several have the same name, "nth" (1, 2, ...) says which one, also in change_chart and delete_drawing."#,
+    ),
+    (
+        "copy_drawing",
+        r#"{"op":"copy_drawing","sheet":"Budget","name":"Chart 1","to":"Notes!B2"}"#,
+        r#"Puts another copy of a chart, picture, or shape on a sheet. A chart keeps showing the same cells. Without "to" it goes next to the original. "from_file" names another workbook to copy from; a chart then keeps its values and is linked to that file."#,
+    ),
+    (
+        "add_picture",
+        r#"{"op":"add_picture","sheet":"Budget","path":"logo.png","at":"H2","width":120,"alt_text":"Company logo"}"#,
+        r#"PNG, JPEG, GIF, BMP, TIFF, EMF, or WMF. Sizes are in points; with only one of "width" and "height" the other follows. Optional: "name", "dx", "dy"."#,
     ),
     (
         "delete_drawing",
@@ -583,6 +637,14 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// What the app writes after a copy. Nobody writes such a clip by hand, so the list above is without
+/// it.
+const PASTE: (&str, &str, &str) = (
+    "paste_drawing",
+    r#"{"op":"paste_drawing","at":"Budget!B2","clip":{}}"#,
+    "",
+);
+
 fn parse_op(json: &Json) -> Result<EditOp, String> {
     let object = json
         .as_object()
@@ -591,7 +653,8 @@ fn parse_op(json: &Json) -> Result<EditOp, String> {
         .get("op")
         .and_then(Json::as_str)
         .ok_or("\"op\" is missing. It names the operation, such as \"set\".")?;
-    let Some((_, example, more)) = USAGE.iter().find(|u| u.0 == name) else {
+    let known = USAGE.iter().chain([&PASTE]).find(|u| u.0 == name);
+    let Some((_, example, more)) = known else {
         let names: Vec<&str> = USAGE.iter().map(|u| u.0).collect();
         return Err(format!(
             "There is no operation \"{name}\". Use one of: {}.",

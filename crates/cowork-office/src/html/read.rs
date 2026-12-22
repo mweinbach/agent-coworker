@@ -676,6 +676,7 @@ impl Reader {
                     _ => None,
                 }
             }),
+            lines: css.lines.map(Option::flatten),
             blocks: Vec::new(),
         };
         if let Some(table) = self.tables.last_mut() {

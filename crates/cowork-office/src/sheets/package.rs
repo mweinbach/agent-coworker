@@ -23,7 +23,17 @@ pub struct Relationship {
     pub id: String,
     /// The last word of the type, such as `worksheet`.
     pub kind: String,
+    /// The type as it is written, which starts with a web address.
+    pub full_kind: String,
     /// A part of the package, or an address outside it.
+    pub target: String,
+    pub external: bool,
+}
+
+/// A connection of a new part that keeps its id, because the part names it.
+pub struct NewLink {
+    pub id: String,
+    pub kind: String,
     pub target: String,
     pub external: bool,
 }
@@ -202,6 +212,7 @@ impl<'a> Package<'a> {
             Some(Relationship {
                 id: e.attr("Id")?,
                 kind: e.attr("Type")?.rsplit('/').next()?.to_owned(),
+                full_kind: e.attr("Type")?,
                 target: if external {
                     target
                 } else {
@@ -211,6 +222,25 @@ impl<'a> Package<'a> {
             })
         };
         Ok(doc.root.all("Relationship").filter_map(read).collect())
+    }
+
+    /// Writes the connections of a new part.
+    pub fn set_relationships(&mut self, owner: &str, links: &[NewLink]) {
+        let mut root = Element::new("Relationships").with("xmlns", PACKAGE_RELATIONSHIPS);
+        for link in links {
+            let mut e = Element::new("Relationship")
+                .with("Id", &link.id)
+                .with("Type", &link.kind);
+            if link.external {
+                e.set_attr("Target", &link.target);
+                e.set_attr("TargetMode", "External");
+            } else {
+                e.set_attr("Target", &format!("/{}", link.target));
+            }
+            root.push(e);
+        }
+        let part = relationship_part_path(owner);
+        self.set(&part, Document::new(root).to_xml());
     }
 
     fn add_link(
@@ -286,6 +316,23 @@ impl<'a> Package<'a> {
         edit(&mut doc.root);
         self.set(CONTENT_TYPES, doc.to_xml());
         Ok(())
+    }
+
+    /// The content type of a part, by its own entry or that of its extension.
+    pub fn content_type(&mut self, part: &str) -> Result<Option<String>, String> {
+        let Some(doc) = self.document(CONTENT_TYPES)? else {
+            return Ok(None);
+        };
+        let name = format!("/{part}");
+        let extension = part.rsplit('.').next().unwrap_or_default();
+        let find = |kind: &str, attr: &str, value: &str| {
+            let entry = doc
+                .root
+                .all(kind)
+                .find(|e| e.attr(attr).is_some_and(|v| v.eq_ignore_ascii_case(value)));
+            entry.and_then(|e| e.attr("ContentType"))
+        };
+        Ok(find("Override", "PartName", &name).or_else(|| find("Default", "Extension", extension)))
     }
 
     /// Adds a part with its content type.

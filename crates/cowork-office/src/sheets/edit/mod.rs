@@ -5,7 +5,10 @@
 
 mod cells;
 mod chart;
+mod chart_look;
+mod clip;
 mod drawings;
+mod notes;
 mod objects;
 mod ops;
 mod relocate;
@@ -24,6 +27,7 @@ use super::sheet_xml::{SheetXml, text_element};
 use super::styles::StyleSheet;
 use super::xlsx::{KnownParts, XlsxFile};
 use super::xml::{Document, Element};
+pub use clip::{DrawingClip, Which, link_address};
 use objects::TableFile;
 pub use ops::{EditOp, USAGE, parse_ops};
 

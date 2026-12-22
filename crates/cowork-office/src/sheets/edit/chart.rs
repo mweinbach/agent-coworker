@@ -102,7 +102,7 @@ pub fn val(name: &str, value: impl std::fmt::Display) -> Element {
     c(name).with("val", value)
 }
 
-fn solid(color: &str) -> Element {
+pub fn solid(color: &str) -> Element {
     a("solidFill").with_child(a("srgbClr").with("val", color))
 }
 
@@ -119,7 +119,7 @@ fn no_line() -> Element {
 }
 
 /// Text with a size in hundredths of a point.
-fn rich(text: &str, size: u32, bold: bool, rotated: bool) -> Element {
+pub fn rich(text: &str, size: u32, bold: bool, rotated: bool) -> Element {
     let look = |name: &str| {
         a(name)
             .with("lang", "en-US")
@@ -183,6 +183,30 @@ fn series_color(index: usize, own: Option<&str>) -> Element {
     }
 }
 
+/// Labels with the values, or with the parts of a whole.
+pub fn label_settings(is_round: bool, format: Option<&str>) -> Element {
+    let mut labels = c("dLbls");
+    if let Some(format) = format {
+        labels.push(
+            c("numFmt")
+                .with("formatCode", format)
+                .with("sourceLinked", 0),
+        );
+    }
+    labels.push(small_text());
+    for (name, on) in [
+        ("showLegendKey", false),
+        ("showVal", !is_round),
+        ("showCatName", false),
+        ("showSerName", false),
+        ("showPercent", is_round),
+        ("showBubbleSize", false),
+    ] {
+        labels.push(val(name, u8::from(on)));
+    }
+    labels
+}
+
 impl NewChart<'_> {
     pub fn is_round(&self) -> bool {
         matches!(self.kind, "pie" | "doughnut")
@@ -236,7 +260,8 @@ impl NewChart<'_> {
             }
         }
         if self.labels {
-            e.push(self.label_settings());
+            let format = self.number_format.filter(|_| !self.is_round());
+            e.push(label_settings(self.is_round(), format));
         }
         if let Some(categories) = &self.categories {
             let is_scatter = self.kind == "scatter";
@@ -259,30 +284,6 @@ impl NewChart<'_> {
             e.push(val("smooth", 0));
         }
         e
-    }
-
-    fn label_settings(&self) -> Element {
-        let mut labels = c("dLbls");
-        if let Some(format) = self.number_format.filter(|_| !self.is_round()) {
-            labels.push(
-                c("numFmt")
-                    .with("formatCode", format)
-                    .with("sourceLinked", 0),
-            );
-        }
-        labels.push(small_text());
-        let round = self.is_round();
-        for (name, on) in [
-            ("showLegendKey", false),
-            ("showVal", !round),
-            ("showCatName", false),
-            ("showSerName", false),
-            ("showPercent", round),
-            ("showBubbleSize", false),
-        ] {
-            labels.push(val(name, u8::from(on)));
-        }
-        labels
     }
 
     pub fn plot(&self, points: usize) -> Element {

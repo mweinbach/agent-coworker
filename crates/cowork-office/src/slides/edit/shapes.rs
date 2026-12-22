@@ -11,7 +11,7 @@ use super::clip::reconnect;
 use super::words::{BoxFormat, ParagraphFormat, RunFormat, body_of, write_text};
 use super::{Args, Editor, Named, at_mut, element_at};
 use crate::render::Rect;
-use crate::render::image::ImageData;
+use crate::render::image::{ImageData, picture_type};
 use crate::slides::deck::Placeholder;
 use crate::slides::geometry::{is_preset, preset_names};
 use crate::slides::theme::contrast;
@@ -1075,24 +1075,6 @@ impl Editor<'_> {
             (kinds.contains(&own.kind.as_str()) && empty && s.kind != "picture").then_some(s.id)
         })
     }
-}
-
-/// The file type of a picture PowerPoint can show.
-fn picture_type(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
-    let types: [(&[u8], _); 8] = [
-        (b"\x89PNG", ("png", "image/png")),
-        (b"\xff\xd8", ("jpeg", "image/jpeg")),
-        (b"GIF8", ("gif", "image/gif")),
-        (b"BM", ("bmp", "image/bmp")),
-        (b"II*\0", ("tiff", "image/tiff")),
-        (b"MM\0*", ("tiff", "image/tiff")),
-        (b"\x01\0\0\0", ("emf", "image/x-emf")),
-        (b"\xd7\xcd\xc6\x9a", ("wmf", "image/x-wmf")),
-    ];
-    types
-        .into_iter()
-        .find(|(head, _)| bytes.starts_with(head))
-        .map(|(_, kind)| kind)
 }
 
 /// PowerPoint's name for a shape.

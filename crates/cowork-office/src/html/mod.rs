@@ -11,6 +11,7 @@
 //! class, which is what these programs write.
 
 mod css;
+mod lines;
 mod read;
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,7 @@ mod write;
 
 use std::sync::Arc;
 
+pub use lines::{Line, LineKind, Lines};
 pub use read::read;
 pub use write::write;
 
@@ -166,6 +168,8 @@ pub struct Cell {
     pub fill: Option<[u8; 3]>,
     pub align: Option<Align>,
     pub vertical_align: Option<VerticalAlign>,
+    /// The lines that the cell has by itself.
+    pub lines: Lines,
 }
 
 impl Default for Cell {
@@ -177,6 +181,7 @@ impl Default for Cell {
             fill: None,
             align: None,
             vertical_align: None,
+            lines: Lines::default(),
         }
     }
 }

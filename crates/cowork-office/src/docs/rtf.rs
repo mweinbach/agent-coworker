@@ -826,6 +826,7 @@ fn table(rows: Vec<Row>, has_borders: bool) -> Table {
                     fill: shape.fill,
                     align: None,
                     vertical_align: shape.vertical_align,
+                    lines: [None; 4],
                 };
                 out.push((start, cell, shape.is_covered, shape.is_tall));
             }

@@ -181,7 +181,7 @@ fn looks_merges_links_and_notes_go_along() {
 }
 
 #[test]
-fn links_reach_another_sheet_and_notes_are_refused() {
+fn links_and_notes_reach_another_sheet() {
     let bytes = edit(
         &budget(),
         json!([{"op": "link", "range": "Budget!A2", "address": "https://example.com/desk"}]),
@@ -198,8 +198,40 @@ fn links_reach_another_sheet_and_notes_are_refused() {
     let links = text(&bytes, "xl/worksheets/_rels/sheet2.xml.rels");
     assert!(links.contains("https://example.com/desk"), "{links}");
 
-    let error = refused(&annotated(), "Budget!A2:B2", "Notes!A5");
-    assert!(error.contains("Budget!A2 has a note"), "{error}");
+    let noted = |sheet: &Sheet| -> Vec<(u32, u32, String, String)> {
+        let list = sheet.comments.iter();
+        list.map(|c| (c.row, c.col, c.author.clone(), c.text.clone()))
+            .collect()
+    };
+    let start = annotated();
+    let bytes = moved(&start, "Budget!A2:B2", "Notes!B5");
+    let book = read(&bytes);
+    let own = |row, col| (row, col, "A".to_owned(), "About the desk".to_owned());
+    assert_eq!(noted(sheet(&book, "Budget")), []);
+    assert_eq!(noted(sheet(&book, "Notes")), [own(4, 1)]);
+    let note = text(&bytes, "xl/drawings/vmlDrawing2.vml");
+    assert!(
+        note.contains("<x:Row>4</x:Row><x:Column>1</x:Column>"),
+        "{note}"
+    );
+    assert!(!text(&bytes, "xl/drawings/vmlDrawing1.vml").contains("ClientData"));
+    assert!(text(&bytes, "xl/worksheets/sheet2.xml").contains("legacyDrawing"));
+    let talk = text(&bytes, "xl/threadedComments/threadedComment2.xml");
+    assert!(talk.contains(r#"ref="B5" id="{1}""#), "{talk}");
+
+    // Back again, in the parts that are there now. A note under the cells is replaced.
+    let back = moved(&bytes, "Notes!B5", "Budget!A2");
+    assert_eq!(noted(sheet(&read(&back), "Budget")), [own(1, 0)]);
+    assert_eq!(
+        text(&back, "xl/drawings/vmlDrawing1.vml")
+            .matches("ClientData>")
+            .count(),
+        1
+    );
+    let names = Package::open(&back).unwrap().part_names();
+    assert_eq!(names.iter().filter(|n| n.contains("omments")).count(), 4);
+    let covered = moved(&bytes, "Budget!A3", "Notes!B5");
+    assert_eq!(noted(sheet(&read(&covered), "Notes")), []);
 }
 
 #[test]

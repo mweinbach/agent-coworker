@@ -4,14 +4,18 @@
 use std::f32::consts::{FRAC_PI_2, PI};
 
 use cowork_office::render::Rect;
-use cowork_office::slides::{Edge, Part, Pose, Region, TransitionKind};
-use rune::{Color, El, Pixels, SurfaceFit, Tx, el};
+use cowork_office::slides::{
+    Dress, Edge, Paint, Part, Pose, Region, Spot, Style, Tint, TransitionKind,
+};
+use rune::{Color, El, Pixels, SurfaceFit, TextStyle, Tx, col, el, text};
 
 use super::super::media::Clip;
+use super::morph::morph;
 use super::player::{Act, Change, Player};
 use super::press_shape;
 use super::reel::Reel;
 use super::scene::{Actor, Drawn, Morph, Scene, Sprite};
+use super::shade;
 use crate::state::AppState;
 
 /// The soft end of a wipe, as a share of the way.
@@ -20,20 +24,52 @@ const SOFT: f32 = 0.08;
 const DRIFT: f32 = 0.06;
 /// Copies of shapes in one frame. A slide that would need more fades instead.
 const MAX_COPIES: usize = 4_000;
+/// The size of the letters of captions, as a share of the height of the slide.
+const CAPTION: f32 = 0.042;
 
 /// A place in points of the window.
 type Area = [f32; 4];
 
-fn at([x, y, w, h]: Area) -> El {
+pub(super) fn at([x, y, w, h]: Area) -> El {
     el().absolute(x, y).size(w.max(0.0), h.max(0.0))
 }
 
-fn image(area: Area, pixels: &Pixels) -> El {
+pub(super) fn image(area: Area, pixels: &Pixels) -> El {
     at(area).pixels_fit(pixels, SurfaceFit::Stretch)
 }
 
-fn smooth(share: f32) -> f32 {
+pub(super) fn smooth(share: f32) -> f32 {
     share * share * (3.0 - 2.0 * share)
+}
+
+/// What is said, at the bottom of a slide of this height or of a video on it.
+fn caption<'a>(words: impl IntoIterator<Item = &'a str>, height: f32) -> El {
+    let style = TextStyle::new((height * CAPTION).max(9.0), 500.0);
+    let lines = words.into_iter().flat_map(str::lines);
+    let lines = lines.map(|line| {
+        let words = text(line.to_owned()).font(style).color(Color::WHITE);
+        words.wrap()
+    });
+    let around = height * CAPTION * 0.4;
+    let words = col()
+        .center()
+        .px(around * 1.5)
+        .py(around)
+        .radius(around)
+        .fill(Color::BLACK.alpha(0.75))
+        .role("status")
+        .children(lines);
+    col()
+        .key("slides-show-caption")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_end()
+        .px(around)
+        .pb(around * 2.0)
+        .inert()
+        .child(words)
 }
 
 /// One frame of a slide.
@@ -54,9 +90,17 @@ fn pressable(out: El, name: String, shape: String) -> El {
     out.role("button").label(name).on_press(press)
 }
 
+/// Leans an element around its middle.
+fn leaning(out: El, (across, down): (f32, f32)) -> El {
+    if (across, down) == (0.0, 0.0) {
+        return out;
+    }
+    out.transform_matrix([1.0, down, across, 1.0, 0.0, 0.0])
+}
+
 /// Turns, mirrors, and stretches an element around its middle. `along` is the turn, in degrees, of
 /// the sides that `scale` stretches.
-fn transformed(out: El, scale: (f32, f32), along: f32, turn: f32) -> El {
+pub(super) fn transformed(out: El, scale: (f32, f32), along: f32, turn: f32) -> El {
     if turn == 0.0 && scale == (1.0, 1.0) {
         return out;
     }
@@ -183,7 +227,7 @@ fn masked(
 }
 
 impl Frame<'_> {
-    fn pose(&self, shape: &str, part: Part, frame: Rect) -> Pose {
+    pub(super) fn pose(&self, shape: &str, part: Part, frame: Rect) -> Pose {
         let (w, h) = (self.scene.width, self.scene.height);
         let base = Rect::new(frame.x / w, frame.y / h, frame.w / w, frame.h / h);
         let timeline = &self.scene.timeline;
@@ -192,8 +236,43 @@ impl Frame<'_> {
             .pose(timeline, (shape, part), base, self.now)
     }
 
+    /// The pose of a word or letter of a paragraph.
+    fn bit_pose(&self, text: (&str, usize), spot: &Spot, bit: &Sprite) -> Pose {
+        let (w, h) = (self.scene.width, self.scene.height);
+        let f = bit.frame;
+        let base = Rect::new(f.x / w, f.y / h, f.w / w, f.h / h);
+        let playing = &self.act.playing;
+        playing.pose_text(&self.scene.timeline, text, spot, base, self.now)
+    }
+
+    /// Whether a shape in this pose looks as the slide draws it, wherever it is.
+    pub(super) fn is_at_rest(&self, actor: &Actor, pose: &Pose) -> bool {
+        let id = &actor.shape.id;
+        let (shift, turn) = (pose.shift, pose.turn);
+        let still = Pose {
+            shift,
+            turn,
+            ..Pose::default()
+        };
+        let mut sprites = actor.sprites.iter();
+        *pose == still
+            && sprites.all(|own| match own.part {
+                None => true,
+                Some(part) => {
+                    let mut bits = own.bits.iter();
+                    let is_still = |(spot, bit): &(Spot, Sprite)| {
+                        let Part::Paragraphs(n, _) = part else {
+                            return true;
+                        };
+                        self.bit_pose((id, n), spot, bit) == Pose::default()
+                    };
+                    self.pose(id, part, own.frame) == Pose::default() && bits.all(is_still)
+                }
+            })
+    }
+
     /// The middle of `frame` in a pose, in points of the slide.
-    fn middle(&self, pose: &Pose, frame: Rect) -> (f32, f32) {
+    pub(super) fn middle(&self, pose: &Pose, frame: Rect) -> (f32, f32) {
         (
             frame.x + frame.w / 2.0 + pose.shift.0 * self.scene.width,
             frame.y + frame.h / 2.0 + pose.shift.1 * self.scene.height,
@@ -225,41 +304,106 @@ impl Frame<'_> {
         ];
         let mirror = (pose.scale.0.signum(), pose.scale.1.signum());
         let out = transformed(at(place), mirror, 0.0, pose.turn);
-        Some(out.layer_opacity(pose.opacity).child(content(own)))
+        let mut inner = content(own);
+        if pose.lean != (0.0, 0.0) {
+            inner = leaning(at([0.0, 0.0, w, h]), pose.lean).child(inner);
+        }
+        Some(out.layer_opacity(pose.opacity).child(inner))
     }
 
     /// The picture of a part, inside of an element that starts at `from`.
-    fn sprite(&self, sprite: &Sprite, from: (f32, f32), zoom: (f32, f32), pose: &Pose) -> El {
-        let r = sprite.rect;
-        let area = [
-            (r.x - from.0) * zoom.0,
-            (r.y - from.1) * zoom.1,
-            r.w * zoom.0,
-            r.h * zoom.1,
-        ];
-        let colors = pose.colors.iter().filter_map(|(paint, to, share)| {
-            let mut own = sprite.colors.iter();
-            let (.., pixels) = own.find(|(p, c, _)| (p, c) == (paint, to))?;
-            Some((pixels, *share))
+    fn sprite(&self, sprite: &Sprite, from: (f32, f32), zoom: (f32, f32), dress: &Dress) -> El {
+        let area = |r: &Rect| {
+            [
+                (r.x - from.0) * zoom.0,
+                (r.y - from.1) * zoom.1,
+                r.w * zoom.0,
+                r.h * zoom.1,
+            ]
+        };
+        let find = |styles: &[Style], color: Option<(Paint, Tint)>| {
+            let mut own = sprite.looks.iter();
+            let own = own.find(|(own, ..)| own.styles == styles && own.color == color);
+            own.map(|(_, rect, pixels)| image(area(rect), pixels))
+        };
+        // New colors cover the picture. Letters in another form take its place.
+        let dressed = |styles: &[Style]| {
+            let own = find(styles, None);
+            let own = own.unwrap_or_else(|| image(area(&sprite.rect), &sprite.pixels));
+            let colors = dress.colors.iter().filter_map(|(paint, tint, share)| {
+                let color = Some((*paint, *tint));
+                let own = find(styles, color).or_else(|| find(&[], color))?;
+                Some(own.layer_opacity(*share))
+            });
+            // New letters would leave the old ones to be seen around their edges.
+            let is_text = matches!(sprite.part, Some(Part::Paragraphs(..)));
+            let is_new = |(paint, tint, share): &(Paint, Tint, f32)| {
+                *share >= 1.0 && find(styles, Some((*paint, *tint))).is_some()
+            };
+            let covers = is_text && dress.colors.iter().any(is_new);
+            let own = (!covers).then_some(own);
+            el().absolute(0.0, 0.0).children(own).children(colors)
+        };
+        // The shape around the letters stays as it is.
+        let mut looks = sprite.looks.iter();
+        let has_styles = looks.any(|(own, ..)| !own.styles.is_empty());
+        match dress.before.as_ref().filter(|_| has_styles) {
+            None => dressed(&dress.styles),
+            Some((before, share)) => el()
+                .absolute(0.0, 0.0)
+                .child(dressed(before).layer_opacity(1.0 - share))
+                .child(dressed(&dress.styles).layer_opacity(*share)),
+        }
+    }
+
+    /// The words or letters of a paragraph, inside of an element that starts at `from`.
+    fn bits(
+        &self,
+        shape: &str,
+        (paragraph, sprite): (usize, &Sprite),
+        dress: &Dress,
+        from: (f32, f32),
+        zoom: (f32, f32),
+    ) -> El {
+        let bits = sprite.bits.iter().filter_map(|(spot, bit)| {
+            let f = bit.frame;
+            let pose = self.bit_pose((shape, paragraph), spot, bit);
+            let corner = (f.x, f.y);
+            let dress = pose.dress.over(dress);
+            self.posed(&pose, (f, from), zoom, |zoom| {
+                let picture = || self.sprite(bit, corner, zoom, &dress);
+                let pieces = pose.regions.as_ref().map_or(1, Vec::len);
+                if pieces * sprite.bits.len() > MAX_COPIES {
+                    return picture();
+                }
+                masked(&pose, bit.rect, corner, zoom, &picture)
+            })
         });
-        let whole = [0.0, 0.0, area[2], area[3]];
-        at(area)
-            .child(image(whole, &sprite.pixels))
-            .children(colors.map(|(pixels, share)| image(whole, pixels).layer_opacity(share)))
+        el().absolute(0.0, 0.0).children(bits)
     }
 
     /// The pictures of a shape, inside of an element for its frame.
-    fn sprites(&self, actor: &Actor, zoom: (f32, f32), pose: &Pose) -> El {
+    pub(super) fn sprites(&self, actor: &Actor, zoom: (f32, f32), pose: &Pose) -> El {
         let from = (actor.frame.x, actor.frame.y);
         let sprites = actor.sprites.iter().filter_map(|sprite| {
             let Some(part) = sprite.part else {
-                return Some(self.sprite(sprite, from, zoom, pose));
+                return Some(self.sprite(sprite, from, zoom, &pose.dress));
             };
             let own = self.pose(&actor.shape.id, part, sprite.frame);
             let r = sprite.rect;
             let corner = (sprite.frame.x, sprite.frame.y);
+            let dress = own.dress.over(&pose.dress);
             self.posed(&own, (sprite.frame, from), zoom, |zoom| {
-                let picture = || self.sprite(sprite, corner, zoom, &own);
+                let picture = || match part {
+                    Part::Paragraphs(n, _) if !sprite.bits.is_empty() => {
+                        self.bits(&actor.shape.id, (n, sprite), &dress, corner, zoom)
+                    }
+                    _ => self.sprite(sprite, corner, zoom, &dress),
+                };
+                let pieces = own.regions.as_ref().map_or(1, Vec::len);
+                if pieces * sprite.bits.len() > MAX_COPIES {
+                    return picture();
+                }
                 masked(&own, r, corner, zoom, &picture)
             })
         });
@@ -278,11 +422,18 @@ impl Frame<'_> {
             r.h * zoom.1,
         ]);
         let place = place.rotate(actor.shape.rotation.to_radians());
-        Some(place.child(picture.w_full().h_full()))
+        let words = self.reel.filter(|_| clip.has_captions_on_it());
+        let words = words.and_then(|reel| reel.caption(clip));
+        let (_, height) = self.size();
+        Some(
+            place
+                .child(picture.w_full().h_full())
+                .children(words.map(|words| caption([words], height))),
+        )
     }
 
     /// A shape in its pose, or nothing while it cannot be seen.
-    fn actor(&self, actor: &Actor) -> Option<El> {
+    pub(super) fn actor(&self, actor: &Actor) -> Option<El> {
         let reel = self.reel;
         let clip = reel.and_then(|r| r.of(&self.scene.want.slide, &actor.shape.id));
         if clip.is_some_and(|clip| !clip.is_seen()) {
@@ -304,13 +455,13 @@ impl Frame<'_> {
         let id = &actor.shape.id;
         let out = out.key(format!("slides-show-{id}"));
         let mut triggers = self.scene.timeline.triggers.iter();
-        if clip.is_none() && !triggers.any(|t| t.shape == *id) {
+        if clip.is_none() && !triggers.any(|t| t.cause.is_click_on(id)) {
             return Some(out);
         }
         Some(pressable(out, actor.shape.name.clone(), id.clone()))
     }
 
-    fn piece(&self, piece: &Drawn) -> Option<El> {
+    pub(super) fn piece(&self, piece: &Drawn) -> Option<El> {
         match piece {
             Drawn::Still(sprite) => {
                 let r = sprite.rect;
@@ -321,19 +472,29 @@ impl Frame<'_> {
         }
     }
 
-    fn size(&self) -> (f32, f32) {
+    pub(super) fn size(&self) -> (f32, f32) {
         (self.scene.width * self.zoom, self.scene.height * self.zoom)
     }
 
     /// The whole slide.
     fn slide(&self) -> El {
+        self.pieces(0)
+    }
+
+    /// The slide without what is behind the pieces from `first` on.
+    fn pieces(&self, first: usize) -> El {
         let (w, h) = self.size();
-        let pieces = self.scene.pieces.iter();
+        let pieces = self.scene.pieces.iter().skip(first);
         el().absolute(0.0, 0.0)
             .size(w, h)
             .clip_soft(0.0)
             .children(pieces.filter_map(|piece| self.piece(piece)))
     }
+}
+
+/// A share of the size of a slide to the right and down.
+fn far((x, y): (i8, i8), share: f32, (w, h): (f32, f32)) -> (f32, f32) {
+    (f32::from(x) * share * w, f32::from(y) * share * h)
 }
 
 /// How far from its place something is that comes from an edge.
@@ -373,7 +534,11 @@ fn change(change: &Change, new: &Frame, now: f64) -> El {
     let step = smooth(share);
     let rest = 1.0 - step;
     match change.kind {
-        TransitionKind::Cut => new.slide(),
+        TransitionKind::Cut { .. } => {
+            // Nothing in between, or a moment of darkness.
+            let new = if share >= 0.5 { new.slide() } else { el() };
+            both(None, new)
+        }
         TransitionKind::Fade {
             through_black: false,
         } => both(below(), new.slide().layer_opacity(share)),
@@ -398,22 +563,51 @@ fn change(change: &Change, new: &Frame, now: f64) -> El {
             let old = below().map(|old| moved(out, size, old));
             both(old, moved(away(edge, rest, size), size, new.slide()))
         }
-        TransitionKind::Cover(edge) => {
-            both(below(), moved(away(edge, rest, size), size, new.slide()))
+        TransitionKind::Cover(way) => {
+            both(below(), moved(far(way, -rest, size), size, new.slide()))
         }
-        TransitionKind::Uncover(edge) => {
-            let out = away(edge.opposite(), step, size);
-            let old = below().map(|old| moved(out, size, old));
+        TransitionKind::Uncover(way) => {
+            let old = below().map(|old| moved(far(way, step, size), size, old));
             both(Some(new.slide()), old.unwrap_or_else(el))
         }
-        TransitionKind::Reveal(edge) => {
-            let old = below().filter(|_| share < 0.5).map(|old| {
-                let out = away(edge.opposite(), share * DRIFT, size);
-                moved(out, size, old).layer_opacity(1.0 - share * 2.0)
+        TransitionKind::Reveal {
+            from,
+            through_black,
+        } => {
+            // Through black, one is gone before the other comes.
+            let (leaves, comes) = if through_black {
+                (1.0 - share * 2.0, share * 2.0 - 1.0)
+            } else {
+                (1.0, share)
+            };
+            let old = below().filter(|_| leaves > 0.0).map(|old| {
+                let out = away(from.opposite(), step * DRIFT, size);
+                moved(out, size, old).layer_opacity(leaves)
             });
-            let new = moved(away(edge, (1.0 - share) * DRIFT, size), size, new.slide());
-            both(old, new.layer_opacity(share * 2.0 - 1.0))
+            let new = moved(away(from, rest * DRIFT, size), size, new.slide());
+            both(old, new.layer_opacity(comes))
         }
+        TransitionKind::Shade(own) => {
+            // Until its program is ready, the slides fade.
+            let fade = both(below(), new.slide().layer_opacity(share));
+            let Some(shaded) = &new.scene.shaded else {
+                return fade;
+            };
+            let split = shaded.from.as_deref();
+            let leaving = old.as_ref().map(|act| match split {
+                Some(scene) => Frame { scene, ..*act }.pieces(1),
+                None => act.slide(),
+            });
+            let ground = el().absolute(0.0, 0.0).size(size.0, size.1).clip_soft(0.0);
+            // Before the first slide it is dark.
+            let ground = if leaving.is_none() && !own.kind.moves_content() {
+                ground.fill(Color::BLACK)
+            } else {
+                ground.children(leaving)
+            };
+            both(Some(fade), shade::draw(ground, own, shaded, share))
+        }
+        TransitionKind::Random => both(below(), new.slide().layer_opacity(share)),
         TransitionKind::Zoom { inward: true } => {
             let new = new.slide().scale_xy(step.max(0.01), step.max(0.01));
             both(below(), new.layer_opacity((share * 3.0).min(1.0)))
@@ -426,7 +620,7 @@ fn change(change: &Change, new: &Frame, now: f64) -> El {
             });
             both(Some(new.slide()), old.unwrap_or_else(el))
         }
-        TransitionKind::Morph => match (&new.scene.morph, &old) {
+        TransitionKind::Morph(_) => match (&new.scene.morph, &old) {
             (Some(Morph { from, pairs }), Some(act)) => {
                 let old = Frame {
                     scene: from,
@@ -439,102 +633,8 @@ fn change(change: &Change, new: &Frame, now: f64) -> El {
     }
 }
 
-fn mix(a: f32, b: f32, share: f32) -> f32 {
+pub(super) fn mix(a: f32, b: f32, share: f32) -> f32 {
     a + (b - a) * share
-}
-
-/// Every shape on both slides moves from its old place to the new one, and its look fades over.
-fn morph(old: Frame, new: &Frame, pairs: &[(usize, usize)], share: f32) -> El {
-    let step = smooth(share);
-    let still = |frame: &Frame, opacity: f32| -> Vec<El> {
-        let pieces = frame.scene.pieces.iter();
-        let still = pieces.filter(|piece| matches!(piece, Drawn::Still(_)));
-        let still = still.filter_map(|piece| frame.piece(piece));
-        still.map(|el| el.layer_opacity(opacity)).collect()
-    };
-    let old_actors: Vec<&Actor> = old.scene.actors().collect();
-    let gone = old_actors.iter().enumerate();
-    let gone = gone.filter(|(o, _)| pairs.iter().all(|(own, _)| own != o));
-    let gone = gone.filter_map(|(_, actor)| Some(old.actor(actor)?.layer_opacity(1.0 - share)));
-    let (w, h) = new.size();
-    let mut out = el()
-        .absolute(0.0, 0.0)
-        .size(w, h)
-        .children(still(&old, 1.0))
-        .children(still(new, share))
-        .children(gone);
-    for (n, actor) in new.scene.actors().enumerate() {
-        let from = pairs.iter().find(|(_, own)| *own == n);
-        let from = from.and_then(|(o, _)| old_actors.get(*o));
-        // A shape that was hidden on the old slide appears where it belongs.
-        let from = from.and_then(|from| {
-            let pose = old.pose(&from.shape.id, Part::Whole, from.frame);
-            pose.is_visible.then_some((from, pose))
-        });
-        let Some((from, pose)) = from else {
-            out = out.children(new.actor(actor).map(|el| el.layer_opacity(share)));
-            continue;
-        };
-        let end = new.pose(&actor.shape.id, Part::Whole, actor.frame);
-        if !end.is_visible {
-            continue;
-        }
-        let (ax, ay) = old.middle(&pose, from.frame);
-        let (bx, by) = new.middle(&end, actor.frame);
-        let middle = (
-            mix(ax * old.zoom, bx * new.zoom, step),
-            mix(ay * old.zoom, by * new.zoom, step),
-        );
-        let sides = |frame: &Frame, actor: &Actor, pose: &Pose| {
-            let r = actor.shape.rect;
-            let zoom = frame.zoom;
-            (r.w * pose.scale.0 * zoom, r.h * pose.scale.1 * zoom)
-        };
-        let (a, b) = (sides(&old, from, &pose), sides(new, actor, &end));
-        let size = (mix(a.0, b.0, step), mix(a.1, b.1, step));
-        let turn = end.turn + actor.shape.rotation - pose.turn - from.shape.rotation;
-        // The short way around.
-        let turn = (turn + 180.0).rem_euclid(360.0) - 180.0;
-        // Each look stays whole until the other one covers it.
-        let looks = [
-            (
-                &old,
-                *from,
-                &pose,
-                pose.turn + turn * step,
-                2.0 - share * 2.0,
-            ),
-            (
-                new,
-                actor,
-                &end,
-                end.turn + turn * (step - 1.0),
-                share * 2.0,
-            ),
-        ];
-        for (frame, actor, pose, turn, opacity) in looks {
-            let opacity = opacity.clamp(0.0, 1.0) * pose.opacity;
-            if opacity <= 0.0 {
-                continue;
-            }
-            let (w, h) = (actor.frame.w * frame.zoom, actor.frame.h * frame.zoom);
-            // A line has no height to stretch.
-            let stretch = |to: f32, own: f32| {
-                if own * frame.zoom > 0.5 {
-                    to / (own * frame.zoom)
-                } else {
-                    1.0
-                }
-            };
-            let r = actor.shape.rect;
-            let scale = (stretch(size.0, r.w), stretch(size.1, r.h));
-            let place = at([middle.0 - w / 2.0, middle.1 - h / 2.0, w, h]);
-            let look = transformed(place, scale, actor.shape.rotation, turn);
-            let pictures = frame.sprites(actor, (frame.zoom, frame.zoom), pose);
-            out = out.child(look.layer_opacity(opacity).child(pictures));
-        }
-    }
-    out
 }
 
 /// What a player shows now, `width` points wide. With a `reel` it is a show that takes clicks.
@@ -564,5 +664,9 @@ pub(in super::super) fn stage(
         let out = out.child(picture.w_full().h_full());
         Some(pressable(out, "Video".into(), clip.media.shape.clone()))
     });
-    Some(slide.children(full))
+    let below: Vec<&str> = reel
+        .map(|reel| reel.captions_below().collect())
+        .unwrap_or_default();
+    let below = (!below.is_empty()).then(|| caption(below, new.size().1));
+    Some(slide.children(full).children(below))
 }

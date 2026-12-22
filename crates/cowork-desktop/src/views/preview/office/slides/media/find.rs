@@ -5,7 +5,7 @@ use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use cowork_office::slides::{Deck, Media, MediaFile, probe};
+use cowork_office::slides::{Caption, Deck, Media, MediaFile, captions, probe};
 use rune::media::{MediaSource, MediaStream};
 use url::Url;
 
@@ -22,6 +22,25 @@ pub(in super::super) struct Place {
     pub(super) deck: String,
 }
 
+/// A video or sound with what it plays.
+#[derive(Clone)]
+pub(in super::super) struct Film {
+    pub media: Media,
+    pub source: Result<MediaSource, Problem>,
+    /// The words of every track, in the order of [`Media::captions`].
+    pub captions: Arc<[Vec<Caption>]>,
+}
+
+impl Film {
+    pub fn new(media: Media, source: Result<MediaSource, Problem>) -> Self {
+        Self {
+            media,
+            source,
+            captions: Arc::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(in super::super) enum Problem {
     /// It is on the internet, where nothing is opened without the user.
@@ -33,9 +52,25 @@ pub(in super::super) enum Problem {
     Unknown,
     /// The system could not play it.
     Unplayable,
+    /// The system has nothing to play video and sound with,
+    NoPlayer,
+    /// or not for this format.
+    NoDecoder,
 }
 
 impl Problem {
+    /// What the message of a player that failed means.
+    pub fn of_failure(message: &str) -> Self {
+        let has = |words: &str| message.contains(words);
+        if has("GStreamer runtime library") || has("is not installed") || has("isn't installed") {
+            Self::NoPlayer
+        } else if has("missing GStreamer codec plugin") {
+            Self::NoDecoder
+        } else {
+            Self::Unplayable
+        }
+    }
+
     pub fn message(&self) -> &'static str {
         match self {
             Self::Online(_) => "This video or sound is online, so it does not play here.",
@@ -44,8 +79,14 @@ impl Problem {
                 "This video or sound is linked to a file outside of this workspace. Copy the file next to the presentation and insert it again."
             }
             Self::Unknown => "This file is not a video or sound that can play here.",
-            Self::Unplayable if cfg!(target_os = "linux") => {
-                "This video or sound cannot play. Install GStreamer and its plugins, then try again."
+            Self::NoPlayer if cfg!(windows) => {
+                "Windows has no player for video and sound. Add the Media Feature Pack in Settings, under Optional features, and start Cowork again."
+            }
+            Self::NoPlayer => {
+                "This computer has no player for video and sound. Install GStreamer with its plugins good, bad, and libav, and start Cowork again."
+            }
+            Self::NoDecoder => {
+                "This computer lacks the codec of this file. Install the GStreamer plugin libav (gstreamer1.0-libav on Ubuntu and Debian), and start Cowork again."
             }
             Self::Unplayable => {
                 "This computer cannot play this format. Convert the file to MP4 or MP3 and insert it again."
@@ -68,6 +109,25 @@ impl Place {
         Self {
             workspace: workspace.to_owned(),
             deck: deck.to_owned(),
+        }
+    }
+
+    /// Everything that a video or sound needs in a show. Only captions inside the presentation are
+    /// read.
+    pub fn film(&self, deck: &Deck, media: Media) -> Film {
+        let tracks = media.captions.iter().map(|track| match &track.file {
+            MediaFile::Inside(part) => {
+                let bytes = deck.media_bytes(part);
+                bytes.map_or_else(|_| Vec::new(), |bytes| captions(&bytes))
+            }
+            _ => Vec::new(),
+        });
+        let captions = tracks.collect();
+        let source = self.find(deck, &media);
+        Film {
+            media,
+            source,
+            captions,
         }
     }
 
@@ -103,6 +163,32 @@ impl Place {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_player_that_fails_says_what_to_install() {
+        // The messages of the players on Linux and Windows.
+        for (message, problem) in [
+            (
+                "GStreamer runtime library libgstapp-1.0.so.0 is unavailable (install)",
+                Problem::NoPlayer,
+            ),
+            (
+                "GStreamer element 'playbin3' is not installed; install",
+                Problem::NoPlayer,
+            ),
+            (
+                "Media Foundation isn't installed (a Windows N edition)",
+                Problem::NoPlayer,
+            ),
+            (
+                "Your setup lacks a part (missing GStreamer codec plugin; install)",
+                Problem::NoDecoder,
+            ),
+            ("Could not demultiplex stream.", Problem::Unplayable),
+        ] {
+            assert_eq!(Problem::of_failure(message), problem, "{message}");
+        }
+    }
 
     #[test]
     fn links_become_paths_beside_the_presentation() {

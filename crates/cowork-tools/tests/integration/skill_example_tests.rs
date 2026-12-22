@@ -84,6 +84,8 @@ async fn presentation_skill_examples_run() {
         fs::write(ws.join(name), picture()).unwrap();
     }
     fs::write(ws.join("welcome.wav"), sound()).unwrap();
+    let words = "WEBVTT\n\n00:01.000 --> 00:04.000\nWelcome.\n";
+    fs::write(ws.join("demo.vtt"), words).unwrap();
     // Problems found in the result of an example are mistakes in the example.
     let run = async |tool: &str, args: Value| {
         let tool = tools

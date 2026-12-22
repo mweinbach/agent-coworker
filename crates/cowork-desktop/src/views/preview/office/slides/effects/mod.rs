@@ -4,7 +4,7 @@ mod panel;
 mod rehearsal;
 
 use cowork_office::render::Color;
-use cowork_office::slides::{Class, Media, Row, Transition};
+use cowork_office::slides::{Class, Files, Media, MediaFile, Row, Sound, Transition};
 use rune_kit::NumberFieldState;
 use serde_json::{Value, json};
 
@@ -12,6 +12,7 @@ pub(super) use self::menus::{Choice, rows};
 pub(super) use self::panel::{beside, toggle};
 pub(super) use self::rehearsal::{Rehearsal, stage, stop, tick};
 use super::show::Moves;
+use super::worker::Cover;
 use super::{DeckEditor, Reach};
 
 /// The numbers of the panel that can be typed.
@@ -22,6 +23,8 @@ enum Field {
     Duration,
     Delay,
     Amount,
+    TextDelay,
+    Bounce,
     TrimStart,
     TrimEnd,
     FadeIn,
@@ -30,6 +33,13 @@ enum Field {
 
 impl Field {
     const COUNT: usize = Self::FadeOut as usize + 1;
+}
+
+/// What has the sound that is chosen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum SoundOf {
+    Transition,
+    Animation,
 }
 
 /// The panel. It keeps its place while other slides are looked at.
@@ -68,7 +78,7 @@ fn transition_fields(own: Option<&Transition>) -> Value {
 /// without saying, and its own settings say how it starts.
 fn is_listed(own: &Row<'_>) -> bool {
     let first = own.first();
-    first.class != Class::Media || own.trigger != Some(first.shape.as_str())
+    first.class != Class::Media || !own.trigger.is_some_and(|t| t.is_click_on(&first.shape))
 }
 
 impl DeckEditor {
@@ -215,7 +225,7 @@ impl DeckEditor {
         }
     }
 
-    /// Gives every slide the transition of this one.
+    /// Gives every slide the transition of this one, with its sound.
     fn spread_transition(&mut self) {
         if !self.finish_editing() {
             return;
@@ -223,17 +233,137 @@ impl DeckEditor {
         let mut op = transition_fields(self.transition());
         op["op"] = "set_transition".into();
         op["all"] = true.into();
-        self.edit(Reach::Deck, vec![op]);
+        let mut files = Files::new();
+        match self.transition().and_then(|own| own.sound.as_ref()) {
+            None => op["sound"] = "none".into(),
+            Some(Sound::Stop) => op["sound"] = "stop_previous".into(),
+            Some(Sound::Play {
+                file, name, loops, ..
+            }) => {
+                let bytes = match file {
+                    MediaFile::Inside(part) => self.now.deck.media_bytes(part).ok(),
+                    _ => None,
+                };
+                // Without its file, the others keep the sounds they have.
+                if let Some(bytes) = bytes {
+                    op["sound"] = name.as_str().into();
+                    op["loop_sound"] = (*loops).into();
+                    files.insert(name.clone(), bytes.to_vec());
+                }
+            }
+        }
+        self.edit_with(Reach::Deck, "", vec![op], &files);
     }
 
-    fn change_media(&mut self, mut op: Value) {
-        let Some(shape) = self.chosen_media().map(|m| m.shape.clone()) else {
+    /// Runs an operation that gives a transition or animation a sound, and plays it.
+    pub(super) fn give_sound(&mut self, op: Value, files: &Files) {
+        let is_transition = op["op"] == "set_transition";
+        if !self.finish_editing() {
+            return;
+        }
+        let reach = if op["slides"].as_array().is_some_and(|s| s.len() > 1) {
+            Reach::Deck
+        } else {
+            Reach::Slide
+        };
+        let moves = match op["animation"].as_u64() {
+            Some(number) => Moves::Animation(number as usize),
+            None => Moves::Transition,
+        };
+        let is_here = is_transition || op["slide"] == self.slide.as_str();
+        if self.edit_with(reach, "", vec![op], files).is_some() && is_here {
+            self.rehearse(moves);
+        }
+    }
+
+    /// The operation that changes the sound of the transition, or of the chosen animation.
+    fn sound_op(&self, of: SoundOf) -> Option<Value> {
+        Some(match of {
+            SoundOf::Transition => {
+                json!({ "op": "set_transition", "slides": self.chosen_slides() })
+            }
+            SoundOf::Animation => json!({
+                "op": "change_animation", "slide": self.slide,
+                "animation": self.picked_animation()?
+            }),
+        })
+    }
+
+    fn change_sound(&mut self, of: SoundOf, sound: &str) {
+        if let Some(mut op) = self.sound_op(of) {
+            op["sound"] = sound.into();
+            self.give_sound(op, &Files::new());
+        }
+    }
+
+    /// Where the editor plays a video or sound now, in seconds of what is left of it.
+    fn moment(&self, media: &Media) -> Option<f64> {
+        let open = self.preview.as_ref()?;
+        (open.of.slide == self.slide && open.of.media == *media).then(|| open.moment())?
+    }
+
+    fn change_bookmarks(&mut self, change: impl FnOnce(&mut Vec<Value>)) {
+        let Some(media) = self.chosen_media() else {
+            return;
+        };
+        let own = media.bookmarks.iter();
+        let own = own.map(|own| json!({ "name": own.name, "time": own.at }));
+        let mut own: Vec<Value> = own.collect();
+        change(&mut own);
+        self.change_media(json!({ "bookmarks": own }));
+    }
+
+    fn add_bookmark(&mut self) {
+        let Some(media) = self.chosen_media() else {
+            return;
+        };
+        let Some(at) = self.moment(media) else { return };
+        let at = at + f64::from(media.trim.0);
+        let is_free = |n: &usize| {
+            let name = format!("Bookmark {n}");
+            media.bookmarks.iter().all(|own| own.name != name)
+        };
+        let number = (1..).find(is_free).unwrap_or_default();
+        self.change_bookmarks(|own| {
+            own.push(json!({ "name": format!("Bookmark {number}"), "time": at }));
+        });
+    }
+
+    fn remove_bookmark(&mut self, name: &str) {
+        self.change_bookmarks(|own| own.retain(|own| own["name"] != name));
+    }
+
+    /// Asks for the picture of a video at the moment where it is.
+    fn choose_cover(&mut self) {
+        let Some((media, op)) = self.chosen_media().zip(self.media_op()) else {
+            return;
+        };
+        let source = self.preview.as_ref().and_then(|p| p.source());
+        let (Some(at), Some(source)) = (self.moment(media), source) else {
+            return;
+        };
+        let cover = Cover {
+            source: source.clone(),
+            at: at + f64::from(media.trim.0),
+            op,
+        };
+        self.worker.make_cover(cover);
+    }
+
+    /// The operation that changes the chosen video or sound.
+    fn media_op(&self) -> Option<Value> {
+        let shape = &self.chosen_media()?.shape;
+        Some(json!({ "op": "set_media", "slide": self.slide, "shape": shape }))
+    }
+
+    fn change_media(&mut self, fields: Value) {
+        let (Some(mut op), Value::Object(fields)) = (self.media_op(), fields) else {
             return;
         };
         if self.finish_editing() {
-            op["op"] = "set_media".into();
-            op["slide"] = self.slide.clone().into();
-            op["shape"] = shape.into();
+            for (name, value) in fields {
+                op[name] = value;
+            }
             self.edit(Reach::Slide, vec![op]);
         }
     }

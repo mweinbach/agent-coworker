@@ -265,11 +265,11 @@ const OPERATIONS: [(&str, &str); 48] = [
     ),
     (
         "set_transition",
-        "slide, slides, or all, type?, direction?, duration? or speed?, advance_after_seconds?, advance_by_itself? (false: stop doing so), advance_on_click?. What is left out stays, also when only the type changes",
+        "slide, slides, or all, type?, direction?, duration? or speed?, advance_after_seconds?, advance_by_itself? (false: stop doing so), advance_on_click?, sound? (a WAV file, 'stop_previous', or 'none'), loop_sound?. What is left out stays, also when only the type changes",
     ),
     (
         "add_animation",
-        "shape, effect, kind? (default: what the effect is for), direction?, start?, delay?, duration?, repeat?, by_paragraph?, trigger?, position?, ref?, color? (needed for fill_color, line_color, and font_color), size? (grow_shrink, percent), degrees? (spin), transparency? (percent), path? (custom_path)",
+        "shape, effect, kind? (default: what the effect is for), direction?, start?, delay?, duration?, repeat?, by_paragraph?, trigger?, bookmark?, position?, ref?, text_by? (word or letter), text_delay? (percent), bounce_end? (seconds), color? (needed for fill_color, line_color, font_color, object_color, and color_pulse), size? (grow_shrink, percent), degrees? (spin), transparency? (percent), path? (custom_path), sound? (as in set_transition)",
     ),
     (
         "change_animation",
@@ -315,7 +315,7 @@ const OPERATIONS: [(&str, &str); 48] = [
     ("replace_picture", "shape, path: keeps position and size"),
     (
         "add_media",
-        "slide, path (a video or sound file to put in the deck) or link (to leave it outside, for large files), x?, y?, width?, height?, poster?, length?, start?, volume?, muted?, loop?, hide_when_stopped?, full_screen?, rewind?, across_slides?, trim_start?, trim_end?, fade_in?, fade_out?, ref?",
+        "slide, path (a video or sound file to put in the deck) or link (to leave it outside, for large files), x?, y?, width?, height?, poster?, length?, start?, volume?, muted?, loop?, hide_when_stopped?, full_screen?, rewind?, across_slides?, trim_start?, trim_end?, fade_in?, fade_out?, bookmarks?, captions?, captions_label?, captions_language?, ref?",
     ),
     (
         "set_media",
@@ -640,19 +640,29 @@ fn motion_fields() -> Map<String, Value> {
         "duration": { "type": "number", "minimum": 0, "description": "Seconds." },
         "repeat": { "type": ["number", "string"], "description": "How many times, 'until_click', or 'until_end' of the slide." },
         "by_paragraph": { "type": "boolean", "description": "One paragraph after another." },
+        "text_by": { "type": "string", "enum": ["whole", "word", "letter"], "description": "Text moves as a whole, or one word or letter after the other." },
+        "text_delay": { "type": "number", "minimum": 0, "description": "With text_by: how long each word or letter waits for the one before, in percent of the duration." },
+        "bounce_end": { "type": "number", "minimum": 0, "description": "For effects that move the shape: how many of the last seconds it swings around its new place." },
         "trigger": { "type": ["string", "integer"], "description": "A shape. The animation plays when that shape is clicked." },
         "degrees": { "type": "number" },
         "transparency": { "type": "number", "minimum": 0, "maximum": 100 },
+        "bookmark": { "type": "string", "description": "With 'trigger': the animation plays when this bookmark of that video or sound is reached, instead of at a click." },
+        "bookmarks": { "type": "array", "items": { "type": "object" }, "description": "All moments of a video or sound where animations can start, each with name and time in seconds of the whole file. A bookmark where an animation starts has to stay." },
+        "captions": { "type": "string", "description": "Path to a WebVTT file with what is said, or 'none' to remove all captions. Each captions_label is one track." },
+        "captions_label": { "type": "string", "description": "Such as English." },
+        "captions_language": { "type": "string", "description": "Such as en-US." },
         "poster": { "type": "string", "description": "Path to a picture that shows until the video plays." },
         "length": { "type": "number", "description": "How long the file is in seconds, for a linked file." },
         "volume": { "type": "number", "minimum": 0, "maximum": 100 },
         "muted": { "type": "boolean" },
         "loop": { "type": "boolean", "description": "Play again and again until it is stopped." },
+        "sound": { "type": "string", "description": "What is heard with a transition or animation: the path of a WAV file, 'stop_previous' to end the one before, or 'none'. One plays at a time, also into the next slides." },
+        "loop_sound": { "type": "boolean", "description": "Repeat the sound of the transition until the next one." },
         "hide_when_stopped": { "type": "boolean" },
         "full_screen": { "type": "boolean" },
         "rewind": { "type": "boolean", "description": "Go back to the start after playing." },
         "across_slides": { "type": "boolean", "description": "Go on playing on the slides that follow." },
-        "trim_start": { "type": "number", "minimum": 0, "description": "Seconds to leave out at the start. Not for linked files." },
+        "trim_start": { "type": "number", "minimum": 0, "description": "Seconds to leave out at the start." },
         "trim_end": { "type": "number", "minimum": 0, "description": "Seconds to leave out at the end." },
         "fade_in": { "type": "number", "minimum": 0, "description": "Seconds." },
         "fade_out": { "type": "number", "minimum": 0, "description": "Seconds." }
@@ -677,15 +687,14 @@ fn effects_by_kind() -> String {
 }
 
 fn transition_names() -> String {
-    let names: Vec<&str> = slides::TRANSITIONS.iter().map(|(name, ..)| *name).collect();
+    let names: Vec<&str> = slides::transitions().map(|own| own.name).collect();
     names.join(", ")
 }
 
 fn transition_directions() -> String {
-    slides::TRANSITIONS
-        .iter()
-        .filter(|(_, _, directions)| !directions.is_empty())
-        .map(|(name, _, directions)| format!("{name}: {}", directions.join(", ")))
+    slides::transitions()
+        .filter(|own| !own.directions.is_empty())
+        .map(|own| format!("{}: {}", own.name, own.directions.join(", ")))
         .collect::<Vec<_>>()
         .join("; ")
 }

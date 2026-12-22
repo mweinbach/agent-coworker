@@ -313,6 +313,8 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           set -euo pipefail
+          # The AppImage gets an FFmpeg that is built from Ubuntu's source.
+          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get update
           fuse_pkg=""
           for candidate in libfuse2t64 libfuse2; do
@@ -332,6 +334,15 @@ jobs:
             desktop-file-utils \
             patchelf \
             file \
+            dpkg-dev \
+            nasm \
+            gstreamer1.0-tools \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-libav \
+            gstreamer1.0-alsa \
+            gstreamer1.0-pulseaudio \
             ${fuse_pkg:+"$fuse_pkg"}
 
       - name: Setup dependencies
@@ -428,6 +439,9 @@ jobs:
               args+=("--require-windows-sign")
             fi
           fi
+          if [[ "${{ matrix.platform }}" == "linux" ]]; then
+            args+=("--bundle-media")
+          fi
           bun run desktop:rune:package -- "${args[@]}"
 
       - name: Verify macOS packaged artifacts
@@ -503,6 +517,16 @@ jobs:
           deb_contents="$(dpkg-deb -c "$deb_path")"
           echo "$deb_contents" | grep -q "usr/lib/cowork-desktop/binaries/cowork-server-"
           echo "$deb_contents" | grep -q "usr/lib/cowork-desktop/dist/config/defaults.json"
+
+          dpkg-deb -f "$deb_path" Depends | grep -q "gstreamer1.0-libav"
+
+          # The AppImage plays MP4, WebM, MP3, and WAV with only what is inside it.
+          unpacked="$(mktemp -d)"
+          appimage_file="$PWD/$appimage_path"
+          chmod +x "$appimage_file"
+          (cd "$unpacked" && "$appimage_file" --appimage-extract > /dev/null)
+          bun scripts/linux_media.ts verify "$unpacked/squashfs-root/usr/libexec/cowork-media"
+          rm -rf "$unpacked"
 
           test -f "$fragment_path"
           grep -q "\"targetKey\": \"linux-${KEY_ARCH}-appimage\"" "$fragment_path"

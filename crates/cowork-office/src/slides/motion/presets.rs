@@ -1,6 +1,6 @@
 //! The effects that edits can make, written the way PowerPoint writes them.
 
-use super::{Class, Effect, Part};
+use super::{Class, Effect, Part, Unit};
 use crate::slides::xml::{Element, escape, snippet};
 
 /// An effect people can choose, with its directions. The first direction is the usual one.
@@ -162,6 +162,26 @@ pub const EFFECTS: &[EffectKind] = &[
     colored("fill_color", "Fill color", 1),
     colored("line_color", "Line color", 7),
     colored("font_color", "Font color", 3),
+    colored("object_color", "Object color", 19),
+    EffectKind {
+        duration: 0.5,
+        ..colored("color_pulse", "Color pulse", 27)
+    },
+    only(Class::Emphasis, "darken", "Darken", 24, NONE, 0.5),
+    only(Class::Emphasis, "lighten", "Lighten", 30, NONE, 0.5),
+    only(Class::Emphasis, "desaturate", "Desaturate", 25, NONE, 0.5),
+    only(
+        Class::Emphasis,
+        "complementary_color",
+        "Complementary color",
+        21,
+        NONE,
+        0.5,
+    ),
+    only(Class::Emphasis, "underline", "Underline", 18, NONE, 0.5),
+    only(Class::Emphasis, "bold_flash", "Bold flash", 10, NONE, 1.0),
+    only(Class::Emphasis, "bold_reveal", "Bold reveal", 15, NONE, 0.5),
+    only(Class::Emphasis, "wave", "Wave", 34, NONE, 0.5),
     only(Class::Path, "line", "Line", 42, WAYS, 2.0),
     only(Class::Path, "arc", "Arc", 37, WAYS, 2.0),
     only(Class::Path, "circle_path", "Circle", 1, NONE, 2.0),
@@ -180,6 +200,20 @@ impl EffectKind {
             Some(Class::Exit) => kind.leaves,
             Some(class) => kind.class == class,
         })
+    }
+
+    /// Whether it can swing around its end, as in PowerPoint.
+    pub fn can_bounce(self) -> bool {
+        self.class == Class::Path || matches!(self.name, "fly" | "spin" | "grow_shrink")
+    }
+
+    /// How it usually goes through a text, with the share of its time between two starts.
+    pub(crate) fn spread(self) -> Option<(Unit, f32)> {
+        match self.name {
+            "underline" | "bold_reveal" => Some((Unit::Letter, 0.04)),
+            "wave" => Some((Unit::Letter, 0.1)),
+            _ => None,
+        }
     }
 
     /// The effect a file uses, with its direction.
@@ -339,11 +373,31 @@ impl Pen<'_> {
         ));
     }
 
-    fn color(&mut self, name: &str, color: &Element, seconds: f32) {
-        let common = self.common(&Self::node(seconds, 0.0, r#" fill="hold""#), &[name]);
+    fn color(&mut self, name: &str, color: &Element, seconds: f32, more: &str) {
+        let common = self.common(&Self::node(seconds, 0.0, more), &[name]);
         self.out.push_str(&format!(
             r#"<p:animClr clrSpc="rgb" dir="cw"><p:cBhvr>{common}</p:cBhvr><p:to>{}</p:to></p:animClr>"#,
             color.to_xml()
+        ));
+    }
+
+    /// Changes all colors of a shape from what they are: the turn around the color wheel, the
+    /// saturation, and the light, in the file's units.
+    fn tint(&mut self, (h, s, l): (i32, i32, i32), seconds: f32) {
+        for name in ["style.color", "fillcolor", "stroke.color"] {
+            let common = self.common(&Self::node(seconds, 0.0, r#" fill="hold""#), &[name]);
+            self.out.push_str(&format!(
+                r#"<p:animClr clrSpc="hsl" dir="cw"><p:cBhvr>{common}</p:cBhvr><p:by><p:hsl h="{h}" s="{s}" l="{l}"/></p:by></p:animClr>"#
+            ));
+        }
+        self.set("fill.type", "solid", 0.0);
+    }
+
+    /// Changes the form of letters and keeps it.
+    fn style(&mut self, name: &str, value: &str, seconds: f32) {
+        let common = self.common(&Self::node(seconds, 0.0, r#" fill="hold""#), &[name]);
+        self.out.push_str(&format!(
+            r#"<p:set><p:cBhvr override="childStyle">{common}</p:cBhvr><p:to><p:strVal val="{value}"/></p:to></p:set>"#
         ));
     }
 }
@@ -374,6 +428,9 @@ fn target_xml(shape: &str, part: Part) -> String {
         Part::Body => format!(r#"<p:spTgt spid="{shape}"><p:bg/></p:spTgt>"#),
         Part::Paragraphs(from, to) => format!(
             r#"<p:spTgt spid="{shape}"><p:txEl><p:pRg st="{from}" end="{to}"/></p:txEl></p:spTgt>"#
+        ),
+        Part::Letters(from, to) => format!(
+            r#"<p:spTgt spid="{shape}"><p:txEl><p:charRg st="{from}" end="{to}"/></p:txEl></p:spTgt>"#
         ),
     }
 }
@@ -632,12 +689,58 @@ impl Wish {
                     "line_color" => ("stroke.color", Some("stroke.on")),
                     _ => ("style.color", None),
                 };
-                pen.color(name, color, all);
+                pen.color(name, color, all, hold);
                 if self.kind.name == "fill_color" {
                     pen.set("fill.type", "solid", 0.0);
                 }
                 if let Some(on) = on {
                     pen.set(on, "true", 0.0);
+                }
+            }
+            "object_color" | "color_pulse" => {
+                let color = self
+                    .color
+                    .as_ref()
+                    .ok_or("'color' is required for this effect.")?;
+                let (seconds, more) = match self.kind.name {
+                    "color_pulse" => (all / 2.0, r#" autoRev="1" fill="remove""#),
+                    _ => (all, hold),
+                };
+                for name in ["style.color", "fillcolor", "stroke.color"] {
+                    pen.color(name, color, seconds, more);
+                }
+            }
+            "darken" => pen.tint((0, -12_549, -25_098), all),
+            "lighten" => pen.tint((0, 12_549, 25_098), all),
+            "desaturate" => pen.tint((0, -70_588, 0), all),
+            "complementary_color" => pen.tint((7_200_000, 0, 0), all),
+            "underline" => pen.style("style.textDecorationUnderline", "true", all),
+            "bold_reveal" => pen.style("style.fontWeight", "bold", all),
+            "bold_flash" => {
+                let node = Pen::node(all, 0.0, "");
+                let common = pen.common(&node, &["style.fontWeight"]);
+                let keys = [
+                    (0, "normal"),
+                    (50_000, "bold"),
+                    (60_000, "normal"),
+                    (100_000, "normal"),
+                ];
+                let keys = keys.map(|(at, value)| {
+                    format!(r#"<p:tav tm="{at}"><p:val><p:strVal val="{value}"/></p:val></p:tav>"#)
+                });
+                pen.out.push_str(&format!(
+                    r#"<p:anim calcmode="discrete" valueType="str"><p:cBhvr override="childStyle">{common}</p:cBhvr><p:tavLst>{}</p:tavLst></p:anim>"#,
+                    keys.concat()
+                ));
+            }
+            "wave" => {
+                let swing = r#" accel="50000" decel="50000" autoRev="1" fill="hold""#;
+                let common = pen.common(&Pen::node(all / 2.0, 0.0, swing), &["ppt_x", "ppt_y"]);
+                pen.out.push_str(&format!(
+                    r#"<p:animMotion origin="layout" path="M 0 0 L 0 -0.07213" pathEditMode="relative" ptsTypes=""><p:cBhvr>{common}</p:cBhvr></p:animMotion>"#
+                ));
+                for (degrees, wait) in [(25.0, 0.0), (-25.0, 0.25), (-25.0, 0.5), (25.0, 0.75)] {
+                    pen.turn(degrees, all / 4.0, all * wait);
                 }
             }
             kind => {

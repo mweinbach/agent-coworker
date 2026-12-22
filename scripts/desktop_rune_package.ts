@@ -26,6 +26,7 @@ import {
   updaterFragmentFileName,
   validateEd25519PublicKey,
 } from "./desktop_rune_release_manifest";
+import { MEDIA_TARGET, stageLinuxMedia } from "./linux_media";
 import {
   pathExists,
   resolveBuildTarget,
@@ -89,6 +90,8 @@ export interface PackageCliOptions {
   requireSign: boolean;
   requireWindowsSign: boolean;
   forceCargoTarget: boolean;
+  /** Puts a player for common videos and sounds into the AppImage. */
+  bundleMedia: boolean;
 }
 
 export interface StagedResourceMapping {
@@ -128,6 +131,7 @@ export interface PackagerJsonConfig {
   nsis?: Record<string, unknown>;
   linux?: Record<string, unknown>;
   deb?: Record<string, unknown>;
+  appimage?: { files: Record<string, string> };
 }
 
 export interface ResolvedMacSigningCredentials {
@@ -385,6 +389,7 @@ export function parsePackageCliArgs(
     requireSign: argv.includes("--require-sign"),
     requireWindowsSign: argv.includes("--require-windows-sign"),
     forceCargoTarget: argv.includes("--force-cargo-target") || env.COWORK_FORCE_RUST_TARGET === "1",
+    bundleMedia: argv.includes("--bundle-media"),
   };
 }
 
@@ -816,6 +821,7 @@ export function buildPackagerConfig(params: {
   macosSigningIdentity?: string;
   windowsCertificateThumbprint?: string;
   windowsSignCommand?: string;
+  linuxMediaDir?: string;
 }): PackagerJsonConfig {
   const { root, baseConfig, stagedDir } = params;
   const resolveRepoPath = (relOrAbs: string) =>
@@ -894,6 +900,9 @@ export function buildPackagerConfig(params: {
     nsis: nsisBase,
     linux: (baseConfig.linux as Record<string, unknown> | undefined) ?? undefined,
     deb: (baseConfig.deb as Record<string, unknown> | undefined) ?? undefined,
+    appimage: params.linuxMediaDir
+      ? { files: { [params.linuxMediaDir]: MEDIA_TARGET } }
+      : undefined,
   };
 }
 
@@ -1774,6 +1783,10 @@ export async function runRunePackage(
       packagerBinariesDir = macosBinariesDir;
     }
 
+    const linuxMediaDir =
+      cli.bundleMedia && cli.platform === "linux" && cli.formats.includes("appimage")
+        ? await stageLinuxMedia({ arch: cli.arch, workDir })
+        : undefined;
     const baseConfig = await loadPackagerBaseConfig(root);
     const resolvedConfig = buildPackagerConfig({
       root,
@@ -1786,6 +1799,7 @@ export async function runRunePackage(
       macosSigningIdentity: macSigning.signingIdentity,
       windowsCertificateThumbprint,
       windowsSignCommand,
+      linuxMediaDir,
     });
 
     const configPath = path.join(workDir, "packager.config.json");
@@ -1940,6 +1954,7 @@ if (import.meta.main) {
         "  --skip-notarize             Codesign without Apple notarization",
         "  --require-sign              Fail if platform signing credentials or COWORK_UPDATER_PUBKEY are missing",
         "  --require-windows-sign      Fail if Windows Authenticode credentials are missing",
+        "  --bundle-media              Put GStreamer into the AppImage (Linux, needs Ubuntu packages)",
         "",
         "Update payloads are packed with cowork-release (COWORK_RELEASE_BIN, or built with",
         "`cargo build -p cowork-release --release`); updater-fragment-<platform>.json lists them.",

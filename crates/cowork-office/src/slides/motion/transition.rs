@@ -1,19 +1,44 @@
 //! How one slide gives way to the next: `p:transition`, also in its newer forms.
 
 use super::mask::{Edge, Filter};
+use super::shade::{self, P14, Shade};
+use super::sound::Sound;
 use crate::slides::edit::Args;
 use crate::slides::xml::{Element, Node, snippet};
 
-const P14: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
 const P159: &str = "http://schemas.microsoft.com/office/powerpoint/2015/09/main";
 const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 const MAX_SECONDS: f32 = 3600.0;
 
-/// The transitions that edits can set, with their directions. The first direction is the usual one.
-pub const TRANSITIONS: &[(&str, &str, &[&str])] = &[
+/// A transition that edits can set.
+#[derive(Debug, Clone, Copy)]
+pub struct TransitionInfo {
+    pub name: &'static str,
+    /// The name people see.
+    pub label: &'static str,
+    /// The first one is the usual one.
+    pub directions: &'static [&'static str],
+    pub group: TransitionGroup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionGroup {
+    Subtle,
+    Exciting,
+    /// Only the content moves.
+    Content,
+}
+
+impl TransitionGroup {
+    pub const ALL: [Self; 3] = [Self::Subtle, Self::Exciting, Self::Content];
+}
+
+/// The ones that only place, clip, and fade the slides.
+const PLAIN: &[(&str, &str, &[&str])] = &[
     ("none", "None", &[]),
-    ("cut", "Cut", &[]),
+    ("cut", "Cut", &["smoothly", "through_black"]),
     ("fade", "Fade", &["smoothly", "through_black"]),
+    ("morph", "Morph", &["by_object", "by_word", "by_character"]),
     ("push", "Push", FROM),
     (
         "wipe",
@@ -30,55 +55,157 @@ pub const TRANSITIONS: &[(&str, &str, &[&str])] = &[
             "horizontal_out",
         ],
     ),
-    ("reveal", "Reveal", &["from_right", "from_left"]),
     (
-        "cover",
-        "Cover",
-        &["from_right", "from_left", "from_top", "from_bottom"],
+        "reveal",
+        "Reveal",
+        &[
+            "from_right",
+            "from_left",
+            "through_black_from_right",
+            "through_black_from_left",
+        ],
     ),
-    (
-        "uncover",
-        "Uncover",
-        &["from_right", "from_left", "from_top", "from_bottom"],
-    ),
+    ("cover", "Cover", FROM_ALL),
+    ("uncover", "Uncover", FROM_ALL),
     ("random_bars", "Random bars", &["vertical", "horizontal"]),
     ("shape", "Shape", &["circle", "diamond", "plus"]),
     ("zoom", "Zoom", &["in", "out"]),
-    ("wheel", "Wheel", &["1", "2", "3", "4", "8"]),
+    ("wheel", "Clock", SPOKES),
+    ("wheel_reverse", "Clock, backwards", SPOKES),
+    ("wedge", "Wedge", &[]),
+    (
+        "strips",
+        "Strips",
+        &[
+            "from_top_right",
+            "from_bottom_right",
+            "from_top_left",
+            "from_bottom_left",
+        ],
+    ),
     ("blinds", "Blinds", &["vertical", "horizontal"]),
     ("checkerboard", "Checkerboard", &["across", "down"]),
     ("dissolve", "Dissolve", &[]),
-    ("morph", "Morph", &[]),
+    ("random", "Random", &[]),
 ];
 const FROM: &[&str] = &["from_bottom", "from_left", "from_right", "from_top"];
+const SPOKES: &[&str] = &["1", "2", "3", "4", "8"];
+const FROM_ALL: &[&str] = &[
+    "from_right",
+    "from_left",
+    "from_top",
+    "from_bottom",
+    "from_top_left",
+    "from_top_right",
+    "from_bottom_left",
+    "from_bottom_right",
+];
+
+/// Every transition that edits can set, with "none" first.
+pub fn transitions() -> impl Iterator<Item = TransitionInfo> {
+    let plain = PLAIN
+        .iter()
+        .map(|(name, label, directions)| TransitionInfo {
+            name,
+            label,
+            directions,
+            group: TransitionGroup::Subtle,
+        });
+    let others = shade::ROWS.iter().map(|row| TransitionInfo {
+        name: row.name,
+        label: row.label,
+        directions: row.directions,
+        group: if row.moves_content() {
+            TransitionGroup::Content
+        } else {
+            TransitionGroup::Exciting
+        },
+    });
+    plain.chain(others)
+}
+
+impl TransitionInfo {
+    pub fn of(name: &str) -> Option<Self> {
+        transitions().find(|own| own.name == name)
+    }
+
+    /// What it does in each of its directions.
+    pub fn kinds(&self) -> Vec<TransitionKind> {
+        let directions = if self.directions.is_empty() {
+            &[""][..]
+        } else {
+            self.directions
+        };
+        let elements = directions.iter().map(|own| element(self.name, own));
+        elements.filter_map(|e| read_kind(&e.ok()?).0).collect()
+    }
+}
+
+/// How a morph matches text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MorphBy {
+    Object,
+    Word,
+    Character,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TransitionKind {
-    Cut,
+    Cut {
+        through_black: bool,
+    },
     Fade {
         through_black: bool,
     },
     /// Uncovers the new slide part by part.
     Mask(Filter),
-    /// The new slide comes in from an edge. The old one is pushed out,
+    /// The new slide comes in from an edge and pushes the old one out.
     Push(Edge),
-    /// stays below,
-    Cover(Edge),
-    /// or leaves by itself. The edge is where the movement starts.
-    Uncover(Edge),
-    Reveal(Edge),
+    /// The new slide moves this far to the right and down, onto the old one,
+    Cover((i8, i8)),
+    /// or the old slide moves off the new one.
+    Uncover((i8, i8)),
+    /// Both drift away from the edge while they fade.
+    Reveal {
+        from: Edge,
+        through_black: bool,
+    },
     Zoom {
         inward: bool,
     },
+    /// Bends or breaks the whole picture.
+    Shade(Shade),
     /// Shapes that both slides have move to their new place.
-    Morph,
+    Morph(MorphBy),
+    /// One of the others, chosen again for every show.
+    Random,
+}
+
+impl TransitionKind {
+    /// What a random transition is this time. `seed` can be any number.
+    pub fn settled(self, seed: u64) -> Self {
+        if self != Self::Random {
+            return self;
+        }
+        let usable: Vec<TransitionInfo> = transitions()
+            .filter(|own| !matches!(own.name, "none" | "cut" | "random" | "morph"))
+            .collect();
+        let count = usable.len() as u64;
+        let own = usable.get((seed % count) as usize);
+        let kinds = own.map(TransitionInfo::kinds).unwrap_or_default();
+        let at = (seed / count) % kinds.len().max(1) as u64;
+        let own = kinds.get(at as usize).copied();
+        own.unwrap_or(Self::Fade {
+            through_black: false,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Transition {
     /// `None` when the slide only appears.
     pub kind: Option<TransitionKind>,
-    /// As in [`TRANSITIONS`], or the name in the file when it is not one of those.
+    /// As in [`transitions`], or the name in the file when it is not one of those.
     pub name: String,
     pub direction: Option<&'static str>,
     /// Seconds.
@@ -86,6 +213,7 @@ pub struct Transition {
     pub on_click: bool,
     /// Goes on by itself after this many seconds.
     pub after: Option<f32>,
+    pub sound: Option<Sound>,
 }
 
 /// Where a movement starts when it goes the way `dir` says.
@@ -116,8 +244,17 @@ fn way(direction: &str) -> &'static str {
     }
 }
 
+/// Where something moves that comes from a side or corner, and how a file calls that.
+fn way_of(direction: &str) -> ((i8, i8), String) {
+    let x = i8::from(direction.contains("left")) - i8::from(direction.contains("right"));
+    let y = i8::from(direction.contains("top")) - i8::from(direction.contains("bottom"));
+    let across = ["l", "", "r"][usize::from((x + 1).unsigned_abs())];
+    let down = ["u", "", "d"][usize::from((y + 1).unsigned_abs())];
+    ((x, y), format!("{across}{down}"))
+}
+
 /// The transition in a slide, also inside of `mc:AlternateContent`, whose newest form comes first.
-fn find(slide: &Element) -> Option<&Element> {
+pub(crate) fn find(slide: &Element) -> Option<&Element> {
     slide.elements().find_map(|e| match e.local() {
         "transition" => Some(e),
         "AlternateContent" => e.elements().find_map(|branch| branch.child("transition")),
@@ -126,113 +263,127 @@ fn find(slide: &Element) -> Option<&Element> {
 }
 
 fn read_kind(e: &Element) -> (Option<TransitionKind>, String, Option<&'static str>) {
+    let (kind, name, direction) = read_plain(e).unwrap_or_else(|| match shade::read(e) {
+        Some((own, name, direction)) => (
+            TransitionKind::Shade(own),
+            name,
+            direction.unwrap_or_default().to_owned(),
+        ),
+        // One from a later version than this knows.
+        None => (
+            TransitionKind::Fade {
+                through_black: false,
+            },
+            "",
+            String::new(),
+        ),
+    });
+    if name.is_empty() {
+        let name = e.attr("prst").unwrap_or(e.local()).to_owned();
+        return (Some(kind), name, None);
+    }
+    let own = TransitionInfo::of(name);
+    let own = own.and_then(|own| own.directions.iter().find(|own| **own == direction));
+    (Some(kind), name.to_owned(), own.copied())
+}
+
+fn read_plain(e: &Element) -> Option<(TransitionKind, &'static str, String)> {
+    use TransitionKind as Kind;
     let dir = e.attr("dir").unwrap_or_default();
     let upright = dir == "vert";
     let lie = if upright { "vertical" } else { "horizontal" };
     let inward = dir == "in";
-    let mask = |name: &str, filter, direction| {
-        (
-            Some(TransitionKind::Mask(filter)),
-            name.to_owned(),
-            direction,
-        )
+    let through_black = e.flag("thruBlk").unwrap_or(false);
+    let dark = if through_black {
+        "through_black"
+    } else {
+        "smoothly"
     };
-    let moves = |name: &str, kind: fn(Edge) -> TransitionKind| {
-        let edge = edge(dir);
-        (Some(kind(edge)), name.to_owned(), Some(from(edge)))
+    let edge = edge(dir);
+    let side = || {
+        let own = FROM_ALL.iter().find(|own| way_of(own).1 == dir);
+        *own.unwrap_or(&"from_right")
     };
-    match e.local() {
-        "cut" => (Some(TransitionKind::Cut), "cut".into(), None),
-        "fade" => {
-            let through_black = e.flag("thruBlk").unwrap_or(false);
+    let mask = |name, filter, direction: &str| (Kind::Mask(filter), name, direction.to_owned());
+    Some(match e.local() {
+        "cut" => (Kind::Cut { through_black }, "cut", dark.into()),
+        "fade" => (Kind::Fade { through_black }, "fade", dark.into()),
+        "push" => (Kind::Push(edge), "push", from(edge).into()),
+        "cover" => (Kind::Cover(way_of(side()).0), "cover", side().into()),
+        "pull" => (Kind::Uncover(way_of(side()).0), "uncover", side().into()),
+        "reveal" => {
             let direction = if through_black {
-                "through_black"
+                format!("through_black_{}", from(edge))
             } else {
-                "smoothly"
+                from(edge).to_owned()
             };
-            (
-                Some(TransitionKind::Fade { through_black }),
-                "fade".into(),
-                Some(direction),
-            )
-        }
-        "push" | "pan" | "ferris" | "conveyor" | "gallery" | "comb" => {
-            moves("push", TransitionKind::Push)
-        }
-        "cover" => moves("cover", TransitionKind::Cover),
-        "pull" => moves("uncover", TransitionKind::Uncover),
-        "reveal" => moves("reveal", TransitionKind::Reveal),
-        "wipe" => mask("wipe", Filter::Wipe(edge(dir)), Some(from(edge(dir)))),
-        "split" | "doors" | "window" => {
-            let is_new = !e.is("split");
-            let upright = if is_new {
-                dir != "horz"
-            } else {
-                e.attr("orient") == Some("vert")
+            let kind = Kind::Reveal {
+                from: edge,
+                through_black,
             };
-            // The older form names the movement. The newer ones always open.
-            let inward = !is_new && inward;
+            (kind, "reveal", direction)
+        }
+        "wipe" => mask("wipe", Filter::Wipe(edge), from(edge)),
+        "split" => {
+            let upright = e.attr("orient") == Some("vert");
             let direction = match (upright, inward) {
                 (true, true) => "vertical_in",
                 (true, false) => "vertical_out",
                 (false, true) => "horizontal_in",
                 (false, false) => "horizontal_out",
             };
-            mask("split", Filter::Barn { upright, inward }, Some(direction))
+            mask("split", Filter::Barn { upright, inward }, direction)
         }
-        "randomBar" => mask("random_bars", Filter::RandomBars { upright }, Some(lie)),
-        "blinds" => mask("blinds", Filter::Blinds { upright }, Some(lie)),
+        "randomBar" => mask("random_bars", Filter::RandomBars { upright }, lie),
+        "blinds" => mask("blinds", Filter::Blinds { upright }, lie),
         "checker" => {
             let direction = if upright { "down" } else { "across" };
             mask(
                 "checkerboard",
                 Filter::Checkerboard { down: upright },
-                Some(direction),
+                direction,
             )
         }
-        "circle" => mask("shape", Filter::Circle { inward: false }, Some("circle")),
-        "diamond" => mask("shape", Filter::Diamond { inward: false }, Some("diamond")),
-        "plus" => mask("shape", Filter::Plus { inward: false }, Some("plus")),
+        "circle" => mask("shape", Filter::Circle { inward: false }, "circle"),
+        "diamond" => mask("shape", Filter::Diamond { inward: false }, "diamond"),
+        "plus" => mask("shape", Filter::Plus { inward: false }, "plus"),
         "wheel" | "wheelReverse" => {
-            let spokes = e
-                .attr("spokes")
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(4u8)
-                .clamp(1, 8);
-            let names = ["1", "2", "3", "4", "8"];
-            let direction = names.into_iter().find(|n| *n == spokes.to_string());
-            mask("wheel", Filter::Wheel(spokes), direction)
-        }
-        "wedge" => mask("wedge", Filter::Wedge, None),
-        "dissolve" => mask("dissolve", Filter::Dissolve, None),
-        "strips" => {
-            let filter = Filter::Strips {
-                right: dir.starts_with('l') || dir.is_empty(),
-                bottom: dir.ends_with('u'),
+            let spokes = e.attr("spokes").and_then(|n| n.parse().ok());
+            let spokes = spokes.unwrap_or(4u8).clamp(1, 8);
+            let (name, filter) = if e.is("wheel") {
+                ("wheel", Filter::Wheel(spokes))
+            } else {
+                ("wheel_reverse", Filter::WheelReverse(spokes))
             };
-            mask("strips", filter, None)
+            mask(name, filter, &spokes.to_string())
         }
-        "zoom" | "warp" | "flythrough" | "newsflash" => {
+        "wedge" => mask("wedge", Filter::Wedge, ""),
+        "dissolve" => mask("dissolve", Filter::Dissolve, ""),
+        "strips" => {
+            let own = PLAIN.iter().find(|(name, ..)| *name == "strips")?;
+            let direction = own.2.iter().find(|own| way_of(own).1 == dir);
+            let direction = *direction.unwrap_or(&"from_bottom_right");
+            let filter = Filter::Strips {
+                right: direction.ends_with("right"),
+                bottom: direction.contains("bottom"),
+            };
+            mask("strips", filter, direction)
+        }
+        "zoom" => {
             let direction = if inward { "in" } else { "out" };
-            (
-                Some(TransitionKind::Zoom { inward }),
-                "zoom".into(),
-                Some(direction),
-            )
+            (Kind::Zoom { inward }, "zoom", direction.into())
         }
-        "morph" => (Some(TransitionKind::Morph), "morph".into(), None),
-        // Newer ones without a likeness here fade.
-        other => {
-            let name = e.attr("prst").unwrap_or(other).to_owned();
-            (
-                Some(TransitionKind::Fade {
-                    through_black: false,
-                }),
-                name,
-                None,
-            )
+        "morph" => {
+            let (by, direction) = match e.attr("option") {
+                Some("byWord") => (MorphBy::Word, "by_word"),
+                Some("byChar") => (MorphBy::Character, "by_character"),
+                _ => (MorphBy::Object, "by_object"),
+            };
+            (Kind::Morph(by), "morph", direction.into())
         }
-    }
+        "random" => (Kind::Random, "random", String::new()),
+        _ => return None,
+    })
 }
 
 impl Transition {
@@ -252,7 +403,10 @@ impl Transition {
             Some("med") => 0.75,
             _ => 0.5,
         };
-        let is_cut = kind == Some(TransitionKind::Cut);
+        let is_cut = kind
+            == Some(TransitionKind::Cut {
+                through_black: false,
+            });
         let duration = e.prefixed("dur").and_then(time).unwrap_or(usual);
         Some(Self {
             kind,
@@ -261,12 +415,16 @@ impl Transition {
             duration: if is_cut { 0.0 } else { duration },
             on_click: e.flag("advClick").unwrap_or(true),
             after: e.attr("advTm").and_then(time),
+            sound: Sound::of_transition(e),
         })
     }
 }
 
-/// The element for a kind and direction from [`TRANSITIONS`].
+/// The element for a kind and direction from [`transitions`].
 fn element(kind: &str, direction: &str) -> Result<Element, String> {
+    if let Some(own) = shade::element(kind, direction) {
+        return Ok(own);
+    }
     let lie = |name: &str| {
         format!(
             r#"<p:{name} dir="{}"/>"#,
@@ -278,15 +436,26 @@ fn element(kind: &str, direction: &str) -> Result<Element, String> {
         )
     };
     let source = match kind {
-        "cut" | "dissolve" => format!("<p:{kind}/>"),
+        "cut" if direction == "through_black" => r#"<p:cut thruBlk="1"/>"#.into(),
+        "cut" | "dissolve" | "wedge" | "random" => format!("<p:{kind}/>"),
         "fade" if direction == "through_black" => r#"<p:fade thruBlk="1"/>"#.into(),
         "fade" => "<p:fade/>".into(),
-        "push" | "wipe" | "cover" => format!(r#"<p:{kind} dir="{}"/>"#, way(direction)),
-        "uncover" => format!(r#"<p:pull dir="{}"/>"#, way(direction)),
-        "reveal" => format!(
-            r#"<p14:reveal xmlns:p14="{P14}" dir="{}"/>"#,
-            way(direction)
-        ),
+        "push" | "wipe" => format!(r#"<p:{kind} dir="{}"/>"#, way(direction)),
+        "cover" | "strips" => format!(r#"<p:{kind} dir="{}"/>"#, way_of(direction).1),
+        "uncover" => format!(r#"<p:pull dir="{}"/>"#, way_of(direction).1),
+        "reveal" => {
+            let dark = if direction.starts_with("through_black") {
+                r#" thruBlk="1""#
+            } else {
+                ""
+            };
+            let way = if direction.ends_with("left") {
+                "r"
+            } else {
+                "l"
+            };
+            format!(r#"<p14:reveal xmlns:p14="{P14}"{dark} dir="{way}"/>"#)
+        }
         "split" => {
             let (lie, way) = direction.split_once('_').unwrap_or(("vertical", "out"));
             let lie = if lie == "vertical" { "vert" } else { "horz" };
@@ -301,7 +470,17 @@ fn element(kind: &str, direction: &str) -> Result<Element, String> {
         "shape" => format!("<p:{direction}/>"),
         "zoom" => format!(r#"<p:zoom dir="{direction}"/>"#),
         "wheel" => format!(r#"<p:wheel spokes="{direction}"/>"#),
-        "morph" => format!(r#"<p159:morph xmlns:p159="{P159}" option="byObject"/>"#),
+        "wheel_reverse" => {
+            format!(r#"<p14:wheelReverse xmlns:p14="{P14}" spokes="{direction}"/>"#)
+        }
+        "morph" => {
+            let by = match direction {
+                "by_word" => "byWord",
+                "by_character" => "byChar",
+                _ => "byObject",
+            };
+            format!(r#"<p159:morph xmlns:p159="{P159}" option="{by}"/>"#)
+        }
         _ => return Err(format!("There is no transition '{kind}'.")),
     };
     snippet(&source)
@@ -313,22 +492,24 @@ pub(crate) struct NewTransition<'a> {
     duration: Option<f32>,
     on_click: Option<bool>,
     after: Option<Option<f32>>,
+    /// A new `p:sndAc`, or none.
+    pub sound: Option<Option<Element>>,
+    loops: Option<bool>,
 }
 
 impl<'a> NewTransition<'a> {
     pub fn read(args: &Args<'a>) -> Result<Self, String> {
-        let names: Vec<&str> = TRANSITIONS.iter().map(|(name, ..)| *name).collect();
+        let names: Vec<&str> = transitions().map(|own| own.name).collect();
         let kind = args.choice("type", &names)?;
-        let own = TRANSITIONS.iter().find(|(name, ..)| Some(*name) == kind);
-        let kind = match own {
+        let kind = match kind.and_then(TransitionInfo::of) {
             None => {
                 args.skip("direction");
                 None
             }
-            Some((name, _, [])) => Some((*name, "")),
-            Some((name, _, directions)) => {
-                let direction = args.choice("direction", directions)?;
-                Some((*name, direction.unwrap_or(directions[0])))
+            Some(own) if own.directions.is_empty() => Some((own.name, "")),
+            Some(own) => {
+                let direction = args.choice("direction", own.directions)?;
+                Some((own.name, direction.unwrap_or(own.directions[0])))
             }
         };
         let speed = args.choice("speed", &["slow", "medium", "fast"])?;
@@ -348,11 +529,15 @@ impl<'a> NewTransition<'a> {
             duration,
             on_click: args.flag("advance_on_click")?,
             after: if never { Some(None) } else { after.map(Some) },
+            sound: None,
+            loops: args.flag("loop_sound")?,
         };
         if out.kind.is_none()
             && out.duration.is_none()
             && out.on_click.is_none()
             && out.after.is_none()
+            && out.loops.is_none()
+            && args.get("sound").is_none()
         {
             return Err(format!("'type' must be one of: {}.", names.join(", ")));
         }
@@ -391,11 +576,27 @@ impl<'a> NewTransition<'a> {
                 had(|b| Some(b.duration))
             }
         });
-        if inner.is_none() && after.is_none() && on_click {
+        let mut sound = match &self.sound {
+            Some(new) => new.clone(),
+            None => old.as_ref().and_then(|old| old.child("sndAc")).cloned(),
+        };
+        if let Some(loops) = self.loops {
+            let start = sound.as_mut().and_then(|s| s.child_mut("stSnd"));
+            let start = start.ok_or("'loop_sound' needs a sound. Give one in 'sound'.")?;
+            if loops {
+                start.set("loop", "1");
+            } else {
+                start.unset("loop");
+            }
+        }
+        if inner.is_none() && after.is_none() && on_click && sound.is_none() {
             return Ok(());
         }
-        let is_morph = inner.as_ref().is_some_and(|e| e.is("morph"));
-        let duration = duration.unwrap_or(if is_morph { 2.0 } else { 0.75 });
+        let usual = |kind: &str| match kind {
+            "morph" => 2.0,
+            kind => shade::seconds(kind).unwrap_or(0.75),
+        };
+        let duration = duration.unwrap_or(self.kind.map_or(0.75, |(kind, _)| usual(kind)));
         let speed = if duration <= 0.5 {
             "fast"
         } else if duration < 1.0 {
@@ -410,8 +611,10 @@ impl<'a> NewTransition<'a> {
         if let Some(after) = after {
             plain.set("advTm", format!("{:.0}", after * 1000.0));
         }
-        let sound = old.as_ref().and_then(|old| old.child("sndAc")).cloned();
         let Some(inner) = inner else {
+            if let Some(sound) = sound {
+                plain.push(sound);
+            }
             slide.insert_after(BEFORE, plain);
             return Ok(());
         };

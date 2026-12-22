@@ -166,8 +166,13 @@ impl MotionPath {
             return (0.0, 0.0);
         };
         let wanted = length * share;
-        if share >= 1.0 || length <= 0.0 {
+        if length <= 0.0 {
             return last;
+        }
+        if share >= 1.0 {
+            // A swing goes past the end, straight on.
+            let before = self.at(0.98);
+            return mix(before, last, 1.0 + (share - 1.0) / 0.02);
         }
         let next = self.marks.partition_point(|(along, _)| *along < wanted);
         let (to, b) = self.marks[next.min(self.marks.len() - 1)];

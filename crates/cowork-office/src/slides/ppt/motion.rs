@@ -9,7 +9,7 @@ use super::objects::{Object, REFERENCE};
 use super::record::Record;
 use super::remarks::Remark;
 use super::shape::{Drawing, Shape};
-use super::sheet::{Role, Sheet};
+use super::sheet::Sheet;
 use super::{effects, extension, timeline};
 
 /// A paragraph's place in the text, without the mark at its end, and its level.
@@ -76,9 +76,7 @@ pub fn timing<'a>(sheet: &Sheet<'_, 'a>, drawing: &Drawing<'a>, slide: Record<'a
     let tag = extension(slide, "___PPT10");
     let made = match tag.and_then(|t| Some((t, t.child(timeline::TIME_NODE)?))) {
         Some((tag, root)) => timeline::to_xml(&cast, tag, root),
-        None if sheet.role == Role::Slide => effects::to_xml(&cast),
-        // Older files say on each slide that a shape follows its master, which is not kept.
-        None => None,
+        None => effects::to_xml(&cast),
     };
     if !cast.is_whole.get() {
         sheet.book.remarks.add(Remark::SomeAnimations);

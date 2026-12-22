@@ -100,8 +100,10 @@ fn each_effect_reads_back_as_itself_and_ends_where_it_should() {
                     assert_eq!(end.regions, None, "{what}");
                 }
                 // On the way something is different from both ends.
-                if kind.duration > 0.01 {
-                    let middle = at(&timeline, &playing, 10.0 + f64::from(kind.duration) * 0.4);
+                let jumps = ["underline", "bold_reveal"].contains(&kind.name);
+                if kind.duration > 0.01 && !jumps {
+                    let part = if kind.name == "bold_flash" { 0.55 } else { 0.4 };
+                    let middle = at(&timeline, &playing, 10.0 + f64::from(kind.duration) * part);
                     assert!(middle != end || class == Class::Exit, "{what}: {middle:?}");
                     assert_ne!(middle, before, "{what}");
                 }
@@ -291,7 +293,7 @@ fn unknown_effects_still_do_what_their_steps_say() {
         <p:par><p:cTn id="4" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>
           <p:par><p:cTn id="5" presetID="999" presetClass="entr" nodeType="clickEffect"><p:stCondLst><p:cond delay="500"/></p:stCondLst><p:childTnLst>
             <p:set><p:cBhvr><p:cTn id="6" dur="1"/><p:tgtEl><p:spTgt spid="4"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set>
-            <p:animEffect transition="in" filter="stretch(across)"><p:cBhvr><p:cTn id="7" dur="1000"/><p:tgtEl><p:spTgt spid="4"/></p:tgtEl></p:cBhvr></p:animEffect>
+            <p:animEffect transition="in" filter="swirl(in)"><p:cBhvr><p:cTn id="7" dur="1000"/><p:tgtEl><p:spTgt spid="4"/></p:tgtEl></p:cBhvr></p:animEffect>
           </p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq>
       <p:seq><p:cTn id="8" nodeType="interactiveSeq"><p:stCondLst><p:cond evt="onClick" delay="0"><p:tgtEl><p:spTgt spid="7"/></p:tgtEl></p:cond></p:stCondLst><p:childTnLst><p:par><p:cTn id="9"><p:childTnLst>
         <p:par><p:cTn id="10"><p:childTnLst><p:par><p:cTn id="11" presetClass="mediacall" presetID="2" nodeType="clickEffect"><p:childTnLst><p:cmd type="call" cmd="togglePause"><p:cBhvr><p:cTn id="12" dur="1"/><p:tgtEl><p:spTgt spid="7"/></p:tgtEl></p:cBhvr></p:cmd></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq>
@@ -306,15 +308,20 @@ fn unknown_effects_still_do_what_their_steps_say() {
         half.is_visible && (half.opacity - 0.5).abs() < 1e-3,
         "{half:?}"
     );
-    let step = playing.trigger(&timeline, "7", 1.0).unwrap();
+    let step = playing.trigger(&timeline, &Cause::click("7"), 1.0).unwrap();
     assert_eq!(step.effects[0].command, Some(Command::Toggle));
-    assert!(playing.trigger(&timeline, "4", 1.0).is_none());
+    assert!(
+        playing
+            .trigger(&timeline, &Cause::click("4"), 1.0)
+            .is_none()
+    );
 }
 
 #[test]
 fn transitions_read_back_as_written() {
     use serde_json::{Map, Value, json};
-    for (name, _, directions) in TRANSITIONS {
+    for own in transitions() {
+        let (name, directions) = (&own.name, own.directions);
         let directions = if directions.is_empty() {
             &[""][..]
         } else {
@@ -348,20 +355,19 @@ fn transitions_read_back_as_written() {
     }
 }
 
-#[test]
-fn damaged_timing_never_breaks() {
-    let list = EFFECTS
-        .iter()
-        .map(|k| entry(&wish(k.name, None), Start::After, 0.0, Part::Whole));
-    let good = with(list.collect()).to_xml();
-    let mut seed = 7u64;
-    let mut random = |below: usize| {
+/// The same random numbers in every run, each below what is asked for.
+fn numbers(mut seed: u64) -> impl FnMut(usize) -> usize {
+    move |below| {
         seed = seed
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
         (seed >> 33) as usize % below
-    };
-    let words = [
+    }
+}
+
+/// XML with other values between some of its quotes, so that most of it stays readable.
+fn damaged(good: &str, most: usize, random: &mut impl FnMut(usize) -> usize) -> String {
+    const WORDS: [&str; 10] = [
         "-1",
         "indefinite",
         "1e99",
@@ -373,17 +379,101 @@ fn damaged_timing_never_breaks() {
         "M E",
         "-2147483648",
     ];
+    let mut parts: Vec<String> = good.split('"').map(str::to_owned).collect();
+    for _ in 0..random(most) {
+        let at = random(parts.len() / 2) * 2 + 1;
+        if at < parts.len() && !parts[at - 1].contains("xmlns") {
+            parts[at] = WORDS[random(WORDS.len())].to_owned();
+        }
+    }
+    parts.join("\"")
+}
+
+#[test]
+fn damaged_transitions_never_break() {
+    let mut random = numbers(3);
+    let all: Vec<_> = transitions().filter(|own| own.name != "none").collect();
+    for _ in 0..600 {
+        let own = all[random(all.len())];
+        let args = serde_json::json!({ "type": own.name, "advance_after_seconds": 2 });
+        let args = crate::slides::edit::Args::new(args.as_object().unwrap());
+        let mut good = slide("");
+        let new = transition::NewTransition::read(&args).unwrap();
+        new.write(&mut good).unwrap();
+        let Ok(slide) = snippet(&damaged(&good.to_xml(), 8, &mut random)) else {
+            continue;
+        };
+        let Some(found) = Transition::read(&slide) else {
+            continue;
+        };
+        assert!((0.0..=3600.0).contains(&found.duration), "{found:?}");
+        assert!(found.after.is_none_or(|s| (0.0..=3600.0).contains(&s)));
+        if let Some(TransitionKind::Shade(own)) = found.kind {
+            assert!(own.way.0.abs() <= 1 && own.way.1.abs() <= 1, "{own:?}");
+        }
+    }
+}
+
+#[test]
+fn damaged_sounds_never_break() {
+    let play = || sound::NewSound::Play {
+        link: "rId7".into(),
+        name: "a \"bell\".wav".into(),
+    };
+    let mut effect = entry(&wish("fade", None), Start::Click, 0.0, Part::Whole);
+    play().set_for_effect(&mut effect.node).unwrap();
+    let mut good = with(vec![effect]);
+    let own = play().for_transition().unwrap().unwrap();
+    let mut transition = Element::new("p:transition");
+    transition.push(own);
+    good.push(transition);
+    let whole = read(&good);
+    let heard = whole.effects().next().unwrap().sound.clone();
+    assert_eq!(heard, Transition::read(&good).unwrap().sound);
+    let good = good.to_xml();
+    let mut random = numbers(11);
+    let mut heard = 0;
+    for _ in 0..600 {
+        let Ok(slide) = snippet(&damaged(&good, 12, &mut random)) else {
+            continue;
+        };
+        let timeline = read(&slide);
+        let own = timeline.effects().filter_map(|e| e.sound.clone());
+        for sound in own.chain(Transition::read(&slide).and_then(|t| t.sound)) {
+            heard += 1;
+            let media = sound.media();
+            assert!(media.is_none_or(|m| (0.0..=1.0).contains(&m.volume)));
+        }
+    }
+    assert!(heard > 100, "{heard}");
+}
+
+#[test]
+fn a_random_transition_can_become_any_other() {
+    let mut names = std::collections::HashSet::new();
+    let mut random = numbers(5);
+    for _ in 0..4000 {
+        let kind = TransitionKind::Random.settled(random(1 << 30) as u64);
+        assert_ne!(kind, TransitionKind::Random);
+        names.insert(std::mem::discriminant(&kind));
+        if let TransitionKind::Shade(own) = kind {
+            assert!(ShadeKind::Airplane as usize <= own.kind as usize);
+        }
+    }
+    // All but the cut, the morph, and the random one itself.
+    assert_eq!(names.len(), 8);
+}
+
+#[test]
+fn damaged_timing_never_breaks() {
+    let list = EFFECTS
+        .iter()
+        .map(|k| entry(&wish(k.name, None), Start::After, 0.0, Part::Whole));
+    let good = with(list.collect()).to_xml();
+    let mut random = numbers(7);
     let mut parsed = 0;
     for _ in 0..400 {
-        // Values between quotes change, so that most of it stays readable.
-        let mut parts: Vec<String> = good.split('"').map(str::to_owned).collect();
-        for _ in 0..random(40) {
-            let at = random(parts.len() / 2) * 2 + 1;
-            if at < parts.len() && !parts[at - 1].contains("xmlns") {
-                parts[at] = words[random(words.len())].to_owned();
-            }
-        }
-        let Ok(slide) = snippet(&parts.join("\"")) else {
+        let Ok(slide) = snippet(&damaged(&good, 40, &mut random)) else {
             continue;
         };
         parsed += 1;

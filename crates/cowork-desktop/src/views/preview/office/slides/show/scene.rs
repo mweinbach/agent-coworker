@@ -1,13 +1,16 @@
 //! A slide drawn in pieces, ready to move. Drawing happens away from the UI thread.
 
-use cowork_office::render::{Color, Page, RasterOptions, Rect, rasterize};
+use std::hash::{BuildHasher as _, RandomState};
+
+use cowork_office::render::{Page, RasterOptions, Rect, rasterize};
 use cowork_office::slides::{
-    Deck, Layer, Media, Paint, Part, Piece, ShapeBox, Stage, Timeline, Transition, TransitionKind,
+    Deck, Layer, MorphBy, Pair, Part, Passage, Piece, ShapeBox, Sound, Spot, Stage, Timeline,
+    Transition, TransitionKind, Variant, View,
 };
 use rune::Pixels;
 use rune::media::MediaSource;
 
-use super::super::media::{Place, Problem};
+use super::super::media::{Film, Place, Problem};
 
 /// Pictures of one slide together, in areas of the slide. More are drawn less sharp.
 const MAX_AREA: f32 = 6.0;
@@ -46,7 +49,10 @@ pub(in super::super) struct Sprite {
     pub rect: Rect,
     pub frame: Rect,
     pub pixels: Pixels,
-    pub colors: Vec<(Paint, Color, Pixels)>,
+    /// The same in other colors and forms of letters, with their places.
+    pub looks: Vec<(Variant, Rect, Pixels)>,
+    /// Its words or letters, when they move by themselves. Then it has no picture of its own.
+    pub bits: Vec<(Spot, Sprite)>,
 }
 
 pub(in super::super) struct Actor {
@@ -73,12 +79,22 @@ pub(in super::super) enum Drawn {
     Moves(Actor),
 }
 
+/// What a transition needs that is drawn with a shader.
+pub(in super::super) struct Shaded {
+    /// The new slide before its first animation, or only what is on it.
+    pub new: Pixels,
+    /// The backgrounds of the new and the old slide, when only the content moves.
+    pub grounds: [Option<Pixels>; 2],
+    /// The slide before with every shape by itself, for the same reason.
+    pub from: Option<Box<Scene>>,
+}
+
 /// Where a morph starts.
 pub(in super::super) struct Morph {
     /// The slide before, with every shape by itself.
     pub from: Box<Scene>,
-    /// The numbers of shapes that both slides have, there and here.
-    pub pairs: Vec<(usize, usize)>,
+    /// The shapes that both slides have, and what they look like on the way.
+    pub pairs: Vec<Pair<Pixels>>,
 }
 
 pub(in super::super) struct Scene {
@@ -90,8 +106,11 @@ pub(in super::super) struct Scene {
     pub timeline: Timeline,
     pub transition: Option<Transition>,
     /// Video and sound with their files.
-    pub media: Vec<(Media, Result<MediaSource, Problem>)>,
+    pub media: Vec<Film>,
+    /// What transitions and animations let hear.
+    pub sounds: Vec<(Sound, Result<MediaSource, Problem>)>,
     pub morph: Option<Morph>,
+    pub shaded: Option<Shaded>,
 }
 
 impl Scene {
@@ -115,12 +134,18 @@ fn picture(page: &Page, scale: f32) -> Pixels {
 }
 
 fn sprite(layer: Layer, scale: f32) -> Sprite {
-    let colors = layer.colors.iter();
+    let looks = layer.looks.into_iter();
+    let bits = layer.bits.into_iter();
     Sprite {
-        pixels: picture(&layer.page, scale),
-        colors: colors
-            .map(|(paint, color, page)| (*paint, *color, picture(page, scale)))
+        pixels: if layer.page.ops.is_empty() {
+            Pixels::new()
+        } else {
+            picture(&layer.page, scale)
+        },
+        looks: looks
+            .map(|(look, rect, page)| (look, rect, picture(&page, scale)))
             .collect(),
+        bits: bits.map(|(spot, bit)| (spot, sprite(bit, scale))).collect(),
         part: layer.part,
         rect: layer.rect,
         frame: layer.frame,
@@ -133,7 +158,11 @@ fn draw(stage: Stage, want: SceneWant) -> Scene {
         let own = stage.timeline.effects().filter(|e| e.shape == shape);
         own.map(|e| e.growth()).fold(1.0, f32::max).min(MAX_GROWTH)
     };
-    let area = |layer: &Layer| layer.rect.w * layer.rect.h * (1 + layer.colors.len()) as f32;
+    fn area(layer: &Layer) -> f32 {
+        let looks = layer.looks.iter().map(|(_, rect, _)| rect.w * rect.h);
+        let bits = layer.bits.iter().map(|(_, bit)| area(bit));
+        layer.rect.w * layer.rect.h + looks.chain(bits).sum::<f32>()
+    }
     let total: f32 = stage
         .pieces
         .iter()
@@ -175,7 +204,9 @@ fn draw(stage: Stage, want: SceneWant) -> Scene {
         timeline: stage.timeline,
         transition: stage.transition,
         media: Vec::new(),
+        sounds: Vec::new(),
         morph: None,
+        shaded: None,
     }
 }
 
@@ -190,38 +221,81 @@ impl SceneWant {
             timeline: Timeline::default(),
             transition: None,
             media: Vec::new(),
+            sounds: Vec::new(),
             morph: None,
+            shaded: None,
         })
     }
 
+    /// The files of the sounds that a slide uses, each once.
+    fn sounds(&self, deck: &Deck, stage: &Stage) -> Vec<(Sound, Result<MediaSource, Problem>)> {
+        let first = stage.transition.iter().filter_map(|t| t.sound.as_ref());
+        let others = stage.timeline.effects().filter_map(|e| e.sound.as_ref());
+        let mut out: Vec<(Sound, _)> = Vec::new();
+        for sound in first.chain(others) {
+            if let Some(media) = sound.media()
+                && !out.iter().any(|(own, _)| own == sound)
+            {
+                out.push((sound.clone(), self.place.find(deck, &media)));
+            }
+        }
+        out
+    }
+
     fn try_draw(self, deck: &Deck) -> Result<Scene, String> {
-        let transition = deck.motion(&self.part)?.transition;
-        let morphs = transition.and_then(|t| t.kind) == Some(TransitionKind::Morph);
-        let before = self.before.clone().filter(|_| morphs);
-        let mut stage = deck.stage(&self.part, self.number, before.is_some())?;
+        // A random transition is another one for every show.
+        let seed = RandomState::new().hash_one(self.stamp);
+        let kind = deck.motion(&self.part)?.transition.and_then(|t| t.kind);
+        let kind = kind.map(|kind| kind.settled(seed));
+        let morphs = matches!(kind, Some(TransitionKind::Morph(_)));
+        let shade = match kind {
+            Some(TransitionKind::Shade(own)) => Some(own),
+            _ => None,
+        };
+        let moves_content = shade.is_some_and(|own| own.kind.moves_content());
+        let before = self.before.clone().filter(|_| morphs || moves_content);
+        let mut stage = deck.stage(&self.part, self.number, morphs && before.is_some())?;
+        if let Some(own) = &mut stage.transition {
+            own.kind = kind;
+        }
         match self.moves {
             Moves::All => {}
             Moves::Transition => stage.timeline = Timeline::default(),
             Moves::Animation(number) => {
-                stage.timeline = stage.timeline.only(number);
+                stage.timeline = stage.own.only(number);
                 stage.transition = None;
             }
         }
         let media = std::mem::take(&mut stage.media).into_iter();
-        let media: Vec<_> = media
-            .map(|media| {
-                let source = self.place.find(deck, &media);
-                (media, source)
-            })
-            .collect();
+        let media: Vec<Film> = media.map(|media| self.place.film(deck, media)).collect();
+        let sounds = self.sounds(deck, &stage);
+        let scale = self.width as f32 / stage.width.max(1.0);
+        let shade = shade.filter(|_| stage.transition.is_some());
+        let shaded = match shade {
+            None => None,
+            Some(_) if moves_content => {
+                let split = deck.stage(&self.part, self.number, true)?;
+                Some(Shaded {
+                    new: picture(&split.opening(View::Content), scale),
+                    grounds: [Some(picture(&split.opening(View::Background), scale)), None],
+                    from: None,
+                })
+            }
+            Some(_) => Some(Shaded {
+                new: picture(&stage.opening(View::Whole), scale),
+                grounds: [None, None],
+                from: None,
+            }),
+        };
         let Some((part, number, stamp)) = before else {
             return Ok(Scene {
                 media,
+                sounds,
+                shaded,
                 ..draw(stage, self)
             });
         };
         let old = deck.stage(&part, number, true)?;
-        let pairs = old.pairs(&stage);
         let want = Self {
             part,
             number,
@@ -229,12 +303,43 @@ impl SceneWant {
             before: None,
             ..self.clone()
         };
+        if let Some(mut shaded) = shaded {
+            shaded.grounds[1] = Some(picture(&old.opening(View::Background), scale));
+            shaded.from = Some(Box::new(draw(old, want)));
+            return Ok(Scene {
+                media,
+                sounds,
+                shaded: Some(shaded),
+                ..draw(stage, self)
+            });
+        }
+        let by = match kind {
+            Some(TransitionKind::Morph(by)) => by,
+            _ => MorphBy::Object,
+        };
+        let pairs = old.morph(&stage, by);
+        let looks = pairs.iter().flat_map(|own| &own.passages);
+        let looks = looks.flat_map(Passage::looks);
+        let total: f32 = looks.map(|(r, _)| r.w * r.h).sum();
+        let most = stage.width * stage.height * MAX_AREA;
+        let scale = scale * (most / total.max(1.0)).sqrt().min(1.0);
+        let pairs = pairs.into_iter().map(|own| Pair {
+            from: own.from,
+            to: own.to,
+            passages: own
+                .passages
+                .into_iter()
+                .map(|own| own.map(|page| picture(&page, scale)))
+                .collect(),
+        });
+        let pairs = pairs.collect();
         Ok(Scene {
             morph: Some(Morph {
                 from: Box::new(draw(old, want)),
                 pairs,
             }),
             media,
+            sounds,
             ..draw(stage, self)
         })
     }

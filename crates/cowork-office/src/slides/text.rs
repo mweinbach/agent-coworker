@@ -3,6 +3,7 @@
 
 use super::emu;
 use super::paint::{Ctx, Paint};
+use super::stage::Lines;
 use super::theme::percent;
 use super::xml::Element;
 use crate::render::symbols;
@@ -424,7 +425,7 @@ impl BodyProps {
                 "normAutofit" => {
                     self.fit = Fit::Text;
                     let get = |name| child.attr(name).and_then(percent);
-                    self.font_scale = get("fontScale").unwrap_or(1.0).clamp(0.05, 1.0);
+                    self.font_scale = get("fontScale").unwrap_or(1.0).clamp(0.05, 4.0);
                     self.line_reduction = get("lnSpcReduction").unwrap_or(0.0).clamp(0.0, 0.8);
                 }
                 _ => {}
@@ -467,7 +468,7 @@ pub struct TextLayout {
     pub lines: usize,
     pub is_empty: bool,
     /// Which of the innermost steps draw each paragraph. One in two columns is there twice.
-    pub paragraphs: Vec<(usize, std::ops::Range<usize>)>,
+    pub paragraphs: Vec<Lines>,
 }
 
 /// The settings for paragraph `p`.
@@ -585,8 +586,13 @@ pub fn layout_body(
                 let y = offset_y + at + first.baseline - mark.baseline;
                 bullet.draw(x + offset, y, &mut ops);
             }
+            let bullet = ops.len() - first_op;
             block.layout.draw_lines(lines, x, offset_y + at, &mut ops);
-            paragraphs.push((i, first_op..ops.len()));
+            paragraphs.push(Lines {
+                paragraph: i,
+                ops: first_op..ops.len(),
+                bullet,
+            });
         }
     }
     let transform = match turn as i32 {

@@ -4,8 +4,11 @@
 //! such as "change ppt_x from here to there", and those are what [`pose`] plays. So effects that
 //! have no name here still move as they should. [`write`] makes and changes effects.
 
+pub(super) mod captions;
 mod describe;
+pub(super) mod form;
 mod formula;
+pub(super) mod inherit;
 mod mask;
 pub(super) mod media;
 mod path;
@@ -13,21 +16,32 @@ mod pose;
 pub(super) mod presets;
 pub(super) mod probe;
 mod read;
+mod shade;
+pub(super) mod sound;
+pub(super) mod spread;
 #[cfg(test)]
 mod tests;
 pub(super) mod transition;
+mod variant;
 pub(super) mod write;
 
+pub use self::captions::{Caption, CaptionTrack, captions};
 pub use self::describe::{MediaSpot, Motion};
 pub use self::mask::{Edge, Filter, Region};
-pub use self::media::{Media, MediaFile, MediaStart};
+pub use self::media::{Bookmark, Media, MediaFile, MediaStart};
 use self::path::MotionPath;
 pub(super) use self::path::clean as clean_path;
-pub(super) use self::pose::colors_of;
 pub use self::pose::{Playing, Pose};
 pub use self::presets::{DIRECTIONS, EFFECTS, EffectKind};
 pub use self::probe::{Probe, probe};
-pub use self::transition::{TRANSITIONS, Transition, TransitionKind};
+pub use self::shade::{Shade, ShadeKind};
+pub use self::sound::Sound;
+pub use self::spread::{Spread, Unit};
+pub use self::transition::{
+    MorphBy, Transition, TransitionGroup, TransitionInfo, TransitionKind, transitions,
+};
+pub(super) use self::variant::variants_of;
+pub use self::variant::{Dress, Style, Tint, Variant};
 
 use self::formula::Formula;
 use crate::render::Color;
@@ -62,6 +76,8 @@ pub enum Part {
     Body,
     /// Paragraphs from the first to the last, counted from 0.
     Paragraphs(usize, usize),
+    /// Characters of the whole text from the first to the last. A new paragraph counts as one.
+    Letters(usize, usize),
 }
 
 /// How often and how evenly something runs. Times are in seconds.
@@ -154,6 +170,9 @@ pub enum Property {
     /// Degrees, clockwise.
     Turn,
     Opacity,
+    /// How far it leans: the way across for the way down, and the other way around.
+    Lean,
+    LeanDown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -198,7 +217,13 @@ enum Change {
     Move(MotionPath),
     Color {
         paint: Paint,
-        to: Color,
+        to: Tint,
+        /// It is there at once, instead of coming slowly.
+        jumps: bool,
+    },
+    Style {
+        to: Style,
+        jumps: bool,
     },
     /// Only takes time, as a video does.
     Wait,
@@ -211,12 +236,29 @@ struct Act {
     pace: Pace,
     /// How far along the change is at shares of its time, when that is not even.
     bends: Vec<(f32, f32)>,
+    /// The share of its time in which it swings around where it ends.
+    bounce: f32,
     change: Change,
+}
+
+/// Reaches 1 early, and swings around it for the last `part` of the time.
+fn bounced(share: f32, part: f32) -> f32 {
+    /// Half swings.
+    const SWINGS: f32 = 3.0;
+    let arrives = 1.0 - part;
+    if part <= 0.0 || share < arrives {
+        return share / arrives;
+    }
+    let rest = (share - arrives) / part;
+    let swings = SWINGS * std::f32::consts::PI;
+    // It goes on as fast as it came.
+    let height = (part / (arrives * swings)).min(0.3);
+    1.0 + height * (swings * rest).sin() * (1.0 - rest).powi(2)
 }
 
 impl Act {
     fn at(&self, time: f32) -> f32 {
-        let share = self.pace.at(time - self.begin);
+        let share = bounced(self.pace.at(time - self.begin), self.bounce);
         let next = self.bends.iter().position(|(at, _)| *at > share);
         match (next, self.bends.last()) {
             (_, None) => share,
@@ -258,11 +300,17 @@ pub struct Effect {
     /// Seconds it waits by its own choice.
     pub delay: f32,
     pub pace: Pace,
+    /// Words or letters come one after another.
+    pub spread: Option<Spread>,
+    /// The share of its time in which it swings around where it ends.
+    pub bounce: f32,
     /// Goes back to how the shape was before.
     pub rewinds: bool,
     /// A run without end stops at the next click.
     pub until_click: bool,
     pub command: Option<Command>,
+    /// What is heard when it starts.
+    pub sound: Option<Sound>,
     acts: Vec<Act>,
     /// What happens after it: at its end, or at the next click.
     after: Vec<Act>,
@@ -272,7 +320,12 @@ pub struct Effect {
 impl Effect {
     /// Seconds after the start of its step when it is done. Endless effects count one run.
     pub fn end(&self) -> f32 {
-        self.begin + self.pace.length()
+        self.begin + self.length()
+    }
+
+    /// How long it takes, for all of its words or letters.
+    pub fn length(&self) -> f32 {
+        self.pace.length() + self.spread.map_or(0.0, |own| own.extra())
     }
 
     /// How far it grows, in percent, how far it turns, or how clear it gets.
@@ -297,7 +350,9 @@ impl Effect {
     /// The color it changes to.
     pub fn color(&self) -> Option<Color> {
         self.acts.iter().find_map(|act| match act.change {
-            Change::Color { to, .. } => Some(to),
+            Change::Color {
+                to: Tint::To(to), ..
+            } => Some(to),
             _ => None,
         })
     }
@@ -334,13 +389,33 @@ pub struct Timeline {
     pub steps: Vec<Step>,
     /// The first step starts with the slide rather than with a click.
     pub starts_itself: bool,
-    /// Steps that a click on a shape starts.
+    /// Steps that something else than the next click starts.
     pub triggers: Vec<Trigger>,
+}
+
+/// A click on a shape, or a moment of the video or sound in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cause {
+    pub shape: String,
+    pub bookmark: Option<String>,
+}
+
+impl Cause {
+    pub fn click(shape: impl Into<String>) -> Self {
+        Self {
+            shape: shape.into(),
+            bookmark: None,
+        }
+    }
+
+    pub fn is_click_on(&self, shape: &str) -> bool {
+        self.bookmark.is_none() && self.shape == shape
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trigger {
-    pub shape: String,
+    pub cause: Cause,
     pub steps: Vec<Step>,
 }
 
@@ -348,7 +423,7 @@ pub struct Trigger {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row<'a> {
     pub effects: Vec<&'a Effect>,
-    pub trigger: Option<&'a str>,
+    pub trigger: Option<&'a Cause>,
 }
 
 impl Timeline {
@@ -356,14 +431,21 @@ impl Timeline {
         self.steps.is_empty() && self.triggers.is_empty()
     }
 
-    fn all_steps(&self) -> impl Iterator<Item = (Option<&str>, &Step)> {
+    fn all_steps(&self) -> impl Iterator<Item = (Option<&Cause>, &Step)> {
         let own = self.steps.iter().map(|step| (None, step));
         let others = self.triggers.iter();
-        own.chain(others.flat_map(|t| t.steps.iter().map(|s| (Some(t.shape.as_str()), s))))
+        own.chain(others.flat_map(|t| t.steps.iter().map(|s| (Some(&t.cause), s))))
     }
 
     pub fn effects(&self) -> impl Iterator<Item = &Effect> {
         self.all_steps().flat_map(|(_, step)| &step.effects)
+    }
+
+    fn sounds_mut(&mut self) -> impl Iterator<Item = &mut Sound> {
+        let others = self.triggers.iter_mut().flat_map(|t| &mut t.steps);
+        let steps = self.steps.iter_mut().chain(others);
+        let effects = steps.flat_map(|step| &mut step.effects);
+        effects.filter_map(|effect| effect.sound.as_mut())
     }
 
     /// Only one line of the list, which starts at once. It is for looking at that line alone.

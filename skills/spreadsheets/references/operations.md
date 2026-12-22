@@ -228,6 +228,38 @@ Types: list (a list of choices or a range), whole, decimal, date, time, text_len
 {"op":"delete_name","name":"TaxRate"}
 ```
 
+## Pivot tables
+
+`create_pivot`
+
+```json
+{"op":"create_pivot","source":"Data!A1:F200","sheet":"Summary","rows":["Region","Product"],"columns":["Quarter"],"values":[{"field":"Sales","function":"sum","number_format":"#,##0"}]}
+```
+
+The first row of "source" has the field names; it can also be the name of a table. "sheet" is the name of a new sheet; use "at" such as "Data!H3" for a place on a sheet that is there. Optional: "name", "filters", and everything of change_pivot. "overwrite": true replaces cells that are in the way.
+
+`change_pivot`
+
+```json
+{"op":"change_pivot","name":"PivotTable1","rows":["Region"],"values":["Sales",{"field":"Sales","name":"Share","show_as":"percent_of_total"}],"fields":{"Region":{"sort":"descending","sort_by":"Sum of Sales","hide":["North"]}}}
+```
+
+Give only what changes. "rows", "columns", "filters", and "values" are complete lists, and a field that is not in them is taken out only from the lists given. Functions: sum, count, average, max, min, product, count_numbers, std_dev, std_dev_p, var, var_p. "show_as": normal, percent_of_total, percent_of_row, percent_of_column, percent_of, difference, percent_difference, running_total, rank_ascending, rank_descending, index, and others, with "base_field" and "base_item" where one is needed. "fields" has settings by field: sort (ascending, descending, manual), sort_by, show or hide (items), order, collapsed, subtotals, caption, show_empty, and group: {"by": ["years","months"]} for dates, {"by": 10, "start": 0, "end": 100} for numbers, {"groups": {"West": ["CA","OR"]}} for others, or null. Also: "source", "new_name", "calculated": {"Margin": "=Sales-Costs"}, "layout" (compact, outline, tabular), "total_row", "total_column", "subtotals" (top, bottom, none), "repeat_labels", "blank_lines", "style", "row_stripes", "column_stripes".
+
+`refresh_pivot`
+
+```json
+{"op":"refresh_pivot","name":"PivotTable1"}
+```
+
+Reads the data again. Without a name, all pivot tables are refreshed, or those of "sheet".
+
+`delete_pivot`
+
+```json
+{"op":"delete_pivot","name":"PivotTable1"}
+```
+
 ## Charts and printing
 
 `add_chart`

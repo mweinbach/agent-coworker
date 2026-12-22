@@ -14,6 +14,7 @@ pub mod looks;
 pub mod read;
 mod tree;
 mod values;
+pub mod words;
 pub mod write;
 
 use std::sync::Arc;

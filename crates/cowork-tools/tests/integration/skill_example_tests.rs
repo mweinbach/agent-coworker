@@ -230,6 +230,18 @@ async fn spreadsheet_skill_examples_run() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let old = root.join("crates/cowork-office/tests/fixtures/workbook.xls");
     fs::copy(old, ws.join("old.xls")).unwrap();
+    // The data that the pivot table in the examples sums up
+    let mut rows = vec![json!(["Date", "Region", "Product", "Units", "Sales"])];
+    rows.extend((0..199).map(|n| {
+        let region = ["North", "South"][n % 2];
+        json!([45_300 + n * 3, region, "Desk", n, n * 10])
+    }));
+    let args = json!({
+        "output": "sales.xlsx", "sheets": [{ "name": "Data", "values": rows }],
+        "operations": [{ "op": "format", "range": "Data!A:A", "number_format": "yyyy-mm-dd" }]
+    });
+    let args = args.as_object().unwrap().clone();
+    tools["sheet_create"].execute(args, &ctx).await.unwrap();
 
     let examples = examples("spreadsheets");
     assert!(examples.len() >= 15, "{}", examples.len());

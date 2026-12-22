@@ -721,3 +721,20 @@ fn formulas_can_read_a_value_of_a_pivot_table() {
     let bytes = apply(&bytes, json!({"op": "refresh_pivot"}));
     assert_eq!(rows(&bytes, "Notes", "A1:A3"), ["1320", "80", "50"]);
 }
+
+#[test]
+fn a_model_learns_what_a_pivot_table_shows() {
+    let bytes = with_pivot(json!({
+        "rows": ["Region"], "columns": ["Product"], "filters": ["Units"],
+        "values": [{"field": "Sales", "show_as": "percent_of_total", "name": "Share"}],
+        "fields": {"Region": {"hide": ["North"]}}
+    }));
+    let text = crate::sheets::describe::overview(&read(&bytes));
+    let line = text.lines().find(|l| l.contains("Pivot table:")).unwrap();
+    assert_eq!(
+        line.trim(),
+        "Pivot table: \"PivotTable1\" A1:D6; source Data!A1:E6; rows \"Region\"; columns \"Product\"; \
+         filters \"Units\"; values \"Share\" (sum of \"Sales\", percent_of_total); \"Region\" hides \"North\"; \
+         unused fields \"Day\""
+    );
+}

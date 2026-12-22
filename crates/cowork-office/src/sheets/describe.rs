@@ -80,6 +80,9 @@ fn describe_sheet(book: &Workbook, sheet: &Sheet, preview: bool, out: &mut Strin
         format!("{} {} ({})", t.name, t.area, columns.join(", "))
     });
     line("Tables", list(tables, sheet.tables.len()));
+    for pivot in sheet.pivots.iter().take(MAX_LISTED) {
+        line("Pivot table", super::pivot::words::describe(pivot));
+    }
     line(
         "Drawings",
         list(sheet.drawings.iter().map(drawing), sheet.drawings.len()),

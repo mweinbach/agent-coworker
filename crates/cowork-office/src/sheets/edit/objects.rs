@@ -319,6 +319,10 @@ impl Editor<'_> {
                 }
             }
             xml.doc.root.remove_all("autoFilter");
+            if let Some(area) = area {
+                // Totals leave out the rows a filter hides.
+                self.touch(sheet, area);
+            }
             self.set_name("_xlnm._FilterDatabase", Some(sheet), None)?;
             return Ok(format!("Removed the filter of sheet \"{name}\"."));
         }
@@ -330,6 +334,7 @@ impl Editor<'_> {
         xml.doc.root.remove_all("autoFilter");
         let filter = element(xml.prefix(), "autoFilter").with("ref", area);
         xml.doc.root.insert_ordered(filter, ORDER);
+        self.touch(sheet, area);
         let target = format!("{}!{}", self.quoted_name(sheet), absolute(area));
         self.set_name("_xlnm._FilterDatabase", Some(sheet), Some(&target))?;
         Ok(format!("Added a filter to {}.", self.name_of(sheet, area)))

@@ -587,7 +587,7 @@ fn is_volatile(book: &Workbook, key: Key, expr: &Expr, depth: u32, random: bool)
         Expr::Union(parts) => parts.iter().any(check),
         Expr::Call(name, args) => {
             let changes = match name.as_str() {
-                "TODAY" | "NOW" | "OFFSET" | "INDIRECT" | "CELL" | "SHEETS" => true,
+                "TODAY" | "NOW" | "OFFSET" | "INDIRECT" | "CELL" | "SHEET" | "SHEETS" => true,
                 "RAND" | "RANDBETWEEN" => random,
                 _ => find(name).is_none() && check(&Expr::Name(None, name.clone())),
             };
@@ -612,9 +612,10 @@ fn find_dirty(
     for (id, formula) in formulas.iter().enumerate() {
         let (sheet, row, col) = formula.key;
         let own = formula.area();
-        let has_no_value = book.sheets[sheet]
-            .cell(row, col)
-            .is_none_or(|c| c.value.is_empty());
+        let value = book.sheets[sheet].cell(row, col).map(|c| &c.value);
+        let has_no_value = value.is_none_or(Value::is_empty);
+        // What was in the way may be gone, and the formula does not name those cells.
+        let is_blocked = !again && formula.spills && value == Some(&Value::Error(ErrorKind::Spill));
         let touched = !again
             && places
                 .iter()
@@ -623,7 +624,7 @@ fn find_dirty(
             .expr
             .as_ref()
             .map_or(true, |expr| is_volatile(book, formula.key, expr, 0, !again));
-        if has_no_value || touched || volatile || uses_any(formula, places) {
+        if has_no_value || is_blocked || touched || volatile || uses_any(formula, places) {
             dirty[id] = true;
             queue.push(id);
         }

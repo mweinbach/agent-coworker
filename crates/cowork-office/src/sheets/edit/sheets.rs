@@ -819,6 +819,10 @@ impl Editor<'_> {
             right: MAX_COLS - 1,
             ..area
         };
+        if hidden.is_some() {
+            // Totals can leave out hidden rows.
+            self.touch(sheet, area);
+        }
         Ok(format!("Changed rows {}.", self.name_of(sheet, area)))
     }
 

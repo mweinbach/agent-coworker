@@ -4,7 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use cowork_office::sheets::model::{Anchor, AnchorPoint, MacroButton};
-use cowork_office::sheets::vba::{ModuleKind, sample::with_macros};
+use cowork_office::sheets::vba::ModuleKind;
+use cowork_office::sheets::vba::sample::{with_macros, with_password, with_signature};
 use cowork_office::sheets::write::blank_xlsx;
 use cowork_office::sheets::{convert::edit_file, edit::parse_ops};
 use serde_json::{Value, json};
@@ -135,13 +136,19 @@ End Sub
 "##;
 
 /// The same workbook with macros, and a button that runs one.
-pub(crate) fn sample_with_macros() -> Result<SpreadsheetPreviewData, String> {
+pub(crate) fn sample_with_macros(pose: &str) -> Result<SpreadsheetPreviewData, String> {
     let plain = sample_book()?;
     let modules = [
         ("ThisWorkbook", ModuleKind::Document, ""),
         ("Module1", ModuleKind::Standard, MACROS),
+        ("TaxRate", ModuleKind::Class, "Public Percent As Double\n"),
     ];
-    let file = with_macros(&plain.bytes, &modules)?;
+    let mut file = with_macros(&plain.bytes, &modules)?;
+    match pose {
+        "macro-signed" => file = with_signature(&file)?,
+        "macro-locked" => file = with_password(&file, "example")?,
+        _ => {}
+    }
     let mut data = read_spreadsheet(Path::new("Budget.xlsm"), file, false)?;
     data.file_version = plain.file_version;
     if let Some(sheet) = Arc::make_mut(&mut data.book).sheets.first_mut() {

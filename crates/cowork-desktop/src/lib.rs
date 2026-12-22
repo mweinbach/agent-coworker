@@ -497,13 +497,14 @@ fn scene_comparison_csv(state: &mut AppState) {
 }
 
 /// The spreadsheet editor with a small workbook. `COWORK_SCENE_SHEET` poses it: `select`, `type`,
-/// `menu`, `numbers`, `fill`, `chart`, `chart-kinds`, `chart-insert`, `find`, or `opening`.
+/// `menu`, `numbers`, `fill`, `chart`, `chart-kinds`, `chart-insert`, `find`, `opening`,
+/// or one of the `macro-` poses in `sheet/macros`.
 fn scene_sheet_editor(state: &mut AppState) {
     scene_comparison(state);
     let pose = std::env::var("COWORK_SCENE_SHEET").unwrap_or_default();
-    let has_macros = pose.starts_with("macro");
+    let has_macros = pose.starts_with("macro") && pose != "macro-first";
     let book = if has_macros {
-        views::preview::sheet::sample_with_macros()
+        views::preview::sheet::sample_with_macros(&pose)
     } else {
         views::preview::sheet::sample_book()
     };

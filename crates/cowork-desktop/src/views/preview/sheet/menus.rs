@@ -403,6 +403,10 @@ fn tab_rows(v: &SheetView, index: usize, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         let op = json!({"op": "sheet_view", "sheet": s.name, "hidden": false});
         makes(format!("Show {}", s.name), op).build(k, t)
     }));
+    if macros::needs_copy(v) {
+        rows.push(base::menu_separator(t));
+        rows.push(item("Add a macro…", macros::ask_first).build(k, t));
+    }
     rows.push(base::menu_separator(t));
     rows.push(
         makes("Delete", json!({"op": "delete_sheet", "sheet": name}))

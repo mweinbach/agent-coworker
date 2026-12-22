@@ -10,7 +10,7 @@ use super::{
     EditOp, Editor, FormulaArea, FormulaAreas, SharedCells, element, format_number, full_name,
 };
 use crate::sheets::formula::parse::parse;
-use crate::sheets::formula::rewrite::{copy_shift, from_file, to_file};
+use crate::sheets::formula::rewrite::{copy_shift, from_file, needs_table, to_file};
 use crate::sheets::input::{Input, MAX_CELL_CHARS, formatted_input, parse_date_time, parse_typed};
 use crate::sheets::model::{
     Area, Edge, HAlign, LineStyle, MAX_COLS, MAX_ROWS, VAlign, Value, cell_name, col_name,
@@ -188,6 +188,27 @@ impl Editor<'_> {
         read_content(value, as_typed, &format, self.file.date1904())
     }
 
+    /// The table a formula is in, when the formula leaves out its name.
+    fn table_around(
+        &mut self,
+        sheet: usize,
+        row: u32,
+        col: u32,
+        formula: &str,
+    ) -> Result<Option<String>, String> {
+        if !needs_table(formula) {
+            return Ok(None);
+        }
+        let table = self.tables_at(sheet, Area::cell(row, col))?.next();
+        match table {
+            Some(table) => Ok(Some(table.name)),
+            None => Err(format!(
+                "{} is not in a table, so its formula has to name the table, as in Sales[@Price]. Or add the table first.",
+                self.name_of(sheet, Area::cell(row, col))
+            )),
+        }
+    }
+
     fn format_at(&mut self, sheet: usize, row: u32, col: u32) -> Result<Arc<str>, String> {
         let style = self.style_of(sheet, row, col)?;
         let styles = &self.file.styles;
@@ -224,8 +245,9 @@ impl Editor<'_> {
         match content {
             Content::Empty => {}
             Content::Formula(formula) => {
+                let table = self.table_around(sheet, row, col, &formula)?;
                 let mut f = element(&prefix, "f");
-                f.set_text(&to_file(&formula));
+                f.set_text(&to_file(&formula, table.as_deref()));
                 e.push(f);
                 self.typed.insert((sheet, row, col));
             }

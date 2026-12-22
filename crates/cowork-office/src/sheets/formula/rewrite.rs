@@ -1,7 +1,7 @@
 //! Changes the references in a formula and leaves everything else as it was typed.
 
 use super::functions::prefix_of;
-use super::token::{Corner, Reference, SheetPrefix, Tok, tokenize};
+use super::token::{Corner, Reference, SheetPrefix, Tok, Token, brackets_end, tokenize};
 use crate::sheets::model::{MAX_COLS, MAX_ROWS};
 
 const LOST: &str = "#REF!";
@@ -470,31 +470,203 @@ pub fn uses_name(formula: &str, name: &str) -> bool {
     })
 }
 
-/// Adds the prefixes files need before functions that came after Excel 2007.
-pub fn to_file(formula: &str) -> String {
-    let Ok(tokens) = tokenize(formula) else {
+const THIS_ROW: &str = "[#This Row]";
+
+/// The pieces of a formula, and where its parentheses end.
+struct Pieces {
+    tokens: Vec<Token>,
+    /// What each token is written as.
+    text: Vec<String>,
+    /// For each opening parenthesis or brace the place after its end, else zero.
+    ends: Vec<usize>,
+}
+
+impl Pieces {
+    fn new(formula: &str) -> Option<Self> {
+        let tokens = tokenize(formula).ok()?;
+        let text = tokens.iter().map(|t| formula[t.span.clone()].to_owned());
+        let text = text.collect();
+        let mut ends = vec![0; tokens.len()];
+        let mut open = Vec::new();
+        for (i, token) in tokens.iter().enumerate() {
+            match token.tok {
+                Tok::Open | Tok::OpenBrace | Tok::Function(_) => open.push(i),
+                Tok::Close | Tok::CloseBrace => ends[open.pop()?] = i + 1,
+                _ => {}
+            }
+        }
+        open.is_empty().then(|| Self { text, ends, tokens })
+    }
+
+    fn tok(&self, at: usize) -> Option<&Tok> {
+        self.tokens.get(at).map(|t| &t.tok)
+    }
+
+    fn after_space(&self, at: usize) -> usize {
+        at + usize::from(self.tok(at) == Some(&Tok::Space))
+    }
+
+    /// The end of a value: a reference, a name, a call, or something in parentheses.
+    fn value_end(&self, start: usize) -> Option<usize> {
+        let mut end = match self.tok(start)? {
+            Tok::Open | Tok::OpenBrace | Tok::Function(_) => self.ends[start],
+            Tok::Space
+            | Tok::Operator(_)
+            | Tok::Close
+            | Tok::CloseBrace
+            | Tok::Comma
+            | Tok::Semicolon => return None,
+            _ => start + 1,
+        };
+        loop {
+            match self.tok(end) {
+                Some(Tok::Operator("#")) => end += 1,
+                Some(Tok::Open) if self.tok(end - 1) == Some(&Tok::Close) => end = self.ends[end],
+                _ => return (end > start).then_some(end),
+            }
+        }
+    }
+
+    /// The end of what an at sign in front of `start` belongs to, which can be a range or an
+    /// overlap of ranges.
+    fn operand_end(&self, start: usize) -> Option<usize> {
+        let mut at = self.after_space(start);
+        while let Some(Tok::Operator("@" | "+" | "-")) = self.tok(at) {
+            at = self.after_space(at + 1);
+        }
+        let mut end = self.value_end(at)?;
+        loop {
+            let next = self.after_space(end);
+            match self.tok(next) {
+                Some(Tok::Operator(":")) => end = self.value_end(self.after_space(next + 1))?,
+                Some(Tok::Reference(..) | Tok::Name(..) | Tok::Function(_) | Tok::Table(..))
+                    if next > end =>
+                {
+                    end = self.value_end(next)?;
+                }
+                _ => return Some(end),
+            }
+        }
+    }
+}
+
+/// Writes a formula the way files have it: with prefixes before functions that came after Excel
+/// 2007, and with functions and names for `A1#`, `@A1:A3`, and `[@Price]`. `table` is the one the
+/// formula is in, whose name people can leave out.
+pub fn to_file(formula: &str, table: Option<&str>) -> String {
+    let Some(mut pieces) = Pieces::new(formula) else {
         return formula.to_owned();
     };
     let is_function =
         |tok: &Tok, name: &str| matches!(tok, Tok::Function(f) if f.eq_ignore_ascii_case(name));
-    let has_variables = tokens
+    let has_variables = pieces
+        .tokens
         .iter()
         .any(|t| is_function(&t.tok, "LET") || is_function(&t.tok, "LAMBDA"));
     let mut variables: Vec<String> = Vec::new();
     if has_variables {
-        collect_variables(&tokens, &mut variables);
+        collect_variables(&pieces.tokens, &mut variables);
     }
-    replace(formula, |tok, raw| match tok {
-        Tok::Function(name) => prefix_of(name).map(|prefix| format!("{prefix}{raw}")),
-        Tok::Name(None, name) if variables.iter().any(|v| v.eq_ignore_ascii_case(name)) => {
-            Some(format!("_xlpm.{name}"))
+    let mut before = vec![0; pieces.tokens.len()];
+    let mut after = vec![0; pieces.tokens.len()];
+    // Where the value that a number sign can follow begins.
+    let mut starts: Vec<usize> = Vec::new();
+    let mut start = 0;
+    for i in 0..pieces.tokens.len() {
+        let is_invoked = i > 0 && pieces.tokens[i - 1].tok == Tok::Close;
+        match &pieces.tokens[i].tok {
+            Tok::Function(_) => starts.push(i),
+            Tok::Open => starts.push(if is_invoked { start } else { i }),
+            Tok::Close => start = starts.pop().unwrap_or(0),
+            Tok::Operator("#") => {}
+            _ => start = i,
         }
-        _ => None,
+        match &pieces.tokens[i].tok {
+            Tok::Function(name) => {
+                if let Some(prefix) = prefix_of(name) {
+                    pieces.text[i].insert_str(0, prefix);
+                }
+            }
+            Tok::Name(None, name) if variables.iter().any(|v| v.eq_ignore_ascii_case(name)) => {
+                pieces.text[i] = format!("_xlpm.{name}");
+            }
+            Tok::Table(name, columns) => {
+                let name = match name.as_str() {
+                    "" => table.unwrap_or_default(),
+                    name => name,
+                };
+                pieces.text[i] = format!("{name}{}", columns_to_file(columns));
+            }
+            Tok::Operator("#") if i > 0 => {
+                if pieces.tok(start) == Some(&Tok::Open) && pieces.ends[start] == i {
+                    // The parentheses become those of the function.
+                    pieces.text[i].clear();
+                } else {
+                    pieces.text[i] = ")".into();
+                }
+                before[start] += 1;
+            }
+            Tok::Operator("@") => {
+                let Some(end) = pieces.operand_end(i + 1) else {
+                    continue;
+                };
+                pieces.text[i] = "_xlfn.SINGLE".into();
+                if pieces.tok(i + 1) != Some(&Tok::Open) || pieces.ends[i + 1] != end {
+                    pieces.text[i].push('(');
+                    after[end - 1] += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = String::with_capacity(formula.len() + 32);
+    for (i, text) in pieces.text.iter().enumerate() {
+        for n in 0..before[i] {
+            out.push_str("_xlfn.ANCHORARRAY");
+            // The innermost call takes over the parentheses of its value.
+            if n + 1 < before[i] || pieces.tokens[i].tok != Tok::Open {
+                out.push('(');
+            }
+        }
+        out.push_str(text);
+        out.extend(std::iter::repeat_n(')', after[i]));
+    }
+    out
+}
+
+/// Turns `[@Price]` into `[[#This Row],[Price]]`.
+fn columns_to_file(columns: &str) -> String {
+    let inner = columns.strip_prefix("[@").and_then(|c| c.strip_suffix(']'));
+    match inner.map(str::trim) {
+        None => columns.to_owned(),
+        Some("") => THIS_ROW.to_owned(),
+        Some(list) if list.starts_with('[') => format!("[{THIS_ROW},{list}]"),
+        Some(column) => format!("[{THIS_ROW},[{column}]]"),
+    }
+}
+
+/// Turns `[[#This Row],[Price]]` into `[@Price]`.
+fn columns_from_file(columns: &str) -> Option<String> {
+    if columns == THIS_ROW {
+        return Some("[@]".into());
+    }
+    let list = columns
+        .strip_prefix('[')?
+        .strip_prefix(THIS_ROW)?
+        .strip_prefix(',')?
+        .strip_suffix(']')?;
+    let is_one = brackets_end(list, 0) == Some(list.len());
+    let name = list.strip_prefix('[')?.strip_suffix(']')?;
+    let is_plain = name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    Some(if is_one && is_plain {
+        format!("[@{name}]")
+    } else {
+        format!("[@{list}]")
     })
 }
 
 /// The names LET and LAMBDA define: the ones right before a comma in their own argument list.
-fn collect_variables(tokens: &[super::token::Token], variables: &mut Vec<String>) {
+fn collect_variables(tokens: &[Token], variables: &mut Vec<String>) {
     let mut stack: Vec<(bool, bool, usize)> = Vec::new();
     for (i, token) in tokens.iter().enumerate() {
         match &token.tok {
@@ -527,21 +699,94 @@ fn collect_variables(tokens: &[super::token::Token], variables: &mut Vec<String>
     }
 }
 
-/// Removes the prefixes [`to_file`] adds.
+/// Shows a formula from a file the way Excel does, the reverse of [`to_file`]. Forms that would not
+/// come back the same stay as they are.
 pub fn from_file(formula: &str) -> String {
-    if !formula.contains("_xl") {
+    if !formula.contains("_xl") && !formula.contains(THIS_ROW) {
         return formula.to_owned();
     }
-    let strip = |name: &str| -> Option<String> {
-        ["_xlfn._xlws.", "_xlfn.", "_xlws.", "_xlpm."]
-            .iter()
-            .find_map(|prefix| name.strip_prefix(prefix))
-            .map(str::to_owned)
-    };
+    if let Some(shown) = shown_form(formula)
+        && to_file(&shown, None) == formula
+        && super::parse::parse(&shown).is_ok()
+    {
+        return shown;
+    }
     replace(formula, |tok, raw| match tok {
-        Tok::Function(_) => strip(raw),
-        Tok::Name(None, name) => strip(name),
+        Tok::Function(_) => known_function(raw).map(str::to_owned),
+        Tok::Name(None, name) => name.strip_prefix("_xlpm.").map(str::to_owned),
         _ => None,
+    })
+}
+
+/// A function without its prefix. Excel shows the prefix of functions it does not know.
+fn known_function(raw: &str) -> Option<&str> {
+    let name = ["_xlfn._xlws.", "_xlfn.", "_xlws."]
+        .iter()
+        .find_map(|prefix| raw.strip_prefix(prefix))?;
+    let bare = name.trim_end_matches('(');
+    (prefix_of(bare).is_some() || super::functions::is_supported(bare)).then_some(name)
+}
+
+fn shown_form(formula: &str) -> Option<String> {
+    let mut pieces = Pieces::new(formula)?;
+    for i in 0..pieces.tokens.len() {
+        let (first, end) = (i + 1, pieces.ends[i].saturating_sub(1));
+        match &pieces.tokens[i].tok {
+            Tok::Function(name) if name == "_xlfn.ANCHORARRAY" => {
+                let is_bare = match pieces.tok(first)? {
+                    Tok::Reference(_, reference) => reference.last.is_none(),
+                    Tok::Name(..) | Tok::Function(_) => true,
+                    _ => false,
+                };
+                let is_bare = is_bare && pieces.value_end(first) == Some(end);
+                pieces.text[i] = if is_bare { "" } else { "(" }.into();
+                pieces.text[end] = if is_bare { "#" } else { ")#" }.into();
+            }
+            Tok::Function(name) if name == "_xlfn.SINGLE" => {
+                let is_bare = !matches!(pieces.tok(first)?, Tok::Space | Tok::Open)
+                    && pieces.operand_end(first) == Some(end);
+                pieces.text[i] = if is_bare { "@" } else { "@(" }.into();
+                pieces.text[end] = if is_bare { "" } else { ")" }.into();
+            }
+            Tok::Function(_) => {
+                if let Some(name) = known_function(&pieces.text[i]) {
+                    pieces.text[i] = name.to_owned();
+                }
+            }
+            Tok::Name(None, name) => {
+                if let Some(name) = name.strip_prefix("_xlpm.") {
+                    pieces.text[i] = name.to_owned();
+                }
+            }
+            Tok::Table(name, columns) => {
+                if let Some(columns) = columns_from_file(columns) {
+                    pieces.text[i] = format!("{name}{columns}");
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(pieces.text.concat())
+}
+
+/// Leaves out the name of the table a formula is in where Excel does: `[@Price]`.
+pub fn inside_table(formula: &str, table: &str) -> String {
+    replace(formula, |tok, _| match tok {
+        Tok::Table(name, columns)
+            if columns.starts_with("[@") && super::token::same_name(name, table) =>
+        {
+            Some(columns.clone())
+        }
+        _ => None,
+    })
+}
+
+/// Whether a formula has a table reference without the name of the table, which only works inside
+/// one.
+pub fn needs_table(formula: &str) -> bool {
+    tokenize(formula).is_ok_and(|tokens| {
+        let mut tokens = tokens.iter();
+        tokens.any(|t| matches!(&t.tok, Tok::Table(name, _) if name.is_empty()))
     })
 }
 
@@ -694,9 +939,61 @@ mod tests {
                 "_xlfn.LET(_xlpm.rate, 2, _xlpm.rate*A1)",
             ),
             ("SUM(A1)", "SUM(A1)"),
+            ("ENCODEURL(A1)", "_xlfn.ENCODEURL(A1)"),
+            ("PERCENTOF(A1,A:A)", "_xlfn.PERCENTOF(A1,A:A)"),
         ] {
-            assert_eq!(to_file(typed), stored);
+            assert_eq!(to_file(typed, None), stored);
             assert_eq!(from_file(stored), typed);
+        }
+    }
+
+    #[test]
+    fn signs_and_rows_of_tables_are_stored_as_excel_does() {
+        for (shown, stored) in [
+            ("SUM(G1#)", "SUM(_xlfn.ANCHORARRAY(G1))"),
+            ("'My Data'!$G$1#*2", "_xlfn.ANCHORARRAY('My Data'!$G$1)*2"),
+            ("OFFSET(A1,1,0)#", "_xlfn.ANCHORARRAY(OFFSET(A1,1,0))"),
+            ("(A1)#", "_xlfn.ANCHORARRAY(A1)"),
+            ("@A1:A3", "_xlfn.SINGLE(A1:A3)"),
+            ("-@A1#+1", "-_xlfn.SINGLE(_xlfn.ANCHORARRAY(A1))+1"),
+            (
+                "IF(@Names=\"a\",@INDEX(A:A,B1):C3,1)",
+                "IF(_xlfn.SINGLE(Names)=\"a\",_xlfn.SINGLE(INDEX(A:A,B1):C3),1)",
+            ),
+            ("@(A1:A3+1)*2", "_xlfn.SINGLE(A1:A3+1)*2"),
+            (
+                "LET(f,LAMBDA(x,x+1),f(A1)#)",
+                "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1),_xlfn.ANCHORARRAY(f(A1)))",
+            ),
+            (
+                "T[@Qty]*T[@[Unit Price]]+SUM(T[@[A]:[B '#]])+ROWS(T[@])+SUM(T[Qty])",
+                "T[[#This Row],[Qty]]*T[[#This Row],[Unit Price]]+SUM(T[[#This Row],[A]:[B '#]])+ROWS(T[#This Row])+SUM(T[Qty])",
+            ),
+        ] {
+            assert_eq!(to_file(shown, None), stored);
+            if shown != "(A1)#" {
+                assert_eq!(from_file(stored), shown);
+            }
+        }
+        assert_eq!(
+            to_file("[@Qty]+SUM([Qty])", Some("T")),
+            "T[[#This Row],[Qty]]+SUM(T[Qty])"
+        );
+        assert_eq!(
+            inside_table("T[@Qty]+U[@Qty]+T[Qty]", "t"),
+            "[@Qty]+U[@Qty]+T[Qty]"
+        );
+        // What cannot be shown in a way that comes back the same stays readable and intact.
+        for stored in [
+            "_xlfn.NEWER.THING(A1)",
+            "_xlfn.ANCHORARRAY((A1))",
+            "_xlfn.SINGLE( A1:A2 )",
+            "_xlfn.SINGLE(A1):B3",
+            "A1:_xlfn.SINGLE(B1)",
+            "_xlfn.SINGLE(A1,B1)",
+            "T[[#this row],[Qty]]+_xlfn.SINGLE((A1))",
+        ] {
+            assert_eq!(to_file(&from_file(stored), None), stored);
         }
     }
 }

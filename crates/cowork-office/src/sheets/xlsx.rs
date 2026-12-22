@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::drawings::{read_comments, read_drawings};
-use super::formula::rewrite::{copy_shift, from_file};
+use super::formula::rewrite::{copy_shift, from_file, inside_table};
 use super::model::{
     Area, Cell, ColumnSpan, CondKind, CondRule, CondValue, DefinedName, ErrorKind, FileKind,
     MAX_COLS, MAX_ROWS, PageSetup, RichRun, Row, Sheet, StyleChange, Table, Validation, Value,
@@ -338,6 +338,7 @@ impl<'a> XlsxFile<'a> {
         read_cells(xml, &self.strings, &self.styles, date1904, sheet, notes);
         let part = sheet.part.clone();
         self.read_parts(&part, sheet, notes)?;
+        leave_out_tables(sheet);
         if let Some(links) = xml.doc.root.child("hyperlinks") {
             let targets = self.package.relationships(&part)?;
             for link in links.all("hyperlink").take(MAX_LIST) {
@@ -747,6 +748,22 @@ fn read_cells(
         let shift = |a: u32, b: u32| i64::from(a) - i64::from(b);
         let formula = copy_shift(text, shift(row, *top), shift(col, *left));
         sheet.cell_mut(row, col).formula = Some(formula.into());
+    }
+}
+
+/// Formulas inside a table leave out its name when they mean their own row, as in `[@Price]`.
+fn leave_out_tables(sheet: &mut Sheet) {
+    for table in &sheet.tables {
+        let area = table.area;
+        for (_, row) in sheet.rows.range_mut(area.top..=area.bottom) {
+            for (col, cell) in &mut row.cells {
+                if (area.left..=area.right).contains(col)
+                    && let Some(formula) = cell.formula.as_mut().filter(|f| f.contains("[@"))
+                {
+                    *formula = inside_table(formula, &table.name).into();
+                }
+            }
+        }
     }
 }
 

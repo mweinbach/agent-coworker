@@ -199,7 +199,7 @@ pub fn to_xlsx(book: &Workbook) -> Result<Vec<u8>, String> {
         if name.hidden {
             entry.set_attr("hidden", "1");
         }
-        names.push(entry.with_text(&to_file(&name.formula)));
+        names.push(entry.with_text(&to_file(&name.formula, None)));
     }
     if !names.children.is_empty() {
         root.push(names);
@@ -334,7 +334,9 @@ fn sheet_xml(book: &Workbook, sheet: &Sheet, index: usize, styles: &[u32]) -> St
                     f.set_attr("t", "array");
                     f.set_attr("ref", &area.to_string());
                 }
-                e.push(f.with_text(&to_file(formula)));
+                let table = sheet.tables.iter().find(|t| t.area.contains(row, *col));
+                let text = to_file(formula, table.map(|t| t.name.as_str()));
+                e.push(f.with_text(&text));
             }
             let (kind, text) = match &cell.value {
                 Value::Empty => (None, None),

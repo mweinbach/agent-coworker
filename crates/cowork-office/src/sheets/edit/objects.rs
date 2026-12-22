@@ -76,7 +76,7 @@ fn rule_value(value: &Json, date1904: bool) -> Result<String, String> {
     Ok(match read_content(value, false, "General", date1904)? {
         Content::Formula(formula) => {
             parse(&formula)?;
-            to_file(&formula)
+            to_file(&formula, None)
         }
         Content::Value(Value::Number(v)) | Content::Formatted(Value::Number(v), _) => {
             format_number(v)
@@ -431,7 +431,7 @@ impl Editor<'_> {
             }
             _ => {
                 parse(text)?;
-                to_file(text)
+                to_file(text, None)
             }
         };
         self.set_name(name, None, Some(&target))?;
@@ -745,7 +745,7 @@ impl Editor<'_> {
                 parse(text)?;
                 item = item
                     .with("type", "expression")
-                    .with_child(formula(&to_file(text)));
+                    .with_child(formula(&to_file(text, None)));
             }
             Rule::Text { operator, text } => {
                 let quoted = quote_text(text);
@@ -1018,7 +1018,7 @@ impl Editor<'_> {
                             }
                             None => {
                                 parse(range)?;
-                                to_file(range)
+                                to_file(range, None)
                             }
                         }
                     }

@@ -1070,3 +1070,64 @@ fn text_boxes_follow_the_cell_they_show() {
         assert!(xml.contains(link), "{xml}");
     }
 }
+
+#[test]
+fn new_style_formulas_are_stored_as_excel_does_and_shown_as_typed() {
+    const SHEET: &str = "xl/worksheets/sheet1.xml";
+    let bytes = edit(
+        &budget(),
+        json!([
+            {"op": "add_table", "range": "Budget!A1:D4", "name": "Costs"},
+            {"op": "set", "range": "Budget!D2:D4", "value": "=[@Qty]*[@Price]"},
+            {"op": "set", "range": "Budget!G1", "value": "=SEQUENCE(3)"},
+            {"op": "set", "range": "Budget!H1", "values": [["=SUM(G1#)"], ["=@G1:G3"], ["=Costs[@Qty]"]]},
+        ]),
+    )
+    .bytes;
+    let xml = text(&bytes, SHEET);
+    for stored in [
+        "Costs[[#This Row],[Qty]]*Costs[[#This Row],[Price]]",
+        "SUM(_xlfn.ANCHORARRAY(G1))",
+        "_xlfn.SINGLE(G1:G3)",
+    ] {
+        assert!(xml.contains(stored), "{xml}");
+    }
+    let book = read(&bytes);
+    let sheet = &book.sheets[0];
+    let cells = ["D3", "H1", "H2", "H3"];
+    assert_eq!(
+        cells.map(|cell| formula(sheet, cell)),
+        ["[@Qty]*[@Price]", "SUM(G1#)", "@G1:G3", "Costs[@Qty]"]
+    );
+    assert_eq!(shown(&book, "Budget", "D2:D4"), ["201", "200", "20"]);
+    assert_eq!(shown(&book, "Budget", "H1:H3"), ["6", "2", "4"]);
+
+    // Copies keep the stored form, and cells nobody touched stay as they were.
+    let edited = edit(
+        &bytes,
+        json!([
+            {"op": "copy", "from": "Budget!H1:H2", "to": "Budget!I1"},
+            {"op": "copy", "from": "Budget!D3", "to": "Budget!J3"}
+        ]),
+    );
+    let after = text(&edited.bytes, SHEET);
+    for stored in [
+        "SUM(_xlfn.ANCHORARRAY(H1))",
+        "_xlfn.SINGLE(H1:H3)",
+        "SUM(_xlfn.ANCHORARRAY(G1))",
+        "_xlfn.SINGLE(G1:G3)",
+    ] {
+        assert!(after.contains(stored), "{after}");
+    }
+    assert_eq!(
+        formula(&read(&edited.bytes).sheets[0], "J3"),
+        "Costs[@Qty]*Costs[@Price]"
+    );
+    let error = try_edit(
+        &bytes,
+        json!([{"op": "set", "range": "Budget!K9", "value": "=[@Qty]"}]),
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("Budget!K9 is not in a table"), "{error}");
+}

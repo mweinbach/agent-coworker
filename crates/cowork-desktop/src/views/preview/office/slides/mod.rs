@@ -3,6 +3,7 @@
 mod canvas;
 mod clipboard;
 mod keys;
+mod rich;
 mod show;
 #[cfg(test)]
 mod tests;

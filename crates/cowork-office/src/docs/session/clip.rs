@@ -81,22 +81,6 @@ fn for_pictures(blocks: &mut [Block], keep: &mut impl FnMut(usize) -> bool) {
     }
 }
 
-/// What people should know about formatted content that didn't come in whole.
-fn missing(rich: &Rich) -> Option<String> {
-    let pictures = match rich.skipped_pictures {
-        0 => None,
-        1 => Some("A picture was left out because it wasn't on the clipboard.".to_owned()),
-        n => Some(format!(
-            "{n} pictures were left out because they weren't on the clipboard."
-        )),
-    };
-    let cut = rich
-        .is_cut
-        .then(|| "The end was left out because there was too much to paste.".to_owned());
-    let all: Vec<String> = pictures.into_iter().chain(cut).collect();
-    (!all.is_empty()).then(|| all.join(" "))
-}
-
 impl Session {
     /// The selection, to paste again with [`Session::paste`].
     pub fn copy(&self) -> Option<Clip> {
@@ -147,7 +131,7 @@ impl Session {
     /// to undo. Returns what could not come along, for people to read.
     pub fn paste_rich(&mut self, rich: &Rich) -> Result<Option<String>, String> {
         self.put_content(|editor, at, offset| editor.paste_rich(at, offset, rich))?;
-        Ok(missing(rich))
+        Ok(rich.left_out())
     }
 
     /// Replaces the selection with what `work` puts in, and goes to the end of it.

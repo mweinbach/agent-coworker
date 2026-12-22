@@ -815,9 +815,14 @@ fn rows(e: &DeckEditor, menu: Menu, k: &Kit, t: &ThemeTokens) -> Vec<El> {
             if cut { "Cmd+X" } else { "Cmd+C" },
         )
     };
-    let paste = || {
-        let work = use_clipboard(|_, tx| clipboard::paste(tx));
-        keyed(MenuRow::new("Paste").on_click_tx(work), "Cmd+V")
+    let paste = |is_plain: bool| {
+        let work = use_clipboard(move |_, tx| clipboard::paste(tx, is_plain));
+        let (label, keys) = if is_plain {
+            ("Paste as plain text", "Cmd+Shift+V")
+        } else {
+            ("Paste", "Cmd+V")
+        };
+        keyed(MenuRow::new(label).on_click_tx(work), keys)
     };
     let order = || {
         let mut out: Vec<El> = [
@@ -1012,12 +1017,13 @@ fn rows(e: &DeckEditor, menu: Menu, k: &Kit, t: &ThemeTokens) -> Vec<El> {
             ));
             out
         }
-        Menu::Shape(..) if e.selected.is_empty() => vec![paste()],
+        Menu::Shape(..) if e.selected.is_empty() => vec![paste(false), paste(true)],
         Menu::Shape(..) => {
             let mut out = vec![
                 clip(true, "Cut"),
                 clip(false, "Copy"),
-                paste(),
+                paste(false),
+                paste(true),
                 keyed(item("Duplicate", DeckEditor::duplicate_selected), "Cmd+D"),
                 menu_separator(t),
             ];
@@ -1045,7 +1051,8 @@ fn rows(e: &DeckEditor, menu: Menu, k: &Kit, t: &ThemeTokens) -> Vec<El> {
                     clip(true, "Cut")
                 },
                 clip(false, "Copy"),
-                paste(),
+                paste(false),
+                paste(true),
                 keyed(
                     item(
                         named("Duplicate slide", "Duplicate slides"),

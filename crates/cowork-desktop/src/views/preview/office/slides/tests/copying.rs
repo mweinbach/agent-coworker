@@ -340,3 +340,60 @@ fn a_message_that_goes_away_leaves_the_keys_with_the_slide() {
     key(&mut rt, Key::Right, Mods::default());
     assert!(place(&rt, &copy).0 > before.0);
 }
+
+/// What a browser and a spreadsheet put on the clipboard.
+const WEB_PAGE: &str = r##"<h2 style="font-family:Georgia;color:#222">Studio visit</h2>
+<p style="font-size:14px;color:#444">Finch Films showed us <b>two rooms</b>, with
+<a href="https://example.com/rooms">photos online</a> and <span style="color:#c00000">a quote</span>. <a href="#top">Up</a></p>
+<ol><li>Room A<ul><li>Daylight</li></ul></li><li>Room B</li></ol>
+<img src="https://example.com/room.png">"##;
+const CELLS: &str = r##"<table border="1"><tr><td><b>Room</b></td><td><b>Day rate</b></td><td><b>Notes</b></td></tr>
+<tr><td>A</td><td style="text-align:right">$900</td><td rowspan="2">Both need a deposit</td></tr>
+<tr><td>B</td><td style="text-align:right">$650</td></tr></table>"##;
+
+#[test]
+fn web_pages_and_cells_paste_with_their_formatting() {
+    let (mut rt, board) = with_board(boxes());
+    let copied = |html: &str| {
+        let text = cowork_office::html::read(html).text();
+        ClipboardContent::new(text).with_html(html)
+    };
+    board.set_content(copied(WEB_PAGE));
+    chord(&mut rt, 'v');
+    let error = deck(&rt).error.clone().unwrap();
+    assert!(error.starts_with("A picture was left out"), "{error}");
+    assert_eq!(deck(&rt).shape(&only(&rt)).unwrap().kind, "text");
+    let (text, table) = {
+        let part = deck(&rt).part().unwrap().to_owned();
+        let xml = |rt: &Runtime<AppState>| {
+            let bytes = deck(rt).now.deck.clone().save().unwrap();
+            let mut zip = cowork_office::zip_guard::open_bounded_zip(&bytes).unwrap();
+            cowork_office::zip_guard::read_zip_text(&mut zip, &part).unwrap()
+        };
+        let text = xml(&rt);
+        board.set_content(copied(CELLS));
+        chord(&mut rt, 'v');
+        (text, xml(&rt))
+    };
+    for part in [
+        "hlinkClick",
+        "buAutoNum",
+        "buChar",
+        r#"lvl="1""#,
+        "C00000",
+        r#"b="1""#,
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains("Georgia") && !text.contains("444444"));
+    assert_eq!(deck(&rt).shape(&only(&rt)).unwrap().kind, "table");
+    assert!(table.contains(r#"rowSpan="2""#) && table.contains(r#"firstRow="1""#));
+
+    // Without formatting it is text in a box, and so is a copied shape.
+    key(&mut rt, Key::Command('v'), shift(command()));
+    for _ in 0..3 {
+        rt.frame(0.016);
+    }
+    assert_eq!(deck(&rt).shape(&only(&rt)).unwrap().kind, "text");
+    assert_eq!(undo_all(&mut rt), 3);
+}

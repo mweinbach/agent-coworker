@@ -210,6 +210,22 @@ impl Rich {
         })
     }
 
+    /// What didn't come in, for people to read.
+    pub fn left_out(&self) -> Option<String> {
+        let pictures = match self.skipped_pictures {
+            0 => None,
+            1 => Some("A picture was left out because it wasn't on the clipboard.".to_owned()),
+            n => Some(format!(
+                "{n} pictures were left out because they weren't on the clipboard."
+            )),
+        };
+        let cut = self
+            .is_cut
+            .then(|| "The end was left out because there was too much to paste.".to_owned());
+        let all: Vec<String> = pictures.into_iter().chain(cut).collect();
+        (!all.is_empty()).then(|| all.join(" "))
+    }
+
     /// The text without formatting: a line for each paragraph, and tabs between table cells.
     pub fn text(&self) -> String {
         text_of(&self.blocks)

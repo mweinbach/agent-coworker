@@ -1,5 +1,6 @@
 //! Keys for the slide editor.
 
+use cowork_office::slides::Files;
 use rune::{Key, KeyEvent, Tx};
 use serde_json::{Value, json};
 
@@ -121,7 +122,12 @@ impl DeckEditor {
 
     /// Runs operations that add shapes and selects what they added.
     pub(super) fn select_new(&mut self, operations: Vec<Value>) -> bool {
-        let Some(done) = self.edit(Reach::Slide, operations) else {
+        self.select_new_with(operations, &Files::new())
+    }
+
+    /// The same for operations that name pictures.
+    pub(super) fn select_new_with(&mut self, operations: Vec<Value>, files: &Files) -> bool {
+        let Some(done) = self.edit_with(Reach::Slide, "", operations, files) else {
             return false;
         };
         let id = |v: &Value| v["shape"].as_str().or(v.as_str()).map(str::to_owned);
@@ -132,6 +138,8 @@ impl DeckEditor {
                 many.filter_map(id).chain(id(d))
             })
             .collect();
+        // Several operations can be about one shape.
+        self.selected.dedup();
         true
     }
 
@@ -253,7 +261,7 @@ pub(super) fn canvas_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if !ev.mods.alt && ev.is_command('v') {
-        clipboard::paste(tx);
+        clipboard::paste(tx, ev.mods.shift);
         return true;
     }
     let done = with(s, |e| {

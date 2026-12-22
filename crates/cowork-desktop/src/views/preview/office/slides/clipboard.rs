@@ -5,12 +5,13 @@
 
 use std::path::Path;
 
+use cowork_office::html::{self, Rich};
 use cowork_office::slides::Clip;
 use rune::{ClipboardContent, ClipboardOffer, Tx};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{DeckEditor, Reach, keys, with};
+use super::{DeckEditor, Reach, keys, rich, with};
 use crate::state::AppState;
 
 const TOKEN: &str = "application/x-cowork-slides";
@@ -41,17 +42,17 @@ pub(super) fn copy(s: &mut AppState, cut: bool, tx: &mut Tx) {
     s.preview_ui.copied_slides = Some(Copied { token, clip });
 }
 
-/// Pastes what was copied last, here or in another app.
-pub(super) fn paste(tx: &mut Tx) {
-    tx.read_clipboard_format(TOKEN, |s: &mut AppState, token, tx| {
+/// Pastes what was copied last, here or in another app. `is_plain` pastes only its text.
+pub(super) fn paste(tx: &mut Tx, is_plain: bool) {
+    tx.read_clipboard_format(TOKEN, move |s: &mut AppState, token, tx| {
         let copied = s.preview_ui.copied_slides.as_ref();
-        let own = copied.filter(|c| token.as_deref() == Some(c.token.as_bytes()));
+        let own = copied.filter(|c| !is_plain && token.as_deref() == Some(c.token.as_bytes()));
         if let Some(clip) = own.map(|c| c.clip.clone()) {
             with(s, |e| e.paste(&clip));
             keys::show_pasted(s, tx);
         } else {
-            tx.read_clipboard(|s: &mut AppState, content, tx| {
-                with(s, |e| e.paste_content(content));
+            tx.read_clipboard(move |s: &mut AppState, content, tx| {
+                with(s, |e| e.paste_content(content, is_plain));
                 keys::show_pasted(s, tx);
             });
         }
@@ -62,7 +63,7 @@ pub(super) fn paste(tx: &mut Tx) {
 pub(super) fn paste_in_text(content: &ClipboardContent, tx: &mut Tx) -> bool {
     let is_text = !content.text().is_empty() && content.files().is_empty();
     if !is_text {
-        paste(tx);
+        paste(tx, false);
     }
     !is_text
 }
@@ -110,13 +111,17 @@ impl DeckEditor {
         }
     }
 
-    /// Pastes what another app copied: pictures, or text in a box of its own.
-    fn paste_content(&mut self, content: &ClipboardContent) {
+    /// Pastes what another app copied: pictures, tables, or text in a box of its own.
+    fn paste_content(&mut self, content: &ClipboardContent, is_plain: bool) {
         if !self.finish_editing() {
             return;
         }
-        let has_content =
-            !content.files().is_empty() || !content.text().is_empty() || content.image().is_some();
+        let from_web = content.html().filter(|_| !is_plain);
+        let from_web = from_web.map(html::read).filter(Rich::has_content);
+        let has_content = !content.files().is_empty()
+            || !content.text().is_empty()
+            || content.image().is_some()
+            || from_web.is_some();
         if has_content && self.part().is_none() {
             self.error = Some("Add a slide to paste on first.".into());
         } else if !content.files().is_empty() {
@@ -132,6 +137,8 @@ impl DeckEditor {
             for path in pictures {
                 self.worker.load(path.clone(), None);
             }
+        } else if from_web.is_some_and(|rich| self.paste_rich(&rich)) {
+            // It is on the slide, or the reason why not is shown.
         } else if !content.text().is_empty() {
             self.paste_text(content.text());
         } else if let Some(image) = content.image() {
@@ -139,12 +146,32 @@ impl DeckEditor {
         }
     }
 
+    fn is_too_long(&mut self, text: &str) -> bool {
+        let is_long = text.chars().count() > MAX_TEXT;
+        if is_long {
+            self.error = Some("This is too much text for one slide.".into());
+        }
+        is_long
+    }
+
+    /// False when the content can only be pasted as plain text.
+    fn paste_rich(&mut self, rich: &Rich) -> bool {
+        if self.is_too_long(&rich.text()) {
+            return true;
+        }
+        let size = self.now.deck.size();
+        let content = rich::read(rich, &self.slide, size);
+        let is_done = content.is_some_and(|c| self.select_new_with(c.operations, &c.files));
+        if is_done {
+            self.error = rich.left_out();
+        }
+        is_done
+    }
+
     fn paste_text(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n");
         let text = text.trim_end_matches('\n');
-        let count = text.chars().count();
-        if count > MAX_TEXT {
-            self.error = Some("This is too much text for one slide.".into());
+        if self.is_too_long(text) {
             return;
         }
         if text.trim().is_empty() {

@@ -275,6 +275,33 @@ fn typing_changes_cells_and_each_save_builds_on_the_last_one() {
 }
 
 #[test]
+fn the_file_as_it_was_opened_makes_room_once_changes_are_saved() {
+    let mut rt = workbook(json!([[1, 2]]));
+    let book = |rt: &Rt| {
+        let preview = rt.state.active_file_preview.as_ref().unwrap();
+        preview.spreadsheet.as_ref().unwrap().book.clone()
+    };
+    let first = Arc::downgrade(&book(&rt));
+    click(&mut rt, "A1");
+    write_text(&mut rt, "5");
+    key(&mut rt, Key::Enter, NONE);
+    assert!(first.upgrade().is_some());
+    saved(&mut rt, "v1");
+    assert!(first.upgrade().is_none());
+    assert!(Arc::ptr_eq(&book(&rt), sheet(&rt).file.book()));
+    // The next change goes on from there, and so does an undo of both.
+    write_text(&mut rt, "7");
+    key(&mut rt, Key::Enter, NONE);
+    saved(&mut rt, "v2");
+    key(&mut rt, Key::Command('z'), CMD);
+    key(&mut rt, Key::Command('z'), CMD);
+    assert_eq!(
+        (input(&rt, "A1"), input(&rt, "A2")),
+        ("1".into(), String::new())
+    );
+}
+
+#[test]
 fn undo_and_redo_bring_back_the_whole_file_and_the_chosen_cells() {
     let mut rt = workbook(json!([["a", "b"]]));
     let first = sheet(&rt).file.bytes().clone();

@@ -76,6 +76,8 @@ impl Work {
             ops.is_none()
                 .then(|| json!({"type": "restore", "content": data_encoding::BASE64.encode(bytes)}))
         };
+        // The whole file has them, and those of a large paste take a lot of memory.
+        let ops = ops.filter(|_| whole.is_none());
         let index = file.book().sheet_index(&self.show).unwrap_or(self.shown);
         Ok(Changed {
             canvas: canvas_of(&file, index),
@@ -111,8 +113,23 @@ fn load_pictures(ops: &mut [Value]) -> Result<(), String> {
 
 /// Whether operations are too large to send.
 fn is_large(ops: &[Value]) -> bool {
-    let size = |op: &Value| serde_json::to_string(op).map_or(0, |text| text.len());
-    ops.iter().map(size).sum::<usize>() > MAX_SENT_BYTES
+    let mut left = Room(MAX_SENT_BYTES);
+    serde_json::to_writer(&mut left, ops).is_err()
+}
+
+/// Takes some bytes and drops them, and fails when there are more.
+struct Room(usize);
+
+impl std::io::Write for Room {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let left = self.0.checked_sub(bytes.len());
+        self.0 = left.ok_or(std::io::ErrorKind::StorageFull)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Whether an operation replaces the whole file, so that nothing before it counts.

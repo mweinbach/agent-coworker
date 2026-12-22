@@ -476,7 +476,8 @@ fn special(sheet: &Sheet, kind: i32, wanted: i32, first: (u32, u32)) -> Res<Fits
         }),
         // The same rules as the first cell has.
         -4175 => {
-            let covers = |areas: &[Area], at: (u32, u32)| areas.iter().any(|a| a.contains(at.0, at.1));
+            let covers =
+                |areas: &[Area], at: (u32, u32)| areas.iter().any(|a| a.contains(at.0, at.1));
             let own: Vec<&Validation> = sheet
                 .validations
                 .iter()

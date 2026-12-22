@@ -327,7 +327,10 @@ Debug.Print \"old\"\nEnd Sub";
     book.edit(json!({"op": "set", "range": "Data!A1", "values": [[1]]}));
     assert_eq!(book.lines(), "old");
     // Someone puts other code into the open file.
-    let new = open(true, &[("ThisWorkbook", Document, &old.replace("old", "new"))]);
+    let new = open(
+        true,
+        &[("ThisWorkbook", Document, &old.replace("old", "new"))],
+    );
     book.bytes = new.bytes;
     let fault = book.run("Main").result.unwrap_err();
     assert_eq!(fault.kind, FaultKind::Changed);
@@ -343,7 +346,10 @@ fn turning_macros_on_says_which_code_cannot_run() {
     let mut book = open(true, &code);
     let notes = book.event(Event::Open).result.unwrap().notes;
     assert_eq!(notes.len(), 1);
-    assert!(notes[0].contains("Module1") && !notes[0].contains("Module2"), "{notes:?}");
+    assert!(
+        notes[0].contains("Module1") && !notes[0].contains("Module2"),
+        "{notes:?}"
+    );
 }
 
 #[test]

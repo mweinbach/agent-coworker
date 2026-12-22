@@ -47,8 +47,12 @@ pub fn turned(formula: &str, from: (u32, u32), to: (u32, u32)) -> String {
         if corner.row_fixed && corner.col_fixed {
             return Some(corner);
         }
-        let row = corner.col.map(|c| moved(c, corner.col_fixed, from.1, to.0, MAX_ROWS));
-        let col = corner.row.map(|r| moved(r, corner.row_fixed, from.0, to.1, MAX_COLS));
+        let row = corner
+            .col
+            .map(|c| moved(c, corner.col_fixed, from.1, to.0, MAX_ROWS));
+        let col = corner
+            .row
+            .map(|r| moved(r, corner.row_fixed, from.0, to.1, MAX_COLS));
         Some(Corner {
             row: row.map_or(Some(None), |r| r.map(Some))?,
             col: col.map_or(Some(None), |c| c.map(Some))?,

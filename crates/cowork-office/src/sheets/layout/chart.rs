@@ -197,7 +197,9 @@ impl Scale {
             .unwrap_or(10.0)
             * power;
         // More marks than can be told apart are not drawn.
-        let own = axis.step.filter(|s| (high - low) / s <= MAX_TICKS as f64 - 3.0);
+        let own = axis
+            .step
+            .filter(|s| (high - low) / s <= MAX_TICKS as f64 - 3.0);
         let step = own.unwrap_or(step);
         let room = (high - low) * 0.05;
         let min = axis.min.unwrap_or_else(|| {

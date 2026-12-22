@@ -174,8 +174,7 @@ impl Machine<'_> {
                 object(Thing::Sheet(found))
             }
             "add" | "add2" if *kind == SheetKind::Charts => {
-                let [before, after, _, _] =
-                    args.bind(["before", "after", "count", "newlayout"])?;
+                let [before, after, _, _] = args.bind(["before", "after", "count", "newlayout"])?;
                 let position = self.position(&before, &after)?;
                 self.add_chart_sheet(position)
             }

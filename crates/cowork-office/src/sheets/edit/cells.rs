@@ -1043,7 +1043,10 @@ impl Editor<'_> {
         self.check_no_pivot(sheet, area)?;
         if across {
             self.sort_columns(sheet, area, by)?;
-            return Ok(format!("Sorted the columns of {}.", self.name_of(sheet, area)));
+            return Ok(format!(
+                "Sorted the columns of {}.",
+                self.name_of(sheet, area)
+            ));
         }
         for key in by {
             if !(area.left..=area.right).contains(&key.line) {

@@ -361,10 +361,7 @@ impl Machine<'_> {
             let procedure = &module.procedures[f.procedure as usize];
             let is_known = procedure.names.borrow().contains_key(&name.lower)
                 || super::machine::in_module(module, f.module, name, true).is_some()
-                || matches!(
-                    self.look_up_outside(name),
-                    Some(Binding::Variable { .. })
-                );
+                || matches!(self.look_up_outside(name), Some(Binding::Variable { .. }));
             if !is_known {
                 self.add_local(module, procedure, name)?;
             }

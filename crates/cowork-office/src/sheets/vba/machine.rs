@@ -13,12 +13,12 @@ use super::convert::{coerce, to_long, to_whole, whole};
 use super::eval::Target;
 use super::excel::{self, Excel};
 use super::fault::{Fault, FaultKind, Place, Res};
+use super::forms::{self, Forms};
 use super::host::Host;
 use super::lexer::Name;
 use super::objects::{self, Content, Object, Storage};
 use super::project::ModuleKind;
 use super::value::{Array, Dimension, Record, RecordType, Type, Value, Variable, check_memory};
-use super::forms::{self, Forms};
 use super::{constants, functions, library};
 
 /// The stack of the thread that a macro runs on, and the part of it that a macro may use.
@@ -148,7 +148,9 @@ fn end_name(module: &Module) -> &'static str {
 
 /// Says which classes want to know when their objects end.
 fn want_ends(modules: &[Module]) {
-    let ends = modules.iter().map(|m| m.procedure(end_name(m), &[ProcedureKind::Sub]).is_some());
+    let ends = modules
+        .iter()
+        .map(|m| m.procedure(end_name(m), &[ProcedureKind::Sub]).is_some());
     objects::set_wants_end(ends.collect());
 }
 
@@ -451,7 +453,12 @@ impl<'a> Machine<'a> {
         }
         let is_enumeration =
             modules().any(|(_, m)| m.enumerations.iter().any(|e| e.lower == name.lower));
-        if is_enumeration || matches!(&*name.lower, "vba" | "excel" | "vbaproject" | "scripting" | "msforms" | "stdole") {
+        if is_enumeration
+            || matches!(
+                &*name.lower,
+                "vba" | "excel" | "vbaproject" | "scripting" | "msforms" | "stdole"
+            )
+        {
             return Some(Binding::Prefix);
         }
         if let Some(at) = functions::find(name) {
@@ -464,7 +471,9 @@ impl<'a> Machine<'a> {
             return Some(Binding::Global);
         }
         // Enumerations of Excel, as in XlDirection.xlUp.
-        let is_excel_name = ["xl", "vb", "mso", "fm"].iter().any(|p| name.starts_with(p));
+        let is_excel_name = ["xl", "vb", "mso", "fm"]
+            .iter()
+            .any(|p| name.starts_with(p));
         (is_excel_name && constants::is_enumeration(name)).then_some(Binding::Prefix)
     }
 

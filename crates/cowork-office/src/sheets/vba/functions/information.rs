@@ -188,14 +188,18 @@ pub(super) const TABLE: &[Function] = &[
     function("userforms", "", |_, _| {
         Ok(Value::Object(Object::new(Content::Forms)))
     }),
-    function("loadpicture", "filename?,size?,color?,desiredx?,desiredy?", |m, a| {
-        // Without a file it gives no picture, which takes one away.
-        if text_or(&a[0], "")?.is_empty() {
-            Ok(Value::Nothing)
-        } else {
-            m.refuse("read files (LoadPicture)")
-        }
-    }),
+    function(
+        "loadpicture",
+        "filename?,size?,color?,desiredx?,desiredy?",
+        |m, a| {
+            // Without a file it gives no picture, which takes one away.
+            if text_or(&a[0], "")?.is_empty() {
+                Ok(Value::Nothing)
+            } else {
+                m.refuse("read files (LoadPicture)")
+            }
+        },
+    ),
     function("beep", "", |_, _| Ok(Value::Empty)),
     function("command", "", |_, _| Ok("".into())),
     function("err", "", |_, _| {

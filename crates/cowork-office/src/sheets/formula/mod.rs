@@ -14,6 +14,5 @@ pub use eval::{compare, text_to_number};
 pub use functions::{Criteria, is_supported};
 pub use recalc::{
     Answer, ArrayNeed, BlockUses, Calculator, Kept, Outcome, Scope, array_need, cells_used,
-    now_serial,
-    on_large_stack, recalculate,
+    now_serial, on_large_stack, recalculate,
 };

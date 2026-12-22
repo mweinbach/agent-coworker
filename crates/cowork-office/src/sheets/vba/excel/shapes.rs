@@ -331,7 +331,11 @@ impl Machine<'_> {
             let at = self.know_shape(sheet, &drawing.name, *nth)?;
             let is_chart = matches!(drawing.kind, DrawingKind::Chart(_));
             let name = drawing.name.clone();
-            out.push((name, shape_thing(at, is_chart), (!is_chart).then_some(drawing)));
+            out.push((
+                name,
+                shape_thing(at, is_chart),
+                (!is_chart).then_some(drawing),
+            ));
         }
         Ok(out)
     }

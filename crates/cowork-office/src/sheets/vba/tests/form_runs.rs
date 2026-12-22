@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use super::super::ModuleKind::{Class, Document, Form as FormCode, Standard};
 use super::super::designer::{
-    Choice, CommandButton, List, MatchEntry, MultiPage, MultiSelect, Page, REF_EDIT, Range, Surface, Tab, TabStrip,
-    TextBox,
+    Choice, CommandButton, List, MatchEntry, MultiPage, MultiSelect, Page, REF_EDIT, Range,
+    Surface, Tab, TabStrip, TextBox,
 };
 use super::super::*;
 use super::TEST_LIMITS;
@@ -468,7 +468,10 @@ Private Sub OK_Click()\nDebug.Print Note.Text, Area.Text\nEnd Sub";
     ];
     let shown = show(&form, code, deeds);
     let words: Vec<_> = shown.lines.split_whitespace().collect();
-    assert_eq!(words.join(" "), "Paris14 Porto23 Po20 Bob Bea Bob n $A$1:$B$2");
+    assert_eq!(
+        words.join(" "),
+        "Paris14 Porto23 Po20 Bob Bea Bob n $A$1:$B$2"
+    );
 }
 
 #[test]

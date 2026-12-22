@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use super::super::convert::{to_bool, to_long, to_text};
 use super::super::designer::{
-    Choice, CommandButton, Control, ControlKind, Font, List, MatchEntry, MultiPage, OleColor, Page, PictureFit,
-    Range, ShowDropButton, Surface, Tab, TabStrip, TextAlign, TextBox,
+    Choice, CommandButton, Control, ControlKind, Font, List, MatchEntry, MultiPage, OleColor, Page,
+    PictureFit, Range, ShowDropButton, Surface, Tab, TabStrip, TextAlign, TextBox,
 };
 use super::super::eval::Args;
 use super::super::fault::{Fault, Res};
@@ -88,8 +88,16 @@ fn new_control(class: &str, name: &str) -> Option<Control> {
     let (kind, width, height) = match class {
         "label" => (ControlKind::Label, 72.0, 18.0),
         "textbox" => (ControlKind::TextBox(TextBox::default()), 72.0, 18.0),
-        "combobox" => (ControlKind::ComboBox(list(MatchEntry::Complete)), 72.0, 18.0),
-        "listbox" => (ControlKind::ListBox(list(MatchEntry::FirstLetter)), 72.0, 72.0),
+        "combobox" => (
+            ControlKind::ComboBox(list(MatchEntry::Complete)),
+            72.0,
+            18.0,
+        ),
+        "listbox" => (
+            ControlKind::ListBox(list(MatchEntry::FirstLetter)),
+            72.0,
+            72.0,
+        ),
         "checkbox" => (ControlKind::CheckBox(choice()), 108.0, 18.0),
         "optionbutton" => (ControlKind::OptionButton(choice()), 108.0, 18.0),
         "togglebutton" => (ControlKind::ToggleButton(choice()), 72.0, 24.0),

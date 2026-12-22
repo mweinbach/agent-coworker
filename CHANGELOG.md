@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 ### Changes to know about
 
 - Cowork no longer downloads the `workspace-tools` plugin at startup. In existing installs, the built-in skills replace its document skills. No files are removed. See [Office and PDF files](docs/harness/office-files.md) for how to turn an old skill back on.
+- Cowork no longer runs LibreOffice or Poppler. The **LibreOffice runtime** check in Settings > Developer is gone, and commands that agents run no longer get the `COWORK_RUNTIME_SOFFICE`, `COWORK_RUNTIME_LIBREOFFICE_*`, `COWORK_RUNTIME_POPPLER_BIN`, and `COWORK_RUNTIME_PDFTOPPM` variables. Installed runtimes that include LibreOffice keep working, and no files are removed.
 - `COWORK_BOOTSTRAP_DEFAULT_SKILLS` and `COWORK_SKIP_DEFAULT_SKILLS_BOOTSTRAP` no longer have an effect.
 
 ## 1.4.0 - 2026-12-16

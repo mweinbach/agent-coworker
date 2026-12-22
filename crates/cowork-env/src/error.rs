@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-/// Typed errors returned by `cowork-env` runtime verification, shell, `uv`, and `soffice` operations.
+/// Typed errors returned by `cowork-env` runtime verification, shell, and `uv` operations.
 #[derive(Debug, thiserror::Error)]
 pub enum EnvError {
     #[error("I/O error at {path}: {source}")]
@@ -47,21 +47,6 @@ pub enum EnvError {
 
     #[error("uv Python command failed: {0}")]
     UvFailed(String),
-
-    #[error("Managed LibreOffice launcher is unavailable in active Cowork runtime: {0}")]
-    SofficeUnavailable(String),
-
-    #[error("Disallowed LibreOffice/Poppler flag or argument rejected by policy: {0}")]
-    SofficeForbiddenFlag(String),
-
-    #[error("LibreOffice conversion requires full OS sandbox enforcement: {0}")]
-    SofficeSandboxUnenforced(String),
-
-    #[error("LibreOffice/Poppler invocation timed out after {timeout_ms}ms")]
-    SofficeTimeout { timeout_ms: u64 },
-
-    #[error("LibreOffice/Poppler invocation failed: {0}")]
-    SofficeFailed(String),
 
     #[error("Shell execution failed: {0}")]
     ShellFailed(String),

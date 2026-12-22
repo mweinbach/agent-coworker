@@ -145,64 +145,6 @@ pub fn join_path_value<S: AsRef<str>>(dirs: &[S], platform: &str) -> String {
         .join(&path_delimiter(platform).to_string())
 }
 
-/// Lexically normalizes a `PATH` entry for comparison: trims whitespace and surrounding quotes,
-/// maps win32 forward slashes to backslashes, collapses repeated separators, drops `.` segments and
-/// trailing separators, and case-folds on case-insensitive platforms (win32, darwin).
-fn path_entry_compare_key(entry: &str, platform: &str) -> String {
-    let trimmed = entry.trim().trim_matches('"').trim();
-    let sep = if platform == "win32" { '\\' } else { '/' };
-    let unified: String = if platform == "win32" {
-        trimmed.replace('/', "\\")
-    } else {
-        trimmed.to_owned()
-    };
-    let rooted = unified.starts_with(sep);
-    let unc = platform == "win32" && unified.starts_with("\\\\");
-    let segments: Vec<&str> = unified
-        .split(sep)
-        .filter(|seg| !seg.is_empty() && *seg != ".")
-        .collect();
-    let mut key = String::new();
-    if unc {
-        key.push_str("\\\\");
-    } else if rooted {
-        key.push(sep);
-    }
-    key.push_str(&segments.join(&sep.to_string()));
-    if platform == "win32" || platform == "darwin" {
-        key.to_lowercase()
-    } else {
-        key
-    }
-}
-
-/// Whether `PATH` entry `entry` names the directory `target`, tolerant of trailing separators,
-/// quoting, alternate win32 separators, case on case-insensitive platforms, and (on the host)
-/// symlinked spellings.
-pub(crate) fn path_entry_matches(entry: &str, target: &str, platform: &str) -> bool {
-    if path_entry_compare_key(entry, platform) == path_entry_compare_key(target, platform) {
-        return true;
-    }
-    if platform != host_platform() {
-        return false;
-    }
-    let entry_path = Path::new(entry.trim().trim_matches('"').trim());
-    let target_path = Path::new(target.trim().trim_matches('"').trim());
-    if !entry_path.is_absolute() || !target_path.is_absolute() {
-        return false;
-    }
-    match (
-        std::fs::canonicalize(entry_path),
-        std::fs::canonicalize(target_path),
-    ) {
-        (Ok(a), Ok(b)) => {
-            path_entry_compare_key(&a.to_string_lossy(), platform)
-                == path_entry_compare_key(&b.to_string_lossy(), platform)
-        }
-        _ => false,
-    }
-}
-
 /// Deduplicates `PATH` directories (already split) preserving first occurrence and spelling
 /// (case-folded on win32), then joins them quote-safely.
 fn dedup_path_dirs(dirs: impl IntoIterator<Item = String>, platform: &str) -> String {
@@ -360,37 +302,9 @@ pub fn build_canonical_shell_env(opts: ShellEnvOptions<'_>) -> HashMap<String, S
         if let Some(git_bin) = rt.paths.git.as_ref().and_then(|g| g.parent()) {
             path_parts.push(git_bin.to_string_lossy().into_owned());
         }
-        if let Some(poppler_bin) = &rt.paths.poppler_bin {
-            path_parts.push(poppler_bin.to_string_lossy().into_owned());
-        }
-
-        // Explicitly strip LibreOffice's private `program` dir if inherited on PATH (`repo-contracts.md`).
-        let forbidden_lo_program = rt
-            .paths
-            .libreoffice_binary
-            .as_ref()
-            .and_then(|b| b.parent())
-            .map(|p| p.to_string_lossy().into_owned())
-            .or_else(|| {
-                // Join with the target platform's separator (not the host's) so the
-                // comparison key matches inherited PATH spellings.
-                rt.paths.libreoffice.as_ref().map(|lo| {
-                    let sep = if opts.platform == "win32" { '\\' } else { '/' };
-                    let base = lo.to_string_lossy();
-                    format!("{}{sep}program", base.trim_end_matches(['/', '\\']))
-                })
-            });
 
         if let Some(inherited) = get_env(&env, "PATH", opts.platform) {
-            for entry in split_path_value(inherited, opts.platform) {
-                if forbidden_lo_program
-                    .as_deref()
-                    .is_some_and(|forbid| path_entry_matches(&entry, forbid, opts.platform))
-                {
-                    continue;
-                }
-                path_parts.push(entry);
-            }
+            path_parts.extend(split_path_value(inherited, opts.platform));
         } else if opts.platform != "win32" {
             path_parts.extend(["/usr/bin".to_owned(), "/bin".to_owned()]);
         }
@@ -491,46 +405,6 @@ pub fn build_canonical_shell_env(opts: ShellEnvOptions<'_>) -> HashMap<String, S
                 opts.platform,
             );
         }
-        if let Some(poppler_bin) = &rt.paths.poppler_bin {
-            set_env(
-                &mut env,
-                "COWORK_RUNTIME_POPPLER_BIN",
-                poppler_bin.to_string_lossy().into_owned(),
-                opts.platform,
-            );
-        }
-        if let Some(pdftoppm) = &rt.paths.pdftoppm {
-            set_env(
-                &mut env,
-                "COWORK_RUNTIME_PDFTOPPM",
-                pdftoppm.to_string_lossy().into_owned(),
-                opts.platform,
-            );
-        }
-        if let Some(soffice) = &rt.paths.soffice {
-            set_env(
-                &mut env,
-                "COWORK_RUNTIME_SOFFICE",
-                soffice.to_string_lossy().into_owned(),
-                opts.platform,
-            );
-        }
-        if let Some(lo_dir) = &rt.paths.libreoffice {
-            set_env(
-                &mut env,
-                "COWORK_RUNTIME_LIBREOFFICE_DIR",
-                lo_dir.to_string_lossy().into_owned(),
-                opts.platform,
-            );
-        }
-        if let Some(lo_bin) = &rt.paths.libreoffice_binary {
-            set_env(
-                &mut env,
-                "COWORK_RUNTIME_LIBREOFFICE_BINARY",
-                lo_bin.to_string_lossy().into_owned(),
-                opts.platform,
-            );
-        }
         if let Some(uv_bin) = &rt.paths.uv {
             set_env(
                 &mut env,
@@ -560,13 +434,6 @@ pub fn build_canonical_shell_env(opts: ShellEnvOptions<'_>) -> HashMap<String, S
             opts.platform,
         );
     }
-
-    set_env(
-        &mut env,
-        "SAL_DISABLE_SYNCHRONOUS_PRINTER_DETECTION",
-        "1".to_owned(),
-        opts.platform,
-    );
 
     // Configure `UV_*` environment variables canonically. Sandboxed children cannot write
     // `<cowork_home>/cache/uv` (it is outside every sandbox writable root), so they get a
@@ -1189,47 +1056,6 @@ mod tests {
     use super::*;
     use crate::manifest::RuntimePaths;
 
-    fn runtime_with_libreoffice(lo_dir: &str) -> PreparedRuntime {
-        let rt = PathBuf::from("/rt");
-        PreparedRuntime {
-            version: "v".to_owned(),
-            asset: "a".to_owned(),
-            root_dir: rt.clone(),
-            installed_packs: Vec::new(),
-            paths: RuntimePaths {
-                bin: rt.join("bin"),
-                node: rt.join("node/node"),
-                python: rt.join("python/python3"),
-                git: None,
-                node_modules: rt.join("node_modules"),
-                node_resolver: rt.join("resolver.mjs"),
-                poppler_bin: None,
-                pdftoppm: None,
-                libreoffice: Some(PathBuf::from(lo_dir)),
-                soffice: None,
-                libreoffice_binary: None,
-                uv: None,
-                wheelhouse: None,
-            },
-        }
-    }
-
-    fn built_path(base_path: &str, lo_dir: &str, platform: &str) -> Vec<String> {
-        let mut base = HashMap::new();
-        base.insert("PATH".to_owned(), base_path.to_owned());
-        let rt = runtime_with_libreoffice(lo_dir);
-        let env = build_canonical_shell_env(ShellEnvOptions {
-            base_env: &base,
-            runtime: Some(&rt),
-            uv_env: None,
-            extra_env: None,
-            platform,
-            sandboxed: true,
-            cowork_home: None,
-        });
-        split_path_value(get_env(&env, "PATH", platform).unwrap(), platform)
-    }
-
     #[test]
     fn win32_path_split_and_join_are_quote_aware() {
         let raw = r#"C:\Windows;"C:\odd;dir\bin";;C:\Tools"#;
@@ -1244,54 +1070,42 @@ mod tests {
 
     #[test]
     fn win32_quoted_path_entries_with_semicolons_survive_the_canonical_env() {
-        let entries = built_path(
-            r#"C:\Windows;"C:\odd;dir\bin";C:\Tools"#,
-            r"C:\rt\lo",
-            "win32",
-        );
+        let base = HashMap::from([(
+            "PATH".to_owned(),
+            r#"C:\Windows;"C:\odd;dir\bin";C:\Tools"#.to_owned(),
+        )]);
+        let rt = PathBuf::from("/rt");
+        let runtime = PreparedRuntime {
+            version: "v".to_owned(),
+            asset: "a".to_owned(),
+            root_dir: rt.clone(),
+            installed_packs: Vec::new(),
+            paths: RuntimePaths {
+                bin: rt.join("bin"),
+                node: rt.join("node/node"),
+                python: rt.join("python/python3"),
+                git: None,
+                node_modules: rt.join("node_modules"),
+                node_resolver: rt.join("resolver.mjs"),
+                uv: None,
+                wheelhouse: None,
+            },
+        };
+        let env = build_canonical_shell_env(ShellEnvOptions {
+            base_env: &base,
+            runtime: Some(&runtime),
+            uv_env: None,
+            extra_env: None,
+            platform: "win32",
+            sandboxed: true,
+            cowork_home: None,
+        });
+        let entries = split_path_value(get_env(&env, "PATH", "win32").unwrap(), "win32");
         assert!(
             entries.contains(&r"C:\odd;dir\bin".to_owned()),
             "{entries:?}"
         );
         assert!(!entries.iter().any(|e| e == r"C:\odd" || e == r"dir\bin"));
-    }
-
-    #[test]
-    fn libreoffice_program_dir_is_stripped_in_every_spelling() {
-        let win = built_path(
-            r#"C:\Windows;c:/RT/LO/Program/;"C:\rt\lo\program";C:\rt\lo\.\program\;C:\Tools"#,
-            r"C:\rt\lo",
-            "win32",
-        );
-        assert!(
-            !win.iter().any(|e| e.to_lowercase().contains("program")),
-            "{win:?}"
-        );
-        assert!(win.contains(&r"C:\Tools".to_owned()), "{win:?}");
-
-        let mac = built_path(
-            "/usr/bin:/RT/lo/Program/:/rt/lo/program//:/bin",
-            "/rt/lo",
-            "darwin",
-        );
-        assert!(
-            !mac.iter().any(|e| e.to_lowercase().contains("program")),
-            "{mac:?}"
-        );
-
-        // Linux is case-sensitive: only spellings of the same directory are stripped.
-        let linux = built_path(
-            "/usr/bin:/rt/lo/program/:/rt//lo/./program:/RT/lo/program:/bin",
-            "/rt/lo",
-            "linux",
-        );
-        assert_eq!(
-            linux
-                .iter()
-                .filter(|e| e.to_lowercase().contains("program"))
-                .collect::<Vec<_>>(),
-            ["/RT/lo/program"]
-        );
     }
 
     #[test]

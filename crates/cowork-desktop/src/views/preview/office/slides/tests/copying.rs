@@ -318,3 +318,25 @@ fn a_right_click_selects_and_offers_what_can_be_done() {
     }
     assert_eq!(deck(&rt).shapes().len(), 4);
 }
+
+#[test]
+fn a_message_that_goes_away_leaves_the_keys_with_the_slide() {
+    let mut rt = open_with(&[
+        json!({ "op": "add_slide", "layout": "title", "title": "Plan", "position": 1 }),
+        json!({ "op": "add_shape", "slide": 1, "geometry": "rect", "x": 50, "y": 60, "width": 80, "height": 50 }),
+    ]);
+    click(&mut rt, "slides-thumb-0");
+    chord(&mut rt, 'a');
+    chord(&mut rt, 'g');
+    let error = deck(&rt).error.clone().unwrap();
+    assert!(
+        error.contains("is a placeholder") && !error.starts_with("The shape"),
+        "{error}"
+    );
+    chord(&mut rt, 'd');
+    assert!(deck(&rt).error.is_none());
+    let copy = deck(&rt).selected[0].clone();
+    let before = place(&rt, &copy);
+    key(&mut rt, Key::Right, Mods::default());
+    assert!(place(&rt, &copy).0 > before.0);
+}

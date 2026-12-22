@@ -353,12 +353,14 @@ impl Editor<'_> {
             let mut shape = self.peek(&part, id)?;
             if Placeholder::of(&shape).is_some() {
                 return Err(format!(
-                    "The shape '{id}' is a placeholder, and PowerPoint does not group those. Group a copy of it instead."
+                    "{} is a placeholder, and PowerPoint does not group those. Group a copy of it instead.",
+                    called(&shape, id)
                 ));
             }
             if shape.path(&["graphic", "graphicData", "tbl"]).is_some() {
                 return Err(format!(
-                    "The shape '{id}' is a table, and PowerPoint does not group those."
+                    "{} is a table, and PowerPoint does not group those.",
+                    called(&shape, id)
                 ));
             }
             let own = read_xfrm(xfrm_of(&mut shape)?)
@@ -498,6 +500,16 @@ impl Editor<'_> {
 }
 
 /// What a shape without text is about: its description, or its name.
+/// A shape in a message: its name for people, and its id for the next operation.
+fn called(shape: &Element, id: &str) -> String {
+    let mut shape = shape.clone();
+    let own = properties_of(&mut shape).ok();
+    match own.and_then(|own| own.attr("name")) {
+        Some(name) if !name.trim().is_empty() => format!("'{name}' (shape {id})"),
+        _ => format!("The shape '{id}'"),
+    }
+}
+
 pub(super) fn label(shape: &Element) -> Option<String> {
     let mut shape = shape.clone();
     let own = properties_of(&mut shape).ok()?;

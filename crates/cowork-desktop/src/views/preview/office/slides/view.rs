@@ -688,6 +688,7 @@ pub(in super::super) fn render(
         )
     };
     let work = col()
+        .key("slides-work")
         .grow(1.0)
         .h_full()
         .min_w(0.0)
@@ -717,6 +718,7 @@ pub(in super::super) fn render(
         format!("Slide {} of {} · {place}", e.index() + 1, e.count())
     };
     let footer = row()
+        .key("slides-footer")
         .w_full()
         .items_center()
         .pl(14.0)
@@ -737,8 +739,10 @@ pub(in super::super) fn render(
             t.text_muted
         }))
         .child(save_buttons(office, k));
+    // The keys keep the focus where it is when a message above comes or goes.
     pane.child(
         row()
+            .key("slides-body")
             .grow(1.0)
             .w_full()
             .min_w(0.0)

@@ -16,21 +16,16 @@ const MAX_FORMULA: usize = 32_768;
 /// A number, or the error that is shown instead.
 type Number = Result<f64, ErrorKind>;
 
-/// Writes a formula again with `put` in the place of the fields it names. Names of nothing known are
-/// handed over as they are.
-fn with_fields(
-    cache: &Cache,
-    formula: &str,
-    depth: usize,
-    put: &mut impl FnMut(Result<usize, &str>) -> String,
-) -> Option<String> {
+/// Writes a formula again with `put` in the place of the names in it that are no functions. A name
+/// can have another one behind it, as in Region[East].
+pub fn with_names(formula: &str, put: &mut impl FnMut(&str) -> Option<String>) -> Option<String> {
     let mut out = String::new();
     let mut rest = formula.trim().trim_start_matches('=');
     while let Some(first) = rest.chars().next() {
         if out.len() > MAX_FORMULA {
             return None;
         }
-        let (name, length) = if first == '"' {
+        let (mut name, length) = if first == '"' {
             let end = rest[1..].find('"').map_or(rest.len(), |e| e + 2);
             out.push_str(&rest[..end]);
             rest = &rest[end..];
@@ -56,22 +51,40 @@ fn with_fields(
             continue;
         };
         rest = &rest[length..];
-        let is_function = rest.trim_start().starts_with('(');
-        match cache.field(&name).filter(|_| !is_function) {
-            None if is_function => out.push_str(&name),
-            None => out.push_str(&put(Err(&name))),
-            Some(field) => match &cache.fields[field].formula {
-                None => out.push_str(&put(Ok(field))),
-                Some(inner) if depth < MAX_DEPTH => {
-                    out.push('(');
-                    out.push_str(&with_fields(cache, inner, depth + 1, put)?);
-                    out.push(')');
-                }
-                Some(_) => return None,
-            },
+        if rest.trim_start().starts_with('(') {
+            out.push_str(&name);
+            continue;
         }
+        if rest.starts_with('[') {
+            let end = rest.find(']')? + 1;
+            name.push_str(&rest[..end]);
+            rest = &rest[end..];
+        }
+        out.push_str(&put(&name)?);
     }
     (out.len() <= MAX_FORMULA).then_some(out)
+}
+
+/// Writes the formula of a calculated field again with `put` in the place of the fields it names.
+/// Names of nothing known are handed over as they are.
+fn with_fields(
+    cache: &Cache,
+    formula: &str,
+    depth: usize,
+    put: &mut impl FnMut(Result<usize, &str>) -> String,
+) -> Option<String> {
+    with_names(formula, &mut |name| {
+        let Some(field) = cache.field(name) else {
+            return Some(put(Err(name)));
+        };
+        match &cache.fields[field].formula {
+            None => Some(put(Ok(field))),
+            Some(inner) if depth < MAX_DEPTH => {
+                Some(format!("({})", with_fields(cache, inner, depth + 1, put)?))
+            }
+            Some(_) => None,
+        }
+    })
 }
 
 /// The first name in a formula that is no field and no constant.

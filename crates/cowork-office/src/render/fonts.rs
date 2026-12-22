@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use fontdb::{Database, Family, ID, Query, Source, Stretch, Style, Weight};
 use skrifa::GlyphId;
@@ -275,7 +275,7 @@ struct Cache {
 
 pub struct FontBook {
     db: Arc<Database>,
-    cache: Mutex<Cache>,
+    cache: RwLock<Cache>,
 }
 
 static SHARED: LazyLock<FontBook> = LazyLock::new(FontBook::with_system_fonts);
@@ -321,7 +321,7 @@ impl FontBook {
         }
         Self {
             db: Arc::new(db),
-            cache: Mutex::default(),
+            cache: RwLock::default(),
         }
     }
 
@@ -385,10 +385,13 @@ impl FontBook {
     /// The best face for `family`. Always succeeds because the bundled font is a last resort.
     pub fn face(&self, family: &str, bold: bool, italic: bool) -> Arc<Face> {
         let key = (family.trim().to_lowercase(), bold, italic);
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        // Many threads read the few faces of a document.
+        let cache = self.cache.read().unwrap_or_else(PoisonError::into_inner);
         if let Some(face) = cache.faces.get(&key) {
             return face.clone();
         }
+        drop(cache);
+        let mut cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
         let named = self
             .query(family.trim(), bold, italic)
             .and_then(|id| self.build(&mut cache, id, bold, italic, 1.0));
@@ -425,10 +428,12 @@ impl FontBook {
 
     /// A face that can draw `c`, for characters the chosen face lacks.
     pub fn fallback(&self, c: char, bold: bool, italic: bool) -> Option<Arc<Face>> {
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let cache = self.cache.read().unwrap_or_else(PoisonError::into_inner);
         if let Some(hit) = cache.fallback.get(&(c, bold, italic)) {
             return hit.clone();
         }
+        drop(cache);
+        let mut cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
         let has = |font: &skrifa::Font| {
             font.charmap()
                 .map_unicode(c)

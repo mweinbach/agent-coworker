@@ -24,6 +24,7 @@ mod rich;
 mod sample;
 mod sample_form;
 mod select;
+mod slicers;
 mod slide_chart;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -78,6 +79,8 @@ pub struct SpreadsheetPreviewData {
     pub file_name: String,
     pub bytes: Arc<[u8]>,
     pub book: Arc<Workbook>,
+    /// The same file for the first change.
+    pub file: OpenFile,
     /// Whether only the start of the file was read.
     pub is_partial: bool,
     /// Whether this computer lets the file be read but not changed.
@@ -108,7 +111,8 @@ pub fn read_spreadsheet(
                 .into(),
         );
     }
-    let mut book = sheets::read(&bytes, &file_name).map_err(|message| {
+    let bytes: Arc<[u8]> = bytes.into();
+    let mut file = OpenFile::read(bytes.clone(), &file_name).map_err(|message| {
         // The limits on unpacked data name parts of the file that nobody knows.
         if message.contains("-byte") && message.contains("limit") {
             "This workbook holds too much data to open here. Split it into smaller files.".into()
@@ -117,17 +121,20 @@ pub fn read_spreadsheet(
         }
     })?;
     if is_partial {
+        let mut book = Workbook::clone(file.book());
         book.notes = vec![
             "Only the first 100 MB of this file are shown, and it can only be read here. Split it into smaller files to change it."
                 .into(),
         ];
+        file = OpenFile::new(bytes.clone(), &file_name, Arc::new(book));
     }
     Ok(SpreadsheetPreviewData {
         file_version: None,
         file_name,
         macros: Macros::read(&bytes),
-        bytes: bytes.into(),
-        book: Arc::new(book),
+        bytes,
+        book: file.book().clone(),
+        file,
         is_partial,
         is_read_only: !cowork_office::spreadsheet::can_write(path),
     })
@@ -204,6 +211,8 @@ enum Menu {
     Borders,
     Align,
     Pivot(pivots::Choice),
+    /// A setting of the slicer at this place among the drawings.
+    Slicer(usize, slicers::Choice),
 }
 
 struct Copied {
@@ -361,6 +370,7 @@ pub(crate) struct SheetView {
     copied: Option<Copied>,
     picked: Option<drawings::Picked>,
     pivots: pivots::Panel,
+    slicers: slicers::Slicers,
     macros: Option<Arc<Macros>>,
     shown_macros: Option<macros::Shown>,
     live: macros::Live,
@@ -442,7 +452,7 @@ impl SheetView {
         };
         let is_whole = !data.is_partial && !data.book.sheets.iter().any(|s| s.truncated);
         let shown = first_shown(&data.book);
-        let file = OpenFile::new(data.bytes.clone(), &data.file_name, data.book.clone());
+        let file = data.file.clone();
         let mut view = Self {
             workspace: preview.workspace_id.clone(),
             path: preview.path.clone(),
@@ -471,6 +481,7 @@ impl SheetView {
             copied: None,
             picked: None,
             pivots: pivots::Panel::default(),
+            slicers: slicers::Slicers::default(),
             macros: data.macros.clone(),
             shown_macros: None,
             live: macros::Live::default(),
@@ -1693,7 +1704,26 @@ impl AppState {
         }
         send(self);
         settle_up(self);
+        self.keep_saved_sheet();
         true
+    }
+
+    /// Lets go of the file as it was opened once the changes to it are saved. A large one takes as
+    /// much memory as the one on show.
+    fn keep_saved_sheet(&mut self) {
+        let view = self.preview_ui.sheet.as_deref_mut();
+        let Some(v) = view.filter(|v| !v.has_edits() && v.missed.is_none() && !v.is_loading) else {
+            return;
+        };
+        let preview = self.active_file_preview.as_mut();
+        let own = preview.filter(|p| v.workspace == p.workspace_id && v.path == p.path);
+        if let Some(data) = own.and_then(|p| p.spreadsheet.as_mut()) {
+            data.file_version.clone_from(&v.version);
+            data.bytes = v.file.bytes().clone();
+            data.book = v.file.book().clone();
+            data.file = v.file.clone();
+            v.source = data.book.clone();
+        }
     }
 }
 

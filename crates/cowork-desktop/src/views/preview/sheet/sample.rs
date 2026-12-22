@@ -12,7 +12,10 @@ use serde_json::{Value, json};
 
 use super::find::Find;
 use super::pivots::{Choice, Place};
-use super::{Menu, Mode, SpreadsheetPreviewData, macros, read_spreadsheet, sample_form, view_mut};
+use super::{
+    Change, Menu, Mode, SpreadsheetPreviewData, change, macros, read_spreadsheet, sample_form,
+    slicers, view_mut,
+};
 use crate::state::AppState;
 use crate::views::preview::opening;
 
@@ -101,6 +104,45 @@ fn orders() -> Value {
         }
     }
     json!(rows)
+}
+
+/// A sheet with visits by day, a pivot table of them, and what filters it.
+fn visits() -> Vec<Value> {
+    let mut rows = vec![json!(["Day", "City", "Kind", "Guests"])];
+    for n in 0..60_usize {
+        let day = format!("{}-{:02}-{:02}", 2025 + n / 40, n * 7 % 12 + 1, n % 28 + 1);
+        let city = ["Lisbon", "Oslo", "Rome", "Vienna", "Zurich"][n % 5];
+        let kind = ["Tour", "Talk", "Workshop"][n * 5 % 3];
+        rows.push(json!([day, city, kind, 5 + n * 13 % 40]));
+    }
+    let add = |field: &str, at: &str, more: Value| {
+        let mut op = json!({"op": "add_slicer", "pivot": "Guests", "field": field, "at": at});
+        if let (Some(op), Value::Object(more)) = (op.as_object_mut(), more) {
+            op.extend(more);
+        }
+        op
+    };
+    vec![
+        json!({"op": "add_sheet", "name": "Visits"}),
+        json!({"op": "set", "range": "Visits!A1", "values": rows, "as_typed": true}),
+        json!({"op": "columns", "columns": "Visits!A", "width": 11}),
+        json!({"op": "create_pivot", "source": "Visits!A1:D61", "at": "Visits!F1",
+            "name": "Guests", "rows": ["City"], "values": ["Guests"]}),
+        add("City", "F10", json!({"width": 130, "height": 130})),
+        add(
+            "Kind",
+            "I10",
+            json!({"style": "SlicerStyleDark2", "columns": 2, "height": 90}),
+        ),
+        add(
+            "Day",
+            "F19",
+            json!({"timeline": true, "width": 330, "style": "TimeSlicerStyleLight6"}),
+        ),
+        json!({"op": "slice", "slicer": "City", "select": ["Oslo", "Rome", "Vienna"]}),
+        json!({"op": "slice", "slicer": "Kind", "select": ["Tour"]}),
+        json!({"op": "slice", "slicer": "Day", "from": "2025-02-01", "to": "2025-05-31"}),
+    ]
 }
 
 const MACROS: &str = r##"Option Explicit
@@ -211,14 +253,32 @@ pub(crate) fn pose_sample(s: &mut AppState, pose: &str) {
         "chart-insert" => v.menu = Some(Menu::Chart),
         "numbers" => v.menu = Some(Menu::Numbers),
         "fill" => v.menu = Some(Menu::FillColor),
-        "pivot" | "pivot-field" | "pivot-value" => {
+        "pivot" | "pivot-field" | "pivot-value" | "pivot-filter" => {
             v.show_sheet(2);
             v.choose((4, 6), (4, 6));
+            if pose == "pivot-filter" {
+                v.pose_filter();
+            }
             v.menu = match pose {
                 "pivot-field" => Some(Menu::Pivot(Choice::Field(Place::Rows, 0))),
                 "pivot-value" => Some(Menu::Pivot(Choice::ShowAs(0))),
                 _ => None,
             };
+        }
+        "slicers" | "slicer" | "slicer-style" | "slicer-pivots" | "slicer-level" => {
+            change(s, Change::edit(visits()).showing("Visits"));
+            if let Some(v) = view_mut(s) {
+                v.choose((9, 0), (9, 0));
+                if pose != "slicers" {
+                    v.pick(1);
+                }
+                v.menu = match pose {
+                    "slicer-style" => Some(Menu::Slicer(1, slicers::Choice::Style)),
+                    "slicer-pivots" => Some(Menu::Slicer(1, slicers::Choice::Pivots)),
+                    "slicer-level" => Some(Menu::Slicer(2, slicers::Choice::Level)),
+                    _ => None,
+                };
+            }
         }
         "find" => {
             v.choose((1, 0), (1, 0));

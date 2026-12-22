@@ -135,8 +135,12 @@ impl Criterion {
 }
 
 /// Compares two lists of values, one for each criterion.
-pub fn order(criteria: &[Criterion], a: &[Value], b: &[Value]) -> Ordering {
-    for ((x, y), criterion) in a.iter().zip(b).zip(criteria) {
+pub fn order<'v>(
+    criteria: &[Criterion],
+    a: impl IntoIterator<Item = &'v Value>,
+    b: impl IntoIterator<Item = &'v Value>,
+) -> Ordering {
+    for ((x, y), criterion) in a.into_iter().zip(b).zip(criteria) {
         let order = match (x.is_empty(), y.is_empty()) {
             (true, true) => Ordering::Equal,
             (true, false) => Ordering::Greater,

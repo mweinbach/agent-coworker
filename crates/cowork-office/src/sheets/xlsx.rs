@@ -232,6 +232,25 @@ impl<'a> XlsxFile<'a> {
         Ok(file)
     }
 
+    /// Reads the workbook and keeps what the first change needs. Only the rows take memory, which
+    /// the workbook has too, and their text is read from the file again.
+    pub fn into_shown(mut self) -> Result<Known, String> {
+        let book = Arc::new(self.read()?);
+        let mut sheets = HashMap::new();
+        for sheet in self.sheets {
+            if let Some(mut xml) = sheet.xml
+                && xml.forget_text()
+            {
+                sheets.insert(sheet.part, xml);
+            }
+        }
+        let strings = self.strings_part.map(|part| (part, self.strings));
+        Ok(Known {
+            book,
+            parts: KnownParts { sheets, strings },
+        })
+    }
+
     /// The large parts, once they are the same as in a saved file.
     pub fn into_known(mut self) -> Result<Known, String> {
         let book = Arc::new(self.read()?);
@@ -287,18 +306,23 @@ impl<'a> XlsxFile<'a> {
                 None => format!("xl/worksheets/sheet{}.xml", index + 1),
             };
             let is_grid = link.is_none_or(|l| l.kind == "worksheet");
-            let text = match is_grid && !known.sheets.contains_key(&part) {
+            let mut stored = known.sheets.get(&part).filter(|_| is_grid).cloned();
+            let needs_text = stored.as_ref().is_none_or(SheetXml::needs_text);
+            let text = match is_grid && needs_text {
                 true => self.package.text(&part)?,
                 false => None,
             };
             let failed = |e: String| format!("Sheet \"{name}\": {e}");
-            let xml = match text {
+            if let (Some(xml), Some(text)) = (&mut stored, &text) {
+                xml.load_text(text).map_err(failed)?;
+            }
+            let xml = match text.filter(|_| stored.is_none()) {
                 Some(text) => {
                     let (xml, truncated) = SheetXml::parse(text, left).map_err(failed)?;
                     self.truncated |= truncated;
                     Some(xml)
                 }
-                None => known.sheets.get(&part).filter(|_| is_grid).cloned(),
+                None => stored,
             };
             if let Some(xml) = &xml {
                 xml.read(self.context()).map_err(failed)?;
@@ -385,6 +409,7 @@ impl<'a> XlsxFile<'a> {
         let (package, styles) = (&mut self.package, &self.styles);
         let root = &self.workbook.root;
         super::pivot::read::read_all(package, root, &self.workbook_part, styles, &mut book)?;
+        super::slicers::read::read_all(package, root, &self.workbook_part, &mut book)?;
         if self.truncated {
             book.notes
                 .push(format!("Only the first {MAX_CELLS} cells were read."));
@@ -404,8 +429,8 @@ impl<'a> XlsxFile<'a> {
         if let Some(xml) = &self.sheets[index].xml {
             read_settings(&xml.doc.root, &self.styles.palette, &mut sheet);
             for row in rows {
-                let Some(raw) = xml.row(row) else { continue };
-                if let Some(height) = points(&raw.element, "ht") {
+                let element = xml.row_element(row);
+                if let Some(height) = element.and_then(|e| points(&e, "ht")) {
                     sheet.rows.row_mut(row).height = Some(height);
                 }
             }
@@ -832,9 +857,10 @@ fn read_table(root: &Element, part: &str, styles: &StyleSheet) -> Option<Table> 
     let style = root.child("tableStyleInfo");
     let flag = |name: &str| style.is_some_and(|s| s.flag(name, false));
     let columns = root.child("tableColumns")?;
+    let area = Area::parse(&root.attr("ref")?)?;
     Some(Table {
         name: root.attr("displayName").or_else(|| root.attr("name"))?,
-        area: Area::parse(&root.attr("ref")?)?,
+        area,
         columns: columns
             .all("tableColumn")
             .take(MAX_COLS as usize)
@@ -857,6 +883,12 @@ fn read_table(root: &Element, part: &str, styles: &StyleSheet) -> Option<Table> 
         filter_rules: root
             .child("autoFilter")
             .map_or_else(Vec::new, |f| read_columns(f, styles)),
+        id: root.index("id").unwrap_or(0),
+        column_ids: columns
+            .all("tableColumn")
+            .take(MAX_COLS as usize)
+            .map(|c| c.index("id").unwrap_or(0))
+            .collect(),
     })
 }
 

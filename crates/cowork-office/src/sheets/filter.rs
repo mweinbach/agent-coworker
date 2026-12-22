@@ -3,13 +3,18 @@
 use std::collections::HashSet;
 
 use super::formula::{Criteria, now_serial};
-use super::model::{Cell, CellFill, Rgb, Style, Value, Workbook};
-use super::numfmt::{DateParts, date_parts, serial_from_date};
+use super::model::{Cell, CellFill, MAX_ROWS, Rgb, Sheet, Table, Value, Workbook};
+use super::numfmt::{NumberFormat, date_parts};
+use super::pivot::filter::Period;
+use super::read_cells::unescape_text;
+use super::sheet_xml::escape_text;
 use super::styles::StyleSheet;
 use super::xml::Element;
 
-/// Values that a column may list, as many as Excel allows.
+/// Values that a new filter may list, as many as Excel shows.
 pub const MAX_VALUES: usize = 10_000;
+/// Values that are read from a file.
+const MAX_READ: usize = MAX_ROWS as usize;
 
 /// Which cells of a column a filter shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,114 +45,25 @@ pub enum Rule {
     Other,
 }
 
-/// A span of time that moves with today, or a part of every year.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Period {
-    /// Days from today.
-    Day(i8),
-    /// Weeks, months, quarters, and years from the present one.
-    Week(i8),
-    Month(i8),
-    Quarter(i8),
-    Year(i8),
-    YearToDate,
-    /// From 1 to 4, of any year.
-    EveryQuarter(u8),
-    /// From 1 to 12, of any year.
-    EveryMonth(u8),
-}
-
-/// The number in Excel, the name in the file, and the name in operations.
-pub const PERIODS: [(Period, i32, &str, &str); 32] = [
-    (Period::Day(0), 1, "today", "today"),
-    (Period::Day(-1), 2, "yesterday", "yesterday"),
-    (Period::Day(1), 3, "tomorrow", "tomorrow"),
-    (Period::Week(0), 4, "thisWeek", "this_week"),
-    (Period::Week(-1), 5, "lastWeek", "last_week"),
-    (Period::Week(1), 6, "nextWeek", "next_week"),
-    (Period::Month(0), 7, "thisMonth", "this_month"),
-    (Period::Month(-1), 8, "lastMonth", "last_month"),
-    (Period::Month(1), 9, "nextMonth", "next_month"),
-    (Period::Quarter(0), 10, "thisQuarter", "this_quarter"),
-    (Period::Quarter(-1), 11, "lastQuarter", "last_quarter"),
-    (Period::Quarter(1), 12, "nextQuarter", "next_quarter"),
-    (Period::Year(0), 13, "thisYear", "this_year"),
-    (Period::Year(-1), 14, "lastYear", "last_year"),
-    (Period::Year(1), 15, "nextYear", "next_year"),
-    (Period::YearToDate, 16, "yearToDate", "year_to_date"),
-    (Period::EveryQuarter(1), 17, "Q1", "quarter_1"),
-    (Period::EveryQuarter(2), 18, "Q2", "quarter_2"),
-    (Period::EveryQuarter(3), 19, "Q3", "quarter_3"),
-    (Period::EveryQuarter(4), 20, "Q4", "quarter_4"),
-    (Period::EveryMonth(1), 21, "M1", "january"),
-    (Period::EveryMonth(2), 22, "M2", "february"),
-    (Period::EveryMonth(3), 23, "M3", "march"),
-    (Period::EveryMonth(4), 24, "M4", "april"),
-    (Period::EveryMonth(5), 25, "M5", "may"),
-    (Period::EveryMonth(6), 26, "M6", "june"),
-    (Period::EveryMonth(7), 27, "M7", "july"),
-    (Period::EveryMonth(8), 28, "M8", "august"),
-    (Period::EveryMonth(9), 29, "M9", "september"),
-    (Period::EveryMonth(10), 30, "M10", "october"),
-    (Period::EveryMonth(11), 31, "M11", "november"),
-    (Period::EveryMonth(12), 32, "M12", "december"),
-];
-
-impl Period {
-    /// The first day, and the day after the last one. None for parts of every year.
-    pub fn days(self, today: f64, date1904: bool) -> Option<(f64, f64)> {
-        let today = today.floor();
-        let now = date_parts(today, date1904, 0)?;
-        // Counted from the year 0, so months next to each other are one apart.
-        let month = now.year * 12 + i64::from(now.month) - 1;
-        let months = |size: i64, by: i8| {
-            let first = (month.div_euclid(size) + i64::from(by)) * size;
-            let start = |m: i64| {
-                let (year, month) = (m.div_euclid(12), m.rem_euclid(12) as u32 + 1);
-                serial_from_date(year, month, 1, date1904)
-            };
-            Some((start(first), start(first + size)))
-        };
-        match self {
-            Self::Day(by) => Some((today + f64::from(by), today + f64::from(by) + 1.0)),
-            Self::Week(by) => {
-                let sunday = today - f64::from(now.weekday) + 7.0 * f64::from(by);
-                Some((sunday, sunday + 7.0))
-            }
-            Self::Month(by) => months(1, by),
-            Self::Quarter(by) => months(3, by),
-            Self::Year(by) => months(12, by),
-            Self::YearToDate => Some((months(12, 0)?.0, today + 1.0)),
-            Self::EveryQuarter(_) | Self::EveryMonth(_) => None,
-        }
-    }
-
-    fn contains(self, serial: f64, today: f64, date1904: bool) -> bool {
-        let month = || date_parts(serial, date1904, 0).map(|d| d.month as u8);
-        match self {
-            Self::EveryQuarter(n) => month().is_some_and(|m| m.div_ceil(3) == n),
-            Self::EveryMonth(n) => month() == Some(n),
-            _ => {
-                let days = self.days(today, date1904);
-                days.is_some_and(|(first, end)| (first..end).contains(&serial))
-            }
-        }
-    }
-}
-
 /// The parts of a date in the order in which a filter names them.
 const PARTS: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
 
-fn parts_of(date: &DateParts) -> [u32; 6] {
-    let year = u32::try_from(date.year).unwrap_or(0);
-    [
-        year,
-        date.month,
-        date.day,
-        date.hour,
-        date.minute,
-        date.second,
-    ]
+/// What a cell shows when it is one of many choices.
+pub fn shown(book: &Workbook, cell: Option<&Cell>) -> String {
+    let text = cell.map(|c| book.shown(c).text).unwrap_or_default();
+    text.trim().to_owned()
+}
+
+/// The date in a cell, as its parts from the year on.
+pub fn date_of(book: &Workbook, cell: Option<&Cell>) -> Option<Vec<u32>> {
+    let cell = cell?;
+    let serial = cell.value.as_number()?;
+    if !NumberFormat::cached(&book.style(cell.style).number_format).is_date() {
+        return None;
+    }
+    let d = date_parts(serial, book.date1904, 0)?;
+    let year = u32::try_from(d.year).ok()?;
+    Some(vec![year, d.month, d.day, d.hour, d.minute, d.second])
 }
 
 /// Reads a date that may end early, such as 2024-05.
@@ -191,12 +107,12 @@ impl Rule {
                 Self::Values {
                     values: own
                         .all("filter")
-                        .take(MAX_VALUES)
-                        .filter_map(|f| f.attr("val"))
+                        .take(MAX_READ)
+                        .filter_map(|f| f.attr("val").map(unescape_text))
                         .collect(),
                     dates: own
                         .all("dateGroupItem")
-                        .take(MAX_VALUES)
+                        .take(MAX_READ)
                         .filter_map(date)
                         .collect(),
                     has_blanks: own.flag("blank", false),
@@ -206,7 +122,7 @@ impl Rule {
                 let condition = |f: &Element| {
                     let kind = f.attr("operator").unwrap_or_else(|| "equal".into());
                     let sign = OPERATORS.iter().find(|o| o.1 == kind)?.0;
-                    let value = f.attr("val").unwrap_or_default();
+                    let value = f.attr("val").map(unescape_text).unwrap_or_default();
                     // The file writes a space for cells without content.
                     Some(format!("{sign}{}", if value == " " { "" } else { &value }))
                 };
@@ -238,9 +154,9 @@ impl Rule {
                 match kind.as_str() {
                     "aboveAverage" => Self::Average { is_above: true },
                     "belowAverage" => Self::Average { is_above: false },
-                    kind => PERIODS
+                    kind => Period::NAMES
                         .iter()
-                        .find(|p| p.2 == kind)
+                        .find(|p| p.1 == kind)
                         .map_or(Self::Other, |p| Self::Period(p.0)),
                 }
             }
@@ -262,7 +178,7 @@ impl Rule {
                     list.set_attr("blank", "1");
                 }
                 for value in values {
-                    list.push(new("filter").with("val", value));
+                    list.push(new("filter").with("val", escape_text(value)));
                 }
                 for date in dates {
                     let mut item = new("dateGroupItem");
@@ -289,7 +205,8 @@ impl Rule {
                         item.set_attr("operator", name);
                     }
                     let value = &condition[sign.len()..];
-                    list.push(item.with("val", if value.is_empty() { " " } else { value }));
+                    let value = if value.is_empty() { " " } else { value };
+                    list.push(item.with("val", escape_text(value)));
                 }
                 list
             }
@@ -317,8 +234,7 @@ impl Rule {
                 new("colorFilter").with("dxfId", id).with("cellColor", "0")
             }
             Self::Period(period) => {
-                let name = PERIODS.iter().find(|p| p.0 == *period)?.2;
-                let mut dynamic = new("dynamicFilter").with("type", name);
+                let mut dynamic = new("dynamicFilter").with("type", period.file_name());
                 if let Some((first, end)) = period.days(now_serial(date1904), date1904) {
                     dynamic.set_attr("val", &first.to_string());
                     dynamic.set_attr("maxVal", &end.to_string());
@@ -428,20 +344,15 @@ impl Test {
                 dates,
                 has_blanks,
             } => {
-                let shown = cell.map(|c| book.shown(c).text).unwrap_or_default();
-                if shown.trim().is_empty() {
+                let text = shown(book, cell);
+                if text.is_empty() {
                     return *has_blanks;
                 }
-                if values.contains(&shown.trim().to_lowercase()) {
+                if values.contains(&text.to_lowercase()) {
                     return true;
                 }
-                let is_date = style().is_some_and(is_date);
-                let date = number().filter(|_| !dates.is_empty() && is_date);
-                date.and_then(|n| date_parts(n, book.date1904, 0))
-                    .is_some_and(|date| {
-                        let parts = parts_of(&date);
-                        (1..=6).any(|len| dates.contains(&parts[..len]))
-                    })
+                let date = (!dates.is_empty()).then(|| date_of(book, cell)).flatten();
+                date.is_some_and(|date| (1..=date.len()).any(|len| dates.contains(&date[..len])))
             }
             Self::Conditions(conditions, is_any) => {
                 let empty = Value::Empty;
@@ -474,8 +385,28 @@ impl Test {
     }
 }
 
-fn is_date(style: &Style) -> bool {
-    super::numfmt::NumberFormat::parse(&style.number_format).is_date()
+/// Whether each row between the header and the totals of a table passes the filters of some of its
+/// columns.
+pub fn passing(
+    book: &Workbook,
+    sheet: &Sheet,
+    table: &Table,
+    counts: impl Fn(u32) -> bool,
+) -> Vec<bool> {
+    let Some(data) = table.data_area() else {
+        return Vec::new();
+    };
+    let rows = data.top..=data.bottom;
+    let mut passing = vec![true; data.rows() as usize];
+    for (column, rule) in table.filter_rules.iter().filter(|r| counts(r.0)) {
+        let col = data.left + column;
+        let own = sheet.rows.range(rows.clone());
+        let test = rule.test(book, own.filter_map(|(_, r)| r.cell(col)));
+        for (row, passes) in rows.clone().zip(&mut passing) {
+            *passes = *passes && test.accepts(book, sheet.cell(row, col));
+        }
+    }
+    passing
 }
 
 /// The columns of an autoFilter element that have a rule, counted from its first column.
@@ -494,28 +425,6 @@ pub fn read_columns(filter: &Element, styles: &StyleSheet) -> Vec<(u32, Rule)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn day(year: i64, month: u32, day: u32) -> f64 {
-        serial_from_date(year, month, day, false)
-    }
-
-    #[test]
-    fn periods_have_their_first_and_last_days() {
-        // A Wednesday.
-        let today = day(2025, 1, 1) + 0.6;
-        for (period, first, end) in [
-            (Period::Day(-1), day(2024, 12, 31), day(2025, 1, 1)),
-            (Period::Week(0), day(2024, 12, 29), day(2025, 1, 5)),
-            (Period::Month(-1), day(2024, 12, 1), day(2025, 1, 1)),
-            (Period::Quarter(-1), day(2024, 10, 1), day(2025, 1, 1)),
-            (Period::Year(1), day(2026, 1, 1), day(2027, 1, 1)),
-            (Period::YearToDate, day(2025, 1, 1), day(2025, 1, 2)),
-        ] {
-            assert_eq!(period.days(today, false), Some((first, end)), "{period:?}");
-        }
-        assert!(Period::EveryQuarter(2).contains(day(1999, 6, 30), today, false));
-        assert!(!Period::EveryMonth(5).contains(day(1999, 6, 30), today, false));
-    }
 
     #[test]
     fn dates_of_a_filter_can_end_early() {

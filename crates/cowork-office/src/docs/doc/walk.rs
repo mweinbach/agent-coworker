@@ -5,10 +5,8 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::zip_guard::MAX_OOXML_TEXT_CHARS;
-
 use super::super::codepage;
-use super::super::convert::TOO_LONG;
+use super::super::convert::{MAX_BODY, TOO_LONG};
 use super::super::wml::{
     Anchor, Change, Comment, Drawing, Finished, List, ListUse, Look, Media, Note, Place, Position,
     Section, Stamp, Story, date, is_plain_field,
@@ -29,7 +27,7 @@ use super::text::{Changes, Said, Text};
 /// Looks that are kept to be used again.
 const MAX_LOOKS: usize = 20_000;
 /// XML of all parts together.
-const MAX_XML: usize = 8 * MAX_OOXML_TEXT_CHARS;
+const MAX_XML: usize = 2 * MAX_BODY;
 const MAX_OLD_LISTS: usize = 2000;
 const MAX_CHANGES: usize = 256 * 1024 * 1024;
 
@@ -390,7 +388,7 @@ impl<'a> Walker<'a> {
     }
 
     fn is_full(&self, story: &Story) -> bool {
-        story.size() > MAX_OOXML_TEXT_CHARS
+        story.size() > MAX_BODY
             || self.written + story.size() > MAX_XML
             || self.changes_read > MAX_CHANGES
     }

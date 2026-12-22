@@ -209,7 +209,7 @@ impl Editor<'_> {
                 Some((first, last)) => (first.saturating_sub(1)..=last + 1).collect(),
                 None => xml.row_numbers(),
             };
-            let row = |r: u32| xml.row(r).map(|data| Line::new(r, r, &data.element));
+            let row = |r: u32| xml.row_element(r).map(|row| Line::new(r, r, &row));
             return Ok(Lines(numbers.into_iter().filter_map(row).collect()));
         }
         let entries = xml

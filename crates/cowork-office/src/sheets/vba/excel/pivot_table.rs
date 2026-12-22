@@ -55,7 +55,7 @@ const SETTINGS: [(&str, Start); 34] = [
 ];
 
 /// Settings that would change what the pivot table shows, which the file keeps as it is.
-const KEPT: [(&str, Start); 12] = [
+const KEPT: [(&str, Start); 11] = [
     ("compactlayoutcolumnheader", Start::Text),
     ("compactlayoutrowheader", Start::Text),
     ("displayerrorstring", Start::No),
@@ -63,7 +63,6 @@ const KEPT: [(&str, Start); 12] = [
     ("displaynullstring", Start::Yes),
     ("errorstring", Start::Text),
     ("grandtotalname", Start::Text),
-    ("mergelabels", Start::No),
     ("nullstring", Start::Text),
     ("showtablestylecolumnheaders", Start::Yes),
     ("showtablestylerowheaders", Start::Yes),
@@ -117,6 +116,7 @@ impl Machine<'_> {
             "tablestyle2" | "tablestyle" => {
                 Ok(self.pivot(part)?.style.name.as_deref().unwrap_or("").into())
             }
+            "mergelabels" => Ok(self.pivot(part)?.merge_labels.into()),
             "showtablestylerowstripes" => Ok(self.pivot(part)?.style.row_stripes.into()),
             "showtablestylecolumnstripes" => Ok(self.pivot(part)?.style.column_stripes.into()),
             "version" | "pivottableversion" => Ok(Value::Long(6)),
@@ -199,6 +199,7 @@ impl Machine<'_> {
             // The names say which lines are added up, not where the totals stand.
             "rowgrand" => self.set_pivot_truth(part, "total_column", value),
             "columngrand" => self.set_pivot_truth(part, "total_row", value),
+            "mergelabels" => self.set_pivot_truth(part, "merge_labels", value),
             "showtablestylerowstripes" => self.set_pivot_truth(part, "row_stripes", value),
             "showtablestylecolumnstripes" => self.set_pivot_truth(part, "column_stripes", value),
             "tablestyle2" | "tablestyle" => {

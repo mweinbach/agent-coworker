@@ -915,7 +915,7 @@ impl BuiltinTool for SlidesCreateTool {
                 "size": { "type": "string", "enum": ["16:9", "16:10", "4:3"], "description": "Default: 16:9." },
                 "footer": { "type": "string", "description": "Small text at the bottom of each slide." },
                 "slide_numbers": { "type": "boolean", "description": "Default: true for more than one slide." },
-                "slides": { "type": "array", "minItems": 1, "maxItems": 300, "items": slide_schema() }
+                "slides": { "type": "array", "minItems": 1, "maxItems": 1000, "items": slide_schema() }
             },
             "required": ["output", "slides"],
             "additionalProperties": false

@@ -73,7 +73,7 @@ fn no_field(pivot: &Pivot, name: &str) -> Box<Fault> {
     ))
 }
 
-fn field_of(pivot: &Pivot, name: &str) -> Res<usize> {
+pub(super) fn field_of(pivot: &Pivot, name: &str) -> Res<usize> {
     pivot.field(name).ok_or_else(|| no_field(pivot, name))
 }
 
@@ -140,10 +140,19 @@ fn keep(values: &[crate::sheets::pivot::DataField]) -> Vec<ValueWish> {
 impl OpenPivot {
     /// Takes the filters of a field away.
     pub(super) fn show_all(&mut self, field: usize) {
+        let filters = &mut self.pivot.filters;
+        let count = filters.len();
+        filters.retain(|f| f.field != field);
+        if filters.len() != count {
+            self.field(field).filter = true;
+        }
+        self.show_items(field);
+    }
+
+    /// Shows every item that was hidden by hand.
+    pub(super) fn show_items(&mut self, field: usize) {
         let pivot = &mut self.pivot;
-        let count = pivot.filters.len();
-        pivot.filters.retain(|f| f.field != field);
-        let mut is_new = pivot.filters.len() != count;
+        let mut is_new = false;
         for page in pivot.pages.iter_mut().filter(|p| p.field == field) {
             is_new |= page.item.take().is_some();
         }
@@ -404,9 +413,8 @@ impl Machine<'_> {
             "delete" => Err(Fault::excel(
                 "Fields cannot be deleted here. Set Orientation to xlHidden to take one out.",
             )),
-            "autoshow" | "pivotfilters" => Err(Fault::excel(
-                "Filters by name, date, value, or rank cannot be made by a macro here. Set Visible of the items instead.",
-            )),
+            "autoshow" => self.auto_show(part, own, args),
+            "pivotfilters" => object(Thing::Pivot(PivotThing::Filters(part.clone(), own.clone()))),
             _ => no_member(),
         }
     }

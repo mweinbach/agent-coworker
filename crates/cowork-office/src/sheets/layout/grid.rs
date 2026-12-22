@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::{chart, path_of, shapes};
+use super::{chart, path_of, shapes, slicer};
 use crate::render::fonts::FontBook;
 use crate::render::image::ImageData;
 use crate::render::text::{
@@ -919,6 +919,9 @@ impl<'a> Painter<'a, '_> {
             DrawingKind::Shape(shape) => {
                 let font = &self.looks.book.theme.minor_font;
                 ops = shapes::draw(shape, &drawing.setup, rect, font);
+            }
+            DrawingKind::Slicer(own) => {
+                slicer::draw(own, &self.looks.book.theme, rect, &mut ops);
             }
             DrawingKind::Other(what) => {
                 self.notes

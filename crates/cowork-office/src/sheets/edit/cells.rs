@@ -19,7 +19,7 @@ use crate::sheets::model::{
 };
 use crate::sheets::numfmt::{NumberFormat, format_value};
 use crate::sheets::read_cells::{SharedText, unescape_text};
-use crate::sheets::sheet_xml::text_element;
+use crate::sheets::sheet_xml::{Order, text_element};
 use crate::sheets::styles::{Change, PATTERNS, StylePatch, hex};
 use crate::sheets::xml::Element;
 
@@ -613,10 +613,10 @@ impl Editor<'_> {
             }
             if area.is_all_cols() {
                 let xml = self.xml_mut(sheet)?;
-                for (_, row) in xml.rows_mut(area.top..=area.bottom) {
+                xml.change_rows(area.top..=area.bottom, |_, row| {
                     row.element.remove_attr("s");
                     row.element.remove_attr("customFormat");
-                }
+                });
             }
         }
         let label = match what {
@@ -665,10 +665,10 @@ impl Editor<'_> {
         if let Some(cell) = xml.cell(row, col) {
             return Ok(cell.index("s").unwrap_or(0) as u32);
         }
-        if let Some(data) = xml.row(row)
-            && data.element.flag("customFormat", false)
+        if let Some(element) = xml.row_element(row)
+            && element.flag("customFormat", false)
         {
-            return Ok(data.element.index("s").unwrap_or(0) as u32);
+            return Ok(element.index("s").unwrap_or(0) as u32);
         }
         let number = col as usize + 1;
         let span = xml.doc.root.child("cols").and_then(|cols| {
@@ -1057,22 +1057,24 @@ impl Editor<'_> {
             Some(book) => book,
             None => self.file.read()?,
         };
-        let mut rows = Vec::new();
-        for row in area.top..=area.bottom {
-            let mut values = Vec::new();
-            for key in by {
-                let cell = current.sheets[sheet].cell(row, key.line);
-                values.push(key.value(&current, cell));
-            }
-            rows.push((row, values));
+        let mut values = Vec::with_capacity(by.len());
+        for key in by {
+            let cell = |row| current.sheets[sheet].cell(row, key.line);
+            let rows = area.top..=area.bottom;
+            let column: Vec<Value> = rows.map(|row| key.value(&current, cell(row))).collect();
+            values.push(column);
         }
-        rows.sort_by(|a, b| order(by, &a.1, &b.1));
-        let places = (area.top..).zip(rows).map(|(to, (from, _))| (from, to));
-        self.reorder_rows(
-            sheet,
-            area,
-            &places.filter(|(from, to)| from != to).collect(),
-        )?;
+        drop(current);
+        let mut rows: Vec<u32> = (area.top..=area.bottom).collect();
+        rows.sort_by(|a, b| {
+            let value = |row: &u32| {
+                let at = (row - area.top) as usize;
+                values.iter().map(move |column| &column[at])
+            };
+            order(by, value(a), value(b))
+        });
+        drop(values);
+        self.reorder_rows(sheet, area, &Order::new(area.top, &rows))?;
         Ok(format!("Sorted {}.", self.name_of(sheet, area)))
     }
 

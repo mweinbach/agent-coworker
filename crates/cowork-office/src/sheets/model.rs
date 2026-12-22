@@ -9,6 +9,7 @@ use super::numfmt::{self, Formatted, NumberFormat};
 use super::properties::Properties;
 use super::protection::{EditRange, Protection, WorkbookLock};
 use super::rows::Rows;
+use super::slicers::Slicer;
 use crate::xlsx::{MAX_SPREADSHEET_COLS, MAX_SPREADSHEET_ROWS, encode_col_name};
 
 pub const MAX_ROWS: u32 = MAX_SPREADSHEET_ROWS as u32;
@@ -648,6 +649,9 @@ pub struct Table {
     pub totals: Vec<String>,
     /// What columns of its filter show, counted from its first one.
     pub filter_rules: Vec<(u32, Rule)>,
+    /// The numbers that slicers know the table and its columns by.
+    pub id: usize,
+    pub column_ids: Vec<usize>,
 }
 
 impl Default for Area {
@@ -771,6 +775,8 @@ pub enum DrawingKind {
     },
     Chart(Box<Chart>),
     Shape(Box<Shape>),
+    /// Buttons or a timeline that filter pivot tables or a table.
+    Slicer(Box<Slicer>),
     /// Something the drawing leaves out, in plain words.
     Other(String),
 }

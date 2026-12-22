@@ -17,8 +17,10 @@ mod package;
 mod plain;
 mod props;
 pub mod read;
+mod reading;
 mod rtf;
 pub mod session;
+mod shared;
 mod styles;
 #[cfg(test)]
 mod tests;
@@ -30,7 +32,7 @@ pub use self::convert::{Converted, is_convertible, to_docx};
 pub use self::document::Docx;
 pub use self::macros::fit_file_kind;
 
-use self::layout::{Cache, Options};
+use self::layout::Options;
 use crate::render::{LaidOut, PageSelection};
 
 /// The file's contents as text a model can read, without layout. Also reads .doc, .rtf, and .odt,
@@ -50,7 +52,7 @@ pub fn layout(bytes: &[u8], _file_name: &str, pages: PageSelection) -> Result<La
         pages,
         ..Options::default()
     };
-    let mut laid_out = layout::lay_out(&docx, options, &mut Cache::default())?.into_laid_out();
+    let mut laid_out = layout::lay_out(&docx, options).into_laid_out();
     laid_out.notes.extend(notes);
     Ok(laid_out)
 }

@@ -56,7 +56,6 @@ impl Editor<'_> {
             None => self.copy_name(&old_name),
         };
         self.check_new_name(&name, None)?;
-        self.check_no_slicers(source)?;
         let old_part = self.file.sheets[source].part.clone();
         let links = self.file.package.relationships(&old_part)?;
         if links

@@ -56,7 +56,7 @@ sheet_edit {"file": "contacts.csv", "in_place": true, "operations": [{"op": "set
 | Protection | `protect_sheet`, `unprotect_sheet`, `allow_edits`, `protect_workbook`, `unprotect_workbook` |
 | Looks | `format`, `format_text` (some letters of a cell), `merge`, `unmerge`, `conditional_format`, `clear_conditional_formats` |
 | Data | `add_table`, `resize_table`, `change_table` (name, style, totals), `add_table_column`, `delete_table_column`, `delete_table`, `auto_filter`, `validation`, `clear_validation`, `define_name`, `delete_name` |
-| Pivot tables | `create_pivot`, `change_pivot`, `refresh_pivot`, `delete_pivot` |
+| Pivot tables | `create_pivot`, `change_pivot`, `refresh_pivot`, `delete_pivot`, `add_slicer`, `slice`, `change_slicer` |
 | Charts, shapes, and printing | `add_chart`, `change_chart`, `format_chart` (axes, series, labels, trendlines), `add_picture`, `add_shape`, `change_shape`, `copy_drawing` (also from another workbook), `place_drawing`, `delete_drawing`, `page_setup` |
 
 [references/operations.md](references/operations.md) has an example of each.
@@ -65,6 +65,7 @@ sheet_edit {"file": "contacts.csv", "in_place": true, "operations": [{"op": "set
 - Inserting and deleting moves formulas, charts, names, and formats along. So does `move`. Never move cells by writing them again.
 - Charts and tables do not grow on their own when you add rows below them. Insert rows inside their range, or use `resize_table`.
 - A pivot table shows its data as it was at the last refresh. Call `refresh_pivot` after you change that data. Never write into its cells: change its fields instead. `sheet_read` names its fields, and the formula `GETPIVOTDATA` reads one of its values.
+- `fields` in `change_pivot` also filters: by date (`{"by": "date", "is": "this_month"}`), label, value, or top 10. Dates such as "this month" follow today's date, and are worked out again at each refresh.
 - A pivot table that would cover other cells is refused. Give it another place, and use `"overwrite": true` only when those cells are not needed.
 - Protection keeps people in Excel from changing cells. Your operations still work on a protected sheet, so ask the user before you change one. Never take protection away unless the user asked for it.
 - Formulas that this app cannot calculate, or that take too much work, keep their last value until Excel opens the file. The answer names them. Tell the user.
@@ -79,7 +80,9 @@ sheet_edit {"file": "sales-summary.xlsx", "in_place": true, "operations": [{"op"
 
 - Use one when somebody wants totals by category, by month, or both, and may want to change the view later. For a few fixed numbers, `SUMIFS` is simpler and always up to date.
 - Turn the data into a table with `add_table` first when rows will be added. The pivot table then finds them on the next refresh.
-- Pivot tables from a data model, an OLAP cube, or another workbook keep their last values. The answer says why. Tell the user.
+- People who will explore the numbers get buttons with `add_slicer`, or a `"timeline": true` for dates. One slicer can filter several pivot tables on the same data, and it also works on a table. `slice` chooses in it.
+- Pivot tables on another workbook or a database use the copy of the data in the file. For new data, ask the user for a workbook or CSV file and use `refresh_pivot` with `from_file`. Do not look for the linked file yourself.
+- Pivot tables on a data model or an OLAP cube keep their last values, and only Excel can change them. Tell the user.
 
 ## Look
 

@@ -50,6 +50,10 @@ pub enum PivotThing {
     Items(Rc<str>, Rc<str>),
     /// An item by its field, its number in the data, and its name there.
     Item(Rc<str>, Rc<str>, u32, Rc<str>),
+    /// The filters of a field by name, date, value, and rank.
+    Filters(Rc<str>, Rc<str>),
+    /// One of them, by its place.
+    Filter(Rc<str>, Rc<str>, usize),
 }
 
 pub(super) fn type_name(thing: &PivotThing) -> &'static str {
@@ -62,6 +66,8 @@ pub(super) fn type_name(thing: &PivotThing) -> &'static str {
         PivotThing::Field(..) | PivotThing::ValueNames(_) | PivotThing::Value(..) => "PivotField",
         PivotThing::Items(..) => "PivotItems",
         PivotThing::Item(..) => "PivotItem",
+        PivotThing::Filters(..) => "PivotFilters",
+        PivotThing::Filter(..) => "PivotFilter",
     }
 }
 
@@ -99,6 +105,8 @@ impl Machine<'_> {
             PivotThing::Item(part, field, number, own) => {
                 self.pivot_item_get(part, field, (*number, own), name)
             }
+            PivotThing::Filters(part, field) => self.pivot_filters_get(part, field, name, args),
+            PivotThing::Filter(part, field, at) => self.pivot_filter_get(part, field, *at, name),
         }
     }
 
@@ -329,7 +337,7 @@ impl Machine<'_> {
         match &self.pivot(part)?.cache.source {
             Source::Range { sheet, area } => Ok(format!("{}!{area}", quote_sheet(sheet))),
             Source::Name(name) => Ok(name.clone()),
-            Source::Other(reason) => Err(Fault::excel(reason.clone())),
+            other => Err(no_place(other)),
         }
     }
 
@@ -345,7 +353,7 @@ impl Machine<'_> {
                 area.right + 1
             ),
             Source::Name(name) => name.clone(),
-            Source::Other(reason) => return Err(Fault::excel(reason.clone())),
+            other => return Err(no_place(other)),
         }
         .into())
     }
@@ -496,6 +504,12 @@ pub(super) fn range_in(value: &Value) -> Option<Range> {
         },
         _ => None,
     }
+}
+
+/// Why a pivot table has no single place in this workbook with its data.
+fn no_place(source: &Source) -> Box<Fault> {
+    let reason = source.why_unread();
+    Fault::excel(reason.unwrap_or_else(|| "The data comes from several places.".into()))
 }
 
 /// Settings of the data that recorded macros write and that change nothing here.

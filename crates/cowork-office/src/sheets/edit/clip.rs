@@ -868,7 +868,7 @@ pub fn link_address(source: &Path, target: &Path) -> String {
 }
 
 /// The name of the file that an address leads to.
-fn file_name(address: &str) -> String {
+pub fn file_name(address: &str) -> String {
     let name = address.rsplit(['/', '\\']).next().unwrap_or(address);
     let mut bytes = Vec::new();
     let mut rest = name.as_bytes();

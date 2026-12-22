@@ -42,6 +42,7 @@ fn drawing(d: &super::model::Drawing) -> String {
         }
         DrawingKind::Shape(shape) if shape.is_line => "line".into(),
         DrawingKind::Shape(_) => "shape".into(),
+        DrawingKind::Slicer(slicer) => one_line(&slicer.describe()),
         DrawingKind::Other(what) => what.clone(),
     };
     format!("\"{}\" at {place}, {what}", d.name)

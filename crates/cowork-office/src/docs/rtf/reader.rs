@@ -5,10 +5,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::zip_guard::MAX_OOXML_TEXT_CHARS;
-
 use super::super::codepage;
-use super::super::convert::{TOO_LONG, left_out};
+use super::super::convert::{MAX_BODY, TOO_LONG, left_out};
 use super::super::wml::{
     Change, Comment, Finished, Look, Media, Note, Paint, Para, Parts, Stamp, Story, date,
     is_plain_field, para_beyond, text_beyond, usual,
@@ -29,7 +27,7 @@ const MAX_FIELDS: usize = 30;
 const MAX_TABLES: usize = 10;
 const MAX_BANDS: usize = 2000;
 /// XML of all parts together.
-const MAX_XML: usize = 8 * MAX_OOXML_TEXT_CHARS;
+const MAX_XML: usize = 2 * MAX_BODY;
 /// Names, addresses, and other words that aren't text of the document.
 const MAX_WORDS: usize = 20_000;
 /// Text of a list mark that a paragraph brings along.
@@ -388,7 +386,7 @@ impl Reader {
     fn check_size(&mut self) {
         let open: usize = self.stories.iter().map(|s| s.story.size()).sum();
         let body = self.stories[0].story.size();
-        self.is_full |= body > MAX_OOXML_TEXT_CHARS || self.written + open > MAX_XML;
+        self.is_full |= body > MAX_BODY || self.written + open > MAX_XML;
     }
 
     fn take(&mut self, token: Token<'_>) {

@@ -505,12 +505,6 @@ impl Editor<'_> {
                     pivot.name
                 ));
             }
-            if !cut.is_same_sheet() && self.has_slicer(&pivot.name)? {
-                return Err(format!(
-                    "The pivot table \"{}\" has a slicer or timeline, so it can only go to another sheet in Excel.",
-                    pivot.name
-                ));
-            }
             has_pivot = true;
         }
         for pivot in self.pivot_places(target)?.iter() {
@@ -980,12 +974,12 @@ impl Editor<'_> {
         for (sheet, area) in [(cut.source, cut.from), (cut.target, cut.to)] {
             let xml = self.xml_mut(sheet)?;
             let plain = element(xml.prefix(), "row");
-            for (row, data) in xml.rows_mut(area.top..=area.bottom) {
+            xml.change_rows(area.top..=area.bottom, |row, data| {
                 let old = std::mem::replace(&mut data.element, plain.clone());
                 if sheet == cut.source && area == cut.from {
                     rows.push((row - cut.from.top + cut.to.top, old));
                 }
-            }
+            });
         }
         let xml = self.xml_mut(cut.target)?;
         let name = format!("{}row", xml.prefix());
@@ -1102,6 +1096,7 @@ impl Editor<'_> {
             if cut.is_same_sheet() {
                 continue;
             }
+            self.repoint_slicers(cut.source, &pivot.name, cut.target, &pivot.name)?;
             let package = &mut self.file.package;
             for link in package.relationships(&owners[0])? {
                 if link.target == pivot.part {

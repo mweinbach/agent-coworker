@@ -8,7 +8,7 @@ use serde_json::{Value as Json, json};
 
 use super::{
     Change, INPUT, Menu, SheetView, ask, bars, change, chart_card, clear_contents, clips, copy,
-    drawings, format, icons, links, macros, pivots, rgb, view, view_mut,
+    drawings, format, icons, links, macros, pivots, rgb, slicers, view, view_mut,
 };
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
@@ -355,6 +355,7 @@ fn cell_rows(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
     }
     rows.push(item("Sort A to Z", |s, _| sort(s, false)).build(k, t));
     rows.push(item("Sort Z to A", |s, _| sort(s, true)).build(k, t));
+    rows.extend(slicers::table_row(v, k, t));
     if !v.is_text_file() {
         let (row, col) = v.cursor;
         let freeze = |rows: u32, columns: u32| json!({"op": "freeze", "sheet": sheet, "rows": rows, "columns": columns});
@@ -464,9 +465,17 @@ pub(crate) fn push_menus(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec
                 rows = kind_rows(v, k, t);
                 rows.push(base::menu_separator(t));
             }
+            let is_slicer = v.picked_slicer().is_some();
+            if is_slicer && v.can_edit {
+                rows = slicers::drawing_rows(v, k, t);
+                rows.push(base::menu_separator(t));
+            }
             let copy = item("Copy", |s, tx| clips::copy(s, false, tx));
             let copy = shortcut(copy, "cmd+c").build(k, t);
-            if v.can_edit {
+            if is_slicer && v.can_edit {
+                let delete = item("Delete", |s, _| drawings::delete(s)).danger(true);
+                rows.push(delete.build(k, t));
+            } else if v.can_edit {
                 let cut = item("Cut", |s, tx| clips::copy(s, true, tx));
                 let paste = item("Paste", |_, tx| clips::paste(tx));
                 let duplicate = item("Duplicate", |s, _| clips::duplicate(s));
@@ -565,6 +574,7 @@ pub(crate) fn push_menus(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec
             (bars::ALIGN.to_owned(), rows)
         }
         Menu::Pivot(choice) => pivots::menu_rows(v, *choice, k, t),
+        Menu::Slicer(index, choice) => slicers::menu_rows(v, *index, *choice, k, t),
     };
     let menu = base::anchored_menu(
         "sheet-menu",

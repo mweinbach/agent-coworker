@@ -23,6 +23,7 @@ mod outline;
 mod page;
 mod paste;
 mod pivot_fields;
+mod pivot_filters;
 mod pivot_state;
 mod pivot_table;
 mod pivots;

@@ -13,6 +13,7 @@ use super::super::fault::{Fault, Res};
 use super::super::machine::Machine;
 use super::Thing;
 use crate::sheets::pivot::change::{self, FieldWish, VALUES_NAME, Wish};
+use crate::sheets::pivot::filter::FilterWish;
 use crate::sheets::pivot::{Axis, BaseItem, Order, Pivot};
 
 /// What is different about one field.
@@ -22,6 +23,8 @@ pub(super) struct FieldChange {
     /// How many of the first items have a new place.
     pub placed: usize,
     pub items: bool,
+    /// The filters by name, date, value, or rank.
+    pub filter: bool,
     pub collapsed: bool,
     pub subtotals: bool,
     pub caption: bool,
@@ -114,6 +117,7 @@ impl OpenPivot {
                         change.sort = false;
                         change.placed = 0;
                         change.items = false;
+                        change.filter = false;
                         change.collapsed = false;
                     }
                 }
@@ -242,6 +246,11 @@ impl OpenPivot {
                     own.items.iter().filter(is_hidden).map(name).collect(),
                 );
             }
+        }
+        if change.filter {
+            let filters = pivot.filters.iter().filter(|f| f.field == field);
+            let wishes: Vec<FilterWish> = filters.map(|f| FilterWish::of(pivot, f)).collect();
+            put("filter", json!(wishes));
         }
         if change.collapsed {
             let closed = own.items.iter().filter(|i| i.collapsed);

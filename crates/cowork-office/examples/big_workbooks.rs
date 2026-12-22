@@ -2,8 +2,10 @@
 //!
 //!     cargo run --release -p cowork-office --example big_workbooks -- make <folder>
 //!     cargo run --release -p cowork-office --example big_workbooks -- time <file>...
+//!     cargo run --release -p cowork-office --example big_workbooks -- change <name> <file>
 //!
-//! Run `time` with one file at a time to compare memory, because the peak is that of the whole process.
+//! `change` makes one change the way the app does, with the file on show and its state before the
+//! change kept for undo. Run it under `/usr/bin/time -l` to see the memory of the whole process.
 
 use std::error::Error;
 use std::fs::{self, File};
@@ -14,9 +16,10 @@ use std::time::Instant;
 
 use cowork_office::sheets::layout::SheetCanvas;
 use cowork_office::sheets::{
-    convert::edit_file, edit::Known, edit::parse_ops, model::col_name, text_file::TextFile,
+    convert::edit_file, edit::Known, edit::parse_ops, model::col_name, session::OpenFile,
+    text_file::TextFile,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
@@ -203,6 +206,62 @@ fn peak() -> u64 {
     0
 }
 
+/// The operations of a change that touches every row of a list made by [`workbook`].
+fn change_of_all(name: &str, sheet: &str, last: usize) -> Option<Value> {
+    let source = format!("{sheet}!A1:F{last}");
+    Some(match name {
+        "cell" => json!([{"op": "set", "range": format!("{sheet}!D3"), "value": 5}]),
+        "sort" => {
+            json!([{"op": "sort", "range": source, "by": [{"column": "D"}], "header": true}])
+        }
+        "insert-row" => json!([{"op": "insert_rows", "sheet": sheet, "at": 5}]),
+        "delete-rows" => json!([{"op": "delete_rows", "sheet": sheet, "at": 5, "count": last / 2}]),
+        "insert-column" => json!([{"op": "insert_columns", "sheet": sheet, "at": "B"}]),
+        "fill" => {
+            json!([{"op": "copy", "from": format!("{sheet}!F2"), "to": format!("{sheet}!H2:H{last}")}])
+        }
+        "format" => {
+            json!([{"op": "format", "range": format!("{sheet}!D2:D{last}"), "bold": true}])
+        }
+        "clear" => json!([{"op": "clear", "range": format!("{sheet}!B2:B{last}")}]),
+        "replace" => json!([{"op": "replace", "find": "1", "replace": "2", "sheet": sheet}]),
+        "paste" => {
+            let row = |r: usize| json!([r, format!("Item {}", r % 5000), 0.25 * r as f64]);
+            let values: Vec<Value> = (0..last).map(row).collect();
+            json!([{"op": "set", "range": format!("{sheet}!H1"), "values": values}])
+        }
+        "pivot" => json!([{"op": "create_pivot", "source": source, "rows": ["Date"],
+            "sheet": "Pivot", "values": [{"field": "Total", "function": "sum"}]}]),
+        _ => return None,
+    })
+}
+
+/// Makes one change while the state before it stays in use, as in the app.
+fn change(name: &str, path: &Path) -> Outcome {
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let file = {
+        let bytes: Arc<[u8]> = fs::read(path)?.into();
+        step("open", || OpenFile::read(bytes, &file_name))?
+    };
+    let shown = SheetCanvas::new(file.book().clone(), file.bytes().clone(), 0);
+    let sheet = &file.book().sheets[0];
+    let ops = change_of_all(name, &sheet.name, sheet.rows.len()).ok_or("No such change.")?;
+    let changed = step(name, || file.edit(&parse_ops(&ops)?))?;
+    drop(ops);
+    let new = changed.file;
+    let after = SheetCanvas::new(new.book().clone(), new.bytes().clone(), 0);
+    println!("  {}", changed.report.steps.join(" "));
+    println!("  {} MB, {:08x}", new.bytes().len() >> 20, crc(new.bytes()));
+    drop((shown, file));
+    drop(after);
+    Ok(())
+}
+
+/// Tells whether two versions of the engine write the same file.
+fn crc(bytes: &[u8]) -> u32 {
+    crc32fast::hash(bytes)
+}
+
 fn step<T>(name: &str, run: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let result = run();
@@ -299,6 +358,7 @@ fn main() -> Outcome {
         ["time", files @ ..] if !files.is_empty() => {
             files.iter().try_for_each(|file| time(Path::new(file)))
         }
-        _ => Err("Use: make <folder>, or time <file>...".into()),
+        ["change", name, file] => change(name, Path::new(file)),
+        _ => Err("Use: make <folder>, time <file>..., or change <name> <file>".into()),
     }
 }

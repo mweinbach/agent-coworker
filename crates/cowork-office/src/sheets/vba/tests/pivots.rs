@@ -400,3 +400,67 @@ fn mistakes_have_plain_errors() {
         "At least one item of \"City\" has to be shown."
     );
 }
+
+#[test]
+fn filters_by_name_value_and_rank_choose_the_rows() {
+    let ran = recorded(
+        r##"
+        Dim city As PivotField
+        Set city = ActiveSheet.PivotTables("PivotTable1").PivotFields("City")
+        city.PivotFilters.Add2 Type:=xlCaptionBeginsWith, Value1:="R"
+        Debug.Print city.PivotFilters.Count, city.PivotFilters(1).FilterType = xlCaptionBeginsWith, _
+            city.PivotFilters(1).Value1, Range("A4").Value, Range("A5").Value
+        city.PivotFilters.Add Type:=xlValueIsGreaterThan, _
+            DataField:=ActiveSheet.PivotTables("PivotTable1").PivotFields("Sum of Units"), Value1:=1000
+        Debug.Print city.PivotFilters.Count, Range("A4").Value
+        city.PivotFilters(1).Delete
+        Debug.Print city.PivotFilters.Count
+        city.AutoShow xlAutomatic, xlTop, 1, "Sum of Units"
+        Debug.Print city.PivotFilters(1).FilterType = xlTopCount, city.PivotFilters(1).Value1, _
+            city.PivotFilters(1).DataField.Name, Range("A5").Value
+        city.ClearAllFilters
+        Debug.Print city.PivotFilters.Count
+        ActiveSheet.PivotTables(1).AllowMultipleFilters = True
+        city.PivotFilters.Add2 xlCaptionContains, , "o"
+        city.PivotFilters.Add2 xlBottomCount, ActiveSheet.PivotTables(1).DataFields(1), 1
+        Debug.Print city.PivotFilters.Count
+    "##,
+    );
+    assert_eq!(
+        ran.lines,
+        [
+            " 1            True          R             Rome          Grand Total",
+            " 1            Grand Total",
+            " 0 ",
+            "True           1            Sum of Units  Grand Total",
+            " 0 ",
+            " 2 ",
+        ]
+    );
+    assert_eq!(pivot(&ran).filters.len(), 2);
+}
+
+#[test]
+fn a_filter_that_does_not_fit_says_why_and_changes_nothing() {
+    for (code, words) in [
+        (
+            "PivotFields(\"Name\").PivotFilters.Add2 xlCaptionEquals, , \"a\"",
+            "in the rows or columns",
+        ),
+        (
+            "PivotFields(\"City\").PivotFilters.Add2 xlDateToday",
+            "no dates",
+        ),
+        (
+            "PivotFields(\"City\").PivotFilters.Add2 99, , 1",
+            "no such filter",
+        ),
+        (
+            "PivotFields(\"City\").PivotFilters.Add2 xlTopCount, \"Nothing\", 1",
+            "Nothing",
+        ),
+    ] {
+        let fault = fault(&format!("ActiveSheet.PivotTables(1).{code}"));
+        assert!(fault.text.contains(words), "{code}: {}", fault.text);
+    }
+}

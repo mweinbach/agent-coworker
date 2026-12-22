@@ -6,7 +6,7 @@ use super::styles::Attributes;
 use super::values::{Node, attr, border, count, elements, paint, twips};
 
 const MAX_COLUMNS: usize = 200;
-const MAX_ROWS: usize = 20_000;
+const MAX_ROWS: usize = 100_000;
 /// The width of a table that says none.
 const USUAL_WIDTH: i32 = 9000;
 /// Word leaves more room than this between text and border.

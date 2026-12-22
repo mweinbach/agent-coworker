@@ -9,15 +9,48 @@ use super::super::machine::Machine;
 use super::super::value::{Array, Value};
 use super::range::region;
 use super::{By, Range, Thing, color_text, no_member, object};
-use crate::sheets::filter::{PERIODS, Rule};
+use crate::sheets::filter::Rule;
 use crate::sheets::model::{Area, Rgb, Sheet, col_name};
 use crate::sheets::numfmt::date_parts;
+use crate::sheets::pivot::filter::Period;
 
 const OR: i32 = 2;
 const VALUES: i32 = 7;
 const DYNAMIC: i32 = 11;
 const ABOVE_AVERAGE: i32 = 33;
 const BELOW_AVERAGE: i32 = 34;
+
+/// Spans of time in the order of their numbers, which start with 1.
+const PERIODS: [Period; 16] = [
+    Period::Today,
+    Period::Yesterday,
+    Period::Tomorrow,
+    Period::ThisWeek,
+    Period::LastWeek,
+    Period::NextWeek,
+    Period::ThisMonth,
+    Period::LastMonth,
+    Period::NextMonth,
+    Period::ThisQuarter,
+    Period::LastQuarter,
+    Period::NextQuarter,
+    Period::ThisYear,
+    Period::LastYear,
+    Period::NextYear,
+    Period::YearToDate,
+];
+
+/// The number of a span of time in Excel. The parts of a year come after the others.
+fn period_number(period: Period) -> i32 {
+    match period {
+        Period::Quarter(n) => 16 + i32::from(n),
+        Period::Month(n) => 20 + i32::from(n),
+        _ => (1..)
+            .zip(PERIODS)
+            .find(|p| p.1 == period)
+            .map_or(0, |p| p.0),
+    }
+}
 
 /// The filter of a sheet, or of one of its tables.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,10 +356,10 @@ fn rule(first: &Value, operator: i32, second: &Value) -> Res<Map<String, Json>> 
             ABOVE_AVERAGE => set("average", "above".into()),
             BELOW_AVERAGE => set("average", "below".into()),
             number => {
-                let period = PERIODS.iter().find(|p| p.1 == number);
+                let period = Period::all().find(|p| period_number(*p) == number);
                 let period =
                     period.ok_or_else(|| Fault::excel("There is no such filter by date."))?;
-                set("period", period.3.into());
+                set("period", period.op_name().into());
             }
         },
         _ => return Err(Fault::excel("Cells cannot be filtered by icons here.")),
@@ -400,13 +433,7 @@ fn rule_get(rule: Option<&Rule>, name: &str) -> Res {
             };
             (Some(Value::Long(kind)), DYNAMIC, None)
         }
-        Rule::Period(period) => {
-            let number = PERIODS
-                .iter()
-                .find(|p| p.0 == *period)
-                .map(|p| Value::Long(p.1));
-            (number, DYNAMIC, None)
-        }
+        Rule::Period(period) => (Some(Value::Long(period_number(*period))), DYNAMIC, None),
         Rule::Other => (None, 10, None),
     };
     match name {

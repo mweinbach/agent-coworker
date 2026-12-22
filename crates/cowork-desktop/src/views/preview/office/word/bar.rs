@@ -406,23 +406,25 @@ fn find_button(word: &Word, slot: Slot, k: &Kit, t: &ThemeTokens) -> El {
 
 /// What the bottom of the editor and the top of a preview say about the place in the document.
 pub(super) fn place(word: &Word) -> String {
-    let placed = word.session.placed();
+    let pages = word.session.pages();
     let page = if word.editable {
         word.session.caret().map_or(0, |c| c.page)
     } else {
         word.view.page_in_view()
     };
-    let (page, count) = (page + 1, placed.pages.len().max(1));
+    let (page, count) = (page + 1, pages.len().max(1));
+    // The rest of a long document is still being laid out.
+    let more = if pages.is_complete() { "" } else { "+" };
     // Beside a chat there is little room next to the buttons.
     if word.editable && word.wide.is_some_and(|w| w < NARROW) {
-        format!("{page} / {count}")
+        format!("{page} / {count}{more}")
     } else {
-        format!("Page {page} of {count}")
+        format!("Page {page} of {count}{more}")
     }
 }
 
 pub(super) fn preview_bar(word: &Word, slot: Slot, k: &Kit, t: &ThemeTokens) -> El {
-    let notes = &word.session.placed().notes;
+    let notes = &word.session.pages().notes();
     let mut bar = row()
         .w_full()
         .items_center()

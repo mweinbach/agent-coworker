@@ -8,8 +8,9 @@ use super::cells::column_index;
 use super::objects::absolute;
 use super::ops::Column;
 use super::{Editor, element};
-use crate::sheets::filter::{MAX_VALUES, PERIODS, Rule, read_columns, read_date};
-use crate::sheets::model::{Area, Rgb, col_name};
+use crate::sheets::filter::{MAX_VALUES, Rule, read_columns, read_date};
+use crate::sheets::model::{Area, Rgb, Table, Workbook, col_name};
+use crate::sheets::pivot::filter::Period;
 use crate::sheets::sheet_xml::ORDER;
 use crate::sheets::styles::hex;
 use crate::sheets::xml::{Element, Node};
@@ -104,14 +105,14 @@ impl ColumnFilter {
             rules.push(Rule::Average { is_above });
         }
         if let Some(name) = &self.period {
-            let period = PERIODS.iter().find(|p| p.3 == name).ok_or_else(|| {
-                let names: Vec<&str> = PERIODS.iter().map(|p| p.3).collect();
+            let period = Period::all().find(|p| p.op_name() == name).ok_or_else(|| {
+                let names: Vec<&str> = Period::all().map(Period::op_name).collect();
                 format!(
                     "There is no period \"{name}\". Use one of: {}.",
                     names.join(", ")
                 )
             })?;
-            rules.push(Rule::Period(period.0));
+            rules.push(Rule::Period(period));
         }
         if rules.len() > 1 {
             return Err("A column of a filter has one kind of rule. Give only one.".into());
@@ -191,7 +192,7 @@ impl Editor<'_> {
             }
         };
         let filter = self.with_rules(filter.with("ref", area), area, columns)?;
-        self.hide_filtered(sheet, data, &filter)?;
+        self.hide_filtered(sheet, data, &filter, None)?;
         match place {
             Place::Sheet => {
                 let root = &mut self.xml_mut(sheet)?.doc.root;
@@ -200,12 +201,43 @@ impl Editor<'_> {
                 let target = format!("{}!{}", self.quoted_name(sheet), absolute(area));
                 self.set_name("_xlnm._FilterDatabase", Some(sheet), Some(&target))?;
             }
-            Place::Table(part) => self.shift_document(&part, |root| {
-                root.remove_all("autoFilter");
-                root.insert_ordered(filter.clone(), super::tables::TABLE_ORDER);
-            })?,
+            Place::Table(part) => self.set_table_filter(sheet, &part, filter)?,
         }
         Ok(format!("Filtered {}.", self.name_of(sheet, area)))
+    }
+
+    fn set_table_filter(
+        &mut self,
+        sheet: usize,
+        part: &str,
+        filter: Element,
+    ) -> Result<(), String> {
+        self.tables.remove(&sheet);
+        self.shift_document(part, |root| {
+            root.remove_all("autoFilter");
+            root.insert_ordered(filter, super::tables::TABLE_ORDER);
+        })
+    }
+
+    /// Gives a column of a table another rule, or none. The book has the values of the cells.
+    pub fn filter_table_column(
+        &mut self,
+        book: &Workbook,
+        sheet: usize,
+        table: &Table,
+        column: usize,
+        rule: Option<Rule>,
+    ) -> Result<(), String> {
+        let area = Area {
+            bottom: table.area.bottom - table.totals_rows,
+            ..table.area
+        };
+        let root = &self.document(&table.part)?.root;
+        let filter = root.child("autoFilter").cloned();
+        let filter = filter.unwrap_or_else(|| element(root.prefix(), "autoFilter"));
+        let filter = self.with_rule(filter.with("ref", area), column, rule, None);
+        self.hide_filtered(sheet, area, &filter, Some(book))?;
+        self.set_table_filter(sheet, &table.part, filter)
     }
 
     /// Puts rules into the filter element.
@@ -215,8 +247,6 @@ impl Editor<'_> {
         area: Area,
         columns: &[ColumnFilter],
     ) -> Result<Element, String> {
-        let date1904 = self.file.date1904();
-        let prefix = filter.prefix().to_owned();
         for column in columns {
             let col = column_index(&column.column)?;
             if !(area.left..=area.right).contains(&col) {
@@ -226,46 +256,73 @@ impl Editor<'_> {
                 ));
             }
             let id = (col - area.left) as usize;
-            let rule = column.rule()?;
-            let old = filter
-                .all("filterColumn")
-                .find(|e| e.index("colId") == Some(id));
-            let hides_button = column.hide_button.unwrap_or_else(|| {
-                old.is_some_and(|e| e.flag("hiddenButton", false) || !e.flag("showButton", true))
-            });
-            filter.retain_elements(|e| e.local() != "filterColumn" || e.index("colId") != Some(id));
-            let rule = rule.and_then(|rule| rule.write(&prefix, self.styles(), date1904));
-            if rule.is_none() && !hides_button {
-                continue;
-            }
-            let mut new = element(&prefix, "filterColumn").with("colId", id);
-            if hides_button {
-                new.set_attr("hiddenButton", "1");
-            }
-            new.children.extend(rule.map(Node::Element));
-            // The columns are in order, before how the filter is sorted.
-            let mut all: Vec<Element> = filter.all("filterColumn").cloned().collect();
-            all.push(new);
-            all.sort_by_key(|e| e.index("colId"));
-            filter.remove_all("filterColumn");
-            filter
-                .children
-                .splice(0..0, all.into_iter().map(Node::Element));
+            filter = self.with_rule(filter, id, column.rule()?, column.hide_button);
         }
         Ok(filter)
     }
 
-    /// Shows the rows that fit all rules and hides the others.
-    fn hide_filtered(&mut self, sheet: usize, area: Area, filter: &Element) -> Result<(), String> {
+    /// Puts the rule of one column into the filter element, or takes it out.
+    fn with_rule(
+        &mut self,
+        mut filter: Element,
+        id: usize,
+        rule: Option<Rule>,
+        hide_button: Option<bool>,
+    ) -> Element {
+        let date1904 = self.file.date1904();
+        let prefix = filter.prefix().to_owned();
+        let old = filter
+            .all("filterColumn")
+            .find(|e| e.index("colId") == Some(id));
+        let hides_button = hide_button.unwrap_or_else(|| {
+            old.is_some_and(|e| e.flag("hiddenButton", false) || !e.flag("showButton", true))
+        });
+        filter.retain_elements(|e| e.local() != "filterColumn" || e.index("colId") != Some(id));
+        let rule = rule.and_then(|rule| rule.write(&prefix, self.styles(), date1904));
+        if rule.is_none() && !hides_button {
+            return filter;
+        }
+        let mut new = element(&prefix, "filterColumn").with("colId", id);
+        if hides_button {
+            new.set_attr("hiddenButton", "1");
+        }
+        new.children.extend(rule.map(Node::Element));
+        // The columns are in order, before how the filter is sorted.
+        let mut all: Vec<Element> = filter.all("filterColumn").cloned().collect();
+        all.push(new);
+        all.sort_by_key(|e| e.index("colId"));
+        filter.remove_all("filterColumn");
+        filter
+            .children
+            .splice(0..0, all.into_iter().map(Node::Element));
+        filter
+    }
+
+    /// Shows the rows that fit all rules and hides the others. The book has the values, if they are
+    /// known already.
+    fn hide_filtered(
+        &mut self,
+        sheet: usize,
+        area: Area,
+        filter: &Element,
+        book: Option<&Workbook>,
+    ) -> Result<(), String> {
         let rules = read_columns(filter, self.styles());
         let Some(rows) = (area.top < area.bottom).then(|| area.top + 1..=area.bottom) else {
             return Ok(());
         };
         let mut hidden = HashSet::new();
         if !rules.is_empty() {
-            let book = match self.current_values(sheet, area)? {
+            let read;
+            let book = match book {
                 Some(book) => book,
-                None => self.file.read()?,
+                None => {
+                    read = match self.current_values(sheet, area)? {
+                        Some(book) => book,
+                        None => self.file.read()?,
+                    };
+                    &read
+                }
             };
             let cells = &book.sheets[sheet];
             for (column, rule) in rules {
@@ -274,16 +331,16 @@ impl Editor<'_> {
                     .rows
                     .range(rows.clone())
                     .filter_map(|(_, r)| r.cell(col));
-                let test = rule.test(&book, own);
-                let fits = |row: &u32| test.accepts(&book, cells.cell(*row, col));
+                let test = rule.test(book, own);
+                let fits = |row: &u32| test.accepts(book, cells.cell(*row, col));
                 hidden.extend(rows.clone().filter(|row| !fits(row)));
             }
         }
         for row in rows {
             let is_hidden = self
                 .xml(sheet)?
-                .row(row)
-                .is_some_and(|r| r.element.flag("hidden", false));
+                .row_element(row)
+                .is_some_and(|e| e.flag("hidden", false));
             match (is_hidden, hidden.contains(&row)) {
                 (false, true) => {
                     self.xml_mut(sheet)?

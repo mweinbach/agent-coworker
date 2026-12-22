@@ -1,6 +1,5 @@
 //! Flows body text through columns and pages.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::render::Rect;
@@ -8,10 +7,12 @@ use crate::render::Rect;
 use super::super::content::{
     Anchor, Block, COLUMN_BREAK, Para, PieceKind, Position, Relative, Table, Wrap,
 };
-use super::super::document::{Section, SectionStart};
-use super::table::{LaidTable, RowPart};
+use super::super::document::{Section, SectionStart, Which};
+use super::table::{Carried, LaidTable, RowPart};
 use super::text::{self, Context};
-use super::{Before, Engine, Float, LaidPara, Layer, MAX_PAGES, Sheet, Strip, line_boxes};
+use super::{
+    Before, Engine, Float, Flow, Halt, Item, LaidPara, MAX_PAGES, Sheet, Strip, What, line_boxes,
+};
 
 /// Room for the line above footnotes.
 pub const NOTE_RULE: f32 = 8.0;
@@ -38,7 +39,7 @@ struct Cursor {
 }
 
 impl Engine<'_> {
-    pub(super) fn flow(&mut self, blocks: &[Block], endnotes: &[String]) -> Result<(), String> {
+    pub(super) fn flow(&mut self, blocks: &[Block], endnotes: &[String]) -> Flow {
         let mut at = Cursor {
             section: 0,
             column: 0,
@@ -75,21 +76,22 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn flow_endnotes(&mut self, at: &mut Cursor, ids: &[String]) -> Result<(), String> {
+    fn flow_endnotes(&mut self, at: &mut Cursor, ids: &[String]) -> Flow {
         if ids.is_empty() {
             return Ok(());
         }
         at.y += at.before.after + NOTE_RULE;
         at.before = Before::default();
+        let endnotes = self.endnotes.clone();
         for id in ids {
-            let Some(blocks) = self.endnotes.get(id).cloned() else {
+            let Some(blocks) = endnotes.get(id) else {
                 continue;
             };
             let context = Context {
                 note: self.numbers.get(&(false, id.clone())).cloned(),
                 ..self.body_context()
             };
-            for block in &blocks {
+            for block in blocks {
                 if let Block::Para(para) = block {
                     self.flow_para(at, para, &[], &context)?;
                 }
@@ -105,15 +107,46 @@ impl Engine<'_> {
         }
     }
 
-    fn flow_blocks(&mut self, at: &mut Cursor, blocks: &[Block]) -> Result<(), String> {
+    fn flow_blocks(&mut self, at: &mut Cursor, blocks: &[Block]) -> Flow {
         let context = self.body_context();
         for (i, block) in blocks.iter().enumerate() {
+            self.lay_ahead(blocks, i, self.column_width(at), &context);
+            self.span = None;
             match block {
                 Block::Para(para) => self.flow_para(at, para, &blocks[i + 1..], &context)?,
                 Block::Table(table) => self.flow_table(at, table, &context)?,
             }
+            let here = self.on as u32;
+            self.spans.push(self.span.unwrap_or((here, here)));
         }
         Ok(())
+    }
+
+    fn sheet(&mut self) -> &mut Sheet {
+        let on = self.on;
+        &mut self.sheets[on]
+    }
+
+    /// Puts something on the page.
+    fn place(&mut self, what: What, x: f32, y: f32, context: &Context) {
+        let here = self.on as u32;
+        self.span = Some(self.span.map_or((here, here), |(first, _)| (first, here)));
+        let context = context.clone();
+        self.sheet().items.push(Item {
+            what,
+            x,
+            y,
+            context,
+        });
+    }
+
+    fn margin_height(&mut self, section: usize, which: Which, header: bool) -> f32 {
+        if let Some(height) = self.margins.get(&(section, which, header)) {
+            return *height;
+        }
+        let height = self.margin_text(section, which, header, None).height;
+        self.margins.insert((section, which, header), height);
+        height
     }
 
     // --- Pages, columns, and sections -------------------------------------------------------
@@ -141,13 +174,17 @@ impl Engine<'_> {
         at.limit.map_or(bottom, |l| l.min(bottom))
     }
 
-    fn new_page(&mut self, at: &mut Cursor, first_of_section: bool) -> Result<(), String> {
-        if self.sheets.len() >= MAX_PAGES {
-            return Err(format!(
-                "The document is longer than {MAX_PAGES} pages, which is the most that can be drawn."
-            ));
-        }
+    fn new_page(&mut self, at: &mut Cursor, first_of_section: bool) -> Flow {
         self.close_columns(at);
+        if self.sheets.len() >= MAX_PAGES {
+            self.note(format!(
+                "The document is longer than {MAX_PAGES} pages. The rest is not drawn."
+            ));
+            return Err(Halt::Full);
+        }
+        if self.limits.is_over(self.sheets.len()) {
+            return Err(Halt::Limit);
+        }
         let previous = self.sheets.last().map_or(0, |s| s.number);
         let section = &self.sections[at.section];
         let number = section
@@ -155,8 +192,8 @@ impl Engine<'_> {
             .filter(|_| first_of_section)
             .unwrap_or(previous + 1);
         let which = self.which(at.section, number, first_of_section);
-        let header = self.margin_text(at.section, which, true, None).height;
-        let footer = self.margin_text(at.section, which, false, None).height;
+        let header = self.margin_height(at.section, which, true);
+        let footer = self.margin_height(at.section, which, false);
         let section = &self.sections[at.section];
         let mut top = section.margins[0].max(section.header_distance + header);
         let mut bottom = section.height - section.margins[2].max(section.footer_distance + footer);
@@ -204,7 +241,7 @@ impl Engine<'_> {
     }
 
     /// Moves to the next column, or the next page after the last one.
-    fn advance(&mut self, at: &mut Cursor) -> Result<(), String> {
+    fn advance(&mut self, at: &mut Cursor) -> Flow {
         at.deepest = at.deepest.max(at.y);
         if at.column + 1 < self.section(at).columns.len() {
             at.column += 1;
@@ -222,14 +259,14 @@ impl Engine<'_> {
     }
 
     /// A page break in the file.
-    fn hard_page(&mut self, at: &mut Cursor) -> Result<(), String> {
+    fn hard_page(&mut self, at: &mut Cursor) -> Flow {
         at.limit = None;
         self.new_page(at, false)?;
         at.overflow = false;
         Ok(())
     }
 
-    fn next_section(&mut self, at: &mut Cursor) -> Result<(), String> {
+    fn next_section(&mut self, at: &mut Cursor) -> Flow {
         let next = &self.sections[at.section + 1];
         let same_page = {
             let now = self.section(at);
@@ -322,7 +359,8 @@ impl Engine<'_> {
         if let Some(done) = self.laid_notes.get(id) {
             return done.clone();
         }
-        let blocks = self.footnotes.get(id).cloned().unwrap_or_default();
+        let footnotes = self.footnotes.clone();
+        let blocks = footnotes.get(id).map_or(&[][..], Vec::as_slice);
         let section = &self.sections[self.sheets[self.on].section];
         let width = section.width - section.margins[1] - section.margins[3];
         let context = Context {
@@ -330,7 +368,7 @@ impl Engine<'_> {
             show_changes: self.options.show_changes,
             ..Context::default()
         };
-        let strips = Arc::new(self.lay_blocks(&blocks, width, &context));
+        let strips = Arc::new(self.lay_blocks(blocks, width, &context));
         self.laid_notes.insert(id.to_owned(), strips.clone());
         strips
     }
@@ -373,24 +411,26 @@ impl Engine<'_> {
         para: &Arc<Para>,
         after: &[Block],
         context: &Context,
-    ) -> Result<(), String> {
+    ) -> Flow {
         let props = &para.props;
         if props.page_break_before == Some(true) && !(at.fresh && at.column == 0) {
             self.hard_page(at)?;
         }
         let mut width = self.column_width(at);
-        let mut laid = self.lay_para(para, width, context);
+        let mut laid = self.kept_para(para, width, context);
         let mut gap = self.space_between(&at.before, &laid);
         if let Some(Block::Para(next)) = after.first()
             && props.bottom.is_some()
             && super::same_borders(para, next)
         {
-            laid.bottom = 0.0;
+            Arc::make_mut(&mut laid).bottom = 0.0;
         }
         if at.fresh && at.overflow {
             gap = 0.0;
         }
-        Self::join_borders(&at.before, &mut laid, &mut gap);
+        if Self::joins(&at.before, para) {
+            Self::join_borders(&at.before, Arc::make_mut(&mut laid), &mut gap);
+        }
         if !at.fresh {
             let need = gap + self.kept_height(&laid, after, width, context);
             let left = self.limit(at) - at.y;
@@ -411,7 +451,7 @@ impl Engine<'_> {
             if !objects_placed && (at.fresh || self.first_line_fits(at, &laid, gap)) {
                 objects_placed = true;
                 let y = at.y + gap;
-                self.paint_anchored(para, at, y, context);
+                self.place_anchored(para, at, y, context);
             }
             if start == 0 || at.fresh {
                 let top = at.y + gap + if start == 0 { laid.top } else { 0.0 };
@@ -426,7 +466,8 @@ impl Engine<'_> {
                     || laid.width != self.column_width(at);
                 if beside || (was_beside && start > 0) {
                     width = self.column_width(at);
-                    self.lay_beside(at, &mut laid, start, offset, top, width, context);
+                    let laid = Arc::make_mut(&mut laid);
+                    self.lay_beside(at, laid, start, offset, top, width, context);
                 }
             }
             let count = self.fitting_lines(at, &laid, start, gap);
@@ -445,8 +486,8 @@ impl Engine<'_> {
                 .flat_map(|l| l.notes.iter().cloned())
                 .collect();
             let x = self.column_x(at);
-            let used = self.paint_para(&laid, start..end, x, at.y, context);
-            at.y += used;
+            self.place(What::Para(laid.clone(), start..end), x, at.y, context);
+            at.y += laid.height_of(start..end);
             at.fresh = false;
             self.place_notes(at, &notes);
             let broke = laid.lines[end - 1].break_after;
@@ -553,7 +594,7 @@ impl Engine<'_> {
                     if next.props.page_break_before == Some(true) {
                         break;
                     }
-                    let next = self.lay_para(next, width, context);
+                    let next = self.kept_para(next, width, context);
                     height += self.space_between(&before, &next);
                     if next.para.props.keep_next == Some(true) {
                         height += next.height();
@@ -571,7 +612,7 @@ impl Engine<'_> {
                     height += next.top + next.lines[..lines].iter().map(|l| l.height).sum::<f32>();
                 }
                 Block::Table(table) => {
-                    let table = self.lay_table(table, width, context);
+                    let table = self.kept_table(table, width, context);
                     let rows = table.header_rows().max(1).min(table.rows.len());
                     let rows = (rows + usize::from(table.header_rows() > 0)).min(table.rows.len());
                     height += before.after;
@@ -618,7 +659,7 @@ impl Engine<'_> {
         Rect::new(x, y, size.0, size.1)
     }
 
-    fn paint_anchored(&mut self, para: &Arc<Para>, at: &Cursor, y: f32, context: &Context) {
+    fn place_anchored(&mut self, para: &Arc<Para>, at: &Cursor, y: f32, context: &Context) {
         for (index, piece) in para.pieces.iter().enumerate() {
             let PieceKind::Object(object) = &piece.kind else {
                 continue;
@@ -630,14 +671,9 @@ impl Engine<'_> {
             if anchor.wrap != Wrap::None {
                 self.add_float(anchor, rect);
             }
-            let layer = self.layer;
-            self.layer = if anchor.behind {
-                Layer::Behind
-            } else {
-                Layer::Front
-            };
-            self.paint_object(para, index, &object.clone(), rect, context);
-            self.layer = layer;
+            let size = (rect.w, rect.h);
+            let what = What::Object(para.clone(), index, size, anchor.behind);
+            self.place(what, rect.x, rect.y, context);
         }
     }
 
@@ -806,14 +842,9 @@ impl Engine<'_> {
 
     // --- Tables -----------------------------------------------------------------------------
 
-    fn flow_table(
-        &mut self,
-        at: &mut Cursor,
-        table: &Arc<Table>,
-        context: &Context,
-    ) -> Result<(), String> {
+    fn flow_table(&mut self, at: &mut Cursor, table: &Arc<Table>, context: &Context) -> Flow {
         let width = self.column_width(at);
-        let laid = Arc::new(self.lay_table(table, width, context));
+        let laid = self.kept_table(table, width, context);
         if laid.rows.is_empty() {
             return Ok(());
         }
@@ -829,7 +860,8 @@ impl Engine<'_> {
             }
             let rect = self.anchor_rect(at, anchor, size, y);
             let parts = laid.whole_rows(0..laid.rows.len());
-            self.paint_rows(&laid, &parts, rect.x, rect.y, context);
+            let what = What::Rows(laid, parts, Carried::new());
+            self.place(what, rect.x, rect.y, context);
             self.add_float(anchor, rect);
             return Ok(());
         }
@@ -843,13 +875,14 @@ impl Engine<'_> {
         // Rows left to paint, and where to go on in the cells of a row that was split.
         let mut row = 0;
         let mut starts: Vec<usize> = Vec::new();
-        let mut carried: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut carried = Carried::new();
         let mut continued = false;
         while row < laid.rows.len() {
             if continued && repeat && row >= headers {
                 let parts = laid.whole_rows(0..headers);
                 let x = self.column_x(at) + laid.x;
-                self.paint_rows(&laid, &parts, x, at.y, context);
+                let what = What::Rows(laid.clone(), parts, Carried::new());
+                self.place(what, x, at.y, context);
                 at.y += header_height;
             }
             let fit = self.fitting_rows(at, &laid, row, &starts);
@@ -898,8 +931,11 @@ impl Engine<'_> {
             }
             if !parts.is_empty() {
                 let x = self.column_x(at) + laid.x;
-                self.paint_row_group(&laid, &parts, x, at.y, context, &mut carried);
-                at.y += parts.iter().map(|p| p.height).sum::<f32>();
+                let height = parts.iter().map(|p| p.height).sum::<f32>();
+                let before = carried.clone();
+                laid.pass(&parts, &mut carried);
+                self.place(What::Rows(laid.clone(), parts, before), x, at.y, context);
+                at.y += height;
                 at.fresh = false;
                 self.place_notes(at, &notes);
             }

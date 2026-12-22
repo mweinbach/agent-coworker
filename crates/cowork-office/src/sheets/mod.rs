@@ -33,6 +33,7 @@ mod rows;
 pub mod session;
 mod shapes;
 mod sheet_xml;
+pub mod slicers;
 pub mod styles;
 pub mod text;
 pub mod text_file;

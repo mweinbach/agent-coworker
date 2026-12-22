@@ -224,9 +224,10 @@ impl Editor<'_> {
         })?;
         if !shows && area.top < area.bottom {
             // Rows that the filter hid would stay out of sight for good.
-            for (_, data) in self.xml_mut(sheet)?.rows_mut(area.top + 1..=area.bottom) {
+            let rows = area.top + 1..=area.bottom;
+            self.xml_mut(sheet)?.change_rows(rows, |_, data| {
                 data.element.remove_attr("hidden");
-            }
+            });
             self.touch(sheet, area);
         }
         Ok(())

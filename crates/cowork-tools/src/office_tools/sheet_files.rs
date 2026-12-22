@@ -1,4 +1,4 @@
-//! Pictures and other workbooks that spreadsheet operations name.
+//! Pictures, other workbooks, and data for pivot tables that spreadsheet operations name.
 
 use std::path::Path;
 
@@ -25,25 +25,30 @@ pub(super) async fn embed(
     let output = resolve_tool_path(output, &ctx.working_directory)?;
     let mut total = 0;
     for op in operations {
-        let (field, is_picture) = match op["op"].as_str() {
+        let (field, is_whole) = match op["op"].as_str() {
             Some("add_picture") => ("path", true),
+            Some("refresh_pivot") => ("from_file", true),
             Some("copy_drawing") => ("from_file", false),
             _ => continue,
         };
         let Some(path) = op[field].as_str().map(str::to_owned) else {
             continue;
         };
-        if !is_picture && resolve_tool_path(&path, &ctx.working_directory)? == output {
+        if !is_whole && resolve_tool_path(&path, &ctx.working_directory)? == output {
             // A copy within the workbook needs nothing from outside.
             op.as_object_mut().map(|op| op.remove(field));
             continue;
         }
-        let size = if is_picture {
+        let size = if is_whole {
             let (size, data) = with_file(ctx, &path, |bytes, _| {
                 Ok((bytes.len(), data_encoding::BASE64.encode(&bytes)))
             })
             .await?;
             op["data"] = data.into();
+            if field == "from_file" {
+                let name = Path::new(&path).file_name().unwrap_or_default();
+                op[field] = name.to_string_lossy().into();
+            }
             size
         } else {
             let (asked, output) = (op.clone(), output.clone());

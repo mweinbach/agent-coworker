@@ -979,6 +979,7 @@ impl Machine<'_> {
                 DrawingKind::Shape(_) => 1,
                 DrawingKind::Chart(_) => 3,
                 DrawingKind::Picture { .. } => 13,
+                DrawingKind::Slicer(_) => 25,
                 DrawingKind::Other(_) => 6,
             }),
             "autoshapetype" => {

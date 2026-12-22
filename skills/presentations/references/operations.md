@@ -15,6 +15,7 @@ Each line is one entry of `operations`. Shape ids come from `slides_read`.
 {"op": "set_notes", "slide": "s257", "text": "Mention the pilot."}
 {"op": "set_background", "slide": "next", "fill": {"colors": ["background1", "accent1 lighter 80%"], "angle": 90}}
 {"op": "set_transition", "all": true, "type": "fade"}
+{"op": "set_transition", "slide": "next", "type": "morph", "direction": "by_word"}
 {"op": "set_transition", "slide": "next", "type": "push", "direction": "from_right", "duration": 0.8, "advance_after_seconds": 10}
 {"op": "set_transition", "slide": "next", "sound": "welcome.wav", "loop_sound": true}
 {"op": "set_footer", "slide_numbers": true, "footer": "Confidential"}
@@ -22,6 +23,7 @@ Each line is one entry of `operations`. Shape ids come from `slides_read`.
 
 - `copy_slides` copies one slide, several, or `all`, from the deck itself or from `from_file`. Slide ids and positions in `slides` are those of the file they come from, and `position` is where the first copy goes.
 - Copies take on the colors, fonts, and slide size of the deck. Each one uses the layout with the same name, or else one of the same kind. If there is none, its own layout comes along. Notes, charts, and pictures come along too. Comments do not.
+- `morph` moves what both slides have from its old place to the new one. Duplicate a slide, then move, resize, or recolor its shapes on the copy. Shapes belong together when they have the same id and name. To pair two others, give both the same name that starts with `!!`.
 - `sound` takes a WAV file, `stop_previous`, or `none`, in `set_transition`, `add_animation`, and `change_animation`. Only one of these sounds plays at a time. It goes on into the next slide, and with `loop_sound` until the next sound or `stop_previous`. For longer music, use `add_media` with `across_slides`.
 
 ## Text

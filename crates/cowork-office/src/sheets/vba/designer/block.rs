@@ -167,8 +167,10 @@ fn decode(bytes: &[u8], is_one_byte: bool) -> String {
         return bytes.iter().map(|b| char::from(*b)).collect();
     }
     let letters = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+        .as_chunks()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair));
     char::decode_utf16(letters)
         .map(|letter| letter.unwrap_or(char::REPLACEMENT_CHARACTER))
         .collect()

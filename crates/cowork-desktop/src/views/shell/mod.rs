@@ -1331,7 +1331,11 @@ mod tests {
         s.workspaces.push(crate::state::WorkspaceRecord {
             id: "ws-1".into(),
             name: "Demo".into(),
-            path: "/tmp/demo-ws".into(),
+            // Absolute on every platform, which the dialog requires.
+            path: std::env::temp_dir()
+                .join("demo-ws")
+                .to_string_lossy()
+                .into_owned(),
             ..Default::default()
         });
         s.shell_ui.pending_trash_entry = Some(state::PendingTrashEntry {

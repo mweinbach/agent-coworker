@@ -1857,15 +1857,23 @@ mod kill_tree_tests {
 
         kill_managed_process_tree(child).await;
 
-        let alive = std::process::Command::new("kill")
-            .args(["-0", &grandchild_pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let is_alive = || {
+            std::process::Command::new("kill")
+                .args(["-0", &grandchild_pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        // A killed orphan keeps its PID until init has reaped it.
+        for _ in 0..100 {
+            if !is_alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(
-            !alive,
+            !is_alive(),
             "grandchild pid {grandchild_pid} must be terminated with its process group"
         );
     }

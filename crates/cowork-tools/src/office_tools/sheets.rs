@@ -1074,6 +1074,25 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_for_a_pivot_table_is_read_with_the_checks_for_files() {
+        let bench = Bench::new();
+        bench.call("sheet_create", json!({ "output": "s.xlsx", "sheets": [{ "name": "Data", "values": [["Region", "Sales"], ["North", 10]] }] })).await;
+        fs::write(bench.path("new.csv"), "Region,Sales\nNorth,7\n").unwrap();
+        let refresh = async |file: &str| {
+            let operations = json!([
+                { "op": "create_pivot", "source": "Data!A1:B2", "sheet": "Sums", "rows": ["Region"], "values": ["Sales"] },
+                { "op": "refresh_pivot", "name": "PivotTable1", "from_file": file }
+            ]);
+            let args = json!({ "file": "s.xlsx", "in_place": true, "operations": operations });
+            bench.call("sheet_edit", args).await
+        };
+        // The file arrives, and this pivot table has no use for it.
+        has(&refresh("new.csv").await, &["error", "is in this workbook"]);
+        let missing = refresh("missing.csv").await;
+        has(&missing, &["error", "missing.csv"]);
+    }
+
+    #[tokio::test]
     async fn a_pivot_table_is_made_described_and_refreshed() {
         let bench = Bench::new();
         bench.call("sheet_create", json!({ "output": "s.xlsx", "sheets": [{ "name": "Data", "values": [["Region", "Sales"], ["North", 10], ["South", 20], ["North", 5]] }] })).await;

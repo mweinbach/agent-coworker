@@ -29,7 +29,25 @@ pub fn source(pivot: &Pivot) -> String {
     match &pivot.cache.source {
         Source::Range { sheet, area } => format!("{}!{area}", quote_sheet(sheet)),
         Source::Name(name) => name.clone(),
-        Source::Other(_) => String::new(),
+        Source::Ranges(_) | Source::File { .. } | Source::Other(_) => String::new(),
+    }
+}
+
+/// Where the data comes from, for a person. Empty when nobody knows.
+pub fn data(pivot: &Pivot) -> String {
+    let words = |source: &Source| match source {
+        Source::Range { sheet, area } => format!("{}!{area}", quote_sheet(sheet)),
+        Source::Name(name) => name.clone(),
+        _ => String::new(),
+    };
+    match &pivot.cache.source {
+        Source::Ranges(parts) => some(parts.iter().map(|p| words(&p.place)).collect(), 4),
+        Source::File {
+            file,
+            place: Some(place),
+        } => format!("{} in {file}", words(place)),
+        Source::File { file, place: None } => file.clone(),
+        source => words(source),
     }
 }
 
@@ -97,9 +115,12 @@ pub fn filter(pivot: &Pivot, filter: &Filter) -> String {
 /// The parts of a pivot table in one line: where it is, what it reads, and how it is laid out.
 pub fn describe(pivot: &Pivot) -> String {
     let mut parts = vec![format!("{} {}", quoted(&pivot.name), pivot.frame().whole())];
-    let source = source(pivot);
+    let source = data(pivot);
     if !source.is_empty() {
         parts.push(format!("source {}", one_line(&source)));
+    }
+    if pivot.cache.source.is_outside() && pivot.why_fixed().is_none() {
+        parts.push("its data is outside this file, which has a copy of it".into());
     }
     let axis = |levels: &[Axis]| {
         let name = |level: &Axis| match level {

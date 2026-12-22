@@ -16,7 +16,7 @@ use crate::state::AppState;
 
 /// Larger files are not sent to the server. It takes them from a folder instead.
 const MAX_SENT_BYTES: usize = 1024 * 1024;
-const MAX_PICTURE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
 pub(super) enum Make {
     Edit(Vec<Value>),
@@ -57,7 +57,7 @@ impl Work {
         let before = Stored::new(self.file.bytes(), &self.near);
         let (file, ops) = match self.make {
             Make::Edit(mut ops) => {
-                load_pictures(&mut ops)?;
+                load_files(&mut ops)?;
                 let list = Value::Array(ops);
                 let file = self.file.edit(&parse_ops(&list)?)?.file;
                 let Value::Array(ops) = list else {
@@ -88,22 +88,27 @@ impl Work {
     }
 }
 
-/// Puts the pictures into the operations that name their files.
-fn load_pictures(ops: &mut [Value]) -> Result<(), String> {
-    for op in ops.iter_mut().filter(|op| op["op"] == "add_picture") {
+/// Puts the pictures and the data for pivot tables into the operations that name their files.
+fn load_files(ops: &mut [Value]) -> Result<(), String> {
+    for op in ops.iter_mut() {
+        let is_data = op["op"] == "refresh_pivot";
+        if !is_data && op["op"] != "add_picture" {
+            continue;
+        }
         let Some(path) = op["path"].as_str().map(PathBuf::from) else {
             continue;
         };
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let size = std::fs::metadata(&path).map_or(0, |m| m.len());
-        if size > MAX_PICTURE_BYTES {
-            return Err(format!(
-                "{name} is over 50 MB, which is too large to paste."
-            ));
+        if size > MAX_FILE_BYTES {
+            return Err(format!("{name} is over 50 MB, which is too large to use."));
         }
         let bytes = std::fs::read(&path).map_err(|e| format!("{name} could not be read. {e}"))?;
         op["data"] = json!(data_encoding::BASE64.encode(&bytes));
-        // The file is nobody else's business.
+        if is_data {
+            op["from_file"] = json!(name);
+        }
+        // Where the file is, is nobody else's business.
         op.as_object_mut().map(|op| op.remove("path"));
     }
     Ok(())

@@ -875,7 +875,8 @@ pub fn set_source(root: &mut Element, source: &Source) {
                 _ => text(&mut place, "name", Some(name)),
             }
         }
-        Source::Other(_) => return,
+        // These places are as they were.
+        Source::Ranges(_) | Source::File { .. } | Source::Other(_) => return,
     }
     let source = Element::new(format!("{prefix}cacheSource"))
         .with("type", "worksheet")
@@ -895,7 +896,7 @@ pub fn cache(
     let root = &mut doc.root;
     let prefix = root.prefix().to_owned();
     root.set_attr("recordCount", &data.records.to_string());
-    for name in ["saveData", "refreshOnLoad", "invalid"] {
+    for name in ["saveData", "invalid"] {
         root.remove_attr(name);
     }
     let mut old: Vec<Option<Element>> = root

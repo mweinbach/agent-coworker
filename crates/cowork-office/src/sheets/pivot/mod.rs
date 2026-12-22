@@ -13,6 +13,8 @@ pub mod find;
 pub mod group;
 pub mod items;
 pub mod looks;
+pub mod outside;
+pub mod ranges;
 pub mod read;
 mod tree;
 pub mod values;
@@ -26,6 +28,7 @@ pub use tree::compare_items;
 
 /// The number the file uses for the place of the values among the rows or columns.
 pub const VALUES: i64 = -2;
+const NO_ROWS: &str = "The file has no copy of its data, which is somewhere else. Refresh it from a file with the data.";
 /// Rows of data one pivot table may summarize.
 pub const MAX_RECORDS: usize = 1_048_576;
 /// Records times fields.
@@ -69,8 +72,33 @@ pub enum Source {
     },
     /// A table or a defined name.
     Name(String),
+    /// Several places put together.
+    Ranges(Vec<ranges::Part>),
+    /// Another workbook, and the cells, table, or name in it when the file says so.
+    File {
+        file: String,
+        place: Option<Box<Source>>,
+    },
     /// Something that cannot be read here, in plain words.
     Other(String),
+}
+
+impl Source {
+    /// Whether the rows are not in this workbook. The file mostly has a copy of them.
+    pub fn is_outside(&self) -> bool {
+        matches!(self, Self::File { .. } | Self::Other(_))
+    }
+
+    /// Why the rows cannot be read again without help, if that is so.
+    pub fn why_unread(&self) -> Option<String> {
+        match self {
+            Self::File { file, .. } => {
+                Some(format!("Its data comes from another workbook, \"{file}\"."))
+            }
+            Self::Other(reason) => Some(reason.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -828,12 +856,17 @@ impl Pivot {
 
     /// Why the pivot table can only show its last values, if that is so.
     pub fn why_fixed(&self) -> Option<&str> {
-        self.obstacle
-            .as_deref()
-            .or(self.cache.obstacle.as_deref())
-            .or(match &self.cache.source {
-                Source::Other(reason) => Some(reason),
-                _ => None,
-            })
+        self.why_only_excel()
+            .or_else(|| self.lacks_data().then_some(NO_ROWS))
+    }
+
+    /// Why nothing about it can be worked out here, also not with new data.
+    pub fn why_only_excel(&self) -> Option<&str> {
+        self.obstacle.as_deref().or(self.cache.obstacle.as_deref())
+    }
+
+    /// Whether its data is somewhere else and the file has no copy of it.
+    pub fn lacks_data(&self) -> bool {
+        self.cache.source.is_outside() && self.cache.records_part.is_none()
     }
 }

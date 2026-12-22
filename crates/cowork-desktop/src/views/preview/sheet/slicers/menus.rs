@@ -2,8 +2,8 @@
 
 use cowork_office::sheets::layout::slicer::slicer_colors;
 use cowork_office::sheets::numfmt::NumberFormat;
+use cowork_office::sheets::pivot::Pivot;
 use cowork_office::sheets::pivot::filter::has_dates;
-use cowork_office::sheets::pivot::{Pivot, Source};
 use cowork_office::sheets::slicers::{Face, Level, Slicer, Targets};
 use rune::{El, el, row};
 use rune_kit::Kit;
@@ -209,7 +209,7 @@ fn pivots(v: &SheetView, slicer: &Slicer, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         let Some((_, first)) = first else {
             return false;
         };
-        let is_readable = !matches!(pivot.cache.source, Source::Other(_));
+        let is_readable = !pivot.cache.source.is_outside();
         pivot.why_fixed().is_none()
             && (pivot.cache.part == first.cache.part
                 || is_readable && pivot.cache.source == first.cache.source)

@@ -6,7 +6,7 @@ use super::pivots::{
 use super::*;
 
 /// Changes the text of a part.
-fn patched(bytes: &[u8], part: &str, change: impl FnOnce(String) -> String) -> Vec<u8> {
+pub fn patched(bytes: &[u8], part: &str, change: impl FnOnce(String) -> String) -> Vec<u8> {
     let mut package = Package::open(bytes).unwrap();
     let old = package.text(part).unwrap().unwrap();
     let new = change(old.clone());
@@ -17,7 +17,7 @@ fn patched(bytes: &[u8], part: &str, change: impl FnOnce(String) -> String) -> V
 
 /// What Excel writes for sales by region with a filter for the year, where one region is hidden and
 /// one is no longer in the data.
-fn from_excel() -> Vec<u8> {
+pub fn from_excel() -> Vec<u8> {
     const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     let bytes = edit(
         &simple(),
@@ -148,11 +148,10 @@ fn what_cannot_be_calculated_keeps_its_values_and_says_why() {
         (items, "calculated item"),
     ] {
         let book = read(&bytes);
-        assert!(
-            book.notes.iter().any(|n| n.contains(reason)),
-            "{:?}",
-            book.notes
-        );
+        // The copy of data that is somewhere else is enough for changes.
+        let is_fixed = pivot(&bytes).why_fixed().is_some();
+        assert_eq!(is_fixed, reason == "OLAP" || reason == "calculated item");
+        assert_eq!(book.notes.iter().any(|n| n.contains(reason)), is_fixed);
         let message = error(
             &bytes,
             json!({"op": "refresh_pivot", "name": "PivotTable1"}),

@@ -17,8 +17,9 @@ use crate::sheets::pivot::values::unknown_name;
 use crate::sheets::pivot::write::{self as pivot_xml, Changes};
 use crate::sheets::pivot::{
     Axis, Cache, CacheField, Captions, Frame, GroupKind, Line, LineKind, Pivot, PivotField,
-    PivotStyle, Source, read,
+    PivotStyle, Source, outside, outside::WHICH_PLACE, read,
 };
+use crate::sheets::read as read_book;
 use crate::sheets::sheet_xml::text_element;
 use crate::sheets::styles::StylePatch;
 
@@ -28,6 +29,9 @@ const CACHE_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml";
 const RECORDS_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml";
+/// How somebody can bring in data that is somewhere else.
+const FROM_FILE: &str =
+    " A workbook or CSV file with the same columns can be read instead with \"from_file\".";
 /// How the message ends when other cells are in the way.
 const HOW_TO_REPLACE: &str =
     "Move them away, or let the pivot table replace them with \"overwrite\": true.";
@@ -37,6 +41,11 @@ const MAX_NAME: usize = 255;
 /// once `overwrite` is allowed.
 pub fn is_in_the_way(error: &str) -> bool {
     error.contains(HOW_TO_REPLACE)
+}
+
+/// Whether a chosen file could not be read only because it has several places with data.
+pub fn needs_place(error: &str) -> bool {
+    error.contains(WHICH_PLACE)
 }
 
 /// A pivot table on a sheet, as far as other operations need to know it.
@@ -118,6 +127,33 @@ impl Update {
 
     fn moves(&self) -> Moves {
         moves(&self.old, &self.cache, &self.origin)
+    }
+}
+
+/// A file that somebody chose for the data of a pivot table.
+pub struct Chosen<'a> {
+    pub file: &'a str,
+    /// Its bytes as base64. Whoever has the files reads it.
+    pub data: Option<&'a str>,
+    /// Where the rows are in it, when that has to be said.
+    pub place: Option<&'a str>,
+}
+
+impl Chosen<'_> {
+    fn read(&self) -> Result<Workbook, String> {
+        let file = self.file;
+        let data = self.data.ok_or_else(|| {
+            format!("{file} was not read. Only the files of this computer can be used.")
+        })?;
+        let bytes = data_encoding::BASE64
+            .decode(data.trim().as_bytes())
+            .map_err(|_| "\"data\" is not valid base64.")?;
+        let book = read_book(&bytes, file).map_err(|e| format!("{file} cannot be used. {e}"))?;
+        let mut sheets = book.sheets.iter();
+        if sheets.any(|s| s.truncated) {
+            return Err(format!("{file} is too large to read completely."));
+        }
+        Ok(book)
     }
 }
 
@@ -416,6 +452,21 @@ impl Editor<'_> {
         if let Some(source) = source {
             wanted.source = source;
         }
+        if let Some(reason) = wanted.source.why_unread() {
+            return Err(format!(
+                "{reason} The file has no copy of it, so refresh the pivot table from a file with the data first."
+            ));
+        }
+        Self::read_rows(book, cache, &wanted, book)
+    }
+
+    /// Reads the rows of a cache again, which are in `rows` where `wanted` says.
+    fn read_rows(
+        book: &Workbook,
+        cache: &Arc<Cache>,
+        wanted: &Cache,
+        rows: &Workbook,
+    ) -> Result<Update, String> {
         let has_items: Vec<bool> = {
             let pivots = book.sheets.iter().flat_map(|s| &s.pivots);
             let own: Vec<&Arc<Pivot>> = pivots.filter(|p| p.cache.part == cache.part).collect();
@@ -428,7 +479,7 @@ impl Editor<'_> {
                 matches!(&f.group, Some(g) if g.base == field && matches!(g.kind, GroupKind::Picked(_)))
             })
         };
-        let fresh = from_source(&wanted, book, |field| has_items[field] || is_base(field))?;
+        let fresh = from_source(wanted, rows, &|field| has_items[field] || is_base(field))?;
         Ok(Update {
             old: cache.clone(),
             cache: fresh.cache,
@@ -456,7 +507,7 @@ impl Editor<'_> {
                 pivot.name, with.name
             ))
         };
-        if own.source != wanted.source || matches!(own.source, Source::Other(_)) {
+        if own.source != wanted.source || own.source.is_outside() {
             return refuse("reads other data");
         }
         if !pivot.sliced.is_empty() {
@@ -777,10 +828,17 @@ impl Editor<'_> {
                 same.cloned().collect()
             };
             let pivots: Vec<Arc<Pivot>> = book.sheets.iter().flat_map(own).collect();
-            if let Some(reason) = pivots.iter().find_map(|p| p.why_fixed()) {
+            let reason = pivots.iter().find_map(|p| p.why_only_excel());
+            let reason = reason.map(str::to_owned);
+            if let Some(reason) = reason.or_else(|| pivot.cache.source.why_unread()) {
                 if name.is_some() {
+                    let help = if pivot.cache.source.is_outside() {
+                        FROM_FILE
+                    } else {
+                        ""
+                    };
                     return Err(format!(
-                        "The pivot table \"{}\" cannot be refreshed here. {reason}",
+                        "The pivot table \"{}\" cannot be refreshed here. {reason}{help}",
                         pivot.name
                     ));
                 }
@@ -809,6 +867,90 @@ impl Editor<'_> {
             1 => format!("Refreshed the pivot table {list}.{notes}"),
             count => format!("Refreshed {count} pivot tables: {list}.{notes}"),
         })
+    }
+
+    /// Refreshes a pivot table whose data is somewhere else with the rows of a file that was chosen
+    /// for it. Where Excel reads the data stays as it is.
+    pub fn refresh_from_file(
+        &mut self,
+        name: Option<&str>,
+        sheet: &Option<String>,
+        chosen: &Chosen,
+        overwrite: bool,
+    ) -> Result<String, String> {
+        let wanted = sheet.as_ref().map(|s| self.find_sheet(s)).transpose()?;
+        let book = self.settled_book()?;
+        let file = chosen.file;
+        let pivot = match name {
+            Some(name) => Self::find_pivot(&book, name, wanted)?.1,
+            None => {
+                let sheets = book.sheets.iter().enumerate();
+                let sheets = sheets.filter(|(i, _)| wanted.is_none_or(|w| w == *i));
+                let own = sheets.flat_map(|(_, s)| s.pivots.iter());
+                let mut own = own.filter(|p| p.cache.source.is_outside());
+                let first = own.next().cloned();
+                let first =
+                    first.ok_or("No pivot table there has its data outside the workbook.")?;
+                if own.any(|p| p.cache.part != first.cache.part) {
+                    return Err(format!(
+                        "Several pivot tables have their data outside the workbook. Say with \"name\" which one {file} is for."
+                    ));
+                }
+                first
+            }
+        };
+        if !pivot.cache.source.is_outside() {
+            return Err(format!(
+                "The data of the pivot table \"{}\" is in this workbook, so it is refreshed without a file.",
+                pivot.name
+            ));
+        }
+        let same = |p: &&Arc<Pivot>| p.cache.part == pivot.cache.part;
+        let pivots: Vec<Arc<Pivot>> = book
+            .sheets
+            .iter()
+            .flat_map(|s| s.pivots.iter().filter(same).cloned())
+            .collect();
+        if let Some(reason) = pivots.iter().find_map(|p| p.why_only_excel()) {
+            return Err(format!(
+                "The pivot table \"{}\" cannot be refreshed here. {reason}",
+                pivot.name
+            ));
+        }
+        let mut other = chosen.read()?;
+        let source = outside::find_rows(&other, chosen.place, &pivot.cache.source, file)?;
+        let (at, area) = source_area(&other, &source)?;
+        outside::align_dates(&mut other, at, area, book.date1904);
+        let rows = Cache {
+            source,
+            ..Cache::clone(&pivot.cache)
+        };
+        let mut update = Self::read_rows(&book, &pivot.cache, &rows, &other).map_err(|e| {
+            format!(
+                "The pivot table \"{}\" cannot be refreshed. {e}",
+                pivot.name
+            )
+        })?;
+        let has = |name: &str| {
+            let stored = update.cache.fields.iter().filter(|f| f.is_stored);
+            stored
+                .into_iter()
+                .any(|f| same_name(f.name.trim(), name.trim()))
+        };
+        let own: Vec<&Pivot> = pivots.iter().map(|p| &**p).collect();
+        outside::check_fields(&own, has, file)?;
+        update.cache.source.clone_from(&pivot.cache.source);
+        let records = update.data.records;
+        self.store(&book, update, None, overwrite)?;
+        let names: Vec<String> = pivots
+            .iter()
+            .take(20)
+            .map(|p| format!("\"{}\"", p.name))
+            .collect();
+        Ok(format!(
+            "Refreshed {} with {records} rows of {file}.",
+            names.join(", ")
+        ))
     }
 
     pub fn delete_pivot(&mut self, name: &str, sheet: &Option<String>) -> Result<String, String> {
@@ -1215,6 +1357,9 @@ impl Editor<'_> {
                     doc.root.set_attr("r:id", &id);
                 }
             },
+            None if cache.source.is_outside() => {
+                return Err("The data of the pivot table is too large to keep in the file.".into());
+            }
             None => {
                 // Without its own copy, the pivot table reads the source again when it changes.
                 if let Some(link) = known {

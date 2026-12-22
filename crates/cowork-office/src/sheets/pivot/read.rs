@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::{
     Axis, BaseItem, Cache, CacheField, Captions, DataField, Filter, Frame, Function, Group,
     GroupBy, GroupKind, Item, Line, LineKind, MAX_FIELDS, MAX_ITEMS, Order, Page, Pivot,
-    PivotField, PivotItem, PivotStyle, ShowAs, Source, Steps, VALUES, filter,
+    PivotField, PivotItem, PivotStyle, ShowAs, Source, Steps, VALUES, filter, outside, ranges,
 };
 use crate::sheets::model::{Area, ErrorKind, Workbook};
 use crate::sheets::numfmt::serial_from_date;
@@ -68,22 +68,19 @@ fn items(list: Option<&Element>, date1904: bool) -> Vec<Item> {
         .collect()
 }
 
-fn source(root: &Element) -> Source {
+const NO_CUBE: &str = "Its data is in a data model or an OLAP cube, and the file has no copy of the rows. Its fields, filters, and values can only be changed in Excel.";
+
+/// What a cache needs to know about the rest of the file.
+pub struct Around<'a> {
+    /// The links of the part itself.
+    pub links: &'a [Relationship],
+    /// The names of the connections by their numbers.
+    pub connections: &'a HashMap<usize, String>,
+}
+
+/// The cells or the name that a source gives, when both are complete.
+fn cells(place: &Element) -> Source {
     let other = |reason: &str| Source::Other(reason.into());
-    let Some(e) = root.child("cacheSource") else {
-        return other("The file does not say where its data comes from.");
-    };
-    match e.attr("type").as_deref() {
-        Some("worksheet") => {}
-        Some("consolidation") => return other("Its data is put together from several ranges."),
-        _ => return other("Its data comes from a connection outside the workbook."),
-    }
-    let Some(place) = e.child("worksheetSource") else {
-        return other("The file does not say where its data comes from.");
-    };
-    if place.rel_id("id").is_some() {
-        return other("Its data comes from another workbook.");
-    }
     let sheet = place.attr("sheet");
     if let Some(name) = place.attr("name") {
         return Source::Name(match sheet {
@@ -99,6 +96,43 @@ fn source(root: &Element) -> Source {
         (Some(_), None) => other("The cells with its data were deleted. Give it another source."),
         _ => other("The file does not say where its data comes from."),
     }
+}
+
+fn source(root: &Element, around: &Around) -> Source {
+    let other = |reason: &str| Source::Other(reason.into());
+    let Some(e) = root.child("cacheSource") else {
+        return other("The file does not say where its data comes from.");
+    };
+    match e.attr("type").as_deref() {
+        Some("worksheet") => {}
+        Some("consolidation") => {
+            let own = ranges::read(e, |place| match place.rel_id("id") {
+                None => cells(place),
+                Some(_) => other("It is in another workbook."),
+            });
+            return own.map_or_else(
+                || other("Its data is put together from several ranges, and some of them are not in this workbook."),
+                Source::Ranges,
+            );
+        }
+        _ => {
+            let id = e.index("connectionId");
+            let name = id.and_then(|id| around.connections.get(&id));
+            return Source::Other(match name {
+                Some(name) => {
+                    format!("Its data comes from a connection outside the workbook, \"{name}\".")
+                }
+                None => "Its data comes from a connection outside the workbook.".into(),
+            });
+        }
+    }
+    let Some(place) = e.child("worksheetSource") else {
+        return other("The file does not say where its data comes from.");
+    };
+    if place.rel_id("id").is_some() {
+        return outside::linked(place, around.links, cells(place));
+    }
+    cells(place)
 }
 
 fn group(e: &Element, own: usize, date1904: bool) -> Option<Group> {
@@ -135,6 +169,7 @@ pub fn cache(
     part: &str,
     id: u32,
     records_part: Option<String>,
+    around: &Around,
     styles: &StyleSheet,
     date1904: bool,
 ) -> Cache {
@@ -171,7 +206,7 @@ pub fn cache(
             .is_some_and(|g| fields.get(g.base).is_none_or(|b| !b.is_stored))
     });
     let obstacle = if has("cacheHierarchies") || has("dimensions") {
-        Some("It is based on a data model or an OLAP cube, which only Excel can calculate.")
+        Some(NO_CUBE)
     } else if points_nowhere {
         Some("It groups a field in a way that only Excel can calculate.")
     } else {
@@ -181,7 +216,7 @@ pub fn cache(
         id,
         part: part.to_owned(),
         records_part,
-        source: source(root),
+        source: source(root, around),
         fields,
         calculated: Vec::new(),
         obstacle: obstacle.map(str::to_owned),
@@ -449,8 +484,7 @@ pub fn pivot(
         obstacle = Some("It has a filter that only Excel can work out.");
     }
     if root.child("pivotHierarchies").is_some() {
-        obstacle =
-            Some("It is based on a data model or an OLAP cube, which only Excel can calculate.");
+        obstacle = Some(NO_CUBE);
     }
     let style = root.child("pivotTableStyleInfo");
     let depth = rows.len().max(columns.len());
@@ -539,6 +573,11 @@ pub fn read_all(
     book: &mut Workbook,
 ) -> Result<(), String> {
     let ids = cache_ids(workbook, &package.relationships(workbook_part)?);
+    let connections = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        outside::connections(package, workbook_part)
+    };
     let mut caches: HashMap<String, Arc<Cache>> = HashMap::new();
     let mut left = MAX_PIVOTS;
     for index in 0..book.sheets.len() {
@@ -554,7 +593,7 @@ pub fn read_all(
             let read = one(
                 package,
                 &link.target,
-                &ids,
+                (&ids, &connections),
                 &mut caches,
                 styles,
                 book.date1904,
@@ -582,7 +621,7 @@ pub fn read_all(
 fn one(
     package: &mut Package<'_>,
     part: &str,
-    ids: &HashMap<String, u32>,
+    (ids, connections): (&HashMap<String, u32>, &HashMap<usize, String>),
     caches: &mut HashMap<String, Arc<Cache>>,
     styles: &StyleSheet,
     date1904: bool,
@@ -599,12 +638,17 @@ fn one(
             let own = package.document(&target).ok()??;
             let links = package.relationships(&target).ok()?;
             let records = links
-                .into_iter()
+                .iter()
                 .find(|l| l.kind == "pivotCacheRecords" && !l.external)
-                .map(|l| l.target)
+                .map(|l| l.target.clone())
                 .filter(|p| package.contains(p));
             let id = ids.get(&target).copied()?;
-            let cache = Arc::new(self::cache(&own, &target, id, records, styles, date1904));
+            let around = Around {
+                links: &links,
+                connections,
+            };
+            let cache = self::cache(&own, &target, id, records, &around, styles, date1904);
+            let cache = Arc::new(cache);
             caches.insert(target, cache.clone());
             cache
         }

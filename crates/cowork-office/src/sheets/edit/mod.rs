@@ -31,10 +31,10 @@ use super::sheet_xml::{SheetXml, text_element};
 use super::styles::StyleSheet;
 use super::xlsx::{KnownParts, XlsxFile};
 use super::xml::{Document, Element};
-pub use clip::{DrawingClip, Which, link_address};
+pub use clip::{DrawingClip, Which, file_name, link_address};
 use objects::TableFile;
 pub use ops::{EditOp, USAGE, parse_ops};
-pub use pivots::is_in_the_way;
+pub use pivots::{is_in_the_way, needs_place};
 
 /// Operations in one call.
 pub const MAX_OPS: usize = 50_000;

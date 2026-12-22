@@ -441,8 +441,15 @@ fn more_rows(pivot: &Pivot, k: &Kit, t: &ThemeTokens) -> Vec<El> {
     let delete = item("Delete pivot table", |s, _| delete(s))
         .danger(true)
         .build(k, t);
-    if pivot.why_fixed().is_some() {
+    let source = MenuRow::new("Change data…").on_click_tx(|s, tx: &mut Tx| {
+        close(s);
+        choose_source(s, tx);
+    });
+    if pivot.why_only_excel().is_some() {
         return vec![delete];
+    }
+    if pivot.lacks_data() {
+        return vec![source.build(k, t), delete];
     }
     let sets = |label: &str, is_on: bool, settings: Value| {
         item(label, move |s, _| wish(s, settings.clone()))
@@ -455,10 +462,6 @@ fn more_rows(pivot: &Pivot, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         (false, _) => "tabular",
     };
     let form = |label: &str, name: &str| sets(label, layout == name, json!({"layout": name}));
-    let source = MenuRow::new("Change data…").on_click_tx(|s, tx: &mut Tx| {
-        close(s);
-        choose_source(s, tx);
-    });
     vec![
         source.build(k, t),
         base::menu_separator(t),

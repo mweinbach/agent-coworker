@@ -7,6 +7,7 @@ use super::cells::{Content, read_color, read_content, read_look};
 use super::chart::{KINDS, NewChart, NewSeries};
 use super::drawings::new_anchor;
 use super::ops::{Action, BorderSpec, Look, Rule, SeriesSpec};
+use super::pivots::Chosen;
 use super::sheets::WORKBOOK_ORDER;
 use super::structure::{bounds, each_rule, resize_columns};
 use super::{Editor, element, format_number, split_range};
@@ -180,6 +181,22 @@ impl Editor<'_> {
                 name,
                 sheet,
                 overwrite,
+                from_file: Some(file),
+                source,
+                data,
+            } => {
+                let chosen = Chosen {
+                    file,
+                    data: data.as_deref(),
+                    place: source.as_deref(),
+                };
+                self.refresh_from_file(name.as_deref(), sheet, &chosen, *overwrite)
+            }
+            Action::RefreshPivot {
+                name,
+                sheet,
+                overwrite,
+                ..
             } => self.refresh_pivots(name.as_deref(), sheet, *overwrite),
             Action::DeletePivot { name, sheet } => self.delete_pivot(name, sheet),
             Action::AddSlicer { .. } => self.add_slicer(action),

@@ -5,12 +5,13 @@ mod menus;
 mod panel;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use cowork_office::sheets::edit::is_in_the_way;
+use cowork_office::sheets::edit::{is_in_the_way, needs_place};
 use cowork_office::sheets::model::{Area, Sheet};
 use cowork_office::sheets::pivot::{Axis, Pivot, PivotItem, words};
-use rune::{El, TextEdit, Tx};
+use rune::{El, FileDialogOptions, TextEdit, Tx};
 use rune_kit::Kit;
 use serde_json::{Value, json};
 
@@ -26,6 +27,8 @@ pub(super) use panel::beside;
 
 const SOURCE: &str = "sheet-pivot-source";
 const BUTTON: &str = "sheet-pivot";
+/// The kinds of files that a pivot table can take its rows from.
+const DATA_FILES: [&str; 7] = ["xlsx", "xlsm", "xls", "xlsb", "ods", "csv", "tsv"];
 
 /// A list of fields in a pivot table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +86,12 @@ enum Task {
     },
     /// Other data for the pivot table.
     Source { pivot: Arc<Pivot>, source: TextEdit },
+    /// Where the data is in a chosen file with several sheets.
+    File {
+        pivot: Arc<Pivot>,
+        path: PathBuf,
+        source: TextEdit,
+    },
     /// The items that a field shows. Ends when the pivot table changes.
     Items {
         pivot: Arc<Pivot>,
@@ -118,7 +127,9 @@ impl SheetView {
     fn task(&self) -> Option<&Task> {
         self.pivots.task.as_ref().filter(|task| match task {
             Task::New { .. } => true,
-            Task::Source { pivot, .. } | Task::Items { pivot, .. } => self.is_in(pivot),
+            Task::Source { pivot, .. } | Task::File { pivot, .. } | Task::Items { pivot, .. } => {
+                self.is_in(pivot)
+            }
             Task::Form(form) => self.is_in(&form.pivot),
         })
     }
@@ -171,6 +182,18 @@ impl SheetView {
             What::Edit(ops) if is_in_the_way(message) => Some(ops.clone()),
             _ => None,
         };
+        let What::Edit(ops) = change else { return };
+        let path = ops.iter().find_map(|op| op["path"].as_str());
+        if let Some((path, pivot)) = path.zip(self.pivot().cloned())
+            && needs_place(message)
+        {
+            self.pivots.task = Some(Task::File {
+                pivot,
+                path: path.into(),
+                source: TextEdit::new(""),
+            });
+            self.pivots.is_closed = false;
+        }
     }
 
     /// Whether the error in the notice is about cells that a pivot table can replace.
@@ -186,6 +209,7 @@ pub(super) fn plain(error: &str) -> String {
         Some((what, _)) if is_in_the_way(error) => {
             format!("{what} Move them away, or replace them.")
         }
+        _ if needs_place(error) => error.replace("with \"source\"", "beside the cells"),
         _ => error.to_owned(),
     }
 }
@@ -259,10 +283,44 @@ fn set_field(s: &mut AppState, field: &str, settings: Value) {
     wish(s, json!({"fields": {field: settings}}));
 }
 
-pub(super) fn refresh(s: &mut AppState) {
-    if let Some(op) = view(s).and_then(|v| op(v, "refresh_pivot", json!({}))) {
-        make(s, vec![op]);
+/// Reads the data again, from a file that the person chooses when it is not in this workbook.
+fn refresh(s: &mut AppState, tx: &mut Tx) {
+    let Some(pivot) = view(s).and_then(|v| v.pivot()).cloned() else {
+        return;
+    };
+    if !pivot.cache.source.is_outside() {
+        if let Some(op) = view(s).and_then(|v| op(v, "refresh_pivot", json!({}))) {
+            make(s, vec![op]);
+        }
+        return;
     }
+    let options = FileDialogOptions {
+        title: format!("Choose the file with the data of {}", pivot.name),
+        filters: vec![(
+            "Workbooks and tables".into(),
+            DATA_FILES.map(String::from).to_vec(),
+        )],
+        ..Default::default()
+    };
+    tx.open_file(options, move |s: &mut AppState, answer, _| {
+        let path = match answer {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(err) => {
+                if let Some(v) = view_mut(s) {
+                    v.error = Some(format!("Could not choose a file. {err}"));
+                }
+                return;
+            }
+        };
+        // Another file or cell can be in use by now.
+        let op = view(s)
+            .filter(|v| v.is_in(&pivot))
+            .and_then(|v| op(v, "refresh_pivot", json!({"path": path})));
+        if let Some(op) = op {
+            make(s, vec![op]);
+        }
+    });
 }
 
 fn delete(s: &mut AppState) {
@@ -536,6 +594,11 @@ fn finish_form(s: &mut AppState, tx: &mut Tx) {
         Some(Task::Source { source, .. }) => {
             op(v, "change_pivot", json!({"source": source.text.trim()}))
         }
+        Some(Task::File { path, source, .. }) => op(
+            v,
+            "refresh_pivot",
+            json!({"path": path, "source": source.text.trim()}),
+        ),
         Some(Task::Form(form)) => match form.wish() {
             Ok(wish) => op(v, "change_pivot", wish),
             Err(message) => {
@@ -577,13 +640,21 @@ pub(super) fn button(v: &SheetView, k: &Kit, t: &ThemeTokens) -> El {
         .key(BUTTON)
 }
 
+fn refresh_label(pivot: &Pivot) -> &'static str {
+    if pivot.cache.source.is_outside() {
+        "Refresh from file…"
+    } else {
+        "Refresh pivot table"
+    }
+}
+
 /// The rows for a pivot table in the menu of the cells.
 pub(super) fn cell_rows(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
     let Some(pivot) = v.pivot() else {
         return Vec::new();
     };
-    let refresh = sheet_menus::item("Refresh pivot table", |s, _| refresh(s))
-        .disabled(pivot.why_fixed().is_some());
+    let refresh =
+        sheet_menus::item(refresh_label(pivot), refresh).disabled(pivot.why_only_excel().is_some());
     let mut rows = vec![refresh.build(k, t)];
     if !v.shows_panel() {
         rows.push(sheet_menus::item("Show pivot table fields", |s, _| show(s)).build(k, t));

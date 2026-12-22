@@ -166,7 +166,10 @@ fn finish(columns: &mut [Vec<u32>], stored: &[usize], lists: &mut [Interner], re
 /// The cells with the headings and rows of a source.
 pub fn source_area(book: &Workbook, source: &Source) -> Result<(usize, Area), String> {
     let (sheet, area) = match source {
-        Source::Other(reason) => return Err(reason.clone()),
+        Source::Ranges(_) | Source::File { .. } | Source::Other(_) => {
+            let reason = source.why_unread();
+            return Err(reason.unwrap_or_else(|| "Its data is in several ranges.".into()));
+        }
         Source::Range { sheet, area } => {
             let index = book.sheet_index(sheet).ok_or_else(|| {
                 format!("The data of the pivot table was on the sheet \"{sheet}\", which is gone. Choose other cells for it.")
@@ -274,8 +277,18 @@ pub type Moves = Vec<Option<Vec<Option<u32>>>>;
 pub fn from_source(
     old: &Cache,
     book: &Workbook,
-    keeps: impl Fn(usize) -> bool,
+    keeps: &dyn Fn(usize) -> bool,
 ) -> Result<Fresh, String> {
+    if let Source::Ranges(parts) = &old.source {
+        let (gathered, source) = super::ranges::gather(book, parts, old)?;
+        let inner = Cache {
+            source,
+            ..old.clone()
+        };
+        let mut fresh = from_source(&inner, &gathered, keeps)?;
+        fresh.cache.source = old.source.clone();
+        return Ok(fresh);
+    }
     let (sheet, area) = source_area(book, &old.source)?;
     if area.rows() < 2 {
         return Err(
@@ -299,7 +312,7 @@ pub fn from_source(
         let field = known.map(|f| &old.fields[f]);
         // Calculated items are only in the list, so it has to stay.
         let has_formulas = old.calculated.iter().any(|c| Some(c.field) == known);
-        let keeps = has_formulas || known.is_some_and(&keeps);
+        let keeps = has_formulas || known.is_some_and(keeps);
         lists.push(Interner::new(match field {
             Some(field) if keeps => &field.items,
             _ => &[],

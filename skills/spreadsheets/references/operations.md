@@ -252,7 +252,7 @@ Give only what changes. "rows", "columns", "filters", and "values" are complete 
 {"op":"refresh_pivot","name":"PivotTable1"}
 ```
 
-Reads the data again. Without a name, all pivot tables are refreshed, or those of "sheet".
+Reads the data again. Without a name, all pivot tables are refreshed, or those of "sheet". A pivot table on another workbook, a database, or another connection takes new rows from a workbook or CSV file with "from_file": "sales.xlsx", and "source" such as "Data!A1:F200" when the file has several sheets. The columns need the same headings. Without that, its layout, filters, and sorting still work, with the copy of the data in the file.
 
 `add_slicer`
 

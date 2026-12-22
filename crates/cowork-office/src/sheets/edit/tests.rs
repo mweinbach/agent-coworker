@@ -12,6 +12,7 @@ mod moving;
 mod pivot_files;
 mod pivot_filters;
 mod pivot_items;
+mod pivot_outside;
 mod pivots;
 mod slicers;
 

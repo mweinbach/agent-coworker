@@ -410,6 +410,12 @@ pub enum Action {
         sheet: Option<String>,
         #[serde(default)]
         overwrite: bool,
+        /// The name of a chosen file with new rows for data that is outside the workbook.
+        from_file: Option<String>,
+        /// Where the rows are in that file.
+        source: Option<String>,
+        /// The file as base64. Whoever has the files reads it.
+        data: Option<String>,
     },
     DeletePivot {
         name: String,
@@ -700,7 +706,7 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "refresh_pivot",
         r#"{"op":"refresh_pivot","name":"PivotTable1"}"#,
-        r#"Reads the data again. Without a name, all pivot tables are refreshed, or those of "sheet"."#,
+        r#"Reads the data again. Without a name, all pivot tables are refreshed, or those of "sheet". A pivot table on another workbook, a database, or another connection takes new rows from a workbook or CSV file with "from_file": "sales.xlsx", and "source" such as "Data!A1:F200" when the file has several sheets. The columns need the same headings. Without that, its layout, filters, and sorting still work, with the copy of the data in the file."#,
     ),
     (
         "add_slicer",

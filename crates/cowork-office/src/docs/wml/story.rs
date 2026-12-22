@@ -125,6 +125,16 @@ impl Story {
         }
     }
 
+    /// Whether there is something in the paragraph that has not ended yet.
+    pub fn has_text(&self) -> bool {
+        !self.inline.is_empty()
+    }
+
+    /// The first id that is not used yet.
+    pub fn next_id(&self) -> u32 {
+        self.next_id
+    }
+
     fn end_text(&mut self) {
         if let Some(tag) = self.text.take() {
             let _ = write!(self.inline, "</w:{tag}>");

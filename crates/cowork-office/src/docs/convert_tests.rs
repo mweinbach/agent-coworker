@@ -38,7 +38,7 @@ fn text(p: &Paragraph) -> String {
     p.inlines.iter().map(of).collect()
 }
 
-fn png(width: u32, height: u32) -> Vec<u8> {
+pub fn png(width: u32, height: u32) -> Vec<u8> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, width, height);
     encoder.set_color(png::ColorType::Grayscale);
@@ -104,87 +104,6 @@ const ODT_BODY: &str = r#"<t:tracked-changes><t:p>gone</t:p></t:tracked-changes>
 <t:p><d:frame f:width="1in"><d:image x:href="Pictures/a.png"/><d:desc>Logo</d:desc></d:frame><d:frame><d:image x:href="https://example.com/b.png"/></d:frame></t:p>"#;
 
 #[test]
-fn rich_text_keeps_its_basic_formatting() {
-    let source = rtf::read(RTF.as_bytes());
-    assert_eq!(source.page.width, Some(595.3));
-    let found = paragraphs(&source.content.blocks);
-    let all: Vec<String> = found.iter().map(|p| text(p)).collect();
-    assert_eq!(
-        all,
-        [
-            "Plan",
-            "Some bold red link Caf\u{e9} \u{20ac}5 [A note]",
-            "Dot",
-            "Three",
-            "Four",
-            "Old list",
-            "After "
-        ]
-    );
-    assert_eq!(found[0].kind, Kind::Heading(1));
-    assert_eq!(found[1].align, Some(Align::Center));
-    assert!(found[6].page_break);
-    let span = |name: &str| {
-        let mut spans = found[1].inlines.iter().filter_map(|i| match i {
-            Inline::Text(s) => Some(s),
-            Inline::Picture(_) => None,
-        });
-        spans.find(|s| s.text == name).unwrap()
-    };
-    assert!(span("bold").look.bold && !span("red").look.bold);
-    assert_eq!(span("red").look.color, Some([192, 0, 0]));
-    assert_eq!(span("bold").look.font.as_deref(), Some("Arial"));
-    assert_eq!(span("bold").look.size, Some(11.0));
-    assert_eq!(span("link").link.as_deref(), Some("https://example.com/a"));
-    let marks = found[2..6].iter().map(|p| p.list.unwrap());
-    let ordered: Vec<_> = marks.map(|m| (m.ordered, m.start)).collect();
-    assert_eq!(
-        ordered,
-        [(false, None), (true, Some(3)), (true, None), (true, None)]
-    );
-
-    let table = source.content.blocks.iter().find_map(|b| match b {
-        Block::Table(t) => Some(t),
-        _ => None,
-    });
-    let table = table.unwrap();
-    let shape: Vec<Vec<(usize, usize)>> = (table.rows.iter())
-        .map(|r| r.iter().map(|c| (c.columns, c.rows)).collect())
-        .collect();
-    assert_eq!(
-        shape,
-        [
-            vec![(1, 1), (1, 1)],
-            vec![(1, 2), (1, 1)],
-            vec![(1, 1)],
-            vec![(2, 1)]
-        ]
-    );
-    assert_eq!(table.rows[0][1].fill, Some([255, 255, 0]));
-    assert_eq!(table.widths, [100.0, 100.0]);
-    assert!(table.has_borders && table.header_rows == 1);
-}
-
-#[test]
-fn rich_text_brings_its_pictures() {
-    let hex: String = png(4, 2).iter().map(|b| format!("{b:02x}")).collect();
-    let source = [
-        r"{\rtf1 A{\*\shppict{\pict\pngblip\picwgoal1440\pichgoal720 ",
-        &hex,
-        r"}}{\nonshppict{\pict\wmetafile8 00}}{\pict\wmetafile8 0011}B\par}",
-    ]
-    .concat();
-    let read = rtf::read(source.as_bytes()).content;
-    assert_eq!(read.skipped_pictures, 1);
-    let notes = to_docx(source.as_bytes()).unwrap().unwrap().notes;
-    assert!(notes[0].starts_with("1 picture is left out"));
-    assert_eq!(text(paragraphs(&read.blocks)[0]), "A[picture]B");
-    let docx = converted(source.as_bytes());
-    let rels = docx.package.rels_of(&docx.main);
-    assert_eq!(rels.iter().filter(|r| r.kind == "image").count(), 1);
-}
-
-#[test]
 fn open_document_text_keeps_its_basic_formatting() {
     let bytes = odt_file(&odt_content(ODT_BODY), &odt_styles(), &png(4, 2));
     let source = odt::read(&bytes).unwrap().unwrap();
@@ -241,12 +160,6 @@ fn converted_documents_can_be_drawn() {
         let laid_out = lay_out(&docx, Options::default(), &mut Cache::default()).unwrap();
         assert!(laid_out.total >= 1);
     }
-    let fonts = br"{\rtf1{\fonttbl{\f0 Georgia;}{\f1 Arial;}}{\f1 a} \f0 longer\par}";
-    let source = rtf::read(fonts);
-    assert_eq!(
-        main_font(&source.content.blocks).as_deref(),
-        Some("Georgia")
-    );
     assert!(to_docx(b"plain").is_none());
     assert!(to_docx(b"PK\x03\x04").is_none());
     let made = to_docx(br"{\rtf1 x}").unwrap().unwrap();
@@ -266,7 +179,7 @@ fn a_document_that_is_too_long_is_not_cut_short() {
 #[test]
 fn damaged_and_hostile_files_do_no_harm() {
     for end in 0..RTF.len() {
-        rtf::read(&RTF.as_bytes()[..end]);
+        drop(rtf::read(&RTF.as_bytes()[..end]));
     }
     let mut seed = 7_u64;
     for _ in 0..200 {

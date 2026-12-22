@@ -1,24 +1,13 @@
 //! Smaller tables of the file: settings, properties, comments, bookmarks, and form fields.
 
 use super::super::codepage;
-use super::super::wml::Properties;
+use super::super::wml::{Properties, date};
 use super::bytes::{Plc, part, strings, u8_at, u16_at, u32_at, wide_text};
 use super::file::{File, Table};
 use super::streams::Streams;
 
 /// Names and titles longer than this are cut.
 const MAX_NAME: usize = 1000;
-
-/// A date and time in the form `2020-01-31T12:00:00Z`. Files don't say the time zone.
-pub fn date(value: u32) -> Option<String> {
-    let bits = |from: u32, count: u32| (value >> from) & ((1 << count) - 1);
-    let (minute, hour, day, month) = (bits(0, 6), bits(6, 5), bits(11, 5), bits(16, 4));
-    let valid = minute < 60 && hour < 24 && day > 0 && (1..=12).contains(&month);
-    valid.then(|| {
-        let year = 1900 + bits(20, 9);
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:00Z")
-    })
-}
 
 /// Document settings that change how it looks or how it is edited.
 #[derive(Debug, Default)]

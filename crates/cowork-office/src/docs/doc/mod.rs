@@ -23,6 +23,7 @@ mod tests;
 mod text;
 mod walk;
 
+use super::convert::left_out;
 use super::wml::{Parts, number_format};
 
 use self::details::Settings;
@@ -51,17 +52,7 @@ pub fn read(bytes: &[u8]) -> Result<(Parts, Vec<String>), String> {
     let comments = walker.comments()?;
     let bands = walker.bands(&mut sections, settings.separators)?;
     let body = walker.body(&sections)?;
-    let mut notes = Vec::new();
-    match drawings.skipped() {
-        0 => {}
-        1 => notes.push("1 picture is left out because it can't be read.".into()),
-        n => notes.push(format!(
-            "{n} pictures are left out because they can't be read."
-        )),
-    }
-    if walker.has_objects {
-        notes.push("Embedded objects show as pictures.".into());
-    }
+    let notes = left_out(drawings.skipped(), walker.has_objects);
     let styles_out = styles.write(&|list, level| walker.lists.number(list, level));
     let page = sections.pop().unwrap_or_default().page;
     let parts = Parts {

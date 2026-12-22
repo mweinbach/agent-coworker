@@ -8,9 +8,10 @@ use std::sync::Arc;
 use crate::zip_guard::MAX_OOXML_TEXT_CHARS;
 
 use super::super::codepage;
+use super::super::convert::TOO_LONG;
 use super::super::wml::{
     Anchor, Change, Comment, Drawing, Finished, List, ListUse, Look, Media, Note, Place, Position,
-    Section, Stamp, Story,
+    Section, Stamp, Story, date, is_plain_field,
 };
 use super::bytes::{Plc, i32_at, part, u16_at, u32_at};
 use super::details::{self, CommentHead};
@@ -25,7 +26,6 @@ use super::sprm;
 use super::styles::Styles;
 use super::text::{Changes, Said, Text};
 
-pub const TOO_LONG: &str = "The document is too long to show with its formatting.";
 /// Looks that are kept to be used again.
 const MAX_LOOKS: usize = 20_000;
 /// XML of all parts together.
@@ -525,7 +525,7 @@ impl<'a> Walker<'a> {
         let stamp = self.stamps.entry(by).or_insert_with(|| {
             Arc::new(Stamp {
                 author: authors.get(usize::from(by.0)).cloned().unwrap_or_default(),
-                date: details::date(by.1),
+                date: date(by.1),
             })
         });
         stamp.clone()
@@ -715,8 +715,7 @@ impl<'a> Walker<'a> {
         let code = &ahead[1..ahead.len().min(40)];
         let code = self.decode(code, here.page);
         let name = code.split_whitespace().next().unwrap_or_default();
-        let plain = ["FORMCHECKBOX", "FORMDROPDOWN", "EMBED", "SHAPE", "CONTROL"];
-        if hidden || plain.iter().any(|p| name.eq_ignore_ascii_case(p)) {
+        if hidden || is_plain_field(name) {
             return Field::PlainCode(None);
         }
         story.begin_field(&here.out);

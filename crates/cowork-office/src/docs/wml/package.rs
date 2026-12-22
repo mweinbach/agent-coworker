@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::zip_guard::MAX_OOXML_TEXT_CHARS;
 
+use super::super::convert::TOO_LONG;
 use super::super::package::{self, REL};
 use super::super::xml::escape;
 use super::lists::{List, ListUse, numbering};
@@ -196,7 +197,7 @@ impl Parts {
     /// The document as a .docx file.
     pub fn build(self) -> Result<Vec<u8>, String> {
         if self.body.xml.len() > MAX_OOXML_TEXT_CHARS - 10_000 {
-            return Err("The document is too long to show with its formatting.".into());
+            return Err(TOO_LONG.into());
         }
         let mut files = Files::default();
         files.part(

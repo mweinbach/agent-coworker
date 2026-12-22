@@ -6,7 +6,7 @@ use std::io::Read as _;
 
 use flate2::read::ZlibDecoder;
 
-use super::super::wml::{Content, Drawing, Finished, Media, Shape};
+use super::super::wml::{Content, Drawing, Finished, Media, Shape, bitmap_file, placeable, preset};
 use super::bytes::{i16_at, i32_at, part, u8_at, u16_at, u32_at};
 use super::file::{File, Table};
 
@@ -235,48 +235,6 @@ fn blip(record: Record<'_>) -> Option<Vec<u8>> {
         bytes = placeable(&bytes, area, units * 914_400 / width.max(1));
     }
     (!bytes.is_empty()).then_some(bytes)
-}
-
-/// Puts the head on a Windows metafile that says how large it is. Without it nothing would.
-fn placeable(bytes: &[u8], area: [i32; 4], units_per_inch: i64) -> Vec<u8> {
-    let short = |v: i32| v.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
-    let mut out = vec![0xd7, 0xcd, 0xc6, 0x9a, 0, 0];
-    for side in area {
-        out.extend(short(side).to_le_bytes());
-    }
-    out.extend((units_per_inch.clamp(1, 65_535) as u16).to_le_bytes());
-    out.extend([0; 4]);
-    let sum = out.as_chunks::<2>().0.iter();
-    let sum = sum.fold(0, |sum, c| sum ^ u16::from_le_bytes(*c));
-    out.extend(sum.to_le_bytes());
-    out.extend(bytes);
-    out
-}
-
-/// A bitmap as a file. These are stored without their first 14 bytes.
-fn bitmap_file(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.starts_with(b"BM") {
-        return Some(bytes.to_vec());
-    }
-    let head = u32_at(bytes, 0)? as usize;
-    let (depth, packing, colors) = if head == 12 {
-        (u16_at(bytes, 10)?, 0, 0)
-    } else {
-        (u16_at(bytes, 14)?, u32_at(bytes, 16)?, u32_at(bytes, 32)?)
-    };
-    let colors = match depth {
-        1..=8 if colors == 0 || colors > 256 => 1 << depth,
-        _ => colors.min(256) as usize,
-    };
-    let entry = if head == 12 { 3 } else { 4 };
-    let masks = if packing == 3 && head == 40 { 12 } else { 0 };
-    let start = 14 + head.min(bytes.len()) + colors * entry + masks;
-    let mut out = b"BM".to_vec();
-    out.extend((bytes.len() as u32).wrapping_add(14).to_le_bytes());
-    out.extend([0; 4]);
-    out.extend((start as u32).to_le_bytes());
-    out.extend(bytes);
-    Some(out)
 }
 
 /// Everything in the file's drawing layer.
@@ -689,70 +647,4 @@ fn word_art(text: &str, color: Option<[u8; 3]>) -> String {
         story.end_para(0, &para, &look, None);
     }
     story.finish().xml
-}
-
-/// The name of a shape in the newer format.
-fn preset(kind: u16) -> &'static str {
-    match kind {
-        2 => "roundRect",
-        3 => "ellipse",
-        4 => "diamond",
-        5 => "triangle",
-        6 => "rtTriangle",
-        7 => "parallelogram",
-        8 => "trapezoid",
-        9 => "hexagon",
-        10 => "octagon",
-        11 => "plus",
-        12 => "star5",
-        13 => "rightArrow",
-        15 => "homePlate",
-        16 => "cube",
-        19 => "arc",
-        20 => "line",
-        22 => "can",
-        23 => "donut",
-        32 => "straightConnector1",
-        33 => "bentConnector2",
-        34 => "bentConnector3",
-        38 => "curvedConnector3",
-        55 => "chevron",
-        56 => "pentagon",
-        61 => "wedgeRectCallout",
-        62 => "wedgeRoundRectCallout",
-        63 => "wedgeEllipseCallout",
-        65 => "foldedCorner",
-        66 => "leftArrow",
-        67 => "downArrow",
-        68 => "upArrow",
-        69 => "leftRightArrow",
-        70 => "upDownArrow",
-        73 => "lightningBolt",
-        74 => "heart",
-        84 => "bevel",
-        85 => "leftBracket",
-        86 => "rightBracket",
-        87 => "leftBrace",
-        88 => "rightBrace",
-        96 => "smileyFace",
-        97 => "verticalScroll",
-        98 => "horizontalScroll",
-        106 => "cloudCallout",
-        109 => "flowChartProcess",
-        110 => "flowChartDecision",
-        111 => "flowChartInputOutput",
-        112 => "flowChartPredefinedProcess",
-        113 => "flowChartInternalStorage",
-        114 => "flowChartDocument",
-        115 => "flowChartMultidocument",
-        116 => "flowChartTerminator",
-        117 => "flowChartPreparation",
-        118 => "flowChartManualInput",
-        119 => "flowChartManualOperation",
-        120 => "flowChartConnector",
-        177 => "flowChartOffpageConnector",
-        183 => "sun",
-        184 => "moon",
-        _ => "rect",
-    }
 }

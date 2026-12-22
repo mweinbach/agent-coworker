@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::super::codepage;
-use super::super::wml::{self, Chars, Para, Style, StyleKind};
+use super::super::wml::{self, Chars, Para, Style, StyleKind, style_id};
 use super::bytes::{part, u8_at, u16_at, wide_text};
 use super::file::{File, Table};
 use super::looks::{CharLook, Fonts, Names, ParaLook, apply_chars, apply_para};
@@ -167,26 +167,6 @@ pub fn read_fonts(file: &File) -> Fonts {
         at += size;
     }
     Fonts { list }
-}
-
-/// A style id made from its name, as Word does.
-fn style_id(name: &str, used: &mut HashSet<String>) -> Arc<str> {
-    let mut id = String::new();
-    for word in name.split(|c: char| !c.is_alphanumeric()) {
-        let mut chars = word.chars();
-        id.extend(chars.next().into_iter().flat_map(char::to_uppercase));
-        id.push_str(chars.as_str());
-    }
-    if id.is_empty() {
-        id.push_str("Style");
-    }
-    let stem = id.clone();
-    let mut number = 1;
-    while !used.insert(id.clone()) {
-        number += 1;
-        id = format!("{stem}{number}");
-    }
-    id.into()
 }
 
 /// The on and off settings of `top`, and those of `under` where it has none.

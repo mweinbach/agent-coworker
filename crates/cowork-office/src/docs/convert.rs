@@ -24,7 +24,7 @@ pub struct Converted {
     pub notes: Vec<String>,
 }
 
-const RTF: &[u8] = b"{\\rtf";
+pub(super) const TOO_LONG: &str = "The document is too long to show with its formatting.";
 
 /// A page setting in points, if it makes sense.
 pub(super) fn page_length(points: f32, least: f32) -> Option<f32> {
@@ -33,27 +33,39 @@ pub(super) fn page_length(points: f32, least: f32) -> Option<f32> {
 
 /// Whether [`to_docx`] has something to do, going by the contents.
 pub fn is_convertible(bytes: &[u8]) -> bool {
-    doc::is_doc(bytes) || bytes.starts_with(RTF) || odt::is_odt(bytes)
+    doc::is_doc(bytes) || rtf::is_rtf(bytes) || odt::is_odt(bytes)
 }
 
 /// The file as a Word document, when it is an .rtf or .odt file going by its contents. Text,
 /// headings, lists, tables, links, and pictures come along. Headers, footers, comments, and exact
 /// spacing don't.
 pub fn to_docx(bytes: &[u8]) -> Option<Result<Converted, String>> {
-    if doc::is_doc(bytes) {
-        return Some(doc::read(bytes).and_then(|(parts, notes)| {
+    if doc::is_doc(bytes) || rtf::is_rtf(bytes) {
+        let read = match rtf::is_rtf(bytes) {
+            true => rtf::read(bytes),
+            false => doc::read(bytes),
+        };
+        return Some(read.and_then(|(parts, notes)| {
             Ok(Converted {
                 bytes: parts.build()?,
                 notes,
             })
         }));
     }
-    let source = if bytes.starts_with(RTF) {
-        Ok(rtf::read(bytes))
-    } else {
-        odt::read(bytes)?
+    Some(odt::read(bytes)?.and_then(|source| write(&source)))
+}
+
+/// Says what a reader of the new document would miss.
+pub(super) fn left_out(pictures: usize, has_objects: bool) -> Vec<String> {
+    let pictures = match pictures {
+        0 => None,
+        1 => Some("1 picture is left out because it can't be read.".to_owned()),
+        n => Some(format!(
+            "{n} pictures are left out because they can't be read."
+        )),
     };
-    Some(source.and_then(|source| write(&source)))
+    let objects = has_objects.then(|| "Embedded objects show as pictures.".to_owned());
+    pictures.into_iter().chain(objects).collect()
 }
 
 /// The font of most of the text, for what has none of its own, such as list numbers.
@@ -77,7 +89,7 @@ fn main_font(blocks: &[Block]) -> Option<String> {
 
 fn write(source: &Source) -> Result<Converted, String> {
     if source.content.is_cut {
-        return Err("The document is too long to show with its formatting.".into());
+        return Err(TOO_LONG.into());
     }
     let blank = NewDocument {
         markdown: Some(String::new()),
@@ -124,19 +136,12 @@ fn write(source: &Source) -> Result<Converted, String> {
         editor.fill_with(&at, &source.content)?;
     }
     editor.finish()?;
-    let notes = match source.content.skipped_pictures {
-        0 => Vec::new(),
-        1 => vec!["1 picture is left out because it can't be read.".into()],
-        n => vec![format!(
-            "{n} pictures are left out because they can't be read."
-        )],
-    };
     Ok(Converted {
         bytes: editor.docx.save()?,
-        notes,
+        notes: left_out(source.content.skipped_pictures, false),
     })
 }
 
 #[cfg(test)]
 #[path = "convert_tests.rs"]
-mod tests;
+pub mod tests;

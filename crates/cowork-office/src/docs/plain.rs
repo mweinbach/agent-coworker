@@ -12,8 +12,9 @@ pub fn text(bytes: &[u8]) -> Option<Result<String, String>> {
     if super::doc::is_doc(bytes) {
         return Some(super::doc::plain_text(bytes).map(|text| tidy(&text)));
     }
-    if bytes.starts_with(b"{\\rtf") {
-        return Some(Ok(rtf(bytes)));
+    if super::rtf::is_rtf(bytes) {
+        let text = super::rtf::plain_text(bytes, MAX_OOXML_TEXT_CHARS);
+        return Some(Ok(tidy(&text)));
     }
     let mut zip = open_bounded_zip(bytes).ok()?;
     if zip.contains_part("word/document.xml") || !zip.contains_part("mimetype") {
@@ -24,21 +25,6 @@ pub fn text(bytes: &[u8]) -> Option<Result<String, String>> {
         return None;
     }
     Some(read_zip_text(&mut zip, "content.xml").and_then(|xml| odt(&xml)))
-}
-
-/// Windows-1252, which these formats use for text that is not Unicode.
-pub(super) fn ansi(byte: u8) -> char {
-    const HIGH: [char; 32] = [
-        '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}',
-        '\u{2021}', '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8d}', '\u{17d}',
-        '\u{8f}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}',
-        '\u{2014}', '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}', '\u{9d}', '\u{17e}',
-        '\u{178}',
-    ];
-    match byte {
-        0x80..=0x9f => HIGH[usize::from(byte - 0x80)],
-        _ => char::from(byte),
-    }
 }
 
 /// Trims lines and leaves at most one empty line between them.
@@ -56,151 +42,6 @@ fn tidy(text: &str) -> String {
     out.truncate(out.trim_end().len());
     out.push('\n');
     out
-}
-
-fn rtf(bytes: &[u8]) -> String {
-    #[derive(Clone, Copy)]
-    struct State {
-        skip: bool,
-        /// Characters after a Unicode one that stand in for it.
-        spare: usize,
-    }
-    const HIDDEN: &[&str] = &[
-        "fonttbl",
-        "colortbl",
-        "stylesheet",
-        "info",
-        "pict",
-        "object",
-        "header",
-        "headerl",
-        "headerr",
-        "headerf",
-        "footer",
-        "footerl",
-        "footerr",
-        "footerf",
-        "listtable",
-        "listoverridetable",
-        "rsidtbl",
-        "themedata",
-        "fldinst",
-        "filetbl",
-        "revtbl",
-    ];
-    let mut out = String::new();
-    let mut state = State {
-        skip: false,
-        spare: 1,
-    };
-    let mut stack: Vec<State> = Vec::new();
-    let mut pending = 0;
-    let mut high = None;
-    let mut at = 0;
-    while at < bytes.len() && out.len() < MAX_OOXML_TEXT_CHARS {
-        let byte = bytes[at];
-        at += 1;
-        let mut emit = |c: char| {
-            if pending > 0 {
-                pending -= 1;
-            } else if !state.skip {
-                out.push(c);
-            }
-        };
-        match byte {
-            b'{' => {
-                // Deeper than any real file; the rest reads as if it were not nested.
-                if stack.len() < 10_000 {
-                    stack.push(state);
-                }
-                pending = 0;
-            }
-            b'}' => {
-                state = stack.pop().unwrap_or(state);
-                pending = 0;
-            }
-            b'\r' | b'\n' => {}
-            b'\\' => {
-                let Some(&next) = bytes.get(at) else { break };
-                if !next.is_ascii_alphabetic() {
-                    at += 1;
-                    match next {
-                        b'\'' => {
-                            let code = bytes
-                                .get(at..at + 2)
-                                .and_then(|h| std::str::from_utf8(h).ok())
-                                .and_then(|h| u8::from_str_radix(h, 16).ok());
-                            at += 2;
-                            if let Some(code) = code {
-                                emit(ansi(code));
-                            }
-                        }
-                        b'*' => state.skip = true,
-                        b'~' => emit('\u{a0}'),
-                        b'_' => emit('-'),
-                        b'\\' | b'{' | b'}' => emit(char::from(next)),
-                        b'\r' | b'\n' => emit('\n'),
-                        _ => {}
-                    }
-                    continue;
-                }
-                let start = at;
-                while bytes.get(at).is_some_and(u8::is_ascii_alphabetic) {
-                    at += 1;
-                }
-                let word = std::str::from_utf8(&bytes[start..at]).unwrap_or_default();
-                let digits = at;
-                if bytes.get(at) == Some(&b'-') {
-                    at += 1;
-                }
-                while bytes.get(at).is_some_and(u8::is_ascii_digit) {
-                    at += 1;
-                }
-                let value = std::str::from_utf8(&bytes[digits..at])
-                    .ok()
-                    .and_then(|n| n.parse::<i64>().ok());
-                if bytes.get(at) == Some(&b' ') {
-                    at += 1;
-                }
-                match word {
-                    "par" | "line" | "row" | "sect" | "page" => emit('\n'),
-                    "tab" => emit('\t'),
-                    "cell" => " | ".chars().for_each(emit),
-                    "emdash" => emit('\u{2014}'),
-                    "endash" => emit('\u{2013}'),
-                    "lquote" => emit('\u{2018}'),
-                    "rquote" => emit('\u{2019}'),
-                    "ldblquote" => emit('\u{201c}'),
-                    "rdblquote" => emit('\u{201d}'),
-                    "bullet" => emit('\u{2022}'),
-                    "u" => {
-                        // Stored as a signed 16-bit number; two make up a character beyond that.
-                        let unit = value.unwrap_or(0) as u16;
-                        let c = match (high.take(), unit) {
-                            (_, 0xd800..=0xdbff) => {
-                                high = Some(unit);
-                                None
-                            }
-                            (Some(first), 0xdc00..=0xdfff) => char::decode_utf16([first, unit])
-                                .next()
-                                .and_then(Result::ok),
-                            _ => char::from_u32(u32::from(unit)),
-                        };
-                        if let Some(c) = c.filter(|_| !state.skip) {
-                            out.push(c);
-                        }
-                        pending = state.spare;
-                    }
-                    "uc" => state.spare = value.unwrap_or(1).clamp(0, 16) as usize,
-                    "bin" => at = at.saturating_add(value.unwrap_or(0).max(0) as usize),
-                    _ if HIDDEN.contains(&word) => state.skip = true,
-                    _ => {}
-                }
-            }
-            _ => emit(ansi(byte)),
-        }
-    }
-    tidy(&out)
 }
 
 fn odt(source: &str) -> Result<String, String> {
@@ -296,7 +137,7 @@ mod tests {
     fn rich_text_reads_as_plain_lines() {
         let source = br"{\rtf1\ansi{\fonttbl{\f0 Arial;}}{\*\generator x;}\pard Caf\'e9 \b bold\b0\par {\header no}\u8364?5 \emdash \u-10179?\u-8704?\par a\cell b\cell\row}";
         assert_eq!(
-            rtf(source),
+            text(source).unwrap().unwrap(),
             "Caf\u{e9} bold\n\u{20ac}5 \u{2014}\u{1f600}\na | b |\n"
         );
     }
@@ -314,6 +155,6 @@ mod tests {
     fn damaged_files_give_an_error() {
         assert!(text(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1").unwrap().is_err());
         assert!(text(b"PK\x03\x04").is_none());
-        assert_eq!(rtf(b"{\\rtf1 \\'"), "\n");
+        assert_eq!(text(b"{\\rtf1 \\'").unwrap().unwrap(), "\n");
     }
 }

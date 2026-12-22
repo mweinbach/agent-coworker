@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use cowork_office::slides::{Playing, Transition, TransitionKind};
+use cowork_office::slides::{Command, Playing, Step, Timeline, Transition, TransitionKind};
 
+use super::reel::Cue;
 use super::scene::Scene;
 
 /// Without motion, one slide only fades into the next, and quickly.
@@ -31,6 +32,8 @@ pub(in super::super) struct Player {
     /// When the slide was there completely.
     arrived: f64,
     pub is_still: bool,
+    /// What video and sound have to do since these were last taken.
+    pub cues: Vec<Cue>,
     /// Something started or ran since the last frame, so its end has yet to be drawn.
     has_run: bool,
 }
@@ -83,11 +86,32 @@ impl Player {
 
     /// Starts what runs without a click.
     fn begin(&mut self) {
-        if let Some(act) = &mut self.act
-            && act.scene.timeline.starts_itself
-        {
-            act.playing.next(&act.scene.timeline, self.arrived);
+        let starts = |act: &Act| act.scene.timeline.starts_itself;
+        if self.act.as_ref().is_some_and(starts) {
+            let at = self.arrived;
+            self.start(at, |playing, timeline| playing.next(timeline, at));
         }
+    }
+
+    /// Starts the step that `pick` starts. Returns whether there was one.
+    fn start(
+        &mut self,
+        at: f64,
+        pick: impl for<'a> FnOnce(&mut Playing, &'a Timeline) -> Option<&'a Step>,
+    ) -> bool {
+        let Some(act) = &mut self.act else {
+            return false;
+        };
+        let step = pick(&mut act.playing, &act.scene.timeline);
+        let effects = step.into_iter().flat_map(|step| &step.effects);
+        self.cues.extend(effects.filter_map(|effect| {
+            Some(Cue {
+                at: at + f64::from(effect.begin),
+                shape: effect.shape.clone(),
+                command: effect.command?,
+            })
+        }));
+        step.is_some()
     }
 
     /// Ends the transition. Returns whether there was one.
@@ -106,25 +130,38 @@ impl Player {
         if self.arrive(now) {
             return true;
         }
-        let next = |act: &mut Act| act.playing.next(&act.scene.timeline, now).is_some();
-        self.act.as_mut().is_some_and(next)
+        self.start(now, |playing, timeline| playing.next(timeline, now))
     }
 
     /// Goes one step back. Returns false at the start of the slide.
     pub fn back(&mut self) -> bool {
         self.change = None;
-        let back = |act: &mut Act| act.playing.back(&act.scene.timeline);
-        self.act.as_mut().is_some_and(back)
+        let Some(act) = &mut self.act else {
+            return false;
+        };
+        let timeline = &act.scene.timeline;
+        if !act.playing.back(timeline) {
+            return false;
+        }
+        // What the step had started ends with it.
+        let step = timeline.steps.get(act.playing.done());
+        let effects = step.into_iter().flat_map(|step| &step.effects);
+        let started = effects.filter(|e| matches!(e.command, Some(Command::Play { .. })));
+        self.cues.extend(started.map(|effect| Cue {
+            at: 0.0,
+            shape: effect.shape.clone(),
+            command: Command::Stop,
+        }));
+        true
     }
 
     /// Plays what belongs to a click on a shape. Returns whether there was anything.
     pub fn press(&mut self, shape: &str, now: f64) -> bool {
-        let play = |act: &mut Act| {
-            let step = act.playing.trigger(&act.scene.timeline, shape, now);
-            step.is_some()
-        };
         self.has_run = true;
-        self.change.is_none() && self.act.as_mut().is_some_and(play)
+        self.change.is_none()
+            && self.start(now, |playing, timeline| {
+                playing.trigger(timeline, shape, now)
+            })
     }
 
     /// Moves on to `now`. Returns whether the picture changed.
@@ -145,11 +182,11 @@ impl Player {
     }
 
     /// When the show goes on by itself, if nothing else happens before.
-    pub fn due(&self, now: f64) -> Option<f64> {
+    pub fn due(&self) -> Option<f64> {
         let act = self.act.as_ref().filter(|_| self.change.is_none())?;
         let after = act.scene.transition.as_ref()?.after?;
-        let is_busy = act.playing.is_busy(&act.scene.timeline, now);
-        (!is_busy).then_some(self.arrived + f64::from(after))
+        let rested = act.playing.ends(&act.scene.timeline);
+        Some(rested.max(self.arrived + f64::from(after)))
     }
 
     /// Whether a click goes on. Keys always do.

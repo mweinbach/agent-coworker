@@ -70,28 +70,34 @@ impl Playing {
         self.started.iter().filter(|s| s.trigger.is_none()).count()
     }
 
-    /// Whether anything that ends by itself is still going on.
-    pub fn is_busy(&self, timeline: &Timeline, now: f64) -> bool {
-        self.started.iter().any(|started| {
-            !started.is_over
-                && Self::step(timeline, started)
-                    .is_some_and(|step| now - started.at < f64::from(self.length(step)))
-        })
+    /// When everything started that ends by itself is over.
+    pub fn ends(&self, timeline: &Timeline) -> f64 {
+        self.last(timeline, |_| true)
+    }
+
+    /// The latest end of the effects that `counts` keeps.
+    fn last(&self, timeline: &Timeline, counts: impl Fn(&Effect) -> bool) -> f64 {
+        let running = self.started.iter().filter(|started| !started.is_over);
+        let ends = running.flat_map(|started| {
+            let step = Self::step(timeline, started);
+            let effects = step.into_iter().flat_map(|step| &step.effects);
+            // Without motion only video and sound take time.
+            let effects = effects.filter(|e| !self.is_still || e.command.is_some());
+            let own = effects.filter(|e| counts(e)).map(Effect::end);
+            own.map(|end| started.at + f64::from(end))
+        });
+        ends.fold(0.0, f64::max)
     }
 
     /// Whether the picture changes from one frame to the next.
     pub fn is_moving(&self, timeline: &Timeline, now: f64) -> bool {
-        self.is_busy(timeline, now)
+        now < self.last(timeline, |e| e.command.is_none())
             || !self.is_still
                 && self.started.iter().any(|started| {
                     let step = Self::step(timeline, started);
                     let mut effects = step.into_iter().flat_map(|step| &step.effects);
                     effects.any(|e| e.is_endless() && !(started.is_over && e.until_click))
                 })
-    }
-
-    fn length(&self, step: &Step) -> f32 {
-        if self.is_still { 0.0 } else { step.length() }
     }
 
     /// Ends what is still running, as a click does.

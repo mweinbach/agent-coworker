@@ -86,12 +86,14 @@ fn sample_presentation_slides() -> Vec<cowork_desktop::views::preview::state::Pr
                 "Local-first AI coworker on native Rune desktop",
                 "#2563eb",
             ),
+            ..Default::default()
         },
         PresentationSlideData {
             slide_index: 1,
             slide_id: Some("s2".to_string()),
             title: Some("Throughput Benchmarks".to_string()),
             png_base64: encode_png_slide_data_url(320, 180, [16, 185, 129]),
+            ..Default::default()
         },
         PresentationSlideData {
             slide_index: 2,
@@ -102,6 +104,7 @@ fn sample_presentation_slides() -> Vec<cowork_desktop::views::preview::state::Pr
                 "Phase 1 canary • Phase 2 general availability",
                 "#d97706",
             ),
+            ..Default::default()
         },
     ]
 }
@@ -355,6 +358,7 @@ fn renders_presentation_deck_grid_notice_and_navigates_headlessly_in_light_and_d
                     "• Deterministic text-only SVG fallback with slide & layout warning banner",
                 ],
             ),
+            ..Default::default()
         },
         cowork_desktop::views::preview::state::PresentationSlideData {
             slide_index: 1,
@@ -367,6 +371,7 @@ fn renders_presentation_deck_grid_notice_and_navigates_headlessly_in_light_and_d
                     "All headless light/dark snapshots, Deck/Grid toggles, and keyboard shortcuts tested.",
                 ],
             ),
+            ..Default::default()
         },
     ];
     let text_notice_data = PresentationPreviewData {

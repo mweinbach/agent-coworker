@@ -32,8 +32,8 @@ pub use draw::{DrawOptions, DrawnSlide, ShapeBox, TextFit};
 pub use edit::{Clip, Files, OPERATIONS, Source, file_paths};
 pub use motion::{
     Class, Command, DIRECTIONS, EFFECTS, Edge, Effect, EffectKind, Filter, Media, MediaFile,
-    MediaStart, Motion, Paint, Part, Playing, Pose, Probe, Region, Row, Start, Step, TRANSITIONS,
-    Timeline, Transition, TransitionKind, probe,
+    MediaSpot, MediaStart, Motion, Paint, Part, Playing, Pose, Probe, Region, Row, Start, Step,
+    TRANSITIONS, Timeline, Transition, TransitionKind, probe,
 };
 pub use read::ReadOptions;
 pub use stage::{Actor, Layer, Piece, Stage};
@@ -170,6 +170,14 @@ impl Slides {
         match &self.0 {
             Kind::Deck { deck, slides } => deck.speaker_notes(&slides[index].part),
             Kind::Legacy(_) => String::new(),
+        }
+    }
+
+    /// The video and sound of a slide.
+    pub fn media(&self, index: usize) -> Vec<MediaSpot> {
+        match &self.0 {
+            Kind::Deck { deck, slides } => deck.media_spots(&slides[index].part),
+            Kind::Legacy(_) => Vec::new(),
         }
     }
 

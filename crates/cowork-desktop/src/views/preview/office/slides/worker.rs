@@ -6,9 +6,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use cowork_office::render::{RasterOptions, rasterize};
 use cowork_office::slides::{Deck, DrawOptions, Files, ShapeBox, Words, WordsOf};
-use rune::{Pixels, Waker};
+use rune::{Pixels, Waker, media::MediaSource};
 use serde_json::Value;
 
+use super::media::{Finding, Place, Problem};
 use super::show::{Scene, SceneWant};
 
 const MAX_PICTURE_BYTES: u64 = 50 * 1024 * 1024;
@@ -93,6 +94,7 @@ struct Queue {
     scenes: VecDeque<(SceneWant, Arc<Deck>)>,
     thumbs: VecDeque<(Want, Arc<Deck>)>,
     files: VecDeque<PathBuf>,
+    media: Option<(Finding, Place, Arc<Deck>)>,
     is_closed: bool,
     waker: Option<Waker>,
     done: Done,
@@ -104,6 +106,7 @@ pub(super) struct Done {
     pub scenes: Vec<Scene>,
     pub thumbs: HashMap<String, Picture>,
     pub files: Vec<Loaded>,
+    pub media: Option<(Finding, Result<MediaSource, Problem>)>,
 }
 
 #[derive(Default)]
@@ -169,6 +172,11 @@ impl Worker {
         self.queue(waker, |q| q.files.push_back(path));
     }
 
+    /// Finds the file of a video or sound. A newer request replaces an older one.
+    pub fn find(&mut self, of: Finding, place: Place, deck: &Arc<Deck>, waker: Option<Waker>) {
+        self.queue(waker, |q| q.media = Some((of, place, deck.clone())));
+    }
+
     pub fn take(&self) -> Done {
         std::mem::take(&mut self.shared.lock().done)
     }
@@ -180,6 +188,7 @@ fn run(shared: &Shared) {
         Scene(SceneWant, Arc<Deck>),
         Thumb(Want, Arc<Deck>),
         File(PathBuf),
+        Media(Finding, Place, Arc<Deck>),
     }
     loop {
         let job = {
@@ -193,6 +202,10 @@ fn run(shared: &Shared) {
                     .take()
                     .map(|(want, deck)| Job::Main(want, deck))
                     .or_else(|| queue.files.pop_front().map(Job::File))
+                    .or_else(|| {
+                        let own = queue.media.take();
+                        own.map(|(of, place, deck)| Job::Media(of, place, deck))
+                    })
                     .or_else(|| {
                         queue
                             .scenes
@@ -231,6 +244,10 @@ fn run(shared: &Shared) {
             Job::File(path) => {
                 let bytes = load(&path);
                 Box::new(|done| done.files.push((path, bytes)))
+            }
+            Job::Media(of, place, deck) => {
+                let source = place.find(&deck, &of.media);
+                Box::new(|done| done.media = Some((of, source)))
             }
         };
         let waker = {

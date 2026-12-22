@@ -24,6 +24,20 @@ pub struct PresentationSlideData {
     pub title: Option<String>,
     /// Data URL (`data:image/png;base64,...` or `data:image/svg+xml;base64,...`).
     pub png_base64: String,
+    #[serde(default)]
+    pub media: Vec<PresentationMediaData>,
+}
+
+/// A video or sound on a slide, and where it is in thousandths of the slide.
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PresentationMediaData {
+    pub shape_id: String,
+    pub name: String,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
 }
 
 /// Presentation preview payload backed by `cowork/workspace/presentation/preview`.
@@ -121,6 +135,10 @@ impl PresentationPreviewData {
                             slide_id,
                             title,
                             png_base64,
+                            media: item
+                                .get("media")
+                                .and_then(|media| Deserialize::deserialize(media).ok())
+                                .unwrap_or_default(),
                         })
                     })
                     .collect()

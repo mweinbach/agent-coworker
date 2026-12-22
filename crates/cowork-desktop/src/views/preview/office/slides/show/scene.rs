@@ -2,9 +2,12 @@
 
 use cowork_office::render::{Color, Page, RasterOptions, Rect, rasterize};
 use cowork_office::slides::{
-    Deck, Layer, Paint, Part, Piece, ShapeBox, Stage, Timeline, Transition, TransitionKind,
+    Deck, Layer, Media, Paint, Part, Piece, ShapeBox, Stage, Timeline, Transition, TransitionKind,
 };
 use rune::Pixels;
+use rune::media::MediaSource;
+
+use super::super::media::{Place, Problem};
 
 /// Pictures of one slide together, in areas of the slide. More are drawn less sharp.
 const MAX_AREA: f32 = 6.0;
@@ -23,6 +26,8 @@ pub(in super::super) struct SceneWant {
     pub width: u32,
     /// The slide before it, whose shapes a morph starts from: part, number, and stamp.
     pub before: Option<(String, usize, u64)>,
+    /// Where files that it links to are.
+    pub place: Place,
 }
 
 /// A finished picture and its place on the slide, in points.
@@ -74,6 +79,8 @@ pub(in super::super) struct Scene {
     pub pieces: Vec<Drawn>,
     pub timeline: Timeline,
     pub transition: Option<Transition>,
+    /// Video and sound with their files.
+    pub media: Vec<(Media, Result<MediaSource, Problem>)>,
     pub morph: Option<Morph>,
 }
 
@@ -157,6 +164,7 @@ fn draw(stage: Stage, want: SceneWant) -> Scene {
         pieces,
         timeline: stage.timeline,
         transition: stage.transition,
+        media: Vec::new(),
         morph: None,
     }
 }
@@ -171,6 +179,7 @@ impl SceneWant {
             pieces: Vec::new(),
             timeline: Timeline::default(),
             transition: None,
+            media: Vec::new(),
             morph: None,
         })
     }
@@ -179,9 +188,19 @@ impl SceneWant {
         let transition = deck.motion(&self.part)?.transition;
         let morphs = transition.and_then(|t| t.kind) == Some(TransitionKind::Morph);
         let before = self.before.clone().filter(|_| morphs);
-        let stage = deck.stage(&self.part, self.number, before.is_some())?;
+        let mut stage = deck.stage(&self.part, self.number, before.is_some())?;
+        let media = std::mem::take(&mut stage.media).into_iter();
+        let media: Vec<_> = media
+            .map(|media| {
+                let source = self.place.find(deck, &media);
+                (media, source)
+            })
+            .collect();
         let Some((part, number, stamp)) = before else {
-            return Ok(draw(stage, self));
+            return Ok(Scene {
+                media,
+                ..draw(stage, self)
+            });
         };
         let old = deck.stage(&part, number, true)?;
         let pairs = old.pairs(&stage);
@@ -197,6 +216,7 @@ impl SceneWant {
                 from: Box::new(draw(old, want)),
                 pairs,
             }),
+            media,
             ..draw(stage, self)
         })
     }

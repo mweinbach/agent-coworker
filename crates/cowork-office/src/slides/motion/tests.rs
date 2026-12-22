@@ -199,7 +199,7 @@ fn a_click_hurries_and_back_undoes() {
     let timeline = read(&with(list));
     let mut playing = Playing::default();
     playing.next(&timeline, 0.0);
-    assert!(playing.is_busy(&timeline, 0.1));
+    assert!(playing.ends(&timeline) > 0.1);
     playing.next(&timeline, 0.1);
     let pose = at(&timeline, &playing, 0.1);
     assert!(pose.shift.0.abs() + pose.shift.1.abs() < 1e-4);
@@ -260,7 +260,7 @@ fn rewinding_and_endless_effects() {
     node.set("repeatCount", "indefinite");
     let timeline = read(&with(vec![own]));
     assert!(playing.is_moving(&timeline, 500.0));
-    assert!(!playing.is_busy(&timeline, 500.0));
+    assert!(playing.ends(&timeline) < 500.0);
     assert!((at(&timeline, &playing, 101.0).turn - 180.0).abs() < 1.0);
 }
 

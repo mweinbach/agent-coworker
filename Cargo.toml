@@ -294,9 +294,11 @@ psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "48b57
 similar = "2"
 walkdir = "2"
 
-# Leave Rune's unused media/audio decoders, speech, runtime WGSL compiler, and Linux `hunspell` off.
+# Leave Rune's own audio decoders (`audio-decode`), speech, runtime WGSL compiler, and Linux `hunspell` off.
+# `media` plays video and sound in presentations: with AVFoundation on macOS (`macos-media`), Media
+# Foundation on Windows (`windows-media`), and the installed GStreamer on Linux, loaded at run time.
 # `devtools` is enabled via `cowork-desktop`'s default feature and omitted in release packaging.
-rune = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false, features = ["accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "embedded-fonts", "gif", "icc", "ico", "icons", "jpeg", "layer-effects", "macos-standard-menus", "metal-backend", "native-file-dialog", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "virtual-list", "webp", "x11"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false, features = ["accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "embedded-fonts", "gif", "icc", "ico", "icons", "jpeg", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "native-file-dialog", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "virtual-list", "webp", "windows-media", "x11"] }
 # Opt out of default `studio` bundle and enable only the `code-editor`, `markdown`, `mermaid`, and `syntax` features.
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false, features = ["code-editor", "markdown", "mermaid", "syntax"] }
 rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea" }

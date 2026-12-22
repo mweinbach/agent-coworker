@@ -18,7 +18,7 @@ mod tests;
 pub(super) mod transition;
 pub(super) mod write;
 
-pub use self::describe::Motion;
+pub use self::describe::{MediaSpot, Motion};
 pub use self::mask::{Edge, Filter, Region};
 pub use self::media::{Media, MediaFile, MediaStart};
 use self::path::MotionPath;

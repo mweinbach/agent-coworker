@@ -23,8 +23,8 @@ use crate::views::preview::office::view::{REDO, UNDERLINE, UNDO, notice, save_bu
 use crate::views::preview::presentation::slide_color;
 
 macro_rules! line_icon {
-    ($name:ident, $id:literal, $paths:literal) => {
-        static $name: Icon = Icon {
+    ($seen:vis $name:ident, $id:literal, $paths:literal) => {
+        $seen static $name: Icon = Icon {
             name: $id,
             view: 24.0,
             body: concat!(
@@ -36,7 +36,7 @@ macro_rules! line_icon {
     };
 }
 
-line_icon!(PLAY, "slides-play", r#"<path d="M7 4.5v15l12-7.5z"/>"#);
+line_icon!(pub(in crate::views::preview) PLAY, "slides-play", r#"<path d="M7 4.5v15l12-7.5z"/>"#);
 line_icon!(
     TEXT_COLOR,
     "slides-text-color",
@@ -679,7 +679,7 @@ pub(in super::super) fn render(
         .center()
         .fill(t.sidebar_bg);
     let stage = if e.part().is_some() {
-        stage.child(canvas::canvas(e, t))
+        stage.child(canvas::canvas(e, k, t))
     } else {
         stage.child(
             text("This presentation has no slides yet.")

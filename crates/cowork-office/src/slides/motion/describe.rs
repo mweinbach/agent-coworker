@@ -1,9 +1,12 @@
 //! What moves on a slide, in words that operations take.
 
+use std::sync::Arc;
+
 use serde_json::{Map, Value, json};
 
 use super::{Class, Effect, EffectKind, Media, MediaFile, Part, Row, Start, Timeline, Transition};
-use crate::slides::Deck;
+use crate::render::Rect;
+use crate::slides::{Deck, DrawOptions};
 
 impl Start {
     pub const ALL: [Self; 3] = [Self::Click, Self::With, Self::After];
@@ -183,6 +186,15 @@ impl Motion {
     }
 }
 
+/// A video or sound and where it is, in shares of the slide.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaSpot {
+    pub shape: String,
+    pub name: String,
+    pub is_video: bool,
+    pub area: Rect,
+}
+
 impl Deck {
     pub fn motion(&self, part: &str) -> Result<Motion, String> {
         let chain = self.chain(part)?;
@@ -194,5 +206,32 @@ impl Deck {
             media,
             timeline,
         })
+    }
+
+    /// Where the video and sound of a slide are.
+    pub(in crate::slides) fn media_spots(&self, part: &str) -> Vec<MediaSpot> {
+        let media = self.motion(part).map(|m| m.media).unwrap_or_default();
+        if media.is_empty() {
+            return Vec::new();
+        }
+        let shapes = self.draw(part, 1, DrawOptions::default());
+        let shapes = shapes.map(|drawn| drawn.shapes).unwrap_or_default();
+        let (w, h) = self.size();
+        let spots = media.into_iter().filter_map(|media| {
+            let shape = shapes.iter().find(|s| s.id == media.shape)?;
+            let r = shape.bounds();
+            Some(MediaSpot {
+                name: shape.name.clone(),
+                shape: media.shape,
+                is_video: media.is_video,
+                area: Rect::new(r.x / w, r.y / h, r.w / w, r.h / h),
+            })
+        });
+        spots.collect()
+    }
+
+    /// A video or sound that is a part of the presentation.
+    pub fn media_bytes(&self, part: &str) -> Result<Arc<[u8]>, String> {
+        self.package.bytes(part)
     }
 }

@@ -5,10 +5,12 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use cowork_office::render::Rect;
 use cowork_office::slides::{Edge, Part, Pose, Region, TransitionKind};
-use rune::{El, Pixels, SurfaceFit, Tx, el};
+use rune::{Color, El, Pixels, SurfaceFit, Tx, el};
 
+use super::super::media::Clip;
 use super::player::{Act, Change, Player};
 use super::press_shape;
+use super::reel::Reel;
 use super::scene::{Actor, Drawn, Morph, Scene, Sprite};
 use crate::state::AppState;
 
@@ -41,8 +43,15 @@ pub(super) struct Frame<'a> {
     pub now: f64,
     /// Points of the window for one point of the slide.
     pub zoom: f32,
+    /// The video and sound of a show, or `None` where they stay pictures.
+    pub reel: Option<&'a Reel>,
     /// Shapes with something of their own to start take clicks.
     pub is_live: bool,
+}
+
+fn pressable(out: El, name: String, shape: String) -> El {
+    let press = move |s: &mut AppState, tx: &mut Tx| press_shape(s, &shape, tx);
+    out.role("button").label(name).on_press(press)
 }
 
 /// Turns, mirrors, and stretches an element around its middle. `along` is the turn, in degrees, of
@@ -257,13 +266,36 @@ impl Frame<'_> {
         el().absolute(0.0, 0.0).children(sprites)
     }
 
+    /// The moving picture of a video, in place of the still one.
+    fn video(&self, clip: Option<&Clip>, actor: &Actor, zoom: (f32, f32)) -> Option<El> {
+        let clip = clip.filter(|clip| !(clip.media.full_screen && clip.is_on()))?;
+        let picture = clip.picture(SurfaceFit::Stretch)?;
+        let r = actor.shape.rect;
+        let place = at([
+            (r.x - actor.frame.x) * zoom.0,
+            (r.y - actor.frame.y) * zoom.1,
+            r.w * zoom.0,
+            r.h * zoom.1,
+        ]);
+        let place = place.rotate(actor.shape.rotation.to_radians());
+        Some(place.child(picture.w_full().h_full()))
+    }
+
     /// A shape in its pose, or nothing while it cannot be seen.
     fn actor(&self, actor: &Actor) -> Option<El> {
+        let reel = self.reel;
+        let clip = reel.and_then(|r| r.of(&self.scene.want.slide, &actor.shape.id));
+        if clip.is_some_and(|clip| !clip.is_seen()) {
+            return None;
+        }
         let pose = self.pose(&actor.shape.id, Part::Whole, actor.frame);
         let zoom = (self.zoom, self.zoom);
         let from = (actor.frame.x, actor.frame.y);
         let out = self.posed(&pose, (actor.frame, (0.0, 0.0)), zoom, |zoom| {
-            let pictures = || self.sprites(actor, zoom, &pose);
+            let pictures = || {
+                self.sprites(actor, zoom, &pose)
+                    .children(self.video(clip, actor, zoom))
+            };
             masked(&pose, actor.area(), from, zoom, &pictures)
         })?;
         if !self.is_live {
@@ -272,13 +304,10 @@ impl Frame<'_> {
         let id = &actor.shape.id;
         let out = out.key(format!("slides-show-{id}"));
         let mut triggers = self.scene.timeline.triggers.iter();
-        if !triggers.any(|t| t.shape == *id) {
+        if clip.is_none() && !triggers.any(|t| t.shape == *id) {
             return Some(out);
         }
-        let shape = id.clone();
-        let press = move |s: &mut AppState, tx: &mut Tx| press_shape(s, &shape, tx);
-        let name = actor.shape.name.clone();
-        Some(out.role("button").label(name).on_press(press))
+        Some(pressable(out, actor.shape.name.clone(), id.clone()))
     }
 
     fn piece(&self, piece: &Drawn) -> Option<El> {
@@ -330,6 +359,7 @@ fn change(change: &Change, new: &Frame, now: f64) -> El {
         act,
         now,
         zoom: new.scene.width * new.zoom / act.scene.width.max(1.0),
+        reel: None,
         is_live: false,
     });
     let below = || old.as_ref().map(Frame::slide);
@@ -507,18 +537,27 @@ fn morph(old: Frame, new: &Frame, pairs: &[(usize, usize)], share: f32) -> El {
     out
 }
 
-/// What a player shows now, `width` points wide.
-pub(super) fn stage(player: &Player, now: f64, width: f32, is_live: bool) -> Option<El> {
+/// What a player shows now, `width` points wide. With a `reel` it is a show that takes clicks.
+pub(super) fn stage(player: &Player, reel: Option<&Reel>, now: f64, width: f32) -> Option<El> {
     let act = player.act.as_ref()?;
     let new = Frame {
         scene: &act.scene,
         act,
         now,
         zoom: width / act.scene.width.max(1.0),
-        is_live: is_live && player.change.is_none(),
+        reel,
+        is_live: reel.is_some() && player.change.is_none(),
     };
-    Some(match &player.change {
+    let slide = match &player.change {
         Some(own) => change(own, &new, now),
         None => new.slide(),
-    })
+    };
+    let full = reel.and_then(Reel::full).and_then(|clip| {
+        let picture = clip.picture(SurfaceFit::Fit)?;
+        let (w, h) = new.size();
+        let out = at([0.0, 0.0, w, h]).fill(Color::BLACK);
+        let out = out.child(picture.w_full().h_full());
+        Some(pressable(out, "Video".into(), clip.media.shape.clone()))
+    });
+    Some(slide.children(full))
 }

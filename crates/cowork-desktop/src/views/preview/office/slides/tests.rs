@@ -1,4 +1,5 @@
 mod copying;
+mod playing;
 mod showing;
 
 use super::super::{open_sample, push_overlays};

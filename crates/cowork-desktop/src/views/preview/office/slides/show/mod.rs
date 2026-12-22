@@ -1,23 +1,27 @@
 //! The slide show: the current slide over the whole window, with its animations.
 
 mod player;
+mod reel;
 mod scene;
 mod view;
 
 use std::sync::Arc;
 
-use rune::{Color, El, Key, KeyEvent, Tx, Waker, el};
+use rune::{Color, El, Key, KeyEvent, Tx, Waker, el, row, text};
 
 use self::player::{Enter, Player};
+use self::reel::Reel;
 pub(super) use self::scene::{Scene, SceneWant};
 use super::{DeckEditor, keys, with};
 use crate::state::AppState;
+use crate::theme::ThemeTokens;
 
 const FRAME: f64 = 1.0 / 60.0;
 
 /// A slide show that runs.
 pub(super) struct Show {
     player: Player,
+    reel: Reel,
     /// Slides that are drawn: this one and its neighbors.
     ready: Vec<Arc<Scene>>,
     asked: Vec<SceneWant>,
@@ -30,6 +34,7 @@ impl Show {
     pub fn new() -> Self {
         Self {
             player: Player::default(),
+            reel: Reel::default(),
             ready: Vec::new(),
             asked: Vec::new(),
             enter: Enter::Forward,
@@ -56,6 +61,12 @@ impl DeckEditor {
         Some(format!("slides-show-{}", first.shape.id))
     }
 
+    #[cfg(test)]
+    pub(super) fn playing(&self, slide: &str, shape: &str) -> bool {
+        let clip = self.show.as_ref().and_then(|s| s.reel.of(slide, shape));
+        clip.is_some_and(super::media::Clip::is_playing)
+    }
+
     /// The next slide the show stops at, leaving out hidden ones.
     pub(super) fn next_shown(&self, forward: bool) -> Option<usize> {
         self.shown_from(self.index(), forward)
@@ -80,6 +91,7 @@ impl DeckEditor {
             number: own.number,
             width: own.width,
             before: before.map(|b| (b.part, b.number, b.stamp)),
+            place: self.place.clone(),
         })
     }
 
@@ -108,7 +120,7 @@ impl DeckEditor {
             }
         } else if missing.iter().any(|want| !show.asked.contains(want)) {
             show.asked = missing.clone();
-            self.worker.draw_scenes(missing, &deck, waker);
+            self.worker.draw_scenes(missing, &deck, waker.clone());
         }
         let Some(want) = wants.first() else { return };
         let Some(scene) = show.ready.iter().find(|scene| scene.want == *want).cloned() else {
@@ -121,7 +133,10 @@ impl DeckEditor {
                     act.scene = scene;
                 }
             }
-            _ => show.player.enter(scene, show.enter, show.now),
+            _ => {
+                show.reel.enter(&scene, waker.as_ref());
+                show.player.enter(scene, show.enter, show.now);
+            }
         }
     }
 
@@ -134,6 +149,10 @@ impl DeckEditor {
 
     /// Goes one step on or back. One step past the last slide ends the show.
     fn advance(&mut self, forward: bool, now: f64) {
+        if let Some(show) = &mut self.show {
+            show.reel.notice = None;
+            show.reel.hurry();
+        }
         let has_moved = self.player().is_some_and(|player| {
             if forward {
                 player.forward(now)
@@ -179,8 +198,8 @@ pub(super) fn begin(s: &mut AppState, tx: &mut Tx) {
     }
 }
 
-/// Changes the running show, then keeps it going.
-fn act(s: &mut AppState, tx: &mut Tx, work: impl FnOnce(&mut DeckEditor, f64)) {
+/// Changes the running show, then keeps it going. Returns whether video or sound changed.
+fn act(s: &mut AppState, tx: &mut Tx, work: impl FnOnce(&mut DeckEditor, f64)) -> bool {
     let now = tx.clock();
     with(s, |e| {
         if let Some(show) = &mut e.show {
@@ -188,32 +207,38 @@ fn act(s: &mut AppState, tx: &mut Tx, work: impl FnOnce(&mut DeckEditor, f64)) {
             work(e, now);
         }
     });
-    follow(s, tx);
+    follow(s, tx)
 }
 
-/// Asks for the next frame, or for the moment the show goes on by itself.
-fn follow(s: &mut AppState, tx: &mut Tx) {
+/// Plays the video and sound that is due, and asks for the next moment that something happens.
+fn follow(s: &mut AppState, tx: &mut Tx) -> bool {
     let now = tx.clock();
     let show = with(s, |e| {
-        let player = &e.show.as_ref()?.player;
-        Some((player.is_moving(now), player.due(now)))
+        let Show { player, reel, .. } = e.show.as_deref_mut()?;
+        reel.add(player.cues.drain(..));
+        let changed = reel.tick(now);
+        let next = if player.is_moving(now) {
+            Some(now + FRAME)
+        } else {
+            [player.due(), reel.next(now)]
+                .into_iter()
+                .flatten()
+                .reduce(f64::min)
+        };
+        Some((changed, next))
     });
-    match show.flatten() {
-        None => {
-            tx.set_full_screen(false);
-            with(s, |e| keys::reveal(e, tx));
-            keys::focus(false, tx);
-        }
-        Some((is_moving, due)) => {
-            // The show moves things itself.
-            tx.instant();
-            if is_moving {
-                tx.wake_at(now + FRAME);
-            } else if let Some(due) = due {
-                tx.wake_at(due);
-            }
-        }
+    let Some((changed, next)) = show.flatten() else {
+        tx.set_full_screen(false);
+        with(s, |e| keys::reveal(e, tx));
+        keys::focus(false, tx);
+        return true;
+    };
+    // The show moves things itself.
+    tx.instant();
+    if let Some(next) = next {
+        tx.wake_at(next);
     }
+    changed
 }
 
 /// Moves a running show on to this moment. Returns whether anything changed.
@@ -224,16 +249,16 @@ pub(super) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
     }
     let is_still = s.effective_reduce_motion();
     let mut changed = false;
-    act(s, tx, |e, now| {
+    let has_media_changed = act(s, tx, |e, now| {
         let Some(show) = &mut e.show else { return };
         show.player.is_still = is_still;
         changed = show.player.tick(now);
-        if show.player.due(now).is_some_and(|due| due <= now) {
+        if show.player.due().is_some_and(|due| due <= now) {
             changed = true;
             e.advance(true, now);
         }
     });
-    changed
+    changed | has_media_changed
 }
 
 fn step(s: &mut AppState, forward: bool, tx: &mut Tx) {
@@ -248,11 +273,16 @@ fn click(s: &mut AppState, tx: &mut Tx) {
     });
 }
 
-/// A click on a shape that starts something of its own.
+/// A click on a shape that starts something of its own, or that is a video or sound.
 fn press_shape(s: &mut AppState, shape: &str, tx: &mut Tx) {
     act(s, tx, |e, now| {
-        if let Some(player) = e.player() {
-            player.press(shape, now);
+        let Some(player) = e.player() else { return };
+        let has_played = player.press(shape, now);
+        if let Some(show) = &mut e.show {
+            show.reel.notice = None;
+            if !has_played {
+                show.reel.toggle(shape);
+            }
         }
     });
 }
@@ -273,13 +303,36 @@ fn key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(space) if space == " " => step(s, true, tx),
         Key::Home => go_to(s, tx, |_| 0),
         Key::End => go_to(s, tx, |e| e.count().saturating_sub(1)),
-        Key::Escape => act(s, tx, |e, _| e.show = None),
+        Key::Escape => {
+            act(s, tx, |e, _| e.show = None);
+        }
         _ => return false,
     }
     true
 }
 
-pub(in super::super) fn show(e: &DeckEditor) -> Option<El> {
+fn notice(message: &str, t: &ThemeTokens) -> El {
+    let note = text(message.to_owned())
+        .font(t.body)
+        .color(Color::WHITE)
+        .role("status");
+    row()
+        .key("slides-show-notice")
+        .absolute(0.0, 24.0)
+        .w_full()
+        .justify_center()
+        .inert()
+        .child(
+            row()
+                .px(14.0)
+                .py(8.0)
+                .radius(9.0)
+                .fill(Color::BLACK.alpha(0.75))
+                .child(note),
+        )
+}
+
+pub(in super::super) fn show(e: &DeckEditor, t: &ThemeTokens) -> Option<El> {
     let show = e.show.as_deref()?;
     let size = e.now.deck.size();
     let slide = el()
@@ -296,7 +349,12 @@ pub(in super::super) fn show(e: &DeckEditor) -> Option<El> {
                 tx.live_only();
             }
         })
-        .children(view::stage(&show.player, show.now, e.show_width, true));
+        .children(view::stage(
+            &show.player,
+            Some(&show.reel),
+            show.now,
+            e.show_width,
+        ));
     Some(
         el().key("slides-show")
             .absolute(0.0, 0.0)
@@ -311,6 +369,7 @@ pub(in super::super) fn show(e: &DeckEditor) -> Option<El> {
             .label(format!("Slide {} of {}", e.index() + 1, e.count()))
             .on_press(click)
             .on_key(key)
-            .child(slide),
+            .child(slide)
+            .children(show.reel.notice.map(|message| notice(message, t))),
     )
 }

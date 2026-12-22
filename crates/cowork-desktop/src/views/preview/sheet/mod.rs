@@ -9,6 +9,7 @@ mod clipboard;
 mod drawings;
 mod fill;
 mod grid;
+mod history;
 mod icons;
 mod keys;
 mod menus;
@@ -18,6 +19,7 @@ mod sample;
 mod select;
 #[cfg(test)]
 mod tests;
+mod work;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -27,8 +29,8 @@ use std::time::Duration;
 use cowork_office::sheets::html;
 use cowork_office::sheets::layout::SheetCanvas;
 use cowork_office::sheets::model::{Area, FileKind, Sheet, Style, Visibility, Workbook};
-use cowork_office::sheets::{self, convert::edit_file, edit::full_name, edit::parse_ops};
-use data_encoding::BASE64;
+use cowork_office::sheets::session::OpenFile;
+use cowork_office::sheets::{self, edit::full_name};
 use rune::{ClipboardContent, Color, El, TextEdit, Tx, col};
 use rune_kit::Kit;
 use serde_json::{Value, json};
@@ -38,7 +40,9 @@ use crate::state::{AppState, FilePreviewState, NotificationRecord, NotificationT
 use crate::theme::ThemeTokens;
 use crate::views::base;
 use grid::Tiles;
+use history::{Step, Stored, add_step};
 use select::Cell;
+use work::{Changed, Make, Outcome, Work, give_up, is_whole};
 
 pub(crate) use menus::push_menus;
 pub(crate) use sample::{pose_sample, sample_book};
@@ -51,8 +55,10 @@ const INPUT: &str = "spreadsheet-value";
 /// texts take another 0.3 ms for each KB.
 const MAX_IMMEDIATE_CELLS: usize = 4000;
 const MAX_IMMEDIATE_BYTES: usize = 64 * 1024;
-const MAX_UNDO_STEPS: usize = 100;
-const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
+/// Choosing more cells than this adds them up in the background.
+const MAX_SUMMARY_CELLS: usize = 200_000;
+/// Longer text files are split into lines in the background.
+const MAX_QUICK_TEXT: usize = 1024 * 1024;
 const MAX_CONTEXT_CHARS: usize = 6000;
 
 /// An opened spreadsheet file.
@@ -86,9 +92,25 @@ pub fn read_spreadsheet(
         .file_name()
         .map_or(String::new(), |n| n.to_string_lossy().into_owned());
     if is_partial && !matches!(sheets::kind(&bytes, &file_name), Ok(FileKind::Csv)) {
-        return Err("This workbook is too large to open here.".into());
+        return Err(
+            "This workbook is over 100 MB, which is too large to open here. Split it into smaller files, or remove large pictures from it."
+                .into(),
+        );
     }
-    let book = sheets::read(&bytes, &file_name)?;
+    let mut book = sheets::read(&bytes, &file_name).map_err(|message| {
+        // The limits on unpacked data name parts of the file that nobody knows.
+        if message.contains("-byte") && message.contains("limit") {
+            "This workbook holds too much data to open here. Split it into smaller files.".into()
+        } else {
+            message
+        }
+    })?;
+    if is_partial {
+        book.notes = vec![
+            "Only the first 100 MB of this file are shown, and it can only be read here. Split it into smaller files to change it."
+                .into(),
+        ];
+    }
     Ok(SpreadsheetPreviewData {
         file_version: None,
         file_name,
@@ -163,14 +185,6 @@ struct Copied {
     sheet: String,
     area: Area,
     is_cut: bool,
-}
-
-/// The file before a change, and what was chosen then.
-struct Step {
-    bytes: Arc<[u8]>,
-    sheet: String,
-    anchor: Cell,
-    head: Cell,
 }
 
 /// Where a sheet was left.
@@ -251,15 +265,6 @@ impl Change {
     }
 }
 
-/// A changed file, ready to be shown.
-struct Changed {
-    bytes: Arc<[u8]>,
-    book: Arc<Workbook>,
-    canvas: SheetCanvas,
-}
-
-type Outcome = Result<Changed, String>;
-
 struct Job {
     change: Change,
     result: mpsc::Receiver<Outcome>,
@@ -270,7 +275,8 @@ pub(crate) struct SheetView {
     workspace: String,
     path: String,
     name: String,
-    bytes: Arc<[u8]>,
+    file: OpenFile,
+    /// The workbook of `file`.
     book: Arc<Workbook>,
     canvas: SheetCanvas,
     can_edit: bool,
@@ -302,8 +308,12 @@ pub(crate) struct SheetView {
     picked: Option<drawings::Picked>,
     /// The lines of a text file, while it is shown as text.
     raw: Option<raw::Lines>,
+    /// The lines of a large text file, while they are looked for.
+    new_raw: Option<mpsc::Receiver<raw::Lines>>,
     /// The sum and more of the chosen cells.
     summary: String,
+    /// The same for many cells, while they are added up.
+    new_summary: Option<mpsc::Receiver<String>>,
     hides_notes: bool,
 
     undo: Vec<Step>,
@@ -332,13 +342,15 @@ pub(crate) struct SheetView {
     is_loading: bool,
     /// What to do when everything is saved, such as closing the preview.
     next: Option<Action>,
+    /// Tells the app that something in the background is done.
+    wake: Option<rune::Waker>,
     /// Counts changes to what is shown.
     revision: u64,
 }
 
-fn canvas_of(book: &Arc<Workbook>, bytes: &Arc<[u8]>, sheet: usize) -> SheetCanvas {
-    let sheet = sheet.min(book.sheets.len().saturating_sub(1));
-    SheetCanvas::new(book.clone(), bytes.clone(), sheet)
+fn canvas_of(file: &OpenFile, sheet: usize) -> SheetCanvas {
+    let sheet = sheet.min(file.book().sheets.len().saturating_sub(1));
+    SheetCanvas::new(file.book().clone(), file.bytes().clone(), sheet)
 }
 
 fn first_shown(book: &Workbook) -> usize {
@@ -351,28 +363,6 @@ fn first_shown(book: &Workbook) -> usize {
         .filter(is_shown)
         .or_else(|| (0..book.sheets.len()).find(is_shown))
         .unwrap_or(0)
-}
-
-/// Makes a change to a copy of the file.
-fn run(bytes: &[u8], name: &str, ops: Vec<Value>, shown: usize, show: &str) -> Outcome {
-    let ops = parse_ops(&Value::Array(ops))?;
-    open(
-        edit_file(bytes, name, name, &ops, None)?.bytes.into(),
-        name,
-        shown,
-        show,
-    )
-}
-
-fn open(bytes: Arc<[u8]>, name: &str, shown: usize, show: &str) -> Outcome {
-    let book = Arc::new(sheets::read(&bytes, name)?);
-    let index = book.sheet_index(show).unwrap_or(shown);
-    let canvas = canvas_of(&book, &bytes, index);
-    Ok(Changed {
-        bytes,
-        book,
-        canvas,
-    })
 }
 
 impl SheetView {
@@ -390,13 +380,14 @@ impl SheetView {
         };
         let is_whole = !data.is_partial && !data.book.sheets.iter().any(|s| s.truncated);
         let shown = first_shown(&data.book);
+        let file = OpenFile::new(data.bytes.clone(), &data.file_name, data.book.clone());
         let mut view = Self {
             workspace: preview.workspace_id.clone(),
             path: preview.path.clone(),
             name: data.file_name.clone(),
-            bytes: data.bytes.clone(),
             book: data.book.clone(),
-            canvas: canvas_of(&data.book, &data.bytes, shown),
+            canvas: canvas_of(&file, shown),
+            file,
             can_edit: can_write && is_whole && !data.is_read_only && data.file_version.is_some(),
             is_read_only: data.is_read_only,
             anchor: (0, 0),
@@ -418,7 +409,9 @@ impl SheetView {
             copied: None,
             picked: None,
             raw: None,
+            new_raw: None,
             summary: String::new(),
+            new_summary: None,
             hides_notes: false,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -436,6 +429,7 @@ impl SheetView {
             missed: None,
             is_loading: false,
             next: None,
+            wake: None,
             revision: 0,
         };
         view.show_value();
@@ -509,8 +503,58 @@ impl SheetView {
         self.input = input;
         self.mode = Mode::Ready;
         self.pointed = None;
-        self.summary = bars::summary(&self.book, self.sheet(), self.area());
+        self.sum_up();
         self.revision += 1;
+    }
+
+    fn sum_up(&mut self) {
+        let area = self.area();
+        self.new_summary = None;
+        let rows = u64::from(area.rows()).min(self.sheet().rows.len() as u64);
+        let is_quick = rows * u64::from(area.cols()) <= MAX_SUMMARY_CELLS as u64
+            || self.sheet().rows.cell_count() <= MAX_SUMMARY_CELLS;
+        let Some(wake) = self.wake.clone().filter(|_| !is_quick) else {
+            self.summary = bars::summary(&self.book, self.sheet(), area);
+            return;
+        };
+        self.summary = "Adding up…".into();
+        let (book, index) = (self.book.clone(), self.index());
+        let work = move || bars::summary(&book, &book.sheets[index], area);
+        self.new_summary = Some(work::spawn(wake, work));
+    }
+
+    /// Shows a text file as its lines, or as a table again.
+    fn show_raw(&mut self, is_raw: bool) {
+        self.new_raw = None;
+        self.raw = None;
+        if !is_raw {
+            return;
+        }
+        let bytes = self.file.bytes().clone();
+        let is_quick = bytes.len() <= MAX_QUICK_TEXT;
+        let Some(wake) = self.wake.clone().filter(|_| !is_quick) else {
+            self.raw = Some(raw::Lines::of(&bytes));
+            return;
+        };
+        self.raw = Some(raw::Lines::default());
+        self.new_raw = Some(work::spawn(wake, move || raw::Lines::of(&bytes)));
+    }
+
+    /// Takes what was found in the background.
+    fn take_results(&mut self) -> bool {
+        let summary = self.new_summary.as_ref().and_then(|r| r.try_recv().ok());
+        let raw = self.new_raw.as_ref().and_then(|r| r.try_recv().ok());
+        let is_changed = summary.is_some() || raw.is_some();
+        if let Some(summary) = summary {
+            self.summary = summary;
+            self.new_summary = None;
+        }
+        if raw.is_some() {
+            self.raw = raw;
+            self.new_raw = None;
+        }
+        self.revision += u64::from(is_changed);
+        is_changed
     }
 
     fn choose(&mut self, anchor: Cell, head: Cell) {
@@ -533,7 +577,7 @@ impl SheetView {
 
     fn show_sheet(&mut self, index: usize) {
         self.keep_place(self.sheet().name.clone());
-        self.canvas = canvas_of(&self.book, &self.bytes, index);
+        self.canvas = canvas_of(&self.file, index);
         self.tiles.clear();
         self.go_to_place();
     }
@@ -560,18 +604,29 @@ impl SheetView {
     fn accept(&mut self, changed: Changed, has_moved: bool) {
         let before = self.sheet().name.clone();
         self.keep_place(before.clone());
-        let same = changed.book.sheet_index(&before);
-        let is_gone = same.is_none() && changed.book.sheets.len() < self.book.sheets.len();
+        let book = changed.file.book().clone();
+        let same = book.sheet_index(&before);
+        let is_gone = same.is_none() && book.sheets.len() < self.book.sheets.len();
         let stays = has_moved && !is_gone;
         let index = self.index();
-        self.bytes = changed.bytes;
-        self.book = changed.book;
-        self.canvas = changed.canvas;
+        let is_small = self.is_small();
+        let old = (
+            std::mem::replace(&mut self.book, book),
+            std::mem::replace(&mut self.file, changed.file),
+            std::mem::replace(&mut self.canvas, changed.canvas),
+        );
+        if !is_small {
+            // Millions of cells take longer to give back than a frame has time for.
+            std::thread::spawn(move || drop(old));
+        }
         if stays && self.index() != same.unwrap_or(index) {
-            self.canvas = canvas_of(&self.book, &self.bytes, same.unwrap_or(index));
+            self.canvas = canvas_of(&self.file, same.unwrap_or(index));
         }
         self.tiles.mark_old();
-        self.raw = self.raw.take().map(|_| raw::Lines::of(&self.bytes));
+        if self.raw.is_some() {
+            self.new_raw = None;
+            self.raw = changed.raw.or_else(|| self.raw.take());
+        }
         if !stays && self.sheet().name != before {
             self.tiles.clear();
             self.go_to_place();
@@ -601,7 +656,7 @@ impl SheetView {
     fn is_small(&self) -> bool {
         let rows = self.book.sheets.iter().flat_map(|s| s.rows.values());
         let mut cells = 0;
-        self.bytes.len() <= MAX_IMMEDIATE_BYTES
+        self.file.bytes().len() <= MAX_IMMEDIATE_BYTES
             && rows.map(|r| r.cells.len()).all(|n| {
                 cells += n;
                 cells <= MAX_IMMEDIATE_CELLS
@@ -620,31 +675,6 @@ impl SheetView {
     fn has_edits(&self) -> bool {
         !self.is_ready() || self.has_typed_chart() || self.saves()
     }
-
-    fn step(&self) -> Step {
-        Step {
-            bytes: self.bytes.clone(),
-            sheet: self.sheet().name.clone(),
-            anchor: self.anchor,
-            head: self.head,
-        }
-    }
-}
-
-fn add_step(steps: &mut Vec<Step>, step: Step) {
-    steps.push(step);
-    let mut room = MAX_UNDO_BYTES;
-    let kept = steps
-        .iter()
-        .rev()
-        .take(MAX_UNDO_STEPS)
-        .take_while(|s| {
-            let fits = s.bytes.len() <= room;
-            room = room.saturating_sub(s.bytes.len());
-            fits
-        })
-        .count();
-    steps.drain(..steps.len() - kept);
 }
 
 fn rgb([r, g, b]: [u8; 3]) -> Color {
@@ -668,14 +698,19 @@ fn view_mut(s: &mut AppState) -> Option<&mut SheetView> {
     Some(view)
 }
 
-/// Makes a change, after any that are still being made. False when it cannot be made.
-fn change(s: &mut AppState, mut change: Change) -> bool {
-    let waker = s
-        .services
+fn waker(s: &AppState) -> Option<rune::Waker> {
+    let services = &s.services;
+    services
         .poll_waker
         .clone()
-        .or_else(|| s.services.waker.clone());
+        .or_else(|| services.waker.clone())
+}
+
+/// Makes a change, after any that are still being made. False when it cannot be made.
+fn change(s: &mut AppState, mut change: Change) -> bool {
+    let (home, wake) = (work::home(s), waker(s));
     let Some(v) = view_mut(s) else { return false };
+    v.wake = wake;
     if !v.can_edit {
         if !v.is_loading {
             v.error = Some("This file can only be read here.".into());
@@ -690,48 +725,42 @@ fn change(s: &mut AppState, mut change: Change) -> bool {
         v.waiting.push_back(change);
         return true;
     }
-    let (sheet, name) = (v.sheet().name.clone(), v.name.clone());
-    let shown = v.index();
-    let show = change.show.clone().unwrap_or(sheet);
-    let bytes = v.bytes.clone();
-    let work: Box<dyn FnOnce() -> Outcome + Send> = match &change.what {
-        What::Edit(ops) => {
-            let ops = ops.clone();
-            Box::new(move || run(&bytes, &name, ops, shown, &show))
-        }
+    let mut show = change.show.clone();
+    let make = match &change.what {
+        What::Edit(ops) => Make::Edit(ops.clone()),
         What::Undo | What::Redo => {
-            let steps = if matches!(change.what, What::Undo) {
-                &v.undo
-            } else {
-                &v.redo
-            };
-            let Some(step) = steps.last() else {
+            let is_undo = matches!(change.what, What::Undo);
+            let Some(step) = if is_undo { &v.undo } else { &v.redo }.last() else {
                 return true;
             };
-            let (bytes, show) = (step.bytes.clone(), step.sheet.clone());
-            Box::new(move || open(bytes, &name, shown, &show))
+            show = Some(step.sheet.clone());
+            Make::Restore(step.file.clone())
         }
     };
-    if v.is_small() || waker.is_none() {
-        let outcome = work();
-        return finish(s, change, outcome);
-    }
-    let (send, result) = mpsc::channel();
+    let near = v.undo.last().or(v.redo.last());
+    let work = Work {
+        file: v.file.clone(),
+        name: v.name.clone(),
+        make,
+        shown: v.index(),
+        show: show.unwrap_or_else(|| v.sheet().name.clone()),
+        near: near.map_or_else(Stored::default, |step| step.file.clone()),
+        is_raw: v.raw.is_some(),
+        home,
+    };
+    let Some(wake) = v.wake.clone().filter(|_| !v.is_small()) else {
+        return finish(s, change, work.run());
+    };
+    let result = work::spawn(wake, move || work.run());
     v.job = Some(Job { change, result });
-    std::thread::spawn(move || {
-        // The editor may have closed in the meantime.
-        let _ = send.send(work());
-        if let Some(wake) = waker {
-            wake();
-        }
-    });
     true
 }
 
 /// Shows a change that was made to the open copy and sends it to the server.
 fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
+    let home = work::home(s);
     let Some(v) = view_mut(s) else { return false };
-    let changed = match outcome {
+    let mut changed = match outcome {
         Ok(changed) => changed,
         Err(message) => {
             // Nothing may close or replace the file because of a change that was not made.
@@ -749,15 +778,22 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
     if !change.keeps_copy {
         v.copied = None;
     }
-    let before = v.step();
+    let before = Step {
+        file: std::mem::take(&mut changed.before),
+        sheet: v.sheet().name.clone(),
+        anchor: v.anchor,
+        head: v.head,
+    };
     let mut choose = change.choose;
     match change.what {
         What::Edit(ops) => {
             add_step(&mut v.undo, before);
             v.redo.clear();
-            let ops = ops.into_iter();
-            v.unsent
-                .extend(ops.map(|op| json!({"type": "edit", "operation": op})));
+            if changed.whole.is_none() {
+                let ops = ops.into_iter();
+                v.unsent
+                    .extend(ops.map(|op| json!({"type": "edit", "operation": op})));
+            }
         }
         What::Undo | What::Redo => {
             let (from, to) = if matches!(change.what, What::Undo) {
@@ -769,9 +805,12 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
                 choose = Some((step.anchor, step.head));
             }
             add_step(to, before);
-            // The whole earlier file replaces everything that was not sent yet.
-            v.unsent = vec![json!({"type": "restore", "content": BASE64.encode(&changed.bytes)})];
         }
+    }
+    if let Some(whole) = changed.whole.take() {
+        // The whole file replaces everything that was not sent yet.
+        let old = std::mem::replace(&mut v.unsent, vec![whole]);
+        give_up(&home, &old);
     }
     let picked = v.picked_name();
     v.accept(changed, has_moved);
@@ -807,11 +846,10 @@ fn send(s: &mut AppState) {
     if v.pending.is_some() || v.unsent.is_empty() || v.is_refused {
         return;
     }
-    let is_restore = |op: &Value| op["type"] == "restore";
-    let count = if is_restore(&v.unsent[0]) {
+    let count = if is_whole(&v.unsent[0]) {
         1
     } else {
-        let next = v.unsent.iter().position(is_restore);
+        let next = v.unsent.iter().position(is_whole);
         next.unwrap_or(v.unsent.len())
     };
     let ops: Vec<Value> = v.unsent.drain(..count).collect();
@@ -856,10 +894,11 @@ fn retry(s: &mut AppState) {
 
 /// Gives up changes that are not saved and shows the file as it is now.
 fn reload(s: &mut AppState) {
+    let home = work::home(s);
     let Some(v) = s.preview_ui.sheet.as_deref_mut() else {
         return;
     };
-    v.unsent.clear();
+    give_up(&home, &std::mem::take(&mut v.unsent));
     v.waiting.clear();
     v.unused.clear();
     v.job = None;
@@ -1275,10 +1314,12 @@ fn settle_up(s: &mut AppState) -> bool {
 /// Takes the result of a change that was made in the background, and draws what is missing.
 pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
     let is_scene = s.scene_mode;
+    let wake = waker(s);
     let Some(v) = s.preview_ui.sheet.as_deref_mut() else {
         return false;
     };
-    let mut is_changed = false;
+    v.wake = wake;
+    let mut is_changed = v.take_results();
     if let Some(job) = &v.job {
         let outcome = match job.result.try_recv() {
             Ok(outcome) => Some(outcome),
@@ -1406,7 +1447,7 @@ impl AppState {
         v.revision += 1;
         let is_same = v.name == data.file_name
             && v.is_read_only == data.is_read_only
-            && v.bytes == data.bytes;
+            && *v.file.bytes() == data.bytes;
         if is_same && !v.saves() && !v.is_loading {
             // Only the version is new, such as after the file got another name.
             v.version = version.cloned();
@@ -1425,10 +1466,11 @@ impl AppState {
         fresh.places = std::mem::take(&mut v.places);
         fresh.size = v.size;
         fresh.zoom = v.zoom;
-        fresh.raw = v.raw.take().map(|_| raw::Lines::of(&fresh.bytes));
+        fresh.wake = v.wake.take();
+        fresh.show_raw(v.raw.is_some());
         fresh.input.focused = v.input.focused;
         if let Some(index) = fresh.book.sheet_index(&name) {
-            fresh.canvas = canvas_of(&fresh.book, &fresh.bytes, index);
+            fresh.canvas = canvas_of(&fresh.file, index);
             fresh.go_to_place();
         }
         fresh.revision = v.revision + 1;
@@ -1445,6 +1487,7 @@ impl AppState {
         if method != PATCH {
             return false;
         }
+        let home = work::home(self);
         let error = match result {
             Ok(v) if v["ok"] == true => None,
             Ok(v) => Some(
@@ -1476,8 +1519,10 @@ impl AppState {
         v.pending = None;
         let sent = std::mem::take(&mut v.in_flight);
         if let Some(message) = error {
-            // An undo that was made since then replaces the whole file, so nothing before it counts.
-            if !v.unsent.iter().any(|op| op["type"] == "restore") {
+            // A whole file that was made since then counts instead of everything before it.
+            if v.unsent.iter().any(is_whole) {
+                give_up(&home, &sent);
+            } else {
                 v.unsent.splice(0..0, sent);
             }
             v.error = Some(message);

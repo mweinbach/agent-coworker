@@ -15,6 +15,16 @@ use crate::state::{FilePreviewState, PreviewImage};
 use crate::views::preview::{office::word::WordPreview, pdf::PdfPreview};
 
 pub const DEFAULT_PREVIEW_MAX_BYTES: usize = 15 * 1024 * 1024;
+/// Spreadsheets show only what is in view, so they can be as large as the engine reads.
+pub const SPREADSHEET_MAX_BYTES: usize = cowork_office::MAX_OOXML_COMPRESSED_BYTES;
+
+/// How much of a file is read for its preview.
+pub fn preview_max_bytes(path: &Path) -> usize {
+    match classify_file_preview_kind(path) {
+        FilePreviewKind::Csv | FilePreviewKind::Xlsx => SPREADSHEET_MAX_BYTES,
+        _ => DEFAULT_PREVIEW_MAX_BYTES,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilePreviewKind {
@@ -264,7 +274,9 @@ pub fn load_file_preview_state(
 
     if matches!(kind, FilePreviewKind::Csv | FilePreviewKind::Xlsx) {
         let read = read_authorized_preview_bytes(workspace_roots, &safe_path, max_bytes)?;
-        let raw_text = if kind == FilePreviewKind::Csv {
+        // The sheet reads the text of a large file again when someone wants to see it.
+        let keeps_text = read.bytes.len() <= DEFAULT_PREVIEW_MAX_BYTES;
+        let raw_text = if kind == FilePreviewKind::Csv && keeps_text {
             decode_utf8_preview(&read.bytes, read.truncated)
         } else {
             None

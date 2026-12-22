@@ -145,7 +145,7 @@ pub fn read_values(bytes: &[u8], file_name: &str) -> Workbook {
     sheet.rows = Rows::from_blocks(blocks);
     if sheet.truncated {
         book.notes
-            .push("The file is too large, so its end was not read.".into());
+            .push("The file is too large, so its end was not read. Split it into smaller files to see and change all of it.".into());
     }
     book.sheets.push(sheet);
     book

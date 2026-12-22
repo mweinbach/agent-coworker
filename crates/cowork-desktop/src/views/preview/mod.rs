@@ -2,6 +2,7 @@
 
 pub mod documents;
 pub(crate) mod office;
+pub mod opening;
 pub mod pdf;
 pub(crate) mod pdf_ocr;
 pub mod presentation;

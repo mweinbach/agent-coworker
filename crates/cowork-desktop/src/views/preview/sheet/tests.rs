@@ -1,7 +1,8 @@
 use std::path::Path;
 use std::time::Instant;
 
-use cowork_office::sheets::{model::Area, write::blank_xlsx};
+use cowork_office::sheets::{convert::edit_file, edit::parse_ops, model::Area, write::blank_xlsx};
+use data_encoding::BASE64;
 use rune::{Key, KeyEvent, Mods, Runtime};
 use serde_json::{Value, json};
 
@@ -11,6 +12,8 @@ use crate::state::WorkspaceRecord;
 use crate::views::preview::tests::render_preview_root;
 use crate::views::shell::side_tabs::SideTab;
 use crate::ws::WsCommand;
+
+mod large;
 
 type Rt = Runtime<AppState>;
 
@@ -268,7 +271,7 @@ fn typing_changes_cells_and_each_save_builds_on_the_last_one() {
 #[test]
 fn undo_and_redo_bring_back_the_whole_file_and_the_chosen_cells() {
     let mut rt = workbook(json!([["a", "b"]]));
-    let first = sheet(&rt).bytes.clone();
+    let first = sheet(&rt).file.bytes().clone();
     click(&mut rt, "A1");
     write_text(&mut rt, "x");
     key(&mut rt, Key::Tab, NONE);
@@ -282,7 +285,7 @@ fn undo_and_redo_bring_back_the_whole_file_and_the_chosen_cells() {
         (input(&rt, "A1").as_str(), chosen(&rt).as_str()),
         ("a", "A1")
     );
-    assert_eq!(sheet(&rt).bytes, first);
+    assert_eq!(*sheet(&rt).file.bytes(), first);
     // The second step replaces everything that waits, because it has the whole file.
     saved(&mut rt, "v3");
     let sent = &sheet(&rt).in_flight;
@@ -734,7 +737,7 @@ fn a_refused_change_stays_here_until_it_is_saved_or_given_up() {
     let (x, y) = rt.find("sheet-reload").unwrap();
     drag(&mut rt, (x, y), (x, y));
     let other = workbook(json!([["theirs"]]));
-    let bytes = sheet(&other).bytes.to_vec();
+    let bytes = sheet(&other).file.bytes().to_vec();
     rt.update(move |s, _| external(s, bytes, "v9"));
     settle(&mut rt);
     assert_eq!(
@@ -757,8 +760,11 @@ fn a_change_by_someone_else_is_shown_unless_something_is_being_typed() {
     let mut rt = workbook(json!([["a", "b"]]));
     click(&mut rt, "B1");
     let other = workbook(json!([["a", "agent"]]));
-    let bytes = sheet(&other).bytes.to_vec();
-    let again = sheet(&workbook(json!([["a", "later"]]))).bytes.to_vec();
+    let bytes = sheet(&other).file.bytes().to_vec();
+    let again = sheet(&workbook(json!([["a", "later"]])))
+        .file
+        .bytes()
+        .to_vec();
     rt.update(move |s, _| external(s, bytes, "v1"));
     settle(&mut rt);
     assert_eq!(
@@ -849,10 +855,10 @@ fn a_text_file_keeps_what_was_typed_and_shows_its_lines() {
     click(&mut rt, "A3");
     write_text(&mut rt, "007");
     key(&mut rt, Key::Enter, NONE);
-    assert_eq!(&*sheet(&rt).bytes, b"code,n\n00501,1\n007,\n");
+    assert_eq!(&**sheet(&rt).file.bytes(), b"code,n\n00501,1\n007,\n");
     rt.update(|s, _| {
         let v = view_mut(s).unwrap();
-        v.raw = Some(raw::Lines::of(&v.bytes));
+        v.show_raw(true);
     });
     settle(&mut rt);
     settle(&mut rt);
@@ -1046,7 +1052,7 @@ fn a_change_by_someone_else_is_read_once_nothing_is_unsaved() {
     // A notice and a read can come before the answer to the save that they are about.
     write_text(&mut rt, "mine");
     key(&mut rt, Key::Enter, NONE);
-    let bytes = sheet(&rt).bytes.to_vec();
+    let bytes = sheet(&rt).file.bytes().to_vec();
     notice_change(&mut rt, "v1");
     rt.update(move |s, _| external(s, bytes, "v1"));
     settle(&mut rt);
@@ -1088,7 +1094,7 @@ fn nothing_can_change_while_the_file_is_loaded_again() {
     let (x, y) = rt.find("sheet-retry").unwrap();
     drag(&mut rt, (x, y), (x, y));
     let other = workbook(json!([["theirs"]]));
-    let bytes = sheet(&other).bytes.to_vec();
+    let bytes = sheet(&other).file.bytes().to_vec();
     rt.update(move |s, _| external(s, bytes, "v9"));
     settle(&mut rt);
     click(&mut rt, "A2");
@@ -1350,7 +1356,7 @@ fn a_renamed_sheet_goes_on_with_its_new_version() {
         });
     });
     assert_eq!(reads(&rt), 1);
-    let bytes = sheet(&rt).bytes.to_vec();
+    let bytes = sheet(&rt).file.bytes().to_vec();
     rt.update(move |s, _| {
         let mut data = read_spreadsheet(Path::new("plan.xlsx"), bytes, false).unwrap();
         data.file_version = Some(json!("v1"));

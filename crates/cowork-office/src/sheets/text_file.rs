@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use cowork_protocol::spreadsheet_csv::visit_rows;
+use serde_json::json;
 
 use super::csv::{decode, dialect, encode_row, finish_book, raw_rows, read_piece, sheet_name};
-use super::edit::{EditOp, EditReport, Known};
-use super::model::{Cell, Row, Sheet, Style, Workbook};
+use super::edit::{EditOp, EditReport, Known, parse_ops};
+use super::model::{Area, Cell, Row, Sheet, Style, Value, Workbook};
 use super::package::{to_windows, utf16_units};
 use super::rows::{Block, Rows};
 use super::write;
@@ -26,6 +27,47 @@ struct Piece {
     /// The rows as the file shows them, and where the piece started then. Text that is not a plain
     /// number stays text.
     shown: Option<(u32, Option<Arc<Block>>)>,
+}
+
+/// A cell as the file shows it: its place, value, and number format.
+type Difference = ((u32, u32), Value, String);
+
+/// More cells than this are found faster by reading the file again.
+const MAX_DIFFERENCES: usize = 5_000;
+
+fn cells(rows: &[(u32, Row)]) -> impl Iterator<Item = ((u32, u32), &Cell)> {
+    let cells = rows.iter().flat_map(|(row, data)| {
+        let cells = data.cells.iter();
+        cells.map(move |(col, cell)| ((*row, *col), cell))
+    });
+    cells.filter(|c| c.1.has_content())
+}
+
+fn format_of(styles: &[Style], style: u32) -> &str {
+    styles.get(style as usize).map_or("", |s| &s.number_format)
+}
+
+/// Operations that give cells the values that the file shows.
+fn corrections(found: &[Difference]) -> Result<Vec<EditOp>, String> {
+    let name = |(row, col): (u32, u32)| Area::cell(row, col).to_string();
+    let values = found.iter().map(|(at, value, _)| {
+        let value = match value {
+            Value::Number(n) => json!(n),
+            // The mark keeps text that looks like a formula or a date as text.
+            Value::Text(text) => json!(format!("'{text}")),
+            Value::Bool(is_true) => json!(is_true),
+            _ => json!(null),
+        };
+        (name(*at), value)
+    });
+    let mut ops = vec![json!({"op": "set", "cells": values.collect::<serde_json::Map<_, _>>()})];
+    let looks = found.iter().filter(|(_, value, _)| !value.is_empty());
+    ops.extend(
+        looks.map(
+            |(at, _, code)| json!({"op": "format", "range": name(*at), "number_format": code}),
+        ),
+    );
+    parse_ops(&json!(ops))
 }
 
 /// How much of a file is looked at to find its separator.
@@ -190,6 +232,14 @@ impl Lines {
         changed
     }
 
+    /// Takes the blocks of `book`, which has the values that the lines show, as what they were
+    /// written for.
+    fn follow(&mut self, book: &Workbook) {
+        for (piece, block) in self.pieces.iter_mut().zip(book.sheets[0].rows.blocks()) {
+            piece.id = block.id();
+        }
+    }
+
     /// The separator is guessed from the start of a file. When the new values would change the guess,
     /// a first line names it, as Excel does.
     fn keep_separator(&mut self) {
@@ -240,37 +290,40 @@ impl Lines {
         }
     }
 
-    /// Whether the file shows the values that `book` has.
-    fn show_same(&mut self, book: &Workbook) -> bool {
+    /// The cells that the file shows in another way than `book` has them, such as a formula, a date,
+    /// or an amount of money, which are only text and numbers in the file.
+    fn differences(&mut self, book: &Workbook) -> Vec<Difference> {
         self.read_pieces();
         let blocks = book.sheets[0].rows.blocks();
-        let pairs: Vec<_> = blocks.iter().zip(&self.pieces).collect();
-        crate::parallel::map(&pairs, |(block, piece)| {
-            let shown = piece.shown.as_ref().and_then(|s| s.1.as_deref());
-            let shown = shown.map_or(&[][..], Block::rows);
-            fn cells(rows: &[(u32, Row)]) -> impl Iterator<Item = (u32, u32, &Cell)> {
-                let cells = rows.iter().flat_map(|(row, data)| {
-                    let cells = data.cells.iter();
-                    cells.map(move |(col, cell)| (*row, *col, cell))
+        let count = blocks.len().max(self.pieces.len());
+        let pairs: Vec<_> = (0..count)
+            .map(|i| (blocks.get(i), self.pieces.get(i)))
+            .collect();
+        let found = crate::parallel::map(&pairs, |(block, piece)| {
+            let shown = piece.and_then(|p| p.shown.as_ref()?.1.as_deref());
+            let mut shown = cells(shown.map_or(&[][..], Block::rows)).peekable();
+            let mut own = cells(block.map_or(&[][..], |b| b.rows())).peekable();
+            let mut found = Vec::new();
+            loop {
+                let (ours, theirs) = (own.peek().map(|c| c.0), shown.peek().map(|c| c.0));
+                let Some(at) = ours.into_iter().chain(theirs).min() else {
+                    return found;
+                };
+                let ours = own.next_if(|c| c.0 == at).map(|c| c.1);
+                let theirs = shown.next_if(|c| c.0 == at).map(|c| c.1);
+                let code = theirs.map_or("", |c| format_of(&self.styles, c.style));
+                let is_same = ours.zip(theirs).is_some_and(|(ours, theirs)| {
+                    ours.formula.is_none()
+                        && ours.value == theirs.value
+                        && format_of(&book.styles, ours.style) == code
                 });
-                cells.filter(|c| c.2.has_content())
+                if !is_same {
+                    let value = theirs.map_or(Value::Empty, |c| c.value.clone());
+                    found.push((at, value, code.to_owned()));
+                }
             }
-            let format = |styles: &[Style], style: u32| {
-                let style = styles.get(style as usize);
-                style.map(|s| s.number_format.clone()).unwrap_or_default()
-            };
-            let mut shown = cells(shown);
-            let is_same = cells(block.rows()).all(|(row, col, cell)| {
-                shown.next().is_some_and(|(r, c, other)| {
-                    (r, c, &other.value) == (row, col, &cell.value)
-                        && cell.formula.is_none()
-                        && format(&book.styles, cell.style) == format(&self.styles, other.style)
-                })
-            });
-            is_same && shown.next().is_none()
-        })
-        .into_iter()
-        .all(|same| same)
+        });
+        found.into_iter().flatten().collect()
     }
 
     /// The file as [`super::csv::read_csv`] reads it.
@@ -354,21 +407,37 @@ impl TextFile {
         let values = Workbook::clone(&known.book);
         // A formula, a date, or an amount of money is only its text once it is in the file, and the
         // next change has to find what is in the file.
-        let file = if lines.show_same(&known.book) {
-            Self {
-                lines,
-                workbook: Arc::new(edited.bytes),
-                known,
-            }
-        } else {
-            Self::read(&bytes, &lines.file_name)?
+        let differences = lines.differences(&known.book);
+        let mut file = Self {
+            lines,
+            workbook: Arc::new(edited.bytes),
+            known,
         };
+        if !differences.is_empty() && !file.correct(&differences)? {
+            file = Self::read(&bytes, &file.lines.file_name)?;
+        }
         Ok(Changed {
             file,
             bytes,
             report: edited.report,
             values,
         })
+    }
+
+    /// Gives the workbook the values that the file shows. False when it does not have them then.
+    fn correct(&mut self, differences: &[Difference]) -> Result<bool, String> {
+        if differences.len() > MAX_DIFFERENCES {
+            return Ok(false);
+        }
+        let ops = corrections(differences)?;
+        let (edited, known) = self.known.edit(&self.workbook, &ops)?;
+        if known.book.sheets[0].rows.blocks().len() != self.lines.pieces.len() {
+            return Ok(false);
+        }
+        self.lines.follow(&known.book);
+        self.workbook = Arc::new(edited.bytes);
+        self.known = known;
+        Ok(self.lines.differences(&self.known.book).is_empty())
     }
 
     /// The values as they are in the file.
@@ -450,7 +519,13 @@ mod tests {
             json!([{"op": "delete_rows", "at": 3000, "count": 4000}]),
             json!([{"op": "sort", "range": "A30:C200", "by": [{"column": "B", "descending": true}]}]),
             json!([{"op": "set", "range": "F1", "value": "=SUM(C:C)"}]),
+            json!([{"op": "set", "range": "G2:G5", "as_typed": true, "value": "2026-01-31"}]),
+            json!([{"op": "set", "range": "G3:G4", "as_typed": true, "value": "$1,500"}]),
+            json!([{"op": "set", "range": "G4", "value": "5"}, {"op": "set", "range": "G5", "value": true}]),
+            json!([{"op": "set", "range": "A200:A9000", "value": "7"}]),
+            json!([{"op": "clear", "range": "A1:G9100"}, {"op": "set", "range": "B7", "value": "12"}]),
         ];
+        let mut is_quoted = Vec::new();
         let mut bytes = source.into_bytes();
         let mut open = TextFile::read(&bytes, "list.csv").unwrap();
         let shown = |book: &Workbook| {
@@ -469,6 +544,7 @@ mod tests {
                 .unwrap();
             let next = open.edit(&ops).unwrap();
             assert!(next.bytes == once.bytes);
+            is_quoted.push(next.bytes.windows(9).any(|w| w == b"\"Item, 3\""));
             (open, bytes) = (next.file, next.bytes);
             let (now, again) = (open.show(), read_csv(&bytes, "list.csv"));
             let (now, again) = (shown(&now), shown(&again));
@@ -476,7 +552,7 @@ mod tests {
             assert_eq!(other, None);
             assert_eq!((now.0.len(), now.1), (again.0.len(), again.1));
         }
-        assert!(bytes.windows(9).any(|w| w == b"\"Item, 3\""));
+        assert!(is_quoted[5]);
     }
 
     #[test]

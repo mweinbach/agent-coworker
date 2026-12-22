@@ -598,11 +598,14 @@ fn reduce_native_impl(state: &mut AppState, action: NativeAction) {
                     state.sync_watched_explorer_scope();
                     let request_id = state.next_tag("preview");
                     state.active_file_preview_request_id = Some(request_id.clone());
+                    let progress =
+                        crate::views::preview::opening::begin(state, &request_id, &resolved_path);
                     state.send_native(NativeCommand::ReadFilePreview {
                         request_id,
                         workspace_id,
                         workspace_root: root,
                         path: resolved_path,
+                        progress,
                     });
                 }
             }

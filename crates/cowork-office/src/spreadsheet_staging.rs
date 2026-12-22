@@ -59,7 +59,10 @@ fn is_staged_name(path: &Path) -> bool {
 
 /// Whether [`stage`] could have written this path. Nothing else may be read or removed.
 pub(crate) fn is_staged(cowork_home: &Path, path: &Path) -> bool {
-    path.parent() == Some(&*folder(cowork_home)) && is_staged_name(path)
+    // The home folder can be a link, which only one of the two programs may have followed.
+    let real = |path: &Path| path.canonicalize().ok();
+    let (parent, folder) = (path.parent().and_then(real), real(&folder(cowork_home)));
+    parent.is_some() && parent == folder && is_staged_name(path)
 }
 
 /// Removes a staged file that is not needed anymore.

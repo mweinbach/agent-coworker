@@ -2,6 +2,8 @@
 
 This folder is the [Blood](https://github.com/anomalyco/blood) port of Cowork. It sits next to the Rust code in `crates/`, and Rust is still what we ship. The order of work is in [docs/blood-port.md](../docs/blood-port.md).
 
+This is a rewrite, not a line-by-line copy. If you find a better way to do something while porting it, do it here and say so in the pull request. Rust never calls this code.
+
 ## Set up
 
 You need Blood 0.0.19 and Clang 16 or newer. Blood is pre-alpha and any release can break us, so everyone uses the same version. The [Blood README](https://github.com/anomalyco/blood#readme) has the install steps.

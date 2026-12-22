@@ -119,7 +119,7 @@ pub async fn preview_presentation_file(
     if !PRESENTATION_EXTENSIONS.contains(&ext.as_str()) {
         return PresentationPreviewResult::err(
             "unsupported_format",
-            "Presentation preview supports exported PowerPoint decks (.pptx, .pptm, .ppsx, .potx, or .ppt). Export JavaScript slide sources first; opening a preview does not execute workspace code.",
+            "Presentation preview supports exported PowerPoint decks (.pptx, .pptm, .ppsx, .potx, .ppt, .pps, or .pot). Export JavaScript slide sources first; opening a preview does not execute workspace code.",
         );
     }
 

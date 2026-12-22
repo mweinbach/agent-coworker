@@ -48,7 +48,7 @@ const MAX_FILE_BYTES: usize = 28 * 1024 * 1024;
 /// A file that was opened in the background.
 enum Opened {
     Word(Box<Session>),
-    Slides(Deck, Vec<SlideRef>, Option<old::Old>),
+    Slides(Box<Deck>, Vec<SlideRef>, Option<old::Old>),
 }
 
 /// An edited file being packed for saving.
@@ -323,7 +323,7 @@ fn renew(s: &mut AppState, tx: &mut Tx) -> bool {
     let shown = match (opened, e.word.as_deref_mut(), e.deck.as_deref_mut()) {
         (Ok(Opened::Word(session)), Some(word), _) => word.renew(*session),
         (Ok(Opened::Slides(deck, slides, old)), _, Some(open)) => {
-            open.renew(deck, slides);
+            open.renew(*deck, slides);
             e.old = old;
             Ok(())
         }
@@ -353,7 +353,7 @@ fn open_file(file: &str, path: &str, is_deck: bool) -> Result<Opened, String> {
     if is_deck {
         let (deck, old) = old::open(&bytes, path)?;
         let slides = deck.slides()?;
-        return Ok(Opened::Slides(deck, slides, old));
+        return Ok(Opened::Slides(Box::new(deck), slides, old));
     }
     // Comments and changes carry the name of whoever is signed in to this computer.
     let author = ["USER", "USERNAME"]
@@ -375,7 +375,7 @@ fn finish_opening(s: &mut AppState) -> bool {
         Ok(Opened::Word(session)) => e.word = Some(word::Word::editor(*session)),
         Ok(Opened::Slides(deck, slides, old)) => {
             e.old = old;
-            e.deck = Some(Box::new(slides::DeckEditor::new(deck, slides, e.page)));
+            e.deck = Some(Box::new(slides::DeckEditor::new(*deck, slides, e.page)));
             slides::start(s);
         }
         Err(problem) => {

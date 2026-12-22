@@ -75,6 +75,11 @@ impl Playing {
         self.last(timeline, |_| true)
     }
 
+    /// When everything that was started is where it stays. Video and sound may go on.
+    pub fn settles(&self, timeline: &Timeline) -> f64 {
+        self.last(timeline, |e| e.command.is_none())
+    }
+
     /// The latest end of the effects that `counts` keeps.
     fn last(&self, timeline: &Timeline, counts: impl Fn(&Effect) -> bool) -> f64 {
         let running = self.started.iter().filter(|started| !started.is_over);
@@ -91,7 +96,7 @@ impl Playing {
 
     /// Whether the picture changes from one frame to the next.
     pub fn is_moving(&self, timeline: &Timeline, now: f64) -> bool {
-        now < self.last(timeline, |e| e.command.is_none())
+        now < self.settles(timeline)
             || !self.is_still
                 && self.started.iter().any(|started| {
                     let step = Self::step(timeline, started);

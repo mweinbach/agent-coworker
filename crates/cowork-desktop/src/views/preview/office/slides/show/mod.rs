@@ -9,14 +9,15 @@ use std::sync::Arc;
 
 use rune::{Color, El, Key, KeyEvent, Tx, Waker, el, row, text};
 
-use self::player::{Enter, Player};
+pub(super) use self::player::{Enter, Player};
 use self::reel::Reel;
-pub(super) use self::scene::{Scene, SceneWant};
+pub(super) use self::scene::{Moves, Scene, SceneWant};
+pub(super) use self::view::stage;
 use super::{DeckEditor, keys, with};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
 
-const FRAME: f64 = 1.0 / 60.0;
+pub(super) const FRAME: f64 = 1.0 / 60.0;
 
 /// A slide show that runs.
 pub(super) struct Show {
@@ -72,7 +73,7 @@ impl DeckEditor {
         self.shown_from(self.index(), forward)
     }
 
-    fn shown_from(&self, here: usize, forward: bool) -> Option<usize> {
+    pub(super) fn shown_from(&self, here: usize, forward: bool) -> Option<usize> {
         if forward {
             (here + 1..self.count()).find(|i| !self.is_hidden(*i))
         } else {
@@ -80,7 +81,7 @@ impl DeckEditor {
         }
     }
 
-    fn scene_want(&self, index: usize) -> Option<SceneWant> {
+    pub(super) fn scene_want(&self, index: usize) -> Option<SceneWant> {
         let own = self.want_of(index, self.pixels())?;
         let before = self.shown_from(index, false);
         let before = before.and_then(|i| self.want_of(i, 0));
@@ -92,6 +93,7 @@ impl DeckEditor {
             width: own.width,
             before: before.map(|b| (b.part, b.number, b.stamp)),
             place: self.place.clone(),
+            moves: Moves::All,
         })
     }
 
@@ -349,7 +351,7 @@ pub(in super::super) fn show(e: &DeckEditor, t: &ThemeTokens) -> Option<El> {
                 tx.live_only();
             }
         })
-        .children(view::stage(
+        .children(stage(
             &show.player,
             Some(&show.reel),
             show.now,

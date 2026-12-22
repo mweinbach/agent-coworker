@@ -309,7 +309,7 @@ impl Editor<'_> {
         let trigger = place.trigger.as_deref();
         let mut list = self.entries(&part, &timeline, trigger)?;
         let effects = effects_of(&timeline, trigger);
-        let range = place.from..place.from + place.count;
+        let mut range = place.from..place.from + place.count;
         let first = effects[place.from];
         let mut timing = Timing::read(args)?;
         let by_paragraph = args.flag("by_paragraph")?;
@@ -358,13 +358,29 @@ impl Editor<'_> {
                 timing.start.get_or_insert(first.start);
             }
             list.splice(range.clone(), new);
-            let count = parts.len();
-            timing.write(&mut list[range.start..range.start + count], wish.seconds);
+            range.end = range.start + parts.len();
+            timing.write(&mut list[range.clone()], wish.seconds);
         } else {
-            timing.write(&mut list[range], first.pace.duration);
+            timing.write(&mut list[range.clone()], first.pace.duration);
         }
+        let other = match args.get("trigger") {
+            None => place.trigger.clone(),
+            Some(value) if value == "none" => None,
+            Some(value) => Some(self.shape_at(args, value)?.1),
+        };
+        if other == place.trigger {
+            put_entries(self.root(&part)?, trigger, list)?;
+            return self.told(&part, trigger, place.from);
+        }
+        // It goes to the end of what the other click starts.
+        let own: Vec<Entry> = list.drain(range).collect();
         put_entries(self.root(&part)?, trigger, list)?;
-        self.told(&part, trigger, place.from)
+        let timeline = self.timeline(&part)?;
+        let mut list = self.entries(&part, &timeline, other.as_deref())?;
+        let at = list.len();
+        list.extend(own);
+        put_entries(self.root(&part)?, other.as_deref(), list)?;
+        self.told(&part, other.as_deref(), at)
     }
 
     pub(super) fn move_animation(&mut self, args: &Args<'_>) -> Result<Value, String> {

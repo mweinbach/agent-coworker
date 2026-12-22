@@ -10,7 +10,7 @@ use super::scene::Scene;
 const MAX_PREPARED: usize = 4;
 
 /// Something that a video or sound does at a moment.
-pub(super) struct Cue {
+pub(in super::super) struct Cue {
     pub at: f64,
     pub shape: String,
     pub command: Command,
@@ -24,7 +24,7 @@ struct Own {
 }
 
 #[derive(Default)]
-pub(super) struct Reel {
+pub(in super::super) struct Reel {
     slide: String,
     clips: Vec<Own>,
     cues: Vec<Cue>,

@@ -15,6 +15,15 @@ const MAX_AREA: f32 = 6.0;
 const MAX_GROWTH: f32 = 3.0;
 const MAX_SIDE: u32 = 4096;
 
+/// Which of its movements a slide shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(in super::super) enum Moves {
+    All,
+    Transition,
+    /// One line in the list of animations, counted from 1.
+    Animation(usize),
+}
+
 /// Which slide is wanted. Two equal wants look the same.
 #[derive(Clone, PartialEq)]
 pub(in super::super) struct SceneWant {
@@ -28,6 +37,7 @@ pub(in super::super) struct SceneWant {
     pub before: Option<(String, usize, u64)>,
     /// Where files that it links to are.
     pub place: Place,
+    pub moves: Moves,
 }
 
 /// A finished picture and its place on the slide, in points.
@@ -189,6 +199,14 @@ impl SceneWant {
         let morphs = transition.and_then(|t| t.kind) == Some(TransitionKind::Morph);
         let before = self.before.clone().filter(|_| morphs);
         let mut stage = deck.stage(&self.part, self.number, before.is_some())?;
+        match self.moves {
+            Moves::All => {}
+            Moves::Transition => stage.timeline = Timeline::default(),
+            Moves::Animation(number) => {
+                stage.timeline = stage.timeline.only(number);
+                stage.transition = None;
+            }
+        }
         let media = std::mem::take(&mut stage.media).into_iter();
         let media: Vec<_> = media
             .map(|media| {

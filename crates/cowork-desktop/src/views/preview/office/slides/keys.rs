@@ -4,7 +4,7 @@ use cowork_office::slides::Files;
 use rune::{Key, KeyEvent, Tx};
 use serde_json::{Value, json};
 
-use super::{DeckEditor, Reach, clipboard, with};
+use super::{DeckEditor, Reach, clipboard, effects, with};
 use crate::state::AppState;
 
 /// Moves keyboard focus to the text being typed, or back to the slide.
@@ -247,6 +247,9 @@ impl DeckEditor {
 
 /// Keys while the slide has the focus.
 pub(super) fn canvas_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if effects::stop(s) && ev.key == Key::Escape {
+        return true;
+    }
     let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
     if !ev.mods.alt && (ev.is_command('c') || ev.is_command('x')) {
         clipboard::copy(s, ev.is_command('x'), tx);

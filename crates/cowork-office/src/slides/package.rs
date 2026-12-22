@@ -128,6 +128,15 @@ impl Package {
         }
     }
 
+    /// About how many bytes the file takes, and rather too many than too few.
+    pub fn weight(&self) -> usize {
+        let changes = self.changes.values().map(|change| match change {
+            Change::Bytes(bytes) => bytes.len(),
+            _ => 0,
+        });
+        changes.fold(self.source.0.len(), usize::saturating_add)
+    }
+
     /// Whether both came from the same opened file, whatever has changed since.
     pub fn is_same_file(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.source.0, &other.source.0)

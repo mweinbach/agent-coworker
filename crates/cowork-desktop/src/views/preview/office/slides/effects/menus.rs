@@ -1,0 +1,309 @@
+//! The menus of the panel.
+
+use cowork_office::slides::{
+    Class, EFFECTS, EffectKind, MediaStart, Row, Start, TRANSITIONS, Transition,
+};
+use rune::{El, text};
+use rune_kit::Kit;
+use serde_json::json;
+
+use super::DeckEditor;
+use crate::state::AppState;
+use crate::theme::ThemeTokens;
+use crate::views::base::{MenuRow, menu_separator};
+use crate::views::preview::office::slides::view::{Menu, run};
+use crate::views::preview::office::slides::with;
+
+/// Shapes that are offered as something to click on.
+const MAX_TRIGGERS: usize = 40;
+const REPEATS: [(&str, &str); 7] = [
+    ("Once", "1"),
+    ("2 times", "2"),
+    ("3 times", "3"),
+    ("5 times", "5"),
+    ("10 times", "10"),
+    ("Until the next click", "until_click"),
+    ("Until the slide ends", "until_end"),
+];
+
+/// What a menu of the panel chooses.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(in super::super) enum Choice {
+    Transition,
+    TransitionDirection,
+    /// The kind of a new animation, then the effect.
+    Add,
+    AddOf(Class),
+    Effect,
+    Direction,
+    Color,
+    Start,
+    Repeat,
+    MediaStart,
+}
+
+impl Choice {
+    /// The key of the control that opens the menu.
+    pub fn anchor(self) -> String {
+        match self {
+            // The second menu opens where the first one was.
+            Self::AddOf(_) => Self::Add.anchor(),
+            own => format!("slides-motion-{own:?}"),
+        }
+    }
+}
+
+/// A direction as it is said after the name of an effect.
+pub(super) fn words(name: &str) -> String {
+    name.replace('_', " ")
+}
+
+fn title(words: &str) -> String {
+    let mut letters = words.chars();
+    let first = letters.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(letters).collect()
+}
+
+/// A direction by itself.
+pub(super) fn direction(name: &str) -> String {
+    match name {
+        // The spokes of a wheel.
+        "1" => "1 spoke".into(),
+        n if n.parse::<u32>().is_ok() => format!("{n} spokes"),
+        name => title(&words(name)),
+    }
+}
+
+pub(super) fn class(class: Class) -> &'static str {
+    match class {
+        Class::Entrance => "Entrance",
+        Class::Emphasis => "Emphasis",
+        Class::Exit => "Exit",
+        Class::Path => "Movement",
+        Class::Media => "Playback",
+    }
+}
+
+pub(super) fn start(start: Start) -> &'static str {
+    match start {
+        Start::Click => "On click",
+        Start::With => "With previous",
+        Start::After => "After previous",
+    }
+}
+
+pub(super) fn media_start(start: MediaStart) -> &'static str {
+    match start {
+        MediaStart::Automatic => "With the slide",
+        MediaStart::OnClick => "When clicked",
+        MediaStart::InSequence => "In click order",
+    }
+}
+
+pub(super) fn repeat(row: &Row<'_>) -> String {
+    let own = row.first();
+    if own.is_endless() {
+        let name = if own.until_click {
+            "until_click"
+        } else {
+            "until_end"
+        };
+        let known = REPEATS.iter().find(|(_, own)| *own == name);
+        return known
+            .map(|(label, _)| (*label).to_owned())
+            .unwrap_or_default();
+    }
+    let times = own.pace.repeat;
+    if times == 1.0 {
+        "Once".into()
+    } else {
+        format!("{times} times")
+    }
+}
+
+/// The name of a transition, also of one that only PowerPoint has.
+pub(super) fn transition(own: Option<&Transition>) -> String {
+    let Some(own) = own else {
+        return "None".into();
+    };
+    let known = TRANSITIONS.iter().find(|(name, ..)| *name == own.name);
+    known.map_or_else(
+        || title(&words(&own.name)),
+        |(_, label, _)| (*label).to_owned(),
+    )
+}
+
+/// The directions of the transition of the slide.
+pub(super) fn transition_directions(own: Option<&Transition>) -> &'static [&'static str] {
+    let known = own.and_then(|own| TRANSITIONS.iter().find(|(name, ..)| *name == own.name));
+    known.map_or(&[], |(.., directions)| directions)
+}
+
+/// The effects of a kind that need nothing drawn first.
+fn effects(class: Class) -> impl Iterator<Item = &'static EffectKind> {
+    EFFECTS.iter().filter(move |kind| {
+        let fits = match class {
+            Class::Exit => kind.leaves,
+            class => kind.class == class,
+        };
+        fits && kind.name != "custom_path"
+    })
+}
+
+pub(super) fn open(e: &mut DeckEditor, choice: Choice) {
+    let menu = Menu::Motion(choice);
+    e.menu = (e.menu != Some(menu)).then_some(menu);
+}
+
+fn heading(words: &str, t: &ThemeTokens) -> El {
+    let out = text(words.to_owned()).font(t.caption).color(t.text_muted);
+    out.px(8.0).py(3.0)
+}
+
+pub(in super::super) fn rows(e: &DeckEditor, choice: Choice, k: &Kit, t: &ThemeTokens) -> Vec<El> {
+    fn item<R>(
+        label: impl Into<String>,
+        is_own: bool,
+        k: &Kit,
+        t: &ThemeTokens,
+        work: impl Fn(&mut DeckEditor) -> R + 'static,
+    ) -> El {
+        let label = label.into();
+        let key = format!("slides-motion-choose-{label}");
+        let row = MenuRow::new(label).selected(is_own);
+        row.on_click_tx(run(work)).build(k, t).key(key)
+    }
+    let animations = e.animations();
+    let picked = e.picked_animation();
+    let own = picked.and_then(|n| animations.get(n - 1));
+    let kind = own.and_then(Row::kind);
+    match choice {
+        Choice::Transition => {
+            let own = e.transition().map_or("none", |own| own.name.as_str());
+            let rows = TRANSITIONS.iter().map(|(name, label, _)| {
+                item(*label, *name == own, k, t, move |e| {
+                    e.change_transition(json!({ "type": name }), *name != "none");
+                })
+            });
+            rows.collect()
+        }
+        Choice::TransitionDirection => {
+            let own = e.transition();
+            let now = own.and_then(|own| own.direction);
+            let name = own.map(|own| own.name.clone()).unwrap_or_default();
+            let rows = transition_directions(own).iter().map(|direction_name| {
+                let name = name.clone();
+                let label = direction(direction_name);
+                item(label, now == Some(*direction_name), k, t, move |e| {
+                    let op = json!({ "type": name, "direction": direction_name });
+                    e.change_transition(op, true);
+                })
+            });
+            rows.collect()
+        }
+        Choice::Add => {
+            let rows = Class::CHOICES.into_iter().map(|own| {
+                MenuRow::new(class(own))
+                    .on_click(move |s: &mut AppState| {
+                        with(s, |e| e.menu = Some(Menu::Motion(Choice::AddOf(own))));
+                    })
+                    .build(k, t)
+                    .key(format!("slides-motion-kind-{}", own.name()))
+            });
+            rows.collect()
+        }
+        Choice::AddOf(class) => {
+            let rows = effects(class).map(|kind| {
+                let add = run(move |e| {
+                    e.add_animation(kind.name, class.name(), kind.needs_color);
+                });
+                MenuRow::new(kind.label)
+                    .on_click_tx(move |s, tx| {
+                        add(s, tx);
+                        super::panel::reveal(s, tx);
+                    })
+                    .build(k, t)
+                    .key(format!("slides-motion-add-{}", kind.name))
+            });
+            rows.collect()
+        }
+        Choice::Effect => {
+            let Some(class) = own.map(|row| row.first().class) else {
+                return Vec::new();
+            };
+            let rows = effects(class).map(|new| {
+                let is_own = kind.is_some_and(|(own, _)| own.name == new.name);
+                item(new.label, is_own, k, t, move |e| {
+                    let mut op = json!({ "effect": new.name, "kind": class.name() });
+                    if new.needs_color && e.effect_color().is_none() {
+                        op["color"] = "accent2".into();
+                    }
+                    e.change_animation(op, true);
+                })
+            });
+            rows.collect()
+        }
+        Choice::Direction => {
+            let Some((kind, now)) = kind else {
+                return Vec::new();
+            };
+            let rows = kind.directions.iter().map(|(name, _)| {
+                item(direction(name), *name == now, k, t, move |e| {
+                    e.change_animation(json!({ "direction": name }), true);
+                })
+            });
+            rows.collect()
+        }
+        Choice::Start => {
+            let trigger = own.and_then(|row| row.trigger);
+            let now = own.map(|row| row.first().start);
+            let mut out: Vec<El> = Start::ALL
+                .into_iter()
+                .map(|own| {
+                    let is_own = trigger.is_none() && now == Some(own);
+                    item(start(own), is_own, k, t, move |e| {
+                        let op = json!({ "start": own.name(), "trigger": "none" });
+                        e.change_animation(op, false);
+                    })
+                })
+                .collect();
+            let shapes = e.shapes().iter().filter(|s| s.parent.is_none());
+            let shapes: Vec<_> = shapes.take(MAX_TRIGGERS).collect();
+            if !shapes.is_empty() {
+                out.push(menu_separator(t));
+                out.push(heading("On a click on", t));
+            }
+            out.extend(shapes.into_iter().map(|shape| {
+                let id = shape.id.clone();
+                item(&shape.name, trigger == Some(id.as_str()), k, t, move |e| {
+                    let op = json!({ "start": "on_click", "trigger": id });
+                    e.change_animation(op, false);
+                })
+                .key(format!("slides-motion-click-{}", shape.id))
+            }));
+            out
+        }
+        Choice::Repeat => {
+            let now = own.map(repeat);
+            let rows = REPEATS.into_iter().map(|(label, name)| {
+                item(label, now.as_deref() == Some(label), k, t, move |e| {
+                    let times = name.parse::<u32>();
+                    let times = times.map_or_else(|_| json!(name), |n| json!(n));
+                    e.change_animation(json!({ "repeat": times }), false);
+                })
+            });
+            rows.collect()
+        }
+        Choice::MediaStart => {
+            let now = e.chosen_media().map(|media| media.start);
+            let rows = MediaStart::ALL.into_iter().map(|own| {
+                item(media_start(own), now == Some(own), k, t, move |e| {
+                    e.change_media(json!({ "start": own.name() }));
+                })
+            });
+            rows.collect()
+        }
+        // Colors are swatches, which the other color menus share.
+        Choice::Color => Vec::new(),
+    }
+}

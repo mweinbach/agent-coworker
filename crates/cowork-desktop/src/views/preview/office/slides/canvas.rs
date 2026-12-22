@@ -12,7 +12,7 @@ use rune_kit::Kit;
 use serde_json::{Value, json};
 
 use super::view::Menu;
-use super::{DeckEditor, Typing, clipboard, keys, media, with};
+use super::{DeckEditor, Typing, clipboard, effects, keys, media, with};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::preview::presentation::slide_color;
@@ -723,7 +723,7 @@ pub(super) fn canvas(e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
     if let Some(typing) = &e.typing {
         page = page.child(typing_view(e, typing, size, t));
     }
-    page
+    page.children(effects::stage(e))
 }
 
 /// Whether the toolbar should show a mark as on.

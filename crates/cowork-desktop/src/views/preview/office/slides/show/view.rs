@@ -538,7 +538,12 @@ fn morph(old: Frame, new: &Frame, pairs: &[(usize, usize)], share: f32) -> El {
 }
 
 /// What a player shows now, `width` points wide. With a `reel` it is a show that takes clicks.
-pub(super) fn stage(player: &Player, reel: Option<&Reel>, now: f64, width: f32) -> Option<El> {
+pub(in super::super) fn stage(
+    player: &Player,
+    reel: Option<&Reel>,
+    now: f64,
+    width: f32,
+) -> Option<El> {
     let act = player.act.as_ref()?;
     let new = Frame {
         scene: &act.scene,

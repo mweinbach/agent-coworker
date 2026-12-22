@@ -163,6 +163,59 @@ fn animations_move_change_and_go() {
 }
 
 #[test]
+fn an_animation_can_wait_for_a_click_on_a_shape_and_stop_doing_so() {
+    let (deck, shape) = deck();
+    let body = body(&deck);
+    let (deck, _) = edited(
+        deck,
+        json!([
+            { "op": "add_animation", "slide": 1, "shape": body, "effect": "fade", "by_paragraph": true },
+            { "op": "add_animation", "slide": 1, "shape": shape, "effect": "zoom" },
+        ]),
+    );
+    let (deck, done) = edited(
+        deck,
+        json!([{ "op": "change_animation", "slide": 1, "animation": 1, "trigger": shape, "duration": 2 }]),
+    );
+    assert_eq!(done[0]["animation"], 2);
+    let all = animations(&deck, 1);
+    assert_eq!(
+        (&all[0]["effect"], all[0].get("trigger")),
+        (&json!("zoom"), None)
+    );
+    assert_eq!(
+        (
+            &all[1]["trigger"],
+            &all[1]["duration"],
+            &all[1]["by_paragraph"]
+        ),
+        (&json!(shape), &json!(2.0), &json!(true))
+    );
+    let (deck, _) = edited(
+        deck,
+        json!([{ "op": "change_animation", "slide": 1, "animation": 2, "trigger": "none" }]),
+    );
+    assert!(!xml(&deck, 1).contains("interactiveSeq"));
+    assert_eq!(effects(&deck), ["zoom", "fade"]);
+
+    // One of them alone starts at once, its paragraphs in turn.
+    let part = deck.slides().unwrap()[0].part.clone();
+    let timeline = deck.motion(&part).unwrap().timeline.only(2);
+    assert!(timeline.starts_itself);
+    let begins: Vec<f32> = timeline.effects().map(|e| e.begin).collect();
+    assert_eq!(begins, [0.0, 2.0, 4.0]);
+    assert!(
+        deck.motion(&part)
+            .unwrap()
+            .timeline
+            .only(9)
+            .effects()
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
 fn paragraph_animations_follow_the_text() {
     let (deck, _) = deck();
     let body = body(&deck);

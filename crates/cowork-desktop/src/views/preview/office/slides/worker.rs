@@ -9,7 +9,7 @@ use cowork_office::slides::{Deck, DrawOptions, Files, ShapeBox, Words, WordsOf};
 use rune::{Pixels, Waker, media::MediaSource};
 use serde_json::Value;
 
-use super::media::{Finding, Place, Problem};
+use super::media::{self, Added, Finding, Place, Problem};
 use super::show::{Scene, SceneWant};
 
 const MAX_PICTURE_BYTES: u64 = 50 * 1024 * 1024;
@@ -77,10 +77,33 @@ impl Want {
     }
 }
 
-/// A file the user chose, with its contents.
-pub(super) type Loaded = (PathBuf, Result<Vec<u8>, String>);
+/// A file the user chose, with what it holds.
+pub(super) enum Loaded {
+    Picture(PathBuf, Result<Vec<u8>, String>),
+    Media(PathBuf, Result<Added, String>),
+}
 
-pub(super) fn load(path: &Path) -> Result<Vec<u8>, String> {
+/// A file to read. A video or sound needs to know where the presentation is and how many bytes
+/// it has room for.
+pub(super) struct Load {
+    pub path: PathBuf,
+    pub place: Place,
+    pub room: u64,
+}
+
+impl Load {
+    fn run(self) -> Loaded {
+        if media::is_media(&self.path) {
+            let added = media::read(&self.path, &self.place, self.room);
+            Loaded::Media(self.path, added)
+        } else {
+            let bytes = load(&self.path);
+            Loaded::Picture(self.path, bytes)
+        }
+    }
+}
+
+fn load(path: &Path) -> Result<Vec<u8>, String> {
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     if size > MAX_PICTURE_BYTES {
         return Err("The picture is larger than 50 MB.".into());
@@ -93,7 +116,7 @@ struct Queue {
     main: Option<(Want, Arc<Deck>)>,
     scenes: VecDeque<(SceneWant, Arc<Deck>)>,
     thumbs: VecDeque<(Want, Arc<Deck>)>,
-    files: VecDeque<PathBuf>,
+    files: VecDeque<Load>,
     media: Option<(Finding, Place, Arc<Deck>)>,
     is_closed: bool,
     waker: Option<Waker>,
@@ -168,8 +191,8 @@ impl Worker {
         });
     }
 
-    pub fn load(&mut self, path: PathBuf, waker: Option<Waker>) {
-        self.queue(waker, |q| q.files.push_back(path));
+    pub fn load(&mut self, file: Load, waker: Option<Waker>) {
+        self.queue(waker, |q| q.files.push_back(file));
     }
 
     /// Finds the file of a video or sound. A newer request replaces an older one.
@@ -187,7 +210,7 @@ fn run(shared: &Shared) {
         Main(Want, Arc<Deck>),
         Scene(SceneWant, Arc<Deck>),
         Thumb(Want, Arc<Deck>),
-        File(PathBuf),
+        File(Load),
         Media(Finding, Place, Arc<Deck>),
     }
     loop {
@@ -241,9 +264,9 @@ fn run(shared: &Shared) {
                     done.thumbs.insert(picture.want.slide.clone(), picture);
                 })
             }
-            Job::File(path) => {
-                let bytes = load(&path);
-                Box::new(|done| done.files.push((path, bytes)))
+            Job::File(file) => {
+                let file = file.run();
+                Box::new(|done| done.files.push(file))
             }
             Job::Media(of, place, deck) => {
                 let source = place.find(&deck, &of.media);

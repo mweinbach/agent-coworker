@@ -208,6 +208,11 @@ impl Deck {
         })
     }
 
+    /// About how many bytes the file of the presentation takes, and rather too many than too few.
+    pub fn weight(&self) -> usize {
+        self.package.weight()
+    }
+
     /// Where the video and sound of a slide are.
     pub(in crate::slides) fn media_spots(&self, part: &str) -> Vec<MediaSpot> {
         let media = self.motion(part).map(|m| m.media).unwrap_or_default();

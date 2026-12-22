@@ -11,7 +11,8 @@ use rune::{
 use rune_kit::{ControlSize, Kit};
 use serde_json::{Value, json};
 
-use super::{DeckEditor, OfficeEditor, Reach, canvas, clipboard, keys, show, with};
+use super::effects::{self, Choice};
+use super::{DeckEditor, OfficeEditor, Reach, canvas, clipboard, keys, media, show, with};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::base::{
@@ -73,6 +74,12 @@ line_icon!(
     r#"<path d="m12 3 9 5-9 5-9-5 9-5M3 13l9 5 9-5"/>"#
 );
 
+line_icon!(
+    MOTION,
+    "slides-motion",
+    r#"<path d="m14 4 2.2 5.3L21.5 11.5l-5.3 2.2L14 19l-2.2-5.3-5.3-2.2 5.3-2.2L14 4M3 5h3M2 17h4"/>"#
+);
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Menu {
     Layout,
@@ -84,6 +91,8 @@ pub(super) enum Menu {
     Fill,
     Line,
     Arrange,
+    /// A menu of the panel for animations.
+    Motion(Choice),
     /// The menu of a slide in the list, at a window point.
     Slide(f32, f32),
     /// The menu of the selected shapes, or of an empty place on the slide.
@@ -92,6 +101,9 @@ pub(super) enum Menu {
 
 impl Menu {
     fn anchor(self) -> String {
+        if let Self::Motion(choice) = self {
+            return choice.anchor();
+        }
         format!("slides-menu-{self:?}")
     }
 }
@@ -140,13 +152,16 @@ const FIXED_COLORS: [&str; 10] = [
 ];
 
 /// Runs a command from a button or menu, and puts the focus back where it belongs.
-fn run<R>(
+pub(super) fn run<R>(
     work: impl Fn(&mut DeckEditor) -> R + 'static,
 ) -> impl Fn(&mut AppState, &mut Tx) + 'static {
     move |s, tx| {
         let is_typing = with(s, |e| {
             e.menu = None;
             work(e);
+            if e.rehearsal.is_some() {
+                tx.wake_at(tx.clock());
+            }
             e.typing.is_some()
         });
         keys::focus(is_typing == Some(true), tx);
@@ -289,6 +304,9 @@ impl DeckEditor {
         if menu == Menu::TextColor {
             return self.format(json!({ "color": color }));
         }
+        if matches!(menu, Menu::Motion(_)) {
+            return self.change_effect_color(color);
+        }
         if !self.commit_typing() {
             return;
         }
@@ -336,7 +354,7 @@ fn choose_picture(s: &mut AppState, tx: &mut Tx) {
     };
     tx.open_file(options, |s: &mut AppState, answer, _| {
         with(s, |e| match answer {
-            Ok(Some(path)) => e.worker.load(path, None),
+            Ok(Some(path)) => e.load(path),
             Ok(None) => {}
             Err(err) => e.error = Some(format!("Could not choose a picture. {err}")),
         });
@@ -453,12 +471,25 @@ fn toolbar(e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
         .child(glyph(&OUTLINE, "Outline", Menu::Line, !has_shapes))
         .child(glyph(&LAYERS, "Arrange", Menu::Arrange, !has_shapes))
         .child(el().grow(1.0))
+        // These two stay together when the buttons need a second line.
         .child(
-            ToolbarButton::new(&PLAY, "Present from this slide")
-                .disabled(!has_slide)
-                .on_click_tx(show::begin)
-                .build(k, t)
-                .key("slides-present"),
+            row()
+                .gap(2.0)
+                .child(
+                    ToolbarButton::new(&MOTION, "Animations and transitions")
+                        .disabled(!has_slide)
+                        .toggled(e.panel.is_open)
+                        .on_click_tx(effects::toggle)
+                        .build(k, t)
+                        .key("slides-motion-toggle"),
+                )
+                .child(
+                    ToolbarButton::new(&PLAY, "Present from this slide")
+                        .disabled(!has_slide)
+                        .on_click_tx(show::begin)
+                        .build(k, t)
+                        .key("slides-present"),
+                ),
         )
 }
 
@@ -740,20 +771,19 @@ pub(in super::super) fn render(
         }))
         .child(save_buttons(office, k));
     // The keys keep the focus where it is when a message above comes or goes.
-    pane.child(
-        row()
-            .key("slides-body")
-            .grow(1.0)
-            .w_full()
-            .min_w(0.0)
-            .min_h(0.0)
-            .items_stretch()
-            .child(slide_list(s, e, k, t))
-            .child(vertical_hairline(t))
-            .child(work),
-    )
-    .child(hairline(t))
-    .child(footer)
+    let body = row()
+        .key("slides-body")
+        .grow(1.0)
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .items_stretch()
+        .child(slide_list(s, e, k, t))
+        .child(vertical_hairline(t))
+        .child(work);
+    pane.child(effects::beside(body, e, k, t))
+        .child(hairline(t))
+        .child(footer)
 }
 
 fn swatches(e: &DeckEditor, menu: Menu, k: &Kit, t: &ThemeTokens) -> Vec<El> {
@@ -787,7 +817,7 @@ fn swatches(e: &DeckEditor, menu: Menu, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         .collect();
     out.push(el().h(4.0));
     out.push(line(FIXED_COLORS.map(String::from).to_vec()));
-    if menu != Menu::TextColor {
+    if !matches!(menu, Menu::TextColor | Menu::Motion(_)) {
         let label = match menu {
             Menu::Line => "No outline",
             _ if e.selected.is_empty() => "Theme background",
@@ -848,7 +878,10 @@ fn rows(e: &DeckEditor, menu: Menu, k: &Kit, t: &ThemeTokens) -> Vec<El> {
     };
     let look = e.look();
     match menu {
-        Menu::TextColor | Menu::Fill | Menu::Line => swatches(e, menu, k, t),
+        Menu::TextColor | Menu::Fill | Menu::Line | Menu::Motion(Choice::Color) => {
+            swatches(e, menu, k, t)
+        }
+        Menu::Motion(choice) => effects::rows(e, choice, k, t),
         Menu::Layout => {
             let layouts = e.now.deck.layouts();
             let own = e.part().and_then(|part| e.now.deck.layout_of(part));
@@ -911,6 +944,7 @@ fn rows(e: &DeckEditor, menu: Menu, k: &Kit, t: &ThemeTokens) -> Vec<El> {
             let mut out = vec![
                 build(item("Text box", DeckEditor::add_text_box)),
                 build(MenuRow::new("Picture…").on_click_tx(choose_picture)),
+                build(MenuRow::new("Video or sound…").on_click_tx(media::choose)),
                 build(item("Table", DeckEditor::add_table)),
                 build(item("Column chart", |e| e.add_chart("column"))),
                 build(item("Line chart", |e| e.add_chart("line"))),
@@ -1106,7 +1140,10 @@ pub(in super::super) fn menus(
     }
     let before = layer.len();
     layer.push(
-        if matches!(menu, Menu::TextColor | Menu::Fill | Menu::Line) {
+        if matches!(
+            menu,
+            Menu::TextColor | Menu::Fill | Menu::Line | Menu::Motion(Choice::Color)
+        ) {
             // Rows of swatches are not a list to step through.
             menu_card(k, t, rows)
                 .key("slides-menu")

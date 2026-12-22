@@ -1,9 +1,11 @@
 //! Video and sound on slides. Files that are not on this computer are never opened.
 
+mod add;
 mod clip;
 mod find;
 mod preview;
 
+pub(super) use self::add::{Added, choose, is_media, read};
 pub(super) use self::clip::Clip;
 pub(super) use self::find::{Place, Problem};
 pub(super) use self::preview::{Finding, Preview, layer, tick};

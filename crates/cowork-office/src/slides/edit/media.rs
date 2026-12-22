@@ -186,7 +186,7 @@ impl Editor<'_> {
     pub(super) fn add_media(&mut self, args: &Args<'_>) -> Result<Value, String> {
         let part = self.slide(args)?.1.part;
         let mut wish = read_wish(args)?;
-        let (found, link, media) = match (args.text("path")?, args.text("link")?) {
+        let (mut found, link, media) = match (args.text("path")?, args.text("link")?) {
             (Some(path), None) => {
                 let bytes = self.files.get(path).ok_or_else(|| format!("The file '{path}' was not found."))?;
                 let found = probe(bytes).ok_or("PowerPoint can't play this kind of file. Use MP4, MOV, M4V, M4A, MP3, or WAV.")?;
@@ -195,14 +195,15 @@ impl Editor<'_> {
             }
             (None, Some(path)) => {
                 let is_video = kind_of_name(path)?;
-                let found = Probe { is_video, extension: "", content_type: "", seconds: args.size("length")?, size: None };
+                let found = Probe { is_video, extension: "", content_type: "", seconds: None, size: None };
                 let kind = format!("{REL_BASE}{}", if is_video { "video" } else { "audio" });
                 let link = self.deck.package.relate_external(&part, &kind, &file_link(path)?)?;
                 (found, link, None)
             }
             _ => return Err("Give the video or sound file in 'path', or a file to leave outside of the presentation in 'link'.".into()),
         };
-        args.skip("length");
+        // What the file says itself counts more.
+        found.seconds = found.seconds.or(args.size("length")?);
         if media.is_none() && (wish.trim, wish.fade) != ((None, None), (None, None)) {
             return Err("A linked file can't be cut or faded. Give it in 'path' instead.".into());
         }

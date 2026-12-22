@@ -366,6 +366,31 @@ impl Timeline {
         self.all_steps().flat_map(|(_, step)| &step.effects)
     }
 
+    /// Only one line of the list, which starts at once. It is for looking at that line alone.
+    pub fn only(&self, number: usize) -> Self {
+        let rows = self.rows();
+        let row = number.checked_sub(1).and_then(|i| rows.get(i));
+        let effects = row.map(|row| row.effects.as_slice()).unwrap_or_default();
+        // Paragraphs that wait for clicks of their own come one after the other.
+        let mut begin = 0.0;
+        let mut last = 0.0;
+        let mut own = Vec::new();
+        for effect in effects {
+            if effect.start != Start::With {
+                begin = last;
+            }
+            let mut effect = (*effect).clone();
+            effect.begin = begin;
+            last = effect.end().max(last);
+            own.push(effect);
+        }
+        Self {
+            steps: vec![Step { effects: own }],
+            starts_itself: true,
+            triggers: Vec::new(),
+        }
+    }
+
     /// The list that people and agents see. Its numbers, from 1, name an animation in edits.
     pub fn rows(&self) -> Vec<Row<'_>> {
         let mut out: Vec<Row<'_>> = Vec::new();

@@ -2,6 +2,7 @@
 //! comes from `cowork_office` in this process. The workspace only opens and saves the file.
 mod canvas;
 mod clipboard;
+mod effects;
 mod keys;
 mod media;
 mod rich;
@@ -13,6 +14,7 @@ mod worker;
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use cowork_office::slides::{
@@ -22,11 +24,12 @@ use rune::{Cursor, Mark, MarkRange, TextEdit, Tx, Waker, edit::Block};
 use serde_json::{Value, json};
 
 use self::canvas::Gesture;
+use self::effects::{Panel, Rehearsal};
 use self::media::{Finding, Place, Preview};
 use self::show::Show;
 use self::view::Menu;
-use self::worker::{Picture, Want, Worker};
-use super::OfficeEditor;
+use self::worker::{Load, Loaded, Picture, Want, Worker};
+use super::{MAX_FILE_BYTES, OfficeEditor};
 use crate::state::AppState;
 use crate::views::preview::pdf::waker_for;
 
@@ -114,6 +117,8 @@ pub(super) struct DeckEditor {
     motion: Option<SlideMotion>,
     finding: Option<Finding>,
     preview: Option<Preview>,
+    panel: Panel,
+    rehearsal: Option<Rehearsal>,
 }
 
 fn identity(text: &str) -> Vec<Source> {
@@ -256,6 +261,8 @@ impl DeckEditor {
             motion: None,
             finding: None,
             preview: None,
+            panel: Panel::default(),
+            rehearsal: None,
         };
         let page = page.min(out.count().saturating_sub(1));
         out.slide = out.id_at(page).unwrap_or_default();
@@ -876,6 +883,18 @@ impl DeckEditor {
 
     // Pictures
 
+    /// Reads a picture, video, or sound that the user chose, to put it on the slide.
+    fn load(&mut self, path: PathBuf) {
+        // Text and settings need a little room too.
+        let most = MAX_FILE_BYTES - MAX_FILE_BYTES / 16;
+        let file = Load {
+            path,
+            place: self.place.clone(),
+            room: most.saturating_sub(self.now.deck.weight()) as u64,
+        };
+        self.worker.load(file, None);
+    }
+
     fn number(&self, index: usize) -> usize {
         self.now.deck.first_number() + index
     }
@@ -974,6 +993,7 @@ impl DeckEditor {
             }
         }
         self.refresh_show(waker.clone(), now);
+        self.refresh_rehearsal(waker.clone(), now);
         let mut wants = Vec::new();
         let mut is_new = false;
         for index in 0..self.count() {
@@ -1009,14 +1029,19 @@ impl DeckEditor {
         let done = self.worker.take();
         let mut changed = !done.thumbs.is_empty() || !done.files.is_empty();
         self.thumbs.extend(done.thumbs);
-        if let Some(show) = &mut self.show {
-            for scene in done.scenes {
-                changed = true;
+        for scene in done.scenes {
+            changed = true;
+            if let Some(show) = &mut self.show {
                 show.take(scene);
+            } else if let Some(rehearsal) = &mut self.rehearsal {
+                rehearsal.take(scene);
             }
         }
-        for (path, bytes) in done.files {
-            self.place_picture(&path, bytes);
+        for file in done.files {
+            match file {
+                Loaded::Picture(path, bytes) => self.place_picture(&path, bytes),
+                Loaded::Media(path, added) => self.place_media(&path, added),
+            }
         }
         if let Some((of, source)) = done.media.filter(|(of, _)| of.slide == self.slide) {
             self.preview = Some(Preview::new(of, source, waker));
@@ -1109,6 +1134,12 @@ pub(super) fn pose(s: &mut AppState, pose: &str) {
                 e.add_shape("roundRect");
                 e.menu = Some(Menu::Fill);
             }
+            "motion" => {
+                let media = e.motion.as_ref().and_then(|m| m.motion.media.first());
+                let media = media.map(|media| media.shape.clone());
+                e.selected.extend(media.or(text));
+                e.panel.is_open = true;
+            }
             "show" => e.show = Some(Box::new(Show::new())),
             _ => {}
         }
@@ -1117,5 +1148,8 @@ pub(super) fn pose(s: &mut AppState, pose: &str) {
 
 pub(super) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
     let waker = waker_for(s);
-    with(s, |e| e.collect(waker)).unwrap_or(false) | media::tick(s, tx) | show::poll(s, tx)
+    with(s, |e| e.collect(waker)).unwrap_or(false)
+        | media::tick(s, tx)
+        | effects::tick(s, tx)
+        | show::poll(s, tx)
 }

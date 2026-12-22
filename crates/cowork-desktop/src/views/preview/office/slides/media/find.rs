@@ -12,14 +12,14 @@ use url::Url;
 use crate::views::chat::attachments::resolve_safe_local_path;
 
 /// How much of a linked file tells what it is.
-const HEAD: u64 = 64 * 1024;
+pub(super) const HEAD: u64 = 64 * 1024;
 
 /// Where files that a presentation links to may be.
 #[derive(Clone, Default, PartialEq)]
 pub(in super::super) struct Place {
-    workspace: String,
+    pub(super) workspace: String,
     /// The path of the presentation.
-    deck: String,
+    pub(super) deck: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]

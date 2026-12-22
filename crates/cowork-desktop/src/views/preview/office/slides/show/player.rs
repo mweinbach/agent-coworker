@@ -11,13 +11,13 @@ use super::scene::Scene;
 const STILL_SECONDS: f32 = 0.2;
 
 /// A slide and how far it has been played.
-pub(super) struct Act {
+pub(in super::super) struct Act {
     pub scene: Arc<Scene>,
     pub playing: Playing,
 }
 
 /// The transition that runs now.
-pub(super) struct Change {
+pub(in super::super) struct Change {
     /// The slide before. The first slide comes out of the dark.
     pub from: Option<Act>,
     pub kind: TransitionKind,
@@ -40,7 +40,7 @@ pub(in super::super) struct Player {
 
 /// How a slide comes on screen.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Enter {
+pub(in super::super) enum Enter {
     /// With its transition, before its first animation.
     Forward,
     /// As it was when it was left.
@@ -179,6 +179,12 @@ impl Player {
     pub fn is_moving(&self, now: f64) -> bool {
         let moves = |act: &Act| act.playing.is_moving(&act.scene.timeline, now);
         self.change.is_some() || self.act.as_ref().is_some_and(moves)
+    }
+
+    /// Whether everything started so far is over. Endless effects count one run.
+    pub fn has_rested(&self, now: f64) -> bool {
+        let is_over = |act: &Act| now >= act.playing.settles(&act.scene.timeline);
+        self.change.is_none() && self.act.as_ref().is_some_and(is_over)
     }
 
     /// When the show goes on by itself, if nothing else happens before.

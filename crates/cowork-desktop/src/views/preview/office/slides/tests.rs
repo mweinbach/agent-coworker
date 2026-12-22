@@ -1,3 +1,4 @@
+mod animating;
 mod copying;
 mod playing;
 mod showing;

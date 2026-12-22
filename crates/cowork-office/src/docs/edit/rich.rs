@@ -29,6 +29,8 @@ const CELL_SIDES: f32 = 10.8;
 /// The lists of a paste, and how far they have counted.
 #[derive(Default)]
 struct Lists {
+    /// Whether headings and code keep the look they came with, and not take the one of the style.
+    keeps_look: bool,
     ids: HashMap<(usize, bool), i64>,
     /// The number each list has reached at each level.
     counts: HashMap<usize, [Option<i64>; 9]>,
@@ -84,16 +86,7 @@ impl Editor {
         offset: usize,
         rich: &Rich,
     ) -> Result<(At, usize), String> {
-        let room = self.room(at);
-        let track = std::mem::replace(&mut self.track, false);
-        let mut lists = Lists {
-            next: [1; 9],
-            ..Lists::default()
-        };
-        let nodes = self.rich_blocks(&at.part, room, &rich.blocks, &mut lists);
-        self.track = track;
-        let nodes = nodes?;
-        self.docx.refresh_formats();
+        let nodes = self.rich_nodes(at, rich, false)?;
         if nodes.is_empty() {
             return Err("There is nothing to paste.".into());
         }
@@ -102,6 +95,32 @@ impl Editor {
             self.lend_look(at, offset, nodes[0])?;
         }
         self.put_nodes(at, offset, &nodes, (!joins, !joins))
+    }
+
+    /// Puts all there is in another file in place of an empty paragraph, looking as it did there.
+    pub fn fill_with(&mut self, at: &At, rich: &Rich) -> Result<(), String> {
+        let nodes = self.rich_nodes(at, rich, true)?;
+        self.put_nodes(at, 0, &nodes, (true, true)).map(drop)
+    }
+
+    fn rich_nodes(
+        &mut self,
+        at: &At,
+        rich: &Rich,
+        keeps_look: bool,
+    ) -> Result<Vec<NodeId>, String> {
+        let room = self.room(at);
+        let track = std::mem::replace(&mut self.track, false);
+        let mut lists = Lists {
+            keeps_look,
+            next: [1; 9],
+            ..Lists::default()
+        };
+        let nodes = self.rich_blocks(&at.part, room, &rich.blocks, &mut lists);
+        self.track = track;
+        let nodes = nodes?;
+        self.docx.refresh_formats();
+        Ok(nodes)
     }
 
     /// Gives new text that joins a paragraph the font, size, and color of the text before it where
@@ -208,7 +227,10 @@ impl Editor {
             let new = match inline {
                 Inline::Text(span) if span.text.is_empty() => None,
                 Inline::Text(span) => {
-                    let mut format = text_format(&span.look, p.kind);
+                    let mut format = text_format(
+                        &span.look,
+                        if lists.keeps_look { Kind::Body } else { p.kind },
+                    );
                     format.link = self.usable_link(span.link.as_deref(), names);
                     let run = Run {
                         text: span.text.clone(),

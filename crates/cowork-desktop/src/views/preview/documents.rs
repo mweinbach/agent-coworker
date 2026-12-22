@@ -325,6 +325,37 @@ mod tests {
     }
 
     #[test]
+    fn rich_text_shows_as_pages_that_cannot_be_edited() {
+        let source = br"{\rtf1{\b Budget}\par Profit{\pict\wmetafile8 00}\par}";
+        let preview = read_file("budget.rtf", source, DEFAULT_PREVIEW_MAX_BYTES);
+        assert_eq!(preview.error, None);
+        assert!(!super::super::office::editable(&preview));
+        let mut rt = runtime(preview);
+        rt.frame(0.016);
+        rt.frame(0.032);
+        rect(&rt, "page-0");
+        assert!(rt.state.preview_ui.word[0].text().contains("Budget"));
+        let note = |rt: &Runtime<AppState>| {
+            let all = rt.elements().into_iter().filter_map(|e| e.text);
+            all.into_iter().any(|t| t.contains("1 picture is left out"))
+        };
+        assert!(note(&rt));
+        let dismiss = rt.elements().into_iter().find(|e| {
+            let label = e.accessible_name.as_deref();
+            label == Some("Dismiss")
+        });
+        let [x, y, w, h] = dismiss.expect("a button").rect;
+        rt.pointer_down(x + w / 2., y + h / 2.);
+        rt.pointer_up(x + w / 2., y + h / 2.);
+        rt.frame(0.048);
+        rt.frame(1.);
+        assert!(!note(&rt), "the note can be closed");
+
+        let old = read_file("old.doc", b"Not a Word file", DEFAULT_PREVIEW_MAX_BYTES);
+        assert!(old.image.is_none());
+    }
+
+    #[test]
     fn invalid_or_incomplete_documents_do_not_start_the_viewer() {
         for name in ["report.pdf", "notes.docx"] {
             let invalid = read_file(name, b"invalid", 4096);

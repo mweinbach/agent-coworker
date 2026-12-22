@@ -27,6 +27,7 @@ doc_read {"file": "report.docx", "start": 1, "count": 5, "comments": true, "chan
 doc_render {"file": "report.docx", "pages": "1-2"}
 ```
 
+- `doc_read` returns only the text of a .doc, .rtf, or .odt file. `doc_render` and `office_to_pdf` also show .rtf and .odt files with their basic formatting, but not .doc files. `doc_edit` changes none of these: make a .docx with `doc_create`.
 - Each line starts with the block's number and its id in brackets. Edits take the id, not the number. Ids stay the same after edits, so you do not have to read again to go on.
 - Table lines are `r1 | cell | cell`. The table's id starts with `t`. Rows and columns count from 1.
 - A picture is shown as `[picture 7E9A1C05#1, ...]`. That is its id.

@@ -10,7 +10,7 @@ use cowork_office::docs::create::{self, NewDocument};
 use cowork_office::docs::edit::{self, EditOptions, Edited};
 use cowork_office::docs::layout::{Cache, Options, lay_out};
 use cowork_office::docs::read::{self, ReadOptions};
-use cowork_office::docs::{Docx, to_text};
+use cowork_office::docs::{Docx, open_any, to_text};
 use cowork_office::render::PageSelection;
 use serde::Deserialize as _;
 use serde_json::{Map, Value, json};
@@ -379,7 +379,7 @@ impl BuiltinTool for DocRenderTool {
     }
 
     fn description(&self) -> &str {
-        "Show pages of a Word document (.docx, .docm) as pictures, to check layout, page breaks, tables, and pictures. At most 8 pages per call."
+        "Show pages of a Word document (.docx, .docm) as pictures, to check layout, page breaks, tables, and pictures. Also shows .rtf and .odt files with their basic formatting. At most 8 pages per call."
     }
 
     fn input_schema(&self) -> Value {
@@ -416,7 +416,7 @@ impl BuiltinTool for DocRenderTool {
         let context = ctx.clone();
         let name = file.clone();
         with_file(ctx, &file, move |bytes, _| {
-            let docx = Docx::open(&bytes)?;
+            let (docx, notes) = open_any(&bytes)?;
             let mut cache = Cache::default();
             let mut lay = |pages| {
                 let options = Options {
@@ -427,7 +427,7 @@ impl BuiltinTool for DocRenderTool {
                 lay_out(&docx, options, &mut cache)
             };
             let first = PageSelection { first: 0, count: 4 };
-            let laid_out = match pages.as_deref() {
+            let mut laid_out = match pages.as_deref() {
                 None => lay(first)?.into_laid_out(),
                 Some(raw) => {
                     let total = lay(PageSelection { first: 0, count: 0 })?.total;
@@ -458,6 +458,7 @@ impl BuiltinTool for DocRenderTool {
                     all
                 }
             };
+            laid_out.notes.extend(notes);
             rendered_pages(&context, &name, &laid_out, dpi, "doc_read")
         })
         .await

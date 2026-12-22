@@ -34,7 +34,7 @@ pub fn text(bytes: &[u8]) -> Option<Result<String, String>> {
 }
 
 /// Windows-1252, which these formats use for text that is not Unicode.
-fn ansi(byte: u8) -> char {
+pub(super) fn ansi(byte: u8) -> char {
     const HIGH: [char; 32] = [
         '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}',
         '\u{2021}', '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8d}', '\u{17d}',

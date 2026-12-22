@@ -292,7 +292,9 @@ fn a_comment_is_written_beside_the_page() {
         rt.pointer_up((left + right) / 2., y);
     }
     settle(&mut rt);
-    rt.update(|s, tx| panels::write_comment(s, None, tx));
+    rt.update(|s, _| Slot::Editor.get_mut(s).unwrap().comments = Some(true));
+    settle(&mut rt);
+    click(&mut rt, "office-add-comment");
     settle(&mut rt);
     write(&mut rt, "Is it right?");
     click(&mut rt, "office-comment-put");

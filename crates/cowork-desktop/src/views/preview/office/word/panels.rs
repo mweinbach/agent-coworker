@@ -772,19 +772,25 @@ fn comments(word: &Word, slot: Slot, k: &Kit, t: &ThemeTokens) -> El {
         } else {
             "Comments"
         });
+    let hint = |words: &str| text(words).font(t.ui_small).color(t.text_muted).wrap();
     if let Some(draft) = word.draft.as_ref().filter(|d| d.answers.is_none()) {
         list = list.child(draft_box(draft, k, t));
-    } else if all.is_empty() && word.changes.is_empty() {
+    } else if word.editable && word.session.has_selection() {
         list = list.child(
-            text(if word.editable {
-                "No comments. Select some text, then choose Insert, Comment."
-            } else {
-                "No comments."
-            })
-            .font(t.ui_small)
-            .color(t.text_muted)
-            .wrap(),
+            row().child(
+                secondary_button("Comment on the selected text")
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState, tx: &mut Tx| write_comment(s, None, tx))
+                    .build(k)
+                    .key("office-add-comment"),
+            ),
         );
+    } else if all.is_empty() && word.changes.is_empty() {
+        list = list.child(hint(if word.editable {
+            "No comments. Select some text to comment on it."
+        } else {
+            "No comments."
+        }));
     }
     // A reply whose comment is gone still shows, on its own.
     let known = |id: &String| all.iter().any(|c| &c.id == id);

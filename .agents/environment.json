@@ -1,0 +1,3 @@
+{
+  "install": "bash scripts/remote_env_setup.sh"
+}

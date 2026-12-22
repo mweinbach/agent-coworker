@@ -189,7 +189,7 @@ impl Machine<'_> {
         }
     }
 
-    fn remove_notes(&mut self, sheet: u32, area: Area) -> Res<()> {
+    pub(super) fn remove_notes(&mut self, sheet: u32, area: Area) -> Res<()> {
         let index = self.excel.book.index(sheet)?;
         let notes = &mut self.excel.book.model.sheets[index].comments;
         let is_inside = |c: &Comment| area.contains(c.row, c.col);

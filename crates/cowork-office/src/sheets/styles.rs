@@ -1145,4 +1145,19 @@ mod tests {
         assert_eq!(styles[1].borders.bottom.unwrap().style, LineStyle::Double);
         assert_eq!(styles[1].align.horizontal, HAlign::Center);
     }
+
+    #[test]
+    fn cell_styles_are_read_with_their_names() {
+        let text = format!(
+            r#"<styleSheet xmlns="{MAIN}"><fonts><font><sz val="11"/></font><font><b/><sz val="20"/></font></fonts><cellStyleXfs><xf fontId="0"/><xf fontId="1" applyFill="0"/></cellStyleXfs><cellXfs><xf fontId="0" xfId="0"/><xf fontId="1" xfId="1"/><xf fontId="1" xfId="9"/></cellXfs><cellStyles><cellStyle name="Normal" xfId="0"/><cellStyle name="Key" xfId="1"/><cellStyle name="Lost" xfId="7"/></cellStyles></styleSheet>"#
+        );
+        let sheet = StyleSheet::new(Document::parse(&text).unwrap(), Theme::default());
+        let named = sheet.named_styles();
+        let names: Vec<&str> = named.iter().map(|s| &*s.name).collect();
+        assert_eq!(names, ["Normal", "Key"]);
+        assert!(named[1].style.font.bold && named[1].has.font && !named[1].has.fill);
+        let of_cells = sheet.cell_styles();
+        let of_cells: Vec<Option<&str>> = of_cells.iter().map(|s| s.cell_style.as_deref()).collect();
+        assert_eq!(of_cells, [None, Some("Key"), None]);
+    }
 }

@@ -1001,7 +1001,9 @@ impl Machine<'_> {
             }),
             "onaction" => setup.macro_name.clone().unwrap_or_default().into(),
             "connector" => Value::Long(-i32::from(shape.is_some_and(|s| s.is_line))),
-            "haschart" | "hastable" | "hassmartart" | "child" => Value::Bool(false),
+            "hastextframe" => Value::Long(-i32::from(shape.is_some_and(|s| !s.is_line))),
+            "haschart" => Value::Long(-i32::from(matches!(drawing.kind, DrawingKind::Chart(_)))),
+            "hastable" | "hassmartart" | "child" => Value::Long(0),
             "locked" | "printobject" | "enabled" => Value::Bool(true),
             "zorderposition" | "id" | "index" => {
                 let own = Thing::Feature(Feature::Shape(at));
@@ -1087,9 +1089,12 @@ impl Machine<'_> {
             "caption" | "text" | "value" | "horizontalalignment" | "verticalalignment" => {
                 self.shape_part_put(&own, &Part::Frame, name, value)
             }
-            "locked" | "printobject" | "enabled" | "title" | "autosize" | "shapestyle"
-            | "blackwhitemode" | "orientation" | "addindent" | "roundedcorners" | "shadow"
-            | "backgroundstyle" => {
+            "shapestyle" => {
+                let style = self.long(&value, 1)?;
+                self.shape_style_put(at, style)
+            }
+            "locked" | "printobject" | "enabled" | "title" | "autosize" | "blackwhitemode"
+            | "orientation" | "addindent" | "roundedcorners" | "shadow" | "backgroundstyle" => {
                 self.excel.note(LEFT_OUT);
                 Ok(())
             }
@@ -1225,6 +1230,8 @@ impl Machine<'_> {
         let sheets = self.excel.chosen_sheets.iter().copied();
         let known = sheets.filter(|id| self.excel.book.index(*id).is_ok());
         let mut sheets: Vec<u32> = known.collect();
+        // The order of the tabs counts, not the one in which they were selected.
+        sheets.sort_by_key(|id| self.excel.book.index(*id).unwrap_or(usize::MAX));
         if !sheets.contains(&self.excel.active) {
             sheets = vec![self.excel.active];
         }

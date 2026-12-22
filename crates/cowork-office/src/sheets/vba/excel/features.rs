@@ -7,6 +7,7 @@ use super::super::eval::Args;
 use super::super::fault::Res;
 use super::super::machine::Machine;
 use super::super::value::Value;
+use super::page::other_page_get;
 use super::shape_looks::Part;
 use super::shapes::Drawn;
 use super::{Range, Thing, no_member};
@@ -41,6 +42,8 @@ pub enum Feature {
     EditRanges(u32),
     EditRange(u32, String),
     Panes,
+    /// The headers of only the first page, or of the pages with even numbers.
+    OtherPage,
     /// Whether they are those that people add.
     Properties(bool),
     Property(bool, String),
@@ -74,6 +77,7 @@ pub fn type_name(feature: &Feature) -> &'static str {
         Feature::EditRanges(_) => "AllowEditRanges",
         Feature::EditRange(..) => "AllowEditRange",
         Feature::Panes => "Panes",
+        Feature::OtherPage => "Page",
         Feature::Properties(_) => "DocumentProperties",
         Feature::Property(..) => "DocumentProperty",
         Feature::Styles => "Styles",
@@ -130,6 +134,7 @@ impl Machine<'_> {
             Feature::EditRanges(sheet) => self.edit_ranges_get(*sheet, name, args),
             Feature::EditRange(sheet, title) => self.edit_range_get(*sheet, title, name),
             Feature::Panes => self.panes_get(name, args),
+            Feature::OtherPage => other_page_get(name),
             Feature::Properties(is_custom) => self.properties_get(*is_custom, name, args),
             Feature::Property(is_custom, own) => self.property_get(*is_custom, own, name),
             Feature::Styles => self.styles_get(name, args),
@@ -164,6 +169,7 @@ impl Machine<'_> {
             Feature::Link(sheet, area) => self.link_put(*sheet, *area, name, &value),
             Feature::Break(sheet, is_row, at) => self.break_put(*sheet, *is_row, *at, name, &value),
             Feature::Panes => self.window_put(name, value),
+            Feature::OtherPage => self.other_page_put(name, &value),
             Feature::EditRange(sheet, title) => self.edit_range_put(*sheet, title, name, &value),
             Feature::Property(is_custom, own) => self.property_put(*is_custom, own, name, value),
             Feature::Style(own) => self.style_put(own, name, value),

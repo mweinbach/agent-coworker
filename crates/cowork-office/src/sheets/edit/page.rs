@@ -10,6 +10,7 @@ use crate::sheets::sheet_xml::ORDER;
 use crate::sheets::xml::Element;
 
 const MAX_BREAKS: usize = 1_000;
+const MAX_AREAS: usize = 100;
 /// The papers of the format that have a name here, with their number in the file.
 pub const PAPERS: [(&str, u32); 16] = [
     ("letter", 1),
@@ -294,7 +295,11 @@ impl Editor<'_> {
             let target = if area == "none" {
                 None
             } else {
-                Some(self.chart_range(area, sheet)?.0)
+                let areas = area.split(',').take(MAX_AREAS);
+                let areas: Result<Vec<String>, String> = areas
+                    .map(|area| Ok(self.chart_range(area, sheet)?.0))
+                    .collect();
+                Some(areas?.join(","))
             };
             self.set_name("_xlnm.Print_Area", Some(sheet), target.as_deref())?;
         }

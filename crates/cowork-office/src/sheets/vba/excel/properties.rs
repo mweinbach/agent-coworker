@@ -130,7 +130,15 @@ impl Machine<'_> {
     pub(super) fn property_get(&mut self, is_custom: bool, own: &str, name: &str) -> Res {
         match name {
             "" | "value" => self.property(is_custom, own),
-            "name" => Ok(own.into()),
+            "name" if is_custom => Ok(own.into()),
+            "name" => {
+                let mut name = own.to_owned();
+                // The names of these start with a capital letter in Excel.
+                if let Some(first) = name.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
+                Ok(name.into())
+            }
             "type" => Ok(Value::Long(kind_of(&self.property(is_custom, own)?))),
             "linktocontent" => Ok(Value::Bool(false)),
             "delete" if is_custom => {

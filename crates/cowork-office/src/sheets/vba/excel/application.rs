@@ -71,7 +71,7 @@ const REFUSED: [(&str, &str); 22] = [
 ];
 
 /// Settings that a macro can change and read again. They have no effect here.
-const SETTINGS: [(&str, Setting); 41] = [
+const SETTINGS: [(&str, Setting); 42] = [
     ("alertbeforeoverwriting", Setting::Bool(true)),
     ("autoformatasyoutypereplacehyperlinks", Setting::Bool(true)),
     ("autorecover", Setting::Bool(false)),
@@ -89,6 +89,7 @@ const SETTINGS: [(&str, Setting); 41] = [
     ("moveafterreturn", Setting::Bool(true)),
     ("moveafterreturndirection", Setting::Long(-4121)),
     ("sheetsinnewworkbook", Setting::Long(1)),
+    ("usesystemseparators", Setting::Bool(true)),
     ("screenupdating", Setting::Bool(true)),
     ("enableevents", Setting::Bool(true)),
     ("displayalerts", Setting::Bool(true)),
@@ -329,6 +330,9 @@ impl Machine<'_> {
                 let [index] = args.bind(["index"])?;
                 international(self.long(&index, 0)?)
             }
+            "left" | "top" | "width" | "height" | "usablewidth" | "usableheight" => {
+                Ok(super::windows::window_size(name).into())
+            }
             "calculationstate" => Ok(Value::Long(0)),
             "ready" => Ok(Value::Bool(true)),
             "selectedsheets" => object(self.chosen_sheets()),
@@ -355,6 +359,11 @@ impl Machine<'_> {
         if SETTINGS.iter().any(|s| s.0 == name) {
             let value = self.plain(value)?;
             self.excel.settings.insert(name.to_owned(), value);
+            return Ok(());
+        }
+        if matches!(name, "decimalseparator" | "thousandsseparator") {
+            self.excel
+                .note("Numbers keep the point and the commas that they have here.");
             return Ok(());
         }
         match REFUSED.iter().find(|r| r.0 == name) {

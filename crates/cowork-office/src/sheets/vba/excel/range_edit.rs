@@ -630,11 +630,15 @@ impl Machine<'_> {
     }
 
     pub(super) fn clear(&mut self, range: &Range, what: &str) -> Res {
+        self.remember_style(range, "Normal")?;
         for area in range.all()? {
             let name = self.excel.book.name(range.sheet, area)?;
             self.excel
                 .book
                 .apply(json!({"op": "clear", "range": name, "what": what}))?;
+            if what == "all" {
+                self.remove_notes(range.sheet, area)?;
+            }
         }
         Ok(Value::Bool(true))
     }

@@ -7,6 +7,7 @@ use super::super::eval::Args;
 use super::super::fault::{Fault, Res};
 use super::super::machine::Machine;
 use super::super::value::Value;
+use super::features::Feature;
 use super::{Thing, no_member, object};
 use crate::sheets::edit::page::PAPERS;
 use crate::sheets::model::Area;
@@ -18,6 +19,8 @@ const MARGINS: [(&str, &str); 4] = [
     ("topmargin", "top"),
     ("bottommargin", "bottom"),
 ];
+const ONE_HEADER: &str =
+    "All pages of a sheet have the same header and footer here. Set them with PageSetup.CenterHeader.";
 const SECTIONS: [(&str, char); 3] = [("left", 'L'), ("center", 'C'), ("right", 'R')];
 
 /// Splits a header such as `&LName&CPage &P` into its three parts.
@@ -78,6 +81,9 @@ impl Machine<'_> {
             return self.refuse("use other files (pictures in headers and footers)");
         }
         args.all();
+        if matches!(name, "evenpage" | "firstpage") {
+            return object(Thing::Feature(Feature::OtherPage));
+        }
         self.excel.book.refresh()?;
         let index = self.excel.book.index(sheet)?;
         let page = &self.excel.book.model.sheets[index].page;
@@ -265,15 +271,30 @@ impl Machine<'_> {
                 }
                 self.set_page(sheet, key, lines.into())
             }
+            "oddandevenpagesheaderfooter" | "differentfirstpageheaderfooter" => {
+                if self.truth(&value, false)? {
+                    self.excel.note(ONE_HEADER);
+                }
+                Ok(())
+            }
             "printquality"
             | "printcomments"
             | "printerrors"
             | "printnotes"
-            | "oddandevenpagesheaderfooter"
-            | "differentfirstpageheaderfooter"
             | "scalewithdocheaderfooter"
             | "alignmarginsheaderfooter" => Ok(()),
             _ => no_member(),
+        }
+    }
+
+    /// The macro recorder empties these headers for each page setup, which changes nothing.
+    pub(super) fn other_page_put(&mut self, name: &str, value: &Value) -> Res<()> {
+        if name != "text" && section_of(name).is_none() {
+            return no_member();
+        }
+        match self.text(value)?.is_empty() {
+            true => Ok(()),
+            false => Err(Fault::with(438, ONE_HEADER)),
         }
     }
 
@@ -339,6 +360,14 @@ impl Machine<'_> {
         self.start_page(sheet, &["scale", "no_fit"])?;
         self.set_page(sheet, "fit_width", wide.into())?;
         self.set_page(sheet, "fit_height", tall.into())
+    }
+}
+
+pub(super) fn other_page_get(name: &str) -> Res {
+    match name {
+        "text" => Ok("".into()),
+        name if section_of(name).is_some() => object(Thing::Feature(Feature::OtherPage)),
+        _ => no_member(),
     }
 }
 

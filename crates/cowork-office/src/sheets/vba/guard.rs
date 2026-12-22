@@ -25,7 +25,9 @@ fn is_protected(sheet: &Sheet) -> Box<Fault> {
 /// What has to be allowed for an operation that does not change the contents of cells.
 fn part_of(op: &str) -> Option<&'static str> {
     Some(match op {
-        "format" | "conditional_format" | "clear_conditional_formats" => "format_cells",
+        "format" | "format_text" | "conditional_format" | "clear_conditional_formats" => {
+            "format_cells"
+        }
         "columns" => "format_columns",
         "rows" => "format_rows",
         "insert_columns" => "insert_columns",
@@ -35,6 +37,7 @@ fn part_of(op: &str) -> Option<&'static str> {
         "link" => "insert_links",
         "sort" => "sort",
         "auto_filter" | "filter" => "filter",
+        "create_pivot" | "change_pivot" | "delete_pivot" => "pivot_tables",
         "note" | "add_shape" | "change_shape" | "delete_drawing" | "place_drawing"
         | "copy_drawing" | "paste_drawing" | "add_chart" | "change_chart" | "format_chart" => {
             "objects"
@@ -50,8 +53,7 @@ fn part_of(op: &str) -> Option<&'static str> {
         | "add_table_column"
         | "delete_table_column"
         | "delete_table"
-        | "group"
-        | "ungroup"
+        | "outline"
         | "allow_edits" => "",
         _ => return None,
     })
@@ -139,7 +141,9 @@ impl Book<'_> {
             Some(name) => self.model.sheet_index(name),
             None => Some(self.model.active),
         };
-        if let Some(part) = part_of(name) {
+        // Taking a look from other cells, or away, is formatting too.
+        let only_looks = (op["what"] == "formats").then_some("format_cells");
+        if let Some(part) = part_of(name).or(only_looks) {
             let keys = ["range", "columns", "rows", "to", "at"];
             let named = keys
                 .iter()

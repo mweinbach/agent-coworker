@@ -324,8 +324,12 @@ impl Machine<'_> {
                 }
                 if replaces {
                     self.show_sheet(id);
-                } else if !self.excel.chosen_sheets.contains(&id) {
-                    self.excel.chosen_sheets.push(id);
+                } else {
+                    for id in [self.excel.active, id] {
+                        if !self.excel.chosen_sheets.contains(&id) {
+                            self.excel.chosen_sheets.push(id);
+                        }
+                    }
                 }
                 Ok(Value::Empty)
             }
@@ -470,6 +474,10 @@ impl Machine<'_> {
                 let width = self.excel.book.model.sheets[index].default_col_width;
                 Ok(width.unwrap_or(8.43).into())
             }
+            "standardheight" => {
+                let height = self.excel.book.model.sheets[index].default_row_height;
+                Ok(f64::from(height.unwrap_or(15.0)).into())
+            }
             "comments" | "commentsthreaded" => {
                 let is_talks = name != "comments";
                 match (args.is_empty(), is_talks) {
@@ -485,6 +493,11 @@ impl Machine<'_> {
             }
             "printout" | "printpreview" => self.refuse("print (Worksheet.PrintOut)"),
             "querytables" => self.refuse("load data from outside (Worksheet.QueryTables)"),
+            "checkboxes" | "optionbuttons" | "dropdowns" | "listboxes" | "spinners"
+            | "scrollbars" | "groupboxes" | "labels" | "editboxes" => Err(Fault::with(
+                438,
+                "Of the form controls, macros can only use buttons here (Worksheet.Buttons).",
+            )),
             _ => match Drawn::named(name) {
                 Some(kind) if args.is_empty() => object(Thing::Feature(Feature::Drawn(id, kind))),
                 Some(kind) => self.drawn_get(id, kind, "item", args),

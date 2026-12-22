@@ -15,6 +15,15 @@ const VIEWS: [&str; 3] = ["normal", "page_breaks", "page_layout"];
 /// The same as the file names them.
 const FILE_VIEWS: [&str; 3] = ["normal", "pageBreakPreview", "pageLayout"];
 
+/// The place and size of a usual window, in points, which macros use to place forms.
+pub(super) fn window_size(name: &str) -> f64 {
+    match name {
+        "width" | "usablewidth" => 1_000.0,
+        "height" | "usableheight" => 600.0,
+        _ => 0.0,
+    }
+}
+
 impl Machine<'_> {
     /// Adds a setting to the last operation when that is of the same kind and about the same
     /// sheet. Recorded macros set many of them in a row.
@@ -105,6 +114,14 @@ impl Machine<'_> {
                 Ok((at + 1).into())
             }
             "windowstate" => Ok(Value::Long(-4143)),
+            "count" => Ok(Value::Long(1)),
+            "" | "item" => {
+                args.all();
+                object(Thing::Window)
+            }
+            "left" | "top" | "width" | "height" | "usablewidth" | "usableheight" => {
+                Ok(window_size(name).into())
+            }
             "index" | "windownumber" => Ok(Value::Long(1)),
             "type" => Ok(Value::Long(1)),
             "tabratio" => Ok(Value::Double(0.6)),

@@ -465,6 +465,31 @@ impl Machine<'_> {
         self.part_look(thing, look.0, look.1)
     }
 
+    /// Gives a shape one of the looks from the list of Excel: six rows, each with the dark color of
+    /// the text and the six accents. Shades and shadows of the last rows are left out.
+    pub(super) fn shape_style_put(&mut self, at: usize, style: i32) -> Res<()> {
+        let Some(style) = usize::try_from(style - 1).ok().filter(|s| *s < 42) else {
+            return Err(Fault::new(5));
+        };
+        let theme = &self.excel.book.model.theme.colors;
+        let (paper, ink) = (theme[0], theme[1]);
+        let own = match style % 7 {
+            0 => ink,
+            accent => theme[3 + accent],
+        };
+        let (fill, line, text) = match style / 7 {
+            0 => (paper, own, ink),
+            1 => (own, tint(own, -0.5), paper),
+            2 => (own, paper, paper),
+            3 => (tint(own, 0.6), own, ink),
+            _ => (own, own, paper),
+        };
+        for (key, color) in [("fill", fill), ("line", line), ("color", text)] {
+            self.change_shape(at, key, to_hex(color).into())?;
+        }
+        Ok(())
+    }
+
     /// The color of a fill, a line, or a text, in one of the ways that Excel has for it.
     fn shape_color_put(&mut self, thing: &Thing, part: Part, name: &str, value: &Value) -> Res<()> {
         let key = match part {

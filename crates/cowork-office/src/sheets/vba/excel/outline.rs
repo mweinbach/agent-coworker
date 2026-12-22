@@ -178,6 +178,8 @@ impl Machine<'_> {
     /// after row make one operation.
     fn set_level(&mut self, id: u32, lines: Lines, new: u8) -> Res<()> {
         let book = &mut self.excel.book;
+        // Nothing that a protected sheet can allow lets this through.
+        book.guard_part(id, "")?;
         let mut op = json!({"op": "outline", "level": new});
         op[lines.key()] = book.name(id, lines.area())?.into();
         let index = book.index(id)?;

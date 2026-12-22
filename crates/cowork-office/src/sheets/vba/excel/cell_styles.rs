@@ -10,7 +10,7 @@ use super::super::value::Value;
 use super::features::Feature;
 use super::{Range, Thing, color_number, color_text, no_member, object};
 use crate::sheets::model::{CellFill, Edge, HAlign, LineStyle, NamedStyle, VAlign};
-use crate::sheets::styles::{hex, to_hex};
+use crate::sheets::styles::{hex, tint, to_hex};
 
 const MAX_STYLES: usize = 1_000;
 /// Places that got a style, which are kept so that a macro can ask for it.
@@ -65,6 +65,25 @@ fn built_in(name: &str) -> Option<Json> {
         }
         _ => return None,
     })
+}
+
+/// The styles with the colors of the theme, such as "Accent1" and "40% - Accent1".
+fn accent(name: &str, colors: &[[u8; 3]]) -> Option<Json> {
+    let name = name.to_lowercase();
+    let (share, own) = match name.split_once("% - ") {
+        Some((share, own)) => (share.parse().ok()?, own),
+        None => (100, name.as_str()),
+    };
+    let number: usize = own.strip_prefix("accent")?.parse().ok()?;
+    let color = *colors
+        .get(3 + number)
+        .filter(|_| (1..=6).contains(&number))?;
+    let (fill, text) = match share {
+        100 => (color, colors[0]),
+        20 | 40 | 60 => (tint(color, 1.0 - f64::from(share) / 100.0), colors[1]),
+        _ => return None,
+    };
+    Some(json!({"fill": to_hex(fill), "color": to_hex(text)}))
 }
 
 fn line(edge: Edge) -> String {
@@ -168,7 +187,9 @@ impl Machine<'_> {
         let mut file = self.excel.book.model.named_styles.iter();
         let look = match file.find(|s| s.name.eq_ignore_ascii_case(name)) {
             Some(found) => look_of(found),
-            None => built_in(name).ok_or_else(missing)?,
+            None => built_in(name)
+                .or_else(|| accent(name, &self.excel.book.model.theme.colors))
+                .ok_or_else(missing)?,
         };
         match look {
             Json::Object(look) => Ok(look),
@@ -193,17 +214,22 @@ impl Machine<'_> {
         }
     }
 
-    /// Gives cells the look of a style.
-    pub(super) fn cell_style_put(&mut self, range: &Range, value: Value) -> Res<()> {
-        let name = self.text(&value)?;
-        self.style_look(&name)?;
+    pub(super) fn remember_style(&mut self, range: &Range, name: &str) -> Res<()> {
         for area in range.all()? {
             let given = &mut self.excel.given_styles;
             given.retain(|g| g.0 != range.sheet || !area.covers(g.1));
             if given.len() < MAX_GIVEN {
-                given.push((range.sheet, area, name.clone()));
+                given.push((range.sheet, area, name.to_owned()));
             }
         }
+        Ok(())
+    }
+
+    /// Gives cells the look of a style.
+    pub(super) fn cell_style_put(&mut self, range: &Range, value: Value) -> Res<()> {
+        let name = self.text(&value)?;
+        self.style_look(&name)?;
+        self.remember_style(range, &name)?;
         if name.eq_ignore_ascii_case("normal") {
             self.clear(range, "formats")?;
             // The usual look is in the cells already, except for what the macro changed in it.
@@ -327,7 +353,10 @@ impl Machine<'_> {
         let look = self.style_look(own)?;
         match name {
             "" | "name" | "namelocal" | "value" => Ok(own.into()),
-            "builtin" => Ok(built_in(own).is_some().into()),
+            "builtin" => {
+                let colors = &self.excel.book.model.theme.colors;
+                Ok((built_in(own).is_some() || accent(own, colors).is_some()).into())
+            }
             "numberformat" | "numberformatlocal" => {
                 let format = look.get("number_format").and_then(Json::as_str);
                 Ok(format.unwrap_or("General").into())

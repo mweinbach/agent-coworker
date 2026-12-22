@@ -99,6 +99,7 @@ fn recorded_shapes_are_drawn() {
         Selection.OnAction = "Main"
         Selection.Name = "Go"
         ActiveSheet.Shapes("Go").IncrementLeft 10
+        ActiveSheet.Shapes.AddShape(msoShapeOval, 10, 200, 20, 20).ShapeStyle = msoShapeStylePreset10
         ActiveSheet.Shapes("Go").AlternativeText = "Starts the report"
         ActiveSheet.Shapes("Go").Placement = xlFreeFloating
         ActiveSheet.Shapes.AddConnector(msoConnectorStraight, 10, 20, 110, 70).Select
@@ -107,7 +108,7 @@ fn recorded_shapes_are_drawn() {
         Debug.Print ActiveSheet.Shapes.Count, ActiveSheet.Shapes("Go").Left, ActiveSheet.Shapes("Go").Type
         Debug.Print TypeName(Selection), ActiveSheet.Shapes("Go").TopLeftCell.Address
     "#);
-    assert_eq!(ran.lines[0], " 2             210           1 ");
+    assert_eq!(ran.lines[0], " 3             210           1 ");
     assert_eq!(ran.lines[1], "Range         $E$4");
     let go = shape(&ran, 0);
     assert_eq!((&*go.outline, &*go.text), ("roundRect", "Start"));
@@ -120,11 +121,13 @@ fn recorded_shapes_are_drawn() {
     assert_eq!((&*own.name, own.setup.placement), ("Go", Placement::Free));
     assert_eq!(own.setup.alt_text, "Starts the report");
     assert_eq!(own.setup.macro_name.as_deref(), Some("[0]!Main"));
-    let line = shape(&ran, 1);
+    assert_eq!(shape(&ran, 1).fill, Some(ran.book.theme.colors[5]));
+    assert_eq!(shape(&ran, 1).color, Some([255; 3]));
+    let line = shape(&ran, 2);
     assert!(line.is_line && line.arrows[1] && !line.arrows[0]);
     // All of it is one operation for each shape.
     let made = ran.outcome.ops.iter().filter(|op| op["op"] == "add_shape");
-    assert_eq!(made.count(), 2);
+    assert_eq!(made.count(), 3);
 }
 
 #[test]
@@ -324,6 +327,12 @@ fn a_recorded_page_setup_is_kept_in_full() {
             .FitToPagesWide = 1
             .FitToPagesTall = False
             .PrintErrors = xlPrintErrorsDisplayed
+            .OddAndEvenPagesHeaderFooter = False
+            .DifferentFirstPageHeaderFooter = False
+            .ScaleWithDocHeaderFooter = True
+            .AlignMarginsHeaderFooter = True
+            .EvenPage.LeftHeader.Text = ""
+            .FirstPage.RightFooter.Text = ""
         End With
         Application.PrintCommunication = True
         Debug.Print ActiveSheet.PageSetup.LeftMargin, ActiveSheet.PageSetup.PrintTitleRows, ActiveSheet.PageSetup.Zoom
@@ -595,11 +604,12 @@ fn colors_of_the_theme_and_special_fills_are_kept() {
             .Color = 255
             .TintAndShade = 0
         End With
+        Debug.Print Range("A2").Interior.PatternColorIndex = xlAutomatic, Range("A1").Font.ThemeColor
         Debug.Print Range("A3").Interior.Pattern = xlPatternLinearGradient, Range("A3").Interior.Gradient.ColorStops.Count
         ActiveSheet.Tab.Color = 255
         ActiveSheet.Tab.TintAndShade = 0
     "#);
-    assert_eq!(ran.lines, ["True           2 "]);
+    assert_eq!(ran.lines, ["True           1 ", "True           2 "]);
     let fill = |cell: &str| first_style(&ran, cell).fill.clone().unwrap();
     let accent = ran.book.theme.colors[4];
     let half = crate::sheets::styles::tint(accent, 0.5);
@@ -751,7 +761,7 @@ fn tables_that_were_in_the_file_change_too() {
 
 #[test]
 fn a_wrong_password_or_a_locked_part_stops_a_macro() {
-    let locked = "ActiveSheet.Protect \"a\"\n";
+    let locked = "ActiveSheet.Protect \"a\"\nRange(\"A1\").Copy\n";
     for code in [
         "Range(\"A2\").ClearContents",
         "Range(\"A2:B3\").Font.Bold = True",
@@ -761,6 +771,13 @@ fn a_wrong_password_or_a_locked_part_stops_a_macro() {
         "Range(\"B9\").FormulaR1C1 = \"=RC[-1]\"",
         "Range(\"A2\").Copy Range(\"A9\")",
         "Range(\"A2\").AddComment \"No\"",
+        "Range(\"A2\").ClearFormats",
+        "Range(\"A2\").Characters(1, 2).Font.Bold = True",
+        "Rows(2).Group",
+        "Range(\"A2:A3\").Merge",
+        "Range(\"A9\").PasteSpecial xlPasteFormats",
+        "Range(\"A1\").Style = \"Good\"",
+        "Range(\"A2:A5\").Replace \"Pears\", \"x\"",
         "ActiveSheet.Hyperlinks.Add Range(\"A2\"), \"https://example.com\"",
         "Range(\"A2\").Validation.Add xlValidateList, , , \"a,b\"",
         "Range(\"A1:E5\").AutoFilter 1, \"Pears\"",
@@ -842,4 +859,30 @@ fn sample_shapes() {
     let options = crate::render::RasterOptions::default();
     let page = crate::render::rasterize(&drawn.pages[0].page, options).unwrap();
     std::fs::write(to, crate::render::encode_png(&page).unwrap()).unwrap();
+}
+
+#[test]
+fn clearing_cells_takes_their_notes_and_styles() {
+    let ran = run(r#"
+        Range("A2").AddComment "Old"
+        Range("A2:A3").Style = "Good"
+        Range("B2").Style = "40% - Accent1"
+        Range("A2").Clear
+        Range("A3").ClearContents
+        Debug.Print ActiveSheet.Comments.Count, Range("A2").Style, Range("A3").Style, Range("B2").Style
+        ActiveSheet.PageSetup.PrintArea = "$A$1:$B$2,$D$1:$E$2"
+        Debug.Print ActiveSheet.PageSetup.PrintArea
+        Sheets("Other").Select False
+        Debug.Print ActiveWindow.SelectedSheets.Count, ActiveSheet.Name
+    "#);
+    assert_eq!(
+        ran.lines,
+        [
+            " 0            Normal        Good          40% - Accent1",
+            "$A$1:$B$2,$D$1:$E$2",
+            " 2            Data"
+        ]
+    );
+    let accent = crate::sheets::styles::tint(ran.book.theme.colors[4], 0.6);
+    assert_eq!(first_style(&ran, "B2").fill, Some(CellFill::Solid(accent)));
 }

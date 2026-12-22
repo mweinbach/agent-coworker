@@ -62,7 +62,10 @@ pub(super) fn fill_value(fill: Option<&CellFill>, name: &str) -> Option<Value> {
             Some(CellFill::Solid(_)) => 1,
             None => NONE,
         }),
-        "tintandshade" => Value::Double(0.0),
+        "tintandshade" | "patterntintandshade" => Value::Double(0.0),
+        // Patterns are read as one color.
+        "patterncolor" => color_number([0; 3]),
+        "patterncolorindex" => Value::Long(AUTOMATIC),
         _ => return None,
     })
 }
@@ -130,6 +133,10 @@ fn line_numbers(style: LineStyle) -> (i32, i32) {
 
 impl Machine<'_> {
     pub(super) fn font_get(&mut self, range: &Range, name: &str) -> Res {
+        if name == "themecolor" {
+            let color = self.font_get(range, "color")?;
+            return self.theme_index(&color);
+        }
         if font_value(&Font::default(), name).is_none() {
             return no_member();
         }
@@ -218,7 +225,22 @@ impl Machine<'_> {
         Ok(to_hex(*color.ok_or_else(|| Fault::new(9))?))
     }
 
+    /// The number of a color in the theme, or Null for other colors.
+    fn theme_index(&self, color: &Value) -> Res {
+        if matches!(color, Value::Null) {
+            return Ok(Value::Null);
+        }
+        let color = hex(&color_text(color)?);
+        let colors = &self.excel.book.model.theme.colors;
+        let at = colors.iter().position(|c| Some(*c) == color);
+        Ok(at.map_or(Value::Null, |i| (i + 1).into()))
+    }
+
     pub(super) fn interior_get(&mut self, range: &Range, name: &str) -> Res {
+        if name == "themecolor" {
+            let color = self.interior_get(range, "color")?;
+            return self.theme_index(&color);
+        }
         if name == "gradient" && self.has_gradient(range)? {
             return object(Thing::Feature(Feature::Gradient(range.clone())));
         }

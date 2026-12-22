@@ -5,6 +5,7 @@ use crate::sheets::model::{CondKind, DrawingKind, HAlign, LineStyle, Sheet};
 use crate::sheets::package::Package;
 use crate::sheets::write::blank_xlsx;
 
+mod charts;
 mod moving;
 
 fn new_book(sheets: &[&str]) -> Vec<u8> {

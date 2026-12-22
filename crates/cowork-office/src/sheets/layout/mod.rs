@@ -11,8 +11,8 @@ use std::collections::BTreeSet;
 pub use canvas::SheetCanvas;
 pub use chart::{draw as draw_chart, resolve as resolve_chart};
 use chrono::Local;
-pub use grid::Metrics;
-use grid::{Options, Painter, Pictures, drawing_rect};
+pub use grid::{Metrics, drawing_rect};
+use grid::{Options, Painter, Pictures};
 
 use super::edit::split_range;
 use super::looks::Looks;

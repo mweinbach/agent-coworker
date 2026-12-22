@@ -55,7 +55,7 @@ sheet_edit {"file": "contacts.csv", "in_place": true, "operations": [{"op": "set
 | Sheets | `add_sheet`, `rename_sheet`, `delete_sheet`, `move_sheet`, `sheet_view`, `freeze` |
 | Looks | `format`, `merge`, `unmerge`, `conditional_format`, `clear_conditional_formats` |
 | Data | `add_table`, `resize_table`, `auto_filter`, `validation`, `clear_validation`, `define_name`, `delete_name` |
-| Charts and printing | `add_chart`, `delete_drawing`, `page_setup` |
+| Charts and printing | `add_chart`, `change_chart`, `place_drawing`, `delete_drawing`, `page_setup` |
 
 [references/operations.md](references/operations.md) has an example of each.
 

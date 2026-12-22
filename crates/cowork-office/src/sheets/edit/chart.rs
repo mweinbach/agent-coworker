@@ -90,7 +90,7 @@ pub fn refresh(e: &mut Element, book: &Workbook) -> bool {
 const TEXT: &str = "595959";
 const GRID: &str = "D9D9D9";
 
-fn c(name: &str) -> Element {
+pub fn c(name: &str) -> Element {
     element("c:", name)
 }
 
@@ -98,7 +98,7 @@ fn a(name: &str) -> Element {
     element("a:", name)
 }
 
-fn val(name: &str, value: impl std::fmt::Display) -> Element {
+pub fn val(name: &str, value: impl std::fmt::Display) -> Element {
     c(name).with("val", value)
 }
 
@@ -144,7 +144,7 @@ fn rich(text: &str, size: u32, bold: bool, rotated: bool) -> Element {
         )
 }
 
-fn title(text: &str, size: u32, bold: bool, rotated: bool) -> Element {
+pub fn title(text: &str, size: u32, bold: bool, rotated: bool) -> Element {
     c("title")
         .with_child(c("tx").with_child(rich(text, size, bold, rotated)))
         .with_child(val("overlay", 0))
@@ -162,7 +162,14 @@ fn small_text() -> Element {
         )
 }
 
-fn data(name: &str, reference: &str, numbers: bool) -> Element {
+pub fn legend(place: &str) -> Element {
+    c("legend")
+        .with_child(val("legendPos", place))
+        .with_child(val("overlay", 0))
+        .with_child(small_text())
+}
+
+pub fn data(name: &str, reference: &str, numbers: bool) -> Element {
     let kind = if numbers { "numRef" } else { "strRef" };
     c(name).with_child(c(kind).with_child(c("f").with_text(reference)))
 }
@@ -177,11 +184,11 @@ fn series_color(index: usize, own: Option<&str>) -> Element {
 }
 
 impl NewChart<'_> {
-    fn is_round(&self) -> bool {
+    pub fn is_round(&self) -> bool {
         matches!(self.kind, "pie" | "doughnut")
     }
 
-    fn series(&self, index: usize, series: &NewSeries, points: usize) -> Element {
+    pub fn series(&self, index: usize, series: &NewSeries, points: usize) -> Element {
         let mut e = c("ser")
             .with_child(val("idx", index))
             .with_child(val("order", index));
@@ -278,7 +285,7 @@ impl NewChart<'_> {
         labels
     }
 
-    fn plot(&self, points: usize) -> Element {
+    pub fn plot(&self, points: usize) -> Element {
         let name = match self.kind {
             "column" | "bar" => "barChart",
             "line" => "lineChart",
@@ -333,7 +340,7 @@ impl NewChart<'_> {
         plot
     }
 
-    fn axis(&self, first: bool) -> Element {
+    pub fn axis(&self, first: bool) -> Element {
         let is_values = !first || self.kind == "scatter";
         let (own, other) = if first {
             (111_111_111, 222_222_222)
@@ -427,12 +434,7 @@ impl NewChart<'_> {
             None => needed.then_some("b"),
         };
         if let Some(place) = place {
-            chart.push(
-                c("legend")
-                    .with_child(val("legendPos", place))
-                    .with_child(val("overlay", 0))
-                    .with_child(small_text()),
-            );
+            chart.push(legend(place));
         }
         chart.push(val("plotVisOnly", 1));
         chart.push(val("dispBlanksAs", "gap"));

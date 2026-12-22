@@ -8,7 +8,7 @@ use serde_json::{Value as Json, json};
 
 use super::{
     Change, INPUT, Menu, SheetView, ask, bars, change, clear_contents, copy, drawings, format,
-    icons, paste, pivots, rgb, view, view_mut,
+    icons, macros, paste, pivots, rgb, view, view_mut,
 };
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
@@ -421,6 +421,7 @@ fn kind_rows(v: &SheetView, k: &Kit, t: &ThemeTokens) -> Vec<El> {
 
 /// Adds the open menu of the spreadsheet editor to the window's top layer.
 pub(crate) fn push_menus(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut Vec<El>) {
+    macros::push_dialog(s, k, t, layer);
     let Some(v) = view(s) else { return };
     let Some(menu) = &v.menu else { return };
     let motion = s.motion_tokens();

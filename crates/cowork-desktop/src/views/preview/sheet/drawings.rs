@@ -306,7 +306,7 @@ impl SheetView {
     }
 
     /// Where a drawing lies in a pane, while it is dragged as well.
-    fn frame_in(&self, g: &Geometry, pane: &Pane, frame: Frame) -> Option<[f32; 4]> {
+    pub(super) fn frame_in(&self, g: &Geometry, pane: &Pane, frame: Frame) -> Option<[f32; 4]> {
         let (x, y) = (
             (frame.0 * g.unit() - pane.from.0) as f32,
             (frame.1 * g.unit() - pane.from.1) as f32,

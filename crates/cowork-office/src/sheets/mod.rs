@@ -25,6 +25,7 @@ pub mod pivot;
 mod sheet_xml;
 pub mod styles;
 pub mod text;
+pub mod vba;
 pub mod write;
 mod xlsx;
 pub mod xml;

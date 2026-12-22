@@ -890,11 +890,10 @@ impl Editor<'_> {
         let mut masters = std::collections::HashMap::new();
         let mut split = std::collections::HashSet::new();
         let cells = xml.formula_cells();
-        for &(row, col) in &cells {
-            let Some(e) = xml.cell(row, col) else {
+        for (row, col) in xml.special_formula_cells() {
+            let Some(f) = xml.formula(row, col) else {
                 continue;
             };
-            let Some(f) = e.child("f") else { continue };
             if f.attr("t").as_deref() != Some("shared") {
                 continue;
             }
@@ -913,16 +912,18 @@ impl Editor<'_> {
         }
         for (row, col) in cells {
             let xml = self.xml(sheet)?;
-            let Some(mut e) = xml.cell(row, col) else {
+            let Some(old) = xml.formula(row, col).map(|f| f.text()) else {
                 continue;
             };
-            let Some(f) = e.child_mut("f") else { continue };
-            let old = f.text();
             if old.trim().is_empty() {
                 continue;
             }
             let new = change(&old);
             if new != old {
+                let Some(mut e) = xml.cell(row, col) else {
+                    continue;
+                };
+                let Some(f) = e.child_mut("f") else { continue };
                 f.set_text(&new);
                 self.xml_mut(sheet)?.set_cell(row, col, e);
                 if affects_values {

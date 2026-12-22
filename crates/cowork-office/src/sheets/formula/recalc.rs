@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use chrono::{Local, Timelike};
 
 use super::eval::{
-    Array, Budget, Env, Key, LookupCache, Place, Progress, Session, Stop, find_name, name_expr,
-    table_place,
+    Array, Budget, Env, Key, LookupCache, Operand, Place, Progress, Session, Stop, find_name,
+    name_expr, table_place,
 };
 use super::functions::{Kind, find};
 use super::parse::{Expr, parse};
@@ -717,6 +717,39 @@ impl<'a> Calculator<'a> {
         match env.evaluate(&expr).and_then(|o| env.single(&o)) {
             Ok(value) => Some(value),
             Err(Stop::Error(error)) => Some(Value::Error(error)),
+            Err(_) => None,
+        }
+    }
+}
+
+/// What an expression gives: cells, or values row by row.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer {
+    Cells(Vec<(usize, Area)>),
+    Values(Array),
+}
+
+impl Calculator<'_> {
+    /// The cells or values that an expression stands for, as seen from a cell.
+    pub fn answer(&self, key: Key, expr: &Expr) -> Option<Answer> {
+        let session = Session {
+            book: self.book,
+            progress: &Finished,
+            budget: &self.budget,
+            lookups: &self.lookups,
+            now: self.now,
+            level: Shared::new(0),
+        };
+        let env = Env::new(&session, key, true);
+        let places = |places: &[Place]| places.iter().map(|p| (p.sheet, p.area)).collect();
+        let answer = env.evaluate(expr).and_then(|operand| match &operand {
+            Operand::Area(place) => Ok(Answer::Cells(places(&[*place]))),
+            Operand::Union(list) => Ok(Answer::Cells(places(list))),
+            operand => env.array(operand).map(|a| Answer::Values((*a).clone())),
+        });
+        match answer {
+            Ok(answer) => Some(answer),
+            Err(Stop::Error(error)) => Some(Answer::Values(Array::single(Value::Error(error)))),
             Err(_) => None,
         }
     }

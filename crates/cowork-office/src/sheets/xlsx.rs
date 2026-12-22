@@ -272,6 +272,7 @@ impl<'a> XlsxFile<'a> {
         let mut book = Workbook::new(FileKind::Xlsx);
         let root = &self.workbook.root;
         book.date1904 = self.date1904();
+        book.code_name = root.child("workbookPr").and_then(|e| e.attr("codeName"));
         book.active = root
             .path(&["bookViews", "workbookView"])
             .and_then(|e| e.index("activeTab"))
@@ -465,6 +466,7 @@ fn read_settings(root: &Element, palette: &Palette, sheet: &mut Sheet) {
             .collect();
     }
     let properties = root.child("sheetPr");
+    sheet.code_name = properties.and_then(|e| e.attr("codeName"));
     sheet.tab_color = properties
         .and_then(|e| e.child("tabColor"))
         .and_then(|c| palette.color(c));

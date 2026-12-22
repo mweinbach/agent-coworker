@@ -11,6 +11,7 @@ mod fill;
 mod grid;
 mod icons;
 mod keys;
+mod macros;
 mod menus;
 mod pivots;
 mod raw;
@@ -39,10 +40,11 @@ use crate::state::{AppState, FilePreviewState, NotificationRecord, NotificationT
 use crate::theme::ThemeTokens;
 use crate::views::base;
 use grid::Tiles;
+pub use macros::Macros;
 use select::Cell;
 
 pub(crate) use menus::push_menus;
-pub(crate) use sample::{pose_sample, sample_book};
+pub(crate) use sample::{pose_sample, sample_book, sample_with_macros};
 
 const PATCH: &str = "cowork/workspace/spreadsheet/patch";
 /// The field that has the keyboard while the grid is used.
@@ -67,6 +69,7 @@ pub struct SpreadsheetPreviewData {
     pub is_partial: bool,
     /// Whether this computer lets the file be read but not changed.
     pub is_read_only: bool,
+    pub macros: Option<Arc<Macros>>,
 }
 
 impl PartialEq for SpreadsheetPreviewData {
@@ -93,6 +96,7 @@ pub fn read_spreadsheet(
     Ok(SpreadsheetPreviewData {
         file_version: None,
         file_name,
+        macros: Macros::read(&bytes),
         bytes: bytes.into(),
         book: Arc::new(book),
         is_partial,
@@ -306,6 +310,8 @@ pub(crate) struct SheetView {
     copied: Option<Copied>,
     picked: Option<drawings::Picked>,
     pivots: pivots::Panel,
+    macros: Option<Arc<Macros>>,
+    shown_macros: Option<macros::Shown>,
     /// The lines of a text file, while it is shown as text.
     raw: Option<raw::Lines>,
     /// The sum and more of the chosen cells.
@@ -424,6 +430,8 @@ impl SheetView {
             copied: None,
             picked: None,
             pivots: pivots::Panel::default(),
+            macros: data.macros.clone(),
+            shown_macros: None,
             raw: None,
             summary: String::new(),
             hides_notes: false,
@@ -625,7 +633,17 @@ impl SheetView {
     }
 
     fn has_edits(&self) -> bool {
-        !self.is_ready() || self.has_typed_chart() || self.saves()
+        !self.is_ready() || self.has_typed_chart() || self.saves() || self.runs_macro()
+    }
+
+    /// Whether someone else changed the file since it was read here.
+    fn has_missed_change(&mut self) -> bool {
+        let is_known =
+            |n: &Value| self.own_versions.contains(n) || self.version.as_ref() == Some(n);
+        if self.missed.as_ref().is_some_and(is_known) {
+            self.missed = None;
+        }
+        self.missed.is_some()
     }
 
     fn step(&self) -> Step {
@@ -874,6 +892,7 @@ fn reload(s: &mut AppState) {
     v.waiting.clear();
     v.unused.clear();
     v.job = None;
+    v.shown_macros = None;
     v.next = None;
     v.is_refused = false;
     v.error = None;
@@ -1257,12 +1276,12 @@ fn settle_up(s: &mut AppState) -> bool {
         v.put_back(typed, message);
         return true;
     }
-    let is_known = |n: &Value| v.own_versions.contains(n) || v.version.as_ref() == Some(n);
-    if v.missed.as_ref().is_some_and(is_known) {
-        v.missed = None;
+    let is_missed = v.has_missed_change();
+    if v.runs_macro() {
+        return false;
     }
     if v.has_edits() {
-        let is_new = v.missed.is_some() && !v.saves() && v.error.is_none();
+        let is_new = is_missed && !v.saves() && v.error.is_none();
         if is_new {
             v.error = Some(
                 "Someone else changed this file. Press Escape to give up this value and see it."
@@ -1311,6 +1330,7 @@ pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
             }
         }
     }
+    is_changed |= macros::poll(s, tx);
     is_changed |= settle_up(s);
     let Some(v) = s.preview_ui.sheet.as_deref_mut() else {
         return is_changed;
@@ -1345,7 +1365,7 @@ impl AppState {
             );
         }
         // A request on its way finishes without the editor.
-        !v.is_changing() && v.unsent.is_empty()
+        !v.is_changing() && !v.runs_macro() && v.unsent.is_empty()
     }
 
     /// Goes on with an action once the open sheet is saved.
@@ -1438,6 +1458,8 @@ impl AppState {
         fresh.zoom = v.zoom;
         fresh.raw = v.raw.take().map(|_| raw::Lines::of(&fresh.bytes));
         fresh.input.focused = v.input.focused;
+        // The report of a macro can be about this very change of the file.
+        fresh.shown_macros = v.shown_macros.take();
         if let Some(index) = fresh.book.sheet_index(&name) {
             fresh.canvas = canvas_of(&fresh.book, &fresh.bytes, index);
             fresh.go_to_place();

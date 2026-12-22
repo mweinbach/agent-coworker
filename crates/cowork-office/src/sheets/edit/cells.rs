@@ -385,11 +385,10 @@ impl Editor<'_> {
         }
         let xml = self.xml(sheet)?;
         let mut found = FormulaAreas::default();
-        for (row, col) in xml.formula_cells() {
-            let Some(e) = xml.cell(row, col) else {
+        for (row, col) in xml.special_formula_cells() {
+            let Some(f) = xml.formula(row, col) else {
                 continue;
             };
-            let Some(f) = e.child("f") else { continue };
             if matches!(f.attr("t").as_deref(), Some("array" | "dataTable"))
                 && let Some(area) = f.attr("ref").and_then(|r| Area::parse(&r))
             {

@@ -52,12 +52,23 @@ There is no separate edit mode. Select cells and change them. Every change is sa
 - **Pivot tables:** Select a cell in your data and choose **Insert pivot table**. Put it on a new sheet or at the cell that you choose. Click a pivot table to show its fields beside the cells, or below them in a narrow window. The plus buttons add fields to the filters, columns, rows, and values. Click a field to sort it, choose its items, group dates and numbers, move it, or remove it. Click a value to change how it is summarized or what it is compared with. After the data changes, choose **Refresh**. The menu beside it changes the data, the layout, and the totals, and deletes the pivot table. Cells in a pivot table can be formatted but not typed over. When it needs more room and other cells are in the way, nothing changes until you move them or choose **Replace**. Pivot tables on data outside the workbook keep their last values, and the panel says why.
 - **Format:** The toolbar has number formats, decimals, bold, italic, underline, colors, alignment, wrapping, merging, borders, and a sum. These need an Excel file. With several cells selected, the sum goes into the first empty cell after the numbers.
 - **Rows, columns, and sheets:** Right-click cells or headings to insert, delete, hide, or sort, and to freeze rows and columns. Drag the edge of a heading to resize it, or double-click the edge to fit it. Right-click a sheet tab to rename or delete the sheet.
+- **Macros:** In a workbook with macros, **Macros** in the toolbar lists them, shows their code, and runs one. See [Run a macro](#run-a-macro).
 - **Undo:** Undo and redo cover up to 100 changes since you opened the file, also after they are saved.
 - **Ask agent** adds the sheet name, cell addresses, and values to your chat draft. Review the draft before sending. Large selections include a notice when the values are cut short.
 
 Formulas that depend on a change are calculated again. A formula with a function that Cowork does not know, or one that takes too much work, keeps its last value, and Excel calculates it when it opens the file. If something else changed the file, your change is not saved and stays on screen. Load the file to see the other changes. When you open another file, the changes to this one are saved first. A file that is marked read-only on your computer cannot be changed here. A CSV file over 15 MB shows only its first part and is read-only. A larger workbook does not open here.
 
-Macros stay in the file but do not run. Pivot tables with slicers keep them, but slicers are not drawn. Calculated fields, groups with names of your own, and pivot table styles are changed through the agent. Charts cannot be copied here yet, and colors, axes, and labels of a chart are changed through the agent.
+Pivot tables with slicers keep them, but slicers are not drawn. Calculated fields, groups with names of your own, and pivot table styles are changed through the agent. Charts cannot be copied here yet, and colors, axes, and labels of a chart are changed through the agent.
+
+### Run a macro
+
+Cowork runs VBA macros with its own interpreter, so Excel is not needed. A macro never starts by itself, also not when a file is opened, changed, or saved. Choose **Macros** in the toolbar and **Run**, or click a button on the sheet that has a macro. Cowork asks first and names the macro and the file.
+
+- Messages and questions of the macro are shown in the app, and so is what it prints with `Debug.Print`. **Stop** ends it.
+- The macro works on a copy. When it finishes, all its changes are saved as one change that a single undo takes back. When it fails or is stopped, nothing changes, and a message names the module, the line, and the reason.
+- A macro can use its own workbook only. Files, other workbooks, programs, the network, the registry, the environment, `Declare` calls, and every `CreateObject` class except `Scripting.Dictionary` are refused with an error that says so. Time, steps, memory, call depth, and output are limited.
+- The VBA language and the usual objects of Excel work: ranges, formats, sorting, filters, find and replace, names, tables, sheets, and charts. Forms, pivot tables, shapes, comments, and events do not. The error names what is missing.
+- Macros in `.xls`, `.xlsb`, and `.xla` files can be read but not run. The code of a macro cannot be edited here, and it stays in the file unchanged.
 
 ### Troubleshoot slide rendering
 
@@ -72,7 +83,7 @@ Each Office format has four tools. `<format>_read` returns structure and text, `
 | Files | Tools | Skill |
 | ----- | ----- | ----- |
 | Word | `doc_read`, `doc_edit`, `doc_create`, `doc_render` | `documents` |
-| Excel and CSV | `sheet_read`, `sheet_edit`, `sheet_create`, `sheet_render` | [`spreadsheets`](../../skills/spreadsheets/SKILL.md) |
+| Excel and CSV | `sheet_read`, `sheet_edit`, `sheet_create`, `sheet_render`, `sheet_macros`, `sheet_run_macro` | [`spreadsheets`](../../skills/spreadsheets/SKILL.md) |
 | PowerPoint | `slides_read`, `slides_edit`, `slides_create`, `slides_render` | `presentations` |
 | PDF | `pdf_text`, `pdf_render`, `pdf_find`, `pdf_pages`, `pdf_annotations`, `pdf_forms`, `pdf_content`, `pdf_redact`, `pdf_document`, `pdf_export` | [`pdfs`](../../skills/pdfs/SKILL.md) |
 | Word, Excel, CSV, and PowerPoint to PDF | `office_to_pdf` | [`pdfs`](../../skills/pdfs/SKILL.md) |
@@ -80,6 +91,7 @@ Each Office format has four tools. `<format>_read` returns structure and text, `
 - An edit writes to a new `output`, or to the file itself with `in_place: true`. What an edit does not understand stays in the file as it was. An operation that is not supported fails with a reason and changes nothing.
 - The `doc_*` tools also open `.doc`, `.rtf`, and `.odt` files. `doc_edit` saves those as a new `.docx`.
 - One render call returns at most 8 pictures. The answer names anything that the drawing leaves out.
+- `sheet_macros` lists macros and reads their code. `sheet_run_macro` runs one with the limits described in [Run a macro](#run-a-macro). Each run needs the same approval as a risky command, and the question names the macro, the file, and where the result goes. The result is saved only when the file is still the one that was approved.
 - `office_to_pdf` keeps text selectable and embeds the fonts. It never replaces an existing file.
 - The general tools know these formats too. `read` returns the text of an Office or PDF file, `grep` searches in it, and `webFetch` names the right tools for one that it downloads. `write` and `edit` refuse these formats and name the right tool.
 - `slides_read` lists the animations, transition, video, and sound of a slide. `slides_edit` can add and change all of them. `slides_render` draws slides without motion.
@@ -113,7 +125,7 @@ The [`cowork-office`](../../crates/cowork-office/) crate reads and writes the fo
 - **Fonts:** Installed fonts are used first, then metric-compatible or similar ones, then the bundled Noto Sans. A missing font can move line and page breaks compared with Office.
 - **Pictures:** PNG, JPEG, GIF, BMP, WebP, TIFF, SVG, EMF, WMF, and PICT. EMF+ records, and metafile text that is stored as glyph numbers, are left out.
 - **PDF:** Pictures are reduced to 220 dpi, and photos are stored as JPEG. Shadows become pictures. Links to web pages work, and so do links between slides when both are in the PDF. A font that cannot be embedded is drawn as shapes, so its text cannot be selected.
-- **Untrusted files:** Archive entries, picture sizes, nesting, and drawing steps are limited. Nothing in a file is run, and no external file or address is opened. The one exception is a video or sound in a presentation that links to a file inside the workspace.
+- **Untrusted files:** Archive entries, picture sizes, nesting, and drawing steps are limited. Nothing in a file runs by itself. Only a macro can be run, after a person agrees, and it cannot reach anything outside its workbook. No external file or address is opened, except a video or sound in a presentation that links to a file inside the workspace.
 
 ## Implementation
 
@@ -124,6 +136,7 @@ The [`cowork-office`](../../crates/cowork-office/) crate reads and writes the fo
 - [Spreadsheet engine](../../crates/cowork-office/src/sheets/) reads, calculates, changes, and draws workbooks for the app, the server, and the tools.
 - [Spreadsheet editor](../../crates/cowork-desktop/src/views/preview/sheet/) draws the visible part of a sheet and sends each change to the workspace server.
 - [Older Word formats](../../crates/cowork-office/src/docs/convert.rs) become a `.docx` in memory. After that, everything that works on a `.docx` works on them.
+- [Macros](../../crates/cowork-office/src/sheets/vba/) reads VBA projects and runs macros on a copy of the workbook. The result is a list of the same operations that other edits use.
 - [Word editing](../../crates/cowork-office/src/docs/session/) holds the caret, the selection, undo, and every edit, without any user interface. The [desktop editor](../../crates/cowork-desktop/src/views/preview/office/word/) draws its pages and sends it keys and clicks. It gets the whole file from the workspace server, and sends the whole edited file back, which the server checks before it replaces the original.
 - [Slide editor](../../crates/cowork-desktop/src/views/preview/office/slides/) keeps the whole presentation in the app and saves it through the workspace server. [Animations and media](../../crates/cowork-office/src/slides/motion/) are read and timed in `cowork-office`. The editor only draws each moment and plays the files.
 - [Workspace RPC handlers](../../crates/cowork-server/src/office_backups_imports_routes.rs) handle document saves, spreadsheet patches, and presentation rendering.

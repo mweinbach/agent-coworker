@@ -1,3 +1,4 @@
+mod macros;
 mod pivots;
 
 use std::path::Path;

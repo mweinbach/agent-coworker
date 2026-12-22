@@ -189,6 +189,7 @@ calamine = "0.39"
 cfb = "0.16"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 data-encoding = "2"
+encoding_rs = "0.8"
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink", "std"] }
 getrandom = "0.4"
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
@@ -253,7 +254,6 @@ zune-jpeg = "0.5"
 # Storage, locks, runtime crypto & archives
 blake3 = "1"
 crc32fast = "1"
-encoding_rs = "0.8"
 flate2 = "1"
 png = "0.18"
 rusqlite = { version = "0.43", features = ["bundled"] }

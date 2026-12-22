@@ -282,12 +282,9 @@ impl Editor<'_> {
                 continue;
             };
             let mut wanted = HashSet::new();
-            for (row, col) in xml.formula_cells() {
-                let Some(e) = xml.cell(row, col) else {
-                    continue;
-                };
-                let Some(f) = e
-                    .child("f")
+            for (row, col) in xml.special_formula_cells() {
+                let Some(f) = xml
+                    .formula(row, col)
                     .filter(|f| f.attr("t").as_deref() == Some("shared"))
                 else {
                     continue;

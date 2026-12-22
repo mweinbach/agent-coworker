@@ -12,6 +12,7 @@ use cowork_office::sheets::edit::{
 };
 use cowork_office::sheets::model::{Area, Workbook};
 use cowork_office::sheets::text::{Show, grid};
+use cowork_office::sheets::vba::has_project;
 use cowork_office::sheets::{describe, layout, read, write};
 use serde_json::{Map, Value, json};
 
@@ -38,7 +39,7 @@ pub(super) fn tools() -> Vec<Arc<dyn BuiltinTool>> {
     ]
 }
 
-fn text_arg<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+pub(super) fn text_arg<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     let text = args.get(key).and_then(Value::as_str).map(str::trim);
     text.filter(|s| !s.is_empty())
 }
@@ -77,7 +78,7 @@ fn sheet_index(book: &Workbook, name: Option<&str>) -> Result<usize, String> {
     }
 }
 
-fn file_name(path: &Path) -> String {
+pub(super) fn file_name(path: &Path) -> String {
     let name = path.file_name();
     name.map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
@@ -191,14 +192,21 @@ impl BuiltinTool for SheetReadTool {
     ) -> ToolResult<ToolOutput> {
         let file = required_str(&args, "file")?.to_owned();
         let answer = with_file(ctx, &file, move |bytes, path| {
-            read_answer(&read(&bytes, &file_name(path))?, &args)
+            let mut answer = read_answer(&read(&bytes, &file_name(path))?, &args)?;
+            let is_overview = ["range", "sheet", "find"]
+                .iter()
+                .all(|name| text_arg(&args, name).is_none());
+            if is_overview && has_project(&bytes) {
+                answer.push_str("\nThe file has macros. sheet_macros shows them.");
+            }
+            Ok(answer)
         });
         Ok(file_text(answer.await?))
     }
 }
 
 /// What an edit did, so that a model can check it.
-fn report_text(report: &EditReport, notes: &[String]) -> String {
+pub(super) fn report_text(report: &EditReport, notes: &[String]) -> String {
     let mut out = String::new();
     let mut line = |text: &str| {
         out.push('\n');
@@ -761,7 +769,7 @@ impl BuiltinTool for SheetRenderTool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
     use std::fs;
 
@@ -770,14 +778,14 @@ mod tests {
     use super::*;
     use crate::context::normalize_and_validate_args;
 
-    struct Bench {
+    pub(in super::super) struct Bench {
         tmp: tempfile::TempDir,
-        ctx: ToolExecutionContext,
+        pub(in super::super) ctx: ToolExecutionContext,
         tools: BTreeMap<String, Arc<dyn BuiltinTool>>,
     }
 
     impl Bench {
-        fn new() -> Self {
+        pub(in super::super) fn new() -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let base = fs::canonicalize(tmp.path()).unwrap();
             let ctx = ToolExecutionContext::new_for_tests(
@@ -794,7 +802,7 @@ mod tests {
             Self { tmp, ctx, tools }
         }
 
-        fn path(&self, name: &str) -> std::path::PathBuf {
+        pub(in super::super) fn path(&self, name: &str) -> std::path::PathBuf {
             fs::canonicalize(self.tmp.path()).unwrap().join(name)
         }
 
@@ -805,7 +813,7 @@ mod tests {
             tool.execute(args, &self.ctx).await
         }
 
-        async fn call(&self, tool: &str, args: Value) -> String {
+        pub(in super::super) async fn call(&self, tool: &str, args: Value) -> String {
             match self.output(tool, args).await {
                 Ok(output) => output.as_text().unwrap_or_default(),
                 Err(e) => format!("error: {e}"),
@@ -814,7 +822,7 @@ mod tests {
     }
 
     #[track_caller]
-    fn has(text: &str, parts: &[&str]) {
+    pub(in super::super) fn has(text: &str, parts: &[&str]) {
         for part in parts {
             assert!(text.contains(part), "{part}\n---\n{text}");
         }

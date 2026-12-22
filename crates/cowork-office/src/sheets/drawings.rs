@@ -99,6 +99,7 @@ pub fn read_drawings(
             .find(|r| Some(&r.id) == id.as_ref() && !r.external)
             .map(|r| r.target.clone())
     };
+    super::vba::read_buttons(&doc.root, sheet);
     for anchor in doc.root.elements() {
         if !anchor.local().ends_with("Anchor") || sheet.drawings.len() >= MAX_DRAWINGS {
             continue;

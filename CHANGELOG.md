@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Highlights
 
-- **Office and PDF tools for agents:** Agents read, edit, create, and render Word, Excel, and PowerPoint files with built-in tools, and save them as PDF with `office_to_pdf`. LibreOffice, Python, and Node are not needed for this. `read`, `grep`, and `webFetch` return the text of Office and PDF files.
+- **Office and PDF tools for agents:** Agents read, edit, create, and render Word, Excel, and PowerPoint files with built-in tools, and save them as PDF with `office_to_pdf`. LibreOffice, Python, and Node are not needed for this. `read` returns the text of Office and PDF files, and `grep` searches in it.
 - **Built-in document skills:** The `documents`, `spreadsheets`, `presentations`, and `pdfs` skills ship with the app and use these tools.
 
 ### Changes to know about

@@ -54,8 +54,8 @@ Each Office format has four tools. `<format>_read` returns structure and text, `
 - An edit writes to a new `output`, or to the file itself with `in_place: true`. What an edit does not understand stays in the file as it was. An operation that is not supported fails with a reason and changes nothing.
 - One render call returns at most 8 pictures. The answer names anything that the drawing leaves out.
 - `office_to_pdf` keeps text selectable and embeds the fonts. It never replaces an existing file.
-- The general tools know these formats too. `read` returns the text of an Office or PDF file, `grep` searches in it, and `webFetch` reads one that it downloads. `write` and `edit` refuse these formats and name the right tool.
-- Text and pictures from a file are marked as untrusted before a model sees them. Reads and writes go through the same sandbox rules, approvals, and locks as other files.
+- The general tools know these formats too. `read` returns the text of an Office or PDF file, `grep` searches in it, and `webFetch` names the right tools for one that it downloads. `write` and `edit` refuse these formats and name the right tool.
+- The Office and PDF tools mark text and pictures from a file as untrusted before a model sees them. Reads and writes go through the same sandbox rules, approvals, and locks as other files.
 - The tools are deferred, so a model finds them with tool search or through the skill. See [tool calling](tool-calling.md).
 
 ### Skills that the built-in ones replace

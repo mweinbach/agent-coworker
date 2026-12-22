@@ -10,6 +10,7 @@ mod code_mode_cells;
 pub mod code_mode_prompt;
 pub mod code_mode_tool;
 pub mod context;
+mod document_text;
 pub mod fs_tools;
 pub mod html_render;
 pub mod interactive;

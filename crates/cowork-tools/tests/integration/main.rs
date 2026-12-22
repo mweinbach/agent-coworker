@@ -37,6 +37,7 @@ mod memory_sandbox_policy_tests;
 mod overflow_spill_task_lock_tests;
 mod path_lexical_gate_and_confinement_tests;
 mod read_directory_glob_hint_tests;
+mod read_documents_tests;
 #[cfg(unix)]
 mod read_non_regular_file_tests;
 mod read_open_checked_and_parity_tests;

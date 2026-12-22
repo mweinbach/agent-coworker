@@ -113,14 +113,6 @@ impl SheetXml {
         Ok((sheet, truncated))
     }
 
-    pub fn new(doc: Document) -> Self {
-        Self {
-            text: String::new(),
-            doc,
-            rows: BTreeMap::new(),
-        }
-    }
-
     pub fn prefix(&self) -> &str {
         self.doc.root.prefix()
     }

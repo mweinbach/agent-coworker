@@ -11,6 +11,7 @@ pub mod numfmt;
 mod package;
 mod sheet_xml;
 pub mod styles;
+pub mod write;
 mod xlsx;
 pub mod xml;
 

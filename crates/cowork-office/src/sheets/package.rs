@@ -258,18 +258,6 @@ impl<'a> Package<'a> {
         })
     }
 
-    pub fn content_type(&mut self, part: &str) -> Result<Option<String>, String> {
-        let Some(doc) = self.document(CONTENT_TYPES)? else {
-            return Ok(None);
-        };
-        let name = format!("/{part}");
-        let entry = doc.root.all("Override").find(|e| {
-            e.attr("PartName")
-                .is_some_and(|n| n.eq_ignore_ascii_case(&name))
-        });
-        Ok(entry.and_then(|e| e.attr("ContentType")))
-    }
-
     /// The first free name such as `xl/tables/table3.xml`.
     pub fn free_name(&self, stem: &str, extension: &str) -> String {
         let used: HashSet<String> = self

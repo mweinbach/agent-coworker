@@ -1,1 +1,659 @@
+use serde_json::{Value as Json, json};
 
+use super::*;
+use crate::sheets::model::{CondKind, DrawingKind, HAlign, LineStyle, Sheet};
+use crate::sheets::package::Package;
+use crate::sheets::write::blank_xlsx;
+
+fn new_book(sheets: &[&str]) -> Vec<u8> {
+    let names: Vec<String> = sheets.iter().map(|s| (*s).to_owned()).collect();
+    blank_xlsx(&names).unwrap()
+}
+
+fn try_edit(bytes: &[u8], ops: Json) -> Result<Edited, String> {
+    edit_xlsx(bytes, &parse_ops(&ops)?)
+}
+
+fn edit(bytes: &[u8], ops: Json) -> Edited {
+    try_edit(bytes, ops).unwrap()
+}
+
+fn read(bytes: &[u8]) -> Workbook {
+    XlsxFile::open(bytes).unwrap().read().unwrap()
+}
+
+/// What a sheet shows, cell by cell.
+fn shown(book: &Workbook, sheet: &str, range: &str) -> Vec<String> {
+    let sheet = &book.sheets[book.sheet_index(sheet).unwrap()];
+    let area = Area::parse(range).unwrap();
+    let cells =
+        (area.top..=area.bottom).flat_map(|r| (area.left..=area.right).map(move |c| (r, c)));
+    cells
+        .map(|(r, c)| {
+            sheet
+                .cell(r, c)
+                .map(|c| book.shown(c).text)
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn formula(sheet: &Sheet, cell: &str) -> String {
+    let at = Area::parse(cell).unwrap();
+    sheet
+        .cell(at.top, at.left)
+        .and_then(|c| c.formula.clone())
+        .map(|f| f.to_string())
+        .unwrap_or_default()
+}
+
+fn text(bytes: &[u8], part: &str) -> String {
+    Package::open(bytes).unwrap().text(part).unwrap().unwrap()
+}
+
+/// Every part has to be well-formed, and every link has to lead somewhere.
+fn check_package(bytes: &[u8]) {
+    let mut package = Package::open(bytes).unwrap();
+    for part in package.part_names() {
+        if part.ends_with(".xml") || part.ends_with(".rels") {
+            package.document(&part).unwrap();
+        }
+        for link in package.relationships(&part).unwrap() {
+            assert!(
+                link.external || package.contains(&link.target),
+                "{part} links to {}",
+                link.target
+            );
+        }
+    }
+}
+
+fn budget() -> Vec<u8> {
+    edit(
+        &new_book(&["Budget", "Notes"]),
+        json!([
+            {"op": "set", "range": "Budget!A1", "values": [
+                ["Item", "Qty", "Price", "Total"],
+                ["Desk", 2, 100.5, "=B2*C2"],
+                ["Chair", 4, 50, "=B3*C3"],
+                ["Lamp", 1, 20, "=B4*C4"],
+                ["Sum", null, null, "=SUM(D2:D4)"]
+            ]},
+            {"op": "set", "range": "Notes!A1", "value": "=Budget!D5"}
+        ]),
+    )
+    .bytes
+}
+
+#[test]
+fn values_and_formulas_are_stored_with_their_results() {
+    let bytes = budget();
+    check_package(&bytes);
+    let book = read(&bytes);
+    assert_eq!(shown(&book, "Budget", "D2:D5"), ["201", "200", "20", "421"]);
+    assert_eq!(shown(&book, "Notes", "A1:A1"), ["421"]);
+
+    let edited = edit(
+        &bytes,
+        json!([{"op": "set", "cells": {"Budget!B2": 3, "Budget!A2": "Big desk"}}]),
+    );
+    let changes: Vec<_> = edited
+        .report
+        .recalculated
+        .iter()
+        .map(|c| (c.cell.as_str(), c.before.as_str(), c.after.as_str()))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            ("Budget!D2", "201", "301.5"),
+            ("Budget!D5", "421", "521.5"),
+            ("Notes!A1", "421", "521.5")
+        ]
+    );
+    let book = read(&edited.bytes);
+    assert_eq!(shown(&book, "Budget", "A2:B2"), ["Big desk", "3"]);
+}
+
+#[test]
+fn typed_values_become_what_they_look_like_only_when_asked() {
+    let ops = |as_typed| json!([{"op": "set", "range": "A1", "as_typed": as_typed, "values": [["1,250.50", "2024-03-01", "12%", "'007", "true"]]}]);
+    let book = read(&edit(&new_book(&["S"]), ops(false)).bytes);
+    assert_eq!(
+        shown(&book, "S", "A1:E1"),
+        ["1,250.50", "2024-03-01", "12%", "007", "true"]
+    );
+    let sheet = &book.sheets[0];
+    assert!(matches!(sheet.cell(0, 0).unwrap().value, Value::Text(_)));
+    assert_eq!(sheet.cell(0, 1).unwrap().value, Value::Number(45352.0));
+    let book = read(&edit(&new_book(&["S"]), ops(true)).bytes);
+    let sheet = &book.sheets[0];
+    assert_eq!(sheet.cell(0, 0).unwrap().value, Value::Number(1250.5));
+    assert_eq!(sheet.cell(0, 2).unwrap().value, Value::Number(0.12));
+    assert_eq!(sheet.cell(0, 4).unwrap().value, Value::Bool(true));
+}
+
+#[test]
+fn a_failing_operation_says_which_one_and_how_to_fix_it() {
+    let bytes = budget();
+    for (ops, expected) in [
+        (
+            json!([{"op": "set", "range": "Budget!A1", "value": 1}, {"op": "set", "range": "Bugdet!A1", "value": 1}]),
+            "Operation 2 (set): There is no sheet \"Bugdet\". The sheets are \"Budget\", \"Notes\".",
+        ),
+        (
+            json!([{"op": "set", "range": "A1", "value": 1}]),
+            "Say which sheet",
+        ),
+        (
+            json!([{"op": "set", "range": "Budget!A1", "value": "=SUM(1"}]),
+            "Budget!A1:",
+        ),
+        (json!([{"op": "paint"}]), "There is no operation \"paint\""),
+        (
+            json!([{"op": "format", "range": "Budget!A1", "bald": true}]),
+            "bald",
+        ),
+        (
+            json!([{"op": "rename_sheet", "sheet": "Notes", "name": "a/b"}]),
+            "character",
+        ),
+        (json!([{"op": "add_sheet", "name": "budget"}]), "already"),
+        (json!([]), "at least one"),
+    ] {
+        let error = try_edit(&bytes, ops).err().unwrap();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn inserted_and_deleted_rows_take_everything_along() {
+    let base = edit(
+        &budget(),
+        json!([
+            {"op": "format", "range": "Budget!A5:D5", "bold": true},
+            {"op": "merge", "range": "Budget!A7:C8"},
+            {"op": "conditional_format", "range": "Budget!D2:D4", "rule": {"type": "cell", "operator": ">", "value": "=$B$4"}, "format": {"fill": "#FFC7CE"}},
+            {"op": "validation", "range": "Budget!B2:B4", "type": "whole", "operator": ">=", "value": 0},
+            {"op": "auto_filter", "range": "Budget!A1:D4"},
+            {"op": "define_name", "name": "Total", "refers_to": "Budget!D5"},
+            {"op": "add_chart", "sheet": "Budget", "type": "bar", "series": [{"name": "Budget!D1", "values": "D2:D4"}], "categories": "A2:A4", "at": "F3"},
+            {"op": "link", "range": "Budget!A3", "address": "https://example.com/a?b=1&c=2"}
+        ]),
+    )
+    .bytes;
+    let edited = edit(
+        &base,
+        json!([{"op": "insert_rows", "sheet": "Budget", "at": 3, "count": 2}, {"op": "delete_columns", "sheet": "Budget", "at": "A"}]),
+    );
+    check_package(&edited.bytes);
+    let book = read(&edited.bytes);
+    let sheet = &book.sheets[0];
+    assert_eq!(formula(sheet, "C2"), "A2*B2");
+    assert_eq!(formula(sheet, "C7"), "SUM(C2:C6)");
+    assert_eq!(formula(&book.sheets[1], "A1"), "Budget!C7");
+    assert_eq!(shown(&book, "Budget", "C7:C7"), ["421"]);
+    assert_eq!(sheet.merges[0].to_string(), "A9:B10");
+    assert_eq!(sheet.auto_filter.unwrap().to_string(), "A1:C6");
+    assert_eq!(sheet.conditional[0].areas[0].to_string(), "C2:C6");
+    assert_eq!(
+        sheet.conditional[0].kind,
+        CondKind::CellIs("greaterThan".into(), vec!["$A$6".into()])
+    );
+    assert_eq!(sheet.validations[0].areas[0].to_string(), "A2:A6");
+    assert_eq!(sheet.links, []);
+    let name = book.names.iter().find(|n| n.name == "Total").unwrap();
+    assert_eq!(name.formula, "Budget!$C$7");
+    let DrawingKind::Chart(chart) = &sheet.drawings[0].kind else {
+        panic!()
+    };
+    let series = &chart.plots[0].series[0];
+    assert_eq!(series.values_ref.as_deref(), Some("Budget!$C$2:$C$6"));
+    assert_eq!(series.categories_ref.as_deref(), Some("Budget!#REF!"));
+    assert_eq!(
+        (
+            sheet.drawings[0].anchor.from.row,
+            sheet.drawings[0].anchor.from.col
+        ),
+        (4, 4)
+    );
+    assert!(book.style(sheet.style_at(6, 0)).font.bold);
+}
+
+#[test]
+fn a_reference_to_deleted_cells_is_reported_as_a_new_error() {
+    let edited = edit(
+        &budget(),
+        json!([{"op": "delete_columns", "sheet": "Budget", "at": "C"}]),
+    );
+    let errors = &edited.report.new_errors;
+    assert!(
+        errors.contains(&("Budget!C2".into(), "#REF!".into())),
+        "{errors:?}"
+    );
+    assert!(
+        errors.contains(&("Notes!A1".into(), "#REF!".into())),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn sheets_can_be_added_renamed_moved_and_deleted() {
+    let edited = edit(
+        &budget(),
+        json!([
+            {"op": "add_sheet", "name": "Plan", "position": 1},
+            {"op": "set", "range": "Plan!A1", "value": "=Notes!A1*2"},
+            {"op": "rename_sheet", "sheet": "Budget", "name": "Costs 2024"},
+            {"op": "move_sheet", "sheet": "Notes", "position": 1},
+            {"op": "sheet_view", "sheet": "Plan", "active": true, "gridlines": false, "tab_color": "#00B050"}
+        ]),
+    );
+    check_package(&edited.bytes);
+    let book = read(&edited.bytes);
+    let names: Vec<_> = book.sheets.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Notes", "Plan", "Costs 2024"]);
+    assert_eq!(formula(&book.sheets[0], "A1"), "'Costs 2024'!D5");
+    assert_eq!(shown(&book, "Plan", "A1:A1"), ["842"]);
+    assert_eq!(
+        (
+            book.active,
+            book.sheets[1].hide_gridlines,
+            book.sheets[1].tab_color
+        ),
+        (1, true, Some([0, 0xB0, 0x50]))
+    );
+
+    let edited = edit(
+        &edited.bytes,
+        json!([{"op": "delete_sheet", "sheet": "Costs 2024"}]),
+    );
+    check_package(&edited.bytes);
+    let book = read(&edited.bytes);
+    assert_eq!(shown(&book, "Notes", "A1:A1"), ["#REF!"]);
+    let error = try_edit(
+        &edited.bytes,
+        json!([{"op": "delete_sheet", "sheet": "Notes"}, {"op": "delete_sheet", "sheet": "Plan"}]),
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("at least one visible sheet"), "{error}");
+}
+
+#[test]
+fn copies_shift_formulas_and_fill_larger_areas() {
+    let edited = edit(
+        &budget(),
+        json!([
+            {"op": "format", "range": "Budget!D2", "number_format": "$#,##0.00", "fill": "#DDEBF7"},
+            {"op": "copy", "from": "Budget!D2", "to": "Budget!D3:D4"},
+            {"op": "copy", "from": "Budget!A1:D2", "to": "Notes!B3"},
+            {"op": "copy", "from": "Budget!D5", "to": "Notes!A9", "what": "values"},
+            {"op": "clear", "range": "Budget!A5:C5"}
+        ]),
+    );
+    let book = read(&edited.bytes);
+    assert_eq!(formula(&book.sheets[0], "D4"), "B4*C4");
+    assert_eq!(shown(&book, "Budget", "D3:D4"), ["$200.00", "$20.00"]);
+    assert_eq!(formula(&book.sheets[1], "E4"), "C4*D4");
+    assert_eq!(
+        shown(&book, "Notes", "B3:E4"),
+        [
+            "Item", "Qty", "Price", "Total", "Desk", "2", "100.5", "$201.00"
+        ]
+    );
+    assert_eq!(
+        (
+            formula(&book.sheets[1], "A9"),
+            shown(&book, "Notes", "A9:A9")
+        ),
+        (String::new(), vec!["421".into()])
+    );
+}
+
+#[test]
+fn rows_are_sorted_with_their_formulas_and_looks() {
+    let edited = edit(
+        &budget(),
+        json!([
+            {"op": "format", "range": "Budget!A4:D4", "italic": true},
+            {"op": "sort", "range": "Budget!A1:D4", "by": [{"column": "D", "descending": true}], "header": true},
+            {"op": "sort", "range": "Budget!A1:D4", "by": [{"column": "A"}], "header": true}
+        ]),
+    );
+    let book = read(&edited.bytes);
+    assert_eq!(
+        shown(&book, "Budget", "A1:A5"),
+        ["Item", "Chair", "Desk", "Lamp", "Sum"]
+    );
+    assert_eq!(formula(&book.sheets[0], "D2"), "B2*C2");
+    assert_eq!(shown(&book, "Budget", "D2:D5"), ["200", "201", "20", "421"]);
+    assert!(book.style(book.sheets[0].style_at(3, 0)).font.italic);
+}
+
+#[test]
+fn looks_and_sizes_are_applied() {
+    let edited = edit(
+        &budget(),
+        json!([
+            {"op": "format", "range": "Budget!A1:D1", "bold": true, "font": "Arial", "size": 12, "color": "#FFFFFF", "fill": "#1F4E78", "align": "center", "wrap": true,
+             "borders": {"all": "thin #BFBFBF", "bottom": "medium #000000"}},
+            {"op": "format", "range": "Budget!C:C", "number_format": "0.0"},
+            {"op": "columns", "columns": "Budget!A:B", "width": 22},
+            {"op": "columns", "columns": "D", "sheet": "Budget", "hidden": true},
+            {"op": "columns", "columns": "Budget!C", "width": "auto"},
+            {"op": "rows", "rows": "Budget!1", "height": 30},
+            {"op": "freeze", "sheet": "Budget", "rows": 1, "columns": 1}
+        ]),
+    );
+    check_package(&edited.bytes);
+    let book = read(&edited.bytes);
+    let sheet = &book.sheets[0];
+    let style = book.style(sheet.style_at(0, 1));
+    assert_eq!(
+        (&*style.font.name, style.font.size, style.font.color),
+        ("Arial", 12.0, Some([255; 3]))
+    );
+    assert_eq!(
+        (style.align.horizontal, style.align.wrap),
+        (HAlign::Center, true)
+    );
+    assert_eq!(style.borders.bottom.unwrap().style, LineStyle::Medium);
+    assert_eq!(style.borders.left.unwrap().color, [0xBF; 3]);
+    assert_eq!(shown(&book, "Budget", "C2:C3"), ["100.5", "50.0"]);
+    assert_eq!(&*book.style(sheet.style_at(500, 2)).number_format, "0.0");
+    assert_eq!(
+        (
+            sheet.column(0).unwrap().width,
+            sheet.column(1).unwrap().width
+        ),
+        (Some(22.0), Some(22.0))
+    );
+    assert!(sheet.column(3).unwrap().hidden);
+    let fitted = sheet.column(2).unwrap().width.unwrap();
+    assert!((5.0..12.0).contains(&fitted), "{fitted}");
+    assert_eq!((sheet.rows[&0].height, sheet.freeze), (Some(30.0), (1, 1)));
+}
+
+#[test]
+fn tables_follow_their_headers_and_columns() {
+    let bytes = edit(
+        &budget(),
+        json!([
+            {"op": "add_table", "range": "Budget!A1:D4", "name": "Costs"},
+            {"op": "set", "range": "Budget!F1", "value": "=SUM(Costs[Total])"},
+            {"op": "set", "range": "Budget!F2", "value": "=Costs[@Price]*2"}
+        ]),
+    )
+    .bytes;
+    check_package(&bytes);
+    assert_eq!(shown(&read(&bytes), "Budget", "F1:F2"), ["421", "201"]);
+    let edited = edit(
+        &bytes,
+        json!([
+            {"op": "set", "range": "Budget!D1", "value": "Cost [EUR]"},
+            {"op": "insert_columns", "sheet": "Budget", "at": "B"},
+            {"op": "insert_rows", "sheet": "Budget", "at": 4},
+            {"op": "set", "range": "Budget!A4", "values": [["Rug", "red", 1, 9, "=C4*D4"]]}
+        ]),
+    );
+    check_package(&edited.bytes);
+    let book = read(&edited.bytes);
+    let table = &book.sheets[0].tables[0];
+    assert_eq!(table.area.to_string(), "A1:E5");
+    assert_eq!(
+        table.columns,
+        ["Item", "Column1", "Qty", "Price", "Cost [EUR]"]
+    );
+    assert_eq!(shown(&book, "Budget", "B1:B1"), ["Column1"]);
+    assert_eq!(formula(&book.sheets[0], "G1"), "SUM(Costs[Cost '[EUR']])");
+    assert_eq!(shown(&book, "Budget", "G1:G1"), ["430"]);
+
+    let resized = edit(
+        &edited.bytes,
+        json!([{"op": "resize_table", "name": "Costs", "range": "A1:E4"}]),
+    );
+    assert_eq!(shown(&read(&resized.bytes), "Budget", "G1:G1"), ["410"]);
+    for (ops, expected) in [
+        (
+            json!([{"op": "set", "range": "Budget!A1", "value": "Qty"}]),
+            "repeats the header",
+        ),
+        (
+            json!([{"op": "delete_rows", "sheet": "Budget", "at": 1}]),
+            "header of table",
+        ),
+        (json!([{"op": "merge", "range": "Budget!A2:B2"}]), "table"),
+        (
+            json!([{"op": "add_table", "range": "Budget!A3:B9"}]),
+            "overlaps",
+        ),
+    ] {
+        let error = try_edit(&edited.bytes, ops).err().unwrap();
+        assert!(error.contains(expected), "{error}");
+    }
+    let gone = edit(
+        &edited.bytes,
+        json!([{"op": "delete_rows", "sheet": "Budget", "at": 1, "count": 5}]),
+    );
+    check_package(&gone.bytes);
+    assert!(read(&gone.bytes).sheets[0].tables.is_empty());
+}
+
+#[test]
+fn formulas_that_fill_several_cells_are_marked_for_excel() {
+    let edited = edit(
+        &budget(),
+        json!([
+            {"op": "set", "range": "Notes!C1", "value": "=SORT(Budget!A2:A4)"},
+            {"op": "set", "range": "Notes!E1", "value": "=SUM(Budget!B2:B4*Budget!C2:C4)"},
+            {"op": "set", "range": "Notes!F1", "value": "=XLOOKUP(\"Lamp\",Budget!A:A,Budget!C:C)"}
+        ]),
+    );
+    check_package(&edited.bytes);
+    let book = read(&edited.bytes);
+    assert_eq!(shown(&book, "Notes", "C1:C3"), ["Chair", "Desk", "Lamp"]);
+    assert_eq!(shown(&book, "Notes", "E1:F1"), ["421", "20"]);
+    let xml = text(&edited.bytes, "xl/worksheets/sheet2.xml");
+    assert!(
+        xml.contains(r#"<f t="array" ref="C1:C3">_xlfn._xlws.SORT(Budget!A2:A4)</f>"#),
+        "{xml}"
+    );
+    assert!(!xml.contains(r#"<f t="array" ref="F1"#), "{xml}");
+    assert!(xml.contains("_xlfn.XLOOKUP("), "{xml}");
+    assert!(text(&edited.bytes, "xl/metadata1.xml").contains("XLDAPR"));
+
+    let error = try_edit(
+        &edited.bytes,
+        json!([{"op": "set", "range": "Notes!C2", "value": 1}]),
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("filled by the formula in C1"), "{error}");
+    let cleared = edit(
+        &edited.bytes,
+        json!([{"op": "set", "range": "Notes!C1", "value": null}]),
+    );
+    assert_eq!(shown(&read(&cleared.bytes), "Notes", "C1:C3"), ["", "", ""]);
+    // A shorter result gives its cells back.
+    let shorter = edit(
+        &edited.bytes,
+        json!([{"op": "delete_rows", "sheet": "Budget", "at": 2}]),
+    );
+    assert_eq!(
+        shown(&read(&shorter.bytes), "Notes", "C1:C3"),
+        ["Chair", "Lamp", ""]
+    );
+}
+
+#[test]
+fn unknown_functions_keep_their_value_and_are_reported() {
+    let bytes = with_part(&budget(), "xl/worksheets/sheet2.xml", |xml| {
+        xml.replace(
+            "</row>",
+            r#"<c r="B1"><f>CUBEVALUE("x",A1)</f><v>77</v></c></row>"#,
+        )
+    });
+    let edited = edit(
+        &bytes,
+        json!([{"op": "set", "range": "Budget!B2", "value": 9}]),
+    );
+    assert_eq!(shown(&read(&edited.bytes), "Notes", "B1:B1"), ["77"]);
+    assert_eq!(edited.report.kept[0].0, "Notes!B1");
+    assert!(text(&edited.bytes, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""));
+}
+
+fn with_part(bytes: &[u8], part: &str, change: impl FnOnce(String) -> String) -> Vec<u8> {
+    let mut package = Package::open(bytes).unwrap();
+    let old = package.text(part).unwrap().unwrap_or_default();
+    package.set(part, change(old));
+    package.save().unwrap()
+}
+
+#[test]
+fn everything_the_editor_does_not_know_stays() {
+    let odd = r#"<extLst><ext uri="{odd}" xmlns:o="urn:odd"><o:thing a="1"/></ext></extLst>"#;
+    let mut bytes = with_part(&budget(), "xl/worksheets/sheet1.xml", |xml| {
+        xml.replace("</worksheet>", &format!("{odd}</worksheet>"))
+            .replace(
+                r#"<row r="4">"#,
+                r#"<row r="4" xmlns:q="urn:q" q:note="keep">"#,
+            )
+    });
+    bytes = with_part(&bytes, "customXml/item1.xml", |_| "<mine/>".into());
+    bytes = with_part(&bytes, "xl/vbaProject.bin", |_| "binary".into());
+    let edited = edit(
+        &bytes,
+        json!([{"op": "set", "range": "Budget!A2", "value": "x"}, {"op": "format", "range": "Budget!A4", "bold": true}, {"op": "insert_rows", "sheet": "Budget", "at": 1}]),
+    );
+    let xml = text(&edited.bytes, "xl/worksheets/sheet1.xml");
+    assert!(
+        xml.contains(odd) && xml.contains(r#"q:note="keep""#),
+        "{xml}"
+    );
+    assert_eq!(text(&edited.bytes, "customXml/item1.xml"), "<mine/>");
+    assert_eq!(text(&edited.bytes, "xl/vbaProject.bin"), "binary");
+}
+
+#[test]
+fn shared_formulas_survive_changes_to_their_first_cell() {
+    let shared = |bytes: &[u8]| {
+        with_part(bytes, "xl/worksheets/sheet1.xml", |xml| {
+            xml.replace(
+                "<f>B2*C2</f>",
+                r#"<f t="shared" ref="D2:D4" si="0">B2*C2</f>"#,
+            )
+            .replace("<f>B3*C3</f>", r#"<f t="shared" si="0"/>"#)
+            .replace("<f>B4*C4</f>", r#"<f t="shared" si="0"/>"#)
+        })
+    };
+    let bytes = shared(&budget());
+    let edited = edit(
+        &bytes,
+        json!([{"op": "set", "range": "Budget!D2", "value": 5}, {"op": "set", "range": "Budget!B4", "value": 2}]),
+    );
+    let book = read(&edited.bytes);
+    assert_eq!(formula(&book.sheets[0], "D4"), "B4*C4");
+    assert_eq!(shown(&book, "Budget", "D2:D5"), ["5", "200", "40", "245"]);
+    let edited = edit(
+        &bytes,
+        json!([{"op": "insert_rows", "sheet": "Budget", "at": 3}, {"op": "copy", "from": "Budget!D4", "to": "Budget!D3"}]),
+    );
+    let book = read(&edited.bytes);
+    assert_eq!(
+        (
+            formula(&book.sheets[0], "D3"),
+            formula(&book.sheets[0], "D5")
+        ),
+        ("B3*C3".into(), "B5*C5".into())
+    );
+}
+
+#[test]
+fn rules_charts_and_page_settings_can_be_read_back() {
+    let edited = edit(
+        &budget(),
+        json!([
+            {"op": "conditional_format", "range": "Budget!D2:D4", "rule": {"type": "color_scale", "colors": ["#F8696B", "#FFEB84", "#63BE7B"]}},
+            {"op": "conditional_format", "range": "Budget!B2:B4", "rule": {"type": "data_bar"}},
+            {"op": "conditional_format", "range": "Budget!C2:C4", "rule": {"type": "icons", "set": "3Arrows"}},
+            {"op": "conditional_format", "range": "Budget!A2:A4", "rule": {"type": "text", "text": "a\"b"}, "format": {"bold": true}},
+            {"op": "validation", "range": "Budget!A2:A4", "type": "list", "list": ["Desk", "Chair"]},
+            {"op": "validation", "range": "Budget!A3", "type": "list", "list": "Notes!A1:A9"},
+            {"op": "add_chart", "sheet": "Budget", "type": "pie", "title": "Share", "series": [{"values": "D2:D4"}], "categories": "A2:A4"},
+            {"op": "add_chart", "sheet": "Budget", "type": "line", "series": [{"name": "Price", "values": "C2:C4", "color": "#C00000"}, {"values": "D2:D4"}], "y_title": "EUR", "at": "F20"},
+            {"op": "page_setup", "sheet": "Budget", "orientation": "landscape", "paper": "a4", "fit_width": 1, "repeat_rows": "1", "print_area": "A1:D5", "footer": "Page &P"}
+        ]),
+    );
+    check_package(&edited.bytes);
+    let book = read(&edited.bytes);
+    let sheet = &book.sheets[0];
+    assert_eq!(sheet.conditional.len(), 4);
+    assert!(
+        matches!(&sheet.conditional.iter().find(|c| matches!(c.kind, CondKind::Text(..))).unwrap().kind, CondKind::Text(op, t) if op == "contains" && t == "a\"b")
+    );
+    let lists: Vec<_> = sheet
+        .validations
+        .iter()
+        .map(|v| (v.areas.len(), v.formula1.clone().unwrap()))
+        .collect();
+    assert_eq!(
+        lists,
+        [(2, "\"Desk,Chair\"".into()), (1, "Notes!$A$1:$A$9".into())]
+    );
+    let charts: Vec<_> = sheet
+        .drawings
+        .iter()
+        .filter_map(|d| match &d.kind {
+            DrawingKind::Chart(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(charts[0].title, "Share");
+    assert_eq!(
+        charts[0].plots[0].series[0].values,
+        [Some(201.0), Some(200.0), Some(20.0)]
+    );
+    assert_eq!(
+        charts[0].plots[0].series[0].categories,
+        ["Desk", "Chair", "Lamp"]
+    );
+    assert_eq!(
+        (
+            charts[1].plots[0].series[0].name.as_str(),
+            charts[1].plots[0].series[0].color
+        ),
+        ("Price", Some([0xC0, 0, 0]))
+    );
+    assert_eq!(
+        (sheet.page.landscape, sheet.page.paper, sheet.page.fit),
+        (true, 9, Some((1, 0)))
+    );
+
+    let name = sheet.drawings[0].name.clone();
+    let less = edit(
+        &edited.bytes,
+        json!([{"op": "delete_drawing", "sheet": "Budget", "name": name}, {"op": "clear_conditional_formats", "range": "Budget!A1:D3"}]),
+    );
+    check_package(&less.bytes);
+    let sheet = &read(&less.bytes).sheets[0];
+    assert_eq!(sheet.drawings.len(), 1);
+    assert_eq!(sheet.conditional[0].areas[0].top, 3);
+}
+
+#[test]
+fn replaced_text_reaches_values_and_formulas() {
+    let edited = edit(
+        &budget(),
+        json!([{"op": "replace", "find": "desk", "replace": "Table $1"}, {"op": "replace", "find": "D2", "replace": "D3", "sheet": "Budget"}]),
+    );
+    let book = read(&edited.bytes);
+    assert_eq!(shown(&book, "Budget", "A2:A2"), ["Table $1"]);
+    assert_eq!(
+        (
+            formula(&book.sheets[0], "D5"),
+            shown(&book, "Budget", "D5:D5")
+        ),
+        ("SUM(D3:D4)".into(), vec!["220".into()])
+    );
+}

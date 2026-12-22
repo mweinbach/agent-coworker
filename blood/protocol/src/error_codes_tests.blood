@@ -1,0 +1,12 @@
+namespace cowork.protocol.error_codes
+
+test "error codes match the wire contract" {
+    assert PARSE_ERROR == -32700i32
+    assert INVALID_REQUEST == -32600i32
+    assert METHOD_NOT_FOUND == -32601i32
+    assert INVALID_PARAMS == -32602i32
+    assert INTERNAL_ERROR == -32603i32
+    assert SERVER_OVERLOADED == -32001i32
+    assert NOT_INITIALIZED == -32002i32
+    assert ALREADY_INITIALIZED == -32003i32
+}

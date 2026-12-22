@@ -318,6 +318,7 @@ Repository map:
 | `crates/cowork-harness/` | Agent turn loop, subagents, workflows, and session runtime |
 | `crates/cowork-mcp/` | MCP config, auth, and client lifecycle |
 | `crates/cowork-harness/src/extensions/` | Skill, plugin, and marketplace discovery |
+| `blood/` | In-progress [Blood](https://github.com/anomalyco/blood) port of the Rust code. Not shipped (see [docs/blood-port.md](./docs/blood-port.md)) |
 | `src/` | TypeScript client, shared contracts, model catalog, cost formatting, and platform helpers |
 | `apps/mobile/` | Optional Expo mobile companion |
 | `packages/harness/` | Developer harness scripts and validation |

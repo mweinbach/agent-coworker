@@ -2,7 +2,9 @@
 //! comes from `cowork_office` in this process. The workspace only opens and saves the file.
 mod canvas;
 mod clipboard;
+mod effects;
 mod keys;
+mod media;
 mod rich;
 mod show;
 #[cfg(test)]
@@ -12,24 +14,29 @@ mod worker;
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use cowork_office::slides::{
-    Deck, Files, Look, ParagraphLook, ShapeBox, SlideRef, Source, Words, WordsOf,
+    Deck, Files, Look, Motion, ParagraphLook, ShapeBox, SlideRef, Source, Words, WordsOf,
 };
-use rune::{Cursor, Mark, MarkRange, TextEdit, Waker, edit::Block};
+use rune::{Cursor, Mark, MarkRange, TextEdit, Tx, Waker, edit::Block};
 use serde_json::{Value, json};
 
 use self::canvas::Gesture;
+use self::effects::{Panel, Rehearsal};
+use self::media::{Finding, Place, Preview};
+use self::show::Show;
 use self::view::Menu;
-use self::worker::{Picture, Want, Worker};
-use super::OfficeEditor;
+use self::worker::{Load, Loaded, Picture, Want, Worker};
+use super::{MAX_FILE_BYTES, OfficeEditor};
 use crate::state::AppState;
 use crate::views::preview::pdf::waker_for;
 
 pub(crate) use clipboard::Copied;
 pub(super) use keys::{escape, handle_key};
 pub(super) use show::show;
+pub(in crate::views::preview) use view::PLAY;
 pub(super) use view::{menus, render};
 
 const MAX_UNDO: usize = 100;
@@ -71,6 +78,13 @@ struct Typing {
     is_new: bool,
 }
 
+/// What moves on a slide, and which version of the slide that is.
+struct SlideMotion {
+    slide: String,
+    stamp: Option<u64>,
+    motion: Motion,
+}
+
 pub(super) struct DeckEditor {
     now: State,
     undo: Vec<Step>,
@@ -88,10 +102,8 @@ pub(super) struct DeckEditor {
     gesture: Option<Gesture>,
     cursor: Cursor,
     main: Option<Picture>,
-    ahead: Option<Picture>,
     thumbs: HashMap<String, Picture>,
     asked: Option<Want>,
-    asked_ahead: Option<Want>,
     asked_thumbs: HashMap<String, (u64, usize)>,
     worker: Worker,
     view_width: f32,
@@ -99,7 +111,14 @@ pub(super) struct DeckEditor {
     scale: f32,
     menu: Option<Menu>,
     error: Option<String>,
-    is_showing: bool,
+    show: Option<Box<Show>>,
+    /// Where files that the presentation links to are.
+    place: Place,
+    motion: Option<SlideMotion>,
+    finding: Option<Finding>,
+    preview: Option<Preview>,
+    panel: Panel,
+    rehearsal: Option<Rehearsal>,
 }
 
 fn identity(text: &str) -> Vec<Source> {
@@ -228,10 +247,8 @@ impl DeckEditor {
             gesture: None,
             cursor: Cursor::Default,
             main: None,
-            ahead: None,
             thumbs: HashMap::new(),
             asked: None,
-            asked_ahead: None,
             asked_thumbs: HashMap::new(),
             worker: Worker::default(),
             view_width: 640.0,
@@ -239,12 +256,23 @@ impl DeckEditor {
             scale: 2.0,
             menu: None,
             error: None,
-            is_showing: false,
+            show: None,
+            place: Place::default(),
+            motion: None,
+            finding: None,
+            preview: None,
+            panel: Panel::default(),
+            rehearsal: None,
         };
         let page = page.min(out.count().saturating_sub(1));
         out.slide = out.id_at(page).unwrap_or_default();
         out.read_notes();
         out
+    }
+
+    /// Says where the presentation is, for the files it links to.
+    pub fn locate(&mut self, workspace: &str, path: &str) {
+        self.place = Place::new(workspace, path);
     }
 
     fn count(&self) -> usize {
@@ -855,6 +883,18 @@ impl DeckEditor {
 
     // Pictures
 
+    /// Reads a picture, video, or sound that the user chose, to put it on the slide.
+    fn load(&mut self, path: PathBuf) {
+        // Text and settings need a little room too.
+        let most = MAX_FILE_BYTES - MAX_FILE_BYTES / 16;
+        let file = Load {
+            path,
+            place: self.place.clone(),
+            room: most.saturating_sub(self.now.deck.weight()) as u64,
+        };
+        self.worker.load(file, None);
+    }
+
     fn number(&self, index: usize) -> usize {
         self.now.deck.first_number() + index
     }
@@ -874,7 +914,7 @@ impl DeckEditor {
     }
 
     fn pixels(&self) -> u32 {
-        let width = if self.is_showing {
+        let width = if self.is_showing() {
             self.show_width
         } else {
             self.view_width
@@ -885,10 +925,10 @@ impl DeckEditor {
 
     /// The picture of the current slide that belongs on screen now.
     fn want(&self) -> Option<Want> {
-        let mut want = self.want_of(self.position(&self.slide)?, self.pixels())?;
-        if self.is_showing {
-            return Some(want);
+        if self.is_showing() {
+            return None;
         }
+        let mut want = self.want_of(self.position(&self.slide)?, self.pixels())?;
         want.prompts = true;
         want.words = match (&self.typing, self.selected.as_slice()) {
             (Some(t), _) => Some(t.of.clone()),
@@ -908,29 +948,52 @@ impl DeckEditor {
         Some(want)
     }
 
+    /// Reads what moves on the slide, and ends a video or sound that is no longer on it.
+    fn refresh_motion(&mut self) {
+        let stamp = self.now.stamps.get(&self.slide).copied();
+        let is_known = |own: &SlideMotion| own.slide == self.slide && own.stamp == stamp;
+        if !self.motion.as_ref().is_some_and(is_known) {
+            let motion = self.part().and_then(|p| self.now.deck.motion(p).ok());
+            self.motion = motion.map(|motion| SlideMotion {
+                slide: self.slide.clone(),
+                stamp,
+                motion,
+            });
+        }
+        let is_here = |of: &Finding| {
+            let own = self.motion.as_ref().filter(|m| m.slide == of.slide);
+            self.show.is_none() && own.is_some_and(|m| m.motion.media.contains(&of.media))
+        };
+        if !self.preview.as_ref().is_some_and(|p| is_here(&p.of)) {
+            self.preview = None;
+        }
+    }
+
     /// Asks for the pictures that are missing. `now` draws them before returning.
     fn refresh(&mut self, waker: Option<Waker>, now: bool) {
         let deck = self.now.deck.clone();
+        self.refresh_motion();
+        if let Some(of) = self.finding.take() {
+            if now {
+                let source = self.place.find(&deck, &of.media);
+                self.preview = Some(Preview::new(of, source, waker.clone()));
+            } else {
+                self.worker
+                    .find(of, self.place.clone(), &deck, waker.clone());
+            }
+        }
         if let Some(want) = self.want()
             && self.asked.as_ref() != Some(&want)
         {
             self.asked = Some(want.clone());
-            let ready = self.ahead.take_if(|p| p.want == want);
-            if let Some(picture) = ready.or_else(|| now.then(|| want.clone().draw(&deck))) {
-                self.main = Some(picture);
+            if now {
+                self.main = Some(want.draw(&deck));
             } else {
                 self.worker.draw(want, &deck, waker.clone());
             }
         }
-        if self.is_showing
-            && let Some(want) = self
-                .next_shown(true)
-                .and_then(|i| self.want_of(i, self.pixels()))
-            && self.asked_ahead.as_ref() != Some(&want)
-        {
-            self.asked_ahead = Some(want.clone());
-            self.worker.draw_ahead(want, &deck, waker.clone());
-        }
+        self.refresh_show(waker.clone(), now);
+        self.refresh_rehearsal(waker.clone(), now);
         let mut wants = Vec::new();
         let mut is_new = false;
         for index in 0..self.count() {
@@ -962,13 +1025,27 @@ impl DeckEditor {
     }
 
     /// Takes finished pictures. Returns whether anything on screen changed.
-    fn collect(&mut self) -> bool {
+    fn collect(&mut self, waker: Option<Waker>) -> bool {
         let done = self.worker.take();
         let mut changed = !done.thumbs.is_empty() || !done.files.is_empty();
         self.thumbs.extend(done.thumbs);
-        self.ahead = done.ahead.or(self.ahead.take());
-        for (path, bytes) in done.files {
-            self.place_picture(&path, bytes);
+        for scene in done.scenes {
+            changed = true;
+            if let Some(show) = &mut self.show {
+                show.take(scene);
+            } else if let Some(rehearsal) = &mut self.rehearsal {
+                rehearsal.take(scene);
+            }
+        }
+        for file in done.files {
+            match file {
+                Loaded::Picture(path, bytes) => self.place_picture(&path, bytes),
+                Loaded::Media(path, added) => self.place_media(&path, added),
+            }
+        }
+        if let Some((of, source)) = done.media.filter(|(of, _)| of.slide == self.slide) {
+            self.preview = Some(Preview::new(of, source, waker));
+            changed = true;
         }
         // An older picture would move shapes back for a moment.
         if let Some(picture) = done.main.filter(|p| {
@@ -1005,6 +1082,11 @@ fn with<R>(s: &mut AppState, work: impl FnOnce(&mut DeckEditor) -> R) -> Option<
 
 pub(super) fn start(s: &mut AppState) {
     with(s, |_| ());
+}
+
+/// Plays a video or sound on the open slide.
+pub(super) fn play(s: &mut AppState, shape: &str) {
+    with(s, |e| e.play_media(shape));
 }
 
 /// Puts the editor in a state worth looking at, for scenes.
@@ -1052,12 +1134,22 @@ pub(super) fn pose(s: &mut AppState, pose: &str) {
                 e.add_shape("roundRect");
                 e.menu = Some(Menu::Fill);
             }
-            "show" => e.is_showing = true,
+            "motion" => {
+                let media = e.motion.as_ref().and_then(|m| m.motion.media.first());
+                let media = media.map(|media| media.shape.clone());
+                e.selected.extend(media.or(text));
+                e.panel.is_open = true;
+            }
+            "show" => e.show = Some(Box::new(Show::new())),
             _ => {}
         }
     });
 }
 
-pub(super) fn poll(s: &mut AppState) -> bool {
-    with(s, DeckEditor::collect).unwrap_or(false)
+pub(super) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
+    let waker = waker_for(s);
+    with(s, |e| e.collect(waker)).unwrap_or(false)
+        | media::tick(s, tx)
+        | effects::tick(s, tx)
+        | show::poll(s, tx)
 }

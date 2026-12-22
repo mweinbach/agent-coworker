@@ -128,6 +128,15 @@ impl Package {
         }
     }
 
+    /// About how many bytes the file takes, and rather too many than too few.
+    pub fn weight(&self) -> usize {
+        let changes = self.changes.values().map(|change| match change {
+            Change::Bytes(bytes) => bytes.len(),
+            _ => 0,
+        });
+        changes.fold(self.source.0.len(), usize::saturating_add)
+    }
+
     /// Whether both came from the same opened file, whatever has changed since.
     pub fn is_same_file(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.source.0, &other.source.0)
@@ -549,9 +558,13 @@ fn write_part(
         Change::Xml(doc) => doc.to_xml().into_bytes().into(),
         Change::Deleted => return Ok(()),
     };
-    let packed = [".png", ".jpg", ".jpeg", ".gif", ".xlsx"]
-        .iter()
-        .any(|x| name.ends_with(x));
+    // These are compressed already.
+    let packed = [
+        ".png", ".jpg", ".jpeg", ".gif", ".xlsx", ".mp4", ".m4v", ".mov", ".m4a", ".mp3", ".wmv",
+        ".webm", ".aac",
+    ]
+    .iter()
+    .any(|x| name.ends_with(x));
     let options = SimpleFileOptions::default().compression_method(if packed {
         CompressionMethod::Stored
     } else {

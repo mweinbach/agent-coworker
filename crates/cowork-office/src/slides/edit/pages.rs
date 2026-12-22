@@ -1,4 +1,4 @@
-//! Slides: adding, copying, deleting, ordering, layouts, notes, backgrounds, and transitions.
+//! Slides: adding, copying, deleting, ordering, layouts, notes, and backgrounds.
 
 use std::collections::HashMap;
 
@@ -22,10 +22,6 @@ pub const THEME_TYPE: &str = "application/vnd.openxmlformats-officedocument.them
 pub const XMLNS: &str = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main""#;
 /// What every shape list starts with.
 pub const TREE_HEAD: &str = r#"<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>"#;
-
-const TRANSITIONS: [&str; 9] = [
-    "none", "fade", "push", "wipe", "split", "cut", "cover", "dissolve", "zoom",
-];
 
 /// Adds a part from XML text.
 pub fn part_with(
@@ -1009,46 +1005,6 @@ impl Editor<'_> {
             out["no_place_in_layout"] = without.into();
         }
         Ok(out)
-    }
-
-    pub(super) fn set_transition(&mut self, args: &Args<'_>) -> Result<Value, String> {
-        let slides = self.slides(args)?;
-        let kind = args
-            .choice("type", &TRANSITIONS)?
-            .ok_or_else(|| format!("'type' must be one of: {}.", TRANSITIONS.join(", ")))?;
-        let speed = args
-            .choice("speed", &["slow", "medium", "fast"])?
-            .unwrap_or("medium");
-        let after = args.size("advance_after_seconds")?;
-        for slide in &slides {
-            let root = self.root(&slide.part)?;
-            // Newer transitions come wrapped with one for older programs.
-            root.children.retain(|n| {
-                !element_at(n).is_some_and(|e| {
-                    e.is("transition")
-                        || (e.is("AlternateContent") && e.find("transition").is_some())
-                })
-            });
-            if kind == "none" && after.is_none() {
-                continue;
-            }
-            let mut e = Element::new("p:transition").with(&[(
-                "spd",
-                match speed {
-                    "slow" => "slow",
-                    "fast" => "fast",
-                    _ => "med",
-                },
-            )]);
-            if let Some(after) = after {
-                e.set("advTm", format!("{:.0}", after * 1000.0));
-            }
-            if kind != "none" {
-                e.push(Element::new(&format!("p:{kind}")));
-            }
-            root.insert_after(&["cSld", "clrMapOvr"], e);
-        }
-        Ok(json!({ "type": kind, "slides": slides.len() }))
     }
 }
 

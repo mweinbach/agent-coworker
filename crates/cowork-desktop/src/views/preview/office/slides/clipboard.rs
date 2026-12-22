@@ -11,7 +11,7 @@ use rune::{ClipboardContent, ClipboardOffer, Tx};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{DeckEditor, Reach, keys, rich, with};
+use super::{DeckEditor, Reach, keys, media, rich, with};
 use crate::state::AppState;
 
 const TOKEN: &str = "application/x-cowork-slides";
@@ -125,17 +125,17 @@ impl DeckEditor {
         if has_content && self.part().is_none() {
             self.error = Some("Add a slide to paste on first.".into());
         } else if !content.files().is_empty() {
-            let is_picture = |path: &&std::path::PathBuf| {
+            let fits = |path: &&std::path::PathBuf| {
                 let kind = path.extension().unwrap_or_default().to_string_lossy();
-                PICTURES.contains(&kind.to_ascii_lowercase().as_str())
+                PICTURES.contains(&kind.to_ascii_lowercase().as_str()) || media::is_media(path)
             };
-            let mut pictures = content.files().iter().filter(is_picture).peekable();
-            self.error = pictures
+            let mut files = content.files().iter().filter(fits).peekable();
+            self.error = files
                 .peek()
                 .is_none()
-                .then(|| "Only pictures can be pasted from files.".into());
-            for path in pictures {
-                self.worker.load(path.clone(), None);
+                .then(|| "Only pictures, video, and sound can be pasted from files.".into());
+            for path in files {
+                self.load(path.clone());
             }
         } else if from_web.is_some_and(|rich| self.paste_rich(&rich)) {
             // It is on the slide, or the reason why not is shown.

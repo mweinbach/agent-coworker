@@ -4,12 +4,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cowork_office::slides::{self, Files, ReadOptions, Slides};
+use cowork_office::slides::{self, Class, Files, ReadOptions, Slides};
 use serde_json::{Map, Value, json};
 
 use super::{
-    MAX_RENDERED_PAGES, Target, create_file, file_json, file_text, rendered_pages, required_str,
-    with_file, write_file,
+    MAX_OFFICE_BYTES, MAX_RENDERED_PAGES, Target, create_file, file_json, file_text,
+    rendered_pages, required_str, with_file, write_file,
 };
 use crate::context::{
     BuiltinTool, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput, ToolResult,
@@ -22,7 +22,7 @@ const MAX_OUTLINE_SLIDES: usize = 100;
 /// Characters returned by one read.
 const MAX_READ_CHARS: usize = 60_000;
 const MAX_ISSUES: usize = 40;
-const MAX_PICTURE_BYTES: usize = 200 * 1024 * 1024;
+const MAX_NAMED_BYTES: usize = 200 * 1024 * 1024;
 const DEFAULT_DPI: f32 = 96.0;
 
 pub(super) fn tools() -> Vec<Arc<dyn BuiltinTool>> {
@@ -194,16 +194,17 @@ fn read_legacy(slides: &Slides, choice: Option<&str>) -> Result<Value, String> {
     Ok(json!({ "slide_count": slides.len(), "slides": list, "note": note }))
 }
 
-/// Reads the pictures and decks that `value` names, with the same checks as any other file.
-async fn pictures(ctx: &ToolExecutionContext, value: &Value) -> ToolResult<Files> {
+/// Reads the pictures, media, and decks that `value` names, with the same checks as any other
+/// file.
+async fn named_files(ctx: &ToolExecutionContext, value: &Value) -> ToolResult<Files> {
     let mut files = Files::new();
     let mut total = 0;
     for path in slides::file_paths(value) {
         let bytes = with_file(ctx, &path, |bytes, _| Ok(bytes)).await?;
         total += bytes.len();
-        if total > MAX_PICTURE_BYTES {
+        if total > MAX_NAMED_BYTES {
             return Err(ToolError::Execution(
-                "The pictures and decks are larger than 200 MiB together. Use smaller ones, or add them in several calls."
+                "The files to add are larger than 200 MiB together. Use smaller ones, add them in several calls, or link to a video with 'link'."
                     .into(),
             ));
         }
@@ -221,7 +222,7 @@ impl BuiltinTool for SlidesReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a PowerPoint presentation (.pptx slide deck): the outline with slide ids, titles, layouts, and theme, or chosen slides with every shape's id, position, text, table, chart data, and speaker notes. Also checks slides for text that overflows, overlaps, or is hard to read. Start here before slides_edit."
+        "Read a PowerPoint presentation (.pptx slide deck): the outline with slide ids, titles, layouts, and theme, or chosen slides with every shape's id, position, text, table, chart data, animations, transition, video and sound, and speaker notes. Also checks slides for text that overflows, overlaps, or is hard to read. Start here before slides_edit."
     }
 
     fn input_schema(&self) -> Value {
@@ -255,7 +256,7 @@ impl BuiltinTool for SlidesReadTool {
 }
 
 /// What each operation does and the fields it takes. `?` marks a field that can be left out.
-const OPERATIONS: [(&str, &str); 42] = [
+const OPERATIONS: [(&str, &str); 48] = [
     (
         "add_slide",
         "layout (a name from the outline), title?, body?, notes?, position?, ref?. Answers with the ids of the new slide's placeholders",
@@ -276,7 +277,20 @@ const OPERATIONS: [(&str, &str); 42] = [
     ),
     (
         "set_transition",
-        "slide, slides, or all, type, speed?, advance_after_seconds?",
+        "slide, slides, or all, type?, direction?, duration? or speed?, advance_after_seconds?, advance_by_itself? (false: stop doing so), advance_on_click?. What is left out stays, also when only the type changes",
+    ),
+    (
+        "add_animation",
+        "shape, effect, kind? (default: what the effect is for), direction?, start?, delay?, duration?, repeat?, by_paragraph?, trigger?, position?, ref?, color? (needed for fill_color, line_color, and font_color), size? (grow_shrink, percent), degrees? (spin), transparency? (percent), path? (custom_path)",
+    ),
+    (
+        "change_animation",
+        "slide, animation, and any field of add_animation but shape and position. trigger 'none' puts it back in the slide's own order",
+    ),
+    ("move_animation", "slide, animation, position"),
+    (
+        "remove_animation",
+        "slide, animation, or shape for all of its animations, or all for the whole slide",
     ),
     (
         "set_footer",
@@ -311,6 +325,14 @@ const OPERATIONS: [(&str, &str); 42] = [
         "slide, path, x?, y?, width?, height?, or placeholder, fit?, alt_text?, ref?",
     ),
     ("replace_picture", "shape, path: keeps position and size"),
+    (
+        "add_media",
+        "slide, path (a video or sound file to put in the deck) or link (to leave it outside, for large files), x?, y?, width?, height?, poster?, length?, start?, volume?, muted?, loop?, hide_when_stopped?, full_screen?, rewind?, across_slides?, trim_start?, trim_end?, fade_in?, fade_out?, ref?",
+    ),
+    (
+        "set_media",
+        "shape, and any field of add_media from poster on, but length",
+    ),
     (
         "add_table",
         "slide, rows, x?, y?, width?, height?, or placeholder, style?, header_row?, banded_rows?, total_row?, first_column?, last_column?, column_widths?, text formatting?, border?, ref?",
@@ -390,12 +412,12 @@ fn run_fields() -> Map<String, Value> {
         "italic": { "type": "boolean" },
         "underline": { "type": "boolean" },
         "strike": { "type": "boolean" },
-        "size": { "type": ["number", "string"], "description": "Text size in points. In set_slide_size: '16:9', '16:10', or '4:3'." },
+        "size": { "type": ["number", "string"], "description": "Text size in points. In set_slide_size: '16:9', '16:10', or '4:3'. In animations: percent." },
         "color": { "type": "string", "description": COLOR },
         "highlight": { "type": "string", "description": "A color behind the text, or 'none'." },
         "font": { "type": "string", "description": "'heading' or 'body' for the theme's fonts, or a font name." },
         "script": { "type": "string", "enum": ["super", "sub", "normal"] },
-        "link": { "type": "string", "description": "https://, mailto:, or slide:3 for a slide. 'none' removes a link." }
+        "link": { "type": "string", "description": "https://, mailto:, or slide:3 for a slide. 'none' removes a link. In add_media: a video or sound file's path as seen from the deck's folder." }
     }))
 }
 
@@ -567,7 +589,7 @@ fn operation_schema() -> Value {
         "x1": { "type": "number" }, "y1": { "type": "number" }, "x2": { "type": "number" }, "y2": { "type": "number" },
         "to": { "type": "string", "enum": ["front", "back", "forward", "backward", "left", "center", "right", "top", "middle", "bottom"], "description": "In order_shape: front, back, forward, or backward. In align_shapes: a side or the middle." },
         "relative_to": { "type": "string", "enum": ["selection", "slide"], "description": "Arrange shapes among themselves, or within the slide." },
-        "direction": { "type": "string", "enum": ["horizontal", "vertical"], "description": "In distribute_shapes." },
+        "direction": { "type": "string", "description": format!("In distribute_shapes: horizontal or vertical. In animations: {}. In set_transition: {}.", slides::DIRECTIONS, transition_directions()) },
         "from_file": { "type": "string", "description": "Path to another PowerPoint file to copy from. It does not change." },
         "to_slide": id("The slide of the edited deck that the copies go on."),
         "from_shape": id("A shape id or 'ref'."),
@@ -577,7 +599,7 @@ fn operation_schema() -> Value {
         "dash": { "type": "string", "enum": ["solid", "dash", "dot", "dash_dot"] },
         "start_arrow": { "type": "string", "enum": ENDS },
         "end_arrow": { "type": "string", "enum": ENDS },
-        "path": { "type": "string", "description": "Path to a picture: PNG, JPEG, GIF, BMP, TIFF, EMF, or WMF." },
+        "path": { "type": "string", "description": "Path to a picture (PNG, JPEG, GIF, BMP, TIFF, EMF, or WMF), or in add_media to a video or sound (MP4, MOV, M4V, M4A, MP3, or WAV). For the effect custom_path: a line such as 'M 0 0 L 0.25 0.1', in shares of the slide from where the shape is." },
         "placeholder": id("An empty placeholder's shape id to fill. The new content takes its place."),
         "fit": { "type": "string", "enum": ["contain", "cover", "stretch"], "description": "contain shows the whole picture, cover fills the box and crops." },
         "alt_text": { "type": "string", "description": "What a picture or chart shows, for screen readers." },
@@ -596,7 +618,7 @@ fn operation_schema() -> Value {
         "row_heights": { "type": "array", "items": { "type": "number" } },
     })));
     all.extend(fields(json!({
-        "type": { "type": "string", "description": "Charts: column, bar, line, area, pie, doughnut, or scatter. Transitions: none, fade, push, wipe, split, cut, cover, dissolve, or zoom." },
+        "type": { "type": "string", "description": format!("Charts: column, bar, line, area, pie, doughnut, or scatter. Transitions: {}.", transition_names()) },
         "stacked": { "type": "string", "enum": ["none", "stacked", "percent"] },
         "categories": { "type": "array", "items": { "type": ["string", "number"] } },
         "series": series_field(),
@@ -609,11 +631,75 @@ fn operation_schema() -> Value {
         "footer": { "type": "string" },
         "date": { "type": "string" },
         "speed": { "type": "string", "enum": ["slow", "medium", "fast"] },
-        "advance_after_seconds": { "type": "number" },
+        "advance_after_seconds": { "type": "number", "description": "Go on to the next slide by itself." },
+        "advance_by_itself": { "type": "boolean" },
+        "advance_on_click": { "type": "boolean" },
         "scale_content": { "type": "boolean" },
         "colors": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Theme colors to change, such as {\"accent1\": \"#0F766E\"}. Names: text1, background1, text2, background2, accent1 to accent6, hyperlink, followed_hyperlink." }
     })));
+    all.extend(motion_fields());
     object(all, &["op"])
+}
+
+/// The fields of animations, video, and sound.
+fn motion_fields() -> Map<String, Value> {
+    fields(json!({
+        "effect": { "type": "string", "enum": effect_names(), "description": effects_by_kind() },
+        "kind": { "type": "string", "enum": ["entrance", "emphasis", "exit", "path"], "description": "exit makes an entrance effect take the shape away." },
+        "animation": { "type": "integer", "minimum": 1, "description": "Its number in slides_read. Numbers change when others are added, moved, or removed." },
+        "start": { "type": "string", "enum": ["on_click", "with_previous", "after_previous", "automatic", "in_sequence"], "description": "Animations: on_click (default), with_previous, or after_previous. Media: on_click (default, a click on it), automatic (when the slide opens), or in_sequence (at the next click anywhere)." },
+        "delay": { "type": "number", "minimum": 0, "description": "Seconds." },
+        "duration": { "type": "number", "minimum": 0, "description": "Seconds." },
+        "repeat": { "type": ["number", "string"], "description": "How many times, 'until_click', or 'until_end' of the slide." },
+        "by_paragraph": { "type": "boolean", "description": "One paragraph after another." },
+        "trigger": { "type": ["string", "integer"], "description": "A shape. The animation plays when that shape is clicked." },
+        "degrees": { "type": "number" },
+        "transparency": { "type": "number", "minimum": 0, "maximum": 100 },
+        "poster": { "type": "string", "description": "Path to a picture that shows until the video plays." },
+        "length": { "type": "number", "description": "How long the file is in seconds, for a linked file." },
+        "volume": { "type": "number", "minimum": 0, "maximum": 100 },
+        "muted": { "type": "boolean" },
+        "loop": { "type": "boolean", "description": "Play again and again until it is stopped." },
+        "hide_when_stopped": { "type": "boolean" },
+        "full_screen": { "type": "boolean" },
+        "rewind": { "type": "boolean", "description": "Go back to the start after playing." },
+        "across_slides": { "type": "boolean", "description": "Go on playing on the slides that follow." },
+        "trim_start": { "type": "number", "minimum": 0, "description": "Seconds to leave out at the start. Not for linked files." },
+        "trim_end": { "type": "number", "minimum": 0, "description": "Seconds to leave out at the end." },
+        "fade_in": { "type": "number", "minimum": 0, "description": "Seconds." },
+        "fade_out": { "type": "number", "minimum": 0, "description": "Seconds." }
+    }))
+}
+
+fn effect_names() -> Vec<&'static str> {
+    slides::EFFECTS.iter().map(|effect| effect.name).collect()
+}
+
+fn effects_by_kind() -> String {
+    let of = |class: Class| {
+        let own = slides::EFFECTS.iter().filter(|e| e.class == class);
+        own.map(|e| e.name).collect::<Vec<_>>().join(", ")
+    };
+    format!(
+        "Entrance (all but bounce also as exit): {}. Emphasis: {}. Path: {}.",
+        of(Class::Entrance),
+        of(Class::Emphasis),
+        of(Class::Path)
+    )
+}
+
+fn transition_names() -> String {
+    let names: Vec<&str> = slides::TRANSITIONS.iter().map(|(name, ..)| *name).collect();
+    names.join(", ")
+}
+
+fn transition_directions() -> String {
+    slides::TRANSITIONS
+        .iter()
+        .filter(|(_, _, directions)| !directions.is_empty())
+        .map(|(name, _, directions)| format!("{name}: {}", directions.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn edit_deck(
@@ -649,7 +735,11 @@ fn edit_deck(
         .collect();
     let mut answer = json!({ "slide_count": after.len(), "changes": changes });
     put_issues(&mut answer, deck.issues(Some(&checked))?);
-    Ok((deck.save()?, answer))
+    let bytes = deck.save()?;
+    if bytes.len() as u64 > MAX_OFFICE_BYTES {
+        return Err("The deck would be larger than 100 MiB, and could not be opened again here. Link to large videos with 'link' in place of 'path'.".into());
+    }
+    Ok((bytes, answer))
 }
 
 struct SlidesEditTool;
@@ -661,7 +751,7 @@ impl BuiltinTool for SlidesEditTool {
     }
 
     fn description(&self) -> &str {
-        "Edit a PowerPoint presentation (.pptx slide deck) with a list of operations: add, copy (also from another deck), move, or delete slides; change, align, or group shapes; change text, pictures, tables, charts, speaker notes, layouts, backgrounds, footers, and theme colors or fonts. Everything else in the file stays as it was. Get slide and shape ids from slides_read first, and look at the result with slides_render."
+        "Edit a PowerPoint presentation (.pptx slide deck) with a list of operations: add, copy (also from another deck), move, or delete slides; change, align, or group shapes; change text, pictures, tables, charts, speaker notes, layouts, backgrounds, footers, and theme colors or fonts; add animations, transitions, video, and sound. Everything else in the file stays as it was. Get slide and shape ids from slides_read first, and look at the result with slides_render."
     }
 
     fn input_schema(&self) -> Value {
@@ -705,7 +795,7 @@ impl BuiltinTool for SlidesEditTool {
             .ok_or_else(|| {
                 ToolError::InvalidArguments("'operations' must list at least one operation.".into())
             })?;
-        let files = pictures(ctx, args.get("operations").unwrap_or(&Value::Null)).await?;
+        let files = named_files(ctx, args.get("operations").unwrap_or(&Value::Null)).await?;
         let name = match &target {
             Target::New(output) => output.clone(),
             Target::InPlace => file.clone(),
@@ -840,7 +930,7 @@ impl BuiltinTool for SlidesCreateTool {
     ) -> ToolResult<ToolOutput> {
         let output = required_str(&args, "output")?.to_owned();
         args.remove("output");
-        let files = pictures(ctx, args.get("slides").unwrap_or(&Value::Null)).await?;
+        let files = named_files(ctx, args.get("slides").unwrap_or(&Value::Null)).await?;
         let name = output.clone();
         let (path, mut answer) = create_file(ctx, &output, move || {
             let (mut deck, made) = slides::create(&args, &files)?;

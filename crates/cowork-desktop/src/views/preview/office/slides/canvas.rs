@@ -8,10 +8,11 @@ use rune::{
     Align, Color, Cursor, Drag, El, Family, Mark, Phase, SurfaceFit, TextStyle, Tx, col, el,
     text_input,
 };
+use rune_kit::Kit;
 use serde_json::{Value, json};
 
 use super::view::Menu;
-use super::{DeckEditor, Typing, clipboard, keys, with};
+use super::{DeckEditor, Typing, clipboard, effects, keys, media, with};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::preview::presentation::slide_color;
@@ -637,7 +638,7 @@ fn typing_view(e: &DeckEditor, typing: &Typing, size: (f32, f32), t: &ThemeToken
     )
 }
 
-pub(super) fn canvas(e: &DeckEditor, t: &ThemeTokens) -> El {
+pub(super) fn canvas(e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
     let size = e.now.deck.size();
     let picture = e
         .main
@@ -715,10 +716,14 @@ pub(super) fn canvas(e: &DeckEditor, t: &ThemeTokens) -> El {
             .children(down.map(|y| line().absolute_frac(0.0, y / size.1).h(1.0).w_full()));
     }
     page = page.child(marks);
+    let is_dragging = e.gesture.as_ref().is_some_and(|g| g.is_moved);
+    if !is_dragging {
+        page = page.children(media::layer(e, k, t));
+    }
     if let Some(typing) = &e.typing {
         page = page.child(typing_view(e, typing, size, t));
     }
-    page
+    page.children(effects::stage(e))
 }
 
 /// Whether the toolbar should show a mark as on.

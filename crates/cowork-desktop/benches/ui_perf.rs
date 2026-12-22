@@ -1940,6 +1940,7 @@ fn scenario_canvas_and_previews(items: usize, gpu: bool) -> Report {
             } else {
                 encode_svg_slide_data_url(idx + 1)
             },
+            ..Default::default()
         })
         .collect();
     let pres_path = temp_root

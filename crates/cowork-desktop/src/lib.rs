@@ -537,7 +537,8 @@ fn show_sample_document(state: &mut AppState, edit: bool) {
     }
 }
 
-/// The slide editor with a small deck. `COWORK_SCENE_SLIDES` poses it: `select`, `type`,
+/// The slide editor with a small deck, or the one in `COWORK_SCENE_SLIDES_FILE`.
+/// `COWORK_SCENE_SLIDES` poses it: `select`, `type`,
 /// `insert`, `layout`, `fill`, `arrange`, `shape-menu`, `slides`, or `show` for the slide show.
 fn scene_slides_editor(state: &mut AppState) {
     scene_comparison(state);
@@ -557,11 +558,16 @@ fn scene_slides_editor(state: &mut AppState) {
             {"layout": "closing", "title": "Approve the build plan", "body": "We need a decision this month."}
         ]
     });
-    let deck = spec
-        .as_object()
-        .ok_or("The sample is not an object.".to_owned())
-        .and_then(|spec| cowork_office::slides::create(spec, &Default::default()))
-        .and_then(|(deck, _)| deck.save());
+    let sample = || {
+        spec.as_object()
+            .ok_or("The sample is not an object.".to_owned())
+            .and_then(|spec| cowork_office::slides::create(spec, &Default::default()))
+            .and_then(|(deck, _)| deck.save())
+    };
+    let deck = match std::env::var_os("COWORK_SCENE_SLIDES_FILE") {
+        Some(path) => std::fs::read(path).map_err(|err| err.to_string()),
+        None => sample(),
+    };
     let deck = match deck {
         Ok(deck) => deck,
         Err(err) => return eprintln!("Could not build the sample deck: {err}"),

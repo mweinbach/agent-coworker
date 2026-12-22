@@ -686,6 +686,7 @@ impl Editor<'_> {
             }
             out.push((copy.old, id));
         }
+        self.bring_motion(from, source, part, &numbers)?;
         Ok(out)
     }
 

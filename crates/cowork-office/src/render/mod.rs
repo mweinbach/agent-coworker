@@ -10,6 +10,7 @@
 //! - [`pattern`] makes the two-color Office fill patterns.
 //! - [`symbols`] maps the letters of Symbol and Wingdings to Unicode.
 
+mod bounds;
 pub mod fonts;
 pub mod image;
 mod metafile;
@@ -22,6 +23,7 @@ pub mod text;
 
 use std::sync::Arc;
 
+pub use bounds::{bounds, overlap};
 pub use pdf::{PdfMetadata, write_pdf};
 pub use raster::{RasterOptions, RasterPage, encode_png, rasterize};
 pub use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, Transform};

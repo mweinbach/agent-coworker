@@ -30,6 +30,7 @@ use crate::views::preview::pdf::waker_for;
 use crate::views::shell::side_tabs::{self, SideTab};
 
 pub(crate) use slides::Copied as CopiedSlides;
+pub(super) use slides::PLAY;
 pub(crate) use view::render;
 
 const OPEN: &str = "cowork/workspace/office/open";
@@ -73,6 +74,8 @@ pub(crate) struct OfficeEditor {
     pending: Option<u64>,
     error: Option<String>,
     leave: Option<Leave>,
+    /// The video or sound to play once the presentation is open.
+    play: Option<String>,
     stale: bool,
     needs_refresh: bool,
     /// The file changed on disk since it was last compared with the open document.
@@ -209,6 +212,14 @@ pub(crate) fn start(s: &mut AppState) {
         pending: Some(id),
         ..Default::default()
     }));
+}
+
+/// Opens the previewed presentation and plays a video or sound on the slide in view.
+pub(crate) fn play(s: &mut AppState, shape: &str) {
+    start(s);
+    if let Some(e) = s.preview_ui.office.as_deref_mut() {
+        e.play = Some(shape.to_owned());
+    }
 }
 
 fn save(s: &mut AppState, save_as: Option<String>) {
@@ -369,7 +380,12 @@ fn finish_opening(s: &mut AppState) -> bool {
         Ok(Opened::Word(session)) => e.word = Some(word::Word::editor(*session)),
         Ok(Opened::Slides(deck, slides)) => {
             e.deck = Some(Box::new(slides::DeckEditor::new(deck, slides, e.page)));
+            let play = e.play.take();
+            locate(s);
             slides::start(s);
+            if let Some(shape) = play {
+                slides::play(s, &shape);
+            }
         }
         Err(problem) => {
             e.version = None;
@@ -381,7 +397,7 @@ fn finish_opening(s: &mut AppState) -> bool {
 
 /// Takes in work that finished in the background.
 pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
-    let mut changed = slides::poll(s) | word::poll(s, tx) | renew(s, tx);
+    let mut changed = slides::poll(s, tx) | word::poll(s, tx) | renew(s, tx);
     let has_opened = finish_opening(s);
     changed |= has_opened;
     let Some(e) = s.preview_ui.office.as_deref_mut() else {
@@ -623,6 +639,7 @@ impl AppState {
         }
         if let Some(deck) = e.deck.as_deref_mut() {
             deck.accept_saved();
+            locate(self);
             slides::start(self);
         }
         let Some(e) = self.preview_ui.office.as_deref_mut() else {
@@ -733,9 +750,28 @@ pub(crate) fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     slides::handle_key(s, ev, tx)
 }
 
+/// Tells an open presentation where it is, since it can link to files beside it.
+fn locate(s: &mut AppState) {
+    let Some(e) = s.preview_ui.office.as_deref_mut() else {
+        return;
+    };
+    let workspace = s.workspaces.iter().find(|w| w.id == e.workspace);
+    if let (Some(deck), Some(workspace)) = (e.deck.as_deref_mut(), workspace) {
+        deck.locate(&workspace.path, &e.path);
+    }
+}
+
 /// Opens the previewed presentation in the editor without a workspace connection, for scenes.
 pub(crate) fn open_sample(s: &mut AppState, bytes: &[u8]) {
     start(s);
+    answer_open(s, bytes);
+    if let Ok(pose) = std::env::var("COWORK_SCENE_SLIDES") {
+        slides::pose(s, &pose);
+    }
+}
+
+/// Answers a request to open a presentation as the workspace does.
+fn answer_open(s: &mut AppState, bytes: &[u8]) {
     let office = s.preview_ui.office.as_deref();
     let Some((id, path, workspace)) =
         office.and_then(|e| Some((e.pending?, e.path.clone(), e.workspace.clone())))
@@ -749,9 +785,6 @@ pub(crate) fn open_sample(s: &mut AppState, bytes: &[u8]) {
     });
     s.handle_office_response(&workspace, id, OPEN, Ok(&snapshot));
     finish_opening(s);
-    if let Ok(pose) = std::env::var("COWORK_SCENE_SLIDES") {
-        slides::pose(s, &pose);
-    }
 }
 
 /// Menus and the slide show, which cover more than the preview pane.
@@ -759,6 +792,6 @@ pub(crate) fn push_overlays(s: &AppState, k: &Kit, t: &ThemeTokens, layer: &mut 
     let office = s.preview_ui.office.as_deref();
     if let Some(deck) = office.and_then(|e| e.deck.as_deref()) {
         slides::menus(s, deck, k, t, layer);
-        layer.extend(slides::show(deck));
+        layer.extend(slides::show(deck, t));
     }
 }

@@ -55,6 +55,21 @@ fn picture() -> Vec<u8> {
     encode_png(&rasterize(&page, RasterOptions::default()).unwrap()).unwrap()
 }
 
+/// One second of silence.
+fn sound() -> Vec<u8> {
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + 8000u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    // Plain samples, one channel, 8000 a second of 8 bits each
+    wav.extend_from_slice(&[1, 0, 1, 0, 0x40, 0x1f, 0, 0, 0x40, 0x1f, 0, 0, 1, 0, 8, 0]);
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&8000u32.to_le_bytes());
+    wav.resize(wav.len() + 8000, 128);
+    wav
+}
+
 #[tokio::test]
 async fn presentation_skill_examples_run() {
     let tmp = tempfile::tempdir().unwrap();
@@ -68,6 +83,7 @@ async fn presentation_skill_examples_run() {
     for name in ["office.png", "team.png"] {
         fs::write(ws.join(name), picture()).unwrap();
     }
+    fs::write(ws.join("welcome.wav"), sound()).unwrap();
     // Problems found in the result of an example are mistakes in the example.
     let run = async |tool: &str, args: Value| {
         let tool = tools
@@ -123,6 +139,20 @@ async fn presentation_skill_examples_run() {
         json!({ "file": "review.pptx", "output": "edited.pptx", "operations": operations }),
     )
     .await;
+
+    let steps = run(
+        "slides_read",
+        json!({ "file": "edited.pptx", "slides": "all" }),
+    )
+    .await;
+    for part in [
+        "\"effect\":\"fade\"",
+        "\"linked_file\":\"clips/demo.mp4\"",
+        "\"across_slides\":true",
+        "\"type\":\"push\"",
+    ] {
+        assert!(steps.contains(part), "{part}: {steps}");
+    }
 
     let examples = examples("presentations");
     assert!(examples.len() >= 7, "{}", examples.len());

@@ -999,6 +999,37 @@ async fn canvas_save_as_conflict_never_hashes_symlinked_outside_target() {
 }
 
 #[tokio::test]
+async fn presentation_preview_says_where_video_and_sound_are() {
+    let (_guard, ws) = canonical_temp_dir("cowork-pres-media-");
+    let spec = json!({ "slides": [{ "title": "Talk" }, { "title": "End" }] });
+    let mut sound = b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+    sound.extend(b"\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x08\0\0\0\0\0\0\0\0\0\0\0");
+    let files = cowork_office::slides::Files::from([("a.wav".to_owned(), sound)]);
+    let (mut deck, _) = cowork_office::slides::create(spec.as_object().unwrap(), &files).unwrap();
+    let (width, height) = deck.size();
+    let add = json!({
+        "op": "add_media", "slide": 1, "path": "a.wav",
+        "x": width / 2.0, "y": height / 4.0, "width": width / 10.0, "height": height / 5.0
+    });
+    deck.edit(&[add], &files).unwrap();
+    std::fs::write(ws.join("talk.pptx"), deck.save().unwrap()).unwrap();
+    let result = preview_presentation_file(PresentationPreviewRequest {
+        cwd: &ws,
+        file_path: "talk.pptx",
+        timeout_ms: Some(60_000),
+    })
+    .await;
+    let result = serde_json::to_value(&result).unwrap();
+    let media = &result["slides"][0]["media"][0];
+    assert_eq!(media["isVideo"], false);
+    for (side, expected) in [("left", 500), ("top", 250), ("width", 100), ("height", 200)] {
+        let own = media[side].as_i64().unwrap();
+        assert!((own - expected).abs() <= 1, "{side}: {own}");
+    }
+    assert!(result["slides"][1].get("media").is_none());
+}
+
+#[tokio::test]
 async fn presentation_preview_draws_slides_and_falls_back_to_text() {
     let (_guard, ws) = canonical_temp_dir("cowork-pres-");
     let slide = |text: &str| {

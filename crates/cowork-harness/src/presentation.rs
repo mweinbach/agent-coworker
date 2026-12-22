@@ -40,6 +40,38 @@ pub struct PresentationSlide {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub png_base64: String,
+    /// Video and sound, for play buttons over the picture.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<PresentationMedia>,
+}
+
+/// Where a video or sound is, in thousandths of the slide.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PresentationMedia {
+    pub shape_id: String,
+    pub name: String,
+    pub is_video: bool,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+fn media_of(deck: &Slides, index: usize) -> Vec<PresentationMedia> {
+    let part = |share: f32| (share * 1000.0).clamp(-10_000.0, 10_000.0) as i32;
+    let spots = deck.media(index).into_iter();
+    spots
+        .map(|spot| PresentationMedia {
+            shape_id: spot.shape,
+            name: truncate_chars(&spot.name, 200),
+            is_video: spot.is_video,
+            left: part(spot.area.x),
+            top: part(spot.area.y),
+            width: part(spot.area.w),
+            height: part(spot.area.h),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +287,7 @@ fn draw_slides(bytes: &[u8], deadline: Instant) -> Result<Preview, String> {
                     .unwrap_or_else(|| format!("Slide {}", index + 1)),
             ),
             png_base64: format!("data:image/png;base64,{}", BASE64.encode(&picture.png)),
+            media: media_of(&deck, index),
         })
         .collect();
     Ok(Preview {
@@ -423,6 +456,7 @@ pub fn render_text_slide(slide: &PptxSlide) -> PresentationSlide {
             "data:image/svg+xml;base64,{}",
             BASE64.encode(svg.as_bytes())
         ),
+        media: Vec::new(),
     }
 }
 

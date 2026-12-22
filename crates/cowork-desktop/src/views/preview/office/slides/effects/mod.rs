@@ -1,0 +1,240 @@
+//! Animations, transitions, and how video and sound play: a panel beside the slide.
+mod menus;
+mod panel;
+mod rehearsal;
+
+use cowork_office::render::Color;
+use cowork_office::slides::{Class, Media, Row, Transition};
+use rune_kit::NumberFieldState;
+use serde_json::{Value, json};
+
+pub(super) use self::menus::{Choice, rows};
+pub(super) use self::panel::{beside, toggle};
+pub(super) use self::rehearsal::{Rehearsal, stage, stop, tick};
+use super::show::Moves;
+use super::{DeckEditor, Reach};
+
+/// The numbers of the panel that can be typed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Field {
+    Transition,
+    Advance,
+    Duration,
+    Delay,
+    Amount,
+    TrimStart,
+    TrimEnd,
+    FadeIn,
+    FadeOut,
+}
+
+impl Field {
+    const COUNT: usize = Self::FadeOut as usize + 1;
+}
+
+/// The panel. It keeps its place while other slides are looked at.
+#[derive(Default)]
+pub(super) struct Panel {
+    pub is_open: bool,
+    /// There is no room beside the slide, so the panel goes below it.
+    is_narrow: bool,
+    /// The animation that was chosen, counted from 1.
+    picked: Option<usize>,
+    fields: [NumberFieldState; Field::COUNT],
+    /// The volume while its slider moves.
+    volume: Option<f32>,
+}
+
+/// How a transition is asked for. Without one, only a click goes on.
+fn transition_fields(own: Option<&Transition>) -> Value {
+    let Some(own) = own else {
+        return json!({ "type": "none", "advance_on_click": true, "advance_by_itself": false });
+    };
+    let mut out = json!({ "type": own.name, "advance_on_click": own.on_click });
+    if own.kind.is_some() {
+        out["duration"] = own.duration.into();
+    }
+    if let Some(direction) = own.direction {
+        out["direction"] = direction.into();
+    }
+    match own.after {
+        Some(after) => out["advance_after_seconds"] = after.into(),
+        None => out["advance_by_itself"] = false.into(),
+    }
+    out
+}
+
+/// Whether a line belongs in the list. That a video or sound plays when it is clicked goes
+/// without saying, and its own settings say how it starts.
+fn is_listed(own: &Row<'_>) -> bool {
+    let first = own.first();
+    first.class != Class::Media || own.trigger != Some(first.shape.as_str())
+}
+
+impl DeckEditor {
+    /// The animations of the open slide. Their numbers count from 1.
+    fn animations(&self) -> Vec<Row<'_>> {
+        let own = self.motion.as_ref();
+        own.map_or_else(Vec::new, |m| m.motion.timeline.rows())
+    }
+
+    fn transition(&self) -> Option<&Transition> {
+        self.motion.as_ref()?.motion.transition.as_ref()
+    }
+
+    /// The animation whose settings are shown: the chosen one, or the first of the chosen shape.
+    pub(super) fn picked_animation(&self) -> Option<usize> {
+        let rows = self.animations();
+        let [shape] = self.selected.as_slice() else {
+            return None;
+        };
+        let is_own = |n: &usize| {
+            let row = n.checked_sub(1).and_then(|i| rows.get(i));
+            row.is_some_and(|row| row.first().shape == *shape && is_listed(row))
+        };
+        let picked = self.panel.picked.filter(is_own);
+        picked.or_else(|| (1..=rows.len()).find(is_own))
+    }
+
+    /// The color that the chosen animation changes to.
+    pub(super) fn effect_color(&self) -> Option<Color> {
+        let rows = self.animations();
+        rows.get(self.picked_animation()? - 1)?.first().color()
+    }
+
+    /// The video or sound that is chosen on the slide.
+    fn chosen_media(&self) -> Option<&Media> {
+        let [shape] = self.selected.as_slice() else {
+            return None;
+        };
+        let media = &self.motion.as_ref()?.motion.media;
+        media.iter().find(|m| m.shape == *shape)
+    }
+
+    fn pick_animation(&mut self, number: usize) {
+        let rows = self.animations();
+        let Some(row) = number.checked_sub(1).and_then(|i| rows.get(i)) else {
+            return;
+        };
+        let shape = row.first().shape.clone();
+        if self.finish_editing() {
+            self.selected = vec![shape];
+            self.panel.picked = Some(number);
+        }
+    }
+
+    /// Runs one operation on animations of the slide. Shows what it did when `plays` is set.
+    fn animate(&mut self, operations: Vec<Value>, plays: bool) {
+        if !self.finish_editing() {
+            return;
+        }
+        let Some(done) = self.edit(Reach::Slide, operations) else {
+            return;
+        };
+        let number = done.first().and_then(|d| d["animation"].as_u64());
+        self.panel.picked = number.map(|n| n as usize);
+        if let Some(number) = self.panel.picked.filter(|_| plays) {
+            self.rehearse(Moves::Animation(number));
+        }
+    }
+
+    /// Gives every selected shape an effect. They all move at the same click.
+    pub(super) fn add_animation(&mut self, effect: &str, kind: &str, needs_color: bool) {
+        let shapes = self.selected.iter().enumerate();
+        let operations = shapes.map(|(i, shape)| {
+            let start = if i == 0 { "on_click" } else { "with_previous" };
+            let mut op = json!({
+                "op": "add_animation", "slide": self.slide, "shape": shape, "effect": effect,
+                "kind": kind, "start": start
+            });
+            if needs_color {
+                op["color"] = "accent2".into();
+            }
+            op
+        });
+        self.animate(operations.collect(), true);
+    }
+
+    /// Changes the chosen animation.
+    fn change_animation(&mut self, fields: Value, plays: bool) {
+        if let Some(number) = self.picked_animation() {
+            self.change_animation_at(number, fields, plays);
+        }
+    }
+
+    pub(super) fn change_effect_color(&mut self, color: &str) {
+        self.change_animation(json!({ "color": color }), true);
+    }
+
+    fn change_animation_at(&mut self, number: usize, mut op: Value, plays: bool) {
+        op["op"] = "change_animation".into();
+        op["slide"] = self.slide.clone().into();
+        op["animation"] = number.into();
+        self.animate(vec![op], plays);
+    }
+
+    /// Moves an animation before the one above it, or after the one below it.
+    fn shift_animation(&mut self, number: usize, up: bool) {
+        let position = if up { number - 1 } else { number + 1 };
+        let op = json!({
+            "op": "move_animation", "slide": self.slide, "animation": number, "position": position
+        });
+        self.animate(vec![op], false);
+    }
+
+    /// Whether [`Self::shift_animation`] has somewhere to go. What a click on a shape starts stays
+    /// apart from the rest.
+    fn can_shift(&self, number: usize, up: bool) -> bool {
+        let rows = self.animations();
+        let at = number - 1;
+        let other = if up { at.checked_sub(1) } else { Some(at + 1) };
+        let other = other.and_then(|i| rows.get(i));
+        other.is_some_and(|row| row.trigger == rows[at].trigger)
+    }
+
+    fn remove_animation(&mut self, number: usize) {
+        let op = json!({ "op": "remove_animation", "slide": self.slide, "animation": number });
+        self.animate(vec![op], false);
+    }
+
+    /// Changes how the chosen slides come on screen.
+    fn change_transition(&mut self, mut op: Value, plays: bool) {
+        if !self.finish_editing() {
+            return;
+        }
+        let slides = self.chosen_slides();
+        let reach = if slides.len() > 1 {
+            Reach::Deck
+        } else {
+            Reach::Slide
+        };
+        op["op"] = "set_transition".into();
+        op["slides"] = json!(slides);
+        if self.edit(reach, vec![op]).is_some() && plays {
+            self.rehearse(Moves::Transition);
+        }
+    }
+
+    /// Gives every slide the transition of this one.
+    fn spread_transition(&mut self) {
+        if !self.finish_editing() {
+            return;
+        }
+        let mut op = transition_fields(self.transition());
+        op["op"] = "set_transition".into();
+        op["all"] = true.into();
+        self.edit(Reach::Deck, vec![op]);
+    }
+
+    fn change_media(&mut self, mut op: Value) {
+        let Some(shape) = self.chosen_media().map(|m| m.shape.clone()) else {
+            return;
+        };
+        if self.finish_editing() {
+            op["op"] = "set_media".into();
+            op["slide"] = self.slide.clone().into();
+            op["shape"] = shape.into();
+            self.edit(Reach::Slide, vec![op]);
+        }
+    }
+}

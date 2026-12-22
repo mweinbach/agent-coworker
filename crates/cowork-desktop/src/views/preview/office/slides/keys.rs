@@ -4,7 +4,7 @@ use cowork_office::slides::Files;
 use rune::{Key, KeyEvent, Tx};
 use serde_json::{Value, json};
 
-use super::{DeckEditor, Reach, clipboard, with};
+use super::{DeckEditor, Reach, clipboard, effects, with};
 use crate::state::AppState;
 
 /// Moves keyboard focus to the text being typed, or back to the slide.
@@ -16,15 +16,8 @@ pub(super) fn focus(is_typing: bool, tx: &mut Tx) {
     }
 }
 
-fn reveal(e: &DeckEditor, tx: &mut Tx) {
+pub(super) fn reveal(e: &DeckEditor, tx: &mut Tx) {
     tx.scroll_into_view_in("slides-list", format!("slides-thumb-{}", e.index()));
-}
-
-pub(super) fn go_to(s: &mut AppState, index: usize, tx: &mut Tx) {
-    with(s, |e| {
-        e.go_to(index);
-        reveal(e, tx);
-    });
 }
 
 pub(super) fn choose_slide(s: &mut AppState, index: usize, tx: &mut Tx) {
@@ -254,6 +247,9 @@ impl DeckEditor {
 
 /// Keys while the slide has the focus.
 pub(super) fn canvas_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if effects::stop(s) && ev.key == Key::Escape {
+        return true;
+    }
     let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
     if !ev.mods.alt && (ev.is_command('c') || ev.is_command('x')) {
         clipboard::copy(s, ev.is_command('x'), tx);

@@ -2730,17 +2730,20 @@ pub(super) fn attachment_display_info_meta(
         (AttachmentCategory::Spreadsheet, "CSV spreadsheet")
     } else if matches!(
         ext.as_str(),
-        "xlsx" | "xlsm" | "xlam" | "xlsb" | "xls" | "xla" | "ods"
+        "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xlsb" | "xls" | "xlt" | "xla" | "ods"
     ) || lower_mime.contains("spreadsheet")
     {
         (AttachmentCategory::Spreadsheet, "Spreadsheet")
     } else if ext == "pdf" || lower_mime == "application/pdf" {
         (AttachmentCategory::Pdf, "PDF document")
-    } else if matches!(ext.as_str(), "doc" | "docx" | "rtf")
+    } else if matches!(ext.as_str(), "doc" | "docx" | "docm" | "rtf" | "odt")
         || lower_mime.contains("wordprocessing")
     {
         (AttachmentCategory::Word, "Word document")
-    } else if matches!(ext.as_str(), "ppt" | "pptx" | "key") || lower_mime.contains("presentation")
+    } else if matches!(
+        ext.as_str(),
+        "ppt" | "pps" | "pptx" | "pptm" | "ppsx" | "key" | "odp"
+    ) || lower_mime.contains("presentation")
     {
         (AttachmentCategory::Presentation, "Presentation")
     } else if lower_mime.starts_with("audio/")

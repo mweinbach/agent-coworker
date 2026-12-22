@@ -125,7 +125,7 @@ impl SettingsPageId {
             }
             SettingsPageId::Experiments => "Enable or disable experimental capabilities.",
             SettingsPageId::Diagnostics => {
-                "Debug visibility, runtime checks, and advanced output handling."
+                "Debug visibility, diagnostics, and advanced output handling."
             }
             SettingsPageId::Updates => "App version and restart-based updates.",
             _ => "Provider health, model defaults, and subagent routing.",

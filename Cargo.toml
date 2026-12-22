@@ -8,6 +8,7 @@ members = [
   "crates/cowork-providers",
   "crates/cowork-sandbox",
   "crates/cowork-env",
+  "crates/cowork-office",
   "crates/cowork-tools",
   "crates/cowork-visualization",
   "crates/cowork-mcp",
@@ -46,6 +47,20 @@ opt-level = 1
 [profile.dev.package.serde_json]
 opt-level = 2
 [profile.dev.package.chrono]
+opt-level = 2
+
+# Office page layout and drawing, with PNG and PDF compression.
+[profile.dev.package.cowork-office]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.simd-adler32]
+opt-level = 2
+[profile.dev.package.zlib-rs]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.crc32fast]
 opt-level = 2
 
 # Layout, text, and previews (crates/cowork-desktop/benches/ui_perf.rs).
@@ -102,6 +117,10 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.resvg]
 opt-level = 2
+[profile.dev.package.fontdb]
+opt-level = 2
+[profile.dev.package.unicode-linebreak]
+opt-level = 2
 [profile.dev.package.tiny-skia]
 opt-level = 2
 [profile.dev.package.tiny-skia-path]
@@ -133,6 +152,12 @@ opt-level = 3
 [profile.rune-hot.package.fdeflate]
 opt-level = 3
 
+# Optimized local builds that reuse unchanged code between rebuilds. Do not ship these: incremental
+# builds default to more codegen units than `release`, and their runtime speed is unmeasured.
+[profile.release-fast]
+inherits = "release"
+incremental = true
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
@@ -150,6 +175,7 @@ cowork-providers = { path = "crates/cowork-providers" }
 cowork-js-vm = { path = "crates/cowork-js-vm" }
 cowork-mcp = { path = "crates/cowork-mcp" }
 cowork-visualization = { path = "crates/cowork-visualization" }
+cowork-office = { path = "crates/cowork-office" }
 cowork-tools = { path = "crates/cowork-tools" }
 cowork-harness = { path = "crates/cowork-harness" }
 cowork-server = { path = "crates/cowork-server" }
@@ -159,12 +185,16 @@ anyhow = "1"
 async-trait = "0.1"
 aws-lc-rs = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+cfb = "0.16"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 data-encoding = "2"
+encoding_rs = "0.8"
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink", "std"] }
 getrandom = "0.4"
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "tiff", "webp"] }
 jsonschema = { version = "0.63", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 rustls = "0.23"
@@ -174,6 +204,7 @@ serde = { version = "1", features = ["derive"] }
 # Deserialize-only across all call sites; YAML comments are still accepted/validated without `comments`.
 serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
 serde_json = "1"
+sha1 = "0.10"
 sha2 = "0.11"
 subtle = "2"
 tempfile = "3"
@@ -204,6 +235,21 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Input",
   "Win32_UI_Input_KeyboardAndMouse",
 ] }
+
+# Office page drawing: fonts, shaping, raster and PDF output
+fontdb = "0.24"
+harfrust = "0.15"
+krilla = { version = "0.8", default-features = false, features = ["raster-images"] }
+memmap2 = "0.9"
+# Aligned with cowork-visualization, which draws charts with the same version.
+resvg = { version = "0.50", default-features = false, features = ["text"] }
+skrifa = "0.49"
+tiny-skia = "0.12"
+ttf-noto-sans = { version = "0.1.2", features = ["bold", "italic", "bold_italic"] }
+unicode-bidi = "0.3"
+unicode-linebreak = "0.1"
+unicode-segmentation = "1"
+zune-jpeg = "0.5"
 
 # Storage, locks, runtime crypto & archives
 blake3 = "1"
@@ -249,9 +295,12 @@ psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "48b57
 similar = "2"
 walkdir = "2"
 
-# Leave Rune's unused media/audio decoders, speech, runtime WGSL compiler, and Linux `hunspell` off.
+# Leave Rune's own audio decoders (`audio-decode`), speech, and Linux `hunspell` off.
+# `wgsl-compiler` (`metal-wgsl-compiler` on Apple) translates the shaders of slide transitions.
+# `media` plays video and sound in presentations: with AVFoundation on macOS (`macos-media`), Media
+# Foundation on Windows (`windows-media`), and the installed GStreamer on Linux, loaded at run time.
 # `devtools` is enabled via `cowork-desktop`'s default feature and omitted in release packaging.
-rune = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false, features = ["accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "embedded-fonts", "gif", "icc", "ico", "icons", "jpeg", "layer-effects", "macos-standard-menus", "metal-backend", "native-file-dialog", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "virtual-list", "webp", "x11"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false, features = ["accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "embedded-fonts", "gif", "icc", "ico", "icons", "jpeg", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "native-file-dialog", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "virtual-list", "webp", "wgsl-compiler", "windows-media", "x11"] }
 # Opt out of default `studio` bundle and enable only the `code-editor`, `markdown`, `mermaid`, and `syntax` features.
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false, features = ["code-editor", "markdown", "mermaid", "syntax"] }
 rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea" }
@@ -260,6 +309,8 @@ rune-notify = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea", default-features = false }
 # Pure-Rust RFC 8878 Zstandard compression/decompression shared with `rune-update`.
 rune-zstd = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea" }
+# Only tests use this, to compile the shaders of slide transitions for every system.
+rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "d525746df3cf35fdf6750bd2aba2d673360559ea" }
 
 # Darkline's PDF crates (https://github.com/anomalyco/darkline): patched hayro with bounded decodes,
 # lazy page tree, xref repair, tiled CPU rendering, OCR, editing/annotations, and MCP tools.

@@ -1,0 +1,24 @@
+name: Setup Linux media
+description: Install what `scripts/linux_media.ts` needs to put GStreamer and FFmpeg into the AppImage. Works on Ubuntu 24.04.
+
+runs:
+  using: composite
+  steps:
+    - name: Install GStreamer and what builds FFmpeg
+      shell: bash
+      run: |
+        set -euo pipefail
+        # The AppImage gets an FFmpeg that is built from Ubuntu's source.
+        sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+        sudo apt-get update
+        sudo apt-get install --yes --no-install-recommends \
+          dpkg-dev \
+          nasm \
+          patchelf \
+          gstreamer1.0-tools \
+          gstreamer1.0-plugins-base \
+          gstreamer1.0-plugins-good \
+          gstreamer1.0-plugins-bad \
+          gstreamer1.0-libav \
+          gstreamer1.0-alsa \
+          gstreamer1.0-pulseaudio

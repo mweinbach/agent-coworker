@@ -1712,62 +1712,6 @@ fn update_workspace_defaults_remaps_overflow_and_updates_control_session_config(
 }
 
 #[test]
-fn check_libreoffice_runtime_sends_smoke_true_and_parses_typed_result() {
-    let mut state = AppState::default();
-    state
-        .workspaces
-        .push(WorkspaceRecord::new("ws-1", "Demo", "/tmp/demo", 1));
-
-    state.dispatch(Action::Settings(SettingsAction::CheckLibreOfficeRuntime {
-        workspace_id: "ws-1".to_string(),
-    }));
-    let (rpc_id, params) = state
-        .services
-        .emitted_ws_commands
-        .iter()
-        .rev()
-        .find_map(|c| match c {
-            WsCommand::SendRequest {
-                request_id: id,
-                method,
-                params,
-                ..
-            } if method == "cowork/runtime/libreoffice/check" => Some((*id, params.clone())),
-            _ => None,
-        })
-        .expect("expected libreoffice check request");
-    assert_eq!(params["cwd"], "/tmp/demo");
-    assert_eq!(params["smoke"], json!(true));
-
-    state.apply_store_event(StoreEvent::WsResponse {
-        workspace_id: "ws-1".to_string(),
-        request_id: rpc_id,
-        method: "cowork/runtime/libreoffice/check".to_string(),
-        result: Ok(json!({
-            "status": {
-                "status": "available",
-                "checkedAt": "2026-11-15T00:00:00Z",
-                "message": "LibreOffice 24.8 ready",
-                "version": "24.8.1",
-                "resolvedPath": "/Applications/LibreOffice.app/Contents/MacOS/soffice",
-                "smoke": {
-                    "ok": true,
-                    "durationMs": 42,
-                    "sizeBytes": 1234
-                }
-            }
-        })),
-    });
-    let parsed = state
-        .libreoffice_check
-        .as_ref()
-        .expect("expected parsed RuntimeLibreOfficeCheckResult");
-    assert_eq!(parsed.status.status, "available");
-    assert_eq!(parsed.status.smoke.as_ref().map(|s| s.ok), Some(true));
-    assert!(state.libreoffice_status.is_some());
-}
-
-#[test]
 fn backup_entries_delta_delete_entry_and_restore_round_trip() {
     let mut state = AppState::default();
     state

@@ -1,0 +1,5 @@
+interface:
+  display_name: "Spreadsheets"
+  short_description: "Read, edit, create, and check Excel and CSV files"
+  brand_color: "#15803D"
+  default_prompt: "Use $spreadsheets to read, change, or create a spreadsheet and check how it looks."

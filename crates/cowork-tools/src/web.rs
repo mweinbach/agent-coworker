@@ -16,6 +16,7 @@ use crate::context::{
     BuiltinTool, DnsOverrideFn, ToolError, ToolExecutionContext, ToolExecutionPolicy, ToolOutput,
     ToolResult, assert_write_path_allowed, normalize_and_validate_args,
 };
+use crate::document_text::DocumentKind;
 use crate::mutation::{ExistingRead, StagedContent, with_file_mutation_staged};
 
 const MAX_REDIRECTS: usize = 5;
@@ -634,11 +635,18 @@ async fn download_response_to_workspace(
         match write_res {
             Ok(()) => {
                 let saved = assert_write_path_allowed(&candidate, ctx)?;
-                return Ok(ToolOutput::Text(format!(
+                let mut message = format!(
                     "File downloaded {} ({category}, {byte_len} bytes, {}) from {url}",
                     saved.display(),
                     content_type.unwrap_or("unknown content type")
-                )));
+                );
+                if let Some(kind) = DocumentKind::from_path(&saved) {
+                    message.push_str(&format!(
+                        "\nOpen it with read for its text, {}.",
+                        kind.reading_tools()
+                    ));
+                }
+                return Ok(ToolOutput::Text(message));
             }
             Err(_) if raced.load(Ordering::SeqCst) => {
                 // Another concurrent `webFetch` claimed this filename before we acquired the

@@ -406,7 +406,12 @@ describe("main CI workflow", () => {
     expect(rustCacheWith("lint")?.["cache-scope"]).toBe("protocol-manifest");
     expect(rustCacheWith("lint")?.["save-cache"]).not.toBe("false");
 
-    for (const readerJob of ["test", "shell-differential", "remote-mcp-smoke"]) {
+    for (const readerJob of [
+      "test",
+      "shell-differential",
+      "remote-mcp-smoke",
+      "linux-media-playback",
+    ]) {
       const inputs = rustCacheWith(readerJob);
       expect(inputs?.["cache-scope"], readerJob).toBe("linux-dev");
       expect(inputs?.["save-cache"], readerJob).toBe("false");
@@ -417,7 +422,8 @@ describe("main CI workflow", () => {
     expect(linuxSandboxInputs?.["save-cache"]).toBe("true");
     expect(workflow).toContain("name: Linux native sandbox (arm64)");
     expect(workflow).toContain("runs-on: ubuntu-24.04-arm");
-    expect(workflow).not.toContain("runner: ubuntu-24.04\n");
+    // The media bundle is built on the Ubuntu of a release, and restores no Rust cache.
+    expect(rustCacheWith("linux-media")).toBeUndefined();
   });
 
   test("installs mobile dependencies before the dead-export check", () => {

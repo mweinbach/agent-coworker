@@ -358,6 +358,13 @@ fn srgb(r: u8, g: u8, b: u8) -> Color {
     srgba(r, g, b, 1.0)
 }
 
+/// A color of a document's own, such as its paper or its text, as `0xRRGGBB`. It is the same in
+/// every theme.
+pub fn document_color(rgb: u32) -> Color {
+    let [_, r, g, b] = rgb.to_be_bytes();
+    srgb(r, g, b)
+}
+
 /// Composites straight-alpha `top` over opaque `bottom` in sRGB perceptual space (matching Rune's `srgb_blend`).
 pub fn composite_srgb_over(top: Color, bottom: Color) -> Color {
     let a = top.a.clamp(0.0, 1.0);

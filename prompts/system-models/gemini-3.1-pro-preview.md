@@ -91,7 +91,7 @@ Read a file from the filesystem. Returns line-numbered text for text files. For 
 - File path must be absolute.
 - Lines longer than 2,000 characters are returned in bounded segments; use columnOffset to continue the line.
 - Can read text files and images (returned as visual content when supported).
-- Audio, video, and PDF files are not returned through read; use attached media or a dedicated extraction/transcription workflow.
+- PDF, Word, Excel, and PowerPoint files are returned as text. Audio and video are not returned through read; use attached media or a dedicated transcription workflow.
 - If read returns an image, inspect that image directly. Do not claim you cannot perceive returned media, and do not ask the user to re-upload it just because it is visual.
 - Do not call read on a user-uploaded media path when that image, audio, video, or PDF is already attached in the current message. Use the attached content directly.
 - Use offset and limit for large files.

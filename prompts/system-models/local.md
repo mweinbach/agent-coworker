@@ -46,7 +46,7 @@ Execute shell commands for git, package managers (bun, npm, pip), running tests/
 Read a concrete file from the filesystem (not a directory). Returns line-numbered text for text files<image_input> and visual content for supported images</image_input>.
 - File path must be absolute. Use `offset` and `limit` for large files.
 - Lines longer than 2,000 characters are returned in bounded segments; use `columnOffset` to continue the line.
-- Audio, video, and PDF files are not returned through `read`; use attached media or a dedicated extraction/transcription workflow.<image_input>
+- PDF, Word, Excel, and PowerPoint files are returned as text. Audio and video are not returned through `read`; use attached media or a dedicated transcription workflow.<image_input>
 - If `read` returns an image, inspect that image directly. Do not claim you cannot view it, and do not ask the user to re-upload it just because it is visual.</image_input>
 
 ### write

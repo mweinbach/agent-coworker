@@ -260,6 +260,7 @@ fn layered_system_prompt_assembles_agents_claude_workspace_map_skills_and_mentio
     assert!(prompt.contains("src/"));
     assert!(prompt.contains("## Skill Loading Policy"));
     assert!(prompt.contains("## Shell Execution Policy"));
+    assert!(prompt.contains("## Office and PDF Files"));
     assert!(prompt.contains("lint-helper"));
     assert!(prompt.contains("Remember: zero warnings."));
     assert!(prompt.contains("## Active Workspace Context"));
@@ -909,6 +910,7 @@ async fn canonical_interactions_sequential_ask_budget_events_and_strict_steer_co
     let cmd_fut = tokio::spawn(async move {
         im_cmd
             .approve_command(ApprovalDecisionRequest {
+                title: None,
                 command: "rm -rf build".to_owned(),
                 reason: "matches_dangerous_pattern".to_owned(),
                 category: None,

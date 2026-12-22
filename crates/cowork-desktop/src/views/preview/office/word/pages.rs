@@ -1,0 +1,531 @@
+//! The pages of an open Word document. A worker draws them, and the caret, the selection, and the
+//! marks of comments and searches lie over the pictures, so they never wait for a drawing.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+use cowork_office::docs::layout::Pages;
+use cowork_office::docs::session::{PageRect, Session};
+use cowork_office::render::{RasterOptions, Rect, rasterize};
+use rune::{Color, Cursor, Cycle, El, Pixels, ScrollPos, Shadow, Tx, Waker, col, el, row, text};
+use rune_kit::Kit;
+
+use super::{Slot, Word, input};
+use crate::state::AppState;
+use crate::theme::{ThemeTokens, document_color};
+use crate::views::preview::pdf::{LatestWorker, waker_for};
+
+const GAP: f32 = 16.;
+const MARGIN: f32 = 18.;
+/// Pages kept drawn on each side of the ones in view.
+const KEPT: usize = 3;
+/// Points on screen for each point of the document at 100 %.
+const FULL_SIZE: f32 = 96. / 72.;
+const PAPER: u32 = 0xff_ff_ff;
+const INK: u32 = 0x1a_1a_1a;
+const YELLOW: u32 = 0xff_c8_00;
+const ORANGE: u32 = 0xff_8c_00;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Zoom {
+    Width,
+    Percent(u16),
+}
+
+/// Where the pages are scrolled to. The renderer reports it outside of state updates.
+#[derive(Default)]
+struct Scroll {
+    offset: [AtomicU32; 2],
+    viewport: [AtomicU32; 2],
+}
+
+fn load(pair: &[AtomicU32; 2]) -> [f32; 2] {
+    [0, 1].map(|i| f32::from_bits(pair[i].load(Ordering::Acquire)))
+}
+
+fn store(pair: &[AtomicU32; 2], values: [f32; 2]) {
+    for (slot, value) in pair.iter().zip(values) {
+        slot.store(value.to_bits(), Ordering::Release);
+    }
+}
+
+/// Where the worker leaves its pictures.
+#[derive(Default)]
+struct Desk {
+    done: Mutex<Vec<(usize, Drawn)>>,
+    landed: AtomicBool,
+    newest: AtomicU64,
+}
+
+struct Job {
+    number: u64,
+    of: Arc<Pages>,
+    pages: Vec<usize>,
+    scale: f32,
+    desk: Arc<Desk>,
+    waker: Option<Waker>,
+}
+
+pub(super) struct Drawn {
+    pixels: Pixels,
+    of: Weak<Pages>,
+    scale: f32,
+}
+
+impl Drawn {
+    fn new(pages: &Arc<Pages>, page: usize, scale: f32) -> Option<Self> {
+        let options = RasterOptions {
+            scale,
+            max_side: 4096,
+        };
+        let picture = rasterize(&pages.page(page)?.page, options).ok()?;
+        Some(Self {
+            pixels: Pixels::from_rgba(picture.width, picture.height, picture.rgba),
+            of: Arc::downgrade(pages),
+            scale,
+        })
+    }
+
+    fn shows(&self, pages: &Arc<Pages>, scale: f32) -> bool {
+        std::ptr::eq(self.of.as_ptr(), Arc::as_ptr(pages)) && self.scale == scale
+    }
+}
+
+fn draw(job: Job) {
+    for page in job.pages {
+        if job.desk.newest.load(Ordering::Acquire) != job.number {
+            return;
+        }
+        if let Some(drawn) = Drawn::new(&job.of, page, job.scale) {
+            let mut done = job.desk.done.lock().unwrap_or_else(|e| e.into_inner());
+            done.push((page, drawn));
+            drop(done);
+            job.desk.landed.store(true, Ordering::Release);
+            if let Some(waker) = &job.waker {
+                waker();
+            }
+        }
+    }
+}
+
+pub(super) struct View {
+    pub(super) zoom: Zoom,
+    pane: [f32; 2],
+    device: f32,
+    visible: Range<usize>,
+    scroll: Arc<Scroll>,
+    pub(super) drawn: BTreeMap<usize, Drawn>,
+    asked: Option<(Weak<Pages>, f32, Vec<usize>)>,
+    desk: Arc<Desk>,
+    worker: LatestWorker<Job>,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            zoom: Zoom::Width,
+            // A guess until the first layout has measured it.
+            pane: [500., 0.],
+            device: 1.,
+            visible: 0..1,
+            scroll: Arc::default(),
+            drawn: BTreeMap::new(),
+            asked: None,
+            desk: Arc::default(),
+            worker: LatestWorker::new("cowork-word-pages"),
+        }
+    }
+}
+
+impl View {
+    /// Points on screen for each point of the document.
+    pub(super) fn scale(&self, pages: &Pages) -> f32 {
+        match self.zoom {
+            Zoom::Width => {
+                ((self.pane[0] - 2. * MARGIN) / pages.widest()).clamp(0.25, FULL_SIZE * 1.3)
+            }
+            Zoom::Percent(percent) => f32::from(percent) / 100. * FULL_SIZE,
+        }
+    }
+
+    fn row(&self, pages: &Pages, page: usize) -> f32 {
+        pages.size(page).1 * self.scale(pages) + GAP
+    }
+
+    /// The top of a page's paper, from the top of the scrolled content.
+    fn top(&self, pages: &Pages, page: usize) -> f32 {
+        pages.above(page) * self.scale(pages) + page as f32 * GAP + GAP / 2.
+    }
+
+    fn content_width(&self, pages: &Pages) -> f32 {
+        self.pane[0].max(pages.widest() * self.scale(pages) + 2. * MARGIN)
+    }
+
+    pub(super) fn page_in_view(&self) -> usize {
+        self.visible.start
+    }
+
+    /// The page and the place on it, in points, for a place on `page` that may lie beyond its edges.
+    pub(super) fn place(&self, pages: &Pages, page: usize, x: f32, y: f32) -> (usize, f32, f32) {
+        let scale = self.scale(pages);
+        let whole = self.top(pages, page) + y;
+        // The last page that begins above the place, with half of the gap before it.
+        let (mut on, mut below) = (0, pages.len());
+        while on + 1 < below {
+            let middle = usize::midpoint(on, below);
+            if self.top(pages, middle) - GAP / 2. <= whole {
+                on = middle;
+            } else {
+                below = middle;
+            }
+        }
+        let shift = (pages.size(page).0 - pages.size(on).0) / 2.;
+        (on, x / scale - shift, (whole - self.top(pages, on)) / scale)
+    }
+
+    /// Asks for the pages in view, and their neighbors, that are not drawn as they are now.
+    /// `now` draws them before returning, for a scene that has no later frame.
+    pub(super) fn ask(&mut self, session: &Session, now: bool, waker: Option<Waker>) {
+        let pages = session.pages();
+        let count = pages.len();
+        if self.pane[1] <= 0. {
+            return;
+        }
+        let first = self.visible.start.min(count);
+        let last = self.visible.end.min(count);
+        self.drawn
+            .retain(|i, _| *i < count && *i + KEPT >= first && *i < last + KEPT);
+        let scale = self.scale(pages) * self.device;
+        let mut missing: Vec<usize> = (first.saturating_sub(1)..(last + 1).min(count))
+            .filter(|i| !self.drawn.get(i).is_some_and(|d| d.shows(pages, scale)))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        // The page being typed on comes first, then the ones in view.
+        let caret = session.caret().map(|c| c.page);
+        missing.sort_by_key(|i| (Some(*i) != caret, !(first..last).contains(i), *i));
+        if now {
+            for page in missing {
+                if let Some(drawn) = Drawn::new(pages, page, scale) {
+                    self.drawn.insert(page, drawn);
+                }
+            }
+            return;
+        }
+        if self.asked.as_ref().is_some_and(|(of, at, asked)| {
+            std::ptr::eq(of.as_ptr(), Arc::as_ptr(pages)) && *at == scale && *asked == missing
+        }) {
+            return;
+        }
+        self.asked = Some((Arc::downgrade(pages), scale, missing.clone()));
+        let number = self.desk.newest.fetch_add(1, Ordering::AcqRel) + 1;
+        self.worker.submit(
+            Job {
+                number,
+                of: Arc::clone(pages),
+                pages: missing,
+                scale,
+                desk: Arc::clone(&self.desk),
+                waker,
+            },
+            draw,
+        );
+    }
+
+    /// Takes in what the worker finished.
+    pub(super) fn land(&mut self) -> bool {
+        if !self.desk.landed.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        let done = std::mem::take(&mut *self.desk.done.lock().unwrap_or_else(|e| e.into_inner()));
+        self.drawn.extend(done);
+        true
+    }
+
+    /// Scrolls until `spot` can be seen. A spot far away lands in the upper part of the pane.
+    pub(super) fn reveal(&self, pages: &Pages, spot: &PageRect, key: String, tx: &mut Tx) {
+        let [_, height] = load(&self.scroll.viewport);
+        let [width, _] = self.pane;
+        if height <= 1. {
+            return;
+        }
+        let [x0, y0] = load(&self.scroll.offset);
+        let scale = self.scale(pages);
+        let y = self.top(pages, spot.page) + spot.rect.y * scale;
+        let tall = spot.rect.h * scale;
+        const PAD: f32 = 28.;
+        let far = y + tall < y0 - height || y > y0 + 2. * height;
+        let to_y = if far {
+            y - height / 3.
+        } else if y - PAD < y0 {
+            y - PAD
+        } else if y + tall + PAD > y0 + height {
+            y + tall + PAD - height
+        } else {
+            y0
+        };
+        let all = self.content_width(pages);
+        let to_x = if all <= width + 1. {
+            0.
+        } else {
+            let paper = pages.size(spot.page).0 * scale;
+            let x = (all - paper) / 2. + spot.rect.x * scale;
+            if x - PAD < x0 {
+                x - PAD
+            } else if x + PAD > x0 + width {
+                x + PAD - width
+            } else {
+                x0
+            }
+        };
+        if (to_y - y0).abs() > 0.5 || (to_x - x0).abs() > 0.5 {
+            tx.scroll_to_instant(key, to_x.max(0.), to_y.max(0.));
+        }
+    }
+}
+
+/// The colors of what lies over a page. Pages are white in every theme, so these don't follow it.
+#[derive(Clone, Copy)]
+struct Marks {
+    paper: Color,
+    ink: Color,
+    selection: Color,
+    found: Color,
+    current: Color,
+    comment: Color,
+    shadow: Color,
+    accent: Color,
+}
+
+impl Marks {
+    fn new(k: &Kit, t: &ThemeTokens) -> Self {
+        let ink = document_color(INK);
+        Self {
+            paper: document_color(PAPER),
+            ink,
+            selection: k.alpha(t.accent, 0.26),
+            found: k.alpha(document_color(YELLOW), 0.34),
+            current: k.alpha(document_color(ORANGE), 0.42),
+            comment: k.alpha(document_color(YELLOW), 0.2),
+            shadow: k.alpha(ink, 0.18),
+            accent: t.accent,
+        }
+    }
+}
+
+static BLINK: Cycle = Cycle {
+    period: 1.06,
+    phase: 0.,
+    stops: &[(0., 1.), (0.5, 1.), (0.51, 0.), (0.99, 0.), (1., 1.)],
+    still: 1.,
+    fps: 10.,
+};
+
+fn mark(rect: Rect, scale: f32, color: Color) -> El {
+    el().absolute(rect.x * scale, rect.y * scale)
+        .size(rect.w * scale, rect.h * scale)
+        .fill(color)
+        .a11y_hidden()
+        .inert()
+}
+
+fn paper(s: &AppState, slot: Slot, index: usize, marks: &Marks, t: &ThemeTokens) -> El {
+    let Some(word) = slot.get(s) else {
+        return el();
+    };
+    let pages = word.session.pages();
+    let Some(number) = pages.number(index) else {
+        return el();
+    };
+    let scale = word.view.scale(pages);
+    let (w, h) = pages.size(index);
+    let (w, h) = (w * scale, h * scale);
+    let mut paper = el()
+        .key(slot.key(&format!("page-{index}")))
+        .size(w, h)
+        .fill(marks.paper)
+        .box_shadow(Shadow {
+            x: 0.,
+            y: 1.,
+            blur: 5.,
+            spread: 0.,
+            color: marks.shadow,
+            inset: false,
+        })
+        .role("group")
+        .label(format!("Page {number}"))
+        .cursor(Cursor::Text)
+        .on_drag(move |s: &mut AppState, d, tx| input::drag(s, slot, index, d, tx))
+        .on_secondary_press_local(move |s: &mut AppState, at, tx| {
+            input::context_menu(s, slot, index, at, tx);
+        });
+    if let Some(drawn) = word.view.drawn.get(&index) {
+        paper = paper.child(
+            el().key("picture")
+                .absolute(0., 0.)
+                .size(w, h)
+                .pixels(&drawn.pixels)
+                .a11y_hidden()
+                .inert(),
+        );
+    }
+    if word.comments_shown() {
+        for (id, area) in word.session.comments_on(index) {
+            let active = word.active_comment.as_deref() == Some(id.as_str());
+            let color = if active { marks.found } else { marks.comment };
+            paper = paper.child(mark(area, scale, color));
+        }
+    }
+    if let Some(find) = &word.find {
+        for (i, area) in word.session.matches_on(index, &find.found) {
+            let color = if i == find.at {
+                marks.current
+            } else {
+                marks.found
+            };
+            paper = paper.child(mark(area, scale, color));
+        }
+    }
+    for area in word.session.selection_on(index) {
+        paper = paper.child(mark(area, scale, marks.selection));
+    }
+    if word.editable
+        && word.focused
+        && let Some(caret) = word.session.caret().filter(|c| c.page == index)
+    {
+        let (x, y) = (caret.rect.x * scale, caret.rect.y * scale);
+        let tall = (caret.rect.h * scale).max(8.);
+        if let Some(draft) = &word.composing {
+            let mut style = t.body;
+            style.size = tall * 0.74;
+            style.line_height = tall;
+            paper = paper.child(
+                el().absolute(x, y)
+                    .fill(marks.paper)
+                    .border_sides([0., 0., 1.5, 0.], marks.accent)
+                    .child(text(draft.as_str()).font(style).color(marks.ink))
+                    .inert(),
+            );
+        }
+        paper = paper.child(
+            el().key("caret")
+                .absolute(x - 0.75, y)
+                .size(1.5, tall)
+                .fill(marks.ink)
+                .cycle(BLINK)
+                .ime_cursor()
+                .a11y_hidden()
+                .inert(),
+        );
+    }
+    paper
+}
+
+/// The scrolling pages.
+pub(super) fn pages(s: &AppState, word: &Word, slot: Slot, k: &Kit, t: &ThemeTokens) -> El {
+    let pages = word.session.pages();
+    let scale = word.view.scale(pages);
+    let marks = Marks::new(k, t);
+    let tokens = *t;
+    let scroll = Arc::clone(&word.view.scroll);
+    let list = col()
+        .key("list")
+        .w_full()
+        .min_w(word.view.content_width(pages))
+        .growth(s.motion_tokens().growth_spec())
+        .virtual_rows(
+            pages.len(),
+            word.view.row(pages, 0).max(1.),
+            move |_: &AppState, i| Cow::Owned(slot.key(&format!("row-{i}"))),
+            move |s: &AppState, i| {
+                row()
+                    .w_full()
+                    .py(GAP / 2.)
+                    .justify_center()
+                    .child(paper(s, slot, i, &marks, &tokens))
+            },
+        )
+        .virtual_row_heights(move |s: &AppState, i| {
+            slot.get(s).map(|w| w.view.row(w.session.pages(), i))
+        })
+        .virtual_row_heights_version((
+            word.session.revision(),
+            pages.done(),
+            pages.len(),
+            scale.to_bits(),
+        ))
+        .on_visible_rows(move |s: &mut AppState, range| {
+            if slot.get(s).is_none_or(|w| w.view.visible == range) {
+                return false;
+            }
+            let (now, waker) = (s.scene_mode, waker_for(s));
+            if let Some(word) = slot.get_mut(s) {
+                word.view.visible = range;
+                word.draw(now, waker);
+            }
+            true
+        });
+    let label = if word.editable {
+        "Document"
+    } else {
+        "Document preview"
+    };
+    el().key(slot.key("pane"))
+        .grow(1.)
+        .shrink()
+        .min_w(0.)
+        .min_h(0.)
+        .on_layout_tx(move |s: &mut AppState, [_, _, w, h], tx| measured(s, slot, w, h, tx))
+        .child(
+            col()
+                .key(slot.key("pages"))
+                .w_full()
+                .h_full()
+                .min_h(0.)
+                .fill(t.sidebar_bg)
+                .scroll_xy()
+                .role(if word.editable { "textbox" } else { "document" })
+                .label(label)
+                .a11y_value(if word.editable {
+                    word.session.paragraph()
+                } else {
+                    ""
+                })
+                .focusable(true)
+                .no_focus_ring()
+                .on_key(move |s: &mut AppState, ev, tx| input::key(s, slot, ev, tx))
+                .on_focus_change(move |s: &mut AppState, on, _| {
+                    if let Some(word) = slot.get_mut(s) {
+                        word.focused = on;
+                        word.composing = None;
+                    }
+                })
+                .on_scroll_offset(move |at: ScrollPos| {
+                    store(&scroll.offset, at.offset);
+                    store(&scroll.viewport, at.viewport);
+                })
+                .child(list),
+        )
+}
+
+fn measured(s: &mut AppState, slot: Slot, w: f32, h: f32, tx: &mut Tx) {
+    let (now, waker, device) = (s.scene_mode, waker_for(s), tx.scale());
+    let Some(word) = slot.get_mut(s) else {
+        tx.live_only();
+        return;
+    };
+    let view = &mut word.view;
+    // Sub-pixel changes during a drag of the pane's edge would redraw every page for nothing.
+    if (view.pane[0] - w).abs() < 2. && (view.pane[1] - h).abs() < 2. && view.device == device {
+        tx.live_only();
+        return;
+    }
+    view.pane = [w, h];
+    view.device = device;
+    word.draw(now, waker);
+    tx.instant();
+}

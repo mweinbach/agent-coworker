@@ -53,3 +53,13 @@ generateDesktopEntry = true
 [deb]
 section = "utils"
 priority = "optional"
+# Videos and sounds in presentations play with GStreamer: its plugins for files, for H.264 and AAC,
+# and for the loudspeakers.
+depends = [
+  "gstreamer1.0-plugins-base",
+  "gstreamer1.0-plugins-good",
+  "gstreamer1.0-plugins-bad",
+  "gstreamer1.0-libav",
+  "gstreamer1.0-alsa",
+  "gstreamer1.0-pulseaudio",
+]

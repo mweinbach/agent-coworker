@@ -27,10 +27,10 @@ use cowork_protocol::{
     ProviderModelResetEnabledParams, ProviderModelSetCompactionParams,
     ProviderModelSetEnabledParams, ProviderRuntimeStatusParams, ProviderRuntimeUpdateParams,
     ProviderStatusRefreshParams, RuntimeDiagnosticsReadParams, RuntimeDiagnosticsReadResult,
-    RuntimeLibreOfficeCheckParams, RuntimeLibreOfficeCheckResult, SessionConfigSetParams,
-    SessionDefaultsApplyParams, SessionDeleteParams, SessionModelSetParams, ThreadHydrateParams,
-    ThreadListParams, ThreadResumeParams, ThreadStartParams, TurnAttachmentInputPart, TurnInput,
-    TurnInterruptParams, TurnReference, TurnRetrySpec, TurnStartParams, TurnSteerParams,
+    SessionConfigSetParams, SessionDefaultsApplyParams, SessionDeleteParams, SessionModelSetParams,
+    ThreadHydrateParams, ThreadListParams, ThreadResumeParams, ThreadStartParams,
+    TurnAttachmentInputPart, TurnInput, TurnInterruptParams, TurnReference, TurnRetrySpec,
+    TurnStartParams, TurnSteerParams,
 };
 use rune::TextEdit;
 use rune_kit::PaneState;

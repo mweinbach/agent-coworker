@@ -201,6 +201,10 @@ static SCENES: &[SceneEntry] = &[
     ("handoff", scene_handoff),
     ("comparison", scene_comparison),
     ("comparison-csv", scene_comparison_csv),
+    ("sheet-editor", scene_sheet_editor),
+    ("word", scene_word),
+    ("word-editor", scene_word_editor),
+    ("slides-editor", scene_slides_editor),
     ("file-starters", scene_file_starters),
     ("quick-chat", scene_quick_chat),
     ("thread-window", scene_thread_window),
@@ -492,6 +496,129 @@ fn scene_comparison_csv(state: &mut AppState) {
     }
 }
 
+/// The spreadsheet editor with a small workbook. `COWORK_SCENE_SHEET` poses it: `select`, `type`,
+/// `menu`, `numbers`, `fill`, `chart`, `chart-kinds`, `chart-insert`, `find`, `opening`,
+/// or one of the `macro-` poses in `sheet/macros`.
+fn scene_sheet_editor(state: &mut AppState) {
+    scene_comparison(state);
+    let pose = std::env::var("COWORK_SCENE_SHEET").unwrap_or_default();
+    let has_macros = pose.starts_with("macro") && pose != "macro-first";
+    let is_old = pose.starts_with("old");
+    let book = if is_old {
+        views::preview::sheet::sample_old(&pose)
+    } else if has_macros {
+        views::preview::sheet::sample_with_macros(&pose)
+    } else {
+        views::preview::sheet::sample_book()
+    };
+    let name = if is_old {
+        "Budget.xls"
+    } else if has_macros {
+        "Budget.xlsm"
+    } else {
+        "Budget.xlsx"
+    };
+    let book = match book {
+        Ok(book) => book,
+        Err(err) => return eprintln!("Could not build the sample workbook: {err}"),
+    };
+    let preview = state::FilePreviewState {
+        workspace_id: "ws-demo".into(),
+        path: name.into(),
+        title: name.into(),
+        is_binary: true,
+        spreadsheet: Some(book),
+        ..Default::default()
+    };
+    state.dispatch(Action::Shell(ShellAction::OpenFilePreview(Box::new(
+        preview,
+    ))));
+    state.shell_ui.preview_maximized = true;
+    views::preview::sheet::pose_sample(state, &pose);
+}
+
+fn scene_word(state: &mut AppState) {
+    show_sample_document(state, false);
+}
+
+/// `COWORK_SCENE_POPUP` opens something: style, color, table, insert, context, or find. With
+/// `paste` it pastes part of a web page.
+fn scene_word_editor(state: &mut AppState) {
+    show_sample_document(state, true);
+}
+
+fn show_sample_document(state: &mut AppState, edit: bool) {
+    seed_vendor_handoff(state, false);
+    if let Err(err) = views::preview::office::word::example::show(state, edit) {
+        eprintln!("Could not open the sample document: {err}");
+    }
+}
+
+/// The slide editor with a small deck, or the one in `COWORK_SCENE_SLIDES_FILE`.
+/// `COWORK_SCENE_SLIDES` poses it: `select`, `type`,
+/// `insert`, `layout`, `fill`, `arrange`, `shape-menu`, `slides`, `save`, `transitions`, or `show`
+/// for the slide show.
+/// `COWORK_SCENE_FILE` names a presentation to open instead.
+fn scene_slides_editor(state: &mut AppState) {
+    scene_comparison(state);
+    if let Ok(path) = std::env::var("COWORK_SCENE_FILE") {
+        match std::fs::read(&path) {
+            Ok(deck) => open_slides_scene(state, &path, &deck),
+            Err(err) => eprintln!("Could not read {path}: {err}"),
+        }
+        return;
+    }
+    let spec = serde_json::json!({
+        "theme": "clean",
+        "title": "Third quarter review",
+        "slides": [
+            {"layout": "title", "title": "Third quarter review", "subtitle": "What changed, and what we do next"},
+            {"layout": "content", "title": "Growth came from existing customers", "notes": "Lead with retention.",
+                "body": ["Net revenue retention rose to 118%", "New customers were flat against last year", "Pricing changes land in the fourth quarter"]},
+            {"layout": "chart", "title": "Subscriptions now carry the quarter", "body": "Services shrank by choice.",
+                "chart": {"type": "column", "categories": ["Q4", "Q1", "Q2", "Q3"], "series": [
+                    {"name": "Subscriptions", "values": [4.1, 4.6, 5.2, 6.4]},
+                    {"name": "Services", "values": [2.2, 2.1, 1.9, 1.8]}]}},
+            {"layout": "table", "title": "Results by region", "table": {"rows": [
+                ["Region", "Revenue", "Growth"], ["North America", "$4.1M", "+18%"], ["Europe", "$2.7M", "+11%"]]}},
+            {"layout": "closing", "title": "Approve the build plan", "body": "We need a decision this month."}
+        ]
+    });
+    let sample = || {
+        spec.as_object()
+            .ok_or("The sample is not an object.".to_owned())
+            .and_then(|spec| cowork_office::slides::create(spec, &Default::default()))
+            .and_then(|(deck, _)| deck.save())
+    };
+    let deck = match std::env::var_os("COWORK_SCENE_SLIDES_FILE") {
+        Some(path) => std::fs::read(path).map_err(|err| err.to_string()),
+        None => sample(),
+    };
+    let deck = match deck {
+        Ok(deck) => deck,
+        Err(err) => return eprintln!("Could not build the sample deck: {err}"),
+    };
+    open_slides_scene(state, "Quarterly review.pptx", &deck);
+}
+
+fn open_slides_scene(state: &mut AppState, path: &str, deck: &[u8]) {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let preview = state::FilePreviewState {
+        workspace_id: "ws-demo".into(),
+        path: name.into(),
+        title: name.into(),
+        is_binary: true,
+        presentation: Some(Box::default()),
+        ..Default::default()
+    };
+    state.dispatch(Action::Shell(ShellAction::OpenFilePreview(Box::new(
+        preview,
+    ))));
+    state.shell_ui.preview_maximized = true;
+    state.preview_ui.active_slide = 1;
+    views::preview::office::open_sample(state, deck);
+}
+
 fn seed_vendor_handoff(state: &mut AppState, open: bool) {
     seed_vendor_review(state);
     state
@@ -623,6 +750,8 @@ fn scene_chat_demo(state: &mut AppState) {
             cwd: Some("/tmp/cowork-demo".to_string()),
             reason: Some("Verify updated theme and reducer tests".to_string()),
             risk_code: Some("low".to_string()),
+            title: None,
+            detail: None,
             dangerous: false,
         });
     rt.agents.push(state::ThreadAgentSummary {
@@ -1422,6 +1551,9 @@ fn poll_app(state: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         state.shared_dirty = true;
     }
     changed |= views::preview::pdf::poll(state, tx);
+    changed |= views::preview::opening::poll(state, tx);
+    changed |= views::preview::sheet::poll(state, tx);
+    changed |= views::preview::office::poll(state, tx);
     let (html_changed, html_actions) = state.chat_ui.html_renders.poll(
         state
             .services
@@ -1949,6 +2081,8 @@ fn restore_dev_state(state: &mut AppState, bytes: Vec<u8>) {
 
 /// Launches the native Cowork desktop app.
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    native::bundled_media::use_bundled_media();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init()
@@ -1963,6 +2097,7 @@ pub fn run() {
     let main_tl_y = ((main_titlebar_h - 14.0) / 2.0).max(0.0).round();
     let mut app = App::new(app_spec())
         .modifier_keys()
+        .on_ime(views::preview::office::word::on_ime)
         .titlebar(Titlebar::new(main_titlebar_h).traffic_lights(16.0, main_tl_y))
         .keep_running()
         // ProMotion: cap motion no one is steering (streamed word fades and other ambient

@@ -13,7 +13,8 @@
 //!   when hidden or ignored, everything else keeps the normal rules), output paths are
 //!   absolute, a single explicit file is printed without a filename, and there is no match cap
 //!   beyond the 10MB output buffer. The timeout (default 300s, max 600s) covers the whole
-//!   search, including reads inside one large file.
+//!   search, including reads inside one large file. Beyond rg, an explicit Office or PDF file
+//!   has its extracted text searched, and folder searches count the ones they skip.
 //!
 //! Every searched file is checked and opened in one step ([`open_search_file`]): the read
 //! check runs on the walked path, the open refuses a final-component symlink (`O_NOFOLLOW`),
@@ -43,7 +44,9 @@ use crate::context::{
     ToolResult, assert_read_path_allowed, create_read_path_checker, lexical_tool_path,
     normalize_and_validate_args,
 };
+use crate::document_text::{DocumentKind, stream_document_text};
 use crate::fs_tools::CheckedOpenError;
+use crate::office_tools::file_text;
 
 /// TS `glob` `maxResults` default (`.default(2000)`).
 const DEFAULT_GLOB_MAX_RESULTS: u64 = 2000;
@@ -640,8 +643,12 @@ pub(crate) enum GrepStop {
 /// Result of [`run_grep`].
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GrepOutcome {
-    /// rg-formatted stdout (empty when nothing matched).
-    Output(String),
+    Output {
+        /// rg-formatted stdout (empty when nothing matched).
+        text: String,
+        /// Office and PDF files in the searched folders, which are only searched one at a time.
+        skipped_documents: usize,
+    },
     /// The output passed [`GREP_MAX_OUTPUT_BYTES`].
     Overflow,
     Stopped(GrepStop),
@@ -1244,7 +1251,7 @@ impl LineSearcher {
 fn search_one(
     searcher: &mut LineSearcher,
     params: &GrepParams<'_>,
-    file: File,
+    file: impl Read,
     display: Option<&str>,
     printer: &mut GrepPrinter,
     should_stop: &dyn Fn() -> Option<GrepStop>,
@@ -1300,7 +1307,10 @@ pub(crate) fn run_grep(
         {
             return Ok(outcome);
         }
-        return Ok(GrepOutcome::Output(printer.out));
+        return Ok(GrepOutcome::Output {
+            text: printer.out,
+            skipped_documents: 0,
+        });
     }
 
     let mut walk = WalkBuilder::new(root);
@@ -1337,6 +1347,7 @@ pub(crate) fn run_grep(
         true
     });
 
+    let mut skipped_documents = 0;
     for item in walk.build() {
         if let Some(reason) = should_stop() {
             return Ok(GrepOutcome::Stopped(reason));
@@ -1347,6 +1358,10 @@ pub(crate) fn run_grep(
             continue;
         }
         let path = entry.path();
+        if DocumentKind::from_path(path).is_some() {
+            skipped_documents += 1;
+            continue;
+        }
         let Ok(file) = open_search_file(path, checker) else {
             continue;
         };
@@ -1362,7 +1377,49 @@ pub(crate) fn run_grep(
             return Ok(outcome);
         }
     }
-    Ok(GrepOutcome::Output(printer.out))
+    Ok(GrepOutcome::Output {
+        text: printer.out,
+        skipped_documents,
+    })
+}
+
+/// Greps the text of one Office or PDF file. Line numbers match those of the `read` tool.
+fn grep_document(
+    ctx: &ToolExecutionContext,
+    path: &Path,
+    kind: DocumentKind,
+    params: &GrepParams<'_>,
+    should_stop: &dyn Fn() -> Option<GrepStop>,
+) -> ToolResult<GrepOutcome> {
+    let mut text = String::new();
+    let mut stopped = None;
+    stream_document_text(ctx, path, kind, &mut |piece| {
+        text.push_str(piece);
+        stopped = should_stop();
+        stopped.is_some()
+    })?;
+    if let Some(reason) = stopped {
+        return Ok(GrepOutcome::Stopped(reason));
+    }
+    let mut printer = GrepPrinter {
+        out: String::new(),
+        context_enabled: params.context_lines > 0,
+        overflowed: false,
+    };
+    let mut searcher = LineSearcher::new(params.context_lines);
+    let reader = text.as_bytes();
+    let outcome = search_one(
+        &mut searcher,
+        params,
+        reader,
+        None,
+        &mut printer,
+        should_stop,
+    );
+    Ok(outcome.unwrap_or(GrepOutcome::Output {
+        text: printer.out,
+        skipped_documents: 0,
+    }))
 }
 
 /// Directories grep never enters, even when `fileGlob` would whitelist them: VCS internals
@@ -1401,7 +1458,7 @@ impl BuiltinTool for GrepTool {
     }
 
     fn description(&self) -> &str {
-        "Search file contents for a regex pattern using ripgrep (rg). Returns matching lines with filenames and line numbers. Defaults to a 300s timeout."
+        "Search file contents for a regex pattern using ripgrep (rg). Returns matching lines with filenames and line numbers. Folder searches skip Word, Excel, PowerPoint, and PDF files; pass the path of one to search its text. Defaults to a 300s timeout."
     }
 
     fn input_schema(&self) -> Value {
@@ -1492,6 +1549,8 @@ impl BuiltinTool for GrepTool {
 
         let checker = create_read_path_checker(ctx);
         let cancel_rx = ctx.cancel_rx.clone();
+        let document = DocumentKind::from_path(&root).filter(|_| root.is_file());
+        let ctx = ctx.clone();
 
         tokio::task::spawn_blocking(move || -> ToolResult<ToolOutput> {
             let matcher = build_grep_regex(&pattern, case_sensitive).map_err(|e| {
@@ -1504,9 +1563,27 @@ impl BuiltinTool for GrepTool {
                 path_flavor: PathFlavor::host(),
             };
             let should_stop = deadline_stop_check(deadline, cancel_rx);
-            let text = match run_grep(&root, &params, &checker, &should_stop)? {
-                GrepOutcome::Output(out) if out.is_empty() => "No matches found.".to_owned(),
-                GrepOutcome::Output(out) => out,
+            let outcome = match document {
+                Some(kind) => grep_document(&ctx, &root, kind, &params, &should_stop)?,
+                None => run_grep(&root, &params, &checker, &should_stop)?,
+            };
+            let text = match outcome {
+                GrepOutcome::Output {
+                    mut text,
+                    skipped_documents,
+                } => {
+                    if text.is_empty() {
+                        text.push_str("No matches found.");
+                    } else if document.is_some() {
+                        return Ok(file_text(text));
+                    }
+                    if skipped_documents > 0 {
+                        text.push_str(&format!(
+                            "\n[Not searched: {skipped_documents} Word, Excel, PowerPoint, or PDF file(s). To search one, pass its path.]"
+                        ));
+                    }
+                    text
+                }
                 GrepOutcome::Overflow => format!(
                     "grep failed: output exceeded the {GREP_MAX_OUTPUT_BYTES}-byte buffer (ERR_CHILD_PROCESS_STDIO_MAXBUFFER). Narrow pattern, path, or fileGlob."
                 ),
@@ -1642,7 +1719,8 @@ mod tests {
             file_glob: Some("**/*"),
             path_flavor: PathFlavor::Posix,
         };
-        let GrepOutcome::Output(out) = run_grep(tmp.path(), &params, &allow_all, &|| None).unwrap()
+        let GrepOutcome::Output { text: out, .. } =
+            run_grep(tmp.path(), &params, &allow_all, &|| None).unwrap()
         else {
             panic!("expected output");
         };
@@ -1667,7 +1745,7 @@ mod tests {
                 path_flavor: flavor,
             };
             match run_grep(tmp.path(), &params, &allow_all, &|| None).unwrap() {
-                GrepOutcome::Output(out) => out,
+                GrepOutcome::Output { text, .. } => text,
                 other => panic!("{other:?}"),
             }
         };
@@ -1727,7 +1805,10 @@ mod tests {
         let full = run_grep(&path, &params, &allow_all, &|| None).unwrap();
         assert_eq!(
             full,
-            GrepOutcome::Output("1:needle first\n200002:needle last\n".to_owned())
+            GrepOutcome::Output {
+                text: "1:needle first\n200002:needle last\n".to_owned(),
+                skipped_documents: 0,
+            }
         );
 
         // The stop check fires on the third read of the same file: the search stops mid-file.
@@ -1814,7 +1895,7 @@ mod tests {
             path_flavor: PathFlavor::host(),
         };
         match run_grep(&path, &params, &allow_all, &|| None).unwrap() {
-            GrepOutcome::Output(out) => out,
+            GrepOutcome::Output { text, .. } => text,
             other => panic!("{other:?}"),
         }
     }

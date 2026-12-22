@@ -18,7 +18,6 @@ mod codex_workflow_cost_bridge;
 mod command_execute_and_session_delete;
 mod concurrent_agent_control_install;
 mod concurrent_thread_hydration;
-mod default_global_skills_bootstrap;
 mod desktop_sidecar_seams;
 mod desktop_state_and_transcript_generations;
 mod desktop_transcript_batch_receipts;
@@ -83,3 +82,11 @@ mod upload_path_safety;
 mod usage_budget_mid_turn;
 mod workspace_file_changed_notifications;
 mod workspace_lmstudio_base_url_trust;
+
+/// The address for a client that knows the access token of the server, if it has one.
+fn client_url(server: &cowork_server::ServerHandle) -> String {
+    match server.browser_access_token() {
+        Some(token) => format!("{}?coworkBrowserToken={token}", server.ws_url()),
+        None => server.ws_url().to_owned(),
+    }
+}

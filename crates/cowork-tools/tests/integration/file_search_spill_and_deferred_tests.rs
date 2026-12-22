@@ -46,7 +46,7 @@ fn make_ctx(home: &Path, ws: &Path) -> ToolExecutionContext {
 }
 
 #[tokio::test]
-async fn read_supports_offsets_utf8_utf16_bom_binary_guard_and_image_pdf_multimodal_blocks() {
+async fn read_supports_offsets_utf8_utf16_bom_binary_guard_and_image_blocks() {
     let (home, ws) = isolated_test_dirs("read");
     let ctx = make_ctx(&home, &ws);
     let tools = create_builtin_tools(&ctx);
@@ -182,21 +182,19 @@ async fn read_supports_offsets_utf8_utf16_bom_binary_guard_and_image_pdf_multimo
         other => panic!("expected multimodal image parts, got {other:?}"),
     }
 
-    // TS parity: PDFs are binary media and are refused, never returned inline.
+    // A PDF is read as text; a broken one gives an error instead of its raw bytes.
     let pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n";
     fs::write(ws.join("spec.pdf"), pdf_bytes).unwrap();
-    let pdf_out = read_tool
+    let pdf_err = read_tool
         .execute(
             serde_json::from_value(json!({ "filePath": "spec.pdf" })).unwrap(),
             &ctx,
         )
         .await
-        .unwrap();
+        .unwrap_err();
     assert!(
-        pdf_out
-            .as_text()
-            .unwrap()
-            .starts_with("Cannot read spec.pdf as text (application/pdf).")
+        pdf_err.to_string().contains("Could not read spec.pdf"),
+        "{pdf_err}"
     );
 
     let _ = fs::remove_dir_all(ws.parent().unwrap());

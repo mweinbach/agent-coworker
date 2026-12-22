@@ -1,15 +1,13 @@
-//! Review-round regressions: bounded `pdftoppm` rasters, hardlink rejection and fingerprinting,
-//! the legacy `.bootstrap.lock` directory barrier across upgrades/downgrades, and executable
-//! checks inside the rollback-protected promotion step.
+//! Review-round regressions: hardlink rejection and fingerprinting, the legacy `.bootstrap.lock`
+//! directory barrier across upgrades/downgrades, and executable checks inside the
+//! rollback-protected promotion step.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use cowork_config::canonicalize_sync;
-use cowork_env::soffice::{PDFTOPPM_MAX_LONG_EDGE_PX, build_pdftoppm_args};
 use cowork_env::{
-    EnvError, IntegrityEntryKind, IntegrityFileEntry, PdftoppmJobRequest,
-    compute_tree_state_digest_parallel, hash_regular_file, validate_pdftoppm_args,
+    IntegrityEntryKind, IntegrityFileEntry, compute_tree_state_digest_parallel, hash_regular_file,
     verify_integrity_tree_parallel,
 };
 
@@ -17,92 +15,6 @@ fn tempdir(prefix: &str) -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
     let root = canonicalize_sync(tmp.path());
     (tmp, root)
-}
-
-fn pdftoppm_request(first: Option<u32>, last: Option<u32>) -> PdftoppmJobRequest {
-    PdftoppmJobRequest {
-        pdf_path: PathBuf::from("/in/deck.pdf"),
-        output_dir: PathBuf::from("/out"),
-        first_page: first,
-        last_page: last,
-        cwd: PathBuf::from("/out"),
-        env: Default::default(),
-        timeout: None,
-    }
-}
-
-#[test]
-fn pdftoppm_args_bound_the_raster_long_edge_like_the_ts_preview() {
-    assert_eq!(PDFTOPPM_MAX_LONG_EDGE_PX, 1600);
-    let args = build_pdftoppm_args(
-        &pdftoppm_request(Some(1), Some(201)),
-        Path::new("/in/deck.pdf"),
-        Path::new("/out/page"),
-    );
-    assert_eq!(
-        args,
-        [
-            "-png",
-            "-scale-to",
-            "1600",
-            "-f",
-            "1",
-            "-l",
-            "201",
-            "/in/deck.pdf",
-            "/out/page"
-        ],
-        "the physical page size must never size the bitmap"
-    );
-    assert!(!args.iter().any(|a| a == "-r"), "{args:?}");
-    validate_pdftoppm_args(&args).expect("generated args validate");
-
-    let no_range = build_pdftoppm_args(
-        &pdftoppm_request(None, None),
-        Path::new("/in/deck.pdf"),
-        Path::new("/out/page"),
-    );
-    assert_eq!(
-        no_range,
-        ["-png", "-scale-to", "1600", "/in/deck.pdf", "/out/page"]
-    );
-}
-
-#[test]
-fn pdftoppm_validation_rejects_unbounded_resolution_flags() {
-    let owned = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
-    for bad in [
-        owned(&["-png", "-r", "150", "/in.pdf", "/out/page"]),
-        owned(&["-png", "-r", "150", "-scale-to", "1600", "/in.pdf", "/out"]),
-        owned(&["-png", "-scale-to", "20000", "/in.pdf", "/out/page"]),
-        owned(&["-png", "-scale-to", "0", "/in.pdf", "/out/page"]),
-        owned(&[
-            "-png",
-            "-scale-to",
-            "1600",
-            "-scale-to",
-            "800",
-            "/in.pdf",
-            "/o",
-        ]),
-        owned(&[
-            "-png",
-            "-scale-to",
-            "1600",
-            "-scale-to-x",
-            "9000",
-            "/in.pdf",
-            "/o",
-        ]),
-        owned(&["-png", "-rx", "600", "-scale-to", "1600", "/in.pdf", "/o"]),
-        owned(&["-png", "-scale-to"]),
-    ] {
-        let err = validate_pdftoppm_args(&bad).expect_err(&format!("{bad:?} must be rejected"));
-        assert!(
-            matches!(err, EnvError::SofficeForbiddenFlag(_)),
-            "{bad:?}: {err:?}"
-        );
-    }
 }
 
 fn file_entry(root: &Path, rel: &str) -> IntegrityFileEntry {
@@ -191,9 +103,9 @@ mod unix {
         (key_id, signing_key, ring)
     }
 
-    /// Stand-in executables that pass every default executable check (the conversion writes a
-    /// PDF), unless `python_fails_imports` makes `python3 -c ...` exit 1 like a release missing
-    /// a native library.
+    /// Stand-in executables that pass every default executable check, unless
+    /// `python_fails_imports` makes `python3 -c ...` exit 1 like a release missing a native
+    /// library.
     fn populate(staging: &Path, marker: &str, python_fails_imports: bool) {
         write_executable(
             &staging.join("dependencies/node/bin/node"),
@@ -205,23 +117,6 @@ mod unix {
             "#!/bin/sh\necho Python 3.12.0\n"
         };
         write_executable(&staging.join("dependencies/python/bin/python3"), python);
-        write_executable(
-            &staging.join("dependencies/bin/soffice"),
-            r#"#!/bin/sh
-for a in "$@"; do [ "$a" = "--version" ] && { echo "LibreOffice 26.2.3.2"; exit 0; }; done
-outdir=""; input=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --outdir) outdir="$2"; shift 2 ;;
-    --convert-to) shift 2 ;;
-    -*) shift ;;
-    *) input="$1"; shift ;;
-  esac
-done
-stem="$(basename "$input")"; stem="${stem%.*}"
-printf '%%PDF-1.4\n%%%%EOF\n' > "$outdir/$stem.pdf"
-"#,
-        );
         std::fs::create_dir_all(staging.join("cowork/node-resolver")).unwrap();
         std::fs::write(
             staging.join("cowork/node-resolver/register.mjs"),
@@ -436,9 +331,8 @@ printf '%%PDF-1.4\n%%%%EOF\n' > "$outdir/$stem.pdf"
     #[test]
     fn default_executable_checks_run_the_runtime_and_reject_broken_python_imports() {
         let fx = Fx::new("cowork-probe-default-");
-        let installed = install_v1_zip_runtime(&fx.v1_zip(OLD, "ok", false), &fx.opts(OLD, false))
+        install_v1_zip_runtime(&fx.v1_zip(OLD, "ok", false), &fx.opts(OLD, false))
             .expect("working stand-ins pass every default check");
-        assert!(installed.paths.soffice.is_some(), "soffice smoke ran");
         assert_eq!(fx.current_version().as_deref(), Some(OLD));
 
         let err = install_v1_zip_runtime(&fx.v1_zip(NEW, "broken", true), &fx.opts(NEW, false))
@@ -450,30 +344,6 @@ printf '%%PDF-1.4\n%%%%EOF\n' > "$outdir/$stem.pdf"
         assert_eq!(fx.current_version().as_deref(), Some(OLD));
         assert!(!runtime_root_dir(&fx.home).join(NEW).exists());
         fx.assert_no_stray_trees();
-    }
-
-    #[test]
-    fn default_checks_reject_a_soffice_that_converts_nothing() {
-        let fx = Fx::new("cowork-probe-soffice-");
-        let staging = fx.root.join("staging");
-        populate(&staging, "s", false);
-        write_executable(
-            &staging.join("dependencies/bin/soffice"),
-            "#!/bin/sh\necho LibreOffice 26.2.3.2\n",
-        );
-        let zip = fx.root.join("rt.zip");
-        build_signed_v1_zip_fixture(
-            &staging,
-            NEW,
-            &resolve_host_asset().unwrap(),
-            &fx.key_id,
-            &fx.signing_key,
-            &zip,
-        )
-        .unwrap();
-        let err = install_v1_zip_runtime(&zip, &fx.opts(NEW, false)).expect_err("no PDF");
-        assert!(err.to_string().contains("non-empty PDF"), "{err}");
-        assert_eq!(fx.current_version(), None);
     }
 
     // ---- Legacy `.bootstrap.lock` directory barrier ----------------------------------------

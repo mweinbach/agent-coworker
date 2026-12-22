@@ -19,7 +19,6 @@ use cowork_protocol::{
     PersistedJournalEventView, ProjectedTurn, ReplayHealth, RuntimeDiagnosticsDbLocks,
     RuntimeDiagnosticsJournal, RuntimeDiagnosticsPayload, RuntimeDiagnosticsProgress,
     RuntimeDiagnosticsReadResult, RuntimeDiagnosticsSendQueue, RuntimeDiagnosticsStartup,
-    RuntimeLibreOfficeCheckResult, RuntimeLibreOfficeSmokeStatus, RuntimeLibreOfficeStatusView,
     ThreadStatus, ThreadTurnProjector, TurnInput, TurnStartParams, error_codes,
 };
 use cowork_storage::{
@@ -846,8 +845,6 @@ pub struct ServerRuntimeState {
     pub browser_access_token: Option<String>,
     pub network_exposed_listener: bool,
     pub max_pending_requests: usize,
-    pub sandbox_manager: cowork_sandbox::SandboxManager,
-    pub soffice_runner: Arc<cowork_env::SofficeRunner>,
     pub worktree_service: Arc<cowork_tools::WorktreeService>,
     pub mcp_tool_cache: Arc<cowork_mcp::WorkspaceMcpToolCache>,
     pub artifact_store: Arc<cowork_storage::ArtifactVersionStore>,
@@ -949,17 +946,6 @@ impl ServerRuntimeState {
         network_exposed_listener: bool,
         max_pending_requests: usize,
     ) -> Self {
-        // Shares the process-wide cache with shell commands: it waits only briefly for the OS to
-        // start watching a folder, so a busy host cannot stall a document preview.
-        let sandbox_manager = cowork_sandbox::SandboxManager::new();
-        let soffice_runner = Arc::new(cowork_env::SofficeRunner::new(
-            cowork_env::SofficeRunnerConfig {
-                max_concurrent: 2,
-                default_timeout: Duration::from_secs(30),
-                sandbox_manager: sandbox_manager.clone(),
-                homedir: homedir.clone(),
-            },
-        ));
         let runtime_disabled = matches!(
             env.get("COWORK_DISABLE_RUNTIME")
                 .map(|s| s.trim().to_ascii_lowercase())
@@ -1066,8 +1052,6 @@ impl ServerRuntimeState {
             browser_access_token,
             network_exposed_listener,
             max_pending_requests,
-            sandbox_manager,
-            soffice_runner,
             worktree_service,
             mcp_tool_cache: Arc::new(cowork_mcp::WorkspaceMcpToolCache::new()),
             artifact_store,
@@ -5425,14 +5409,6 @@ impl ServerRuntimeState {
             st.ready || st.error.is_some()
         };
         if already_settled {
-            // A disabled runtime starts ready; the default plugin bootstrap still runs, just
-            // without gating readiness (TS awaited it alongside runtime setup).
-            if crate::default_global_skills::should_bootstrap_default_global_skills(&self.env) {
-                let this = Arc::clone(self);
-                *self.bootstrap_task.lock() = Some(tokio::spawn(async move {
-                    this.ensure_default_global_skills_ready().await;
-                }));
-            }
             self.startup_notify.notify_waiters();
             return;
         }
@@ -5461,17 +5437,14 @@ impl ServerRuntimeState {
                 }
             });
 
-            // Startup becomes ready once both the runtime and the default user plugins settle
-            // (TS `runStartupReadinessWork`); a default plugin failure never blocks readiness.
-            let (outcome, ()) = tokio::join!(
+            let outcome =
                 cowork_env::ensure_leased_cowork_runtime_ready(cowork_env::EnsureRuntimeOptions {
                     homedir: this.homedir.clone(),
                     env: this.env.clone(),
                     trusted_keys,
                     on_progress: Some(on_progress),
-                }),
-                this.ensure_default_global_skills_ready(),
-            );
+                })
+                .await;
 
             match outcome {
                 Ok((prepared, lease)) => {
@@ -5508,63 +5481,6 @@ impl ServerRuntimeState {
         });
 
         *self.bootstrap_task.lock() = Some(handle);
-    }
-
-    /// Installs the default user-scope marketplace plugins on a clean home
-    /// ([`crate::default_global_skills`]); failures are logged and recorded, never propagated.
-    async fn ensure_default_global_skills_ready(&self) {
-        if !crate::default_global_skills::should_bootstrap_default_global_skills(&self.env) {
-            return;
-        }
-        match self.load_workspace_config(&self.working_directory) {
-            Ok(cfg) => {
-                if let Some(outcome) =
-                    crate::default_global_skills::ensure_default_global_skills_ready(
-                        &cfg, &self.env,
-                    )
-                    .await
-                    && !outcome.installed.is_empty()
-                {
-                    tracing::info!(
-                        installed = ?outcome.installed,
-                        "[default-skills] Installed default marketplace plugins"
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "[default-skills] Default skill bootstrap skipped: config failed to load");
-            }
-        }
-    }
-
-    pub async fn handle_runtime_libreoffice_check(
-        &self,
-        smoke: bool,
-    ) -> RuntimeLibreOfficeCheckResult {
-        let env = self.effective_tool_env();
-        let diag = self
-            .soffice_runner
-            .check_capability(&self.working_directory, &env, smoke)
-            .await;
-        let status_str = match diag.status {
-            cowork_env::LibreOfficeCheckStatus::Available => "available",
-            cowork_env::LibreOfficeCheckStatus::Unavailable => "unavailable",
-        };
-        RuntimeLibreOfficeCheckResult {
-            status: RuntimeLibreOfficeStatusView {
-                status: status_str.to_owned(),
-                checked_at: diag.checked_at,
-                message: diag.message,
-                version: diag.version,
-                resolved_path: diag.resolved_path,
-                smoke: diag.smoke.map(|s| RuntimeLibreOfficeSmokeStatus {
-                    ok: s.ok,
-                    duration_ms: s.duration_ms,
-                    size_bytes: s.size_bytes,
-                    error: s.error,
-                }),
-            },
-        }
     }
 
     pub fn handle_runtime_diagnostics_read(&self) -> RuntimeDiagnosticsReadResult {
@@ -5648,7 +5564,6 @@ impl ServerRuntimeState {
             ctrl.interrupt_running_children();
         }
         self.mcp_tool_cache.close_all().await;
-        self.soffice_runner.shutdown().await;
         *self.runtime_lease.lock() = None;
         let cleared_logins = std::mem::take(&mut *self.pending_codex_logins.write());
         drop(cleared_logins);
@@ -7227,6 +7142,7 @@ mod tests {
         let (_tmp, ws, runtime) = make_test_runtime().await;
         let sink: Arc<dyn HarnessEventSink> = Arc::new(NoopSink);
         let cmd_req = || ApprovalDecisionRequest {
+            title: None,
             command: "rm -rf build".to_owned(),
             reason: String::new(),
             detail: None,

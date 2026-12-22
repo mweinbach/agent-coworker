@@ -652,9 +652,7 @@ pub(crate) fn build_inline_file_preview(
     };
     let mut header =
         PaneHeader::new(title).leading(icon(glyph, layout::ICON_SM).color(tone.color(t)));
-    let format = if preview.path.to_ascii_lowercase().ends_with(".docx") {
-        Some("DOCX")
-    } else if matches!(preview.image, Some(crate::state::PreviewImage::Pdf(_))) {
+    let format = if matches!(preview.image, Some(crate::state::PreviewImage::Pdf(_))) {
         Some("PDF")
     } else {
         preview.is_markdown.then_some("MD")
@@ -744,12 +742,14 @@ pub(crate) fn build_inline_file_preview(
             .h_full()
             .padding(16.0)
             .child(text(err).font(t.body).color(t.danger).wrap())
-    } else if let Some(spreadsheet) = preview.spreadsheet.as_ref() {
-        crate::views::preview::render_spreadsheet_preview(s, preview, spreadsheet, k, t)
+    } else if preview.spreadsheet.is_some() {
+        crate::views::preview::render_spreadsheet_preview(s, k, t)
     } else if let Some(presentation) = preview.presentation.as_deref() {
         crate::views::preview::render_presentation_preview(s, preview, presentation, k, t)
     } else if let Some(crate::state::PreviewImage::Pdf(pdf)) = &preview.image {
         crate::views::preview::pdf::pdf_view(s, pdf, k, t)
+    } else if let Some(crate::state::PreviewImage::Word(word)) = &preview.image {
+        crate::views::preview::office::word::preview(s, word, k, t)
     } else if let Some(crate::state::PreviewImage::Raster(image)) = &preview.image {
         el().w_full().h_full().padding(16.0).child(
             el().key("file-preview-image")

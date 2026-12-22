@@ -163,6 +163,10 @@ pub fn apply_cors_headers(resp_headers: &mut HeaderMap, req_headers: &HeaderMap)
 }
 
 /// Decision returned by the top-level Origin + CORS + `browserAccessToken` security gate.
+///
+/// A server that has a token asks every client for it, also on loopback: other accounts on the
+/// same computer can reach a loopback port too. The one that starts the server gets the token
+/// with the `server_listening` event. Phones and other computers pair through `mobile_h3` instead.
 #[derive(Debug)]
 pub enum SecurityGateDecision {
     Allow,
@@ -202,7 +206,10 @@ pub fn evaluate_security_gate(
     let has_browser_origin = headers.contains_key(header::ORIGIN);
     let cross_site_fetch = is_cross_site_fetch(headers);
     if is_protected_server_path(pathname)
-        && (has_browser_origin || cross_site_fetch || network_exposed_listener)
+        && (has_browser_origin
+            || cross_site_fetch
+            || network_exposed_listener
+            || configured_browser_token.is_some())
     {
         let Some(expected_token) = configured_browser_token.filter(|t| !t.is_empty()) else {
             return SecurityGateDecision::Reject {
@@ -429,6 +436,24 @@ mod html_render_security_tests {
             ),
             SecurityGateDecision::Allow
         ));
+
+        // A local program without browser headers needs the token of a server that has one.
+        for (sent, allowed) in [(None, false), (Some("other"), false), (Some("tok"), true)] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:7337"));
+            if let Some(sent) = sent {
+                headers.insert("x-cowork-browser-token", HeaderValue::from_static(sent));
+            }
+            for path in ["/ws", "/rpc", "/cowork/fs/read"] {
+                let gate =
+                    evaluate_security_gate(&Method::GET, path, None, &headers, false, Some("tok"));
+                assert_eq!(
+                    matches!(gate, SecurityGateDecision::Allow),
+                    allowed,
+                    "{path} {sent:?}"
+                );
+            }
+        }
 
         for safe in ["same-origin", "same-site", "none"] {
             let mut headers = HeaderMap::new();

@@ -53,6 +53,21 @@ impl AppState {
         request_presentation_preview_impl(self, workspace_id, workspace_root, resolved_path)
     }
 
+    /// Asks for the slides of a presentation that only its contents gave away.
+    pub(super) fn request_missing_slides(&mut self) {
+        let Some(preview) = self.active_file_preview.as_ref() else {
+            return;
+        };
+        let is_waiting = preview.presentation.as_ref().is_some_and(|p| p.loading);
+        if !is_waiting || is_presentation_preview_path(&preview.path) {
+            return;
+        }
+        let (workspace_id, path) = (preview.workspace_id.clone(), preview.path.clone());
+        if let Some(root) = self.workspace_path(&workspace_id) {
+            self.request_presentation_preview(workspace_id, root, path);
+        }
+    }
+
     pub(super) fn apply_presentation_preview_response(&mut self, request_id: u64, payload: &Value) {
         apply_presentation_preview_response_impl(self, request_id, payload)
     }
@@ -186,7 +201,7 @@ impl AppState {
         refresh_editor_preview_impl(self, workspace_id, path)
     }
 
-    pub(super) fn apply_workspace_file_changed(&mut self, workspace_id: &str, params: &Value) {
+    pub(crate) fn apply_workspace_file_changed(&mut self, workspace_id: &str, params: &Value) {
         apply_workspace_file_changed_impl(self, workspace_id, params)
     }
 
@@ -289,19 +304,15 @@ fn tick_canvas_timers_impl(state: &mut AppState) -> bool {
 
 fn sync_preview_ui_impl(state: &mut AppState) {
     let preview_path = state.active_file_preview.as_ref().map(|p| p.path.as_str());
-    let spreadsheet = state
-        .active_file_preview
-        .as_ref()
-        .and_then(|p| p.spreadsheet.as_ref());
     let presentation = state
         .active_file_preview
         .as_ref()
         .and_then(|p| p.presentation.as_deref());
     state
         .preview_ui
-        .sync_for_all_previews(preview_path, spreadsheet, presentation);
+        .sync_for_presentation_data(preview_path, presentation);
     crate::views::preview::pdf::sync_open(state);
-    state.sync_sheet_selection();
+    state.sync_sheet();
 }
 
 fn workspace_paths_match_impl(state: &AppState, workspace_id: &str, lhs: &str, rhs: &str) -> bool {
@@ -343,7 +354,10 @@ fn open_presentation_preview_impl(
         state.close_canvas_document();
     }
     state.shell_ui.right_overlay_open = false;
-    state.context_sidebar.set_open(false);
+    // This makes room for the chat, which a maximized preview covers.
+    if !state.shell_ui.preview_maximized {
+        state.context_sidebar.set_open(false);
+    }
     state.sync_watched_explorer_scope();
     let title = resolved_path
         .rsplit(['/', '\\'])
@@ -1335,11 +1349,13 @@ fn refresh_editor_preview_impl(state: &mut AppState, workspace_id: &str, path: &
     } else {
         let request_id = state.next_tag("preview");
         state.active_file_preview_request_id = Some(request_id.clone());
+        let progress = crate::views::preview::opening::begin(state, &request_id, path);
         state.send_native(NativeCommand::ReadFilePreview {
             request_id,
             workspace_id: workspace_id.to_string(),
             workspace_root: root,
             path: path.to_owned(),
+            progress,
         });
     }
 }
@@ -1352,14 +1368,16 @@ fn apply_workspace_file_changed_impl(state: &mut AppState, workspace_id: &str, p
     if let Some(preview) = state.active_file_preview.as_ref()
         && preview.workspace_id == workspace_id
         && state.workspace_paths_match(workspace_id, changed_path, &preview.path)
-        && !state.sheet_has_edits()
+        && !state.is_own_sheet_version(params.get("version"))
     {
+        let path = preview.path.clone();
+        let is_pdf = matches!(preview.image, Some(PreviewImage::Pdf(_)));
         // Office drafts keep the revision they opened. A subsequent save
         // checks it on the server, even if this notification arrived late.
         if let Some(editor) = state.preview_ui.office.as_deref_mut() {
             editor.preview_changed();
-        } else if matches!(preview.image, Some(PreviewImage::Pdf(_))) {
-            let path = preview.path.clone();
+            crate::views::preview::office::look(state);
+        } else if is_pdf {
             let incoming_version = params.get("version").and_then(|v| {
                 serde_json::from_value::<cowork_protocol::file_change::FileChangeVersion>(v.clone())
                     .ok()
@@ -1371,8 +1389,8 @@ fn apply_workspace_file_changed_impl(state: &mut AppState, workspace_id: &str, p
             ) {
                 state.refresh_editor_preview(workspace_id, &path);
             }
-        } else {
-            state.refresh_editor_preview(workspace_id, &preview.path.clone());
+        } else if !state.put_off_sheet_change(params.get("version")) {
+            state.refresh_editor_preview(workspace_id, &path);
         }
     }
 

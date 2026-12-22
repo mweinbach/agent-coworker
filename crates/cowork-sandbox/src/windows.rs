@@ -18,8 +18,6 @@ const RUNTIME_READONLY_DIR_ENV_VARS: &[&str] = &[
     "COWORK_BUILTIN_DIR",
     "COWORK_RUNTIME_DIR",
     "COWORK_RUNTIME_BIN",
-    "COWORK_RUNTIME_LIBREOFFICE_DIR",
-    "COWORK_RUNTIME_POPPLER_BIN",
     "COWORK_RUNTIME_NODE_MODULES",
     "COWORK_RUNTIME_WHEELHOUSE",
     "COWORK_RUNTIME_PACKS",
@@ -29,9 +27,6 @@ const RUNTIME_READONLY_FILE_ENV_VARS: &[&str] = &[
     "COWORK_RUNTIME_NODE",
     "COWORK_RUNTIME_PYTHON",
     "COWORK_RUNTIME_GIT",
-    "COWORK_RUNTIME_SOFFICE",
-    "COWORK_RUNTIME_LIBREOFFICE_BINARY",
-    "COWORK_RUNTIME_PDFTOPPM",
     "COWORK_RUNTIME_UV",
 ];
 
@@ -50,7 +45,7 @@ pub struct WindowsMxcBuildOptions<'a> {
     /// Shared protected `.git`/`.cowork` cache.
     pub cache: Option<&'a WorkspaceProtectedPathsCache>,
     /// Additional paths the contained process must be able to read (e.g. discovered skill/plugin
-    /// roots, materialized shell temp script, or LibreOffice input file).
+    /// roots or a materialized shell temp script).
     pub read_allowed_roots: &'a [PathBuf],
     /// Credential directories/files the contained process must never read or write.
     pub read_denied_roots: &'a [PathBuf],
@@ -929,8 +924,8 @@ fn track_registered_deny_lineage(
     }
 }
 
-/// Whether `path` names a SQLite database or sidecar file (such as those denied by
-/// `SofficeRunner`) that must not be materialized as an empty placeholder directory when absent.
+/// Whether `path` names a SQLite database or sidecar file that must not be materialized as an
+/// empty placeholder directory when absent.
 #[cfg(any(windows, test))]
 fn is_likely_file_deny_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -1338,7 +1333,7 @@ mod native_mxc {
                 }),
                 network: Some(network),
                 // Keep Win32k enabled (`disable: false`) so tools linking user32/gdi32 (e.g.
-                // headless LibreOffice or PowerShell) do not crash, while locking clipboard & input.
+                // PowerShell) do not crash, while locking clipboard & input.
                 ui: Some(UiPolicy {
                     disable: false,
                     clipboard: ClipboardPolicy::None,
@@ -2546,7 +2541,7 @@ mod tests {
         denied_paths.push(missing_under_absent_parent.to_string_lossy().into_owned());
 
         let spec = WindowsMxcRequestSpec {
-            command_line: "soffice.exe".to_owned(),
+            command_line: "tool.exe".to_owned(),
             working_directory: tmp.path().to_string_lossy().into_owned(),
             readwrite_paths: Vec::new(),
             readonly_paths: Vec::new(),

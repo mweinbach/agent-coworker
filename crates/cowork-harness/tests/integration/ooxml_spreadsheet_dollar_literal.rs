@@ -5,9 +5,8 @@
 use std::io::{Cursor, Write};
 
 use cowork_harness::ooxml::{
-    SpreadsheetBatchPatchOperation, SpreadsheetBatchPatchRequest, SpreadsheetEditResult,
-    SpreadsheetWorkbookRequest, SpreadsheetWorkbookSnapshotResult, patch_spreadsheet_batch,
-    read_spreadsheet_workbook_snapshot,
+    SpreadsheetBatchPatchOperation, SpreadsheetBatchPatchRequest, SpreadsheetWorkbookRequest,
+    SpreadsheetWorkbookSnapshotResult, patch_spreadsheet_batch, read_spreadsheet_workbook_snapshot,
 };
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -60,8 +59,9 @@ fn first_cell_round_trip(raw_input: &str) -> (String, Option<String>) {
             raw_input: raw_input.to_owned(),
         }],
         expected_file_version: None,
+        save_as: None,
     });
-    assert_eq!(result, SpreadsheetEditResult::Ok { ok: true });
+    assert!(result.is_ok(), "{result:?}");
 
     let workbook = match read_spreadsheet_workbook_snapshot(&SpreadsheetWorkbookRequest {
         cwd: ws,
@@ -81,9 +81,13 @@ fn first_cell_round_trip(raw_input: &str) -> (String, Option<String>) {
 
 #[test]
 fn first_cell_in_empty_sheet_data_keeps_dollar_signs_literally() {
-    let (value, formula) = first_cell_round_trip("$100");
-    assert_eq!(value, "$100");
+    let (value, formula) = first_cell_round_trip("up to $100");
+    assert_eq!(value, "up to $100");
     assert_eq!(formula, None);
+
+    // An amount becomes a number, as when it is typed into Excel.
+    let (value, _) = first_cell_round_trip("$100");
+    assert_eq!(value, "100");
 
     let (_, formula) = first_cell_round_trip("=$A$1");
     assert_eq!(formula.as_deref(), Some("$A$1"));

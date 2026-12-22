@@ -22,7 +22,7 @@ pub mod importers;
 pub mod interactions;
 pub mod memory_generator;
 mod native_tool_approval;
-pub mod ooxml;
+pub use cowork_office as ooxml;
 pub mod presentation;
 mod prompt_template;
 pub mod skill_improvement;

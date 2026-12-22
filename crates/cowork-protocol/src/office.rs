@@ -1,5 +1,6 @@
 //! Editable Word paragraphs and PowerPoint text blocks. Block IDs are scoped to
-//! the exact archive revision returned by the workspace.
+//! the exact archive revision returned by the workspace. A slide editor works on
+//! the whole presentation instead.
 use crate::file_change::FileChangeVersion;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -77,6 +78,9 @@ pub struct OfficeOpenParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     pub path: String,
+    /// Asks for the whole file in `file` in place of its blocks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_file: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema)]
@@ -91,6 +95,9 @@ pub struct OfficeSaveParams {
     pub slide_order: Option<Vec<usize>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_as: Option<String>,
+    /// The whole edited file as base64, in place of `changes` and `slide_order`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema)]
@@ -101,4 +108,7 @@ pub struct OfficeSnapshot {
     pub version: FileChangeVersion,
     #[serde(flatten)]
     pub content: OfficeContent,
+    /// The file as base64, when `include_file` asked for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }

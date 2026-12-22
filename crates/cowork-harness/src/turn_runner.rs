@@ -3394,6 +3394,7 @@ impl CodexDynamicBridge {
             return self
                 .interactions
                 .approve_command(ApprovalDecisionRequest {
+                    title: None,
                     command: format!("apply_patch {target_display}"),
                     reason: params
                         .get("reason")
@@ -3424,6 +3425,7 @@ impl CodexDynamicBridge {
             .unwrap_or_else(|| method.to_owned());
         self.interactions
             .approve_command(ApprovalDecisionRequest {
+                title: None,
                 command: cmd,
                 reason: params
                     .get("reason")

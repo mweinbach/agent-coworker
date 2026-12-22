@@ -1144,11 +1144,15 @@ pub fn verify_installed_runtime(
         }
     }
 
+    // A `libreoffice` pack is verified above like every other pack, but Cowork does not use it.
+    let mut installed_packs = manifest.installed_packs;
+    installed_packs.retain(|id| id != crate::manifest::RuntimePackId::LibreOffice.as_str());
+
     Ok(PreparedRuntime {
         version: manifest.version,
         asset: manifest.asset,
         root_dir: canonical_root,
-        installed_packs: manifest.installed_packs,
+        installed_packs,
         paths,
     })
 }

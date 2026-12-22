@@ -445,7 +445,7 @@ mod tests {
         assert!(REPL_SLASH_COMMANDS.contains(&"/help"));
         assert!(REPL_SLASH_COMMANDS.contains(&"/exit"));
         assert_eq!(REPL_SLASH_COMMANDS.len(), 12);
-        assert_eq!(cowork_protocol::WEBSOCKET_PROTOCOL_VERSION, "7.52");
+        assert_eq!(cowork_protocol::WEBSOCKET_PROTOCOL_VERSION, "7.53");
     }
 
     #[test]

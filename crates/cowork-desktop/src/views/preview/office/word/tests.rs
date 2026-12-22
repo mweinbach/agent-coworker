@@ -453,6 +453,43 @@ fn an_older_file_is_edited_and_saved_as_a_docx_next_to_it() {
 }
 
 #[test]
+fn an_older_file_with_macros_becomes_a_docm_or_leaves_them_out() {
+    let source = include_bytes!("../../../../../../cowork-office/tests/fixtures/macros.doc");
+    for (answer_key, path) in [
+        ("office-macros-keep", "/demo/Plan.docm"),
+        ("office-macros-drop", "/demo/Plan.docx"),
+    ] {
+        let mut s = state();
+        let open = s.active_file_preview.as_mut().unwrap();
+        open.path = "/demo/Plan.doc".into();
+        open.title = "Plan.doc".into();
+        let pages = WordPreview::open_converted(source).unwrap().unwrap();
+        open.image = Some(PreviewImage::Word(pages));
+        s.sync_preview_ui();
+        let mut rt = Runtime::new(s, root, SIZE, Env::new(false, 1.));
+        rt.frame(0.);
+        rt.frame(0.016);
+        click(&mut rt, "file-preview-edit");
+        let mut opened = reply("one", Some(source));
+        opened["path"] = "/demo/Plan.doc".into();
+        answer(&mut rt, OPEN, &opened);
+        write(&mut rt, "New ");
+        command(&mut rt, 's');
+        rt.frame(1.);
+        click(&mut rt, answer_key);
+        settle(&mut rt);
+        let sent = rt.state.services.emitted_ws_commands.pop();
+        let Some(WsCommand::SendRequest { params, .. }) = sent else {
+            panic!("no request");
+        };
+        assert_eq!(params["saveAs"], path);
+        let file = BASE64.decode(params["file"].as_str().unwrap().as_bytes());
+        let saved = Docx::open(&file.unwrap()).unwrap();
+        assert_eq!(saved.has_macros(), path.ends_with('m'));
+    }
+}
+
+#[test]
 fn a_conflict_keeps_the_edits_and_leaving_asks_first() {
     let mut rt = open("Words.");
     write(&mut rt, "new ");

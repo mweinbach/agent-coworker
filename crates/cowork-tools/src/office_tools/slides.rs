@@ -25,6 +25,7 @@ const MAX_ISSUES: usize = 40;
 const MAX_NAMED_BYTES: usize = 200 * 1024 * 1024;
 const DEFAULT_DPI: f32 = 96.0;
 const OLD_FORMAT: &str = "This file has the old PowerPoint 97-2003 format. slides_edit writes the result as a new .pptx file, so pass 'output', and the old file stays as it is.";
+const OLD_MACROS: &str = "This file has macros. A new file that ends in .pptm, .ppsm, or .potm keeps them, and one that ends in .pptx, .ppsx, or .potx leaves them out.";
 
 pub(super) fn tools() -> Vec<Arc<dyn BuiltinTool>> {
     vec![
@@ -121,6 +122,9 @@ fn read_deck(bytes: &[u8], args: &Map<String, Value>) -> Result<Value, String> {
     if slides::is_old(bytes) {
         out["old_format"] = OLD_FORMAT.into();
         out["left_out"] = slides.left_out().into();
+        if slides.deck().has_macros() {
+            out["macros"] = OLD_MACROS.into();
+        }
     }
     Ok(out)
 }
@@ -694,7 +698,11 @@ fn edit_deck(
 ) -> Result<(Vec<u8>, Value), String> {
     let (mut deck, left_out) = slides::open_any(bytes)?;
     let changes = deck.edit(operations, files)?;
-    deck.set_file_kind(name)?;
+    if slides::is_old(bytes) {
+        deck.fit_file_kind(name)?;
+    } else {
+        deck.set_file_kind(name)?;
+    }
     let touched: Option<BTreeSet<&str>> = changes
         .iter()
         .flat_map(|change| match change["slides"].as_array() {
@@ -755,7 +763,7 @@ impl BuiltinTool for SlidesEditTool {
                         list.join("\n")
                     )
                 },
-                "output": { "type": "string", "description": "Path for the edited copy. It must not exist yet. Old files (.ppt, .pps, .pot) need this, with a name that ends in .pptx, .ppsx, or .potx." },
+                "output": { "type": "string", "description": "Path for the edited copy. It must not exist yet. Old files (.ppt, .pps, .pot) need this, with a name that ends in .pptx, .ppsx, or .potx, or in .pptm, .ppsm, or .potm to keep macros." },
                 "in_place": { "type": "boolean", "description": "true changes the file itself. Pass this or 'output'." }
             },
             "required": ["file", "operations"],

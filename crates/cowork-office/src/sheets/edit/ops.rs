@@ -7,6 +7,7 @@ use serde_json::Value as Json;
 
 use super::DrawingClip;
 use crate::sheets::pivot::change::Wish;
+use crate::sheets::vba::CodeChange;
 
 /// Tells a field that is null from one that is missing.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -363,6 +364,12 @@ pub enum Action {
         dy: Option<f64>,
         clip: Box<DrawingClip>,
     },
+    /// Changes the code of the macros. Only what asks the person first may use it.
+    ChangeMacros {
+        changes: Vec<CodeChange>,
+        /// Opens a project that is protected.
+        password: Option<String>,
+    },
     AddPicture {
         sheet: Option<String>,
         at: String,
@@ -699,6 +706,15 @@ const PASTE: (&str, &str, &str) = (
     "",
 );
 
+/// Changes code, which runs later. It has a tool of its own that asks the person, so the list above
+/// is without it too.
+pub const CHANGE_MACROS: &str = "change_macros";
+const MACROS: (&str, &str, &str) = (
+    CHANGE_MACROS,
+    r#"{"op":"change_macros","changes":[{"action":"set","module":"Module1","code":"Sub Hello()\nEnd Sub"}]}"#,
+    "",
+);
+
 fn parse_op(json: &Json) -> Result<EditOp, String> {
     let object = json
         .as_object()
@@ -707,7 +723,7 @@ fn parse_op(json: &Json) -> Result<EditOp, String> {
         .get("op")
         .and_then(Json::as_str)
         .ok_or("\"op\" is missing. It names the operation, such as \"set\".")?;
-    let known = USAGE.iter().chain([&PASTE]).find(|u| u.0 == name);
+    let known = USAGE.iter().chain([&PASTE, &MACROS]).find(|u| u.0 == name);
     let Some((_, example, more)) = known else {
         let names: Vec<&str> = USAGE.iter().map(|u| u.0).collect();
         return Err(format!(

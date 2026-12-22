@@ -8,6 +8,7 @@ use crate::sheets::write::blank_xlsx;
 mod charts;
 mod clips;
 mod html;
+mod macros;
 mod moving;
 mod pivot_files;
 mod pivots;

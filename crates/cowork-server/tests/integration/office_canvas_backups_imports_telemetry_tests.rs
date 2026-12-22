@@ -990,6 +990,45 @@ async fn websocket_ooxml_artifact_previews_diffs_canvas_spreadsheet_and_presenta
         "expected stale version message: {ss_conflict}"
     );
 
+    // The first macro goes into a new file, and only once.
+    let budget = fs::read(iso.workspace.join("budget.xlsx")).unwrap();
+    for (id, refused) in [("first", None), ("second", Some("already_exists"))] {
+        notifs.clear();
+        let answer = ws_call_collecting(
+            &mut ws,
+            &format!("ss-macro-{id}"),
+            "cowork/workspace/spreadsheet/patch",
+            json!({
+                "cwd": cwd_str,
+                "path": "budget.xlsx",
+                "saveAs": "budget.xlsm",
+                "operations": [{ "type": "edit", "operation": {
+                    "op": "change_macros",
+                    "changes": [{ "action": "add", "name": "Module1", "code": "' first" }]
+                } }]
+            }),
+            &mut notifs,
+        )
+        .await;
+        let kind = answer["result"]["error"]["kind"].as_str();
+        assert_eq!(kind, refused, "{answer}");
+        if refused.is_none() {
+            collect_until(&mut ws, &mut notifs, 2000, |ns| {
+                ns.iter()
+                    .any(|n| n["method"] == "cowork/workspace/fileChanged")
+            })
+            .await;
+            let changed = notifs
+                .iter()
+                .find(|n| n["method"] == "cowork/workspace/fileChanged")
+                .unwrap();
+            let path = changed["params"]["path"].as_str().unwrap();
+            assert!(path.ends_with("budget.xlsm"), "{path}");
+        }
+    }
+    assert!(iso.workspace.join("budget.xlsm").is_file());
+    assert_eq!(fs::read(iso.workspace.join("budget.xlsx")).unwrap(), budget);
+
     // Read workbook snapshot and verify updated cell + formula + width
     let wb_snap = ws_call_collecting(
         &mut ws,

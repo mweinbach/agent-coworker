@@ -1,11 +1,14 @@
 //! The streams of a PowerPoint 97-2003 file, and where each of its objects is.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
 use super::record::{Record, record_at, u32_at};
+use crate::vba;
 
 const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 /// Saves that added to the file instead of writing it anew.
 const MAX_EDITS: usize = 2_000;
 /// Places read from all of the saves together.
@@ -28,7 +31,8 @@ pub struct Source {
     pub pictures: Vec<u8>,
     /// The title, author, and other properties.
     pub summary: Vec<u8>,
-    pub has_macros: bool,
+    /// The number of the object with the macros.
+    macros: Option<u32>,
     places: HashMap<u32, usize>,
     root: u32,
 }
@@ -62,7 +66,7 @@ impl Source {
         let mut source = Self {
             pictures: stream(&format!("{folder}/Pictures")).unwrap_or_default(),
             summary: stream("/\u{5}SummaryInformation").unwrap_or_default(),
-            has_macros: false,
+            macros: None,
             places: HashMap::new(),
             root: 0,
             document,
@@ -74,10 +78,11 @@ impl Source {
             .ok_or(DAMAGED)?;
         source.read_edits(start)?;
         let document = source.document().ok_or(DAMAGED)?;
-        source.has_macros = document
+        source.macros = document
             .child(LIST)
-            .and_then(|list| list.child(MACROS)?.child(MACROS_ATOM)?.u32(4))
-            .is_some_and(|has| has != 0);
+            .and_then(|list| list.child(MACROS)?.child(MACROS_ATOM))
+            .filter(|atom| atom.u32(4).is_some_and(|has| has != 0))
+            .and_then(|atom| atom.u32(0));
         Ok(source)
     }
 
@@ -133,6 +138,28 @@ impl Source {
         record_at(&self.document, *self.places.get(&id)?).map(|(record, _)| record)
     }
 
+    /// The macros as the `vbaProject.bin` of a new file. None when there are none.
+    pub fn macros(&self) -> Option<Result<Vec<u8>, ()>> {
+        let id = self.macros?;
+        let read = || {
+            let object = self.object(id).filter(|r| r.kind == STORAGE)?;
+            // The project is a file of its own, which most programs pack.
+            let project = if object.instance == 1 {
+                let mut out = Vec::new();
+                let packed = object.data.get(4..)?;
+                flate2::read::ZlibDecoder::new(packed)
+                    .take(MAX_PROJECT_BYTES)
+                    .read_to_end(&mut out)
+                    .ok()?;
+                out.into()
+            } else {
+                Cow::Borrowed(object.data)
+            };
+            vba::extract_project(&project).ok()?
+        };
+        Some(read().ok_or(()))
+    }
+
     pub fn document(&self) -> Option<Record<'_>> {
         self.object(self.root).filter(|r| r.kind == DOCUMENT)
     }
@@ -141,6 +168,7 @@ impl Source {
 const LIST: u16 = 2000;
 const MACROS: u16 = 1023;
 const MACROS_ATOM: u16 = 1024;
+const STORAGE: u16 = 4113;
 
 fn read_directory(list: Record<'_>, places: &mut HashMap<u32, usize>, budget: &mut usize) {
     let mut at = 0;

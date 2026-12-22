@@ -187,6 +187,7 @@ fn editing_a_shared_formula_master_keeps_followers_valid() {
             },
         ],
         expected_file_version: None,
+        save_as: None,
     });
     assert!(result.is_ok(), "{result:?}");
 
@@ -226,6 +227,7 @@ fn editing_a_shared_formula_follower_writes_a_plain_formula() {
             raw_input: "=A2*$B$1+1".to_owned(),
         }],
         expected_file_version: None,
+        save_as: None,
     });
     assert!(result.is_ok(), "{result:?}");
     let cells = read_cells(&w);

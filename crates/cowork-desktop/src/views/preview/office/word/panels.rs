@@ -13,7 +13,7 @@ use crate::views::base::{
     ghost_button, hairline, icons, primary_button, secondary_button, soft_badge, vertical_hairline,
 };
 use crate::views::preview::office::OfficeEditor;
-use crate::views::preview::office::view::notice;
+use crate::views::preview::office::view::{notice, save_buttons};
 
 /// Narrower than this, the comments go below the pages.
 const SIDE_BY_SIDE: f32 = 700.;
@@ -79,7 +79,7 @@ pub(in crate::views::preview::office) fn editor(
         .child(hairline(t))
         .child(
             foot.child(text(status).font(t.caption).color(color))
-                .child(bar::save_buttons(e, k)),
+                .child(save_buttons(e, k)),
         )
 }
 

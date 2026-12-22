@@ -5,7 +5,7 @@ use rune_kit::{ControlSize, Kit, Spinner};
 use super::{Leave, OfficeEditor, finish, request_leave, save, save_as, slides, word};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
-use crate::views::base::{danger_button, primary_button, secondary_button};
+use crate::views::base::{danger_button, ghost_button, primary_button, secondary_button};
 
 pub(super) static UNDERLINE: Icon = Icon {
     name: "office-underline",
@@ -115,6 +115,29 @@ pub(super) fn notice(e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {
     banner
         .child(text(msg).font(t.ui_small).color(t.danger).wrap())
         .child(actions)
+}
+
+/// Save As and Save, at the end of the line that says whether there are changes.
+pub(super) fn save_buttons(e: &OfficeEditor, k: &Kit) -> El {
+    row()
+        .items_center()
+        .gap(2.)
+        .child(
+            ghost_button("Save As…")
+                .control_size(ControlSize::Small)
+                .disabled(e.busy())
+                .on_press(save_as)
+                .build(k)
+                .key("office-save-as"),
+        )
+        .child(
+            primary_button(if e.busy() { "Saving…" } else { "Save" })
+                .control_size(ControlSize::Small)
+                .disabled(!e.dirty() || e.busy())
+                .on_press(|s: &mut AppState| save(s, None))
+                .build(k)
+                .key("office-save"),
+        )
 }
 
 pub(crate) fn render(s: &AppState, e: &OfficeEditor, k: &Kit, t: &ThemeTokens) -> El {

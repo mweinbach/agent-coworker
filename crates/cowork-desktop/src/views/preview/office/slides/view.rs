@@ -16,10 +16,10 @@ use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::base::{
     MenuRow, ToolbarButton, Trailing, anchored_menu, ghost_button, hairline, menu_card,
-    menu_separator, primary_button, push_context_menu_at, vertical_hairline,
+    menu_separator, push_context_menu_at, vertical_hairline,
 };
 use crate::views::chat::icons as chat_icons;
-use crate::views::preview::office::view::{REDO, UNDERLINE, UNDO, notice};
+use crate::views::preview::office::view::{REDO, UNDERLINE, UNDO, notice, save_buttons};
 use crate::views::preview::presentation::slide_color;
 
 macro_rules! line_icon {
@@ -343,7 +343,7 @@ fn choose_picture(s: &mut AppState, tx: &mut Tx) {
     });
 }
 
-fn toolbar(office: &OfficeEditor, e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
+fn toolbar(e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
     let has_slide = e.part().is_some();
     let has_shapes = !e.selected.is_empty();
     let has_text = e.typing.is_some() || !e.text_shapes().is_empty();
@@ -459,22 +459,6 @@ fn toolbar(office: &OfficeEditor, e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> E
                 .on_click_tx(show::begin)
                 .build(k, t)
                 .key("slides-present"),
-        )
-        .child(
-            ghost_button("Save As…")
-                .control_size(ControlSize::Small)
-                .disabled(office.busy())
-                .on_press(super::super::save_as)
-                .build(k)
-                .key("office-save-as"),
-        )
-        .child(
-            primary_button(if office.busy() { "Saving…" } else { "Save" })
-                .control_size(ControlSize::Small)
-                .disabled(!e.is_dirty() || office.busy())
-                .on_press(|s: &mut AppState| super::super::save(s, None))
-                .build(k)
-                .key("office-save"),
         )
 }
 
@@ -652,7 +636,7 @@ pub(in super::super) fn render(
         .min_w(0.0)
         .min_h(0.0)
         .fill(t.panel_bg)
-        .child(toolbar(office, e, k, t))
+        .child(toolbar(e, k, t))
         .child(hairline(t));
     if office.leave.is_some() || office.error.is_some() {
         pane = pane.child(notice(office, k, t));
@@ -711,8 +695,9 @@ pub(in super::super) fn render(
         .child(stage)
         .child(hairline(t))
         .child(notes(e, t));
+    // The button says it while the file is being saved.
     let status = if office.busy() {
-        "Saving…"
+        ""
     } else if e.is_dirty() {
         "Unsaved changes"
     } else {
@@ -734,8 +719,9 @@ pub(in super::super) fn render(
     let footer = row()
         .w_full()
         .items_center()
-        .px(14.0)
-        .py(6.0)
+        .pl(14.0)
+        .pr(8.0)
+        .py(5.0)
         .gap(10.0)
         .child(
             text(place)
@@ -749,7 +735,8 @@ pub(in super::super) fn render(
             t.accent
         } else {
             t.text_muted
-        }));
+        }))
+        .child(save_buttons(office, k));
     pane.child(
         row()
             .grow(1.0)

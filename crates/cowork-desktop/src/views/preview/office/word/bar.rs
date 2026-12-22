@@ -3,7 +3,7 @@
 use cowork_office::docs::edit::{Align as TextAlign, ListKind, TextFormat};
 use cowork_office::docs::session::{Look, Session, TableEdit, Toggle};
 use rune::{Align, El, FileDialogOptions, Icon, Side, Tx, el, row, text};
-use rune_kit::{ControlSize, Kit, glyphs};
+use rune_kit::{Kit, glyphs};
 
 use super::super::background;
 use super::pages::Zoom;
@@ -12,12 +12,11 @@ use crate::state::AppState;
 use crate::theme::{ThemeTokens, document_color};
 use crate::views::base::trailing::Trailing;
 use crate::views::base::{
-    MenuRow, SelectTrigger, ToolbarButton, anchored_menu, ghost_button, icons as base_icons,
-    menu_section_label, menu_separator, primary_button, push_context_menu_at, vertical_hairline,
+    MenuRow, SelectTrigger, ToolbarButton, anchored_menu, icons as base_icons, menu_section_label,
+    menu_separator, push_context_menu_at, vertical_hairline,
 };
 use crate::views::chat::icons;
 use crate::views::preview::office::view::{REDO, UNDERLINE, UNDO};
-use crate::views::preview::office::{OfficeEditor, save, save_as};
 use crate::views::preview::pdf::waker_for;
 
 macro_rules! drawn {
@@ -385,29 +384,6 @@ pub(super) fn toolbar(word: &Word, k: &Kit, t: &ThemeTokens) -> El {
         .child(find_button(word, slot, k, t))
         .child(opener(word, slot, Menu::Zoom, &ZOOM, "Zoom", k, t));
     bar
-}
-
-/// Save As and Save, at the end of the line that says whether there are changes.
-pub(super) fn save_buttons(e: &OfficeEditor, k: &Kit) -> El {
-    row()
-        .items_center()
-        .gap(2.)
-        .child(
-            ghost_button("Save As…")
-                .control_size(ControlSize::Small)
-                .disabled(e.busy())
-                .on_press(save_as)
-                .build(k)
-                .key("office-save-as"),
-        )
-        .child(
-            primary_button(if e.busy() { "Saving…" } else { "Save" })
-                .control_size(ControlSize::Small)
-                .disabled(!e.dirty() || e.busy())
-                .on_press(|s: &mut AppState| save(s, None))
-                .build(k)
-                .key("office-save"),
-        )
 }
 
 fn find_button(word: &Word, slot: Slot, k: &Kit, t: &ThemeTokens) -> El {

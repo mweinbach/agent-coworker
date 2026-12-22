@@ -120,7 +120,10 @@ fn placeholders() -> Vec<Vec<u8>> {
 
 fn words(title: &str, body: &str, style: &[u8]) -> Vec<Vec<u8>> {
     let mut out = text(0, title, &[]);
-    out.extend(text(1, body, style));
+    let mut body = text(1, body, style);
+    // Texts of the outline are numbered.
+    body[0] = atom_of(3999, 1, &longs(&[1]));
+    out.extend(body);
     out
 }
 
@@ -612,10 +615,7 @@ fn what_stays_behind_is_named() {
         words("Plan", "One", &[]),
         &placeholders(),
     )]);
-    made.extra.push(list(
-        2000,
-        &[list(1023, &[record(2, 0, 1024, &longs(&[5, 1, 2]))])],
-    ));
+    made.macros = true;
     let (_, notes) = open(&made);
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("acros"), "{notes:?}");

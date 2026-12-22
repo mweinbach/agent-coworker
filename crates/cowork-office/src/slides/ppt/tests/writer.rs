@@ -262,6 +262,7 @@ pub struct File {
     pub environment: Vec<Vec<u8>>,
     pub streams: Vec<(&'static str, Vec<u8>)>,
     pub is_encrypted: bool,
+    pub macros: bool,
 }
 
 impl Default for File {
@@ -280,6 +281,7 @@ impl Default for File {
             environment: Vec::new(),
             streams: Vec::new(),
             is_encrypted: false,
+            macros: false,
         }
     }
 }
@@ -333,16 +335,29 @@ impl File {
                 atom_of(4023, i as u16, &data)
             })
             .collect();
+        // One range of shape numbers for each drawing.
+        let count = (self.masters.len() + self.slides.len() + self.notes.len()) as u32;
+        let mut drawings = longs(&[0x400 * (count + 1), count + 1, 0x100 * count, count]);
+        for drawing in 1..=count {
+            drawings.extend(longs(&[drawing, 0x100]));
+        }
         let mut environment = vec![list(2005, &fonts)];
+        environment.push(master_style(4, &[look(0, &[], 0x2_0000, &[18, 0])]));
         environment.extend(self.environment.iter().cloned());
         let mut items = vec![
             record(1, 0, 1001, &head),
             list(1010, &environment),
-            list(1035, &[list(0xf000, &[store])]),
+            list(1035, &[list(0xf000, &[atom(0xf006, &drawings), store])]),
             Self::list(1, &self.masters, 200),
             Self::list(0, &self.slides, 300),
             Self::list(2, &self.notes, 600),
         ];
+        if self.macros {
+            let macros = record(2, 0, 1024, &longs(&[5, 1, 2]));
+            items.push(list(2000, &[list(1023, &[macros])]));
+        } else {
+            items.push(list(2000, &[]));
+        }
         items.extend(self.extra.iter().cloned());
         items.push(atom(1002, &[]));
         list(1000, &items)
@@ -390,7 +405,12 @@ impl File {
         user.extend(longs(&[8]));
         let user = atom(4086, &user);
 
-        let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        let mut file = cfb::CompoundFile::create_with_version(
+            // The version that programs of that time write.
+            cfb::Version::V3,
+            Cursor::new(Vec::new()),
+        )
+        .unwrap();
         let mut add = |name: &str, data: &[u8]| {
             file.create_stream(name).unwrap().write_all(data).unwrap();
         };

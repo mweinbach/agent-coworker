@@ -6,6 +6,8 @@ use data_encoding::BASE64;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::arrange::whole;
+use super::clip::reconnect;
 use super::words::{BoxFormat, ParagraphFormat, RunFormat, body_of, write_text};
 use super::{Args, Editor, Named, at_mut, element_at};
 use crate::render::Rect;
@@ -104,7 +106,7 @@ pub(super) fn xfrm_of(shape: &mut Element) -> Result<&mut Element, String> {
 }
 
 /// Turns a shape to an angle in degrees.
-fn turn(xfrm: &mut Element, rotation: f32) {
+pub(super) fn turn(xfrm: &mut Element, rotation: f32) {
     let turn = (f64::from(rotation).rem_euclid(360.0) * 60_000.0).round() % 21_600_000.0;
     if turn == 0.0 {
         xfrm.unset("rot");
@@ -927,56 +929,6 @@ impl Editor<'_> {
         self.placed(&part, &id)
     }
 
-    pub(super) fn order_shape(&mut self, args: &Args<'_>) -> Result<Value, String> {
-        let (part, id) = self.shape(args)?;
-        let to = args
-            .choice("to", &["front", "back", "forward", "backward"])?
-            .ok_or("'to' is required.")?;
-        let id = self.own_ids(&part, &id)?;
-        let mut path = self.path_of(&part, &id)?;
-        let tree = self.tree(&part)?;
-        // Move the whole block when the shape has a version for older programs.
-        if path.len() >= 2 {
-            let outer = &path[..path.len() - 2];
-            let is_block = at_mut(tree, &path[..path.len() - 1])
-                .is_some_and(|e| matches!(e.local(), "Choice" | "Fallback"));
-            if is_block {
-                path.truncate(outer.len() + 1);
-            }
-        }
-        let (own, parents) = path.split_last().ok_or("There is no such shape.")?;
-        let parent = at_mut(tree, parents).ok_or("There is no such shape.")?;
-        let is_shape = |n: &Node| {
-            element_at(n).is_some_and(|e| {
-                matches!(
-                    e.local(),
-                    "sp" | "pic"
-                        | "cxnSp"
-                        | "grpSp"
-                        | "graphicFrame"
-                        | "AlternateContent"
-                        | "contentPart"
-                )
-            })
-        };
-        let spots: Vec<usize> = (0..parent.children.len())
-            .filter(|i| is_shape(&parent.children[*i]))
-            .collect();
-        let rank = spots.iter().position(|i| i == own).unwrap_or(0);
-        let last = spots.len() - 1;
-        let target = match to {
-            "front" => last,
-            "back" => 0,
-            "forward" => (rank + 1).min(last),
-            _ => rank.saturating_sub(1),
-        };
-        let node = parent.children.remove(*own);
-        parent.children.insert(spots[target], node);
-        Ok(json!({
-            "slide": self.slide_id(&part), "shape": id, "position": target + 1, "of": last + 1,
-        }))
-    }
-
     pub(super) fn duplicate_shape(&mut self, args: &Args<'_>) -> Result<Value, String> {
         let (part, id) = self.shape(args)?;
         let now = self.drawn(&part, &id)?;
@@ -998,17 +950,7 @@ impl Editor<'_> {
             }
         });
         // Lines connect the copies they were copied with, not the shapes left behind.
-        copy.walk_mut(&mut |e| {
-            if e.is("cNvCxnSpPr") {
-                e.children.retain_mut(|n| match n {
-                    Node::Element(c) if matches!(c.local(), "stCxn" | "endCxn") => {
-                        let new = c.attr("id").and_then(|id| ids.get(id)).cloned();
-                        new.map(|new| c.set("id", new)).is_some()
-                    }
-                    _ => true,
-                });
-            }
-        });
+        reconnect(&mut copy, &ids);
         let new = self.add(&part, copy)?;
         self.remember(args, Named::Shape(part.clone(), new.clone()))?;
         let x = args.number("x")?.unwrap_or(now.rect.x + 12.0);
@@ -1030,14 +972,9 @@ impl Editor<'_> {
     /// Takes a shape off its slide with its links and animations.
     pub fn remove_shape(&mut self, part: &str, id: &str) -> Result<(), String> {
         let id = &self.own_ids(part, id)?;
-        let mut path = self.path_of(part, id)?;
+        let path = self.path_of(part, id)?;
         let tree = self.tree(part)?;
-        let in_block = path.len() >= 2
-            && at_mut(tree, &path[..path.len() - 1])
-                .is_some_and(|e| matches!(e.local(), "Choice" | "Fallback"));
-        if in_block {
-            path.truncate(path.len() - 2);
-        }
+        let path = whole(tree, &path);
         let (own, parents) = path.split_last().ok_or("There is no such shape.")?;
         let parent = at_mut(tree, parents).ok_or("There is no such shape.")?;
         let Node::Element(removed) = parent.children.remove(*own) else {
@@ -1068,8 +1005,15 @@ impl Editor<'_> {
                 });
             }
         });
+        self.drop_steps(part, &gone)?;
+        self.drop_links(part, &removed)
+    }
+
+    /// Removes the animations of shapes that are gone.
+    pub(super) fn drop_steps(&mut self, part: &str, gone: &[String]) -> Result<(), String> {
+        let root = self.root(part)?;
         if let Some(timing) = root.child_mut("timing") {
-            super::pages::drop_animations(timing, &gone);
+            super::pages::drop_animations(timing, gone);
             let has_steps = timing.find("mainSeq").is_some() || {
                 let mut any = false;
                 timing.walk(&mut |e| any |= e.is("spTgt"));
@@ -1079,7 +1023,7 @@ impl Editor<'_> {
                 root.remove("timing");
             }
         }
-        self.drop_links(part, &removed)
+        Ok(())
     }
 
     pub(super) fn delete_shape(&mut self, args: &Args<'_>) -> Result<Value, String> {

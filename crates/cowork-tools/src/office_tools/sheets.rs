@@ -787,6 +787,12 @@ mod tests {
             ("sheet_read", json!({ "file": "../none/a.xlsx" })),
             ("slides_read", json!({ "file": "../none/a.pptx" })),
             (
+                "slides_edit",
+                json!({ "file": "a.pptx", "in_place": true, "operations": [
+                    { "op": "copy_slides", "from_file": "../none/b.pptx", "all": true },
+                ] }),
+            ),
+            (
                 "office_to_pdf",
                 json!({ "file": "../none/a.docx", "output": "a.pdf" }),
             ),

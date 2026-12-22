@@ -417,6 +417,11 @@ pub fn body_text(body: &Element) -> String {
 
 /// The text of every shape that has any, in drawing order.
 pub fn slide_text(doc: &XmlDoc) -> Vec<String> {
+    shape_tree(doc).map(tree_text).unwrap_or_default()
+}
+
+/// The same for a list of shapes.
+pub fn tree_text(tree: &Element) -> Vec<String> {
     fn collect(tree: &Element, depth: usize, out: &mut Vec<String>) {
         if depth > 32 {
             return;
@@ -441,9 +446,7 @@ pub fn slide_text(doc: &XmlDoc) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    if let Some(tree) = shape_tree(doc) {
-        collect(tree, 0, &mut out);
-    }
+    collect(tree, 0, &mut out);
     out.retain(|text| !text.trim().is_empty());
     out
 }

@@ -102,6 +102,15 @@ async fn presentation_skill_examples_run() {
         ] }),
     )
     .await;
+    run(
+        "slides_create",
+        json!({ "output": "roadmap.pptx", "theme": "forest", "slides": [
+            { "layout": "title", "title": "Roadmap" },
+            { "title": "Spring", "body": ["Faster search"] },
+            { "title": "Autumn", "body": ["Offline mode"] },
+        ] }),
+    )
+    .await;
     let operations = entries("presentations", "operations.md");
     for name in cowork_office::slides::OPERATIONS {
         assert!(

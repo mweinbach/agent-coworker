@@ -11,8 +11,9 @@ use crate::slides::deck::{Placeholder, SlideRef, non_visual, shape_tree};
 use crate::slides::package::Package;
 use crate::slides::xml::{Element, Node, XmlDoc, escape, snippet};
 
-const SLIDE_TYPE: &str = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
-const NOTES_TYPE: &str =
+pub(super) const SLIDE_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
+pub(super) const NOTES_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml";
 const NOTES_MASTER_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml";
@@ -37,7 +38,7 @@ pub fn part_with(
     package.set_content_type(part, kind)
 }
 
-fn is_footer(kind: &str) -> bool {
+pub(super) fn is_footer(kind: &str) -> bool {
     matches!(kind, "dt" | "ftr" | "sldNum" | "hdr")
 }
 
@@ -58,6 +59,59 @@ fn placeholder_shape(source: &Element, id: u32) -> Result<Element, String> {
         escape(name),
         role.to_xml()
     ))
+}
+
+/// Pairs the placeholders of a slide with those of a new layout: the same one, then the same kind,
+/// then any that holds the same sort of content.
+pub(super) fn pair(
+    olds: &[(usize, Placeholder)],
+    wanted: &[(Placeholder, Element)],
+) -> HashMap<usize, usize> {
+    let mut taken = vec![false; wanted.len()];
+    let mut pairs = HashMap::new();
+    let same: [fn(&Placeholder, &Placeholder) -> bool; 3] = [
+        |a, b| a == b,
+        |a, b| a.kind == b.kind,
+        |a, b| a.master_kind() == b.master_kind(),
+    ];
+    for matches in same {
+        for (at, own) in olds {
+            if pairs.contains_key(at) {
+                continue;
+            }
+            let spot = (0..wanted.len()).find(|i| !taken[*i] && matches(own, &wanted[*i].0));
+            if let Some(i) = spot {
+                taken[i] = true;
+                pairs.insert(*at, i);
+            }
+        }
+    }
+    pairs
+}
+
+/// Makes a placeholder follow the one of a layout.
+pub(super) fn take_role(shape: &mut Element, source: &Element) -> Result<(), String> {
+    let role = placeholder_shape(source, 0)?;
+    let role = non_visual(&role)
+        .and_then(|n| n.path(&["nvPr", "ph"]))
+        .cloned();
+    let own = shape
+        .elements_mut()
+        .find(|e| e.local().starts_with("nv"))
+        .and_then(|e| e.child_mut("nvPr"));
+    if let (Some(own), Some(role)) = (own, role) {
+        own.remove("ph");
+        own.insert_after(&[], role);
+    }
+    Ok(())
+}
+
+/// Whether a placeholder still waits for its content.
+pub(super) fn is_empty(shape: &Element) -> bool {
+    shape.is("sp")
+        && shape
+            .child("txBody")
+            .is_none_or(|b| b.text().trim().is_empty())
 }
 
 /// A date, footer, or slide number for a layout, with the words or field of `words`.
@@ -176,7 +230,12 @@ impl Editor<'_> {
     }
 
     /// Where a new or moved slide goes, counting from 0.
-    fn position(&self, args: &Args<'_>, key: &str, last: usize) -> Result<usize, String> {
+    pub(super) fn position(
+        &self,
+        args: &Args<'_>,
+        key: &str,
+        last: usize,
+    ) -> Result<usize, String> {
         match args.count(key)? {
             None => Ok(last),
             Some(n) if (1..=last + 1).contains(&n) => Ok(n - 1),
@@ -185,7 +244,7 @@ impl Editor<'_> {
     }
 
     /// Lists a finished slide part in the deck and returns its id.
-    fn list_slide(&mut self, part: &str, position: usize) -> Result<String, String> {
+    pub(super) fn list_slide(&mut self, part: &str, position: usize) -> Result<String, String> {
         let main = self.deck.main.clone();
         self.deck.package.set_content_type(part, SLIDE_TYPE)?;
         let rel = self.deck.package.relate(&main, "slide", part)?;
@@ -664,9 +723,6 @@ impl Editor<'_> {
         }
         self.deck.package.relate(part, "slideLayout", &layout)?;
 
-        // Pair each placeholder with one of the new layout: the same one, then the same kind, then
-        // any that holds the same sort of content.
-        let mut taken = vec![false; wanted.len()];
         let doc = self.deck.package.xml(part)?;
         let olds: Vec<(usize, Placeholder)> = shape_tree(&doc)
             .into_iter()
@@ -674,24 +730,7 @@ impl Editor<'_> {
             .filter_map(|(at, n)| Some((at, Placeholder::of(element_at(n)?)?)))
             .filter(|(_, p)| !is_footer(&p.kind))
             .collect();
-        let mut pairs: HashMap<usize, usize> = HashMap::new();
-        let same: [fn(&Placeholder, &Placeholder) -> bool; 3] = [
-            |a, b| a == b,
-            |a, b| a.kind == b.kind,
-            |a, b| a.master_kind() == b.master_kind(),
-        ];
-        for matches in same {
-            for (at, own) in &olds {
-                if pairs.contains_key(at) {
-                    continue;
-                }
-                let spot = (0..wanted.len()).find(|i| !taken[*i] && matches(own, &wanted[*i].0));
-                if let Some(i) = spot {
-                    taken[i] = true;
-                    pairs.insert(*at, i);
-                }
-            }
-        }
+        let pairs = pair(&olds, &wanted);
         let mut next = self.free_id(part)?;
         let tree = self.tree(part)?;
         let mut kept = Vec::new();
@@ -707,25 +746,13 @@ impl Editor<'_> {
             };
             if let Some(i) = pairs.get(&at) {
                 if own != wanted[*i].0 {
-                    let role = placeholder_shape(&wanted[*i].1, 0)?;
-                    let role = non_visual(&role)
-                        .and_then(|n| n.path(&["nvPr", "ph"]))
-                        .cloned();
-                    let nv = e
-                        .elements_mut()
-                        .find(|e| e.local().starts_with("nv"))
-                        .and_then(|e| e.child_mut("nvPr"));
-                    if let (Some(nv), Some(role)) = (nv, role) {
-                        nv.remove("ph");
-                        nv.insert_after(&[], role);
-                    }
+                    take_role(&mut e, &wanted[*i].1)?;
                 }
                 kept.push(Node::Element(e));
                 continue;
             }
             // Content without a place in the new layout stays where it was, as in PowerPoint.
-            let empty = e.is("sp") && e.child("txBody").is_none_or(|b| b.text().trim().is_empty());
-            if empty {
+            if is_empty(&e) {
                 continue;
             }
             let id = non_visual(&e)
@@ -742,7 +769,7 @@ impl Editor<'_> {
         }
         tree.children = kept;
         for (i, (_, shape)) in wanted.iter().enumerate() {
-            if !taken[i] {
+            if !pairs.values().any(|taken| *taken == i) {
                 let new = placeholder_shape(shape, next)?;
                 next += 1;
                 tree.push(new);
@@ -808,7 +835,7 @@ impl Editor<'_> {
         Ok(notes)
     }
 
-    fn new_notes_master(&mut self) -> Result<String, String> {
+    pub(super) fn new_notes_master(&mut self) -> Result<String, String> {
         let main = self.deck.main.clone();
         let part = self
             .deck

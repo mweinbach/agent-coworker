@@ -100,17 +100,7 @@ impl ShapeBox {
 
     /// The upright rectangle around the rotated shape.
     pub fn bounds(&self) -> Rect {
-        let (s, c) = self.rotation.to_radians().sin_cos();
-        let (w, h) = (
-            self.rect.w * c.abs() + self.rect.h * s.abs(),
-            self.rect.w * s.abs() + self.rect.h * c.abs(),
-        );
-        Rect::new(
-            self.rect.x + (self.rect.w - w) / 2.0,
-            self.rect.y + (self.rect.h - h) / 2.0,
-            w,
-            h,
-        )
+        around(self.rect, self.rotation)
     }
 
     /// Whether a slide point is on the shape, taking its rotation into account.
@@ -165,14 +155,41 @@ impl Space {
             depth: 0,
         }
     }
+
+    fn place(&self, xfrm: &Xfrm) -> Placed {
+        let mut at = tiny_skia::Point::from_xy(
+            xfrm.rect.x + xfrm.rect.w / 2.0,
+            xfrm.rect.y + xfrm.rect.h / 2.0,
+        );
+        self.matrix.map_point(&mut at);
+        // A shape on its side stretches along the group's other axis.
+        let sideways = (xfrm.rotation.rem_euclid(180.0) - 90.0).abs() < 45.0;
+        let (sx, sy) = if sideways {
+            (self.scale.1, self.scale.0)
+        } else {
+            self.scale
+        };
+        let (w, h) = (xfrm.rect.w * sx, xfrm.rect.h * sy);
+        let mirrored = self.flip.0 != self.flip.1;
+        let own = if mirrored {
+            -xfrm.rotation
+        } else {
+            xfrm.rotation
+        };
+        Placed {
+            rect: Rect::new(at.x - w / 2.0, at.y - h / 2.0, w, h),
+            rotation: (self.rotation + own).rem_euclid(360.0),
+            flip: (self.flip.0 != xfrm.flip.0, self.flip.1 != xfrm.flip.1),
+        }
+    }
 }
 
 /// A shape's final place on the slide.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placed {
-    rect: Rect,
-    rotation: f32,
-    flip: (bool, bool),
+    pub rect: Rect,
+    pub rotation: f32,
+    pub flip: (bool, bool),
 }
 
 impl Placed {
@@ -199,14 +216,69 @@ impl Placed {
     }
 }
 
-struct Xfrm {
-    rect: Rect,
-    rotation: f32,
-    flip: (bool, bool),
+/// The upright rectangle around one turned by an angle in degrees.
+pub(super) fn around(rect: Rect, rotation: f32) -> Rect {
+    let (s, c) = rotation.to_radians().sin_cos();
+    let (w, h) = (
+        rect.w * c.abs() + rect.h * s.abs(),
+        rect.w * s.abs() + rect.h * c.abs(),
+    );
+    Rect::new(
+        rect.x + (rect.w - w) / 2.0,
+        rect.y + (rect.h - h) / 2.0,
+        w,
+        h,
+    )
+}
+
+/// A shape's own position, in the coordinates of the group it is in.
+pub(super) struct Xfrm {
+    pub rect: Rect,
+    pub rotation: f32,
+    pub flip: (bool, bool),
     child: Rect,
 }
 
-fn read_xfrm(e: &Element) -> Option<Xfrm> {
+impl Xfrm {
+    /// How much a group stretches what is in it.
+    fn scale(&self) -> (f32, f32) {
+        let ratio = |a: f32, b: f32| if b > 0.0 { a / b } else { 1.0 };
+        (
+            ratio(self.rect.w, self.child.w),
+            ratio(self.rect.h, self.child.h),
+        )
+    }
+
+    /// From the coordinates inside a group to those around it.
+    fn matrix(&self) -> Transform {
+        let (sx, sy) = self.scale();
+        let sign = |flipped| if flipped { -1.0 } else { 1.0 };
+        let (cx, cy) = (
+            self.rect.x + self.rect.w / 2.0,
+            self.rect.y + self.rect.h / 2.0,
+        );
+        Transform::from_translate(-self.child.x, -self.child.y)
+            .post_scale(sx, sy)
+            .post_translate(self.rect.x - cx, self.rect.y - cy)
+            .post_scale(sign(self.flip.0), sign(self.flip.1))
+            .post_concat(Transform::from_rotate(self.rotation))
+            .post_translate(cx, cy)
+    }
+
+    /// Where a shape in this group is once the group is gone.
+    pub fn release(&self, inner: &Self) -> Placed {
+        let space = Space {
+            matrix: self.matrix(),
+            scale: self.scale(),
+            rotation: self.rotation,
+            flip: self.flip,
+            ..Space::root()
+        };
+        space.place(inner)
+    }
+}
+
+pub(super) fn read_xfrm(e: &Element) -> Option<Xfrm> {
     let pair = |name: &str, a: &str, b: &str| {
         let e = e.child(name)?;
         Some((emu(e.attr(a)?), emu(e.attr(b)?)))
@@ -428,34 +500,6 @@ impl Painter<'_> {
         (self.record && words.shape == id).then(|| words.clone())
     }
 
-    fn place(&self, xfrm: &Xfrm, space: &Space) -> Placed {
-        let center = tiny_skia::Point::from_xy(
-            xfrm.rect.x + xfrm.rect.w / 2.0,
-            xfrm.rect.y + xfrm.rect.h / 2.0,
-        );
-        let mut at = center;
-        space.matrix.map_point(&mut at);
-        // A shape on its side stretches along the group's other axis.
-        let sideways = (xfrm.rotation.rem_euclid(180.0) - 90.0).abs() < 45.0;
-        let (sx, sy) = if sideways {
-            (space.scale.1, space.scale.0)
-        } else {
-            space.scale
-        };
-        let (w, h) = (xfrm.rect.w * sx, xfrm.rect.h * sy);
-        let mirrored = space.flip.0 != space.flip.1;
-        let own = if mirrored {
-            -xfrm.rotation
-        } else {
-            xfrm.rotation
-        };
-        Placed {
-            rect: Rect::new(at.x - w / 2.0, at.y - h / 2.0, w, h),
-            rotation: (space.rotation + own).rem_euclid(360.0),
-            flip: (space.flip.0 != xfrm.flip.0, space.flip.1 != xfrm.flip.1),
-        }
-    }
-
     fn group(
         &mut self,
         ctx: &Ctx<'_>,
@@ -478,7 +522,7 @@ impl Painter<'_> {
             self.tree(ctx, e, &inner, out);
             return;
         };
-        let placed = self.place(&xfrm, space);
+        let placed = space.place(&xfrm);
         shape.kind = "group";
         shape.rect = placed.rect;
         shape.rotation = placed.rotation;
@@ -487,27 +531,12 @@ impl Painter<'_> {
         if self.record {
             self.shapes.push(shape);
         }
-        let ratio = |a: f32, b: f32| if b > 0.0 { a / b } else { 1.0 };
-        let (sx, sy) = (
-            ratio(xfrm.rect.w, xfrm.child.w),
-            ratio(xfrm.rect.h, xfrm.child.h),
-        );
-        let sign = |flipped| if flipped { -1.0 } else { 1.0 };
-        let (cx, cy) = (
-            xfrm.rect.x + xfrm.rect.w / 2.0,
-            xfrm.rect.y + xfrm.rect.h / 2.0,
-        );
-        let own = Transform::from_translate(-xfrm.child.x, -xfrm.child.y)
-            .post_scale(sx, sy)
-            .post_translate(xfrm.rect.x - cx, xfrm.rect.y - cy)
-            .post_scale(sign(xfrm.flip.0), sign(xfrm.flip.1))
-            .post_concat(Transform::from_rotate(xfrm.rotation))
-            .post_translate(cx, cy);
+        let (sx, sy) = xfrm.scale();
         let fill = properties
             .and_then(|p| Paint::child(ctx, p, None))
             .or_else(|| space.fill.clone());
         let inner = Space {
-            matrix: own.post_concat(space.matrix),
+            matrix: xfrm.matrix().post_concat(space.matrix),
             scale: (space.scale.0 * sx, space.scale.1 * sy),
             rotation: placed.rotation,
             flip: placed.flip,
@@ -553,7 +582,7 @@ impl Painter<'_> {
         }) else {
             return;
         };
-        let placed = self.place(&xfrm, space);
+        let placed = space.place(&xfrm);
         let (w, h) = (placed.rect.w, placed.rect.h);
         shape.rect = placed.rect;
         shape.rotation = placed.rotation;
@@ -849,7 +878,7 @@ impl Painter<'_> {
         let (Some(xfrm), Some(data)) = (xfrm, e.path(&["graphic", "graphicData"])) else {
             return;
         };
-        let placed = self.place(&xfrm, space);
+        let placed = space.place(&xfrm);
         let (w, h) = (placed.rect.w, placed.rect.h);
         shape.rect = placed.rect;
         shape.rotation = placed.rotation;

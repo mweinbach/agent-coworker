@@ -128,6 +128,18 @@ impl Package {
         }
     }
 
+    /// Whether both came from the same opened file, whatever has changed since.
+    pub fn is_same_file(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source.0, &other.source.0)
+    }
+
+    /// Whether the file uses the names of the strict variant of the format.
+    pub fn is_strict(&self) -> bool {
+        self.rels("")
+            .iter()
+            .any(|r| r.kind.starts_with(REL_BASE_STRICT))
+    }
+
     pub fn is_signed(&self) -> bool {
         self.names.keys().any(|n| n.starts_with("_xmlsignatures/"))
     }
@@ -351,10 +363,7 @@ impl Package {
         target: &str,
         external: bool,
     ) -> Result<String, String> {
-        let strict = self
-            .rels("")
-            .iter()
-            .any(|r| r.kind.starts_with(REL_BASE_STRICT));
+        let strict = self.is_strict();
         let path = relationship_part_path(owner);
         if !self.has(&path) {
             let root = Element::new("Relationships").with(&[("xmlns", RELS_NS)]);

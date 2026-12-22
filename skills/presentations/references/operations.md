@@ -7,6 +7,7 @@ Each line is one entry of `operations`. Shape ids come from `slides_read`.
 ```text
 {"op": "add_slide", "layout": "Two Content", "title": "Next steps", "position": 2, "ref": "next"}
 {"op": "duplicate_slide", "slide": "s257", "ref": "copy"}
+{"op": "copy_slides", "from_file": "roadmap.pptx", "slides": [2, 3], "position": 4}
 {"op": "move_slide", "slide": "copy", "position": 1}
 {"op": "delete_slide", "slides": ["copy"]}
 {"op": "set_layout", "slide": "next", "layout": "Title Only"}
@@ -16,6 +17,9 @@ Each line is one entry of `operations`. Shape ids come from `slides_read`.
 {"op": "set_transition", "all": true, "type": "fade"}
 {"op": "set_footer", "slide_numbers": true, "footer": "Confidential"}
 ```
+
+- `copy_slides` copies one slide, several, or `all`, from the deck itself or from `from_file`. Slide ids and positions in `slides` are those of the file they come from, and `position` is where the first copy goes.
+- Copies take on the colors, fonts, and slide size of the deck. Each one uses the layout with the same name, or else one of the same kind. If there is none, its own layout comes along. Notes, charts, and pictures come along too. Comments do not.
 
 ## Text
 
@@ -40,12 +44,22 @@ Each line is one entry of `operations`. Shape ids come from `slides_read`.
 {"op": "set_position", "shape": "photo", "x": 700, "y": 300, "rotation": 5}
 {"op": "format_shape", "shape": "start", "fill": "accent1 darker 25%", "line": {"color": "accent1", "thickness": 2, "dash": "dash"}, "shadow": false}
 {"op": "order_shape", "shape": "photo", "to": "back"}
+{"op": "align_shapes", "shapes": ["start", "check"], "to": "middle"}
+{"op": "distribute_shapes", "shapes": ["start", "check", "photo"], "direction": "horizontal"}
+{"op": "group_shapes", "shapes": ["start", "check"], "name": "Flow", "ref": "flow"}
+{"op": "ungroup_shapes", "shape": "flow"}
 {"op": "duplicate_shape", "shape": "start", "x": 100, "y": 340, "ref": "again"}
+{"op": "add_slide", "layout": "Blank", "ref": "detail"}
+{"op": "copy_shapes", "shapes": ["start", "check"], "to_slide": "detail"}
+{"op": "copy_shapes", "from_file": "roadmap.pptx", "slide": 2, "shapes": ["2"], "to_slide": "detail"}
 {"op": "set_alt_text", "shape": "photo", "text": "The team in the new office"}
 {"op": "delete_shape", "shape": "again"}
 ```
 
 - A line made with `from_shape` and `to_shape` stays attached. When one of those shapes moves or changes size, its end moves too. Lines inside a turned or flipped group stay where they are.
+- `copy_shapes` keeps the position. It moves the copies a little when they would cover the originals exactly. Lines between shapes that are copied together stay attached. With `from_file`, the ids are those of the other deck.
+- A single shape is aligned to the slide, and several to each other. Set `relative_to` to `slide` or `selection` to choose. `distribute_shapes` makes the gaps equal: between the outer two shapes, or over the whole slide.
+- Placeholders and tables cannot be grouped, as in PowerPoint. A shape inside a group keeps its id, also after `ungroup_shapes`. Grouping and ungrouping remove the animations of what they change.
 - In some files several shapes share an id. When an operation has to give such shapes new ids, its answer lists them as `new_ids`, from old to new. Use the new ids from then on.
 
 ## Tables and charts

@@ -194,16 +194,16 @@ fn read_legacy(slides: &Slides, choice: Option<&str>) -> Result<Value, String> {
     Ok(json!({ "slide_count": slides.len(), "slides": list, "note": note }))
 }
 
-/// Reads the pictures that `value` names, with the same checks as any other file.
+/// Reads the pictures and decks that `value` names, with the same checks as any other file.
 async fn pictures(ctx: &ToolExecutionContext, value: &Value) -> ToolResult<Files> {
     let mut files = Files::new();
     let mut total = 0;
-    for path in slides::picture_paths(value) {
+    for path in slides::file_paths(value) {
         let bytes = with_file(ctx, &path, |bytes, _| Ok(bytes)).await?;
         total += bytes.len();
         if total > MAX_PICTURE_BYTES {
             return Err(ToolError::Execution(
-                "The pictures are larger than 200 MiB together. Use smaller ones, or add them in several calls."
+                "The pictures and decks are larger than 200 MiB together. Use smaller ones, or add them in several calls."
                     .into(),
             ));
         }
@@ -255,12 +255,16 @@ impl BuiltinTool for SlidesReadTool {
 }
 
 /// What each operation does and the fields it takes. `?` marks a field that can be left out.
-const OPERATIONS: [(&str, &str); 36] = [
+const OPERATIONS: [(&str, &str); 42] = [
     (
         "add_slide",
         "layout (a name from the outline), title?, body?, notes?, position?, ref?. Answers with the ids of the new slide's placeholders",
     ),
     ("duplicate_slide", "slide, position?, ref?"),
+    (
+        "copy_slides",
+        "slide, slides, or all, from_file? (another deck, whose ids they are), position?, ref? (for one slide). Copies take on this deck's theme and layouts",
+    ),
     ("delete_slide", "slide or slides"),
     ("move_slide", "slide, position"),
     ("set_layout", "slide, layout"),
@@ -345,9 +349,29 @@ const OPERATIONS: [(&str, &str); 36] = [
         "format_shape",
         "shape, fill?, line?, shadow?, geometry?, corner_radius?, box settings?",
     ),
-    ("order_shape", "shape, to (front, back, forward, backward)"),
+    (
+        "order_shape",
+        "shape or shapes, to (front, back, forward, backward)",
+    ),
     ("duplicate_shape", "shape, x?, y?, ref?"),
+    (
+        "copy_shapes",
+        "slide, shape or shapes, to_slide? (required with from_file), from_file? (another deck, whose slide and shapes they are), x?, y? (top left of all copies together), ref? (for one shape)",
+    ),
     ("delete_shape", "shape or shapes"),
+    (
+        "align_shapes",
+        "shapes, to (left, center, right, top, middle, bottom), relative_to? (selection or slide)",
+    ),
+    (
+        "distribute_shapes",
+        "shapes, direction, relative_to? (default: selection, whose outer shapes stay)",
+    ),
+    ("group_shapes", "shapes, name?, ref?"),
+    (
+        "ungroup_shapes",
+        "shape or shapes. Answers with the shapes that were inside",
+    ),
     ("set_alt_text", "shape, text?, name?"),
     (
         "set_slide_size",
@@ -541,7 +565,11 @@ fn operation_schema() -> Value {
     })));
     all.extend(fields(json!({
         "x1": { "type": "number" }, "y1": { "type": "number" }, "x2": { "type": "number" }, "y2": { "type": "number" },
-        "to": { "type": "string", "enum": ["front", "back", "forward", "backward"], "description": "In order_shape." },
+        "to": { "type": "string", "enum": ["front", "back", "forward", "backward", "left", "center", "right", "top", "middle", "bottom"], "description": "In order_shape: front, back, forward, or backward. In align_shapes: a side or the middle." },
+        "relative_to": { "type": "string", "enum": ["selection", "slide"], "description": "Arrange shapes among themselves, or within the slide." },
+        "direction": { "type": "string", "enum": ["horizontal", "vertical"], "description": "In distribute_shapes." },
+        "from_file": { "type": "string", "description": "Path to another PowerPoint file to copy from. It does not change." },
+        "to_slide": id("The slide of the edited deck that the copies go on."),
         "from_shape": id("A shape id or 'ref'."),
         "to_shape": id("A shape id or 'ref'."),
         "style": { "type": "string", "enum": ["straight", "elbow", "curved", "medium", "minimal", "grid", "none"], "description": "Lines: straight, elbow, or curved. Tables: medium, minimal, grid, or none." },
@@ -603,7 +631,13 @@ fn edit_deck(
     deck.set_file_kind(name)?;
     let touched: Option<BTreeSet<&str>> = changes
         .iter()
-        .map(|change| change["slide"].as_str())
+        .flat_map(|change| match change["slides"].as_array() {
+            // Several slides, each with an entry of its own.
+            Some(list) if change["op"] == "copy_slides" => {
+                list.iter().map(|new| new["slide"].as_str()).collect()
+            }
+            _ => vec![change["slide"].as_str()],
+        })
         .collect();
     let after = deck.slides()?;
     let checked: Vec<usize> = (0..after.len())
@@ -627,7 +661,7 @@ impl BuiltinTool for SlidesEditTool {
     }
 
     fn description(&self) -> &str {
-        "Edit a PowerPoint presentation (.pptx slide deck) with a list of operations: add, copy, move, or delete slides; change text, shapes, pictures, tables, charts, speaker notes, layouts, backgrounds, footers, and theme colors or fonts. Everything else in the file stays as it was. Get slide and shape ids from slides_read first, and look at the result with slides_render."
+        "Edit a PowerPoint presentation (.pptx slide deck) with a list of operations: add, copy (also from another deck), move, or delete slides; change, align, or group shapes; change text, pictures, tables, charts, speaker notes, layouts, backgrounds, footers, and theme colors or fonts. Everything else in the file stays as it was. Get slide and shape ids from slides_read first, and look at the result with slides_render."
     }
 
     fn input_schema(&self) -> Value {

@@ -374,7 +374,7 @@ pub fn contrast(a: Color, b: Color) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-fn named_color(name: &str) -> Option<Color> {
+pub fn named_color(name: &str) -> Option<Color> {
     // DrawingML shortens these prefixes in some names.
     let mut full = name.to_ascii_lowercase();
     for (short, long) in [("dk", "dark"), ("lt", "light"), ("med", "medium")] {

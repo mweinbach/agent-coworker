@@ -282,6 +282,26 @@ impl Package {
         self.add_rel(owner, kind, url, true)
     }
 
+    /// Copies a relationship to another owner, keeping its id because the copied XML uses it.
+    pub fn relate_as(&mut self, owner: &str, rel: &Rel, target: &str) -> Result<(), String> {
+        let written = if rel.external {
+            target.to_owned()
+        } else {
+            relative_target(owner, target)
+        };
+        let id = self.add_rel(owner, &rel.kind, &written, rel.external)?;
+        let path = relationship_part_path(owner);
+        if let Some(e) = self
+            .edit(&path)?
+            .root
+            .elements_mut()
+            .find(|e| e.attr("Id") == Some(&id))
+        {
+            e.set("Id", rel.id.clone());
+        }
+        Ok(())
+    }
+
     fn add_rel(
         &mut self,
         owner: &str,
@@ -405,10 +425,6 @@ impl Package {
             }
             n += 1;
         }
-    }
-
-    pub fn is_changed(&self) -> bool {
-        !self.changes.is_empty()
     }
 
     /// The package as a file. Parts that did not change are copied without recompressing.

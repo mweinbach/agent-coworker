@@ -9,10 +9,10 @@ use super::theme::{Scheme, contrast, mix, percent};
 use super::xml::Element;
 use super::{emu, geometry::Shade};
 use crate::render::fonts::FontBook;
-use crate::render::image::ImageData;
+use crate::render::image::{ImageData, Recolor};
+use crate::render::pattern;
 use crate::render::{
-    Color, Fill, GradientStop, LineCap, LineJoin, Op, Page, Path, PathBuilder, RasterOptions, Rect,
-    Stroke, Transform, rasterize,
+    Color, Fill, GradientStop, LineCap, LineJoin, Op, Path, PathBuilder, Rect, Stroke, Transform,
 };
 
 /// Pictures are shrunk to this many pixels on the longer side before drawing.
@@ -118,71 +118,38 @@ impl Ctx<'_> {
     }
 
     fn recolor(&self, image: Arc<ImageData>, blip: &Element) -> Arc<ImageData> {
-        let mut out: Option<ImageData> = None;
-        let gray = |p: &[u8]| {
-            (0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])) / 255.0
-        };
+        let mut image = image;
         for effect in blip.elements() {
-            match effect.local() {
-                "grayscl" => {
-                    let image = out.get_or_insert_with(|| (*image).clone());
-                    for p in image.rgba.as_chunks_mut::<4>().0 {
-                        let y = (gray(p) * 255.0).round() as u8;
-                        p[..3].fill(y);
-                    }
-                }
-                "biLevel" => {
-                    let limit = effect.attr("thresh").and_then(percent).unwrap_or(0.5);
-                    let image = out.get_or_insert_with(|| (*image).clone());
-                    for p in image.rgba.as_chunks_mut::<4>().0 {
-                        let y = if gray(p) >= limit { 255 } else { 0 };
-                        p[..3].fill(y);
-                    }
-                }
+            let share = |name| effect.attr(name).and_then(percent);
+            let change = match effect.local() {
+                "grayscl" => Recolor::Grayscale,
+                "biLevel" => Recolor::BlackAndWhite(share("thresh").unwrap_or(0.5)),
                 "duotone" => {
                     let colors: Vec<Color> = effect
                         .elements()
                         .filter_map(|e| self.scheme.color(e, None))
                         .collect();
-                    if let [dark, light] = colors[..] {
-                        let image = out.get_or_insert_with(|| (*image).clone());
-                        for p in image.rgba.as_chunks_mut::<4>().0 {
-                            let c = mix(dark, light, gray(p));
-                            p[..3].copy_from_slice(&[c.r, c.g, c.b]);
-                        }
-                    }
+                    let [dark, light] = colors[..] else { continue };
+                    Recolor::Duotone(dark, light)
                 }
-                "lum" => {
-                    let bright = effect.attr("bright").and_then(percent).unwrap_or(0.0);
-                    let contrast = effect.attr("contrast").and_then(percent).unwrap_or(0.0);
-                    let image = out.get_or_insert_with(|| (*image).clone());
-                    for p in image.rgba.as_chunks_mut::<4>().0 {
-                        for c in &mut p[..3] {
-                            let v = f32::from(*c) / 255.0;
-                            let v = (v - 0.5) * (1.0 + contrast) + 0.5 + bright;
-                            *c = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-                        }
-                    }
-                }
+                "lum" => Recolor::Luminance {
+                    brightness: share("bright").unwrap_or(0.0),
+                    contrast: share("contrast").unwrap_or(0.0),
+                },
                 "clrChange" => {
-                    let color = |name| {
-                        effect
-                            .child(name)
-                            .and_then(|e| self.scheme.child_color(e, None))
-                    };
-                    if let (Some(from), Some(to)) = (color("clrFrom"), color("clrTo")) {
-                        let image = out.get_or_insert_with(|| (*image).clone());
-                        for p in image.rgba.as_chunks_mut::<4>().0 {
-                            if p[..3] == [from.r, from.g, from.b] {
-                                *p = [to.r, to.g, to.b, to.a];
-                            }
-                        }
+                    let from = effect
+                        .child("clrFrom")
+                        .and_then(|e| self.scheme.child_color(e, None));
+                    if let Some(from) = from {
+                        image = Arc::new(image.without_color(from));
                     }
+                    continue;
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            image = Arc::new(image.recolored(&change));
         }
-        out.map_or(image, Arc::new)
+        image
     }
 }
 
@@ -445,15 +412,10 @@ impl Paint {
                 Focus::Rect(to) => out.push(clipped(square_gradient(area, to, &stops), 1.0)),
             },
             Self::Pattern { name, front, back } => {
-                if let Some(image) = pattern(&name, front, back, area) {
-                    let op = Op::Image {
-                        rect: area,
-                        image: Arc::new(image),
-                        crop: None,
-                        opacity: 1.0,
-                    };
-                    out.push(clipped(vec![op], 1.0));
-                }
+                // Unknown names look like an even mix.
+                let fill = pattern::fill(&name, front, back)
+                    .or_else(|| pattern::fill("pct50", front, back));
+                out.extend(fill.map(plain));
             }
             Self::Picture {
                 image,
@@ -658,95 +620,6 @@ fn square_gradient(area: Rect, to: Rect, stops: &[GradientStop]) -> Vec<Op> {
         }));
     }
     out
-}
-
-/// Office pattern fills as repeating 8 by 8 pixel tiles.
-fn pattern(name: &str, front: Color, back: Color, area: Rect) -> Option<ImageData> {
-    const BAYER: [[u8; 8]; 8] = [
-        [0, 32, 8, 40, 2, 34, 10, 42],
-        [48, 16, 56, 24, 50, 18, 58, 26],
-        [12, 44, 4, 36, 14, 46, 6, 38],
-        [60, 28, 52, 20, 62, 30, 54, 22],
-        [3, 35, 11, 43, 1, 33, 9, 41],
-        [51, 19, 59, 27, 49, 17, 57, 25],
-        [15, 47, 7, 39, 13, 45, 5, 37],
-        [63, 31, 55, 23, 61, 29, 53, 21],
-    ];
-    let share = name.strip_prefix("pct").and_then(|n| n.parse::<u32>().ok());
-    let on = |x: usize, y: usize| -> bool {
-        if let Some(share) = share {
-            return u32::from(BAYER[y][x]) * 100 < share * 64;
-        }
-        let down = (x + 8 - y) % 8;
-        let up = (x + y) % 8;
-        match name {
-            "horz" => y == 0,
-            "vert" => x == 0,
-            "ltHorz" => y.is_multiple_of(4),
-            "ltVert" => x.is_multiple_of(4),
-            "dkHorz" => y % 4 < 2,
-            "dkVert" => x % 4 < 2,
-            "narHorz" => y.is_multiple_of(2),
-            "narVert" => x.is_multiple_of(2),
-            "dashHorz" => (y == 0 && x < 4) || (y == 4 && x >= 4),
-            "dashVert" => (x == 0 && y < 4) || (x == 4 && y >= 4),
-            "cross" => x == 0 || y == 0,
-            "smGrid" => x.is_multiple_of(4) || y.is_multiple_of(4),
-            "lgGrid" => x == 0 || y == 0,
-            "dotGrid" => (x == 0 && y.is_multiple_of(2)) || (y == 0 && x.is_multiple_of(2)),
-            "dnDiag" => down == 0,
-            "upDiag" => up == 7,
-            "ltDnDiag" => down.is_multiple_of(4),
-            "ltUpDiag" => up % 4 == 3,
-            "dkDnDiag" => down % 4 < 2,
-            "dkUpDiag" => up % 4 < 2,
-            "wdDnDiag" => down < 3,
-            "wdUpDiag" => up < 3,
-            "dashDnDiag" => down.is_multiple_of(4) && y < 4,
-            "dashUpDiag" => up % 4 == 3 && y < 4,
-            "diagCross" | "openDmnd" | "dotDmnd" => {
-                (down == 0 || up == 7) && (name != "dotDmnd" || x.is_multiple_of(2))
-            }
-            "smCheck" => (x / 2 + y / 2).is_multiple_of(2),
-            "lgCheck" => (x / 4 + y / 4).is_multiple_of(2),
-            "trellis" => y.is_multiple_of(2) || (x + y / 2 * 2) % 4 < 2,
-            "solidDmnd" => x.abs_diff(4) + y.abs_diff(4) < 4,
-            "horzBrick" => y.is_multiple_of(4) || (y < 4 && x == 0) || (y >= 4 && x == 4),
-            "diagBrick" => up == 7 || (down == 0 && y < 4),
-            "weave" => down.is_multiple_of(4) || (up % 4 == 3 && x.is_multiple_of(2)),
-            "plaid" => (y < 4 && (x + y).is_multiple_of(2)) || (y >= 4 && x < 4),
-            "sphere" => {
-                let d = x.abs_diff(3) + y.abs_diff(3);
-                (2..5).contains(&d)
-            }
-            "shingle" => up == 7 || (y == 4 && x < 4),
-            "wave" => (y % 4 == 1 && x % 4 < 2) || (y % 4 == 2 && x % 4 >= 2),
-            "zigZag" => y % 4 == if x < 4 { x } else { 7 - x },
-            "divot" => (x == 1 && y == 1) || (x == 5 && y == 5),
-            "smConfetti" | "lgConfetti" => BAYER[(y * 3 + x) % 8][(x * 5 + y) % 8] < 12,
-            _ => BAYER[y][x] < 32,
-        }
-    };
-    // One pattern pixel is 0.75 points. Drawing two pixels for each keeps edges crisp.
-    let size = |length: f32| (length / 0.75).ceil().clamp(1.0, 1400.0) as u32;
-    let (cols, rows) = (size(area.w), size(area.h));
-    let (width, height) = (cols * 2, rows * 2);
-    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let c = if on(x / 2 % 8, y / 2 % 8) {
-                front
-            } else {
-                back
-            };
-            rgba.extend([c.r, c.g, c.b, c.a]);
-        }
-    }
-    (!rgba.is_empty()).then_some(ImageData {
-        width,
-        height,
-        rgba,
-    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1056,31 +929,49 @@ pub fn effects_below(ctx: &Ctx<'_>, effects: &Element, ops: &[Op], area: Rect) -
                 let angle = (effect.num("dir").unwrap_or(0.0) / 60_000.0).to_radians();
                 let distance = get("dist");
                 let scale = |name| effect.attr(name).and_then(percent).unwrap_or(1.0);
-                out.extend(silhouette(
-                    ops,
-                    area,
+                let shadow = Op::Shadow {
+                    ops: ops.to_vec(),
                     color,
-                    get("blurRad"),
-                    0.0,
-                    (distance * angle.cos(), distance * angle.sin()),
-                    (scale("sx"), scale("sy")),
-                    effect.attr("algn").unwrap_or("b"),
-                ));
+                    offset: (distance * angle.cos(), distance * angle.sin()),
+                    blur: get("blurRad").clamp(0.0, 200.0),
+                };
+                let (sx, sy) = (scale("sx"), scale("sy"));
+                if (sx, sy) == (1.0, 1.0) {
+                    out.push(shadow);
+                    continue;
+                }
+                // A larger or smaller shadow grows from the side it is aligned to.
+                let align = effect.attr("algn").unwrap_or("b");
+                let place = |start: f32, size: f32, low: char, high: char| {
+                    if align.contains(low) {
+                        start
+                    } else if align.contains(high) {
+                        start + size
+                    } else {
+                        start + size / 2.0
+                    }
+                };
+                let (x, y) = if align == "ctr" {
+                    (area.x + area.w / 2.0, area.y + area.h / 2.0)
+                } else {
+                    (
+                        place(area.x, area.w, 'l', 'r'),
+                        place(area.y, area.h, 't', 'b'),
+                    )
+                };
+                out.push(Op::Group {
+                    transform: Transform::from_row(sx, 0.0, 0.0, sy, x - x * sx, y - y * sy),
+                    clip: None,
+                    opacity: 1.0,
+                    ops: vec![shadow],
+                });
             }
-            "glow" => {
-                let color = ctx.scheme.child_color(effect, None).unwrap_or(Color::BLACK);
-                let radius = effect.attr("rad").map_or(0.0, emu);
-                out.extend(silhouette(
-                    ops,
-                    area,
-                    color,
-                    radius,
-                    radius * 0.6,
-                    (0.0, 0.0),
-                    (1.0, 1.0),
-                    "ctr",
-                ));
-            }
+            "glow" => out.push(Op::Shadow {
+                ops: ops.to_vec(),
+                color: ctx.scheme.child_color(effect, None).unwrap_or(Color::BLACK),
+                offset: (0.0, 0.0),
+                blur: effect.attr("rad").map_or(0.0, emu).clamp(0.0, 200.0),
+            }),
             "innerShdw" => ctx.note("Inner shadows are not drawn."),
             "reflection" => ctx.note("Reflections are not drawn."),
             "softEdge" => ctx.note("Soft edges are drawn sharp."),
@@ -1088,136 +979,6 @@ pub fn effects_below(ctx: &Ctx<'_>, effects: &Element, ops: &[Op], area: Rect) -
         }
     }
     out
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one value for each setting of the effect"
-)]
-fn silhouette(
-    ops: &[Op],
-    area: Rect,
-    color: Color,
-    blur: f32,
-    grow: f32,
-    offset: (f32, f32),
-    scale: (f32, f32),
-    align: &str,
-) -> Option<Op> {
-    let blur = blur.clamp(0.0, 200.0);
-    let margin = blur * 1.5 + grow + 2.0;
-    let frame = Rect::new(
-        area.x - margin,
-        area.y - margin,
-        area.w + margin * 2.0,
-        area.h + margin * 2.0,
-    );
-    if color.a == 0 || !(frame.w * frame.h).is_finite() {
-        return None;
-    }
-    let pixels_per_point = (900.0 / frame.w.max(frame.h)).min(1.6);
-    let mut page = Page::new(frame.w, frame.h);
-    page.background = Color {
-        a: 0,
-        ..Color::WHITE
-    };
-    page.ops.push(Op::Group {
-        transform: Transform::from_translate(-frame.x, -frame.y),
-        clip: None,
-        opacity: 1.0,
-        ops: ops.to_vec(),
-    });
-    let raster = rasterize(
-        &page,
-        RasterOptions {
-            scale: pixels_per_point,
-            max_side: 1000,
-        },
-    )
-    .ok()?;
-    let (w, h) = (raster.width as usize, raster.height as usize);
-    let mut alpha: Vec<f32> = raster
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| f32::from(p[3]))
-        .collect();
-    if grow > 0.0 {
-        let reach = (grow * pixels_per_point).round() as usize;
-        spread(&mut alpha, w, h, reach, f32::max, |v, _| v);
-    }
-    let reach = (blur * pixels_per_point / 3.0).round() as usize;
-    if reach > 0 {
-        for _ in 0..3 {
-            spread(&mut alpha, w, h, reach, |a, b| a + b, |v, n| v / n as f32);
-        }
-    }
-    let strength = f32::from(color.a) / 255.0;
-    let rgba = alpha
-        .iter()
-        .flat_map(|a| {
-            [
-                color.r,
-                color.g,
-                color.b,
-                (a * strength).clamp(0.0, 255.0).round() as u8,
-            ]
-        })
-        .collect();
-    let anchor_x = match align {
-        "tl" | "l" | "bl" => area.x,
-        "tr" | "r" | "br" => area.x + area.w,
-        _ => area.x + area.w / 2.0,
-    };
-    let anchor_y = match align {
-        "tl" | "t" | "tr" => area.y,
-        "l" | "ctr" | "r" => area.y + area.h / 2.0,
-        _ => area.y + area.h,
-    };
-    Some(Op::Image {
-        image: Arc::new(ImageData {
-            width: raster.width,
-            height: raster.height,
-            rgba,
-        }),
-        rect: Rect::new(
-            anchor_x + (frame.x - anchor_x) * scale.0 + offset.0,
-            anchor_y + (frame.y - anchor_y) * scale.1 + offset.1,
-            frame.w * scale.0.abs(),
-            frame.h * scale.1.abs(),
-        ),
-        crop: None,
-        opacity: 1.0,
-    })
-}
-
-/// Combines each value with its neighbors within `reach`, first along rows and then columns.
-fn spread(
-    values: &mut [f32],
-    w: usize,
-    h: usize,
-    reach: usize,
-    join: impl Fn(f32, f32) -> f32,
-    finish: impl Fn(f32, usize) -> f32,
-) {
-    let mut line = Vec::with_capacity(w.max(h));
-    let mut pass = |start: usize, step: usize, count: usize| {
-        line.clear();
-        line.extend((0..count).map(|i| values[start + i * step]));
-        for i in 0..count {
-            let from = i.saturating_sub(reach);
-            let to = (i + reach).min(count - 1);
-            let total = line[from..=to].iter().copied().fold(0.0, &join);
-            values[start + i * step] = finish(total, reach * 2 + 1);
-        }
-    };
-    for y in 0..h {
-        pass(y * w, 1, w);
-    }
-    for x in 0..w {
-        pass(x, w, h);
-    }
 }
 
 /// Black or white, whichever reads better on `background`.

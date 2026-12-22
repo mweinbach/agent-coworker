@@ -1,24 +1,33 @@
 //! Presentations: reading, editing, and drawing slides.
 
 mod chart;
+mod check;
+mod create;
 mod deck;
 mod draw;
+mod edit;
 mod geometry;
 mod number;
 mod package;
 mod paint;
 mod ppt;
+mod read;
 mod table;
 #[cfg(test)]
 mod tests;
 mod text;
 mod theme;
+mod themes;
 mod xml;
 
 use crate::render::{LaidOut, LaidOutPage, PageSelection};
 
+pub use check::Issue;
+pub use create::{THEMES, create};
 pub use deck::{Deck, SlideRef};
 pub use draw::{DrawOptions, DrawnSlide, ShapeBox, TextFit};
+pub use edit::{Files, OPERATIONS, picture_paths};
+pub use read::ReadOptions;
 
 /// A length from the file in points. Plain numbers are English Metric Units.
 fn emu(raw: &str) -> f32 {

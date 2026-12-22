@@ -5,6 +5,7 @@ use super::emu;
 use super::paint::{Ctx, Paint};
 use super::theme::percent;
 use super::xml::Element;
+use crate::render::symbols;
 use crate::render::text::{
     Align, LineHeight, ParagraphLayout, ParagraphOptions, TabAlign, TabStop, TextRun, TextStyle,
     layout_paragraph, measure,
@@ -188,7 +189,7 @@ impl RunProps {
             highlight: self.highlight,
             baseline_shift: self.baseline * size,
             letter_spacing: self.spacing * scale,
-            link: None,
+            ..TextStyle::default()
         }
     }
 }
@@ -861,52 +862,16 @@ fn add_runs(
 
 /// Text for a bullet character, and whether its own font should draw it. Symbol fonts put pictures
 /// on ordinary letters, so those are replaced by the matching Unicode characters.
-fn symbol_text(c: &str, font: Option<&str>) -> (String, bool) {
-    let family = font.unwrap_or_default().to_lowercase();
-    let code = c.chars().next().map_or(0, u32::from);
-    let code = if (0xf000..0xf100).contains(&code) {
-        code - 0xf000
-    } else {
-        code
-    };
-    let mapped = match family.as_str() {
-        "wingdings" => match code {
-            0x6c => "●",
-            0x6e => "■",
-            0x6f => "□",
-            0x70 => "❐",
-            0x71 => "❑",
-            0x72 => "❒",
-            0x73 => "⬧",
-            0x74 => "⧫",
-            0x75 => "◆",
-            0x76 => "❖",
-            0x77 => "⬥",
-            0x9f | 0x2022 => "•",
-            0xa1 => "○",
-            0xa7 => "▪",
-            0xa8 => "◻",
-            0xd8 => "➢",
-            0xe0 => "→",
-            0xe8 => "➔",
-            0xf0 => "⇨",
-            0xfb => "✗",
-            0xfc => "✓",
-            0xfd => "☒",
-            0xfe => "☑",
-            _ => "▪",
-        },
-        "wingdings 2" => match code {
-            0x50 => "✓",
-            0x52 => "☑",
-            0x97 => "●",
-            _ => "•",
-        },
-        "wingdings 3" => "▶",
-        "symbol" if code == 0xb7 => "•",
-        _ => return (c.to_owned(), font.is_some()),
-    };
-    (mapped.to_owned(), false)
+fn symbol_text(text: &str, font: Option<&str>) -> (String, bool) {
+    let font = font.unwrap_or_default().trim();
+    if font.eq_ignore_ascii_case("wingdings 3") {
+        return ("▶".into(), false);
+    }
+    let first = text.chars().next();
+    match first.and_then(|c| symbols::unicode(font, c)) {
+        Some(c) => (c.into(), false),
+        None => (text.into(), true),
+    }
 }
 
 fn number_text(kind: &str, n: u32) -> String {
@@ -992,7 +957,7 @@ mod tests {
     #[test]
     fn symbol_bullets_become_ordinary_characters() {
         assert_eq!(symbol_text("§", Some("Wingdings")).0, "▪");
-        assert_eq!(symbol_text("\u{f0fc}", Some("Wingdings")).0, "✓");
+        assert_eq!(symbol_text("\u{f0fc}", Some("Wingdings")).0, "✔");
         assert_eq!(symbol_text("–", Some("Arial")), ("–".to_owned(), true));
     }
 }

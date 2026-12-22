@@ -17,6 +17,8 @@ pub struct DrawnTable {
     pub fit: Option<TextFit>,
 }
 
+/// The style new tables get.
+pub const MEDIUM_STYLE: &str = MEDIUM_STYLE_2[1].0;
 /// Built-in styles PowerPoint knows without the file spelling them out, by id and accent.
 const MEDIUM_STYLE_2: &[(&str, &str)] = &[
     ("{073A0DAA-6AF3-43AB-8588-CEC1D06C72B9}", "dk1"),
@@ -27,7 +29,7 @@ const MEDIUM_STYLE_2: &[(&str, &str)] = &[
     ("{7DF18680-E054-41AD-8BC1-D1AEF772440D}", "accent5"),
     ("{93296810-A885-4BE3-A3E7-6D5BEEA58F35}", "accent6"),
 ];
-const PLAIN_GRID: &str = "{5940675A-B579-460E-94D1-54222C63F5DA}";
+pub const PLAIN_GRID: &str = "{5940675A-B579-460E-94D1-54222C63F5DA}";
 
 /// Finds a table style in the file, or builds the built-in one.
 fn table_style(ctx: &Ctx<'_>, id: &str) -> Option<Arc<XmlDoc>> {
@@ -356,6 +358,7 @@ pub fn draw(
         smallest: if smallest.is_finite() { smallest } else { 0.0 },
         color,
         is_empty,
+        area: Rect::new(0.0, 0.0, width, height),
     };
     DrawnTable {
         columns,
@@ -367,8 +370,8 @@ pub fn draw(
 /// Border lines between cells. A cell's own border wins over one from the table style.
 struct Edges {
     columns: usize,
-    horizontal: Vec<Option<(bool, Line)>>,
-    vertical: Vec<Option<(bool, Line)>>,
+    horizontal: Vec<Option<(u8, Line)>>,
+    vertical: Vec<Option<(u8, Line)>>,
 }
 
 impl Edges {
@@ -380,9 +383,10 @@ impl Edges {
         }
     }
 
-    fn set(slot: &mut Option<(bool, Line)>, own: bool, line: &Line) {
-        if own || !slot.as_ref().is_some_and(|(own, _)| *own) {
-            *slot = Some((own, line.clone()));
+    /// Of two cells that share an edge, the more specific setting wins, and then the later cell.
+    fn set(slot: &mut Option<(u8, Line)>, rank: u8, line: &Line) {
+        if slot.as_ref().is_none_or(|(old, _)| rank >= *old) {
+            *slot = Some((rank, line.clone()));
         }
     }
 
@@ -446,7 +450,7 @@ fn cell_edges(ctx: &Ctx<'_>, cell: &Cell<'_>, rows: usize, columns: usize, edges
                 let index = reference.attr("idx")?.parse().ok()?;
                 line.apply(ctx, theme.line(index)?, color.or(Some(Color::BLACK)));
             }
-            Some(line)
+            Some((u8::from(!whole), line))
         })
     };
     let (bottom, right) = (cell.row + cell.row_span, cell.column + cell.column_span);
@@ -454,12 +458,11 @@ fn cell_edges(ctx: &Ctx<'_>, cell: &Cell<'_>, rows: usize, columns: usize, edges
         ("lnT", "top", "insideH", cell.row, cell.row == 0),
         ("lnB", "bottom", "insideH", bottom, bottom == rows),
     ] {
-        let own = explicit(name);
-        let is_own = own.is_some();
-        if let Some(line) = own.or_else(|| styled(outer, inner, at_edge)) {
+        let own = explicit(name).map(|line| (2, line));
+        if let Some((rank, line)) = own.or_else(|| styled(outer, inner, at_edge)) {
             for column in cell.column..right {
                 let slot = &mut edges.horizontal[row * columns + column];
-                Edges::set(slot, is_own, &line);
+                Edges::set(slot, rank, &line);
             }
         }
     }
@@ -467,12 +470,11 @@ fn cell_edges(ctx: &Ctx<'_>, cell: &Cell<'_>, rows: usize, columns: usize, edges
         ("lnL", "left", "insideV", cell.column, cell.column == 0),
         ("lnR", "right", "insideV", right, right == columns),
     ] {
-        let own = explicit(name);
-        let is_own = own.is_some();
-        if let Some(line) = own.or_else(|| styled(outer, inner, at_edge)) {
+        let own = explicit(name).map(|line| (2, line));
+        if let Some((rank, line)) = own.or_else(|| styled(outer, inner, at_edge)) {
             for row in cell.row..bottom {
                 let slot = &mut edges.vertical[row * (columns + 1) + column];
-                Edges::set(slot, is_own, &line);
+                Edges::set(slot, rank, &line);
             }
         }
     }

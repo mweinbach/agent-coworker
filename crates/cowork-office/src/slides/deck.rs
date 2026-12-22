@@ -37,7 +37,10 @@ pub struct Chain {
 
 impl Deck {
     pub fn open(bytes: &[u8]) -> Result<Self, String> {
-        let package = Package::open(bytes)?;
+        Self::of(Package::open(bytes)?)
+    }
+
+    pub(super) fn of(package: Package) -> Result<Self, String> {
         let main = package
             .related("", "officeDocument")
             .unwrap_or_else(|| "ppt/presentation.xml".into());
@@ -46,6 +49,11 @@ impl Deck {
             return Err("This is not a PowerPoint file.".into());
         }
         Ok(deck)
+    }
+
+    /// The deck as a file.
+    pub fn save(&self) -> Result<Vec<u8>, String> {
+        self.package.save()
     }
 
     pub fn main_xml(&self) -> Result<Arc<XmlDoc>, String> {

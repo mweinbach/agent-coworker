@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use super::deck::{Chain, Deck, Placeholder, non_visual, shape_tree};
 use super::geometry::{Geometry, custom, preset, read_adjusts};
-use super::paint::{Ctx, Line, Paint, Shared, effects_below, inset_rect};
+use super::paint::{Ctx, Line, Paint, Shared, effects_below};
 use super::text::{BodyProps, Fields, Levels, TextLayout, layout_body};
 use super::xml::Element;
 use super::{chart, emu, table};
@@ -25,6 +25,8 @@ pub struct TextFit {
     pub smallest: f32,
     pub color: Option<Color>,
     pub is_empty: bool,
+    /// Where the words are on the slide, before the shape's rotation.
+    pub area: Rect,
 }
 
 /// A slide shape as drawn.
@@ -282,20 +284,22 @@ fn background_paint(ctx: &Ctx<'_>, bg: &Element) -> Option<Paint> {
     Paint::read(ctx, style, color).filter(|p| !p.is_none())
 }
 
+/// Whether a branch of `mc:AlternateContent` holds shapes this code can draw.
+pub fn can_draw(branch: &Element) -> bool {
+    branch.elements().any(|c| match c.local() {
+        "sp" | "pic" | "grpSp" | "cxnSp" => true,
+        "graphicFrame" => c
+            .path(&["graphic", "graphicData"])
+            .and_then(|d| d.attr("uri"))
+            .is_some_and(|uri| !uri.contains("chartex")),
+        _ => false,
+    })
+}
+
 /// Picks the part of `mc:AlternateContent` that can be drawn.
 fn alternative(e: &Element) -> impl Iterator<Item = &Element> {
-    let drawable = |e: &&Element| {
-        e.elements().any(|c| match c.local() {
-            "sp" | "pic" | "grpSp" | "cxnSp" => true,
-            "graphicFrame" => c
-                .path(&["graphic", "graphicData"])
-                .and_then(|d| d.attr("uri"))
-                .is_some_and(|uri| !uri.contains("chartex")),
-            _ => false,
-        })
-    };
     e.child("Choice")
-        .filter(drawable)
+        .filter(|e| can_draw(e))
         .or_else(|| e.child("Fallback"))
         .into_iter()
         .flat_map(|c| c.elements())
@@ -597,7 +601,7 @@ impl Painter<'_> {
         let mut text_ops = Vec::new();
         if let Some(body) = e.child("txBody") {
             let text = self.text(ctx, body, &layers, style, &geometry, &placed, None);
-            shape.text = Some(fit_of(&text.0));
+            shape.text = Some(fit_of(&text.0, placed.rect));
             text_ops = text.1;
         }
         if self.options.prompts
@@ -781,7 +785,10 @@ impl Painter<'_> {
             let drawn = table::draw(ctx, tbl, &levels, w, &fields, &mut local);
             // Rows grow with their text, so the table can be taller than the file says.
             shape.rect.h = drawn.rows.iter().sum::<f32>().max(1.0);
-            shape.text = drawn.fit;
+            shape.text = drawn.fit.map(|fit| TextFit {
+                area: shape.rect,
+                ..fit
+            });
             shape.grid = Some((drawn.columns, drawn.rows));
         } else if let Some(reference) = data.child("chart") {
             shape.kind = "chart";
@@ -948,31 +955,67 @@ pub fn text_settings(
     (levels, props)
 }
 
-fn fit_of(text: &TextLayout) -> TextFit {
-    fn first_glyphs(ops: &[Op], size: &mut f32, color: &mut Option<Color>) {
+/// How the text fits. `origin` is the shape's place on the slide.
+fn fit_of(text: &TextLayout, origin: Rect) -> TextFit {
+    struct Seen {
+        smallest: f32,
+        color: Option<Color>,
+        /// Left, top, right, and bottom.
+        edges: Option<[f32; 4]>,
+    }
+    fn visit(ops: &[Op], place: Transform, seen: &mut Seen) {
         for op in ops {
             match op {
                 Op::Glyphs(run) if !run.text.trim().is_empty() => {
-                    *size = size.min(run.size);
-                    color.get_or_insert(run.color);
+                    seen.smallest = seen.smallest.min(run.size);
+                    seen.color.get_or_insert(run.color);
+                    let corners = [
+                        (run.x, run.y - run.size * 0.8),
+                        (run.x + run.width, run.y + run.size * 0.2),
+                    ];
+                    for (x, y) in corners {
+                        let mut point = tiny_skia::Point::from_xy(x, y);
+                        place.map_point(&mut point);
+                        let (x, y) = (point.x, point.y);
+                        let [l, t, r, b] = seen.edges.unwrap_or([x, y, x, y]);
+                        seen.edges = Some([l.min(x), t.min(y), r.max(x), b.max(y)]);
+                    }
                 }
-                Op::Group { ops, .. } => first_glyphs(ops, size, color),
+                Op::Group { ops, transform, .. } => {
+                    visit(ops, place.pre_concat(*transform), seen);
+                }
                 _ => {}
             }
         }
     }
-    let mut smallest = f32::INFINITY;
-    let mut color = None;
-    first_glyphs(&text.ops, &mut smallest, &mut color);
+    let mut seen = Seen {
+        smallest: f32::INFINITY,
+        color: None,
+        edges: None,
+    };
+    visit(
+        &text.ops,
+        Transform::from_translate(origin.x, origin.y),
+        &mut seen,
+    );
     TextFit {
         height: text.height,
         room: text.room,
         width: text.width,
         width_room: text.width_room,
         lines: text.lines,
-        smallest: if smallest.is_finite() { smallest } else { 0.0 },
-        color,
+        smallest: if seen.smallest.is_finite() {
+            seen.smallest
+        } else {
+            0.0
+        },
+        color: seen.color,
         is_empty: text.is_empty,
+        area: seen
+            .edges
+            .map_or(Rect::new(origin.x, origin.y, 0.0, 0.0), |[l, t, r, b]| {
+                Rect::new(l, t, r - l, b - t)
+            }),
     }
 }
 
@@ -1005,9 +1048,4 @@ fn missing_picture(area: Rect) -> Vec<Op> {
         stroke: Some(Stroke::solid(gray, 0.75)),
     }));
     out
-}
-
-/// The visible part of a picture as fractions, for tools that report crops.
-pub fn crop_of(e: &Element) -> Rect {
-    inset_rect(e.path(&["blipFill", "srcRect"]))
 }

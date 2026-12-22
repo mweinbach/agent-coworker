@@ -2295,10 +2295,11 @@ fn draw_axis(
     let writer = Writer::new(ctx, &apply_text(ctx, base, Some(axis.element)));
     let gap = 4.0;
     // Labels sit at the low side unless the axis itself is on the other one.
+    let turned = other.is_some_and(|o| o.reversed);
     let high = match position {
-        "low" => false,
-        "high" => true,
-        _ => crossing > 0.99 && (axis.far || other.is_some_and(|o| o.reversed)),
+        "low" => turned,
+        "high" => !turned,
+        _ => crossing > 0.99 && (axis.far || turned),
     };
     let edge = if matches!(position, "low" | "high") {
         if vertical {

@@ -672,3 +672,75 @@ fn table_cells_can_be_typed_in() {
             .contains("row 6")
     );
 }
+
+#[test]
+fn reading_a_part_again_does_not_use_up_the_limit() {
+    // Zeros pack well, so the file stays small. PNG allows data after its end.
+    let mut deck = build(json!([{ "layout": "picture", "title": "T", "picture": "photo.png" }]));
+    let is_picture = |n: &String| n.contains("media");
+    let picture = deck.package.part_names().into_iter().find(is_picture);
+    let picture = picture.unwrap();
+    let mut bytes = deck.package.bytes(&picture).unwrap().to_vec();
+    bytes.resize(40 << 20, 0);
+    deck.package.put_bytes(&picture, bytes);
+    let mut deck = Deck::open(&deck.save().unwrap()).unwrap();
+    let part = deck.slides().unwrap()[0].part.clone();
+    for i in 0..30 {
+        let page = deck.draw(&part, 1, DrawOptions::default()).unwrap().page;
+        assert!(format!("{page:?}").contains("Image"), "drawing {i}");
+        deck = deck.clone();
+        deck.edit(
+            &[json!({ "op": "set_position", "slide": 1, "shape": "2", "x": 50 + i })],
+            &files(),
+        )
+        .unwrap();
+    }
+    edited(deck, json!([{ "op": "duplicate_slide", "slide": 1 }]));
+}
+
+#[test]
+fn a_file_that_unpacks_to_too_much_is_still_refused() {
+    let mut deck = build(json!([{ "title": "T", "body": "b" }]));
+    for i in 0..5 {
+        let name = format!("ppt/media/image{i}.png");
+        deck.package.put_bytes(&name, vec![0; 60 << 20]);
+    }
+    let Ok(deck) = deck.save().and_then(|bytes| Deck::open(&bytes)) else {
+        return;
+    };
+    let read = |i: usize| {
+        deck.clone()
+            .package
+            .bytes(&format!("ppt/media/image{i}.png"))
+    };
+    assert!((0..5).any(|i| read(i).is_err()));
+}
+
+#[test]
+fn part_names_may_differ_in_case() {
+    use std::io::{Cursor, Read, Write};
+    let bytes = build(json!([{ "title": "T", "body": "b" }])).save();
+    let mut old = zip::ZipArchive::new(Cursor::new(bytes.unwrap())).unwrap();
+    let mut new = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..old.len() {
+        let mut entry = old.by_index(i).unwrap();
+        let name = entry
+            .name()
+            .unwrap()
+            .replace("slides/slide1.xml", "slides/Slide1.xml");
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        new.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        new.write_all(&bytes).unwrap();
+    }
+    let deck = Deck::open(&new.finish().unwrap().into_inner()).unwrap();
+    let count = deck.package.part_names().len();
+    let (deck, _) = edited(
+        deck,
+        json!([{ "op": "set_text", "slide": 1, "shape": "2", "text": "New" }]),
+    );
+    assert_eq!(titles(&deck), ["New"]);
+    assert_eq!(deck.package.part_names().len(), count);
+    assert_sound(&deck);
+}

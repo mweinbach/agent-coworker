@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read as _, Write as _};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zip::write::SimpleFileOptions;
@@ -11,7 +10,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use super::xml::{Element, XmlDoc};
 use crate::zip_guard::{
-    MAX_OOXML_ENTRY_BYTES, MAX_OOXML_TOTAL_READ_BYTES, open_bounded_zip, relationship_part_path,
+    MAX_OOXML_ENTRY_BYTES, MAX_OOXML_UNCOMPRESSED_BYTES, open_bounded_zip, relationship_part_path,
     resolve_relationship_target,
 };
 
@@ -51,6 +50,14 @@ enum Change {
     Deleted,
 }
 
+/// Unpacked parts of the archive. Every copy of a package shares them, so each part is unpacked
+/// once, and a limit on their total size holds for the file rather than for a long session.
+#[derive(Default)]
+struct Unpacked {
+    parts: HashMap<String, Arc<[u8]>>,
+    total: usize,
+}
+
 pub struct Package {
     source: Bytes,
     archive: ZipArchive<Cursor<Bytes>>,
@@ -58,7 +65,7 @@ pub struct Package {
     names: Arc<HashMap<String, String>>,
     changes: BTreeMap<String, Change>,
     parsed: Mutex<HashMap<String, Arc<XmlDoc>>>,
-    read: AtomicU64,
+    unpacked: Arc<Mutex<Unpacked>>,
 }
 
 impl Clone for Package {
@@ -69,30 +76,35 @@ impl Clone for Package {
             names: self.names.clone(),
             changes: self.changes.clone(),
             parsed: Mutex::new(self.cache().clone()),
-            read: AtomicU64::new(self.read.load(Ordering::Relaxed)),
+            unpacked: self.unpacked.clone(),
         }
     }
 }
 
+/// Lowercase part names to the names in the archive. No two may differ only in case.
+fn part_names_of(bytes: &[u8]) -> Result<HashMap<String, String>, String> {
+    let mut map = HashMap::new();
+    for name in open_bounded_zip(bytes)?.part_names() {
+        if map.insert(name.to_lowercase(), name.clone()).is_some() {
+            return Err("The presentation contains duplicate parts.".into());
+        }
+    }
+    Ok(map)
+}
+
 impl Package {
     pub fn open(bytes: &[u8]) -> Result<Self, String> {
-        let names: Vec<String> = open_bounded_zip(bytes)?.part_names().to_vec();
+        let names = part_names_of(bytes)?;
         let source = Bytes(bytes.into());
         let archive = ZipArchive::new(Cursor::new(source.clone()))
             .map_err(|e| format!("Cannot open the presentation: {e}"))?;
-        let mut map = HashMap::new();
-        for name in names {
-            if map.insert(name.to_lowercase(), name).is_some() {
-                return Err("The presentation contains duplicate parts.".into());
-            }
-        }
         Ok(Self {
             source,
             archive,
-            names: Arc::new(map),
+            names: Arc::new(names),
             changes: BTreeMap::new(),
             parsed: Mutex::default(),
-            read: AtomicU64::new(0),
+            unpacked: Arc::default(),
         })
     }
 
@@ -100,8 +112,16 @@ impl Package {
         self.parsed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// How the archive spells a part, or `part` itself when it is new. Changes are kept under
+    /// this name, so that they replace the part that is there.
+    fn spelled<'a>(&'a self, part: &'a str) -> &'a str {
+        self.names
+            .get(&part.to_lowercase())
+            .map_or(part, String::as_str)
+    }
+
     pub fn has(&self, part: &str) -> bool {
-        match self.changes.get(part) {
+        match self.changes.get(self.spelled(part)) {
             Some(Change::Deleted) => false,
             Some(_) => true,
             None => self.names.contains_key(&part.to_lowercase()),
@@ -131,34 +151,51 @@ impl Package {
     }
 
     pub fn bytes(&self, part: &str) -> Result<Arc<[u8]>, String> {
+        let part = self.spelled(part);
         match self.changes.get(part) {
             Some(Change::Bytes(bytes)) => return Ok(bytes.clone()),
             Some(Change::Xml(doc)) => return Ok(doc.to_xml().into_bytes().into()),
             Some(Change::Deleted) => return Err(format!("The presentation has no part {part}.")),
             None => {}
         }
-        let name = self
-            .names
-            .get(&part.to_lowercase())
-            .ok_or_else(|| format!("The presentation has no part {part}."))?;
+        if !self.names.contains_key(&part.to_lowercase()) {
+            return Err(format!("The presentation has no part {part}."));
+        }
+        let unpacked = || self.unpacked.lock().unwrap_or_else(PoisonError::into_inner);
+        let room = {
+            let unpacked = unpacked();
+            if let Some(bytes) = unpacked.parts.get(part) {
+                return Ok(bytes.clone());
+            }
+            (MAX_OOXML_UNCOMPRESSED_BYTES - unpacked.total).min(MAX_OOXML_ENTRY_BYTES)
+        };
         // The archive shares its bytes and directory, so this clone is cheap and keeps reads
         // possible from a shared reference.
         let mut archive = self.archive.clone();
         let failed = |e: &dyn std::fmt::Display| format!("Cannot read {part}: {e}");
-        let entry = archive.by_name(name).map_err(|e| failed(&e))?;
+        let entry = archive.by_name(part).map_err(|e| failed(&e))?;
         let mut out = Vec::new();
         entry
-            .take(MAX_OOXML_ENTRY_BYTES as u64 + 1)
+            .take(room as u64 + 1)
             .read_to_end(&mut out)
             .map_err(|e| failed(&e))?;
-        let total = self.read.fetch_add(out.len() as u64, Ordering::Relaxed) + out.len() as u64;
-        if out.len() > MAX_OOXML_ENTRY_BYTES || total > MAX_OOXML_TOTAL_READ_BYTES as u64 {
+        let mut unpacked = unpacked();
+        // Another thread may have unpacked the same part, or others, in the meantime.
+        if let Some(bytes) = unpacked.parts.get(part) {
+            return Ok(bytes.clone());
+        }
+        let total = unpacked.total + out.len();
+        if out.len() > room || total > MAX_OOXML_UNCOMPRESSED_BYTES {
             return Err(format!("{part} is too large to read."));
         }
-        Ok(out.into())
+        unpacked.total = total;
+        let bytes: Arc<[u8]> = out.into();
+        unpacked.parts.insert(part.into(), bytes.clone());
+        Ok(bytes)
     }
 
     pub fn xml(&self, part: &str) -> Result<Arc<XmlDoc>, String> {
+        let part = self.spelled(part);
         if let Some(Change::Xml(doc)) = self.changes.get(part) {
             return Ok(doc.clone());
         }
@@ -175,6 +212,7 @@ impl Package {
 
     /// The part's XML for changing. It is written back even when left as it was.
     pub fn edit(&mut self, part: &str) -> Result<&mut XmlDoc, String> {
+        let part = &self.spelled(part).to_owned();
         if !matches!(self.changes.get(part), Some(Change::Xml(_))) {
             let doc = self.xml(part)?;
             self.cache().remove(part);
@@ -187,11 +225,13 @@ impl Package {
     }
 
     pub fn put_xml(&mut self, part: &str, doc: XmlDoc) {
+        let part = &self.spelled(part).to_owned();
         self.cache().remove(part);
         self.changes.insert(part.into(), Change::Xml(Arc::new(doc)));
     }
 
     pub fn put_bytes(&mut self, part: &str, bytes: Vec<u8>) {
+        let part = &self.spelled(part).to_owned();
         self.cache().remove(part);
         self.changes
             .insert(part.into(), Change::Bytes(bytes.into()));
@@ -201,6 +241,7 @@ impl Package {
     pub fn delete(&mut self, part: &str) -> Result<(), String> {
         for name in [part.to_owned(), relationship_part_path(part)] {
             if self.has(&name) {
+                let name = self.spelled(&name).to_owned();
                 self.cache().remove(&name);
                 self.changes.insert(name, Change::Deleted);
             }
@@ -233,7 +274,8 @@ impl Package {
                         target.into()
                     } else {
                         let target = target.split('#').next().unwrap_or(target);
-                        resolve_relationship_target(part, target)
+                        let target = resolve_relationship_target(part, target);
+                        self.spelled(&target).to_owned()
                     },
                     external,
                 })
@@ -390,10 +432,10 @@ impl Package {
         }
         let root = &mut self.edit(CONTENT_TYPES)?.root;
         let wanted = format!("/{part}");
-        if let Some(e) = root
-            .elements_mut()
-            .find(|e| e.attr("PartName") == Some(&wanted))
-        {
+        if let Some(e) = root.elements_mut().find(|e| {
+            e.attr("PartName")
+                .is_some_and(|p| p.eq_ignore_ascii_case(&wanted))
+        }) {
             e.set("ContentType", kind);
             return Ok(());
         }
@@ -456,7 +498,8 @@ impl Package {
             write_part(&mut writer, name, change)?;
         }
         let out = writer.finish().map_err(|e| failed(&e))?.into_inner();
-        open_bounded_zip(&out)?;
+        // What cannot be opened again must not replace a file.
+        part_names_of(&out)?;
         Ok(out)
     }
 

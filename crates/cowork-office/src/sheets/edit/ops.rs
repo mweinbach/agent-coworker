@@ -357,6 +357,20 @@ impl EditOp {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    /// How many rows a list of `rows` has once the operation added or removed some.
+    pub fn rows_after(&self, rows: usize) -> usize {
+        match self.action {
+            Action::InsertRows { at, count, .. } if at as usize <= rows => {
+                rows + count.unwrap_or(1) as usize
+            }
+            Action::DeleteRows { at, count, .. } => {
+                let left = (rows + 1).saturating_sub(at as usize);
+                rows - left.min(count.unwrap_or(1) as usize)
+            }
+            _ => rows,
+        }
+    }
 }
 
 /// How each operation is written: its name, an example, and what else it takes. Tools and error

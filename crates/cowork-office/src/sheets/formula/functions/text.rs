@@ -10,6 +10,7 @@ use crate::sheets::formula::eval::{
 use crate::sheets::input::{MAX_CELL_CHARS, parse_date_time};
 use crate::sheets::model::{ErrorKind, Value};
 use crate::sheets::numfmt::format_value;
+use crate::sheets::package::{from_windows, to_windows};
 
 pub const FUNCTIONS: &[Function] = &[
     scalar("LEN", 1, 1, |_, v| {
@@ -229,7 +230,7 @@ pub const FUNCTIONS: &[Function] = &[
     }),
     scalar("CODE", 1, 1, |_, v| {
         let c = to_text(&v[0])?.chars().next().ok_or(ErrorKind::Value)?;
-        let code = (1..=255u8).find(|&b| from_windows(b) == c);
+        let code = to_windows(c).filter(|&b| b > 0);
         Ok(number(f64::from(code.unwrap_or(b'?'))))
     }),
     scalar("UNICHAR", 1, 1, |_, v| {
@@ -379,19 +380,6 @@ fn fixed(v: &[Value], whole: &str, close: &str) -> Res<Value> {
     Ok(Value::text(
         format_value(&code, &Value::Number(value), false).text,
     ))
-}
-
-/// The Windows Latin code page, which CHAR and CODE use.
-fn from_windows(code: u8) -> char {
-    const HIGH: [char; 32] = [
-        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
-        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
-        'ž', 'Ÿ',
-    ];
-    match code {
-        0x80..=0x9F => HIGH[usize::from(code - 0x80)],
-        _ => char::from(code),
-    }
 }
 
 /// Where the text of TEXTBEFORE and TEXTAFTER is cut.

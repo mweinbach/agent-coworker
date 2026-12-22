@@ -5,7 +5,7 @@ mod clip;
 mod find;
 mod preview;
 
-pub(super) use self::add::{Added, choose, is_media, read};
+pub(super) use self::add::{Added, choose, choose_sound, is_media, read, read_sound};
 pub(super) use self::clip::Clip;
 pub(super) use self::find::{Place, Problem};
 pub(super) use self::preview::{Finding, Preview, layer, tick};

@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use cowork_office::slides::{Command, Playing, Step, Timeline, Transition, TransitionKind};
+use cowork_office::slides::{Command, Playing, Sound, Step, Timeline, Transition, TransitionKind};
 
-use super::reel::Cue;
+use super::reel::{Cue, Work};
 use super::scene::Scene;
 
 /// Without motion, one slide only fades into the next, and quickly.
@@ -58,6 +58,11 @@ impl Player {
         let from = self.act.replace(Act { scene, playing });
         self.arrived = now;
         self.has_run = true;
+        let sound = transition.as_ref().and_then(|t| t.sound.clone());
+        self.cues.extend(sound.map(|sound| Cue {
+            at: now,
+            work: Work::Sound(sound),
+        }));
         self.change = transition.and_then(|t| self.change(t, from, now));
         if self.change.is_none() && how == Enter::Forward {
             self.begin();
@@ -102,12 +107,13 @@ impl Player {
         };
         let step = pick(&mut act.playing, &act.scene.timeline);
         let effects = step.into_iter().flat_map(|step| &step.effects);
-        self.cues.extend(effects.filter_map(|effect| {
-            Some(Cue {
-                at: at + f64::from(effect.begin),
-                shape: effect.shape.clone(),
-                command: effect.command?,
-            })
+        self.cues.extend(effects.flat_map(|effect| {
+            let command = effect.command;
+            let media = command.map(|own| Work::Media(effect.shape.clone(), own));
+            let sound = effect.sound.clone().map(Work::Sound);
+            let at = at + f64::from(effect.begin);
+            let works = media.into_iter().chain(sound);
+            works.map(move |work| Cue { at, work })
         }));
         step.is_some()
     }
@@ -144,11 +150,13 @@ impl Player {
         // What the step had started ends with it.
         let step = timeline.steps.get(act.playing.done());
         let effects = step.into_iter().flat_map(|step| &step.effects);
-        let started = effects.filter(|e| matches!(e.command, Some(Command::Play { .. })));
-        self.cues.extend(started.map(|effect| Cue {
-            at: 0.0,
-            shape: effect.shape.clone(),
-            command: Command::Stop,
+        self.cues.extend(effects.filter_map(|effect| {
+            let work = match (&effect.command, &effect.sound) {
+                (Some(Command::Play { .. }), _) => Work::Media(effect.shape.clone(), Command::Stop),
+                (_, Some(Sound::Play { .. })) => Work::Sound(Sound::Stop),
+                _ => return None,
+            };
+            Some(Cue { at: 0.0, work })
         }));
         true
     }

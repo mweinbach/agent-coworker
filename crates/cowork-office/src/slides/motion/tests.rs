@@ -409,6 +409,40 @@ fn damaged_transitions_never_break() {
 }
 
 #[test]
+fn damaged_sounds_never_break() {
+    let play = || sound::NewSound::Play {
+        link: "rId7".into(),
+        name: "a \"bell\".wav".into(),
+    };
+    let mut effect = entry(&wish("fade", None), Start::Click, 0.0, Part::Whole);
+    play().set_for_effect(&mut effect.node).unwrap();
+    let mut good = with(vec![effect]);
+    let own = play().for_transition().unwrap().unwrap();
+    let mut transition = Element::new("p:transition");
+    transition.push(own);
+    good.push(transition);
+    let whole = read(&good);
+    let heard = whole.effects().next().unwrap().sound.clone();
+    assert_eq!(heard, Transition::read(&good).unwrap().sound);
+    let good = good.to_xml();
+    let mut random = numbers(11);
+    let mut heard = 0;
+    for _ in 0..600 {
+        let Ok(slide) = snippet(&damaged(&good, 12, &mut random)) else {
+            continue;
+        };
+        let timeline = read(&slide);
+        let own = timeline.effects().filter_map(|e| e.sound.clone());
+        for sound in own.chain(Transition::read(&slide).and_then(|t| t.sound)) {
+            heard += 1;
+            let media = sound.media();
+            assert!(media.is_none_or(|m| (0.0..=1.0).contains(&m.volume)));
+        }
+    }
+    assert!(heard > 100, "{heard}");
+}
+
+#[test]
 fn a_random_transition_can_become_any_other() {
     let mut names = std::collections::HashSet::new();
     let mut random = numbers(5);

@@ -386,8 +386,8 @@ fn change(change: &Change, new: &Frame, now: f64) -> El {
     match change.kind {
         TransitionKind::Cut { .. } => {
             // Nothing in between, or a moment of darkness.
-            let new = Some(new.slide()).filter(|_| share >= 0.5);
-            both(None, new.unwrap_or_else(el))
+            let new = if share >= 0.5 { new.slide() } else { el() };
+            both(None, new)
         }
         TransitionKind::Fade {
             through_black: false,

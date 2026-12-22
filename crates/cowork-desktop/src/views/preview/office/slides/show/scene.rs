@@ -4,8 +4,8 @@ use std::hash::{BuildHasher as _, RandomState};
 
 use cowork_office::render::{Color, Page, RasterOptions, Rect, rasterize};
 use cowork_office::slides::{
-    Deck, Layer, Media, Paint, Part, Piece, ShapeBox, Stage, Timeline, Transition, TransitionKind,
-    View,
+    Deck, Layer, Media, Paint, Part, Piece, ShapeBox, Sound, Stage, Timeline, Transition,
+    TransitionKind, View,
 };
 use rune::Pixels;
 use rune::media::MediaSource;
@@ -104,6 +104,8 @@ pub(in super::super) struct Scene {
     pub transition: Option<Transition>,
     /// Video and sound with their files.
     pub media: Vec<(Media, Result<MediaSource, Problem>)>,
+    /// What transitions and animations let hear.
+    pub sounds: Vec<(Sound, Result<MediaSource, Problem>)>,
     pub morph: Option<Morph>,
     pub shaded: Option<Shaded>,
 }
@@ -189,6 +191,7 @@ fn draw(stage: Stage, want: SceneWant) -> Scene {
         timeline: stage.timeline,
         transition: stage.transition,
         media: Vec::new(),
+        sounds: Vec::new(),
         morph: None,
         shaded: None,
     }
@@ -205,9 +208,25 @@ impl SceneWant {
             timeline: Timeline::default(),
             transition: None,
             media: Vec::new(),
+            sounds: Vec::new(),
             morph: None,
             shaded: None,
         })
+    }
+
+    /// The files of the sounds that a slide uses, each once.
+    fn sounds(&self, deck: &Deck, stage: &Stage) -> Vec<(Sound, Result<MediaSource, Problem>)> {
+        let first = stage.transition.iter().filter_map(|t| t.sound.as_ref());
+        let others = stage.timeline.effects().filter_map(|e| e.sound.as_ref());
+        let mut out: Vec<(Sound, _)> = Vec::new();
+        for sound in first.chain(others) {
+            if let Some(media) = sound.media()
+                && !out.iter().any(|(own, _)| own == sound)
+            {
+                out.push((sound.clone(), self.place.find(deck, &media)));
+            }
+        }
+        out
     }
 
     fn try_draw(self, deck: &Deck) -> Result<Scene, String> {
@@ -241,6 +260,7 @@ impl SceneWant {
                 (media, source)
             })
             .collect();
+        let sounds = self.sounds(deck, &stage);
         let scale = self.width as f32 / stage.width.max(1.0);
         let shade = shade.filter(|_| stage.transition.is_some());
         let shaded = match shade {
@@ -262,6 +282,7 @@ impl SceneWant {
         let Some((part, number, stamp)) = before else {
             return Ok(Scene {
                 media,
+                sounds,
                 shaded,
                 ..draw(stage, self)
             });
@@ -279,6 +300,7 @@ impl SceneWant {
             shaded.from = Some(Box::new(draw(old, want)));
             return Ok(Scene {
                 media,
+                sounds,
                 shaded: Some(shaded),
                 ..draw(stage, self)
             });
@@ -290,6 +312,7 @@ impl SceneWant {
                 pairs,
             }),
             media,
+            sounds,
             ..draw(stage, self)
         })
     }

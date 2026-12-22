@@ -9,7 +9,7 @@ use cowork_office::render::{RasterPage, encode_png};
 use cowork_office::slides::{Files, probe};
 use rune::media::{MediaSource, Thumbnails, probe_media};
 use rune::{FileDialogOptions, Tx};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::Place;
 use super::find::HEAD;
@@ -122,7 +122,43 @@ pub(in super::super) fn read(path: &Path, place: &Place, room: u64) -> Result<Ad
     })
 }
 
+/// Reads a sound for a transition or animation, which has to go inside the presentation.
+pub(in super::super) fn read_sound(path: &Path, room: u64) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let info = file.metadata().map_err(|e| e.to_string())?;
+    let is_fit = info.len() <= room;
+    let mut bytes = Vec::new();
+    let read = file
+        .take(if is_fit { room } else { HEAD })
+        .read_to_end(&mut bytes);
+    read.map_err(|e| e.to_string())?;
+    probe(&bytes)
+        .filter(|kind| info.is_file() && kind.extension == "wav")
+        .ok_or("PowerPoint takes only WAV files here.")?;
+    if !is_fit {
+        return Err("It is too large to go inside the presentation.".into());
+    }
+    Ok(bytes)
+}
+
 impl DeckEditor {
+    pub(in super::super) fn place_sound(
+        &mut self,
+        path: &Path,
+        mut op: Value,
+        bytes: Result<Vec<u8>, String>,
+    ) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        match bytes {
+            Ok(bytes) => {
+                op["sound"] = name.as_ref().into();
+                let files = Files::from([(name.into_owned(), bytes)]);
+                self.give_sound(op, &files);
+            }
+            Err(message) => self.error = Some(format!("Could not use {name}. {message}")),
+        }
+    }
+
     pub(in super::super) fn place_media(&mut self, path: &Path, added: Result<Added, String>) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let added = match added {
@@ -181,7 +217,23 @@ pub(in super::super) fn choose(s: &mut AppState, tx: &mut Tx) {
     };
     tx.open_file(options, |s: &mut AppState, answer, _| {
         with(s, |e| match answer {
-            Ok(Some(path)) => e.load(path),
+            Ok(Some(path)) => e.load(path, None),
+            Ok(None) => {}
+            Err(err) => e.error = Some(format!("Could not choose a file. {err}")),
+        });
+    });
+}
+
+/// Lets the user choose a WAV file for the transition or animation that `op` changes.
+pub(in super::super) fn choose_sound(op: Value, tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Choose a sound".into(),
+        filters: vec![("WAV sound".into(), vec!["wav".into()])],
+        ..Default::default()
+    };
+    tx.open_file(options, |s: &mut AppState, answer, _| {
+        with(s, |e| match answer {
+            Ok(Some(path)) => e.load(path, Some(op)),
             Ok(None) => {}
             Err(err) => e.error = Some(format!("Could not choose a file. {err}")),
         });

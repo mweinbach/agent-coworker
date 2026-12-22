@@ -354,7 +354,7 @@ fn choose_picture(s: &mut AppState, tx: &mut Tx) {
     };
     tx.open_file(options, |s: &mut AppState, answer, _| {
         with(s, |e| match answer {
-            Ok(Some(path)) => e.load(path),
+            Ok(Some(path)) => e.load(path, None),
             Ok(None) => {}
             Err(err) => e.error = Some(format!("Could not choose a picture. {err}")),
         });

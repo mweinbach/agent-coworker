@@ -156,7 +156,7 @@ impl DeckEditor {
                 .is_none()
                 .then(|| "Only pictures, video, and sound can be pasted from files.".into());
             for path in files {
-                self.load(path.clone());
+                self.load(path.clone(), None);
             }
         } else if from_web.is_some_and(|rich| self.paste_rich(&rich)) {
             // It is on the slide, or the reason why not is shown.

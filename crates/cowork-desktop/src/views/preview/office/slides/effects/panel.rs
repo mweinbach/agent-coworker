@@ -2,13 +2,13 @@
 
 use std::ops::RangeInclusive;
 
-use cowork_office::slides::{Class, Media, MediaFile, Row, Step, Timeline, TransitionInfo};
+use cowork_office::slides::{Class, Media, MediaFile, Row, Sound, Step, Timeline, TransitionInfo};
 use rune::{Color, Cursor, El, Icon, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{ControlSize, Kit, NumberField, NumberFieldState, Slider, glyphs};
 use serde_json::{Value, json};
 
 use super::menus::{self, Choice, open};
-use super::{DeckEditor, Field, is_listed};
+use super::{DeckEditor, Field, SoundOf, is_listed};
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
@@ -328,6 +328,16 @@ fn transition(e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
             e.change_transition(json!({ "duration": seconds }), false);
         }));
     }
+    let sound = own.and_then(|own| own.sound.as_ref());
+    let now = menus::sound(sound);
+    let menu = Choice::Sound(SoundOf::Transition);
+    out = out.child(choice(e, "Sound", now, menu, k, t));
+    if let Some(Sound::Play { loops, .. }) = sound {
+        let loops = *loops;
+        out = out.child(check("Loop until the next sound", loops, k, t, move |e| {
+            e.change_transition(json!({ "loop_sound": !loops }), false);
+        }));
+    }
     let goes_on = own.is_none_or(|own| own.on_click);
     out = out.child(check("Next slide on click", goes_on, k, t, move |e| {
         e.change_transition(json!({ "advance_on_click": !goes_on }), false);
@@ -591,6 +601,9 @@ fn settings(e: &DeckEditor, number: usize, own: &Row<'_>, k: &Kit, t: &ThemeToke
             k,
             t,
         ));
+        let now = menus::sound(first.sound.as_ref());
+        let menu = Choice::Sound(SoundOf::Animation);
+        out = out.child(choice(e, "Sound", now, menu, k, t));
         let has_text = e
             .shape(&first.shape)
             .is_some_and(|s| matches!(s.kind, "shape" | "text"));

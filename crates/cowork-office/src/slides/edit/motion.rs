@@ -2,9 +2,10 @@
 
 use serde_json::{Value, json};
 
+use super::clip::{Brought, Origin};
 use super::{Args, Editor, Named, element_of, shape_paths};
 use crate::slides::motion::presets::Wish;
-use crate::slides::motion::transition::NewTransition;
+use crate::slides::motion::transition::{NewTransition, find as find_transition};
 use crate::slides::motion::write::{
     Entry, clear, entries, new_effect, next_group, put_entries, sequence, set_repeat, stretch,
 };
@@ -290,6 +291,7 @@ impl Editor<'_> {
         };
         let mut new = self.effects(&part, &id, &wish, &parts, None)?;
         timing.write(&mut new, wish.seconds);
+        self.give_sound(args, &part, &mut new)?;
         let timeline = self.timeline(&part)?;
         let mut list = self.entries(&part, &timeline, trigger.as_deref())?;
         let at = match args.count("position")? {
@@ -304,10 +306,27 @@ impl Editor<'_> {
 
     pub(super) fn change_animation(&mut self, args: &Args<'_>) -> Result<Value, String> {
         let part = self.slide(args)?.1.part;
-        let timeline = self.timeline(&part)?;
+        let old = self.timing(&part)?;
+        let out = self.change_one(args, &part)?;
+        self.drop_sounds(&part, old)?;
+        Ok(out)
+    }
+
+    fn timing(&self, part: &str) -> Result<Option<Element>, String> {
+        let doc = self.deck.package.xml(part)?;
+        Ok(doc.root.child("timing").cloned())
+    }
+
+    /// Takes the files of sounds out that no animation plays any more.
+    fn drop_sounds(&mut self, part: &str, old: Option<Element>) -> Result<(), String> {
+        old.map_or(Ok(()), |old| self.drop_links(part, &old))
+    }
+
+    fn change_one(&mut self, args: &Args<'_>, part: &str) -> Result<Value, String> {
+        let timeline = self.timeline(part)?;
         let (_, place) = self.animation(args, &timeline)?;
         let trigger = place.trigger.as_deref();
-        let mut list = self.entries(&part, &timeline, trigger)?;
+        let mut list = self.entries(part, &timeline, trigger)?;
         let effects = effects_of(&timeline, trigger);
         let mut range = place.from..place.from + place.count;
         let first = effects[place.from];
@@ -344,11 +363,11 @@ impl Editor<'_> {
             }
             let was_split = first.part != Part::Whole;
             let parts = match by_paragraph {
-                Some(split) => self.parts(&part, &first.shape, split)?,
+                Some(split) => self.parts(part, &first.shape, split)?,
                 None => effects[range.clone()].iter().map(|e| e.part).collect(),
             };
             let group = list[place.from].group();
-            let mut new = self.effects(&part, &first.shape, &wish, &parts, group)?;
+            let mut new = self.effects(part, &first.shape, &wish, &parts, group)?;
             for (i, entry) in new.iter_mut().enumerate() {
                 let old = &list[range.start + i.min(place.count - 1)];
                 (entry.start, entry.delay) = (old.start, old.delay);
@@ -363,24 +382,41 @@ impl Editor<'_> {
         } else {
             timing.write(&mut list[range.clone()], first.pace.duration);
         }
+        self.give_sound(args, part, &mut list[range.clone()])?;
         let other = match args.get("trigger") {
             None => place.trigger.clone(),
             Some(value) if value == "none" => None,
             Some(value) => Some(self.shape_at(args, value)?.1),
         };
         if other == place.trigger {
-            put_entries(self.root(&part)?, trigger, list)?;
-            return self.told(&part, trigger, place.from);
+            put_entries(self.root(part)?, trigger, list)?;
+            return self.told(part, trigger, place.from);
         }
         // It goes to the end of what the other click starts.
         let own: Vec<Entry> = list.drain(range).collect();
-        put_entries(self.root(&part)?, trigger, list)?;
-        let timeline = self.timeline(&part)?;
-        let mut list = self.entries(&part, &timeline, other.as_deref())?;
+        put_entries(self.root(part)?, trigger, list)?;
+        let timeline = self.timeline(part)?;
+        let mut list = self.entries(part, &timeline, other.as_deref())?;
         let at = list.len();
         list.extend(own);
-        put_entries(self.root(&part)?, other.as_deref(), list)?;
-        self.told(&part, other.as_deref(), at)
+        put_entries(self.root(part)?, other.as_deref(), list)?;
+        self.told(part, other.as_deref(), at)
+    }
+
+    /// Sets or takes away the sound of new or changed effects.
+    fn give_sound(
+        &mut self,
+        args: &Args<'_>,
+        part: &str,
+        entries: &mut [Entry],
+    ) -> Result<(), String> {
+        let Some(own) = self.wanted_sound(args, part)? else {
+            return Ok(());
+        };
+        for entry in entries {
+            own.set_for_effect(&mut entry.node)?;
+        }
+        Ok(())
     }
 
     pub(super) fn move_animation(&mut self, args: &Args<'_>) -> Result<Value, String> {
@@ -431,7 +467,9 @@ impl Editor<'_> {
                 None => self.deck.slides()?,
             };
             for slide in &slides {
+                let old = self.timing(&slide.part)?;
                 clear(self.root(&slide.part)?);
+                self.drop_sounds(&slide.part, old)?;
             }
             return Ok(json!({ "slides": slides.len() }));
         }
@@ -453,6 +491,7 @@ impl Editor<'_> {
         if gone.is_empty() {
             return Err("This shape has no animations.".into());
         }
+        let old = self.timing(&part)?;
         // From the last to the first, so that the others keep their places.
         for place in gone.iter().rev() {
             let timeline = self.timeline(&part)?;
@@ -461,6 +500,7 @@ impl Editor<'_> {
             list.drain(place.from..place.from + place.count);
             put_entries(self.root(&part)?, trigger, list)?;
         }
+        self.drop_sounds(&part, old)?;
         Ok(json!({ "slide": self.slide_id(&part), "removed": gone.len() }))
     }
 
@@ -478,9 +518,15 @@ impl Editor<'_> {
 
     pub(super) fn set_transition(&mut self, args: &Args<'_>) -> Result<Value, String> {
         let slides = self.slides(args)?;
-        let new = NewTransition::read(args)?;
+        let mut new = NewTransition::read(args)?;
         for slide in &slides {
+            let sound = self.wanted_sound(args, &slide.part)?;
+            new.sound = sound.map(|own| own.for_transition()).transpose()?;
+            let old = find_transition(self.root(&slide.part)?).cloned();
             new.write(self.root(&slide.part)?)?;
+            if let Some(old) = old {
+                self.drop_links(&slide.part, &old)?;
+            }
         }
         Ok(json!({ "slides": slides.len() }))
     }
@@ -500,6 +546,11 @@ impl Editor<'_> {
             return Ok(());
         }
         let timeline = Timeline::read(slide, &chain.scheme);
+        let origin = Origin {
+            deck: from,
+            part: source,
+        };
+        let mut brought = Brought::default();
         let mut triggers = vec![None];
         triggers.extend(timeline.triggers.iter().map(|t| Some(t.shape.as_str())));
         for trigger in triggers {
@@ -524,6 +575,7 @@ impl Editor<'_> {
             }
             for entry in &mut new {
                 rename_targets(&mut entry.node, numbers);
+                self.bring_links(&origin, part, &mut entry.node, &mut brought)?;
             }
             let now = self.timeline(part)?;
             let Ok(mut all) = self.entries(part, &now, own_trigger) else {

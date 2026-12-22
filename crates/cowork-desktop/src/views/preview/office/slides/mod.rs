@@ -886,14 +886,16 @@ impl DeckEditor {
 
     // Pictures
 
-    /// Reads a picture, video, or sound that the user chose, to put it on the slide.
-    fn load(&mut self, path: PathBuf) {
+    /// Reads a picture, video, or sound that the user chose, to put it on the slide. With
+    /// `sound_of`, that operation gets it as its sound.
+    fn load(&mut self, path: PathBuf, sound_of: Option<Value>) {
         // Text and settings need a little room too.
         let most = MAX_FILE_BYTES - MAX_FILE_BYTES / 16;
         let file = Load {
             path,
             place: self.place.clone(),
             room: most.saturating_sub(self.now.deck.weight()) as u64,
+            sound_of,
         };
         self.worker.load(file, None);
     }
@@ -1044,6 +1046,7 @@ impl DeckEditor {
             match file {
                 Loaded::Picture(path, bytes) => self.place_picture(&path, bytes),
                 Loaded::Media(path, added) => self.place_media(&path, added),
+                Loaded::Sound(path, op, bytes) => self.place_sound(&path, op, bytes),
             }
         }
         if let Some((of, source)) = done.media.filter(|(of, _)| of.slide == self.slide) {

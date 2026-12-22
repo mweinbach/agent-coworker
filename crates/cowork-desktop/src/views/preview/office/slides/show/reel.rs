@@ -1,19 +1,26 @@
 //! The video and sound of a running show.
 
-use cowork_office::slides::Command;
+use cowork_office::slides::{Command, Sound};
 use rune::Waker;
 
 use super::super::media::Clip;
 use super::scene::Scene;
+use super::speaker::Speaker;
 
 /// Files that are opened before they are played.
 const MAX_PREPARED: usize = 4;
 
-/// Something that a video or sound does at a moment.
+/// Something to play or stop at a moment.
 pub(in super::super) struct Cue {
     pub at: f64,
-    pub shape: String,
-    pub command: Command,
+    pub work: Work,
+}
+
+pub(in super::super) enum Work {
+    /// What the video or sound of a shape does.
+    Media(String, Command),
+    /// The sound of a transition or animation.
+    Sound(Sound),
 }
 
 struct Own {
@@ -28,6 +35,8 @@ pub(in super::super) struct Reel {
     slide: String,
     clips: Vec<Own>,
     cues: Vec<Cue>,
+    pub speaker: Speaker,
+    waker: Option<Waker>,
     /// Why something does not play.
     pub notice: Option<&'static str>,
 }
@@ -38,6 +47,8 @@ impl Reel {
     pub fn enter(&mut self, scene: &Scene, waker: Option<&Waker>) {
         self.slide.clone_from(&scene.want.slide);
         self.cues.clear();
+        self.speaker.enter(scene);
+        self.waker = waker.cloned();
         self.notice = None;
         self.clips.retain_mut(|own| {
             own.left = own.left.saturating_sub(1);
@@ -103,9 +114,19 @@ impl Reel {
         let is_due = |cue: &mut Cue| cue.at <= now;
         let due: Vec<Cue> = self.cues.extract_if(.., is_due).collect();
         for cue in &due {
-            self.run(&cue.shape, cue.command);
+            match &cue.work {
+                Work::Media(shape, command) => self.run(shape, *command),
+                Work::Sound(sound) => {
+                    let problem = self.speaker.play(sound, self.waker.as_ref());
+                    self.notice = problem.or(self.notice);
+                }
+            }
         }
         let mut changed = !due.is_empty();
+        if let Some(problem) = self.speaker.tick() {
+            self.notice = Some(problem);
+            changed = true;
+        }
         for own in &mut self.clips {
             let is_new = own.clip.tick();
             changed |= is_new;
@@ -120,6 +141,7 @@ impl Reel {
     pub fn next(&self, now: f64) -> Option<f64> {
         let cues = self.cues.iter().map(|cue| cue.at);
         let clips = self.clips.iter().filter_map(|own| own.clip.rest());
-        cues.chain(clips.map(|rest| now + rest)).reduce(f64::min)
+        let rests = clips.chain(self.speaker.rest());
+        cues.chain(rests.map(|rest| now + rest)).reduce(f64::min)
     }
 }

@@ -154,16 +154,16 @@ impl Deck {
 
 /// What has been brought over from another part or deck so far, by its name there.
 #[derive(Default)]
-struct Brought {
+pub(super) struct Brought {
     parts: HashMap<String, String>,
     slides: HashMap<String, String>,
     layouts: HashMap<String, String>,
 }
 
 /// A deck that something is copied from, and the part it is in.
-struct Origin<'a> {
-    deck: &'a Deck,
-    part: &'a str,
+pub(super) struct Origin<'a> {
+    pub deck: &'a Deck,
+    pub part: &'a str,
 }
 
 /// What tells layouts of different decks apart.
@@ -727,7 +727,7 @@ impl Editor<'_> {
     }
 
     /// Copies what an element links to and points it at the copies.
-    fn bring_links(
+    pub(super) fn bring_links(
         &mut self,
         from: &Origin<'_>,
         part: &str,

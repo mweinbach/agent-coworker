@@ -261,11 +261,11 @@ const OPERATIONS: [(&str, &str); 48] = [
     ),
     (
         "set_transition",
-        "slide, slides, or all, type?, direction?, duration? or speed?, advance_after_seconds?, advance_by_itself? (false: stop doing so), advance_on_click?. What is left out stays, also when only the type changes",
+        "slide, slides, or all, type?, direction?, duration? or speed?, advance_after_seconds?, advance_by_itself? (false: stop doing so), advance_on_click?, sound? (a WAV file, 'stop_previous', or 'none'), loop_sound?. What is left out stays, also when only the type changes",
     ),
     (
         "add_animation",
-        "shape, effect, kind? (default: what the effect is for), direction?, start?, delay?, duration?, repeat?, by_paragraph?, trigger?, position?, ref?, color? (needed for fill_color, line_color, and font_color), size? (grow_shrink, percent), degrees? (spin), transparency? (percent), path? (custom_path)",
+        "shape, effect, kind? (default: what the effect is for), direction?, start?, delay?, duration?, repeat?, by_paragraph?, trigger?, position?, ref?, color? (needed for fill_color, line_color, and font_color), size? (grow_shrink, percent), degrees? (spin), transparency? (percent), path? (custom_path), sound? (as in set_transition)",
     ),
     (
         "change_animation",
@@ -644,6 +644,8 @@ fn motion_fields() -> Map<String, Value> {
         "volume": { "type": "number", "minimum": 0, "maximum": 100 },
         "muted": { "type": "boolean" },
         "loop": { "type": "boolean", "description": "Play again and again until it is stopped." },
+        "sound": { "type": "string", "description": "What is heard with a transition or animation: the path of a WAV file, 'stop_previous' to end the one before, or 'none'. One plays at a time, also into the next slides." },
+        "loop_sound": { "type": "boolean", "description": "Repeat the sound of the transition until the next one." },
         "hide_when_stopped": { "type": "boolean" },
         "full_screen": { "type": "boolean" },
         "rewind": { "type": "boolean", "description": "Go back to the start after playing." },

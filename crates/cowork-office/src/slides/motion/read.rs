@@ -5,7 +5,7 @@ use super::mask::Filter;
 use super::path::MotionPath;
 use super::{
     Act, Change, Class, Command, Effect, Key, MAX_EFFECTS, MAX_SECONDS, Pace, Paint, Part,
-    Property, Start, Step, Timeline, Trigger,
+    Property, Sound, Start, Step, Timeline, Trigger,
 };
 use crate::render::Color;
 use crate::slides::theme::{Scheme, percent};
@@ -415,6 +415,7 @@ impl Reader<'_> {
             rewinds: node.attr("fill") == Some("remove"),
             until_click,
             command: found.command,
+            sound: node.child("subTnLst").and_then(Sound::of_effect),
             acts: found.acts,
             after: later.acts,
             after_waits,

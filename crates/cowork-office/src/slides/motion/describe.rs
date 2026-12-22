@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
+use super::sound::{Sound, find_files};
 use super::{Class, Effect, EffectKind, Media, MediaFile, Part, Row, Start, Timeline, Transition};
 use crate::render::Rect;
 use crate::slides::{Deck, DrawOptions};
@@ -97,6 +98,9 @@ impl Row<'_> {
         if self.is_by_paragraph() {
             put("by_paragraph", true.into());
         }
+        if let Some(sound) = &first.sound {
+            put("sound", sound.word().into());
+        }
         if let Some(trigger) = self.trigger {
             put("trigger", trigger.into());
         }
@@ -115,6 +119,12 @@ impl Transition {
         }
         if let Some(after) = self.after {
             out["advance_after_seconds"] = after.into();
+        }
+        if let Some(sound) = &self.sound {
+            out["sound"] = sound.word().into();
+            if matches!(sound, Sound::Play { loops: true, .. }) {
+                out["loop_sound"] = true.into();
+            }
         }
         out
     }
@@ -199,10 +209,12 @@ impl Deck {
     pub fn motion(&self, part: &str) -> Result<Motion, String> {
         let chain = self.chain(part)?;
         let slide = &chain.slide.root;
-        let timeline = Timeline::read(slide, &chain.scheme);
+        let mut timeline = Timeline::read(slide, &chain.scheme);
+        let mut transition = Transition::read(slide);
+        find_files(&self.package, part, transition.as_mut(), &mut timeline);
         let media = super::media::read(&self.package, part, slide, &timeline);
         Ok(Motion {
-            transition: Transition::read(slide),
+            transition,
             media,
             timeline,
         })

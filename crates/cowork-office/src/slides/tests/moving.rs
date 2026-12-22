@@ -1,7 +1,7 @@
 //! Animations, transitions, and media through the operations.
 
 use super::*;
-use crate::slides::motion::{EFFECTS, MediaStart};
+use crate::slides::motion::{EFFECTS, MediaFile, MediaStart};
 
 /// A slide with a title, three points, and a box.
 fn deck() -> (Deck, String) {
@@ -93,6 +93,83 @@ fn every_effect_can_be_added_and_reads_back() {
             "{own}"
         );
     }
+}
+
+#[test]
+fn transitions_and_animations_have_sounds() {
+    let (deck, shape) = deck();
+    let (deck, _) = with_media(
+        deck,
+        json!([
+            { "op": "set_transition", "all": true, "type": "vortex", "sound": "talk.wav", "loop_sound": true },
+            { "op": "add_animation", "slide": 1, "shape": shape, "effect": "fade", "sound": "talk.wav" },
+            { "op": "add_animation", "slide": 1, "shape": shape, "effect": "spin", "sound": "stop_previous" },
+        ]),
+    );
+    let own = slide(&deck, 1);
+    assert_eq!(own["transition"]["sound"], "talk.wav");
+    assert_eq!(own["transition"]["loop_sound"], true);
+    assert_eq!(own["animations"][0]["sound"], "talk.wav");
+    assert_eq!(own["animations"][1]["sound"], "stop_previous");
+    // One copy of the file serves every slide.
+    let media = |deck: &Deck| {
+        let names = deck.package.part_names();
+        names.iter().filter(|n| n.ends_with(".wav")).count()
+    };
+    assert_eq!(media(&deck), 1);
+    let part = deck.slides().unwrap()[0].part.clone();
+    let motion = deck.motion(&part).unwrap();
+    let own = motion.transition.unwrap().sound.unwrap();
+    let Some(MediaFile::Inside(file)) = own.media().map(|m| m.file) else {
+        panic!("{own:?}")
+    };
+    assert_eq!(&deck.media_bytes(&file).unwrap()[..], sound());
+    // PowerPoint starts the sound by the number of its effect.
+    let text = xml(&deck, 1);
+    let node = crate::slides::xml::snippet(&text).unwrap();
+    let mut found = 0;
+    node.walk(&mut |e| {
+        let list = e.child("subTnLst").filter(|_| e.is("cTn"));
+        if let Some(tn) = list.and_then(|l| l.find("tn")) {
+            assert_eq!(tn.attr("val"), e.attr("id"));
+            found += 1;
+        }
+    });
+    assert_eq!(found, 2);
+
+    // Other changes leave the sound alone, and a new effect keeps it.
+    let (deck, _) = edited(
+        deck,
+        json!([
+            { "op": "set_transition", "slide": 1, "type": "fade", "loop_sound": false },
+            { "op": "change_animation", "slide": 1, "animation": 1, "effect": "wipe" },
+            { "op": "change_animation", "slide": 1, "animation": 2, "sound": "none" },
+        ]),
+    );
+    let own = slide(&deck, 1);
+    assert_eq!(own["transition"]["sound"], "talk.wav");
+    assert_eq!(own["transition"].get("loop_sound"), None);
+    assert_eq!(own["animations"][0]["sound"], "talk.wav");
+    assert_eq!(own["animations"][1].get("sound"), None);
+
+    // A copied slide brings its sounds, and the file goes with the last use.
+    let (deck, _) = edited(deck, json!([{ "op": "duplicate_slide", "slide": 1 }]));
+    assert_eq!(slide(&deck, 2)["animations"][0]["sound"], "talk.wav");
+    let (deck, _) = edited(
+        deck,
+        json!([
+            { "op": "set_transition", "all": true, "sound": "none" },
+            { "op": "remove_animation", "all": true },
+        ]),
+    );
+    assert_eq!(media(&deck), 0);
+    let mut deck = deck;
+    let wrong = json!([{ "op": "set_transition", "slide": 1, "loop_sound": true }]);
+    assert!(fails(&mut deck, wrong).contains("needs a sound"));
+    let mut files = files();
+    files.insert("notes.txt".into(), b"These are only words.".to_vec());
+    let wrong = [json!({ "op": "set_transition", "slide": 1, "sound": "notes.txt" })];
+    assert!(deck.edit(&wrong, &files).unwrap_err().contains("WAV"));
 }
 
 #[test]
@@ -246,10 +323,10 @@ fn paragraph_animations_follow_the_text() {
 #[test]
 fn copies_bring_their_animations() {
     let (deck, shape) = deck();
-    let (deck, _) = edited(
+    let (deck, _) = with_media(
         deck,
         json!([
-            { "op": "add_animation", "slide": 1, "shape": shape, "effect": "zoom" },
+            { "op": "add_animation", "slide": 1, "shape": shape, "effect": "zoom", "sound": "talk.wav" },
             { "op": "duplicate_shape", "slide": 1, "shape": shape },
             { "op": "duplicate_slide", "slide": 1 },
         ]),
@@ -267,19 +344,31 @@ fn copies_bring_their_animations() {
     let ids = other.paste(&clip, &slide).unwrap();
     let all = animations(&other, 1);
     assert_eq!((all.len(), &all[0]["shape"]), (1, &json!(ids[0])));
+    // The sound comes along with its file.
+    let part = &other.slides().unwrap()[0].part;
+    let timeline = other.motion(part).unwrap().timeline;
+    let own = timeline.effects().next().unwrap().sound.clone();
+    let Some(MediaFile::Inside(file)) = own.and_then(|own| own.media()).map(|m| m.file) else {
+        panic!("{timeline:?}")
+    };
+    assert_eq!(&other.media_bytes(&file).unwrap()[..], sound());
+    assert_sound(&other);
 }
 
 #[test]
 fn only_files_are_asked_for_and_not_the_path_of_an_animation() {
     let operations = json!([
         { "op": "add_animation", "shape": "2", "effect": "custom_path", "path": "M 0 0 L 0.1 0" },
-        { "op": "change_animation", "animation": 1, "path": "M 0 0 L 0.2 0" },
+        { "op": "change_animation", "animation": 1, "path": "M 0 0 L 0.2 0", "sound": "bell.wav" },
+        { "op": "set_transition", "sound": "stop_previous" },
+        { "op": "set_transition", "sound": "none" },
+        { "op": "set_transition", "sound": "door.wav" },
         { "op": "add_media", "path": "talk.mp4", "poster": "talk.png" },
         { "op": "add_media", "link": "long.mp4" },
     ]);
     assert_eq!(
         crate::slides::file_paths(&operations),
-        ["talk.mp4", "talk.png"]
+        ["bell.wav", "door.wav", "talk.mp4", "talk.png"]
     );
 }
 

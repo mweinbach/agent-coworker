@@ -5,11 +5,15 @@ use std::sync::Arc;
 use rune::{El, Tx, Waker, el};
 
 use crate::state::AppState;
-use crate::views::preview::office::slides::show::{self, Enter, FRAME, Moves, Player, SceneWant};
+use crate::views::preview::office::slides::show::{
+    self, Cue, Enter, FRAME, Moves, Player, SceneWant, Speaker, Work,
+};
 use crate::views::preview::office::slides::{DeckEditor, show::Scene, with};
 
 /// How long the end stays on screen before the slide is as it was.
 const REST: f64 = 0.5;
+/// How long a sound may go on after that.
+const MAX_ECHO: f64 = 5.0;
 
 pub(in super::super) struct Rehearsal {
     /// The slide before, where a transition starts, and the slide itself.
@@ -19,6 +23,8 @@ pub(in super::super) struct Rehearsal {
     /// The transition can be drawn at once.
     is_warm: bool,
     player: Player,
+    speaker: Speaker,
+    waker: Option<Waker>,
     now: f64,
     ends: Option<f64>,
 }
@@ -46,16 +52,24 @@ impl Rehearsal {
                 } else {
                     Enter::Forward
                 };
+                self.speaker.enter(&scene);
                 self.player.enter(scene, how, now);
             }
         }
         self.player.tick(now);
-        // Video and sound have a play button of their own.
-        self.player.cues.clear();
+        // Video and sound on the slide have a play button of their own.
+        let is_due = |cue: &mut Cue| cue.at <= now || matches!(cue.work, Work::Media(..));
+        for cue in self.player.cues.extract_if(.., is_due) {
+            if let Work::Sound(sound) = cue.work {
+                self.speaker.play(&sound, self.waker.as_ref());
+            }
+        }
+        self.speaker.tick();
         if !self.player.has_rested(now) || self.player.forward(now) {
             return true;
         }
-        now < *self.ends.get_or_insert(now + REST)
+        let end = *self.ends.get_or_insert(now + REST);
+        now < end || self.speaker.is_playing() && now < end + MAX_ECHO
     }
 }
 
@@ -79,6 +93,8 @@ impl DeckEditor {
             is_asked: false,
             is_warm: false,
             player: Player::default(),
+            speaker: Speaker::default(),
+            waker: None,
             now: 0.0,
             ends: None,
         });
@@ -100,6 +116,7 @@ impl DeckEditor {
             return;
         }
         own.is_asked = true;
+        own.waker.clone_from(&waker);
         let wants = own.wants.clone();
         if now {
             for want in wants {

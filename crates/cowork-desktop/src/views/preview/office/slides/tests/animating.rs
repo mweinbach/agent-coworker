@@ -1,9 +1,9 @@
 //! The panel for animations, transitions, and how video and sound play.
 
 use super::super::media::tests::sound;
-use super::super::media::{Place, read};
+use super::super::media::{Place, read, read_sound};
 use super::*;
-use cowork_office::slides::{Class, MediaFile, Start, Timeline};
+use cowork_office::slides::{Class, MediaFile, Sound, Start, Timeline};
 
 /// Slide 2 with its panel open and its second shape chosen.
 fn open_panel() -> Runtime<AppState> {
@@ -295,4 +295,70 @@ fn a_sound_is_added_and_its_settings_change() {
     assert_eq!(own(&rt).file, MediaFile::Linked("../bell.wav".into()));
     std::fs::write(&path, "just words").unwrap();
     assert!(read(&path, &place, 1 << 20).is_err());
+}
+
+#[test]
+fn sounds_are_chosen_looped_spread_and_removed_in_the_panel() {
+    let mut rt = open_panel();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("bell.wav");
+    std::fs::write(&path, sound(0.5)).unwrap();
+    let words = folder.path().join("words.wav");
+    std::fs::write(&words, "These are only words.").unwrap();
+    // The file dialog itself belongs to the system.
+    let give = |rt: &mut Runtime<AppState>, path: &std::path::Path, op: Value| {
+        let bytes = read_sound(path, 1 << 20);
+        rt.update(|s, _| {
+            with(s, |e| e.place_sound(path, op, bytes));
+        });
+        rt.frame(0.016);
+    };
+    let transition = |rt: &Runtime<AppState>, slide: usize| {
+        let e = deck(rt);
+        let part = &e.now.slides[slide].part;
+        e.now.deck.motion(part).unwrap().transition
+    };
+    let name = |sound: Option<Sound>| match sound {
+        Some(Sound::Play { name, loops, .. }) => (name, loops),
+        other => panic!("{other:?}"),
+    };
+    let here = deck(&rt).slide.clone();
+    let op = json!({ "op": "set_transition", "slides": [here] });
+    give(&mut rt, &words, op.clone());
+    assert!(deck(&rt).error.as_ref().unwrap().contains("WAV"));
+    assert!(transition(&rt, 1).is_none());
+
+    give(&mut rt, &path, op);
+    // It plays at once.
+    assert!(deck(&rt).rehearsal.is_some());
+    wait(&mut rt, 2.0);
+    assert!(deck(&rt).rehearsal.is_none());
+    let own = transition(&rt, 1).unwrap().sound;
+    assert_eq!(name(own), ("bell.wav".into(), false));
+    let check = "slides-motion-Loop until the next sound";
+    show(&mut rt, check);
+    click(&mut rt, check);
+    show(&mut rt, "slides-motion-all");
+    click(&mut rt, "slides-motion-all");
+    for slide in 0..deck(&rt).count() {
+        let own = transition(&rt, slide).unwrap().sound;
+        assert_eq!(name(own), ("bell.wav".into(), true), "{slide}");
+    }
+    let control = "slides-motion-sound-Transition";
+    choose(&mut rt, control, "choose-Stop the previous sound");
+    assert_eq!(transition(&rt, 1).unwrap().sound, Some(Sound::Stop));
+    choose(&mut rt, control, "choose-No sound");
+    assert!(transition(&rt, 1).is_none_or(|own| own.sound.is_none()));
+    undo(&mut rt);
+    assert_eq!(transition(&rt, 1).unwrap().sound, Some(Sound::Stop));
+
+    // An animation has its own.
+    add(&mut rt, "entrance", "fade");
+    let here = deck(&rt).slide.clone();
+    let op = json!({ "op": "change_animation", "slide": here, "animation": 1 });
+    give(&mut rt, &path, op);
+    let sound_of = |rt: &Runtime<AppState>| timeline(rt).effects().next().unwrap().sound.clone();
+    assert_eq!(name(sound_of(&rt)), ("bell.wav".into(), false));
+    choose(&mut rt, "slides-motion-sound-Animation", "choose-No sound");
+    assert_eq!(sound_of(&rt), None);
 }

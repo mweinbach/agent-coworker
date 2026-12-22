@@ -81,6 +81,8 @@ impl Want {
 pub(super) enum Loaded {
     Picture(PathBuf, Result<Vec<u8>, String>),
     Media(PathBuf, Result<Added, String>),
+    /// The sound of a transition or animation, with the operation that asks for it.
+    Sound(PathBuf, Value, Result<Vec<u8>, String>),
 }
 
 /// A file to read. A video or sound needs to know where the presentation is and how many bytes
@@ -89,11 +91,16 @@ pub(super) struct Load {
     pub path: PathBuf,
     pub place: Place,
     pub room: u64,
+    /// The operation that gets the file as its sound. Without one it goes on the slide.
+    pub sound_of: Option<Value>,
 }
 
 impl Load {
     fn run(self) -> Loaded {
-        if media::is_media(&self.path) {
+        if let Some(op) = self.sound_of {
+            let bytes = media::read_sound(&self.path, self.room);
+            Loaded::Sound(self.path, op, bytes)
+        } else if media::is_media(&self.path) {
             let added = media::read(&self.path, &self.place, self.room);
             Loaded::Media(self.path, added)
         } else {

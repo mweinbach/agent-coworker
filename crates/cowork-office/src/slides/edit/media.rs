@@ -10,6 +10,7 @@ use crate::render::{
 };
 use crate::slides::motion::media::{MediaWish, mark};
 use crate::slides::motion::probe::{Probe, probe};
+use crate::slides::motion::sound::{NewSound, STOP};
 use crate::slides::motion::{Media, MediaFile, MediaStart};
 use crate::slides::package::REL_BASE;
 use crate::slides::xml::escape;
@@ -162,13 +163,8 @@ impl Editor<'_> {
         own.ok_or_else(|| "This shape has no video or sound. Use add_media.".into())
     }
 
-    /// Stores a file once and links to it in both ways that programs look for.
-    fn store_media(
-        &mut self,
-        part: &str,
-        bytes: &[u8],
-        found: &Probe,
-    ) -> Result<(String, String), String> {
+    /// Stores a file once. Returns its part.
+    fn store_file(&mut self, bytes: &[u8], found: &Probe) -> Result<String, String> {
         let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(bytes)[..12]);
         let target = format!("ppt/media/media-{digest}.{}", found.extension);
         if !self.deck.package.has(&target) {
@@ -177,6 +173,45 @@ impl Editor<'_> {
                 .package
                 .set_default_type(found.extension, found.content_type)?;
         }
+        Ok(target)
+    }
+
+    /// What 'sound' of a transition or animation asks for on a slide.
+    pub(super) fn wanted_sound(
+        &mut self,
+        args: &Args<'_>,
+        part: &str,
+    ) -> Result<Option<NewSound>, String> {
+        let Some(path) = args.text("sound")? else {
+            return Ok(None);
+        };
+        if path == "none" {
+            return Ok(Some(NewSound::Silent));
+        }
+        if path == STOP {
+            return Ok(Some(NewSound::Stop));
+        }
+        let bytes = self.files.get(path);
+        let bytes = bytes.ok_or_else(|| format!("The file '{path}' was not found."))?;
+        let found = probe(bytes).filter(|found| found.extension == "wav");
+        let found = found.ok_or("PowerPoint takes only WAV files for the sound of a transition or animation. Convert the file, or use add_media.")?;
+        let target = self.store_file(bytes, &found)?;
+        let link = self.deck.package.relate(part, "audio", &target)?;
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        Ok(Some(NewSound::Play {
+            link,
+            name: name.to_owned(),
+        }))
+    }
+
+    /// Stores a file and links to it in both ways that programs look for.
+    fn store_media(
+        &mut self,
+        part: &str,
+        bytes: &[u8],
+        found: &Probe,
+    ) -> Result<(String, String), String> {
+        let target = self.store_file(bytes, found)?;
         let kind = if found.is_video { "video" } else { "audio" };
         let link = self.deck.package.relate(part, kind, &target)?;
         let media = self.deck.package.relate(part, MEDIA_LINK, &target)?;

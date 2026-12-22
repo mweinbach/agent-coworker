@@ -14,6 +14,7 @@ pub(super) mod presets;
 pub(super) mod probe;
 mod read;
 mod shade;
+pub(super) mod sound;
 #[cfg(test)]
 mod tests;
 pub(super) mod transition;
@@ -29,6 +30,7 @@ pub use self::pose::{Playing, Pose};
 pub use self::presets::{DIRECTIONS, EFFECTS, EffectKind};
 pub use self::probe::{Probe, probe};
 pub use self::shade::{Shade, ShadeKind};
+pub use self::sound::Sound;
 pub use self::transition::{
     MorphBy, Transition, TransitionGroup, TransitionInfo, TransitionKind, transitions,
 };
@@ -267,6 +269,8 @@ pub struct Effect {
     /// A run without end stops at the next click.
     pub until_click: bool,
     pub command: Option<Command>,
+    /// What is heard when it starts.
+    pub sound: Option<Sound>,
     acts: Vec<Act>,
     /// What happens after it: at its end, or at the next click.
     after: Vec<Act>,
@@ -368,6 +372,13 @@ impl Timeline {
 
     pub fn effects(&self) -> impl Iterator<Item = &Effect> {
         self.all_steps().flat_map(|(_, step)| &step.effects)
+    }
+
+    fn sounds_mut(&mut self) -> impl Iterator<Item = &mut Sound> {
+        let others = self.triggers.iter_mut().flat_map(|t| &mut t.steps);
+        let steps = self.steps.iter_mut().chain(others);
+        let effects = steps.flat_map(|step| &mut step.effects);
+        effects.filter_map(|effect| effect.sound.as_mut())
     }
 
     /// Only one line of the list, which starts at once. It is for looking at that line alone.

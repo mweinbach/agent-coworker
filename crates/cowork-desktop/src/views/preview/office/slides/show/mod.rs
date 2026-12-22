@@ -5,6 +5,7 @@ mod player;
 mod reel;
 mod scene;
 mod shade;
+mod speaker;
 mod view;
 
 use std::sync::Arc;
@@ -14,8 +15,10 @@ use rune::{Color, El, Key, KeyEvent, Tx, Waker, el, row, text};
 pub(super) use self::gallery::Gallery;
 pub(super) use self::player::{Enter, Player};
 use self::reel::Reel;
+pub(super) use self::reel::{Cue, Work};
 pub(super) use self::scene::{Moves, Scene, SceneWant};
 pub(super) use self::shade::warm;
+pub(super) use self::speaker::Speaker;
 pub(super) use self::view::stage;
 use super::{DeckEditor, keys, with};
 use crate::state::AppState;
@@ -74,6 +77,13 @@ impl DeckEditor {
     pub(super) fn playing(&self, slide: &str, shape: &str) -> bool {
         let clip = self.show.as_ref().and_then(|s| s.reel.of(slide, shape));
         clip.is_some_and(super::media::Clip::is_playing)
+    }
+
+    /// Whether the sound of a transition or animation is heard.
+    #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+    pub(super) fn sounds(&self) -> bool {
+        let show = self.show.as_ref();
+        show.is_some_and(|show| show.reel.speaker.is_playing())
     }
 
     /// The next slide the show stops at, leaving out hidden ones.

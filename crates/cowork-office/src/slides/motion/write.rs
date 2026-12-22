@@ -361,10 +361,27 @@ pub(crate) fn tidy(slide: &mut Element) {
             }
         }
     });
+    // What goes with a new effect starts with that effect, whose number was not known before.
+    timing.walk_mut(&mut |e| {
+        let Some(own) = e.attr("id").filter(|_| e.is("cTn")).map(str::to_owned) else {
+            return;
+        };
+        if let Some(list) = e.child_mut("subTnLst") {
+            list.walk_mut(&mut |e| {
+                if e.is("tn") && e.attr("val") == Some("0") {
+                    e.set("val", format!("={own}"));
+                }
+            });
+        }
+    });
     timing.walk_mut(&mut |e| {
         if e.is("tn")
             && let Some(old) = e.attr("val")
         {
+            if let Some(own) = old.strip_prefix('=').map(str::to_owned) {
+                e.set("val", own);
+                return;
+            }
             let new = if old == "main" {
                 main
             } else {

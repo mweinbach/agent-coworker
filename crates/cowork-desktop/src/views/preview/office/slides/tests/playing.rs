@@ -88,6 +88,50 @@ mod with_a_player {
         wait(rt, 0.02);
     }
 
+    /// Three slides, whose transitions start and stop sounds.
+    fn open_transitions(loops: bool) -> Runtime<AppState> {
+        let slides =
+            json!({ "slides": [{ "title": "One" }, { "title": "Two" }, { "title": "Three" }] });
+        let slides = slides.as_object().unwrap();
+        let (mut deck, _) = cowork_office::slides::create(slides, &Files::new()).unwrap();
+        let files = Files::from([("song.wav".to_owned(), sound(1.0))]);
+        let operations = [
+            json!({ "op": "set_transition", "slide": 1, "type": "fade", "duration": 0.2, "sound": "song.wav", "loop_sound": loops }),
+            json!({ "op": "set_transition", "slide": 3, "sound": "stop_previous" }),
+        ];
+        deck.edit(&operations, &files).unwrap();
+        open(&deck.save().unwrap())
+    }
+
+    #[test]
+    fn the_sound_of_a_transition_goes_on_until_another_slide_ends_it() {
+        let mut rt = open_transitions(true);
+        show(&mut rt);
+        assert!(deck(&rt).sounds());
+        // It loops, also on the next slide.
+        wait(&mut rt, 1.4);
+        assert!(deck(&rt).sounds());
+        press_key(&mut rt, Key::Right);
+        wait(&mut rt, 0.1);
+        assert_eq!(deck(&rt).index(), 1);
+        assert!(deck(&rt).sounds());
+        press_key(&mut rt, Key::Right);
+        wait(&mut rt, 0.1);
+        assert_eq!(deck(&rt).index(), 2);
+        assert!(!deck(&rt).sounds());
+
+        // Without the loop it ends by itself, and going back plays nothing.
+        let mut rt = open_transitions(false);
+        show(&mut rt);
+        wait(&mut rt, 1.4);
+        assert!(!deck(&rt).sounds());
+        press_key(&mut rt, Key::Right);
+        press_key(&mut rt, Key::Left);
+        wait(&mut rt, 0.1);
+        assert_eq!(deck(&rt).index(), 0);
+        assert!(!deck(&rt).sounds());
+    }
+
     #[test]
     fn the_editor_plays_pauses_and_moves_to_another_time() {
         let mut rt = open_sounds(json!({ "trim_start": 0.5 }), None);

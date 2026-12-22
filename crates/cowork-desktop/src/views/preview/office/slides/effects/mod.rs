@@ -4,7 +4,7 @@ mod panel;
 mod rehearsal;
 
 use cowork_office::render::Color;
-use cowork_office::slides::{Class, Media, Row, Transition};
+use cowork_office::slides::{Class, Files, Media, MediaFile, Row, Sound, Transition};
 use rune_kit::NumberFieldState;
 use serde_json::{Value, json};
 
@@ -30,6 +30,13 @@ enum Field {
 
 impl Field {
     const COUNT: usize = Self::FadeOut as usize + 1;
+}
+
+/// What has the sound that is chosen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum SoundOf {
+    Transition,
+    Animation,
 }
 
 /// The panel. It keeps its place while other slides are looked at.
@@ -215,7 +222,7 @@ impl DeckEditor {
         }
     }
 
-    /// Gives every slide the transition of this one.
+    /// Gives every slide the transition of this one, with its sound.
     fn spread_transition(&mut self) {
         if !self.finish_editing() {
             return;
@@ -223,7 +230,67 @@ impl DeckEditor {
         let mut op = transition_fields(self.transition());
         op["op"] = "set_transition".into();
         op["all"] = true.into();
-        self.edit(Reach::Deck, vec![op]);
+        let mut files = Files::new();
+        match self.transition().and_then(|own| own.sound.as_ref()) {
+            None => op["sound"] = "none".into(),
+            Some(Sound::Stop) => op["sound"] = "stop_previous".into(),
+            Some(Sound::Play {
+                file, name, loops, ..
+            }) => {
+                let bytes = match file {
+                    MediaFile::Inside(part) => self.now.deck.media_bytes(part).ok(),
+                    _ => None,
+                };
+                // Without its file, the others keep the sounds they have.
+                if let Some(bytes) = bytes {
+                    op["sound"] = name.as_str().into();
+                    op["loop_sound"] = (*loops).into();
+                    files.insert(name.clone(), bytes.to_vec());
+                }
+            }
+        }
+        self.edit_with(Reach::Deck, "", vec![op], &files);
+    }
+
+    /// Runs an operation that gives a transition or animation a sound, and plays it.
+    pub(super) fn give_sound(&mut self, op: Value, files: &Files) {
+        let is_transition = op["op"] == "set_transition";
+        if !self.finish_editing() {
+            return;
+        }
+        let reach = if op["slides"].as_array().is_some_and(|s| s.len() > 1) {
+            Reach::Deck
+        } else {
+            Reach::Slide
+        };
+        let moves = match op["animation"].as_u64() {
+            Some(number) => Moves::Animation(number as usize),
+            None => Moves::Transition,
+        };
+        let is_here = is_transition || op["slide"] == self.slide.as_str();
+        if self.edit_with(reach, "", vec![op], files).is_some() && is_here {
+            self.rehearse(moves);
+        }
+    }
+
+    /// The operation that changes the sound of the transition, or of the chosen animation.
+    fn sound_op(&self, of: SoundOf) -> Option<Value> {
+        Some(match of {
+            SoundOf::Transition => {
+                json!({ "op": "set_transition", "slides": self.chosen_slides() })
+            }
+            SoundOf::Animation => json!({
+                "op": "change_animation", "slide": self.slide,
+                "animation": self.picked_animation()?
+            }),
+        })
+    }
+
+    fn change_sound(&mut self, of: SoundOf, sound: &str) {
+        if let Some(mut op) = self.sound_op(of) {
+            op["sound"] = sound.into();
+            self.give_sound(op, &Files::new());
+        }
     }
 
     fn change_media(&mut self, mut op: Value) {

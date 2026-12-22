@@ -2,6 +2,7 @@
 
 use super::mask::{Edge, Filter};
 use super::shade::{self, P14, Shade};
+use super::sound::Sound;
 use crate::slides::edit::Args;
 use crate::slides::xml::{Element, Node, snippet};
 
@@ -212,6 +213,7 @@ pub struct Transition {
     pub on_click: bool,
     /// Goes on by itself after this many seconds.
     pub after: Option<f32>,
+    pub sound: Option<Sound>,
 }
 
 /// Where a movement starts when it goes the way `dir` says.
@@ -252,7 +254,7 @@ fn way_of(direction: &str) -> ((i8, i8), String) {
 }
 
 /// The transition in a slide, also inside of `mc:AlternateContent`, whose newest form comes first.
-fn find(slide: &Element) -> Option<&Element> {
+pub(crate) fn find(slide: &Element) -> Option<&Element> {
     slide.elements().find_map(|e| match e.local() {
         "transition" => Some(e),
         "AlternateContent" => e.elements().find_map(|branch| branch.child("transition")),
@@ -413,6 +415,7 @@ impl Transition {
             duration: if is_cut { 0.0 } else { duration },
             on_click: e.flag("advClick").unwrap_or(true),
             after: e.attr("advTm").and_then(time),
+            sound: Sound::of_transition(e),
         })
     }
 }
@@ -489,6 +492,9 @@ pub(crate) struct NewTransition<'a> {
     duration: Option<f32>,
     on_click: Option<bool>,
     after: Option<Option<f32>>,
+    /// A new `p:sndAc`, or none.
+    pub sound: Option<Option<Element>>,
+    loops: Option<bool>,
 }
 
 impl<'a> NewTransition<'a> {
@@ -523,11 +529,15 @@ impl<'a> NewTransition<'a> {
             duration,
             on_click: args.flag("advance_on_click")?,
             after: if never { Some(None) } else { after.map(Some) },
+            sound: None,
+            loops: args.flag("loop_sound")?,
         };
         if out.kind.is_none()
             && out.duration.is_none()
             && out.on_click.is_none()
             && out.after.is_none()
+            && out.loops.is_none()
+            && args.get("sound").is_none()
         {
             return Err(format!("'type' must be one of: {}.", names.join(", ")));
         }
@@ -566,7 +576,20 @@ impl<'a> NewTransition<'a> {
                 had(|b| Some(b.duration))
             }
         });
-        if inner.is_none() && after.is_none() && on_click {
+        let mut sound = match &self.sound {
+            Some(new) => new.clone(),
+            None => old.as_ref().and_then(|old| old.child("sndAc")).cloned(),
+        };
+        if let Some(loops) = self.loops {
+            let start = sound.as_mut().and_then(|s| s.child_mut("stSnd"));
+            let start = start.ok_or("'loop_sound' needs a sound. Give one in 'sound'.")?;
+            if loops {
+                start.set("loop", "1");
+            } else {
+                start.unset("loop");
+            }
+        }
+        if inner.is_none() && after.is_none() && on_click && sound.is_none() {
             return Ok(());
         }
         let usual = |kind: &str| match kind {
@@ -588,8 +611,10 @@ impl<'a> NewTransition<'a> {
         if let Some(after) = after {
             plain.set("advTm", format!("{:.0}", after * 1000.0));
         }
-        let sound = old.as_ref().and_then(|old| old.child("sndAc")).cloned();
         let Some(inner) = inner else {
+            if let Some(sound) = sound {
+                plain.push(sound);
+            }
             slide.insert_after(BEFORE, plain);
             return Ok(());
         };

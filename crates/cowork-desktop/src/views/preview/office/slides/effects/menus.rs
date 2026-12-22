@@ -1,17 +1,18 @@
 //! The menus of the panel.
 
 use cowork_office::slides::{
-    Class, EFFECTS, EffectKind, MediaStart, Row, Start, Transition, TransitionGroup,
+    Class, EFFECTS, EffectKind, MediaStart, Row, Sound, Start, Transition, TransitionGroup,
     TransitionInfo, transitions,
 };
 use rune::{El, text};
 use rune_kit::Kit;
 use serde_json::json;
 
-use super::DeckEditor;
+use super::{DeckEditor, SoundOf};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::base::{MenuRow, menu_separator};
+use crate::views::preview::office::slides::media::choose_sound;
 use crate::views::preview::office::slides::view::{Menu, run};
 use crate::views::preview::office::slides::with;
 
@@ -41,6 +42,7 @@ pub(in super::super) enum Choice {
     Start,
     Repeat,
     MediaStart,
+    Sound(SoundOf),
 }
 
 impl Choice {
@@ -49,6 +51,7 @@ impl Choice {
         match self {
             // The second menu opens where the first one was.
             Self::AddOf(_) => Self::Add.anchor(),
+            Self::Sound(of) => format!("slides-motion-sound-{of:?}"),
             own => format!("slides-motion-{own:?}"),
         }
     }
@@ -129,6 +132,18 @@ pub(super) fn transition(own: Option<&Transition>) -> String {
     };
     let known = TransitionInfo::of(&own.name);
     known.map_or_else(|| title(&words(&own.name)), |known| known.label.to_owned())
+}
+
+const NO_SOUND: &str = "No sound";
+const STOP_SOUND: &str = "Stop the previous sound";
+
+pub(super) fn sound(own: Option<&Sound>) -> String {
+    match own {
+        None => NO_SOUND.into(),
+        Some(Sound::Stop) => STOP_SOUND.into(),
+        Some(Sound::Play { name, .. }) if name.is_empty() => "Unnamed sound".into(),
+        Some(Sound::Play { name, .. }) => name.clone(),
+    }
 }
 
 fn transition_group(group: TransitionGroup) -> &'static str {
@@ -316,6 +331,38 @@ pub(in super::super) fn rows(e: &DeckEditor, choice: Choice, k: &Kit, t: &ThemeT
                 })
             });
             rows.collect()
+        }
+        Choice::Sound(of) => {
+            let own = match of {
+                SoundOf::Transition => e.transition().and_then(|t| t.sound.as_ref()),
+                SoundOf::Animation => own.and_then(|row| row.first().sound.as_ref()),
+            };
+            let is_none = own.is_none();
+            let stops = own == Some(&Sound::Stop);
+            let mut out = vec![
+                item(NO_SOUND, is_none, k, t, move |e| {
+                    e.change_sound(of, "none");
+                }),
+                item(STOP_SOUND, stops, k, t, move |e| {
+                    e.change_sound(of, "stop_previous");
+                }),
+            ];
+            // The one it has. Choosing it again changes nothing.
+            if !is_none && !stops {
+                out.push(item(sound(own), true, k, t, |_| {}));
+            }
+            out.push(menu_separator(t));
+            let choose = MenuRow::new("Choose a WAV file…").on_click_tx(move |s, tx| {
+                let op = with(s, |e| {
+                    e.menu = None;
+                    e.sound_op(of)
+                });
+                if let Some(op) = op.flatten() {
+                    choose_sound(op, tx);
+                }
+            });
+            out.push(choose.build(k, t).key("slides-motion-choose-sound"));
+            out
         }
         // Colors are swatches, which the other color menus share.
         Choice::Color => Vec::new(),

@@ -33,8 +33,8 @@ pub use edit::{Clip, Files, OPERATIONS, Source, file_paths};
 pub use motion::{
     Class, Command, DIRECTIONS, EFFECTS, Edge, Effect, EffectKind, Filter, Media, MediaFile,
     MediaSpot, MediaStart, MorphBy, Motion, Paint, Part, Playing, Pose, Probe, Region, Row, Shade,
-    ShadeKind, Start, Step, Timeline, Transition, TransitionGroup, TransitionInfo, TransitionKind,
-    probe, transitions,
+    ShadeKind, Sound, Start, Step, Timeline, Transition, TransitionGroup, TransitionInfo,
+    TransitionKind, probe, transitions,
 };
 pub use read::ReadOptions;
 pub use stage::{Actor, Layer, Piece, Stage, View};

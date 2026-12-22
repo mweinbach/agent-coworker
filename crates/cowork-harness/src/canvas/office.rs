@@ -6,7 +6,9 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use cowork_config::{ConfigError, with_file_lock_sync};
+use cowork_office::slides::Deck;
 use cowork_protocol::office::{OfficeContent, OfficeSaveParams, OfficeSnapshot};
+use data_encoding::BASE64;
 use serde::Serialize;
 
 use super::{
@@ -60,10 +62,20 @@ impl From<ConfigError> for OfficeError {
     }
 }
 
+/// Presentations travel whole, so they have to fit in one WebSocket frame as base64.
+const MAX_INLINE_FILE_BYTES: usize = 28 * 1024 * 1024;
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
 fn document_kind(path: &Path) -> Result<&'static str, OfficeError> {
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) if ext.eq_ignore_ascii_case("docx") => Ok("word"),
-        Some(ext) if ext.eq_ignore_ascii_case("pptx") => Ok("slides"),
+    match extension(path).as_str() {
+        "docx" => Ok("word"),
+        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => Ok("slides"),
         _ => Err(OfficeError::new(
             "unsupported_format",
             "Choose a .docx or .pptx file.",
@@ -117,15 +129,61 @@ fn decode(bytes: &[u8], kind: &str) -> Result<OfficeContent, OfficeError> {
     Ok(content)
 }
 
-pub fn open(cwd: &Path, requested_path: &str) -> Result<OfficeSnapshot, OfficeError> {
+fn parse_deck(bytes: &[u8]) -> Result<(Deck, OfficeContent), OfficeError> {
+    let parse_error = |message| OfficeError::new("parse_error", message);
+    let deck = Deck::open(bytes).map_err(parse_error)?;
+    let content = OfficeContent {
+        kind: "slides".into(),
+        page_count: deck.slides().map_err(parse_error)?.len(),
+        blocks: Vec::new(),
+    };
+    Ok((deck, content))
+}
+
+/// The presentation a slide editor sends back. A copy gets the type that its new name asks for.
+fn received_deck(file: &str, copy: Option<&Path>) -> Result<(Vec<u8>, OfficeContent), OfficeError> {
+    if file.len() / 4 * 3 > MAX_INLINE_FILE_BYTES {
+        return Err(OfficeError::too_large());
+    }
+    let bytes = BASE64.decode(file.as_bytes()).map_err(|_| {
+        OfficeError::new(
+            "parse_error",
+            "The edited presentation did not arrive whole.",
+        )
+    })?;
+    let (mut deck, content) = parse_deck(&bytes)?;
+    let Some(copy) = copy else {
+        return Ok((bytes, content));
+    };
+    let renamed = deck
+        .set_file_kind(&copy.to_string_lossy())
+        .and_then(|()| deck.save())
+        .map_err(|message| OfficeError::new("unsupported_format", message))?;
+    Ok((renamed, content))
+}
+
+pub fn open(
+    cwd: &Path,
+    requested_path: &str,
+    include_file: bool,
+) -> Result<OfficeSnapshot, OfficeError> {
     let (root, path) = resolve_existing_workspace_file(cwd, requested_path)?;
     let kind = document_kind(&path)?;
     let (bytes, version) = read_archive(&root, &path)?;
+    let (content, file) = if include_file && kind == "slides" {
+        if bytes.len() > MAX_INLINE_FILE_BYTES {
+            return Err(OfficeError::too_large());
+        }
+        (parse_deck(&bytes)?.1, Some(BASE64.encode(&bytes)))
+    } else {
+        (decode(&bytes, kind)?, None)
+    };
     Ok(OfficeSnapshot {
         ok: true,
         path: path.to_string_lossy().into_owned(),
         version,
-        content: decode(&bytes, kind)?,
+        content,
+        file,
     })
 }
 
@@ -136,10 +194,21 @@ pub fn save(
 ) -> Result<OfficeSnapshot, OfficeError> {
     let (root, source) = resolve_existing_workspace_file(cwd, &req.path)?;
     let kind = document_kind(&source)?;
+    let has_blocks = !req.changes.is_empty() || req.slide_order.is_some();
+    if req.file.is_some() && (kind != "slides" || has_blocks) {
+        return Err(OfficeError::new(
+            "unsupported_format",
+            "Send either the whole presentation or changes to its text.",
+        ));
+    }
     let destination = match &req.save_as {
         Some(target) => {
             let (_, path) = resolve_new_workspace_file(&root, target)?;
-            if document_kind(&path)? != kind {
+            let same = match req.file {
+                Some(_) => document_kind(&path)? == kind,
+                None => extension(&path) == extension(&source),
+            };
+            if !same {
                 return Err(OfficeError::new(
                     "unsupported_format",
                     "Keep the original file extension when saving a copy.",
@@ -159,15 +228,19 @@ pub fn save(
             if base.fingerprint != req.expected_file_version.fingerprint {
                 return Err(CanvasOpError::Conflict.into());
             }
-            let edited = if req.changes.is_empty() && req.slide_order.is_none() {
-                original
-            } else {
-                edit_office(&original, kind, &req.changes, req.slide_order.as_deref())
-                    .map_err(|message| OfficeError::new("parse_error", message))?
-            };
-
             // A failed edit or an oversized result must never replace a valid file.
-            let content = decode(&edited, kind)?;
+            let (edited, content) = if let Some(file) = &req.file {
+                received_deck(file, req.save_as.as_ref().map(|_| destination.as_path()))?
+            } else {
+                let edited = if has_blocks {
+                    edit_office(&original, kind, &req.changes, req.slide_order.as_deref())
+                        .map_err(|message| OfficeError::new("parse_error", message))?
+                } else {
+                    original
+                };
+                let content = decode(&edited, kind)?;
+                (edited, content)
+            };
             let version = match &req.save_as {
                 Some(target) => {
                     revalidate_existing_workspace_file(&root, &source)?;
@@ -176,7 +249,7 @@ pub fn save(
                     }
                     create_file_atomically(&root, target, &destination, &edited)?
                 }
-                None if req.changes.is_empty() && req.slide_order.is_none() => base,
+                None if !has_blocks && req.file.is_none() => base,
                 None => replace_file_atomically(&root, &source, &edited, &base)?,
             };
             Ok(OfficeSnapshot {
@@ -184,6 +257,7 @@ pub fn save(
                 path: destination.to_string_lossy().into_owned(),
                 version,
                 content,
+                file: None,
             })
         },
         service.lock_options(),

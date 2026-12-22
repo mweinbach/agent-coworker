@@ -505,6 +505,68 @@ async fn office_pptx_roundtrips_slide_order_and_text_without_a_renderer() {
 }
 
 #[tokio::test]
+async fn office_slide_editor_opens_and_saves_the_whole_presentation() {
+    use cowork_office::slides::{Deck, Files, create};
+    use data_encoding::BASE64;
+
+    let iso = IsolatedServerEnv::new("cowork-office-deck-");
+    let spec = json!({"title":"Plan", "slides":[{"layout":"title", "title":"Plan"}]});
+    let (deck, _) = create(spec.as_object().unwrap(), &Files::new()).unwrap();
+    let source = iso.workspace.join("Plan.pptx");
+    fs::write(&source, deck.save().unwrap()).unwrap();
+    let server = start_server(iso.server_options(false)).await.unwrap();
+    let mut ws = connect_ready_ws(server.ws_url()).await;
+    let mut events = Vec::new();
+    let open = json!({"path":source, "includeFile":true});
+    let open = ws_call_collecting(&mut ws, "a", OFFICE_OPEN, open, &mut events).await;
+    let opened = &open["result"];
+    assert_eq!(opened["pageCount"], 1, "{open}");
+    assert_eq!(opened["blocks"], json!([]));
+    let bytes = BASE64
+        .decode(opened["file"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let mut deck = Deck::open(&bytes).unwrap();
+    deck.edit(&[json!({"op":"duplicate_slide", "slide":1})], &Files::new())
+        .unwrap();
+    let file = BASE64.encode(&deck.save().unwrap());
+    let save = |version: &Value, extra: Value| {
+        let mut request = json!({
+            "path":source, "expectedFileVersion":version, "changes":[], "file":file
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            request[key] = value.clone();
+        }
+        request
+    };
+
+    let version = &opened["version"];
+    for (extra, kind) in [
+        (json!({"file":BASE64.encode(b"not a deck")}), "parse_error"),
+        (json!({"slideOrder":[0]}), "unsupported_format"),
+        (json!({"saveAs":"Plan.pptm"}), "unsupported_format"),
+        (json!({"saveAs":"Plan.docx"}), "unsupported_format"),
+    ] {
+        let failed =
+            ws_call_collecting(&mut ws, "b", OFFICE_SAVE, save(version, extra), &mut events).await;
+        assert_eq!(failed["result"]["error"]["kind"], kind, "{failed}");
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+    }
+    let copy = save(version, json!({"saveAs":"Show.ppsx"}));
+    let copy = ws_call_collecting(&mut ws, "c", OFFICE_SAVE, copy, &mut events).await;
+    assert_eq!(copy["result"]["pageCount"], 2, "{copy}");
+    assert_eq!(fs::read(&source).unwrap(), bytes);
+    let saved = save(version, json!({}));
+    let saved = ws_call_collecting(&mut ws, "d", OFFICE_SAVE, saved.clone(), &mut events).await;
+    assert_eq!(saved["result"]["pageCount"], 2, "{saved}");
+    let now = Deck::open(&fs::read(&source).unwrap()).unwrap();
+    assert_eq!(now.slides().unwrap().len(), 2);
+    let stale = save(version, json!({}));
+    let stale = ws_call_collecting(&mut ws, "e", OFFICE_SAVE, stale, &mut events).await;
+    assert_eq!(stale["result"]["error"]["kind"], "conflict");
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn websocket_ooxml_artifact_previews_diffs_canvas_spreadsheet_and_presentation_e2e() {
     let mut iso = IsolatedServerEnv::new("cowork-srv-ooxml-canvas-");
     iso.env.insert("COWORK_ENABLE_TASKS".into(), "1".into());

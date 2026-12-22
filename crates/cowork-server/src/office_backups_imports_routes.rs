@@ -737,37 +737,39 @@ impl ServerRuntimeState {
             }
 
             "cowork/workspace/office/open" | "cowork/workspace/office/save" => {
-                let (requested_cwd, path, save) = if method == "cowork/workspace/office/save" {
-                    let mut req: OfficeSaveParams = parse_strict_required(method, raw_params)?;
-                    req.path = require_non_empty_trimmed(method, "path", &req.path)?;
-                    req.save_as =
-                        validate_optional_non_empty_trimmed(method, "saveAs", &req.save_as)?;
-                    require_non_empty_trimmed(
-                        method,
-                        "expectedFileVersion.fingerprint",
-                        &req.expected_file_version.fingerprint,
-                    )?;
-                    if req.changes.len() > MAX_BATCH_PATCH_OPERATIONS
-                        || req
-                            .slide_order
-                            .as_ref()
-                            .is_some_and(|s| s.len() > cowork_harness::ooxml::MAX_PPTX_SLIDES)
-                        || req.changes.iter().any(|c| c.id.trim().is_empty())
-                    {
-                        return Err(JsonRpcLiteError::new(
-                            error_codes::INVALID_PARAMS,
-                            format!("{method}: invalid change IDs or excessive batch size"),
-                        ));
-                    }
-                    (req.cwd.take(), req.path.clone(), Some(req))
-                } else {
-                    let req: OfficeOpenParams = parse_strict_required(method, raw_params)?;
-                    (
-                        req.cwd,
-                        require_non_empty_trimmed(method, "path", &req.path)?,
-                        None,
-                    )
-                };
+                let (requested_cwd, path, include_file, save) =
+                    if method == "cowork/workspace/office/save" {
+                        let mut req: OfficeSaveParams = parse_strict_required(method, raw_params)?;
+                        req.path = require_non_empty_trimmed(method, "path", &req.path)?;
+                        req.save_as =
+                            validate_optional_non_empty_trimmed(method, "saveAs", &req.save_as)?;
+                        require_non_empty_trimmed(
+                            method,
+                            "expectedFileVersion.fingerprint",
+                            &req.expected_file_version.fingerprint,
+                        )?;
+                        if req.changes.len() > MAX_BATCH_PATCH_OPERATIONS
+                            || req
+                                .slide_order
+                                .as_ref()
+                                .is_some_and(|s| s.len() > cowork_harness::ooxml::MAX_PPTX_SLIDES)
+                            || req.changes.iter().any(|c| c.id.trim().is_empty())
+                        {
+                            return Err(JsonRpcLiteError::new(
+                                error_codes::INVALID_PARAMS,
+                                format!("{method}: invalid change IDs or excessive batch size"),
+                            ));
+                        }
+                        (req.cwd.take(), req.path.clone(), false, Some(req))
+                    } else {
+                        let req: OfficeOpenParams = parse_strict_required(method, raw_params)?;
+                        (
+                            req.cwd,
+                            require_non_empty_trimmed(method, "path", &req.path)?,
+                            req.include_file,
+                            None,
+                        )
+                    };
                 let cwd_raw = validate_optional_non_empty_trimmed(method, "cwd", &requested_cwd)?;
                 let cwd = self
                     .resolve_workspace_path(cwd_raw.as_deref(), method)
@@ -777,7 +779,7 @@ impl ServerRuntimeState {
                 let (result, changed) = tokio::task::spawn_blocking(move || {
                     let outcome = match &save {
                         Some(req) => office::save(&service, &root, req),
-                        None => office::open(&root, &path),
+                        None => office::open(&root, &path, include_file),
                     };
                     match outcome {
                         Ok(snapshot) => {
@@ -787,6 +789,7 @@ impl ServerRuntimeState {
                                     !req.changes.is_empty()
                                         || req.slide_order.is_some()
                                         || req.save_as.is_some()
+                                        || req.file.is_some()
                                 })
                                 .map(|_| (PathBuf::from(&snapshot.path), snapshot.version.clone()));
                             (serde_json::to_value(snapshot), changed)

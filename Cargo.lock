@@ -1376,6 +1376,7 @@ dependencies = [
  "cowork-harness",
  "cowork-inference",
  "cowork-mcp",
+ "cowork-office",
  "cowork-protocol",
  "cowork-providers",
  "cowork-sandbox",

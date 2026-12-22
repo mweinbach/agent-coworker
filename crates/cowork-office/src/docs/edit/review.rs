@@ -7,8 +7,9 @@ use crate::docs::layout::each_para;
 use crate::docs::styles::StyleKind;
 use crate::docs::xml::{NodeId, Xml, escape};
 
-use super::blocks::paragraphs_in;
-use super::text::mark_run_text;
+use super::blocks::{is_bare, paragraphs_in};
+use super::clip::next_id;
+use super::text::{has_original, mark_run_text, remove_property};
 use super::{At, Editor, MAIN_NS};
 
 /// A comment and where it is.
@@ -30,8 +31,8 @@ pub struct Comment {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tracked {
     pub id: String,
-    /// insertion, deletion, paragraph insertion, paragraph deletion, row insertion, row deletion,
-    /// or formatting.
+    /// insertion, deletion, moved from here, moved here, paragraph insertion, paragraph deletion,
+    /// row insertion, row deletion, or formatting.
     pub kind: &'static str,
     pub author: String,
     pub date: String,
@@ -178,7 +179,11 @@ pub fn changes(docx: &Docx) -> Vec<Tracked> {
             let attr = |name: &str| xml.attr(node, name).unwrap_or_default().into_owned();
             out.push(Tracked {
                 id: attr("id"),
-                kind,
+                kind: match (xml.tag(node), kind) {
+                    ("moveFrom", "deletion") => "moved from here",
+                    ("moveTo", "insertion") => "moved here",
+                    _ => kind,
+                },
                 author: attr("author"),
                 date: attr("date"),
                 block: para.and_then(|p| part.ids.get(&p).cloned()),
@@ -227,8 +232,67 @@ pub(in crate::docs) fn change_kind(xml: &Xml, node: NodeId) -> Option<&'static s
     })
 }
 
+/// A tracked move: its changes in both places, and the marks around them.
+#[derive(Default)]
+struct Move {
+    changes: Vec<NodeId>,
+    marks: Vec<NodeId>,
+}
+
+/// The tracked moves in a part. The marks around the two places have the same name.
+fn moves(xml: &Xml) -> Vec<Move> {
+    let mut found: HashMap<String, Move> = HashMap::new();
+    // Ranges that are open now: the kind of place, the id, and the name.
+    let mut open: Vec<(&str, String, String)> = Vec::new();
+    // The end of a paragraph comes after its text, but is written before it.
+    let mut ends: Vec<(NodeId, NodeId, Option<String>)> = Vec::new();
+    let close = |end: (NodeId, NodeId, Option<String>), found: &mut HashMap<String, Move>| {
+        if let Some(name) = end.2 {
+            found.entry(name).or_default().changes.push(end.0);
+        }
+    };
+    for node in xml.descendants(xml.root()) {
+        while let Some(end) = ends.pop_if(|e| !xml.ancestors(node).any(|a| a == e.1)) {
+            close(end, &mut found);
+        }
+        let (kind, is_mark) = match xml.tag(node) {
+            "moveFrom" => ("moveFrom", false),
+            "moveTo" => ("moveTo", false),
+            "moveFromRangeStart" | "moveFromRangeEnd" => ("moveFrom", true),
+            "moveToRangeStart" | "moveToRangeEnd" => ("moveTo", true),
+            _ => continue,
+        };
+        if !is_mark {
+            let name = open.iter().rfind(|o| o.0 == kind).map(|o| o.2.clone());
+            let in_end = xml.parent(node).is_some_and(|p| xml.is(p, "rPr"));
+            let para = xml.ancestors(node).find(|a| xml.is(*a, "p"));
+            match para.filter(|_| in_end) {
+                Some(para) => ends.push((node, para, name)),
+                None => close((node, node, name), &mut found),
+            }
+            continue;
+        }
+        let id = xml.attr(node, "id").unwrap_or_default().into_owned();
+        if xml.tag(node).ends_with("Start") {
+            let name = xml.attr(node, "name").unwrap_or_default().into_owned();
+            found.entry(name.clone()).or_default().marks.push(node);
+            for end in ends.iter_mut().filter(|e| xml.is(e.0, kind)) {
+                end.2 = Some(name.clone());
+            }
+            open.push((kind, id, name));
+        } else if let Some(at) = open.iter().rposition(|o| o.0 == kind && o.1 == id) {
+            let (.., name) = open.remove(at);
+            found.entry(name).or_default().marks.push(node);
+        }
+    }
+    for end in ends {
+        close(end, &mut found);
+    }
+    found.into_values().collect()
+}
+
 impl Editor {
-    /// Accepts or rejects tracked changes. Returns how many.
+    /// Accepts or rejects tracked changes. Returns how many. Both places of a move go together.
     pub(super) fn settle(
         &mut self,
         accept: bool,
@@ -245,17 +309,23 @@ impl Editor {
         let parts: Vec<String> = self.docx.parts.keys().cloned().collect();
         for part in parts {
             let xml = self.docx.xml(&part);
+            let picked = |n: NodeId| {
+                (ids.is_empty()
+                    || xml
+                        .attr(n, "id")
+                        .is_some_and(|id| ids.iter().any(|i| *i == *id)))
+                    && author.is_none_or(|a| xml.attr(n, "author").as_deref() == Some(a))
+            };
+            let everything = ids.is_empty() && author.is_none();
+            let moves: Vec<Move> = moves(xml)
+                .into_iter()
+                .filter(|m| everything || m.changes.iter().any(|n| picked(*n)))
+                .collect();
             let wanted: Vec<(NodeId, &'static str)> = xml
                 .descendants(xml.root())
                 .into_iter()
                 .filter_map(|n| Some((n, change_kind(xml, n)?)))
-                .filter(|(n, _)| {
-                    (ids.is_empty()
-                        || xml
-                            .attr(*n, "id")
-                            .is_some_and(|id| ids.iter().any(|i| *i == *id)))
-                        && author.is_none_or(|a| xml.attr(*n, "author").as_deref() == Some(a))
-                })
+                .filter(|(n, _)| picked(*n) || moves.iter().any(|m| m.changes.contains(n)))
                 .collect();
             // Paragraph marks last: joining paragraphs moves what is in them.
             let (marks, rest): (Vec<_>, Vec<_>) = wanted
@@ -273,19 +343,20 @@ impl Editor {
                 let Some(para) = xml.ancestors(node).find(|a| xml.is(*a, "p")) else {
                     continue;
                 };
-                let props = xml.parent(node);
-                xml.detach(node);
-                if let Some(props) = props.filter(|p| xml.elements(*p).next().is_none()) {
-                    xml.detach(props);
-                }
-                if (kind == "paragraph deletion") == accept {
-                    self.remove_mark(&At {
+                remove_property(xml, node);
+                if (kind == "paragraph deletion") == accept && xml.attached(para) {
+                    let at = At {
                         part: part.clone(),
                         node: para,
-                    })?;
+                    };
+                    self.remove_mark(&at, accept)?;
                 }
             }
             if !accept || done > 0 {
+                let xml = self.docx.xml_mut(&part);
+                for mark in moves.iter().flat_map(|m| &m.marks) {
+                    xml.detach(*mark);
+                }
                 self.drop_empty_wrappers(&part);
             }
         }
@@ -386,38 +457,31 @@ impl Editor {
         Ok(())
     }
 
-    /// Takes away a paragraph's end, so that it runs into the next paragraph.
-    fn remove_mark(&mut self, at: &At) -> Result<(), String> {
-        let empty = {
-            let xml = self.docx.xml(&at.part);
-            xml.path(at.node, &["pPr", "sectPr"]).is_none()
-                && xml
-                    .elements(at.node)
-                    .all(|n| matches!(xml.tag(n), "pPr" | "bookmarkStart" | "bookmarkEnd"))
-        };
-        if empty {
-            let parent = self.docx.xml(&at.part).parent(at.node);
-            self.docx.xml_mut(&at.part).detach(at.node);
-            if let Some(parent) = parent {
-                self.close(&at.part, parent)?;
-            }
-            return Ok(());
+    /// Takes away a paragraph's end, and a section break in it, so that it runs into the next
+    /// paragraph. `deleted` says whether that was a deletion or taking back an insertion.
+    fn remove_mark(&mut self, at: &At, deleted: bool) -> Result<(), String> {
+        let xml = self.docx.xml(&at.part);
+        if is_bare(xml, at.node) {
+            return self.remove_bare(at);
         }
+        let keep = !self.para(at).text.is_empty() || !deleted && has_original(xml, at.node);
+        self.drop_section(&at.part, at.node)?;
+        // A table after it leaves the paragraph as it is.
+        let Some(next) = self.next_paragraph(at) else {
+            return Ok(());
+        };
         let track = std::mem::replace(&mut self.track, false);
-        // A table or section break after it leaves the paragraph as it is.
-        let _ = self.join(at);
+        let result = self.absorb(&at.part, at.node, next, keep);
         self.track = track;
-        Ok(())
+        result
     }
 
     fn drop_empty_wrappers(&mut self, part: &str) {
         let xml = self.docx.xml_mut(part);
         for node in xml.descendants(xml.root()) {
-            let marker = matches!(
-                xml.tag(node),
-                "moveFromRangeStart" | "moveFromRangeEnd" | "moveToRangeStart" | "moveToRangeEnd"
-            );
-            if marker || (xml.is(node, "hyperlink") && xml.elements(node).next().is_none()) {
+            if matches!(xml.tag(node), "hyperlink" | "fldSimple")
+                && xml.elements(node).next().is_none()
+            {
                 xml.detach(node);
             }
         }
@@ -425,7 +489,7 @@ impl Editor {
 
     // --- Comments ---------------------------------------------------------------------------
 
-    fn comments_part(&mut self) -> Result<String, String> {
+    pub(super) fn comments_part(&mut self) -> Result<String, String> {
         self.ensure_part(
             "comments",
             "word/comments.xml",
@@ -446,12 +510,7 @@ impl Editor {
         let mark = self.style_id("annotation reference", StyleKind::Character)?;
         let xml = self.docx.xml_mut(&part);
         let root = xml.root();
-        let id = xml
-            .all(root, "comment")
-            .filter_map(|c| xml.attr(c, "id")?.parse::<i64>().ok())
-            .max()
-            .map_or(0, |id| id + 1)
-            .to_string();
+        let id = next_id(xml, "comment").to_string();
         let author = &self.options.author;
         let initials: String = author
             .split_whitespace()
@@ -489,7 +548,7 @@ impl Editor {
         Ok(id)
     }
 
-    fn comment_node(&self, id: &str) -> Result<(String, NodeId), String> {
+    pub(super) fn comment_node(&self, id: &str) -> Result<(String, NodeId), String> {
         let missing =
             || format!("There is no comment {id}. Read the document with comments to see them.");
         let part = self.docx.related("comments").ok_or_else(missing)?;
@@ -540,6 +599,50 @@ impl Editor {
             }
         };
         Ok((part, node))
+    }
+
+    /// Gives a comment that is back its place in its thread. Threads go by the ids of the
+    /// comments' paragraphs, so those are kept.
+    pub(super) fn restore_thread(
+        &mut self,
+        (part, new): (&str, NodeId),
+        (copied, from, old): (&Docx, &str, NodeId),
+        id: &str,
+    ) -> Result<(), String> {
+        let source = &copied.parts[from];
+        let own = |n: &NodeId| source.xml.is(*n, "p");
+        let before = source.xml.descendants(old).into_iter().filter(own);
+        let xml = self.docx.xml(part);
+        let now = xml.descendants(new).into_iter().filter(|n| xml.is(*n, "p"));
+        let pairs: Vec<(NodeId, String)> = now
+            .zip(before)
+            .filter_map(|(now, before)| Some((now, source.ids.get(&before)?.clone())))
+            .filter(|(_, id)| self.docx.find_paragraph(id).is_none())
+            .collect();
+        if let Some(part) = self.docx.parts.get_mut(part) {
+            part.ids.extend(pairs);
+        }
+        self.docx.name_new_paragraphs(part, new);
+        let key = last_para(&source.xml, old).and_then(|p| source.ids.get(&p));
+        let Some((extended, key)) = copied.related("commentsExtended").zip(key) else {
+            return Ok(());
+        };
+        let xml = copied.xml(&extended);
+        let entry = xml.elements(xml.root()).find(|n| {
+            xml.attr(*n, "paraId")
+                .is_some_and(|p| p.eq_ignore_ascii_case(key))
+        });
+        let Some(entry) = entry else {
+            return Ok(());
+        };
+        let (part, new) = self.thread(id)?;
+        for name in ["done", "paraIdParent"] {
+            if let Some(value) = xml.attr(entry, name) {
+                let to = self.docx.xml_mut(&part);
+                to.set_attr(new, &format!("w15:{name}"), &value);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn add_comment(
@@ -684,6 +787,17 @@ impl Editor {
 
     // --- Footnotes --------------------------------------------------------------------------
 
+    pub(super) fn footnotes_part(&mut self) -> Result<String, String> {
+        self.ensure_part(
+            "footnotes",
+            "word/footnotes.xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml",
+            &format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:footnotes {MAIN_NS}><w:footnote w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:footnote></w:footnotes>"#
+            ),
+        )
+    }
+
     pub(super) fn add_footnote(
         &mut self,
         at: &At,
@@ -693,25 +807,12 @@ impl Editor {
         if at.part != self.docx.main {
             return Err("Footnotes go in the body of the document.".into());
         }
-        let part = self.ensure_part(
-            "footnotes",
-            "word/footnotes.xml",
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml",
-            &format!(
-                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:footnotes {MAIN_NS}><w:footnote w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:footnote></w:footnotes>"#
-            ),
-        )?;
+        let part = self.footnotes_part()?;
         let style = self.style_id("footnote text", StyleKind::Paragraph)?;
         let mark = self.style_id("footnote reference", StyleKind::Character)?;
         let xml = self.docx.xml_mut(&part);
         let root = xml.root();
-        let id = xml
-            .all(root, "footnote")
-            .filter_map(|n| xml.attr(n, "id")?.parse::<i64>().ok())
-            .max()
-            .unwrap_or(0)
-            .max(0)
-            + 1;
+        let id = next_id(xml, "footnote").max(1);
         let node = xml.fragment(&format!(
             r#"<w:footnote w:id="{id}"><w:p><w:pPr><w:pStyle w:val="{}"/></w:pPr><w:r><w:rPr><w:rStyle w:val="{mark}"/></w:rPr><w:footnoteRef/></w:r><w:r>{}</w:r></w:p></w:footnote>"#,
             escape(&style),

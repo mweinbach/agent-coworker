@@ -1,5 +1,6 @@
 //! The Word editor as someone uses it: with the pointer, the keyboard, and the toolbar.
 
+use cowork_office::docs::Docx;
 use cowork_office::docs::create::{NewDocument, create};
 use cowork_office::docs::edit::EditOptions;
 use rune::{Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, clipboard};
@@ -7,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::state::{FilePreviewState, PreviewImage, WorkspaceRecord};
-use crate::views::preview::office::{BASE64, OPEN, OfficeEditor, SAVE, poll, start};
+use crate::views::preview::office::{BASE64, OPEN, OfficeEditor, SAVE, poll, save, start};
 
 const SIZE: (f32, f32) = (640., 760.);
 
@@ -75,12 +76,16 @@ fn settle(rt: &mut Runtime<AppState>) {
 }
 
 fn open(markdown: &str) -> Runtime<AppState> {
+    open_file(&docx(markdown))
+}
+
+fn open_file(bytes: &[u8]) -> Runtime<AppState> {
     let mut s = state();
     start(&mut s);
     let mut rt = Runtime::new(s, root, SIZE, Env::new(false, 1.));
     rt.use_clipboard(&clipboard::memory());
     rt.frame(0.);
-    answer(&mut rt, OPEN, &reply("one", Some(&docx(markdown))));
+    answer(&mut rt, OPEN, &reply("one", Some(bytes)));
     assert!(word(&rt).focused, "the pages take the keyboard at once");
     rt
 }
@@ -395,6 +400,44 @@ fn a_conflict_keeps_the_edits_and_leaving_asks_first() {
     click(&mut rt, "file-preview-close");
     click(&mut rt, "office-discard");
     assert!(rt.state.active_file_preview.is_none());
+}
+
+#[test]
+fn a_conflict_offers_a_copy_that_keeps_the_edits() {
+    let mut rt = open("Words.");
+    write(&mut rt, "new ");
+    command(&mut rt, 's');
+    let conflict = json!({"kind": "conflict", "message": "File changed."});
+    answer(&mut rt, SAVE, &json!({"ok": false, "error": conflict}));
+    assert!(rt.presented("office-save-copy").is_some());
+    rt.update(|s, _| save(s, Some("/demo/Copy.docx".into())));
+    settle(&mut rt);
+    let mut copied = reply("two", None);
+    copied["path"] = "/demo/Copy.docx".into();
+    answer(&mut rt, SAVE, &copied);
+    let e = editor(&rt);
+    assert!(!e.dirty() && !e.stale && e.error.is_none());
+    assert_eq!(e.path, "/demo/Copy.docx");
+    assert!(word(&rt).text().contains("new Words."));
+}
+
+#[test]
+fn arrows_follow_the_direction_of_the_paragraph() {
+    let bytes = docx("\u{5e9}\u{5dc}\u{5d5}\u{5dd}");
+    let mut file = Docx::open(&bytes).unwrap();
+    let part = "word/document.xml";
+    let xml = String::from_utf8(file.package.read(part).unwrap().to_vec()).unwrap();
+    let at = xml.find("<w:r>").unwrap();
+    let xml = format!("{}<w:pPr><w:bidi/></w:pPr>{}", &xml[..at], &xml[at..]);
+    file.package.put(part, xml.into_bytes());
+    let mut rt = open_file(&file.package.save().unwrap());
+    let x = |rt: &Runtime<AppState>| word(rt).session.caret().unwrap().rect.x;
+    let start = x(&rt);
+    key(&mut rt, Key::Left);
+    let left = x(&rt);
+    assert!(left < start, "{left} is left of {start}");
+    key(&mut rt, Key::Right);
+    assert_eq!(x(&rt), start);
 }
 
 #[test]

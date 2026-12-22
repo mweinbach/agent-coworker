@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cowork_config::{ConfigError, with_file_lock_sync};
 use cowork_office::slides::Deck;
@@ -132,12 +132,16 @@ fn decode(bytes: &[u8], kind: &str) -> Result<OfficeContent, OfficeError> {
     Ok(content)
 }
 
-/// Opens the file to check it, and describes it for an editor that holds the whole file.
+/// Opens the file to check it, and describes it for an editor that holds the whole file. A file
+/// that could not be saved after an edit is refused here, before anyone works on it.
 fn whole_file(bytes: &[u8], kind: &str) -> Result<OfficeContent, OfficeError> {
     let page_count = if kind == "slides" {
-        Deck::open(bytes).and_then(|deck| Ok(deck.slides()?.len()))
+        Deck::open(bytes).and_then(|deck| {
+            deck.check_unsigned()?;
+            Ok(deck.slides()?.len())
+        })
     } else {
-        Docx::open(bytes).map(|_| 1)
+        Docx::open(bytes).and_then(|docx| docx.check_unsigned().map(|()| 1))
     };
     Ok(OfficeContent {
         kind: kind.to_owned(),
@@ -201,13 +205,54 @@ pub fn open(
     })
 }
 
+/// Where a copy goes. It keeps the type of the original, and never replaces a file.
+fn copy_destination(
+    cwd: &Path,
+    target: &str,
+    source: &Path,
+    is_whole: bool,
+) -> Result<(PathBuf, PathBuf), OfficeError> {
+    let (root, path) = resolve_new_workspace_file(cwd, target)?;
+    let kind = document_kind(source)?;
+    let same = if is_whole && kind == "slides" {
+        document_kind(&path)? == kind
+    } else {
+        extension(&path) == extension(source)
+    };
+    if !same {
+        return Err(OfficeError::new(
+            "unsupported_format",
+            "Keep the original file extension when saving a copy.",
+        ));
+    }
+    Ok((root, path))
+}
+
+/// Writes an edited file under a new name. The original is not needed, so this also works when it
+/// has changed or is gone.
+fn save_copy(
+    cwd: &Path,
+    source: &Path,
+    target: &str,
+    file: &str,
+) -> Result<OfficeSnapshot, OfficeError> {
+    let (root, destination) = copy_destination(cwd, target, source, true)?;
+    let (bytes, content) = received_file(file, document_kind(source)?, &destination, true)?;
+    let version = create_file_atomically(&root, target, &destination, &bytes)?;
+    Ok(OfficeSnapshot {
+        ok: true,
+        path: destination.to_string_lossy().into_owned(),
+        version,
+        content,
+        file: None,
+    })
+}
+
 pub fn save(
     service: &CanvasDocumentPersistenceService,
     cwd: &Path,
     req: &OfficeSaveParams,
 ) -> Result<OfficeSnapshot, OfficeError> {
-    let (root, source) = resolve_existing_workspace_file(cwd, &req.path)?;
-    let kind = document_kind(&source)?;
     let has_blocks = !req.changes.is_empty() || req.slide_order.is_some();
     if req.file.is_some() && has_blocks {
         return Err(OfficeError::new(
@@ -215,27 +260,18 @@ pub fn save(
             "Send either the edited file or a list of changes.",
         ));
     }
+    if let (Some(file), Some(target)) = (&req.file, &req.save_as) {
+        return save_copy(cwd, Path::new(&req.path), target, file);
+    }
+    let (root, source) = resolve_existing_workspace_file(cwd, &req.path)?;
+    let kind = document_kind(&source)?;
     let destination = match &req.save_as {
-        Some(target) => {
-            let (_, path) = resolve_new_workspace_file(&root, target)?;
-            let same = match req.file {
-                Some(_) if kind == "slides" => document_kind(&path)? == kind,
-                _ => extension(&path) == extension(&source),
-            };
-            if !same {
-                return Err(OfficeError::new(
-                    "unsupported_format",
-                    "Keep the original file extension when saving a copy.",
-                ));
-            }
-            path
-        }
+        Some(target) => copy_destination(&root, target, &source, false)?.1,
         None => source.clone(),
     };
 
-    let is_copy = req.save_as.is_some();
     let received = match &req.file {
-        Some(file) => Some(received_file(file, kind, &destination, is_copy)?),
+        Some(file) => Some(received_file(file, kind, &destination, false)?),
         None => None,
     };
     let unchanged = received.is_none() && !has_blocks;
@@ -284,4 +320,90 @@ pub fn save(
         },
         service.lock_options(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use cowork_office::docs::create::{NewDocument, create};
+    use cowork_office::docs::edit::EditOptions;
+    use cowork_office::slides;
+    use serde_json::json;
+
+    use super::*;
+
+    /// A workspace with one file of each kind.
+    fn workspace() -> (tempfile::TempDir, PathBuf, CanvasDocumentPersistenceService) {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let word = NewDocument {
+            markdown: Some("Words".into()),
+            ..Default::default()
+        };
+        let word = create(&word, EditOptions::default()).unwrap().bytes;
+        let deck = json!({"slides": [{"layout": "title", "title": "Plan"}]});
+        let files = slides::Files::new();
+        let (deck, _) = slides::create(deck.as_object().unwrap(), &files).unwrap();
+        fs::write(cwd.join("a.docx"), word).unwrap();
+        fs::write(cwd.join("a.pptx"), deck.save().unwrap()).unwrap();
+        let service = CanvasDocumentPersistenceService::new(&home);
+        (dir, cwd, service)
+    }
+
+    #[test]
+    fn a_copy_of_an_edited_file_is_written_when_the_original_changed_or_is_gone() {
+        for name in ["a.docx", "a.pptx"] {
+            let (_dir, cwd, service) = workspace();
+            let opened = open(&cwd, name, true).unwrap();
+            let request = |save_as: Option<&str>| OfficeSaveParams {
+                cwd: None,
+                path: name.into(),
+                expected_file_version: opened.version.clone(),
+                changes: Vec::new(),
+                slide_order: None,
+                save_as: save_as.map(Into::into),
+                file: opened.file.clone(),
+            };
+            let try_save = |target: Option<&str>| save(&service, &cwd, &request(target));
+            let edited = fs::read(cwd.join(name)).unwrap();
+            let (changed, gone) = (format!("changed-{name}"), format!("gone-{name}"));
+
+            fs::write(cwd.join(name), b"other work").unwrap();
+            assert_eq!(try_save(None).unwrap_err().kind, "conflict");
+            let copy = try_save(Some(&changed)).unwrap();
+            assert!(copy.path.ends_with(&changed));
+            assert_eq!(fs::read(cwd.join(name)).unwrap(), b"other work");
+
+            fs::remove_file(cwd.join(name)).unwrap();
+            assert_eq!(try_save(None).unwrap_err().kind, "not_found");
+            try_save(Some(&gone)).unwrap();
+            // What is there already stays.
+            fs::write(cwd.join(&gone), b"mine").unwrap();
+            assert_eq!(try_save(Some(&gone)).unwrap_err().kind, "conflict");
+            assert_eq!(fs::read(cwd.join(&gone)).unwrap(), b"mine");
+            if name == "a.docx" {
+                assert_eq!(fs::read(cwd.join(&changed)).unwrap(), edited);
+            }
+        }
+    }
+
+    #[test]
+    fn a_signed_file_is_refused_before_it_is_edited() {
+        let (_dir, cwd, _) = workspace();
+        for name in ["a.docx", "a.pptx"] {
+            let path = cwd.join(name);
+            let file = fs::OpenOptions::new().read(true).write(true).open(&path);
+            let mut zip = zip::ZipWriter::new_append(file.unwrap()).unwrap();
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("_xmlsignatures/sig1.xml", options).unwrap();
+            zip.write_all(b"<x/>").unwrap();
+            zip.finish().unwrap();
+            let error = open(&cwd, name, true).unwrap_err();
+            assert!(error.message.contains("signed"), "{}", error.message);
+            // It can still be read.
+            open(&cwd, name, false).unwrap();
+        }
+    }
 }

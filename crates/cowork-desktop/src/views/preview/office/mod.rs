@@ -210,10 +210,6 @@ fn save(s: &mut AppState, save_as: Option<String>) {
         Box::new(move || deck.save())
     } else if let Some(word) = e.word.as_deref() {
         e.sent = word.session().revision();
-        if !dirty {
-            send(s, save_as, None);
-            return;
-        }
         let document = word.session().snapshot();
         Box::new(move || session::save(document))
     } else {
@@ -232,8 +228,8 @@ fn save(s: &mut AppState, save_as: Option<String>) {
     });
 }
 
-/// Asks the workspace to save the edited file, or to copy the one it has.
-fn send(s: &mut AppState, save_as: Option<String>, file: Option<String>) {
+/// Asks the workspace to save the edited file.
+fn send(s: &mut AppState, save_as: Option<String>, file: String) {
     let Some(e) = s.preview_ui.office.as_deref() else {
         return;
     };
@@ -250,7 +246,7 @@ fn send(s: &mut AppState, save_as: Option<String>, file: Option<String>) {
             changes: Vec::new(),
             slide_order: None,
             save_as,
-            file,
+            file: Some(file),
         });
     let id = request.and_then(|r| s.send_ws_typed(&workspace, SAVE, &r, false));
     if let Some(e) = s.preview_ui.office.as_deref_mut() {
@@ -299,7 +295,7 @@ pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
         && let Some(job) = e.encoding.take()
     {
         match packed.unwrap_or_else(|()| Err("Could not prepare this file for saving.".into())) {
-            Ok(file) => send(s, job.save_as, Some(file)),
+            Ok(file) => send(s, job.save_as, file),
             Err(problem) => {
                 e.leave = None;
                 e.error = Some(problem);

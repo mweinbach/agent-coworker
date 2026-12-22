@@ -692,6 +692,87 @@ impl Xml {
         Ok(copy)
     }
 
+    /// Copies an element from another document's tree. The copy is not in this tree yet.
+    pub fn import(&mut self, other: &Self, id: NodeId) -> Result<NodeId, String> {
+        let copy = self.import_nodes(other, id)?;
+        // A prefix that is declared further up there can mean something else, or nothing, here.
+        let mut used: Vec<&str> = Vec::new();
+        for element in other
+            .descendants(id)
+            .into_iter()
+            .filter_map(|n| other.element(n))
+        {
+            let names = std::iter::once(&element.qname).chain(element.attrs.iter().map(|a| &a.0));
+            used.extend(names.filter_map(|n| Some(n.split_once(':')?.0)));
+            // `Requires` lists prefixes.
+            let lists = element.attrs.iter().filter(|a| *a.0 == *"Requires");
+            used.extend(lists.flat_map(|a| a.1.split_whitespace()));
+        }
+        used.sort_unstable();
+        used.dedup();
+        for prefix in used.into_iter().filter(|p| !matches!(*p, "xml" | "xmlns")) {
+            let name = format!("xmlns:{prefix}");
+            let there = std::iter::once(id)
+                .chain(other.ancestors(id))
+                .find_map(|n| other.attr(n, &name));
+            let Some(there) = there.filter(|t| self.attr(self.root, &name).as_ref() != Some(t))
+            else {
+                continue;
+            };
+            if self.attr(copy, &name).is_none() {
+                let key = self.intern(&name);
+                if let Kind::Element(element) = &mut self.nodes[copy.0 as usize].kind {
+                    element.attrs.push((key, escape(&there).into()));
+                    element.source = None;
+                }
+            }
+        }
+        Ok(copy)
+    }
+
+    fn import_nodes(&mut self, other: &Self, id: NodeId) -> Result<NodeId, String> {
+        let mut kind = other.nodes[id.0 as usize].kind.clone();
+        if let Kind::Element(element) = &mut kind
+            && !Arc::ptr_eq(&self.source, &other.source)
+        {
+            element.source = None;
+        }
+        let copy = self.push(None, kind)?;
+        for child in other.children(id) {
+            let child = self.import_nodes(other, *child)?;
+            self.append(copy, child);
+        }
+        Ok(copy)
+    }
+
+    /// The attributes in an element, and in what is inside it, that name a relationship: the
+    /// element, the attribute as written, and the relationship's id.
+    pub fn relations(&self, id: NodeId) -> Vec<(NodeId, String, String)> {
+        let own = self.prefixes.get("r").map_or("r", String::as_str);
+        let is_relation = |key: &str| {
+            key.split_once(':')
+                .is_some_and(|(prefix, _)| prefix == own || prefix == "r")
+        };
+        let mut out = Vec::new();
+        for node in self.descendants(id) {
+            let attrs = self.element(node).into_iter().flat_map(|e| &e.attrs);
+            for (key, value) in attrs.filter(|a| is_relation(&a.0)) {
+                out.push((node, key.to_string(), unescape(value).into_owned()));
+            }
+        }
+        out
+    }
+
+    /// Changes an attribute that is there, by its name as written.
+    pub fn change_attr(&mut self, id: NodeId, key: &str, value: &str) {
+        if let Kind::Element(element) = &mut self.nodes[id.0 as usize].kind
+            && let Some(attr) = element.attrs.iter_mut().find(|a| *a.0 == *key)
+        {
+            attr.1 = escape(value).into();
+            element.source = None;
+        }
+    }
+
     /// Puts a property into its container, replacing one with the same name. Word rejects some
     /// files whose properties are out of order, so `order` lists the names in schema order.
     pub fn put(&mut self, parent: NodeId, id: NodeId, order: &[&str]) {

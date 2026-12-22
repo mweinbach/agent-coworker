@@ -91,6 +91,7 @@ The examples below go into `operations`. Ids are made up.
 {"op": "set_list", "block": "3C1F0A22", "kind": "bullet", "level": 1}
 ```
 
+- `set_list` with only a new `level` keeps the item in its list. Pass `start` to begin a new one.
 - To change the look of all headings or body text, change the style with `define_style`. Do not format paragraphs one by one.
 - Use real lists and heading styles, never typed numbers, bullets, or bold text that only looks like a heading.
 
@@ -133,7 +134,7 @@ The examples below go into `operations`. Ids are made up.
 
 - Points are used for sizes and margins; 72 are an inch.
 - A header for `first` pages without `content` leaves the first page without one.
-- A table of contents is filled in for you. After later edits, refresh it with `{"op": "update_table_of_contents"}`.
+- A table of contents is filled in for you. After later edits, refresh it with `{"op": "update_table_of_contents"}`. Tables of figures, and contents with settings that cannot be updated here, stay as they were.
 
 ### Review
 

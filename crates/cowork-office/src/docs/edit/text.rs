@@ -18,7 +18,7 @@ pub fn is_kept(c: char) -> bool {
 }
 
 /// The runs of a paragraph in order, without those in text boxes.
-fn runs_of(xml: &Xml, para: NodeId) -> Vec<NodeId> {
+pub(super) fn runs_of(xml: &Xml, para: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
     let mut stack = vec![para];
     while let Some(node) = stack.pop() {
@@ -58,7 +58,7 @@ fn run_is_empty(xml: &Xml, run: NodeId) -> bool {
 }
 
 /// Takes out wrappers that hold nothing after an edit.
-fn prune(xml: &mut Xml, para: NodeId, mut node: Option<NodeId>) {
+pub(super) fn prune(xml: &mut Xml, para: NodeId, mut node: Option<NodeId>) {
     while let Some(id) = node {
         if id == para {
             return;
@@ -66,9 +66,10 @@ fn prune(xml: &mut Xml, para: NodeId, mut node: Option<NodeId>) {
         let parent = xml.parent(id);
         let gone = match xml.tag(id) {
             "r" => run_is_empty(xml, id),
-            "hyperlink" | "ins" | "del" | "moveTo" | "moveFrom" | "fldSimple" | "smartTag" => {
-                xml.elements(id).next().is_none()
-            }
+            "hyperlink" | "ins" | "del" | "moveTo" | "moveFrom" | "fldSimple" | "smartTag"
+            | "mc:Choice" | "mc:Fallback" => xml.elements(id).next().is_none(),
+            // The branch that is shown went, and the others are the same thing for other apps.
+            "mc:AlternateContent" => true,
             _ => false,
         };
         if !gone {
@@ -86,6 +87,10 @@ fn split_run(xml: &mut Xml, run: NodeId, child: NodeId) -> Result<NodeId, String
         let props = xml.clone_subtree(props)?;
         xml.append(new, props);
     }
+    let mut child = child;
+    while let Some(parent) = xml.parent(child).filter(|p| *p != run) {
+        child = parent;
+    }
     let from = xml.index_in_parent(child);
     for node in xml.children_from(run, from) {
         xml.append(new, node);
@@ -95,7 +100,7 @@ fn split_run(xml: &mut Xml, run: NodeId, child: NodeId) -> Result<NodeId, String
 }
 
 /// Splits a wrapper so that everything after `child` moves into a copy of it.
-fn split_after(xml: &mut Xml, wrapper: NodeId, child: NodeId) -> Result<(), String> {
+pub(super) fn split_after(xml: &mut Xml, wrapper: NodeId, child: NodeId) -> Result<(), String> {
     let from = xml.index_in_parent(child) + 1;
     let rest = xml.children_from(wrapper, from);
     if rest.iter().all(|n| xml.tag(*n).is_empty()) {
@@ -110,7 +115,11 @@ fn split_after(xml: &mut Xml, wrapper: NodeId, child: NodeId) -> Result<(), Stri
 }
 
 /// Splits a wrapper so that `child` and what follows it move into a copy, which is returned.
-fn split_before(xml: &mut Xml, wrapper: NodeId, child: NodeId) -> Result<NodeId, String> {
+pub(super) fn split_before(
+    xml: &mut Xml,
+    wrapper: NodeId,
+    child: NodeId,
+) -> Result<NodeId, String> {
     let from = xml.index_in_parent(child);
     if xml.children(wrapper)[..from]
         .iter()
@@ -576,7 +585,8 @@ impl Editor {
                 nodes[0]
             }
             _ => {
-                xml.append(at.node, nodes[0]);
+                let first = usize::from(xml.child(at.node, "pPr").is_some());
+                xml.insert(at.node, if leading { first } else { usize::MAX }, nodes[0]);
                 nodes[0]
             }
         };
@@ -658,7 +668,7 @@ impl Editor {
     }
 
     /// Marks a run as deleted, or takes it out when it is this author's own insertion.
-    fn mark_deleted(&mut self, at: &At, run: NodeId) -> Result<(), String> {
+    pub(super) fn mark_deleted(&mut self, at: &At, run: NodeId) -> Result<(), String> {
         let xml = self.docx.xml(&at.part);
         if xml
             .ancestors(run)
@@ -952,7 +962,7 @@ impl Editor {
                 xml.remove_all(copy, tag);
             }
             if let Some(mark) = xml.child(copy, "rPr") {
-                for tag in ["ins", "del", "moveFrom", "moveTo", "rPrChange"] {
+                for tag in MARKS.iter().chain(&["rPrChange"]) {
                     xml.remove_all(mark, tag);
                 }
             }
@@ -997,10 +1007,20 @@ impl Editor {
                 xml.append(new, child);
             }
         }
-        if let Some(tag) = tracked {
-            mark_paragraph(xml, at.node, &tag)?;
-        }
+        // The old end of the paragraph is the end of the second half.
+        move_mark(xml, at.node, new)?;
         xml.insert_after(at.node, new);
+        if let Some(tag) = tracked {
+            if !has_original(xml, at.node) && (has_original(xml, new) || !is_inserted(xml, new)) {
+                let old = settings_before(xml, at.node)?;
+                self.record_settings(&at.part, new, old)?;
+                let xml = self.docx.xml_mut(&at.part);
+                if let Some(props) = xml.child(at.node, "pPr") {
+                    xml.remove_all(props, "pPrChange");
+                }
+            }
+            mark_paragraph(self.docx.xml_mut(&at.part), at.node, &tag)?;
+        }
         self.docx.name_new_paragraphs(&at.part, new);
         Ok(At {
             part: at.part.clone(),
@@ -1010,60 +1030,211 @@ impl Editor {
 
     /// Joins the next paragraph onto this one. Returns where they meet.
     pub fn join(&mut self, at: &At) -> Result<usize, String> {
+        if self.next_paragraph(at).is_none() {
+            return Err("There is no paragraph after this one to join.".into());
+        }
+        let meet = self.para(at).text.len();
+        self.end_goes(at)?;
+        Ok(meet)
+    }
+
+    /// The paragraph right after this one, or `None` when a table or nothing follows.
+    pub(super) fn next_paragraph(&self, at: &At) -> Option<NodeId> {
         let xml = self.docx.xml(&at.part);
-        let next = xml.parent(at.node).and_then(|p| {
-            let index = xml.index_in_parent(at.node);
-            xml.children(p)[index + 1..]
-                .iter()
-                .copied()
-                .find(|n| matches!(xml.tag(*n), "p" | "tbl" | "sdt" | "sectPr"))
-        });
-        let next = next
+        xml.children(xml.parent(at.node)?)[xml.index_in_parent(at.node) + 1..]
+            .iter()
+            .copied()
+            .find(|n| matches!(xml.tag(*n), "p" | "tbl" | "sdt" | "sectPr"))
             .filter(|n| xml.is(*n, "p"))
-            .ok_or("There is no paragraph after this one to join.")?;
-        if xml.path(at.node, &["pPr", "sectPr"]).is_some() {
-            return Err("A section break is between these paragraphs.".into());
+    }
+
+    /// Takes away a paragraph's end, or marks it as deleted when it is not this author's own.
+    pub(super) fn end_goes(&mut self, at: &At) -> Result<(), String> {
+        let next = self.next_paragraph(at);
+        if let Some(next) = next.filter(|_| !self.track || self.is_own_end(at)) {
+            let keep = !self.para(at).text.is_empty();
+            return self.absorb(&at.part, at.node, next, keep);
         }
-        let para = self.para(at);
-        let meet = para.text.len();
-        let own_mark = para
-            .mark_change
-            .as_ref()
-            .is_some_and(|c| c.insertion && c.author == self.options.author);
-        if self.track && !own_mark {
-            let tag = self.change_tag("del");
-            mark_paragraph(self.docx.xml_mut(&at.part), at.node, &tag)?;
-            return Ok(meet);
+        self.mark_end_deleted(at)
+    }
+
+    /// Whether this author added the paragraph's end in a tracked change.
+    pub(super) fn is_own_end(&self, at: &At) -> bool {
+        let xml = self.docx.xml(&at.part);
+        xml.path(at.node, &["pPr", "rPr"])
+            .is_some_and(|mark| xml.elements(mark).any(|n| self.is_own_insertion(xml, n)))
+    }
+
+    pub(super) fn mark_end_deleted(&mut self, at: &At) -> Result<(), String> {
+        let xml = self.docx.xml(&at.part);
+        let gone = xml.path(at.node, &["pPr", "rPr"]).is_some_and(|mark| {
+            xml.elements(mark)
+                .any(|n| matches!(xml.tag(n), "del" | "moveFrom"))
+        });
+        if gone {
+            return Ok(());
         }
-        let xml = self.docx.xml_mut(&at.part);
-        let old = xml.child(at.node, "pPr");
-        let new = xml.child(next, "pPr");
-        if para.text.is_empty() {
-            // An empty paragraph disappears and leaves the next one as it is.
-            if let Some(old) = old {
-                xml.detach(old);
-            }
-            if let Some(new) = new {
-                xml.insert(at.node, 0, new);
-            }
-        } else if let Some(new) = new {
-            xml.detach(new);
-            if let Some(section) = xml.child(new, "sectPr") {
-                let props = xml.ensure_first(at.node, "pPr")?;
+        let tag = self.change_tag("del");
+        mark_paragraph(self.docx.xml_mut(&at.part), at.node, &tag)
+    }
+
+    /// Puts the next paragraph's content and end onto `node`, whose own end goes, with a section
+    /// break in it. `keep` says that the settings of `node` stay, not those of `next`.
+    pub(super) fn absorb(
+        &mut self,
+        part: &str,
+        node: NodeId,
+        next: NodeId,
+        keep: bool,
+    ) -> Result<(), String> {
+        self.drop_section(part, node)?;
+        let xml = self.docx.xml_mut(part);
+        // The paragraph that is left when the changes are rejected has its settings from before.
+        let original = if has_original(xml, node) {
+            Some(node)
+        } else {
+            (has_original(xml, next) || !is_inserted(xml, next)).then_some(next)
+        };
+        let kept = if keep { node } else { next };
+        let old = match original.filter(|o| self.track && *o != kept) {
+            Some(original) => Some(settings_before(xml, original)?),
+            None => None,
+        };
+        if keep {
+            move_mark(xml, next, node)?;
+            if let Some(section) = xml.path(next, &["pPr", "sectPr"]) {
+                let props = xml.ensure_first(node, "pPr")?;
                 xml.put(props, section, PARA);
             }
-            if let Some(mark) = xml.path(at.node, &["pPr", "rPr"]) {
-                xml.remove_all(mark, "ins");
+        } else {
+            xml.remove_all(node, "pPr");
+            if let Some(props) = xml.child(next, "pPr") {
+                xml.insert(node, 0, props);
             }
         }
         for child in xml.children(next).to_vec() {
             if !xml.is(child, "pPr") {
-                xml.append(at.node, child);
+                xml.append(node, child);
             }
         }
         xml.detach(next);
-        Ok(meet)
+        match old {
+            Some(old) => self.record_settings(part, node, old),
+            None => Ok(()),
+        }
     }
+
+    /// Records what a paragraph's settings were, unless they are the same now.
+    fn record_settings(&mut self, part: &str, node: NodeId, old: NodeId) -> Result<(), String> {
+        let xml = self.docx.xml_mut(part);
+        let recorded = xml.path(node, &["pPr", "pPrChange", "pPr"]);
+        let now = settings(xml, node)?;
+        if inner(xml, now) == inner(xml, old) {
+            if let Some(props) = xml.child(node, "pPr") {
+                xml.remove_all(props, "pPrChange");
+            }
+            return Ok(());
+        }
+        if recorded.is_some_and(|r| inner(xml, r) == inner(xml, old)) {
+            return Ok(());
+        }
+        let tag = self.change_tag("pPrChange");
+        let xml = self.docx.xml_mut(part);
+        let change = xml.fragment(&tag)?;
+        xml.append(change, old);
+        let props = xml.ensure_first(node, "pPr")?;
+        xml.put(props, change, PARA);
+        Ok(())
+    }
+}
+
+/// What says in a paragraph's settings that its end was inserted, deleted, or moved.
+const MARKS: [&str; 4] = ["ins", "del", "moveFrom", "moveTo"];
+
+/// Gives a paragraph the marks for a changed end that another one has.
+fn move_mark(xml: &mut Xml, from: NodeId, to: NodeId) -> Result<(), String> {
+    let marks = |xml: &Xml, para: NodeId| -> Vec<NodeId> {
+        let props = xml.path(para, &["pPr", "rPr"]);
+        props
+            .into_iter()
+            .flat_map(|p| xml.elements(p))
+            .filter(|n| MARKS.contains(&xml.tag(*n)))
+            .collect()
+    };
+    for old in marks(xml, to) {
+        remove_property(xml, old);
+    }
+    for mark in marks(xml, from) {
+        let props = xml.ensure_first(to, "pPr")?;
+        let props = format::ensure(xml, props, "rPr", PARA)?;
+        let old = xml.parent(mark);
+        xml.put(props, mark, RUN);
+        remove_empty(xml, old);
+    }
+    Ok(())
+}
+
+/// Takes out a property, and the ones around it that are empty then.
+pub(super) fn remove_property(xml: &mut Xml, node: NodeId) {
+    let parent = xml.parent(node);
+    xml.detach(node);
+    remove_empty(xml, parent);
+}
+
+fn remove_empty(xml: &mut Xml, mut node: Option<NodeId>) {
+    while let Some(id) =
+        node.filter(|n| matches!(xml.tag(*n), "rPr" | "pPr") && xml.elements(*n).next().is_none())
+    {
+        node = xml.parent(id);
+        xml.detach(id);
+    }
+}
+
+/// Whether a paragraph holds something that is not a tracked insertion.
+pub(super) fn has_original(xml: &Xml, para: NodeId) -> bool {
+    xml.descendants(para).into_iter().any(|n| {
+        (xml.is(n, "m:oMath") || xml.is(n, "r") && !run_is_empty(xml, n))
+            && !xml
+                .ancestors(n)
+                .take_while(|a| *a != para)
+                .any(|a| matches!(xml.tag(a), "ins" | "moveTo"))
+    })
+}
+
+/// Whether a paragraph's end is a tracked insertion.
+fn is_inserted(xml: &Xml, para: NodeId) -> bool {
+    xml.path(para, &["pPr", "rPr"]).is_some_and(|mark| {
+        xml.child(mark, "ins")
+            .or_else(|| xml.child(mark, "moveTo"))
+            .is_some()
+    })
+}
+
+/// A copy of a paragraph's settings, without those of its end.
+fn settings(xml: &mut Xml, para: NodeId) -> Result<NodeId, String> {
+    let copy = match xml.child(para, "pPr") {
+        Some(props) => xml.clone_subtree(props)?,
+        None => xml.fragment("<w:pPr/>")?,
+    };
+    for tag in ["rPr", "sectPr", "pPrChange"] {
+        xml.remove_all(copy, tag);
+    }
+    Ok(copy)
+}
+
+/// The settings a paragraph had before a tracked change, or has.
+fn settings_before(xml: &mut Xml, para: NodeId) -> Result<NodeId, String> {
+    match xml.path(para, &["pPr", "pPrChange"]) {
+        Some(change) => match xml.child(change, "pPr") {
+            Some(old) => xml.clone_subtree(old),
+            None => xml.fragment("<w:pPr/>"),
+        },
+        None => settings(xml, para),
+    }
+}
+
+fn inner(xml: &Xml, node: NodeId) -> String {
+    xml.elements(node).map(|n| xml.outer(n)).collect()
 }
 
 /// Marks a paragraph's end as inserted or deleted.

@@ -13,11 +13,14 @@ use crate::views::preview::office::handle_key;
 
 const MAC: bool = cfg!(target_os = "macos");
 
-fn motion(ev: &KeyEvent) -> Option<Motion> {
+/// Left and Right go by the direction of the paragraph, as the words in it do.
+fn motion(ev: &KeyEvent, right_to_left: bool) -> Option<Motion> {
     let by_word = if MAC { ev.mods.alt } else { ev.mods.ctrl };
     let far = MAC && ev.mods.cmd;
     let whole = ev.mods.cmd || ev.mods.ctrl;
     let side = match ev.key {
+        Key::Left if right_to_left => Side::Forward,
+        Key::Right if right_to_left => Side::Back,
         Key::Left | Key::Up | Key::Home => Side::Back,
         Key::Right | Key::Down | Key::End => Side::Forward,
         _ => return None,
@@ -40,7 +43,7 @@ pub(super) fn key(s: &mut AppState, slot: Slot, ev: &KeyEvent, tx: &mut Tx) -> b
         return false;
     };
     let editable = word.editable;
-    if let Some(motion) = motion(ev) {
+    if let Some(motion) = motion(ev, word.session.is_right_to_left()) {
         // Without a caret on show, plain arrows scroll.
         if !editable && !(ev.mods.shift && word.session.has_selection()) {
             return false;

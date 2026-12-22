@@ -4,6 +4,7 @@
 //! the file has it. [`apply`] runs a list of operations on a file, all or nothing.
 
 mod blocks;
+mod clip;
 mod format;
 mod page;
 mod review;
@@ -11,7 +12,7 @@ mod spec;
 mod styles;
 mod tables;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 mod text;
 
 use std::collections::{BTreeSet, HashMap};
@@ -27,6 +28,7 @@ use super::document::Docx;
 use super::markdown;
 use super::xml::NodeId;
 
+pub use self::clip::Copied;
 pub(super) use self::review::change_kind;
 pub use self::review::{Comment, Tracked, changes, comments};
 pub use self::spec::{
@@ -179,11 +181,21 @@ impl Editor {
                 node,
             });
         }
-        let table = upper.strip_prefix('T').map(|rest| format!("t{rest}"));
+        let table = upper.strip_prefix('T').and_then(|rest| {
+            // The table that has this id now, or else the one that had it before an edit.
+            let id = format!("t{rest}");
+            let now = self.docx.find_paragraph(rest).and_then(|(part, node)| {
+                let xml = self.docx.xml(part);
+                let table = xml.ancestors(node).find(|a| self.id_of(part, *a) == id)?;
+                Some(At {
+                    part: part.to_owned(),
+                    node: table,
+                })
+            });
+            now.or_else(|| self.tables.get(&id).cloned())
+        });
         table
-            .and_then(|t| self.tables.get(&t))
             .filter(|at| self.docx.xml(&at.part).attached(at.node))
-            .cloned()
             .ok_or_else(|| {
                 format!(
                     "There is no block \"{id}\". Read the document again to see the current ids."
@@ -560,14 +572,7 @@ impl Editor {
                     .iter()
                     .flat_map(|n| paragraphs_in(self.docx.xml(&part), *n))
                     .collect();
-                let list = match kind {
-                    ListKind::None => None,
-                    ListKind::Bullet => Some(self.list(Numbers::Bullets)?),
-                    ListKind::Number => Some(match (start, self.number_before(&part, paras[0])) {
-                        (None, Some(id)) => id,
-                        (start, _) => self.list(Numbers::From(start.unwrap_or(1)))?,
-                    }),
-                };
+                let mut list = None;
                 for node in &paras {
                     let current = self
                         .para(&At {
@@ -575,9 +580,38 @@ impl Editor {
                             node: *node,
                         })
                         .props;
-                    let level = level.or(current.num_level).unwrap_or(0);
+                    let old = current.num_level.unwrap_or(0);
+                    let level = level.unwrap_or(old);
+                    let numbering = &self.docx.formats.numbering;
+                    // An item of such a list stays in it, with the look and count it has.
+                    let own = current.num_id.filter(|id| {
+                        let is = |l: usize| Some(numbering.level(*id, l)?.is_bullet());
+                        start.is_none()
+                            && *kind != ListKind::None
+                            && is(old) == Some(*kind == ListKind::Bullet)
+                            && is(level).is_some()
+                    });
+                    if let Some(id) = own {
+                        if level != old {
+                            self.track_format(&part, *node)?;
+                            self.set_level(&part, *node, id, level)?;
+                        }
+                        continue;
+                    }
+                    let id = match (kind, list) {
+                        (ListKind::None, _) => None,
+                        (_, Some(id)) => Some(id),
+                        (ListKind::Bullet, None) => Some(self.list(Numbers::Bullets)?),
+                        (ListKind::Number, None) => {
+                            Some(match (start, self.number_before(&part, *node)) {
+                                (None, Some(id)) => id,
+                                (start, _) => self.list(Numbers::From(start.unwrap_or(1)))?,
+                            })
+                        }
+                    };
+                    list = id;
                     self.track_format(&part, *node)?;
-                    self.set_number(&part, *node, list.map(|id| (id, level)))?;
+                    self.set_number(&part, *node, id.map(|id| (id, level)))?;
                 }
                 done(
                     format!("changed {}", one(paras.len(), "paragraph")),
@@ -765,14 +799,22 @@ impl Editor {
                 )
             }
             Op::UpdateTableOfContents {} => {
-                if !self.has_contents() {
-                    return Err(
+                const LEFT: &str = "a table of figures, or one with settings that cannot be updated here, stays as it was";
+                match self.count_contents() {
+                    (0, 0) => Err(
                         "The document has no table of contents. Insert a table_of_contents block."
                             .into(),
-                    );
+                    ),
+                    (0, _) => Err(format!("No table of contents was updated: {LEFT}.")),
+                    (_, left) => {
+                        self.contents_due = true;
+                        let mut summary = "updated the table of contents".to_owned();
+                        if left > 0 {
+                            summary = format!("{summary}; {LEFT}");
+                        }
+                        done(summary, Vec::new())
+                    }
                 }
-                self.contents_due = true;
-                done("updated the table of contents".into(), Vec::new())
             }
             Op::AddComment {
                 block,
@@ -879,7 +921,7 @@ impl Editor {
     pub fn finish(&mut self) -> Result<(), String> {
         if std::mem::take(&mut self.contents_due) {
             self.fill_contents()?;
-        } else if self.has_contents() {
+        } else if self.count_contents().0 > 0 {
             self.notes.insert(
                 "The document has a table of contents. Run update_table_of_contents if headings or page breaks moved.".into(),
             );

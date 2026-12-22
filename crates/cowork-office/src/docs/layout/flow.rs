@@ -59,8 +59,7 @@ impl Engine<'_> {
                 .position(|b| matches!(b, Block::Para(p) if p.section.is_some()))
                 .map_or(blocks.len(), |i| from + i + 1);
             let more = end < blocks.len() && at.section + 1 < self.sections.len();
-            let balanced =
-                more && self.sections[at.section + 1].start == SectionStart::Continuous;
+            let balanced = more && self.sections[at.section + 1].start == SectionStart::Continuous;
             if balanced && self.sections[at.section].columns.len() > 1 {
                 self.balance(&mut at, &blocks[from..end]);
             }
@@ -160,8 +159,7 @@ impl Engine<'_> {
         let footer = self.margin_text(at.section, which, false, None).height;
         let section = &self.sections[at.section];
         let mut top = section.margins[0].max(section.header_distance + header);
-        let mut bottom =
-            section.height - section.margins[2].max(section.footer_distance + footer);
+        let mut bottom = section.height - section.margins[2].max(section.footer_distance + footer);
         if bottom - top < 36.0 {
             // A header or footer that fills the page would leave no room for text.
             top = section.margins[0];
@@ -414,11 +412,14 @@ impl Engine<'_> {
             }
             if start == 0 || at.fresh {
                 let top = at.y + gap + if start == 0 { laid.top } else { 0.0 };
-                let offset = laid.lines.get(start).map_or(0, |l| {
-                    l.offset + l.layout.lines[l.index].range.start
-                });
+                let offset = laid
+                    .lines
+                    .get(start)
+                    .map_or(0, |l| l.offset + l.layout.lines[l.index].range.start);
                 let beside = self.floats_near(at, top, laid.height());
-                let was_beside = laid.lines[start..].iter().any(|l| l.dx != 0.0 || l.gap != 0.0)
+                let was_beside = laid.lines[start..]
+                    .iter()
+                    .any(|l| l.dx != 0.0 || l.gap != 0.0)
                     || laid.width != self.column_width(at);
                 if beside || (was_beside && start > 0) {
                     width = self.column_width(at);
@@ -664,7 +665,13 @@ impl Engine<'_> {
 
     /// The widest free stretch beside pictures for a line at `y`, relative to the column. When there
     /// is none, the second value says where to try again.
-    fn free_stretch(&self, at: &Cursor, y: f32, height: f32, width: f32) -> Result<(f32, f32), f32> {
+    fn free_stretch(
+        &self,
+        at: &Cursor,
+        y: f32,
+        height: f32,
+        width: f32,
+    ) -> Result<(f32, f32), f32> {
         let x = self.column_x(at);
         let mut free = vec![(0.0f32, width)];
         let mut next = f32::MAX;

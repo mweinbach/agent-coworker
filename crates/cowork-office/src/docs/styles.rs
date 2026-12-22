@@ -326,9 +326,9 @@ impl Settings {
                 .and_then(|v| twips(&v))
                 .filter(|v| *v > 1.0)
                 .unwrap_or(36.0),
-            add_spacing: xml.child(root, "compat").is_some_and(|c| {
-                flag(xml, c, "doNotUseHTMLParagraphAutoSpacing").unwrap_or(false)
-            }),
+            add_spacing: xml
+                .child(root, "compat")
+                .is_some_and(|c| flag(xml, c, "doNotUseHTMLParagraphAutoSpacing").unwrap_or(false)),
             track_changes: on("trackRevisions"),
             gutter_top: on("gutterAtTop"),
             table_border_at_margin: xml

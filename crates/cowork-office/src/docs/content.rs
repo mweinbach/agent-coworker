@@ -355,6 +355,15 @@ impl<'a> ContentReader<'a> {
         }
     }
 
+    /// One paragraph on its own: list numbers and fields that began before it are not known.
+    pub fn one_para(&mut self, node: NodeId) -> Para {
+        self.para(node, None)
+    }
+
+    pub fn one_table(&mut self, node: NodeId) -> Table {
+        self.table(node)
+    }
+
     pub fn blocks(&mut self, parent: NodeId, cell: Option<&CellText>) -> Vec<Block> {
         let mut out = Vec::new();
         self.read_blocks(parent, cell, &mut out);
@@ -486,9 +495,13 @@ impl<'a> ContentReader<'a> {
     }
 
     fn field_code(&self) -> Option<Arc<str>> {
-        self.fields
-            .last()
-            .map(|f| f.code.split_whitespace().collect::<Vec<_>>().join(" ").into())
+        self.fields.last().map(|f| {
+            f.code
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .into()
+        })
     }
 
     fn field_target(&self) -> Option<Arc<str>> {
@@ -666,7 +679,13 @@ impl<'a> ContentReader<'a> {
                     let keeps = xml.attr(node, "xml:space").as_deref() == Some("preserve");
                     let text: String = raw
                         .chars()
-                        .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
+                        .map(|c| {
+                            if matches!(c, '\n' | '\r' | '\t') {
+                                ' '
+                            } else {
+                                c
+                            }
+                        })
                         .collect();
                     let text = if keeps { &text } else { text.trim_matches(' ') };
                     let font = props.font.as_deref().unwrap_or_default();
@@ -795,13 +814,11 @@ impl<'a> ContentReader<'a> {
                 return TableWidth::Auto;
             }
             if let Some(percent) = raw.strip_suffix('%') {
-                return percent
-                    .parse::<f32>()
+                return super::props::number(percent)
                     .map_or(TableWidth::Auto, |p| TableWidth::Share(p / 100.0));
             }
             if &*kind == "pct" {
-                return raw
-                    .parse::<f32>()
+                return super::props::number(&raw)
                     .map_or(TableWidth::Auto, |p| TableWidth::Share(p / 5000.0));
             }
             match twips(&raw) {
@@ -832,7 +849,12 @@ impl<'a> ContentReader<'a> {
             .map(|g| {
                 xml.all(g, "gridCol")
                     .take(512)
-                    .map(|c| xml.attr(c, "w").and_then(|w| twips(&w)).unwrap_or(0.0).max(0.0))
+                    .map(|c| {
+                        xml.attr(c, "w")
+                            .and_then(|w| twips(&w))
+                            .unwrap_or(0.0)
+                            .max(0.0)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -840,14 +862,20 @@ impl<'a> ContentReader<'a> {
         let mut row_nodes = Vec::new();
         collect_rows(xml, node, &mut row_nodes, 0);
         let row_count = row_nodes.len();
-        let bands = used.as_deref().and_then(|s| styles.get(s)).map(|s| (s.row_band, s.column_band));
+        let bands = used
+            .as_deref()
+            .and_then(|s| styles.get(s))
+            .map(|s| (s.row_band, s.column_band));
         let (row_band, column_band) = bands.unwrap_or((1, 1));
         let mut parts: HashMap<&'static str, Option<super::styles::TablePart>> = HashMap::new();
         let whole = used.as_deref().map(|s| {
-            styles.chain(s).iter().fold(CellText::default(), |acc, s| CellText {
-                para: acc.para.over(&s.para),
-                run: acc.run.over(&s.run),
-            })
+            styles
+                .chain(s)
+                .iter()
+                .fold(CellText::default(), |acc, s| CellText {
+                    para: acc.para.over(&s.para),
+                    run: acc.run.over(&s.run),
+                })
         });
         let mut rows: Vec<Row> = Vec::with_capacity(row_count);
         let mut columns = grid.len();
@@ -882,9 +910,14 @@ impl<'a> ContentReader<'a> {
                 let last_row = look[1] && row_index + 1 == row_count && row_count > 1;
                 let first_column = look[2] && column == 0;
                 let last_column = look[3] && column + span >= columns;
-                let band = |index: usize, size: usize, first: &'static str, second: &'static str| {
-                    if (index / size) % 2 == 0 { first } else { second }
-                };
+                let band =
+                    |index: usize, size: usize, first: &'static str, second: &'static str| {
+                        if (index / size).is_multiple_of(2) {
+                            first
+                        } else {
+                            second
+                        }
+                    };
                 let mut names: Vec<&'static str> = Vec::new();
                 for (applies, name) in [
                     (first_row && first_column, "nwCell"),
@@ -928,13 +961,17 @@ impl<'a> ContentReader<'a> {
                     fill = fill.or(style_part.fill);
                     // A row's outer sides are the table's, so its cells meet at the inside border.
                     let b = &style_part.borders;
-                    let row_part = matches!(name, "firstRow" | "lastRow" | "band1Horz" | "band2Horz");
-                    let col_part = matches!(name, "firstCol" | "lastCol" | "band1Vert" | "band2Vert");
+                    let row_part =
+                        matches!(name, "firstRow" | "lastRow" | "band1Horz" | "band2Horz");
+                    let col_part =
+                        matches!(name, "firstCol" | "lastCol" | "band1Vert" | "band2Vert");
                     let whole_part = name == "wholeTable";
                     let left_edge = column == 0 || col_part || !(row_part || whole_part);
-                    let right_edge = column + span >= columns || col_part || !(row_part || whole_part);
+                    let right_edge =
+                        column + span >= columns || col_part || !(row_part || whole_part);
                     let top_edge = row_index == 0 || row_part || !(col_part || whole_part);
-                    let bottom_edge = row_index + 1 == row_count || row_part || !(col_part || whole_part);
+                    let bottom_edge =
+                        row_index + 1 == row_count || row_part || !(col_part || whole_part);
                     borders = borders.over(&Borders {
                         top: edge(b.top, b.inside_h, top_edge),
                         bottom: edge(b.bottom, b.inside_h, bottom_edge),
@@ -968,7 +1005,8 @@ impl<'a> ContentReader<'a> {
                     inside_h: None,
                     inside_v: None,
                 });
-                let own_margins: Margins = part("tcMar").map_or_else(Default::default, |m| margins(xml, m));
+                let own_margins: Margins =
+                    part("tcMar").map_or_else(Default::default, |m| margins(xml, m));
                 let margin = |side: usize, usual: f32| {
                     own_margins[side].or(format.margins[side]).unwrap_or(usual)
                 };
@@ -977,7 +1015,8 @@ impl<'a> ContentReader<'a> {
                 let starts = part("vMerge").is_some() && !continues;
                 let mut covered = 1;
                 if continues && let Some((r, c)) = merging[column.min(columns)] {
-                    if let Some(origin) = rows.get_mut(r).and_then(|r: &mut Row| r.cells.get_mut(c)) {
+                    if let Some(origin) = rows.get_mut(r).and_then(|r: &mut Row| r.cells.get_mut(c))
+                    {
                         origin.rows += 1;
                         // The bottom border of a merged cell is the one of its last row.
                         origin.borders.bottom = borders.bottom;
@@ -999,7 +1038,12 @@ impl<'a> ContentReader<'a> {
                         TableWidth::Points(w) => Some(w),
                         _ => None,
                     }),
-                    margins: [margin(0, 0.0), margin(1, 5.4), margin(2, 0.0), margin(3, 5.4)],
+                    margins: [
+                        margin(0, 0.0),
+                        margin(1, 5.4),
+                        margin(2, 0.0),
+                        margin(3, 5.4),
+                    ],
                     borders,
                     fill: fill.flatten(),
                     align: match part("vAlign").and_then(|v| xml.attr(v, "val")).as_deref() {
@@ -1027,13 +1071,8 @@ impl<'a> ContentReader<'a> {
                 change: row_change,
             });
         }
-        let first_para = xml
-            .descendants(node)
-            .into_iter()
-            .find(|n| xml.is(*n, "p"))
-            .and_then(|p| self.ids.get(&p));
         Table {
-            id: first_para.map_or_else(String::new, |id| format!("t{id}")),
+            id: table_id(xml, self.ids, node),
             node,
             style,
             grid,
@@ -1047,10 +1086,15 @@ impl<'a> ContentReader<'a> {
                 Some("right" | "end") => Some(Justify::Right),
                 _ => None,
             }),
-            fixed: prop("tblLayout").and_then(|l| xml.attr(l, "type")).as_deref() == Some("fixed"),
+            fixed: prop("tblLayout")
+                .and_then(|l| xml.attr(l, "type"))
+                .as_deref()
+                == Some("fixed"),
             rows,
             float: prop("tblpPr").map(|p| table_anchor(xml, p)),
-            rtl: tpr.and_then(|t| flag(xml, t, "bidiVisual")).unwrap_or(false),
+            rtl: tpr
+                .and_then(|t| flag(xml, t, "bidiVisual"))
+                .unwrap_or(false),
         }
     }
 
@@ -1101,7 +1145,13 @@ impl<'a> ContentReader<'a> {
         })
     }
 
-    fn shape(&mut self, node: NodeId, area: (f32, f32, f32, f32), out: &mut Vec<Shape>, depth: usize) {
+    fn shape(
+        &mut self,
+        node: NodeId,
+        area: (f32, f32, f32, f32),
+        out: &mut Vec<Shape>,
+        depth: usize,
+    ) {
         if depth > 6 || out.len() > 2000 {
             return;
         }
@@ -1127,7 +1177,9 @@ impl<'a> ContentReader<'a> {
             .or_else(|| xml.child(node, "wps:spPr"))
             .or_else(|| xml.child(node, "wpg:grpSpPr"));
         if let Some(transform) = props.and_then(|p| xml.child(p, "a:xfrm")) {
-            let raw = xml.attr(transform, "rot").and_then(|v| v.parse::<f32>().ok());
+            let raw = xml
+                .attr(transform, "rot")
+                .and_then(|v| super::props::number(&v));
             shape.rotation = raw.unwrap_or(0.0) / 60_000.0;
             let flipped = |name: &str| {
                 xml.attr(transform, name)
@@ -1141,7 +1193,7 @@ impl<'a> ContentReader<'a> {
                 let crop = xml.path(node, &["pic:blipFill", "a:srcRect"]);
                 let cut = |name: &str| {
                     crop.and_then(|c| xml.attr(c, name))
-                        .and_then(|v| v.parse::<f32>().ok())
+                        .and_then(|v| super::props::number(&v))
                         .map_or(0.0, |v| (v / 100_000.0).clamp(0.0, 0.99))
                 };
                 shape.kind = ShapeKind::Picture {
@@ -1157,7 +1209,8 @@ impl<'a> ContentReader<'a> {
                 let preset = props
                     .and_then(|p| xml.child(p, "a:prstGeom"))
                     .and_then(|g| xml.attr(g, "prst"));
-                shape.kind = ShapeKind::Preset(preset.map_or_else(|| "rect".into(), |v| v.into_owned()));
+                shape.kind =
+                    ShapeKind::Preset(preset.map_or_else(|| "rect".into(), |v| v.into_owned()));
                 let style = xml.child(node, "wps:style");
                 let themed = |tag: &str| {
                     let reference = style.and_then(|s| xml.child(s, tag))?;
@@ -1219,8 +1272,16 @@ impl<'a> ContentReader<'a> {
                 let origin = pair("a:chOff", "x", "y").unwrap_or((0.0, 0.0));
                 let extent = pair("a:chExt", "cx", "cy").unwrap_or((width, height));
                 let scale = (
-                    if extent.0 > 0.0 { width / extent.0 } else { 1.0 },
-                    if extent.1 > 0.0 { height / extent.1 } else { 1.0 },
+                    if extent.0 > 0.0 {
+                        width / extent.0
+                    } else {
+                        1.0
+                    },
+                    if extent.1 > 0.0 {
+                        height / extent.1
+                    } else {
+                        1.0
+                    },
                 );
                 for child in xml.elements(node).collect::<Vec<_>>() {
                     let place = ["pic:spPr", "wps:spPr", "wpg:grpSpPr"]
@@ -1236,7 +1297,8 @@ impl<'a> ContentReader<'a> {
                             super::props::emu(&xml.attr(node, b)?)?,
                         ))
                     };
-                    let (Some(at), Some(size)) = (read("a:off", "x", "y"), read("a:ext", "cx", "cy"))
+                    let (Some(at), Some(size)) =
+                        (read("a:off", "x", "y"), read("a:ext", "cx", "cy"))
                     else {
                         continue;
                     };
@@ -1310,9 +1372,9 @@ impl<'a> ContentReader<'a> {
         let length = |name: &str| {
             let raw = css(name)?;
             match raw.strip_suffix("px") {
-                Some(px) => px.trim().parse::<f32>().ok().map(|v| v * 0.75),
+                Some(px) => super::props::number(px).map(|v| v * 0.75),
                 None if raw.ends_with(char::is_alphabetic) => twips(&raw),
-                None => raw.parse::<f32>().ok().map(|v| v / 12_700.0),
+                None => super::props::number(&raw).map(|v| v / 12_700.0),
             }
             .filter(|v| v.is_finite())
         };
@@ -1406,6 +1468,17 @@ impl<'a> ContentReader<'a> {
             }],
         })
     }
+}
+
+/// A table goes by the id of the first paragraph directly in it.
+pub fn table_id(xml: &Xml, ids: &HashMap<NodeId, String>, table: NodeId) -> String {
+    let first = xml
+        .descendants(table)
+        .into_iter()
+        .find(|n| xml.is(*n, "p") && xml.ancestors(*n).find(|a| xml.is(*a, "tbl")) == Some(table));
+    first
+        .and_then(|p| ids.get(&p))
+        .map_or_else(String::new, |id| format!("t{id}"))
 }
 
 /// The branch of an `mc:AlternateContent` this module understands.

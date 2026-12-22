@@ -39,7 +39,12 @@ impl Engine<'_> {
         }
         self.nesting += 1;
         for shape in &object.shapes {
-            let area = Rect::new(rect.x + shape.x, rect.y + shape.y, shape.width, shape.height);
+            let area = Rect::new(
+                rect.x + shape.x,
+                rect.y + shape.y,
+                shape.width,
+                shape.height,
+            );
             let turned = shape.rotation % 360.0 != 0.0 || shape.flip != (false, false);
             if turned {
                 let (cx, cy) = (area.x + area.w / 2.0, area.y + area.h / 2.0);
@@ -131,7 +136,9 @@ impl Engine<'_> {
                         | "flowChartDecision"
                 );
                 if !known {
-                    self.note(format!("A shape of type \"{name}\" is drawn as a rectangle."));
+                    self.note(format!(
+                        "A shape of type \"{name}\" is drawn as a rectangle."
+                    ));
                 }
                 self.outline(preset_path(name, area), shape.fill, shape.line);
                 self.paint_box_text(shape, area, context);

@@ -32,6 +32,11 @@ fn finite(value: f32) -> Option<f32> {
     (value.is_finite() && value.abs() < 50_000.0).then_some(value)
 }
 
+/// A number that arithmetic and comparison can rely on: "NaN" and "inf" also parse.
+pub fn number(raw: &str) -> Option<f32> {
+    raw.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 pub fn emu(raw: &str) -> Option<f32> {
     finite(raw.trim().parse::<f32>().ok()? / 12_700.0)
 }
@@ -129,10 +134,12 @@ pub fn border(xml: &Xml, node: NodeId, theme: &Theme) -> Border {
         }
         _ => BorderStyle::Single,
     };
-    let number = |name: &str| xml.attr(node, name).and_then(|v| v.parse::<f32>().ok());
+    let number = |name: &str| xml.attr(node, name).and_then(|v| number(&v));
     Border {
         width: (number("sz").unwrap_or(4.0) / 8.0).clamp(0.25, 12.0),
-        color: theme.color(xml, node, "color", "themeColor").unwrap_or(Color::BLACK),
+        color: theme
+            .color(xml, node, "color", "themeColor")
+            .unwrap_or(Color::BLACK),
         style,
         space: number("space").unwrap_or(0.0).clamp(0.0, 31.0),
     }
@@ -147,10 +154,7 @@ pub fn shading(xml: &Xml, parent: NodeId, theme: &Theme) -> Option<Option<Color>
     let percent = match &*pattern {
         "solid" => 100.0,
         "nil" => return Some(None),
-        p => p
-            .strip_prefix("pct")
-            .and_then(|p| p.parse::<f32>().ok())
-            .unwrap_or(0.0),
+        p => p.strip_prefix("pct").and_then(number).unwrap_or(0.0),
     };
     if percent <= 0.0 {
         return Some(fill);
@@ -228,7 +232,10 @@ impl ParaProps {
             })
         });
         let num = xml.child(ppr, "numPr");
-        let num_val = |tag: &str| num.and_then(|n| xml.val(n, tag)).and_then(|v| v.parse().ok());
+        let num_val = |tag: &str| {
+            num.and_then(|n| xml.val(n, tag))
+                .and_then(|v| v.parse().ok())
+        };
         let borders = xml.child(ppr, "pBdr");
         let side = |tag: &str| {
             borders
@@ -300,9 +307,33 @@ impl ParaProps {
     /// These properties with the gaps filled from `under`.
     pub fn over(mut self, under: &Self) -> Self {
         layer!(
-            self, under, style, justify, left, right, first, before, after, before_auto,
-            after_auto, line, keep_next, keep_lines, page_break_before, widow_control, contextual,
-            bidi, num_id, num_level, outline, top, bottom, left_border, right_border, between, fill
+            self,
+            under,
+            style,
+            justify,
+            left,
+            right,
+            first,
+            before,
+            after,
+            before_auto,
+            after_auto,
+            line,
+            keep_next,
+            keep_lines,
+            page_break_before,
+            widow_control,
+            contextual,
+            bidi,
+            num_id,
+            num_level,
+            outline,
+            top,
+            bottom,
+            left_border,
+            right_border,
+            between,
+            fill
         );
         for tab in &under.tabs {
             if !self
@@ -424,7 +455,7 @@ impl RunProps {
             }),
             position: xml
                 .val(rpr, "position")
-                .and_then(|v| v.parse::<f32>().ok())
+                .and_then(|v| number(&v))
                 .and_then(|v| finite(v / 2.0)),
             spacing: xml.val(rpr, "spacing").and_then(|v| twips(&v)),
             kern: xml
@@ -437,9 +468,29 @@ impl RunProps {
     /// These properties with the gaps filled from `under`.
     pub fn over(mut self, under: &Self) -> Self {
         layer!(
-            self, under, style, font, font_east_asia, font_complex, size, size_complex, bold,
-            italic, caps, small_caps, strike, hidden, underline, color, highlight, fill,
-            vert_align, position, spacing, kern, rtl
+            self,
+            under,
+            style,
+            font,
+            font_east_asia,
+            font_complex,
+            size,
+            size_complex,
+            bold,
+            italic,
+            caps,
+            small_caps,
+            strike,
+            hidden,
+            underline,
+            color,
+            highlight,
+            fill,
+            vert_align,
+            position,
+            spacing,
+            kern,
+            rtl
         );
         self
     }

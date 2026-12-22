@@ -18,6 +18,7 @@ fontdb = "0.24"
 harfrust = "0.15"
 memmap2 = "0.9"
 png.workspace = true
+pulldown-cmark.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
 roxmltree.workspace = true

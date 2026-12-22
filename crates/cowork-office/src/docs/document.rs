@@ -333,9 +333,7 @@ impl Docx {
     fn section(&self, node: Option<NodeId>, before: Option<&Section>) -> Section {
         let xml = self.xml(&self.main);
         let child = |tag: &str| node.and_then(|n| xml.child(n, tag));
-        let length = |tag: &str, name: &str| {
-            child(tag).and_then(|n| twips(&xml.attr(n, name)?))
-        };
+        let length = |tag: &str, name: &str| child(tag).and_then(|n| twips(&xml.attr(n, name)?));
         let width = length("pgSz", "w").unwrap_or(612.0).clamp(36.0, 1584.0);
         let height = length("pgSz", "h").unwrap_or(792.0).clamp(36.0, 1584.0);
         let margin = |name: &str, usual: f32| length("pgMar", name).unwrap_or(usual);
@@ -435,7 +433,9 @@ impl Docx {
             header_distance: margin("header", 36.0).max(0.0),
             footer_distance: margin("footer", 36.0).max(0.0),
             columns,
-            column_line: cols.and_then(|c| xml.attr(c, "sep")).is_some_and(|v| super::props::on(Some(&v))),
+            column_line: cols
+                .and_then(|c| xml.attr(c, "sep"))
+                .is_some_and(|v| super::props::on(Some(&v))),
             title_page: node.and_then(|n| flag(xml, n, "titlePg")).unwrap_or(false),
             first_number: numbers
                 .and_then(|n| xml.attr(n, "start"))
@@ -443,9 +443,7 @@ impl Docx {
             number_format: numbers
                 .and_then(|n| xml.attr(n, "fmt"))
                 .map_or_else(|| "decimal".into(), |v| v.into_owned()),
-            vertical_center: child("vAlign")
-                .and_then(|v| xml.attr(v, "val"))
-                .as_deref()
+            vertical_center: child("vAlign").and_then(|v| xml.attr(v, "val")).as_deref()
                 == Some("center"),
             headers: refs("headerReference", before.map(|b| &b.headers)),
             footers: refs("footerReference", before.map(|b| &b.footers)),

@@ -208,13 +208,13 @@ impl Counters {
             (None, Some(value)) => value.saturating_add(1),
             (None, None) => definition.start,
         });
-        for deeper in level + 1..LEVELS {
+        for (deeper, value) in values.iter_mut().enumerate().skip(level + 1) {
             let after = numbering
                 .level(num_id, deeper)
                 .and_then(|l| l.restart)
                 .unwrap_or(LEVELS as i64);
             if (level as i64) < after {
-                values[deeper] = None;
+                *value = None;
             }
         }
         let mut label = String::new();
@@ -329,7 +329,7 @@ pub fn symbol_char(font: &str, c: char) -> char {
             0x6c | 0x9f => '\u{25cf}',
             0x6e | 0xa7 => '\u{25aa}',
             0x6f | 0xa8 | 0x71 | 0x72 => '\u{25a1}',
-            0x75 | 0x76 | 0x77 => '\u{25c6}',
+            0x75..=0x77 => '\u{25c6}',
             0xd8 => '\u{27a2}',
             0xe0 | 0xe8 | 0xf0 => '\u{2192}',
             0xfc => '\u{2713}',
@@ -340,7 +340,6 @@ pub fn symbol_char(font: &str, c: char) -> char {
             0xab => '\u{2605}',
             0xa1 => '\u{25cb}',
             0x46 => '\u{261e}',
-            _ if c.is_ascii_graphic() || code >= 0x80 || code < 0x20 => '\u{25aa}',
             _ => '\u{25aa}',
         };
     }

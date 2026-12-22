@@ -151,7 +151,8 @@ impl Package {
         let end = xml.rfind("</").or_else(|| xml.rfind("/>"));
         let end = end.ok_or("The document's relationships are damaged.")?;
         let item = format!(
-            r#"<Relationship Id="{id}" Type="{REL}/{kind}" Target="{written}"{mode}/>"#
+            r#"<Relationship Id="{id}" Type="{}" Target="{written}"{mode}/>"#,
+            relationship_type(kind)
         );
         let updated = if xml[end..].starts_with("</") {
             format!("{}{item}{}", &xml[..end], &xml[end..])
@@ -202,8 +203,8 @@ impl Package {
 
     /// Stores a picture and returns its part name. The same bytes are stored once.
     pub fn add_image(&mut self, bytes: &[u8]) -> Result<String, String> {
-        let (extension, content_type) = image_type(bytes)
-            .ok_or("Only PNG, JPEG, and GIF pictures can be added.")?;
+        let (extension, content_type) =
+            image_type(bytes).ok_or("Only PNG, JPEG, and GIF pictures can be added.")?;
         let hash = crate::sha256_hex(bytes);
         let name = format!("word/media/image-{}.{extension}", &hash[..12]);
         if !self.has(&name) {
@@ -277,6 +278,18 @@ pub fn build(parts: &[(&str, &str)]) -> Result<Vec<u8>, String> {
     Ok(writer.finish().map_err(|e| fail(&e))?.into_inner())
 }
 
+fn relationship_type(kind: &str) -> String {
+    match kind {
+        "commentsExtended" => {
+            format!("http://schemas.microsoft.com/office/2011/relationships/{kind}")
+        }
+        "core-properties" => {
+            format!("http://schemas.openxmlformats.org/package/2006/relationships/metadata/{kind}")
+        }
+        _ => format!("{REL}/{kind}"),
+    }
+}
+
 fn image_type(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some(("png", "image/png"))
@@ -291,12 +304,14 @@ fn image_type(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
 
 /// Width and height in pixels, read from the picture's header.
 pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    let be16 = |at: usize| Some(u32::from(u16::from_be_bytes([*bytes.get(at)?, *bytes.get(at + 1)?])));
+    let be16 = |at: usize| {
+        Some(u32::from(u16::from_be_bytes([
+            *bytes.get(at)?,
+            *bytes.get(at + 1)?,
+        ])))
+    };
     let size = match image_type(bytes)?.0 {
-        "png" => (
-            (be16(16)? << 16) | be16(18)?,
-            (be16(20)? << 16) | be16(22)?,
-        ),
+        "png" => ((be16(16)? << 16) | be16(18)?, (be16(20)? << 16) | be16(22)?),
         "gif" => (
             u32::from(u16::from_le_bytes([*bytes.get(6)?, *bytes.get(7)?])),
             u32::from(u16::from_le_bytes([*bytes.get(8)?, *bytes.get(9)?])),

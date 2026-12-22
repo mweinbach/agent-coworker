@@ -38,7 +38,9 @@ impl Theme {
             for (tag, script) in [("a:latin", "Latin"), ("a:ea", "EastAsia"), ("a:cs", "Bidi")] {
                 let face = xml.child(font, tag).and_then(|f| xml.attr(f, "typeface"));
                 if let Some(face) = face.filter(|f| !f.trim().is_empty()) {
-                    theme.fonts.insert(format!("{key}{script}"), face.into_owned());
+                    theme
+                        .fonts
+                        .insert(format!("{key}{script}"), face.into_owned());
                 }
             }
         }
@@ -55,7 +57,7 @@ impl Theme {
         self.fonts.get(key).cloned()
     }
 
-    fn named(&self, name: &str) -> Option<Color> {
+    pub fn named(&self, name: &str) -> Option<Color> {
         // The usual mapping from document colors to theme slots.
         let slot = match name {
             "text1" | "tx1" | "dark1" => "dk1",
@@ -118,7 +120,7 @@ impl Theme {
         for change in xml.elements(node) {
             let amount = xml
                 .attr(change, "val")
-                .and_then(|v| v.parse::<f32>().ok())
+                .and_then(|v| super::props::number(&v))
                 .unwrap_or(100_000.0)
                 / 100_000.0;
             color = match xml.tag(change) {

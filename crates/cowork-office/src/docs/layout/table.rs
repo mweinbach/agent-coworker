@@ -184,9 +184,11 @@ impl Engine<'_> {
         for (r, row) in table.rows.iter().enumerate() {
             for cell in row.cells.iter().filter(|c| c.rows > 0) {
                 let last = (cell.column + cell.span).min(columns);
-                for c in cell.column.min(columns)..last {
-                    across[r][c] = stronger(across[r][c], cell.borders.top);
-                    let below = &mut across[(r + cell.rows).min(count)][c];
+                let first = cell.column.min(columns);
+                for above in &mut across[r][first..last] {
+                    *above = stronger(*above, cell.borders.top);
+                }
+                for below in &mut across[(r + cell.rows).min(count)][first..last] {
                     *below = stronger(*below, cell.borders.bottom);
                 }
                 for side in down.iter_mut().skip(r).take(cell.rows) {
@@ -231,7 +233,11 @@ impl Engine<'_> {
                     if cell.vertical_text {
                         self.note("Sideways text in table cells is drawn across.");
                     }
-                    self.lay_blocks(&cell.blocks, (to - from - padding[1] - padding[3]).max(4.0), &inner)
+                    self.lay_blocks(
+                        &cell.blocks,
+                        (to - from - padding[1] - padding[3]).max(4.0),
+                        &inner,
+                    )
                 };
                 if cell.rows == 1 {
                     height = height.max(strips.height + padding[0] + padding[2]);
@@ -248,9 +254,13 @@ impl Engine<'_> {
             laid.rows.push(LaidRow {
                 height,
                 notes,
-                keep_next: row.cells.first().and_then(|c| c.blocks.first()).is_some_and(
-                    |b| matches!(b, Block::Para(p) if p.props.keep_next == Some(true)),
-                ),
+                keep_next: row
+                    .cells
+                    .first()
+                    .and_then(|c| c.blocks.first())
+                    .is_some_and(
+                        |b| matches!(b, Block::Para(p) if p.props.keep_next == Some(true)),
+                    ),
                 splits: !row.cant_split && !exact && row.cells.iter().all(|c| c.rows == 1),
                 exact,
                 cells,
@@ -545,6 +555,7 @@ impl Engine<'_> {
                 let mut c = 0;
                 while c < columns {
                     let from = c;
+                    c += 1;
                     while c < columns && borders[c] == borders[from] {
                         c += 1;
                     }

@@ -65,7 +65,13 @@ impl Cache {
             LineHeight::Exact(v) => (1, v),
             LineHeight::AtLeast(v) => (2, v),
         };
-        (kind, value.to_bits(), options.align as u8, options.right_to_left).hash(&mut hasher);
+        (
+            kind,
+            value.to_bits(),
+            options.align as u8,
+            options.right_to_left,
+        )
+            .hash(&mut hasher);
         for tab in &options.tabs {
             (tab.position.to_bits(), tab.align as u8, tab.leader).hash(&mut hasher);
         }
@@ -83,8 +89,18 @@ impl Cache {
 fn hash_style(style: &TextStyle, hasher: &mut DefaultHasher) {
     (&style.family, &style.east_asian_family, &style.link).hash(hasher);
     (style.size.to_bits(), style.bold, style.italic, style.color).hash(hasher);
-    (style.underline, style.strike, style.highlight, style.kerning).hash(hasher);
-    (style.baseline_shift.to_bits(), style.letter_spacing.to_bits()).hash(hasher);
+    (
+        style.underline,
+        style.strike,
+        style.highlight,
+        style.kerning,
+    )
+        .hash(hasher);
+    (
+        style.baseline_shift.to_bits(),
+        style.letter_spacing.to_bits(),
+    )
+        .hash(hasher);
 }
 
 /// Values that depend on where the text is.
@@ -279,7 +295,9 @@ pub fn show(
         let text = &para.text[piece.start..piece.end];
         let mut style = style(&piece.props, background);
         style.link = piece.link.as_ref().map(|l| l.to_string());
-        if context.show_changes && let Some(change) = &piece.change {
+        if context.show_changes
+            && let Some(change) = &piece.change
+        {
             style.color = Color::rgb(192, 32, 32);
             if change.insertion {
                 style.underline = true;

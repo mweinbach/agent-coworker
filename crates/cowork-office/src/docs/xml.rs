@@ -90,11 +90,7 @@ const NAMESPACES: &[(&str, &str, &str)] = &[
     ),
     ("dc", "http://purl.org/dc/elements/1.1/", ""),
     ("dcterms", "http://purl.org/dc/terms/", ""),
-    (
-        "xsi",
-        "http://www.w3.org/2001/XMLSchema-instance",
-        "",
-    ),
+    ("xsi", "http://www.w3.org/2001/XMLSchema-instance", ""),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -161,7 +157,12 @@ pub fn escape(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             // Characters XML 1.0 cannot hold.
-            '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {}
+            '\u{0}'..='\u{8}'
+            | '\u{b}'
+            | '\u{c}'
+            | '\u{e}'..='\u{1f}'
+            | '\u{fffe}'
+            | '\u{ffff}' => {}
             c => out.push(c),
         }
     }
@@ -425,7 +426,10 @@ impl Xml {
         self.prefixes.insert(ns, actual.clone());
         // Readers that do not know these must be told to skip them.
         if matches!(*ns, "w14" | "w15") {
-            let ignorable = self.attr(root, "Ignorable").unwrap_or_default().into_owned();
+            let ignorable = self
+                .attr(root, "Ignorable")
+                .unwrap_or_default()
+                .into_owned();
             let value = format!("{ignorable} {actual}");
             self.set_attr(root, "mc:Ignorable", value.trim());
         }
@@ -524,6 +528,11 @@ impl Xml {
         &self.nodes[id.0 as usize].children
     }
 
+    /// The children from a position on, as a copy so that they can be moved.
+    pub fn children_from(&self, id: NodeId, from: usize) -> Vec<NodeId> {
+        self.children(id)[from..].to_vec()
+    }
+
     pub fn elements(&self, id: NodeId) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
         self.children(id)
             .iter()
@@ -571,12 +580,13 @@ impl Xml {
 
     /// The text directly inside an element.
     pub fn text(&self, id: NodeId) -> Cow<'_, str> {
-        let mut parts = self.children(id).iter().filter_map(|c| {
-            match &self.nodes[c.0 as usize].kind {
-                Kind::Text(raw) => Some(unescape(raw)),
-                _ => None,
-            }
-        });
+        let mut parts =
+            self.children(id)
+                .iter()
+                .filter_map(|c| match &self.nodes[c.0 as usize].kind {
+                    Kind::Text(raw) => Some(unescape(raw)),
+                    _ => None,
+                });
         let first = parts.next().unwrap_or_default();
         match parts.next() {
             None => first,
@@ -665,6 +675,12 @@ impl Xml {
     pub fn wrap(&mut self, id: NodeId, wrapper: NodeId) {
         self.insert_before(id, wrapper);
         self.append(wrapper, id);
+    }
+
+    /// A copy of an element and its attributes, without its contents.
+    pub fn clone_shallow(&mut self, id: NodeId) -> Result<NodeId, String> {
+        let kind = self.nodes[id.0 as usize].kind.clone();
+        self.push(None, kind)
     }
 
     pub fn clone_subtree(&mut self, id: NodeId) -> Result<NodeId, String> {
@@ -803,7 +819,9 @@ mod tests {
         let p = xml.child(body, "p").unwrap();
         let t = xml.path(p, &["r", "t"]).unwrap();
         assert_eq!(xml.text(t), "a & b");
-        let new = xml.fragment("<w:p><w:r><w:t>new</w:t></w:r></w:p>").unwrap();
+        let new = xml
+            .fragment("<w:p><w:r><w:t>new</w:t></w:r></w:p>")
+            .unwrap();
         xml.insert_after(p, new);
         xml.set_attr(new, "w14:paraId", "00000001");
         let out = xml.write().unwrap();

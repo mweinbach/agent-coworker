@@ -171,6 +171,7 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc",
 getrandom = "0.4"
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 jsonschema = { version = "0.63", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 rustls = "0.23"

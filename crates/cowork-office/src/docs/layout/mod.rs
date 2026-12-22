@@ -15,10 +15,12 @@ use std::sync::Arc;
 use crate::render::fonts::FontBook;
 use crate::render::image::ImageData;
 use crate::render::text::{Line, LineHeight, ParagraphLayout};
-use crate::render::{Color, LaidOut, LaidOutPage, Op, Page, PageSelection, Path, Rect, Stroke, Transform};
+use crate::render::{
+    Color, LaidOut, LaidOutPage, Op, Page, PageSelection, Path, Rect, Stroke, Transform,
+};
 
-pub use self::text::Cache;
 use self::table::LaidTable;
+pub use self::text::Cache;
 use self::text::{Context, LaidLabel, OffsetMap};
 use super::content::{Block, Para, PieceKind};
 use super::document::{Docx, Section, Which};
@@ -356,7 +358,11 @@ impl Engine<'_> {
         if far > edge && para.text.contains('\t') {
             let mut wide = options.clone();
             wide.width = far + options.indent_right + 0.5;
-            let hard_lines = 1 + shown.runs.iter().map(|r| r.text.matches('\n').count()).sum::<usize>();
+            let hard_lines = 1 + shown
+                .runs
+                .iter()
+                .map(|r| r.text.matches('\n').count())
+                .sum::<usize>();
             let laid = self.cache.paragraph(self.book, &shown.runs, &wide);
             layout = if laid.lines.len() == hard_lines {
                 laid
@@ -382,9 +388,10 @@ impl Engine<'_> {
             }
         }
         for (at, id) in shown.notes {
-            let line = lines.iter_mut().rev().find(|l| {
-                l.offset + l.layout.lines[l.index].range.start <= at
-            });
+            let line = lines
+                .iter_mut()
+                .rev()
+                .find(|l| l.offset + l.layout.lines[l.index].range.start <= at);
             if let Some(line) = line {
                 line.notes.push(id);
             }
@@ -547,12 +554,7 @@ impl Engine<'_> {
     }
 
     /// Runs `paint` and puts what it draws in a group.
-    fn grouped(
-        &mut self,
-        transform: Transform,
-        clip: Option<Path>,
-        paint: impl FnOnce(&mut Self),
-    ) {
+    fn grouped(&mut self, transform: Transform, clip: Option<Path>, paint: impl FnOnce(&mut Self)) {
         let outer = std::mem::take(self.ops());
         paint(self);
         let ops = std::mem::replace(self.ops(), outer);
@@ -626,8 +628,7 @@ impl Engine<'_> {
         }
         let props = &laid.para.props;
         let indents = text::indents(&laid.para);
-        let left = x + indents.left + indents.first.min(0.0)
-            - border_room(props.left_border);
+        let left = x + indents.left + indents.first.min(0.0) - border_room(props.left_border);
         let right = x + laid.width - indents.right + border_room(props.right_border);
         if let Some(color) = props.fill.flatten() {
             let area = Rect::new(left, y, (right - left).max(0.0), height);
@@ -667,7 +668,8 @@ impl Engine<'_> {
                 let label = label.clone();
                 label.layout.draw(x + label.x, text_top + down, self.ops());
             }
-            line.layout.draw_lines(line.index..line.index + 1, x, text_top, self.ops());
+            line.layout
+                .draw_lines(line.index..line.index + 1, x, text_top, self.ops());
             for placed in &inner.objects {
                 let piece = laid.para.pieces.get(placed.object.id);
                 if let Some(PieceKind::Object(object)) = piece.map(|p| &p.kind) {
@@ -749,7 +751,11 @@ impl Engine<'_> {
             BorderStyle::Double => {
                 stroke.width = (border.width * 0.6).max(0.35);
                 let gap = border.width.max(0.75);
-                let (dx, dy) = if from.1 == to.1 { (0.0, gap) } else { (gap, 0.0) };
+                let (dx, dy) = if from.1 == to.1 {
+                    (0.0, gap)
+                } else {
+                    (gap, 0.0)
+                };
                 self.ops().extend(Op::line(
                     (from.0 + dx, from.1 + dy),
                     (to.0 + dx, to.1 + dy),
@@ -809,14 +815,14 @@ impl Engine<'_> {
             .map(|s| format_number(s.number, &self.sections[s.section].number_format))
             .collect();
         let mut pages = Vec::new();
-        for index in 0..total {
+        for (index, number) in numbers.iter().enumerate() {
             if !self.wanted(index) {
                 continue;
             }
             self.on = index;
             let section_index = self.sheets[index].section;
             let section = self.sections[section_index].clone();
-            let page = Some((numbers[index].clone(), total.to_string()));
+            let page = Some((number.clone(), total.to_string()));
             if let Some(which) = self.sheets[index].which {
                 self.layer = Layer::Under;
                 let left = section.margins[1];
@@ -842,7 +848,7 @@ impl Engine<'_> {
             page.ops.extend(sheet.front);
             pages.push(PlacedPage {
                 index,
-                number: numbers[index].clone(),
+                number: number.clone(),
                 page,
                 lines: sheet.lines,
                 boxes: sheet.boxes,

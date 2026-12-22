@@ -86,6 +86,8 @@ pub struct Shape<'a> {
     flags: u32,
     pub props: Props<'a>,
     anchor: Option<Area>,
+    /// The place of the shape as the program that wrote the file stores it.
+    pub client_anchor: Option<Record<'a>>,
     /// What the places of a group's members are measured in.
     pub space: Option<Area>,
     pub client: Option<Record<'a>>,
@@ -105,7 +107,10 @@ impl<'a> Shape<'a> {
                 GROUP_SPACE => out.space = wide_area(part),
                 OPTIONS | OPTIONS_2 | OPTIONS_3 => out.props.read(part),
                 CHILD_ANCHOR => out.anchor = wide_area(part),
-                CLIENT_ANCHOR => out.anchor = client_area(part),
+                CLIENT_ANCHOR => {
+                    out.anchor = client_area(part);
+                    out.client_anchor = Some(part);
+                }
                 CLIENT_DATA => out.client = Some(part),
                 TEXT_BOX => out.text = Some(part),
                 _ => {}
@@ -195,10 +200,15 @@ pub struct Drawing<'a> {
 impl<'a> Drawing<'a> {
     /// Reads the drawing of a slide. `spend` says when the file has too many shapes.
     pub fn read(slide: Record<'a>, spend: &dyn Fn(usize) -> bool) -> Self {
+        match slide.child(1036).and_then(|d| d.child(0xf002)) {
+            Some(drawing) => Self::of(drawing, spend),
+            None => Self::default(),
+        }
+    }
+
+    /// Reads the container that every program keeps its shapes in.
+    pub fn of(drawing: Record<'a>, spend: &dyn Fn(usize) -> bool) -> Self {
         let mut out = Self::default();
-        let Some(drawing) = slide.child(1036).and_then(|d| d.child(0xf002)) else {
-            return out;
-        };
         for part in drawing.children() {
             match part.kind {
                 GROUP => out.items = members(part, 0, spend).1,
@@ -300,6 +310,9 @@ impl<'m, 'a> Masters<'m, 'a> {
             next = self.of_shape(master);
         }
         layers.push(self.defaults);
-        Look { layers }
+        Look {
+            layers,
+            palette: &[],
+        }
     }
 }

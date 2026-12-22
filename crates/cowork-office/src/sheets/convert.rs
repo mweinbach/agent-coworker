@@ -3,7 +3,7 @@
 use super::edit::{EditOp, EditReport, Edited, edit_xlsx};
 use super::model::{FileKind, Visibility, Workbook};
 use super::text_file::TextFile;
-use super::{csv, kind, read, write};
+use super::{csv, kind, older, read, write};
 
 /// What a text file such as .csv can keep.
 const TEXT_OPS: &[&str] = &[
@@ -60,6 +60,15 @@ pub fn edit_file(
                 ));
             }
             None
+        }
+        FileKind::Xls if to == "xlsx" || to == "xlsm" || is_text(&to) => {
+            let new = older::convert_for(bytes, source, to == "xlsm");
+            let new = new.ok_or("The file cannot be converted.")??;
+            if to == "xlsm" && !new.has_macros {
+                return Err("The file has no macros. End the output in .xlsx.".into());
+            }
+            notes.extend(new.notes);
+            Some(new.bytes)
         }
         _ if to != "xlsx" && !is_text(&to) => {
             return Err(format!(

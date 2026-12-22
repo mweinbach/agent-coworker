@@ -325,9 +325,10 @@ fn package_of<'a>(bytes: &'a [u8], book: &Workbook) -> Result<Option<Package<'a>
 
 /// Lays out the selected pages as they would be printed.
 pub fn pages(bytes: &[u8], file_name: &str, selection: PageSelection) -> Result<LaidOut, String> {
-    let book = super::read(bytes, file_name)?;
-    let mut package = package_of(bytes, &book)?;
-    let mut notes: BTreeSet<String> = book.notes.iter().cloned().collect();
+    let (bytes, lost) = super::older::modern(bytes, file_name)?;
+    let book = super::read(&bytes, file_name)?;
+    let mut package = package_of(&bytes, &book)?;
+    let mut notes: BTreeSet<String> = book.notes.iter().cloned().chain(lost).collect();
     let hidden = book
         .sheets
         .iter()

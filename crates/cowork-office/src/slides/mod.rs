@@ -11,7 +11,7 @@ mod motion;
 mod number;
 mod package;
 mod paint;
-mod ppt;
+pub(crate) mod ppt;
 mod read;
 mod stage;
 mod table;

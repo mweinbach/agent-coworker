@@ -1,6 +1,6 @@
 //! Word documents: reading, editing, pagination, and drawing.
 
-mod codepage;
+pub(crate) mod codepage;
 mod content;
 mod convert;
 pub mod create;

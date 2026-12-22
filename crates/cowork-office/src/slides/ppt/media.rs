@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io::Read as _;
 
 use super::Book;
+use super::look::Pictures;
 use super::props::{Look, id};
 use super::record::{Record, record_at};
 use super::remarks::Remark;
@@ -24,10 +25,10 @@ const SOUND: u16 = 2022;
 const SOUND_DATA: u16 = 2023;
 
 /// A picture ready for a .pptx.
-struct Stored {
-    extension: &'static str,
-    kind: &'static str,
-    bytes: Vec<u8>,
+pub struct Stored {
+    pub extension: &'static str,
+    pub kind: &'static str,
+    pub bytes: Vec<u8>,
 }
 
 /// The picture records of the file, by number from zero.
@@ -86,7 +87,7 @@ fn png_of(image: ImageData) -> Option<Stored> {
     })
 }
 
-fn read(record: Record<'_>) -> Option<Stored> {
+pub fn read(record: Record<'_>) -> Option<Stored> {
     let skip = checksum_length(record);
     if matches!(record.kind, EMF | WMF | PICT) {
         return read_metafile(record, skip);
@@ -242,32 +243,6 @@ impl Book<'_> {
         self.store(owner, record)
     }
 
-    /// The record of the picture that fills a shape.
-    fn fill_record<'a>(&'a self, look: &Look<'_, 'a>) -> Option<Record<'a>> {
-        if let Some(data) = look.data(id::FILL_PICTURE) {
-            return record_at(data, 0).map(|(r, _)| r);
-        }
-        let number = look.get(id::FILL_PICTURE)? as usize;
-        *self.pictures.get(number.checked_sub(1)?)?
-    }
-
-    pub fn fill_picture(&self, owner: &str, look: &Look<'_, '_>) -> Option<String> {
-        self.store(owner, self.fill_record(look)?)
-    }
-
-    /// The name of a two-color pattern, when the file uses one of the usual ones.
-    pub fn pattern_name(&self, look: &Look<'_, '_>) -> Option<&'static str> {
-        let picture = read(self.fill_record(look)?)?;
-        let image = ImageData::decode(&picture.bytes).ok()?;
-        if (image.width, image.height) != (8, 8) {
-            return None;
-        }
-        let pixels = image.rgba.as_chunks::<4>().0;
-        // Black stands for the foreground.
-        let bits = std::array::from_fn(|i| pixels[i][0] < 128);
-        pattern::closest(&bits)
-    }
-
     /// Links `owner` to a sound and returns the link's id and the sound's name.
     pub fn sound(&self, owner: &str, number: u32) -> Option<(String, String)> {
         let sound = self.sounds.get(&number)?;
@@ -294,5 +269,37 @@ impl Book<'_> {
             sound.name.clone()
         };
         Some((self.parts.borrow_mut().relate(owner, "audio", &part), name))
+    }
+}
+
+/// The record of the picture that fills a shape, among the pictures of the file.
+pub fn fill_record<'a>(pictures: &[Option<Record<'a>>], look: &Look<'_, 'a>) -> Option<Record<'a>> {
+    if let Some(data) = look.data(id::FILL_PICTURE) {
+        return record_at(data, 0).map(|(r, _)| r);
+    }
+    let number = look.get(id::FILL_PICTURE)? as usize;
+    *pictures.get(number.checked_sub(1)?)?
+}
+
+/// The name of a two-color pattern whose picture this is.
+pub fn pattern_of(record: Record<'_>) -> Option<&'static str> {
+    let picture = read(record)?;
+    let image = ImageData::decode(&picture.bytes).ok()?;
+    if (image.width, image.height) != (8, 8) {
+        return None;
+    }
+    let pixels = image.rgba.as_chunks::<4>().0;
+    // Black stands for the foreground.
+    let bits = std::array::from_fn(|i| pixels[i][0] < 128);
+    pattern::closest(&bits)
+}
+
+impl Pictures for Book<'_> {
+    fn fill_picture(&self, owner: &str, look: &Look<'_, '_>) -> Option<String> {
+        self.store(owner, fill_record(&self.pictures, look)?)
+    }
+
+    fn pattern_name(&self, look: &Look<'_, '_>) -> Option<&'static str> {
+        pattern_of(fill_record(&self.pictures, look)?)
     }
 }

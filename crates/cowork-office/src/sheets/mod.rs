@@ -21,6 +21,7 @@ mod measure;
 pub mod model;
 pub mod numfmt;
 mod ods;
+pub mod older;
 mod package;
 mod packed;
 pub mod pivot;
@@ -43,13 +44,21 @@ use package::Package;
 /// Reads a spreadsheet. The contents decide the format, because exports are often saved with the
 /// extension of another one.
 pub fn read(bytes: &[u8], file_name: &str) -> Result<Workbook, String> {
-    match kind(bytes, file_name)? {
+    let kind = kind(bytes, file_name)?;
+    match kind {
         FileKind::Csv => {
             let book = csv::read_csv(bytes, file_name);
             crate::progress::add(0)?;
             Ok(book)
         }
-        FileKind::Xls => binary::read_xls(bytes),
+        FileKind::Xls => {
+            let (new, mut notes) = older::modern(bytes, file_name)?;
+            let mut book = xlsx::XlsxFile::open(&new)?.read()?;
+            book.kind = kind;
+            notes.append(&mut book.notes);
+            book.notes = notes;
+            Ok(book)
+        }
         FileKind::Xlsb => binary::read_xlsb(bytes),
         FileKind::Ods => ods::read_ods(Package::open(bytes)?),
         FileKind::Xlsx => xlsx::XlsxFile::open(bytes)?.read(),

@@ -1,0 +1,16 @@
+//! Formulas: reading them, moving their references, and calculating them.
+
+mod eval;
+mod functions;
+pub mod parse;
+mod recalc;
+pub mod rewrite;
+#[cfg(test)]
+mod tests;
+pub mod token;
+
+pub use eval::compare;
+pub use functions::is_supported;
+pub use recalc::{
+    ArrayNeed, Calculator, Kept, Outcome, Scope, array_need, on_large_stack, recalculate,
+};

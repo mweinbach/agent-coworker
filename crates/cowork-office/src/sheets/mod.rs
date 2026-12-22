@@ -1,5 +1,17 @@
 //! Spreadsheets: values, number formats, calculation, editing, and drawing.
 
+pub mod charts;
+mod drawings;
+pub mod formula;
+pub mod input;
+pub mod model;
+pub mod numfmt;
+mod package;
+mod sheet_xml;
+pub mod styles;
+mod xlsx;
+pub mod xml;
+
 use crate::render::{LaidOut, PageSelection};
 
 /// The file's contents as text a model can read, without layout.

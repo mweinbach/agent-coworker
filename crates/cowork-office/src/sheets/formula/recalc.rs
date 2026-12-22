@@ -1,0 +1,761 @@
+//! Brings the values of a workbook's formulas up to date.
+
+use std::cell::{Cell as Shared, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use chrono::{Local, Timelike};
+
+use super::eval::{
+    Array, Env, Key, LookupCache, Place, Progress, Session, Stop, find_name, name_expr, table_place,
+};
+use super::functions::{Kind, find};
+use super::parse::{Expr, parse};
+use crate::sheets::model::{
+    Area, ErrorKind, MAX_COLS, MAX_ROWS, Sheet, Value, Workbook, cell_name,
+};
+use crate::sheets::numfmt::DAYS_1904;
+
+/// Cells one calculation may read. A large real workbook needs a few million.
+const BUDGET: u64 = 300_000_000;
+/// Areas up to this size are indexed cell by cell.
+const SMALL_AREA: u64 = 64;
+const MAX_DEPENDENCY_WORK: u64 = 100_000_000;
+const STACK_BYTES: usize = 64 << 20;
+
+/// Which formulas to calculate.
+pub enum Scope<'a> {
+    All,
+    /// Formulas that use these cells, directly or not, and formulas without a value.
+    Changed(&'a [(usize, Area)]),
+}
+
+/// A formula that kept the value it had, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    pub sheet: usize,
+    pub row: u32,
+    pub col: u32,
+    pub reason: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Outcome {
+    /// Cells whose value is different now, and array formulas that fill another area.
+    pub changed: Vec<Key>,
+    pub calculated: usize,
+    pub kept: Vec<Kept>,
+}
+
+/// Formula cells whose value is not known, by sheet and column.
+#[derive(Default)]
+struct Waiting {
+    sheets: Vec<BTreeMap<u32, BTreeSet<u32>>>,
+}
+
+impl Waiting {
+    fn insert(&mut self, (sheet, row, col): Key) {
+        self.sheets[sheet].entry(col).or_default().insert(row);
+    }
+
+    fn remove(&mut self, (sheet, row, col): Key) {
+        let columns = &mut self.sheets[sheet];
+        if let Some(rows) = columns.get_mut(&col) {
+            rows.remove(&row);
+            if rows.is_empty() {
+                columns.remove(&col);
+            }
+        }
+    }
+}
+
+impl Progress for Waiting {
+    fn is_pending(&self, (sheet, row, col): Key) -> bool {
+        self.sheets
+            .get(sheet)
+            .and_then(|s| s.get(&col))
+            .is_some_and(|rows| rows.contains(&row))
+    }
+
+    fn pending_in(&self, place: Place) -> Option<Key> {
+        let area = place.area;
+        self.sheets
+            .get(place.sheet)?
+            .range(area.left..=area.right)
+            .find_map(|(&col, rows)| {
+                let row = rows.range(area.top..=area.bottom).next()?;
+                Some((place.sheet, *row, col))
+            })
+    }
+}
+
+struct Formula {
+    key: Key,
+    expr: Result<Expr, String>,
+    array: Option<Area>,
+    spills: bool,
+    /// The cells it names directly.
+    uses: Vec<Place>,
+}
+
+impl Formula {
+    fn area(&self) -> Area {
+        self.array.unwrap_or(Area::cell(self.key.1, self.key.2))
+    }
+}
+
+struct Frame {
+    id: usize,
+    /// Whether it was started because another formula names it, not because its value was needed.
+    ahead: bool,
+}
+
+/// The current time as a serial number of the workbook.
+pub fn now_serial(date1904: bool) -> f64 {
+    let now = Local::now().naive_local();
+    let days = now
+        .date()
+        .signed_duration_since(chrono::NaiveDate::default())
+        .num_days()
+        + 25_569;
+    let days = days as f64 - if date1904 { DAYS_1904 as f64 } else { 0.0 };
+    days + f64::from(now.num_seconds_from_midnight()) / 86_400.0
+}
+
+/// Calculates formulas and stores their values in the workbook.
+pub fn recalculate(book: &mut Workbook, scope: Scope<'_>) -> Outcome {
+    let now = now_serial(book.date1904);
+    on_large_stack(|| Calculation::new(book, scope, now).run())
+}
+
+/// Formulas can nest deeply, more so in a file made to break readers.
+pub fn on_large_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("formulas".into())
+            .stack_size(STACK_BYTES)
+            .spawn_scoped(scope, run)
+            .expect("the system can start a thread");
+        thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+struct Calculation<'a> {
+    book: &'a mut Workbook,
+    formulas: Vec<Formula>,
+    /// The formula that gives a cell its value.
+    owners: HashMap<Key, usize>,
+    waiting: Waiting,
+    /// Formulas whose direct references can no longer be calculated ahead.
+    no_ahead: HashSet<usize>,
+    kept: HashMap<usize, String>,
+    changed: BTreeSet<Key>,
+    calculated: usize,
+    budget: Shared<u64>,
+    lookups: RefCell<LookupCache>,
+    now: f64,
+}
+
+impl<'a> Calculation<'a> {
+    fn new(book: &'a mut Workbook, scope: Scope<'_>, now: f64) -> Self {
+        let formulas = collect(book);
+        let mut owners = HashMap::new();
+        for (id, formula) in formulas.iter().enumerate() {
+            let sheet = &book.sheets[formula.key.0];
+            let area = formula.area();
+            if area.cells() == 1 {
+                owners.insert(formula.key, id);
+                continue;
+            }
+            for (&row, data) in sheet.rows.range(area.top..=area.bottom) {
+                for (col, _) in data.cells_in(area.left, area.right) {
+                    owners.insert((formula.key.0, row, *col), id);
+                }
+            }
+            owners.insert(formula.key, id);
+        }
+        let dirty = match scope {
+            Scope::All => vec![true; formulas.len()],
+            Scope::Changed(places) => find_dirty(book, &formulas, places),
+        };
+        let mut waiting = Waiting {
+            sheets: vec![BTreeMap::new(); book.sheets.len()],
+        };
+        for (key, id) in &owners {
+            if dirty[*id] {
+                waiting.insert(*key);
+            }
+        }
+        Self {
+            book,
+            formulas,
+            owners,
+            waiting,
+            no_ahead: HashSet::new(),
+            kept: HashMap::new(),
+            changed: BTreeSet::new(),
+            calculated: 0,
+            budget: Shared::new(BUDGET),
+            lookups: RefCell::default(),
+            now,
+        }
+    }
+
+    fn run(mut self) -> Outcome {
+        for id in 0..self.formulas.len() {
+            if self.is_waiting(id) {
+                self.settle(id);
+            }
+        }
+        let mut kept: Vec<Kept> = self
+            .kept
+            .into_iter()
+            .map(|(id, reason)| {
+                let (sheet, row, col) = self.formulas[id].key;
+                Kept {
+                    sheet,
+                    row,
+                    col,
+                    reason,
+                }
+            })
+            .collect();
+        kept.sort_by_key(|k| (k.sheet, k.row, k.col));
+        Outcome {
+            changed: self.changed.into_iter().collect(),
+            calculated: self.calculated,
+            kept,
+        }
+    }
+
+    fn is_waiting(&self, id: usize) -> bool {
+        !self.kept.contains_key(&id) && self.waiting.is_pending(self.formulas[id].key)
+    }
+
+    fn keep(&mut self, id: usize, reason: impl Into<String>) {
+        self.kept.entry(id).or_insert_with(|| reason.into());
+    }
+
+    /// Calculates a formula after everything it needs.
+    fn settle(&mut self, id: usize) {
+        let mut stack = vec![Frame { id, ahead: false }];
+        let mut on_stack = HashSet::from([id]);
+        while let Some(frame) = stack.last() {
+            let id = frame.id;
+            if let Some(next) = self.next_ahead(id, &on_stack) {
+                on_stack.insert(next);
+                stack.push(Frame {
+                    id: next,
+                    ahead: true,
+                });
+                continue;
+            }
+            let needed = match self.evaluate(id) {
+                Ok(result) => {
+                    self.store(id, result);
+                    None
+                }
+                Err(Stop::Error(error)) => {
+                    self.store(id, Array::single(Value::Error(error)));
+                    None
+                }
+                Err(Stop::Pending(key)) => Some(self.owners[&key]),
+                Err(Stop::Unsupported(what)) => {
+                    self.keep(
+                        id,
+                        format!("It uses {what}, which cannot be calculated here."),
+                    );
+                    None
+                }
+                Err(Stop::TooMuchWork) => {
+                    self.keep(id, "It takes too long to calculate.");
+                    None
+                }
+            };
+            let Some(needed) = needed else {
+                on_stack.remove(&id);
+                stack.pop();
+                continue;
+            };
+            if self.kept.contains_key(&needed) {
+                let (sheet, row, col) = self.formulas[needed].key;
+                let own_sheet = self.formulas[id].key.0;
+                let mut cell = cell_name(row, col);
+                if sheet != own_sheet {
+                    let name = super::rewrite::quote_sheet(&self.book.sheets[sheet].name);
+                    cell = format!("{name}!{cell}");
+                }
+                self.keep(id, format!("It uses {cell}, which kept its old value."));
+                on_stack.remove(&id);
+                stack.pop();
+            } else if on_stack.contains(&needed) {
+                let start = stack.iter().position(|f| f.id == needed).unwrap_or(0);
+                let guess = stack[start + 1..].iter().rposition(|f| f.ahead);
+                let end = match guess {
+                    // The circle runs through a reference that may not be used after all.
+                    Some(at) => {
+                        self.no_ahead.insert(stack[start + at].id);
+                        start + at + 1
+                    }
+                    None => {
+                        for frame in &stack[start..] {
+                            self.keep(frame.id, "It is part of a circular reference.");
+                        }
+                        start
+                    }
+                };
+                for frame in stack.drain(end..) {
+                    on_stack.remove(&frame.id);
+                }
+            } else {
+                on_stack.insert(needed);
+                stack.push(Frame {
+                    id: needed,
+                    ahead: false,
+                });
+            }
+        }
+    }
+
+    /// A formula among the direct references that should be calculated before this one.
+    fn next_ahead(&self, id: usize, on_stack: &HashSet<usize>) -> Option<usize> {
+        if self.no_ahead.contains(&id) {
+            return None;
+        }
+        self.formulas[id].uses.iter().find_map(|place| {
+            let owner = self.owners[&self.waiting.pending_in(*place)?];
+            (!self.kept.contains_key(&owner) && !on_stack.contains(&owner)).then_some(owner)
+        })
+    }
+
+    fn evaluate(&self, id: usize) -> Result<Array, Stop> {
+        let formula = &self.formulas[id];
+        let expr = formula
+            .expr
+            .as_ref()
+            .map_err(|_| Stop::Unsupported("a formula in a form that cannot be read".into()))?;
+        let session = Session {
+            book: self.book,
+            progress: &self.waiting,
+            budget: &self.budget,
+            lookups: &self.lookups,
+            now: self.now,
+            level: Shared::new(0),
+        };
+        let env = Env::new(&session, formula.key, formula.array.is_some());
+        let result = env.evaluate(expr)?;
+        let fill = |value: Value| match value {
+            // A formula that finds an empty cell shows zero.
+            Value::Empty => Value::Number(0.0),
+            value => value,
+        };
+        if formula.array.is_none() {
+            return Ok(Array::single(fill(env.single(&result)?)));
+        }
+        let array = env.array(&result)?;
+        Array::build(array.rows, array.cols, |r, c| fill(array.get(r, c).clone()))
+    }
+
+    fn store(&mut self, id: usize, mut result: Array) {
+        self.calculated += 1;
+        let (sheet, row, col) = self.formulas[id].key;
+        let old = self.formulas[id].area();
+        let mut area = old;
+        if self.formulas[id].spills {
+            area.bottom = row.saturating_add(result.rows - 1);
+            area.right = col.saturating_add(result.cols - 1);
+            let blocked = area.bottom >= MAX_ROWS
+                || area.right >= MAX_COLS
+                || blocks(&self.book.sheets[sheet], area, old, (row, col));
+            if blocked {
+                area = Area::cell(row, col);
+                result = Array::single(Value::Error(ErrorKind::Spill));
+            }
+        }
+        if area != old {
+            self.formulas[id].array = Some(area);
+            let cell = self.book.sheets[sheet].cell_mut(row, col);
+            cell.extra_mut().array = Some(area);
+            self.changed.insert((sheet, row, col));
+        }
+        let cells = &mut self.book.sheets[sheet];
+        for r in old.top..=old.bottom {
+            for c in old.left..=old.right {
+                let key = (sheet, r, c);
+                self.waiting.remove(key);
+                if !area.contains(r, c) {
+                    self.owners.remove(&key);
+                    if cells.cell(r, c).is_some_and(|cell| !cell.value.is_empty()) {
+                        cells.cell_mut(r, c).value = Value::Empty;
+                        self.changed.insert(key);
+                    }
+                }
+            }
+        }
+        for r in area.top..=area.bottom {
+            for c in area.left..=area.right {
+                let value = result.stretched(r - row, c - col);
+                let cell = cells.cell_mut(r, c);
+                if !same_value(&cell.value, &value) {
+                    cell.value = value;
+                    if let Some(extra) = &mut cell.extra {
+                        extra.rich.clear();
+                        extra.shown = None;
+                    }
+                    self.changed.insert((sheet, r, c));
+                }
+                if area.cells() > 1 {
+                    self.owners.insert((sheet, r, c), id);
+                }
+            }
+        }
+    }
+}
+
+/// Whether something else is in the cells an array wants to fill.
+fn blocks(sheet: &Sheet, area: Area, old: Area, own: (u32, u32)) -> bool {
+    let merged = sheet.merges.iter().any(|m| m.intersect(area).is_some());
+    merged
+        || sheet
+            .rows
+            .range(area.top..=area.bottom)
+            .any(|(&row, data)| {
+                data.cells_in(area.left, area.right)
+                    .iter()
+                    .any(|(col, cell)| {
+                        cell.has_content()
+                            && (row, *col) != own
+                            && (cell.formula.is_some() || !old.contains(row, *col))
+                    })
+            })
+}
+
+/// Whether two values are the same but for noise past the digits files keep.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => {
+            a == b || (a - b).abs() <= a.abs().max(b.abs()) * 1e-15
+        }
+        _ => a == b,
+    }
+}
+
+fn collect(book: &Workbook) -> Vec<Formula> {
+    let mut formulas = Vec::new();
+    for (index, sheet) in book.sheets.iter().enumerate() {
+        for (&row, data) in &sheet.rows {
+            for (col, cell) in &data.cells {
+                let Some(text) = &cell.formula else { continue };
+                let key = (index, row, *col);
+                let expr = parse(text);
+                let mut uses = Vec::new();
+                if let Ok(expr) = &expr {
+                    places_in(book, key, expr, 0, &mut uses);
+                }
+                formulas.push(Formula {
+                    key,
+                    expr,
+                    array: cell.array(),
+                    spills: cell.extra.as_ref().is_some_and(|e| e.spills),
+                    uses,
+                });
+            }
+        }
+    }
+    formulas
+}
+
+/// The cells a formula names, including those behind defined names.
+fn places_in(book: &Workbook, key: Key, expr: &Expr, depth: u32, places: &mut Vec<Place>) {
+    let mut visit = |expr: &Expr| places_in(book, key, expr, depth, places);
+    match expr {
+        Expr::Value(_) | Expr::Missing | Expr::Array(_) => {}
+        Expr::Reference(prefix, reference) => {
+            let area = reference.area();
+            let find = |name: &str| book.sheet_index(name);
+            match prefix {
+                None => places.push(Place { sheet: key.0, area }),
+                Some(prefix) if !prefix.external => {
+                    let first = find(&prefix.name);
+                    let last = prefix.last.as_deref().map_or(first, find);
+                    if let (Some(a), Some(b)) = (first, last) {
+                        places.extend((a.min(b)..=a.max(b)).map(|sheet| Place { sheet, area }));
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        Expr::Name(prefix, name) => {
+            let sheet = prefix
+                .as_ref()
+                .map_or(Some(key.0), |p| book.sheet_index(&p.name));
+            // Names can use names, and a broken file can make a circle of them.
+            if depth < 8
+                && let Some(formula) = sheet.and_then(|s| find_name(book, s, name))
+                && let Ok(expr) = name_expr(formula, key.1, key.2)
+            {
+                places_in(book, key, &expr, depth + 1, places);
+            }
+        }
+        Expr::Table(name, columns) => {
+            places.extend(table_place(book, key, name, columns));
+        }
+        Expr::Negate(a) | Expr::Plus(a) | Expr::Percent(a) | Expr::Spill(a) | Expr::Single(a) => {
+            visit(a);
+        }
+        Expr::Binary(_, a, b) | Expr::Range(a, b) | Expr::Intersect(a, b) => {
+            visit(a);
+            visit(b);
+        }
+        Expr::Union(parts) => parts.iter().for_each(visit),
+        Expr::Call(name, args) => {
+            args.iter().for_each(&mut visit);
+            if find(name).is_none() {
+                visit(&Expr::Name(None, name.clone()));
+            }
+        }
+        Expr::Invoke(callee, args) => {
+            visit(callee);
+            args.iter().for_each(visit);
+        }
+    }
+}
+
+/// Whether the formula's result can change although no cell it names did.
+fn is_volatile(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(_) | Expr::Missing | Expr::Array(_) | Expr::Reference(..) => false,
+        Expr::Name(..) | Expr::Table(..) => false,
+        Expr::Range(..) | Expr::Spill(_) => true,
+        Expr::Negate(a) | Expr::Plus(a) | Expr::Percent(a) | Expr::Single(a) => is_volatile(a),
+        Expr::Binary(_, a, b) | Expr::Intersect(a, b) => is_volatile(a) || is_volatile(b),
+        Expr::Union(parts) => parts.iter().any(is_volatile),
+        Expr::Call(name, args) => {
+            matches!(
+                name.as_str(),
+                "TODAY" | "NOW" | "OFFSET" | "INDIRECT" | "CELL" | "SHEETS"
+            ) || args.iter().any(is_volatile)
+        }
+        Expr::Invoke(callee, args) => is_volatile(callee) || args.iter().any(is_volatile),
+    }
+}
+
+/// The formulas that need a new value after cells changed.
+fn find_dirty(book: &Workbook, formulas: &[Formula], places: &[(usize, Area)]) -> Vec<bool> {
+    let mut dirty = vec![false; formulas.len()];
+    let mut queue = Vec::new();
+    let mut by_cell: HashMap<Key, Vec<usize>> = HashMap::new();
+    let mut large: Vec<Vec<(Area, usize)>> = vec![Vec::new(); book.sheets.len()];
+    for (id, formula) in formulas.iter().enumerate() {
+        let (sheet, row, col) = formula.key;
+        let own = formula.area();
+        let has_no_value = book.sheets[sheet]
+            .cell(row, col)
+            .is_none_or(|c| c.value.is_empty());
+        let touched = places
+            .iter()
+            .any(|(s, area)| *s == sheet && area.intersect(own).is_some());
+        let volatile = formula.expr.as_ref().map_or(true, is_volatile);
+        let uses_change = formula.uses.iter().any(|place| {
+            places
+                .iter()
+                .any(|(s, area)| *s == place.sheet && area.intersect(place.area).is_some())
+        });
+        if has_no_value || touched || volatile || uses_change {
+            dirty[id] = true;
+            queue.push(id);
+        }
+        for place in &formula.uses {
+            let area = place.area;
+            if area.cells() > SMALL_AREA {
+                large[place.sheet].push((area, id));
+                continue;
+            }
+            for row in area.top..=area.bottom {
+                for col in area.left..=area.right {
+                    by_cell.entry((place.sheet, row, col)).or_default().push(id);
+                }
+            }
+        }
+    }
+    let mut work = 0u64;
+    while let Some(id) = queue.pop() {
+        let sheet = formulas[id].key.0;
+        let own = formulas[id].area();
+        work += own.cells() + large[sheet].len() as u64;
+        if work > MAX_DEPENDENCY_WORK {
+            return vec![true; formulas.len()];
+        }
+        let mut found: Vec<usize> = Vec::new();
+        for row in own.top..=own.bottom {
+            for col in own.left..=own.right {
+                found.extend(by_cell.remove(&(sheet, row, col)).unwrap_or_default());
+            }
+        }
+        large[sheet].retain(|(area, user)| {
+            let uses = area.intersect(own).is_some();
+            if uses {
+                found.push(*user);
+            }
+            !uses
+        });
+        for user in found {
+            if !dirty[user] {
+                dirty[user] = true;
+                queue.push(user);
+            }
+        }
+    }
+    dirty
+}
+
+struct Finished;
+
+impl Progress for Finished {
+    fn is_pending(&self, _: Key) -> bool {
+        false
+    }
+
+    fn pending_in(&self, _: Place) -> Option<Key> {
+        None
+    }
+}
+
+/// Calculates single formulas, such as those of conditional formats, against finished values.
+pub struct Calculator<'a> {
+    book: &'a Workbook,
+    budget: Shared<u64>,
+    lookups: RefCell<LookupCache>,
+    now: f64,
+}
+
+impl<'a> Calculator<'a> {
+    pub fn new(book: &'a Workbook, budget: u64) -> Self {
+        Self {
+            book,
+            budget: Shared::new(budget),
+            lookups: RefCell::default(),
+            now: now_serial(book.date1904),
+        }
+    }
+
+    /// The value of a formula as seen from a cell, or none when it cannot be calculated.
+    pub fn value(&self, key: Key, formula: &str) -> Option<Value> {
+        let expr = parse(formula).ok()?;
+        let session = Session {
+            book: self.book,
+            progress: &Finished,
+            budget: &self.budget,
+            lookups: &self.lookups,
+            now: self.now,
+            level: Shared::new(0),
+        };
+        let env = Env::new(&session, key, true);
+        match env.evaluate(&expr).and_then(|o| env.single(&o)) {
+            Ok(value) => Some(value),
+            Err(Stop::Error(error)) => Some(Value::Error(error)),
+            Err(_) => None,
+        }
+    }
+}
+
+/// How a formula that was just typed has to be calculated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ArrayNeed {
+    No,
+    /// Only when its result turns out to have more than one value.
+    IfLarge,
+    Yes,
+}
+
+/// Whether a formula works on whole areas where a plain formula would use one cell.
+pub fn array_need(book: &Workbook, key: Key, formula: &str) -> ArrayNeed {
+    parse(formula).map_or(ArrayNeed::No, |expr| need_of(book, key, &expr, true))
+}
+
+fn is_many(book: &Workbook, key: Key, expr: &Expr) -> bool {
+    let mut places = Vec::new();
+    match expr {
+        Expr::Array(rows) => return rows.len() > 1 || rows[0].len() > 1,
+        Expr::Spill(_) => return true,
+        Expr::Reference(..) | Expr::Name(..) | Expr::Table(..) => {
+            places_in(book, key, expr, 0, &mut places);
+        }
+        _ => {}
+    }
+    matches!(places.as_slice(), [place] if place.area.cells() > 1)
+}
+
+/// `scalar` says that the place of the expression has room for one value.
+fn need_of(book: &Workbook, key: Key, expr: &Expr, scalar: bool) -> ArrayNeed {
+    if scalar && is_many(book, key, expr) {
+        return ArrayNeed::Yes;
+    }
+    let of = |expr: &Expr, scalar: bool| need_of(book, key, expr, scalar);
+    match expr {
+        Expr::Negate(a) | Expr::Percent(a) => of(a, true),
+        Expr::Plus(a) => of(a, scalar),
+        Expr::Binary(_, a, b) => of(a, true).max(of(b, true)),
+        Expr::Call(name, args) => {
+            let Some(function) = find(name) else {
+                return args
+                    .iter()
+                    .map(|a| of(a, false))
+                    .max()
+                    .unwrap_or(ArrayNeed::No);
+            };
+            const MANY: &[&str] = &[
+                "FREQUENCY",
+                "MAP",
+                "SCAN",
+                "BYROW",
+                "BYCOL",
+                "MAKEARRAY",
+                "TEXTSPLIT",
+                "MUNIT",
+            ];
+            const MAYBE: &[&str] = &[
+                "XLOOKUP", "INDEX", "OFFSET", "INDIRECT", "CHOOSE", "LET", "REDUCE",
+            ];
+            let own = match function.kind {
+                Kind::Arrays(_) if name != "SUMPRODUCT" => ArrayNeed::Yes,
+                _ if MANY.contains(&name.as_str()) => ArrayNeed::Yes,
+                _ if scalar && MAYBE.contains(&name.as_str()) => ArrayNeed::IfLarge,
+                _ => ArrayNeed::No,
+            };
+            let inner = args.iter().enumerate().map(|(i, arg)| match function.kind {
+                Kind::Arrays(_) => ArrayNeed::No,
+                Kind::Mixed(_, is_array) if is_array(i) => ArrayNeed::No,
+                Kind::Scalar(_) | Kind::Check(_) => of(arg, true),
+                Kind::Lazy(_) if matches!(name.as_str(), "LET" | "LAMBDA") => of(arg, false),
+                Kind::Lazy(_) => of(arg, true),
+                Kind::Operands(_) | Kind::Mixed(..) => of(arg, takes_one(name, i)),
+            });
+            inner.max().unwrap_or(ArrayNeed::No).max(own)
+        }
+        Expr::Invoke(_, args) => args
+            .iter()
+            .map(|a| of(a, false))
+            .max()
+            .unwrap_or(ArrayNeed::No)
+            .max(ArrayNeed::IfLarge),
+        _ => ArrayNeed::No,
+    }
+}
+
+/// Arguments of area functions that are single values.
+fn takes_one(name: &str, index: usize) -> bool {
+    match name {
+        "MATCH" | "XMATCH" | "LOOKUP" | "XLOOKUP" | "RANK" | "RANK.EQ" | "RANK.AVG"
+        | "FORECAST" | "FORECAST.LINEAR" => index == 0,
+        "VLOOKUP" | "HLOOKUP" => index == 0 || index == 2,
+        "INDEX" | "LARGE" | "SMALL" | "PERCENTILE" | "PERCENTILE.INC" | "PERCENTILE.EXC"
+        | "QUARTILE" | "QUARTILE.INC" | "QUARTILE.EXC" | "COUNTIF" | "SUMIF" | "AVERAGEIF" => {
+            index == 1
+        }
+        "COUNTIFS" => index % 2 == 1,
+        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => index > 0 && index % 2 == 0,
+        _ => false,
+    }
+}

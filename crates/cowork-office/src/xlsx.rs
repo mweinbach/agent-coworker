@@ -949,7 +949,7 @@ fn default_excel_theme_color(idx: usize) -> Option<&'static str> {
     THEME.get(idx).copied()
 }
 
-fn excel_indexed_color(idx: usize) -> Option<&'static str> {
+pub(crate) fn excel_indexed_color(idx: usize) -> Option<&'static str> {
     match idx {
         0 | 8 => Some("#000000"),
         1 | 9 => Some("#FFFFFF"),

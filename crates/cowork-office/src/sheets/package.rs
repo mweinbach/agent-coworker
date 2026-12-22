@@ -1,0 +1,373 @@
+//! The zip file of an .xlsx, with changes kept apart until it is saved.
+
+use std::collections::{BTreeMap, HashSet};
+use std::io::{Cursor, Write};
+
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use super::xml::{Document, Element};
+use crate::zip_guard::{
+    BoundedZipArchive, decode_utf8, open_bounded_zip, read_zip_bytes, relationship_part_path,
+    resolve_relationship_target,
+};
+
+pub const RELATIONSHIPS: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const PACKAGE_RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+const CONTENT_TYPES: &str = "[Content_Types].xml";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relationship {
+    pub id: String,
+    /// The last word of the type, such as `worksheet`.
+    pub kind: String,
+    /// A part of the package, or an address outside it.
+    pub target: String,
+    pub external: bool,
+}
+
+pub struct Package<'a> {
+    source: &'a [u8],
+    archive: Option<BoundedZipArchive<'a>>,
+    /// New content of parts, or none for parts that are gone.
+    changed: BTreeMap<String, Option<Vec<u8>>>,
+}
+
+impl<'a> Package<'a> {
+    pub fn open(bytes: &'a [u8]) -> Result<Self, String> {
+        Ok(Self {
+            source: bytes,
+            archive: Some(open_bounded_zip(bytes)?),
+            changed: BTreeMap::new(),
+        })
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            source: &[],
+            archive: None,
+            changed: BTreeMap::new(),
+        }
+    }
+
+    pub fn contains(&self, part: &str) -> bool {
+        match self.changed.get(part) {
+            Some(content) => content.is_some(),
+            None => self.archive.as_ref().is_some_and(|a| a.contains_part(part)),
+        }
+    }
+
+    pub fn part_names(&self) -> Vec<String> {
+        let stored = self.archive.as_ref().map_or(&[][..], |a| a.part_names());
+        let mut names: Vec<String> = stored
+            .iter()
+            .filter(|n| self.contains(n))
+            .cloned()
+            .collect();
+        let known: HashSet<&String> = stored.iter().collect();
+        let added = self
+            .changed
+            .iter()
+            .filter(|(n, c)| c.is_some() && !known.contains(n));
+        names.extend(added.map(|(n, _)| n.clone()));
+        names
+    }
+
+    pub fn bytes(&mut self, part: &str) -> Result<Option<Vec<u8>>, String> {
+        if let Some(content) = self.changed.get(part) {
+            return Ok(content.clone());
+        }
+        match &mut self.archive {
+            Some(archive) if archive.contains_part(part) => read_zip_bytes(archive, part).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn text(&mut self, part: &str) -> Result<Option<String>, String> {
+        let Some(bytes) = self.bytes(part)? else {
+            return Ok(None);
+        };
+        // A few programs write UTF-16, which starts with a byte order mark.
+        let wide = |read: fn([u8; 2]) -> u16| {
+            let units: Vec<u16> = bytes[2..]
+                .chunks_exact(2)
+                .map(|c| read([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).map_err(|_| format!("{part} is not valid text."))
+        };
+        match bytes.get(..2) {
+            Some([0xFF, 0xFE]) => wide(u16::from_le_bytes).map(Some),
+            Some([0xFE, 0xFF]) => wide(u16::from_be_bytes).map(Some),
+            _ => decode_utf8(&bytes).map(Some),
+        }
+    }
+
+    pub fn document(&mut self, part: &str) -> Result<Option<Document>, String> {
+        let Some(text) = self.text(part)? else {
+            return Ok(None);
+        };
+        Document::parse(&text)
+            .map(Some)
+            .map_err(|e| format!("{part} cannot be read. {e}"))
+    }
+
+    pub fn set(&mut self, part: &str, content: impl Into<Vec<u8>>) {
+        self.changed.insert(part.to_owned(), Some(content.into()));
+    }
+
+    pub fn remove(&mut self, part: &str) {
+        self.changed.insert(part.to_owned(), None);
+        let relationships = relationship_part_path(part);
+        if self.contains(&relationships) {
+            self.changed.insert(relationships, None);
+        }
+        let _ = self.edit_content_types(|types| {
+            let name = format!("/{part}");
+            types.retain_elements(|e| {
+                e.local() != "Override"
+                    || e.attr("PartName")
+                        .is_none_or(|n| !n.eq_ignore_ascii_case(&name))
+            });
+        });
+    }
+
+    pub fn relationships(&mut self, owner: &str) -> Result<Vec<Relationship>, String> {
+        let Some(doc) = self.document(&relationship_part_path(owner))? else {
+            return Ok(Vec::new());
+        };
+        let read = |e: &Element| {
+            let external = e.attr("TargetMode").as_deref() == Some("External");
+            let target = e.attr("Target")?;
+            Some(Relationship {
+                id: e.attr("Id")?,
+                kind: e.attr("Type")?.rsplit('/').next()?.to_owned(),
+                target: if external {
+                    target
+                } else {
+                    resolve_relationship_target(owner, &target)
+                },
+                external,
+            })
+        };
+        Ok(doc.root.all("Relationship").filter_map(read).collect())
+    }
+
+    fn add_link(
+        &mut self,
+        owner: &str,
+        kind: &str,
+        target: &str,
+        external: bool,
+    ) -> Result<String, String> {
+        let part = relationship_part_path(owner);
+        let mut doc = match self.document(&part)? {
+            Some(doc) => doc,
+            None => {
+                Document::new(Element::new("Relationships").with("xmlns", PACKAGE_RELATIONSHIPS))
+            }
+        };
+        let used: HashSet<String> = doc.root.elements().filter_map(|e| e.attr("Id")).collect();
+        let id = (1..)
+            .map(|n| format!("rId{n}"))
+            .find(|id| !used.contains(id))
+            .unwrap_or_default();
+        let kind = if kind.contains("://") {
+            kind.to_owned()
+        } else {
+            format!("{RELATIONSHIPS}/{kind}")
+        };
+        let mut link = Element::new(format!("{}Relationship", doc.root.prefix()))
+            .with("Id", &id)
+            .with("Type", kind)
+            .with("Target", target);
+        if external {
+            link.set_attr("TargetMode", "External");
+        }
+        doc.root.push(link);
+        self.set(&part, doc.to_xml());
+        Ok(id)
+    }
+
+    /// Connects a part to another one and returns the id of the connection.
+    pub fn add_relationship(
+        &mut self,
+        owner: &str,
+        kind: &str,
+        target: &str,
+    ) -> Result<String, String> {
+        self.add_link(owner, kind, &format!("/{target}"), false)
+    }
+
+    pub fn add_external_link(
+        &mut self,
+        owner: &str,
+        kind: &str,
+        address: &str,
+    ) -> Result<String, String> {
+        self.add_link(owner, kind, address, true)
+    }
+
+    pub fn remove_relationship(&mut self, owner: &str, id: &str) -> Result<(), String> {
+        let part = relationship_part_path(owner);
+        if let Some(mut doc) = self.document(&part)? {
+            doc.root
+                .retain_elements(|e| e.attr("Id").as_deref() != Some(id));
+            self.set(&part, doc.to_xml());
+        }
+        Ok(())
+    }
+
+    fn edit_content_types(&mut self, edit: impl FnOnce(&mut Element)) -> Result<(), String> {
+        // Packages made by hand sometimes come without the list. Then there is nothing to update.
+        let Some(mut doc) = self.document(CONTENT_TYPES)? else {
+            return Ok(());
+        };
+        edit(&mut doc.root);
+        self.set(CONTENT_TYPES, doc.to_xml());
+        Ok(())
+    }
+
+    /// Adds a part with its content type.
+    pub fn add_part(
+        &mut self,
+        part: &str,
+        content_type: &str,
+        content: impl Into<Vec<u8>>,
+    ) -> Result<(), String> {
+        self.set(part, content);
+        self.set_content_type(part, content_type)
+    }
+
+    pub fn set_content_type(&mut self, part: &str, content_type: &str) -> Result<(), String> {
+        let name = format!("/{part}");
+        self.edit_content_types(|types| {
+            let known = types.elements_mut().find(|e| {
+                e.local() == "Override"
+                    && e.attr("PartName")
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+            });
+            if let Some(known) = known {
+                known.set_attr("ContentType", content_type);
+                return;
+            }
+            let entry = Element::new(format!("{}Override", types.prefix()))
+                .with("PartName", &name)
+                .with("ContentType", content_type);
+            types.push(entry);
+        })
+    }
+
+    pub fn content_type(&mut self, part: &str) -> Result<Option<String>, String> {
+        let Some(doc) = self.document(CONTENT_TYPES)? else {
+            return Ok(None);
+        };
+        let name = format!("/{part}");
+        let entry = doc.root.all("Override").find(|e| {
+            e.attr("PartName")
+                .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+        });
+        Ok(entry.and_then(|e| e.attr("ContentType")))
+    }
+
+    /// The first free name such as `xl/tables/table3.xml`.
+    pub fn free_name(&self, stem: &str, extension: &str) -> String {
+        let used: HashSet<String> = self
+            .part_names()
+            .iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+        (1..)
+            .map(|n| format!("{stem}{n}.{extension}"))
+            .find(|name| !used.contains(&name.to_ascii_lowercase()))
+            .unwrap_or_default()
+    }
+
+    /// Writes the package. Parts that did not change are copied as they are.
+    pub fn save(&self) -> Result<Vec<u8>, String> {
+        let failed = |e: zip::result::ZipError| format!("The file could not be written: {e}");
+        let mut writer = ZipWriter::new(Cursor::new(Vec::with_capacity(self.source.len())));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let mut written = HashSet::new();
+        if self.archive.is_some() {
+            let mut source = ZipArchive::new(Cursor::new(self.source)).map_err(failed)?;
+            for index in 0..source.len() {
+                let entry = source.by_index_raw(index).map_err(failed)?;
+                let name = entry.name().map_err(failed)?.into_owned();
+                match self.changed.get(&name) {
+                    None => writer.raw_copy_file(entry).map_err(failed)?,
+                    Some(None) => {}
+                    Some(Some(content)) => {
+                        writer.start_file(&name, options).map_err(failed)?;
+                        writer.write_all(content).map_err(|e| e.to_string())?;
+                    }
+                }
+                written.insert(name);
+            }
+        }
+        for (name, content) in &self.changed {
+            if let Some(content) = content
+                && !written.contains(name)
+            {
+                writer.start_file(name, options).map_err(failed)?;
+                writer.write_all(content).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(writer.finish().map_err(failed)?.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_keeps_untouched_parts_and_applies_changes() {
+        let mut new = Package::empty();
+        new.set(
+            CONTENT_TYPES,
+            "<Types><Override PartName=\"/b.xml\" ContentType=\"b\"/></Types>",
+        );
+        new.set("a.bin", vec![0u8, 159, 146, 150]);
+        new.set("b.xml", "<b/>");
+        let first = new.save().unwrap();
+
+        let mut package = Package::open(&first).unwrap();
+        package.remove("b.xml");
+        package.add_part("x/c1.xml", "c", "<c/>").unwrap();
+        assert_eq!(package.free_name("x/c", "xml"), "x/c2.xml");
+        assert_eq!(
+            package
+                .add_relationship("x/c1.xml", "image", "a.bin")
+                .unwrap(),
+            "rId1"
+        );
+        assert_eq!(
+            package
+                .add_external_link("x/c1.xml", "hyperlink", "https://example.com/?a=1&b=2")
+                .unwrap(),
+            "rId2"
+        );
+        let second = package.save().unwrap();
+
+        let mut package = Package::open(&second).unwrap();
+        assert_eq!(
+            package.bytes("a.bin").unwrap().unwrap(),
+            [0u8, 159, 146, 150]
+        );
+        assert!(!package.contains("b.xml"));
+        assert_eq!(
+            package.text(CONTENT_TYPES).unwrap().unwrap(),
+            "<Types><Override PartName=\"/x/c1.xml\" ContentType=\"c\"/></Types>"
+        );
+        let links = package.relationships("x/c1.xml").unwrap();
+        assert_eq!(
+            (links[0].kind.as_str(), links[0].target.as_str()),
+            ("image", "a.bin")
+        );
+        assert_eq!(
+            (links[1].target.as_str(), links[1].external),
+            ("https://example.com/?a=1&b=2", true)
+        );
+    }
+}

@@ -34,6 +34,7 @@ mod mcp_profile_allowlist_tests;
 mod mcp_skill_overflow_exemption_tests;
 mod memory_require_approval_tests;
 mod memory_sandbox_policy_tests;
+mod office_tool_search_tests;
 mod overflow_spill_task_lock_tests;
 mod path_lexical_gate_and_confinement_tests;
 mod read_directory_glob_hint_tests;

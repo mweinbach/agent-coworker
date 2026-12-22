@@ -929,6 +929,10 @@ pub fn build_layered_system_prompt(opts: &SystemPromptBuildOptions) -> String {
         if opts.network_enabled { "enabled" } else { "disabled" }
     ));
 
+    sections.push(
+        "## Office and PDF Files\nBuilt-in tools read, edit, create, and render Word, Excel, PowerPoint, and PDF files. Load the matching skill, or find the tools with tool search. Do not use LibreOffice, Python, or Node for these files. Render each file that you change and check the pictures before you deliver it.".to_owned(),
+    );
+
     let skills = cowork_tools::interactive::skill_prompt_index(&opts.available_skills);
     if !skills.is_empty() {
         let mut skill_lines = Vec::with_capacity(skills.len());

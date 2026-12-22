@@ -43,7 +43,6 @@ impl Iso {
             ),
             ("COWORK_DISABLE_RUNTIME".to_owned(), "1".to_owned()),
             ("COWORK_RUNTIME_ALLOW_NETWORK".to_owned(), "0".to_owned()),
-            ("COWORK_BOOTSTRAP_DEFAULT_SKILLS".to_owned(), "0".to_owned()),
             ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
         ]);
         ServerOptions {

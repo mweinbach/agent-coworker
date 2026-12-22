@@ -50,7 +50,7 @@ fn xlsx() -> Vec<u8> {
     ])
 }
 
-fn pdf(pages: &[&str]) -> Vec<u8> {
+pub(crate) fn pdf(pages: &[&str]) -> Vec<u8> {
     let kids: Vec<String> = (0..pages.len())
         .map(|i| format!("{} 0 R", 4 + i * 2))
         .collect();

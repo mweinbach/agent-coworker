@@ -45,6 +45,7 @@ mod read_past_conversation_workspace_match_tests;
 mod search_tools_ts_parity_tests;
 #[cfg(unix)]
 mod skill_discovery_confinement_tests;
+mod skill_example_tests;
 mod task_tools_tests;
 mod thread_tools_fork_turn_index_tests;
 mod thread_tools_sandbox_gate_and_environment_tests;

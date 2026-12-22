@@ -530,3 +530,145 @@ fn hostile_decks_fail_without_a_panic() {
         to_text(&bytes, "a.pptx").unwrap();
     }
 }
+
+/// Types over the first difference between two texts, as an editor reports it.
+fn typed(deck: &mut Deck, slide: &str, of: &WordsOf, old: &str, new: &str) {
+    let same = |a: &mut dyn Iterator<Item = char>, b: &mut dyn Iterator<Item = char>| {
+        a.zip(b).take_while(|(a, b)| a == b).count()
+    };
+    let head = same(&mut old.chars(), &mut new.chars());
+    let (before, after) = (old.chars().count(), new.chars().count());
+    let tail = same(&mut old.chars().rev(), &mut new.chars().rev()).min(before.min(after) - head);
+    let sources: Vec<Source> = (0..after)
+        .map(|i| match i {
+            i if i < head => Source {
+                at: i,
+                is_old: true,
+            },
+            i if i >= after - tail => Source {
+                at: i + before - after,
+                is_old: true,
+            },
+            _ => Source {
+                at: head.saturating_sub(1),
+                is_old: false,
+            },
+        })
+        .collect();
+    deck.retype(slide, of, new, &sources).unwrap();
+}
+
+fn words(deck: &Deck, slide: usize, of: &WordsOf) -> Words {
+    let part = &deck.slides().unwrap()[slide - 1].part;
+    let options = DrawOptions {
+        words: Some(of.clone()),
+        ..DrawOptions::default()
+    };
+    deck.draw(part, 1, options).unwrap().words.unwrap()
+}
+
+#[test]
+fn typing_keeps_the_formatting_of_the_rest() {
+    let mut deck = build(json!([{ "layout": "blank" }]));
+    deck.edit(
+        json!([{
+            "op": "add_text_box", "slide": 1, "x": 40, "y": 40, "width": 400,
+            "text": [
+                { "runs": [{ "text": "One " }, { "text": "red", "color": "#FF0000", "bold": true }] },
+                { "text": "Two", "align": "right", "size": 30 },
+                { "text": "Three", "italic": true },
+            ],
+        }])
+        .as_array()
+        .unwrap(),
+        &files(),
+    )
+    .unwrap();
+    let of = WordsOf {
+        shape: slide(&deck, 1)["shapes"][0]["id"].as_str().unwrap().into(),
+        cell: None,
+        hide: false,
+    };
+    let red = crate::render::Color::rgb(255, 0, 0);
+    let old = words(&deck, 1, &of);
+    assert_eq!(old.text, "One red\nTwo\nThree");
+
+    // Into the middle of a run, then a new paragraph, then two paragraphs into one.
+    typed(&mut deck, "1", &of, &old.text, "One big red\nTwo\nThree");
+    typed(
+        &mut deck,
+        "1",
+        &of,
+        "One big red\nTwo\nThree",
+        "One big red\nTwo\nHalf\nThree",
+    );
+    let now = words(&deck, 1, &of);
+    assert_eq!(now.look_at(4..5).color, old.look_at(0..1).color);
+    assert_eq!(now.look_at(10..11).color, red);
+    assert!(now.look_at(10..11).bold && !now.look_at(0..1).bold);
+    assert_eq!(now.look_at(18..19).size, 30.0);
+    assert_eq!(now.paragraphs[2].align, crate::render::text::Align::Right);
+    assert!(now.look_at(now.paragraphs[3].range.clone()).italic);
+    typed(
+        &mut deck,
+        "1",
+        &of,
+        &now.text,
+        "One big redTwo\nHalf\nThree",
+    );
+    let now = words(&deck, 1, &of);
+    assert_eq!(now.paragraphs.len(), 3);
+    assert_eq!(now.paragraphs[0].align, old.paragraphs[0].align);
+    assert_eq!(now.look_at(12..13).size, 30.0);
+
+    // Formatting part of the text leaves the rest alone.
+    deck.format_words(
+        "1",
+        &of,
+        4..8,
+        &json!({ "underline": true, "align": "center" }),
+    )
+    .unwrap();
+    let now = words(&deck, 1, &of);
+    assert!(now.look_at(4..5).underline && !now.look_at(0..1).underline);
+    assert_eq!(now.paragraphs[0].align, crate::render::text::Align::Center);
+    assert_eq!(now.paragraphs[1].align, crate::render::text::Align::Right);
+
+    // Emptying a box keeps its look for what comes next.
+    deck.retype("1", &of, "", &[]).unwrap();
+    assert_eq!(words(&deck, 1, &of).text, "");
+    let wrong = deck.retype("1", &of, "ab", &[]).unwrap_err();
+    assert!(wrong.contains("do not match"));
+    assert_sound(&Deck::open(&deck.save().unwrap()).unwrap());
+}
+
+#[test]
+fn table_cells_can_be_typed_in() {
+    let mut deck = build(json!([{ "layout": "blank" }]));
+    let done = deck
+        .edit(
+            json!([{ "op": "add_table", "slide": 1, "rows": [["A", "B"], ["1", ""]], "x": 40, "y": 60, "width": 400 }])
+                .as_array()
+                .unwrap(),
+            &files(),
+        )
+        .unwrap();
+    let mut of = WordsOf {
+        shape: done[0]["shape"].as_str().unwrap().into(),
+        cell: Some((0, 1)),
+        hide: true,
+    };
+    let head = words(&deck, 1, &of);
+    assert_eq!(head.text, "B");
+    assert!(head.base.bold && head.area.x > 240.0 && head.area.y >= 60.0);
+    of.cell = Some((1, 1));
+    let new = |at| Source { at, is_old: false };
+    deck.retype("1", &of, "42", &[new(0), new(0)]).unwrap();
+    assert_eq!(words(&deck, 1, &of).text, "42");
+    of.cell = Some((5, 0));
+    assert!(
+        deck.retype("1", &of, "", &[])
+            .unwrap_err()
+            .contains("row 6")
+    );
+}

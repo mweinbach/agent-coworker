@@ -9,6 +9,7 @@ mod look;
 mod pages;
 mod shapes;
 mod tables;
+mod typing;
 mod words;
 
 use std::collections::{BTreeSet, HashMap};
@@ -19,6 +20,7 @@ pub(super) use self::args::Args;
 use self::args::color_element;
 pub(super) use self::pages::{THEME_TYPE, TREE_HEAD, XMLNS, part_with};
 pub(super) use self::shapes::to_emu;
+pub use self::typing::Source;
 
 use super::deck::{Deck, Placeholder, SlideRef};
 use super::draw::{DrawOptions, ShapeBox, can_draw, shape_id};
@@ -118,12 +120,7 @@ impl Deck {
                 "One call takes at most {MAX_OPERATIONS} operations. Split them up."
             ));
         }
-        if self.package.is_signed() {
-            return Err(
-                "This presentation is digitally signed, and any change would break the signature. Remove the signature in PowerPoint first."
-                    .into(),
-            );
-        }
+        self.check_unsigned()?;
         let mut editor = Editor::new(self.clone(), files);
         let mut changes = Vec::new();
         for (index, operation) in operations.iter().enumerate() {
@@ -142,6 +139,16 @@ impl Deck {
         editor.fit_text()?;
         *self = editor.deck;
         Ok(changes)
+    }
+
+    fn check_unsigned(&self) -> Result<(), String> {
+        if self.package.is_signed() {
+            return Err(
+                "This presentation is digitally signed, and any change would break the signature. Remove the signature in PowerPoint first."
+                    .into(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -336,10 +343,10 @@ impl<'a> Editor<'a> {
 
     /// Remembers `ref` so that later operations can use what this one made.
     fn remember(&mut self, args: &Args<'_>, named: Named) -> Result<(), String> {
-        if let Some(name) = args.text("ref")? {
-            if self.names.insert(name.to_owned(), named).is_some() {
-                return Err(format!("The ref '{name}' is used twice."));
-            }
+        if let Some(name) = args.text("ref")?
+            && self.names.insert(name.to_owned(), named).is_some()
+        {
+            return Err(format!("The ref '{name}' is used twice."));
         }
         Ok(())
     }
@@ -499,7 +506,10 @@ impl<'a> Editor<'a> {
 
     /// Shapes as they are drawn now.
     pub fn boxes(&self, part: &str) -> Result<Vec<ShapeBox>, String> {
-        let options = DrawOptions { prompts: true };
+        let options = DrawOptions {
+            prompts: true,
+            ..DrawOptions::default()
+        };
         Ok(self.deck.draw(part, 1, options)?.shapes)
     }
 

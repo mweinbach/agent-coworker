@@ -443,7 +443,7 @@ impl Editor<'_> {
     }
 
     /// Converts a place on the slide to the coordinates a shape inside groups uses.
-    fn into_groups(&self, part: &str, id: &str, rect: Rect) -> Result<Rect, String> {
+    fn within_groups(&self, part: &str, id: &str, rect: Rect) -> Result<Rect, String> {
         let path = self.path_of(part, id)?;
         let doc = self.deck.package.xml(part)?;
         let Some(mut e) = crate::slides::deck::shape_tree(&doc) else {
@@ -507,7 +507,7 @@ impl Editor<'_> {
             width.unwrap_or(now.rect.w),
             height.unwrap_or(now.rect.h),
         );
-        let own = self.into_groups(part, id, rect)?;
+        let own = self.within_groups(part, id, rect)?;
         let grid = now.grid.clone();
         self.change(part, id, |shape| {
             let is_group = shape.is("grpSp");

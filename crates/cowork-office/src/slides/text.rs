@@ -165,7 +165,7 @@ impl RunProps {
         }
     }
 
-    fn style(&self, ctx: &Ctx<'_>, scale: f32) -> TextStyle {
+    pub fn style(&self, ctx: &Ctx<'_>, scale: f32) -> TextStyle {
         let theme = &ctx.scheme.theme;
         let latin = theme.font(&self.latin);
         let east_asian = theme.font(&self.east_asian);

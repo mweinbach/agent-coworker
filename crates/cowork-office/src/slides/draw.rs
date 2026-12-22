@@ -6,6 +6,7 @@ use super::deck::{Chain, Deck, Placeholder, non_visual, shape_tree};
 use super::geometry::{Geometry, custom, preset, read_adjusts};
 use super::paint::{Ctx, Line, Paint, Shared, effects_below};
 use super::text::{BodyProps, Fields, Levels, TextLayout, layout_body};
+use super::words::{Words, WordsOf};
 use super::xml::Element;
 use super::{chart, emu, table};
 use crate::render::fonts::FontBook;
@@ -84,12 +85,15 @@ pub struct DrawnSlide {
     pub page: Page,
     pub shapes: Vec<ShapeBox>,
     pub background: Color,
+    pub words: Option<Words>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct DrawOptions {
     /// Shows empty placeholders with their prompts, as an editor does.
     pub prompts: bool,
+    /// Describes these words in [`DrawnSlide::words`].
+    pub words: Option<WordsOf>,
 }
 
 /// Where a group's children are drawn.
@@ -189,6 +193,7 @@ struct Painter<'a> {
     background: Paint,
     size: (f32, f32),
     count: usize,
+    words: Option<Words>,
 }
 
 /// Draws one slide. `number` is the slide number shown in footers.
@@ -241,6 +246,7 @@ pub fn draw_slide(
         background,
         size: (width, height),
         count: 0,
+        words: None,
     };
     // A slide or layout can hide what is behind it.
     let shows_parents = |e: &Element| e.flag("showMasterSp").unwrap_or(true);
@@ -269,6 +275,7 @@ pub fn draw_slide(
         page,
         shapes: painter.shapes,
         background: color,
+        words: painter.words,
     }
 }
 
@@ -366,6 +373,12 @@ impl Painter<'_> {
             "graphicFrame" => self.frame(ctx, e, space, shape, out),
             _ => self.plain(ctx, e, space, shape, out),
         }
+    }
+
+    /// The words to describe, when they are this shape's.
+    fn wanted(&self, id: &str) -> Option<WordsOf> {
+        let words = self.options.words.as_ref()?;
+        (self.record && words.shape == id).then(|| words.clone())
     }
 
     fn place(&self, xfrm: &Xfrm, space: &Space) -> Placed {
@@ -598,16 +611,29 @@ impl Painter<'_> {
             ctx.note("Curved WordArt text is drawn straight.");
         }
 
+        let wanted = self.wanted(&shape.id);
+        if wanted.is_some() && e.is("sp") {
+            let (levels, props) = text_settings(ctx, self.chain, &layers, style, None);
+            let mut area = geometry.text.unwrap_or(Rect::new(0.0, 0.0, w, h));
+            area.x += placed.rect.x;
+            area.y += placed.rect.y;
+            let body = e.child("txBody");
+            self.words = Some(Words::read(ctx, body, &levels, &props, area));
+        }
+        let hides = wanted.is_some_and(|w| w.hide);
         let mut text_ops = Vec::new();
         if let Some(body) = e.child("txBody") {
             let text = self.text(ctx, body, &layers, style, &geometry, &placed, None);
             shape.text = Some(fit_of(&text.0, placed.rect));
-            text_ops = text.1;
+            if !hides {
+                text_ops = text.1;
+            }
         }
         if self.options.prompts
             && shape.placeholder.is_some()
             && shape.text.as_ref().is_none_or(|t| t.is_empty)
             && !is_picture
+            && !hides
         {
             self.prompt(ctx, &layers, style, &geometry, &placed, out);
         }
@@ -782,7 +808,13 @@ impl Painter<'_> {
             let fields = Fields {
                 slide_number: Some(self.number),
             };
-            let drawn = table::draw(ctx, tbl, &levels, w, &fields, &mut local);
+            let wanted = self.wanted(&shape.id);
+            let drawn = table::draw(ctx, tbl, &levels, w, &fields, wanted.as_ref(), &mut local);
+            if let Some(mut words) = drawn.words {
+                words.area.x += placed.rect.x;
+                words.area.y += placed.rect.y;
+                self.words = Some(words);
+            }
             // Rows grow with their text, so the table can be taller than the file says.
             shape.rect.h = drawn.rows.iter().sum::<f32>().max(1.0);
             shape.text = drawn.fit.map(|fit| TextFit {

@@ -61,8 +61,10 @@ impl Default for Theme {
 
 impl Theme {
     pub fn read(doc: Arc<XmlDoc>) -> Self {
-        let mut theme = Self::default();
-        theme.name = doc.root.attr("name").unwrap_or_default().to_owned();
+        let mut theme = Self {
+            name: doc.root.attr("name").unwrap_or_default().to_owned(),
+            ..Self::default()
+        };
         // An override part holds the schemes directly.
         let base = doc.root.child("themeElements").unwrap_or(&doc.root);
         if let Some(scheme) = base.child("clrScheme") {

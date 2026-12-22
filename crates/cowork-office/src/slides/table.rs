@@ -6,6 +6,7 @@ use super::draw::TextFit;
 use super::emu;
 use super::paint::{Ctx, Line, Paint};
 use super::text::{Anchor, BodyProps, Fields, Levels, layout_body};
+use super::words::{Words, WordsOf};
 use super::xml::{Element, XmlDoc, snippet};
 use crate::render::{Color, Op, Rect};
 
@@ -15,6 +16,8 @@ pub struct DrawnTable {
     pub columns: Vec<f32>,
     pub rows: Vec<f32>,
     pub fit: Option<TextFit>,
+    /// The words asked for, placed within the table.
+    pub words: Option<Words>,
 }
 
 /// The style new tables get.
@@ -125,6 +128,7 @@ pub fn draw(
     levels: &Levels,
     width: f32,
     fields: &Fields,
+    wanted: Option<&WordsOf>,
     out: &mut Vec<Op>,
 ) -> DrawnTable {
     let mut columns: Vec<f32> = tbl
@@ -343,7 +347,22 @@ pub fn draw(
     }
     edges.draw(&xs, &ys, out);
 
+    let mut words = None;
     for cell in &cells {
+        let wanted = wanted.filter(|w| w.cell == Some((cell.row, cell.column)));
+        if let Some(wanted) = wanted {
+            let body = cell.element.child("txBody");
+            words = Some(Words::read(
+                ctx,
+                body,
+                &cell.levels,
+                &cell.props,
+                area_of(cell),
+            ));
+            if wanted.hide {
+                continue;
+            }
+        }
         if let Some(text) = text_box(ctx, cell, area_of(cell), fields) {
             out.extend(text.ops);
         }
@@ -364,6 +383,7 @@ pub fn draw(
         columns,
         rows,
         fit: Some(fit),
+        words,
     }
 }
 

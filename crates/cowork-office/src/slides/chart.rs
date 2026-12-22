@@ -1655,16 +1655,16 @@ fn draw_plot(
     } else {
         (room.w, room.h)
     };
-    for i in 0..axes.len() {
-        if !axes[i].is_value {
+    for axis in &mut axes {
+        if !axis.is_value {
             continue;
         }
-        let horizontal = number_x && matches!(axes[i].element.val("axPos"), Some("b" | "t"));
+        let horizontal = number_x && matches!(axis.element.val("axPos"), Some("b" | "t"));
         let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
         let mut from_zero = false;
         let mut is_percent = false;
         for (g, group) in chart.groups.iter().enumerate() {
-            if !group.axes.contains(&axes[i].id) {
+            if !group.axes.contains(&axis.id) {
                 continue;
             }
             from_zero |= matches!(group.kind, Kind::Column | Kind::Bar | Kind::Area);
@@ -1688,9 +1688,8 @@ fn draw_plot(
         } else {
             tick_size
         };
-        scale_axis(&mut axes[i], low, high, from_zero, length / per_tick);
+        scale_axis(axis, low, high, from_zero, length / per_tick);
         if is_percent {
-            let axis = &mut axes[i];
             let scaling = axis.element.child("scaling");
             if scaling.is_none_or(|s| s.child("max").is_none()) {
                 axis.max = if high > 0.0 { 1.0 } else { 0.0 };
@@ -1702,7 +1701,6 @@ fn draw_plot(
                 axis.format = "0%".into();
             }
         }
-        let axis = &mut axes[i];
         let linked = axis
             .element
             .child("numFmt")

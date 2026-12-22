@@ -109,12 +109,7 @@ fn atom_text(record: Record<'_>) -> Option<String> {
         TEXT_BYTES => record.data.iter().map(|b| char::from(*b)).collect(),
         _ => return None,
     };
-    Some(
-        text.replace('\r', "\n")
-            .replace('\u{b}', "\n")
-            .trim_end()
-            .to_owned(),
-    )
+    Some(text.replace(['\r', '\u{b}'], "\n").trim_end().to_owned())
 }
 
 #[derive(Debug, Clone)]

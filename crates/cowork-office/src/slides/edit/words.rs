@@ -590,7 +590,7 @@ pub fn body_of(shape: &mut Element) -> Result<&mut Element, String> {
 
 /// Splits runs so that the characters `from..to` of a paragraph are in runs of their own, and visits
 /// those runs.
-fn visit_range(p: &mut Element, from: usize, to: usize, visit: &mut impl FnMut(&mut Element)) {
+pub fn visit_range(p: &mut Element, from: usize, to: usize, visit: &mut impl FnMut(&mut Element)) {
     let mut out = Vec::with_capacity(p.children.len() + 2);
     let mut at = 0;
     for node in std::mem::take(&mut p.children) {
@@ -638,7 +638,7 @@ fn visit_range(p: &mut Element, from: usize, to: usize, visit: &mut impl FnMut(&
     p.children = out;
 }
 
-fn format_paragraph(p: &mut Element, run: &RunFormat) {
+pub fn format_paragraph(p: &mut Element, run: &RunFormat) {
     for e in p.elements_mut() {
         match e.local() {
             "r" | "fld" | "br" => run.write(e.ensure("a:rPr", &[])),
@@ -795,7 +795,11 @@ impl BoxFormat {
 
 impl Editor<'_> {
     /// Turns a link into what the file stores. An empty link removes one.
-    fn resolve_link(&mut self, part: &str, format: &mut RunFormat) -> Result<(), String> {
+    pub(super) fn resolve_link(
+        &mut self,
+        part: &str,
+        format: &mut RunFormat,
+    ) -> Result<(), String> {
         let Some(link) = format.link.clone() else {
             return Ok(());
         };

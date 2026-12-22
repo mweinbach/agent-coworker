@@ -925,3 +925,148 @@ fn many_array_formulas_can_be_overwritten_at_once() {
         ["7", "7"]
     );
 }
+
+/// The first sheet's formulas of one element, in the order of the file.
+fn rule_texts(bytes: &[u8], part: &str, name: &str) -> Vec<String> {
+    let mut package = Package::open(bytes).unwrap();
+    let mut found = Vec::new();
+    let root = package.document(part).unwrap().unwrap().root;
+    root.walk(&mut |e| {
+        if e.local() == name {
+            found.push(e.text());
+        }
+    });
+    found
+}
+
+#[test]
+fn rules_count_from_the_next_cell_when_their_first_one_goes() {
+    const SHEET: &str = "xl/worksheets/sheet1.xml";
+    let newer = r#"<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:conditionalFormattings><x14:conditionalFormatting><x14:cfRule type="expression" id="{1}"><xm:f>$B2&gt;1</xm:f></x14:cfRule><xm:sqref>A2:A9</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>"#;
+    let bytes = edit(
+        &new_book(&["Main"]),
+        json!([
+            {"op": "conditional_format", "range": "A2:C10", "rule": {"type": "formula", "formula": "=$C2=\"Late\""}, "format": {"bold": true}},
+            {"op": "conditional_format", "range": "A2:A10", "rule": {"type": "formula", "formula": "=$A2<>$A1"}, "format": {"bold": true}},
+            {"op": "validation", "range": "E2:E10", "type": "custom", "value": "=AND(E2>0,$A2<>\"\",E2<$H$1)"}
+        ]),
+    )
+    .bytes;
+    let bytes = with_part(&bytes, SHEET, |xml| {
+        xml.replace("</worksheet>", &format!("{newer}</worksheet>"))
+    });
+    let after = |ops: Json| {
+        let edited = edit(&bytes, ops).bytes;
+        let mut texts = rule_texts(&edited, SHEET, "formula");
+        texts.extend(rule_texts(&edited, SHEET, "formula1"));
+        texts.extend(rule_texts(&edited, SHEET, "f"));
+        texts
+    };
+    assert_eq!(
+        after(json!([{"op": "delete_rows", "sheet": "Main", "at": 2, "count": 2}])),
+        [
+            "$C2=\"Late\"",
+            "$A2<>$A1",
+            "AND(E2>0,$A2<>\"\",E2<$H$1)",
+            "$B2>1"
+        ]
+    );
+    let columns = edit(
+        &edit(
+            &new_book(&["Main"]),
+            json!([{"op": "conditional_format", "range": "B2:D9", "rule": {"type": "formula", "formula": "=B2>B$1"}, "format": {"bold": true}}]),
+        )
+        .bytes,
+        json!([{"op": "delete_columns", "sheet": "Main", "at": "B"}]),
+    );
+    assert_eq!(rule_texts(&columns.bytes, SHEET, "formula"), ["B2>B$1"]);
+    // Rows cut out of a rule are gone from it in the same way.
+    assert_eq!(
+        after(json!([{"op": "clear_validation", "range": "E2:E4"}]))[2],
+        "AND(E5>0,$A5<>\"\",E5<$H$1)"
+    );
+}
+
+#[test]
+fn the_formula_of_a_table_column_survives_its_first_row() {
+    const TABLE: &str = "xl/tables/table1.xml";
+    let bytes = edit(
+        &budget(),
+        json!([{"op": "add_table", "range": "Budget!A1:D4", "name": "Costs"}]),
+    )
+    .bytes;
+    let bytes = with_part(&bytes, TABLE, |xml| {
+        let at = xml.find(r#"name="Total""#).unwrap();
+        let end = at + xml[at..].find("/>").unwrap();
+        format!(
+            "{}><calculatedColumnFormula>B2*C2</calculatedColumnFormula></tableColumn>{}",
+            &xml[..end],
+            &xml[end + 2..]
+        )
+    });
+    let edited = edit(
+        &bytes,
+        json!([{"op": "delete_rows", "sheet": "Budget", "at": 2}]),
+    );
+    assert_eq!(
+        rule_texts(&edited.bytes, TABLE, "calculatedColumnFormula"),
+        ["B2*C2"]
+    );
+}
+
+#[test]
+fn references_across_sheets_follow_a_deleted_sheet() {
+    let bytes = edit(
+        &new_book(&["Sum", "Jan", "Feb", "Mar"]),
+        json!([
+            {"op": "set", "cells": {"Jan!A1": 1, "Feb!A1": 2, "Mar!A1": 4}},
+            {"op": "define_name", "name": "Year", "refers_to": "=SUM(Jan:Mar!$A$1)"},
+            {"op": "set", "range": "Sum!A1", "values": [["=SUM(Jan:Mar!A1)", "=Year"]]}
+        ]),
+    )
+    .bytes;
+    for (sheet, value, expected) in [
+        ("Jan", "6", "SUM('Feb:Mar'!A1)"),
+        ("Mar", "3", "SUM('Jan:Feb'!A1)"),
+        ("Feb", "5", "SUM(Jan:Mar!A1)"),
+    ] {
+        let edited = edit(&bytes, json!([{"op": "delete_sheet", "sheet": sheet}]));
+        let book = read(&edited.bytes);
+        assert_eq!(formula(&book.sheets[0], "A1"), expected);
+        assert_eq!(shown(&book, "Sum", "A1:B1"), [value, value], "{sheet}");
+        assert_eq!(edited.report.recalculated_total, 2);
+        let name = expected.replace("A1", "$A$1");
+        assert_eq!(book.names[0].formula, name);
+    }
+    let moved = edit(
+        &bytes,
+        json!([{"op": "move_sheet", "sheet": "Feb", "position": 4}]),
+    );
+    assert_eq!(shown(&read(&moved.bytes), "Sum", "A1:B1"), ["5", "5"]);
+}
+
+#[test]
+fn text_boxes_follow_the_cell_they_show() {
+    let bytes = edit(
+        &budget(),
+        json!([{"op": "add_chart", "sheet": "Budget", "type": "pie", "series": [{"values": "D2:D4"}], "at": "F2"}]),
+    )
+    .bytes;
+    let part = "xl/drawings/drawing1.xml";
+    let bytes = with_part(&bytes, part, |xml| {
+        let shape = r#"<xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>9</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>11</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp macro="" textlink="Budget!$D$5"/><xdr:clientData/></xdr:twoCellAnchor>"#;
+        let own = shape.replace("Budget!$D$5", "$D$5");
+        xml.replace("</xdr:wsDr>", &format!("{shape}{own}</xdr:wsDr>"))
+    });
+    let edited = edit(
+        &bytes,
+        json!([
+            {"op": "insert_rows", "sheet": "Budget", "at": 2},
+            {"op": "rename_sheet", "sheet": "Budget", "name": "Plan 2"}
+        ]),
+    );
+    let xml = text(&edited.bytes, part);
+    for link in [r#"textlink="'Plan 2'!$D$6""#, r#"textlink="$D$6""#] {
+        assert!(xml.contains(link), "{xml}");
+    }
+}

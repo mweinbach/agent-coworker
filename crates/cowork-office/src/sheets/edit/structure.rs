@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::ops::Action;
 use super::{Editor, element};
-use crate::sheets::formula::rewrite::{Shift, copy_shift, rename_sheet, structure_shift};
+use crate::sheets::formula::rewrite::{
+    Shift, anchored_shift, copy_shift, rename_sheet, structure_shift,
+};
 use crate::sheets::formula::token::same_name;
 use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, cell_name, col_name};
 use crate::sheets::xml::Element;
@@ -94,6 +96,50 @@ fn move_sort(sort: &mut Element, shift: Shift) -> bool {
     }
     sort.retain_elements(|e| !e.name.is_empty());
     sort.elements().next().is_some()
+}
+
+/// The formulas of rules in the order they have in the sheet, and those of the columns of tables.
+#[derive(Default)]
+struct ShiftedRules {
+    sheet: Vec<String>,
+    tables: Vec<(String, Vec<String>)>,
+}
+
+fn each_column_formula(table: &mut Element, visit: &mut impl FnMut(&mut Element)) {
+    table.walk_mut(&mut |e| {
+        if e.local() == "calculatedColumnFormula" {
+            visit(e);
+        }
+    });
+}
+
+/// The area around a list of areas. Formulas of rules are written for its first cell.
+pub fn bounds(list: &str) -> Option<Area> {
+    let areas = list.split_whitespace().filter_map(Area::parse);
+    areas.reduce(Area::union)
+}
+
+/// The elements of conditional formats and input rules.
+const RULES: &[&str] = &["conditionalFormatting", "dataValidation"];
+
+/// Visits the formulas of rules of some kinds, old and new ones, with their areas.
+pub fn each_rule(root: &mut Element, kinds: &[&str], visit: &mut impl FnMut(&str, &mut Element)) {
+    root.walk_mut(&mut |rule| {
+        if !kinds.contains(&rule.local()) {
+            return;
+        }
+        let areas = rule.attr("sqref").or_else(|| {
+            let place = rule.child("sqref")?;
+            Some(place.text())
+        });
+        let Some(areas) = areas else { return };
+        rule.walk_mut(&mut |e| {
+            let is_formula = matches!(e.local(), "formula" | "formula1" | "formula2" | "f");
+            if is_formula && e.elements().next().is_none() {
+                visit(&areas, e);
+            }
+        });
+    });
 }
 
 impl Editor<'_> {
@@ -265,10 +311,12 @@ impl Editor<'_> {
                 self.expand_shared(i, |id| wanted.contains(&id.map(str::to_owned)))?;
             }
         }
+        let rules = self.shifted_rules(sheet, shift)?;
         self.rewrite_formulas(
             |own, f| structure_shift(f, &name, own == Some(sheet), shift),
             true,
         )?;
+        self.store_rules(sheet, rules)?;
         self.shift_touched(sheet, shift);
         self.shift_cells(sheet, shift)?;
         self.shift_frame(sheet, shift)?;
@@ -285,6 +333,77 @@ impl Editor<'_> {
             rest.top = shift.at;
         }
         self.touch(sheet, rest);
+        Ok(())
+    }
+
+    /// What the formulas of rules and table columns on a sheet are after rows or columns are gone.
+    /// They count from the first cell of their area, which can be one of those that go.
+    fn shifted_rules(&mut self, sheet: usize, shift: Shift) -> Result<ShiftedRules, String> {
+        let mut found = ShiftedRules::default();
+        if !shift.delete {
+            return Ok(found);
+        }
+        let name = self.sheet_name(sheet).to_owned();
+        let mut root = self.xml(sheet)?.doc.root.clone();
+        each_rule(&mut root, RULES, &mut |areas, formula| {
+            let old = bounds(areas);
+            let new = move_list(areas, shift).and_then(|a| bounds(&a));
+            let text = formula.text();
+            found.sheet.push(match (old, new) {
+                (Some(old), Some(new)) => {
+                    anchored_shift(&text, &name, shift, (old.top, old.left), new)
+                }
+                _ => text,
+            });
+        });
+        if shift.columns {
+            return Ok(found);
+        }
+        for table in self.tables(sheet)? {
+            let data = Area {
+                top: table.area.top + table.header_rows,
+                bottom: table.area.bottom - table.totals_rows,
+                ..table.area
+            };
+            let Some(new) = shift.area(data) else {
+                continue;
+            };
+            // Only the row counts: the column of the formula stays the same.
+            let new = Area {
+                right: new.left,
+                ..new
+            };
+            let mut texts = Vec::new();
+            each_column_formula(&mut self.document(&table.part)?.root, &mut |f| {
+                let first = (data.top, data.left);
+                texts.push(anchored_shift(&f.text(), &name, shift, first, new));
+            });
+            if !texts.is_empty() {
+                found.tables.push((table.part, texts));
+            }
+        }
+        Ok(found)
+    }
+
+    fn store_rules(&mut self, sheet: usize, rules: ShiftedRules) -> Result<(), String> {
+        let store = |formula: &mut Element, text: Option<String>| {
+            if let Some(text) = text.filter(|t| *t != formula.text()) {
+                formula.set_text(&text);
+            }
+        };
+        if !rules.sheet.is_empty() {
+            let mut texts = rules.sheet.into_iter();
+            let root = &mut self.xml_mut(sheet)?.doc.root;
+            each_rule(root, RULES, &mut |_, formula| {
+                store(formula, texts.next());
+            });
+        }
+        for (part, texts) in rules.tables {
+            let mut texts = texts.into_iter();
+            self.shift_document(&part, |root| {
+                each_column_formula(root, &mut |formula| store(formula, texts.next()));
+            })?;
+        }
         Ok(())
     }
 

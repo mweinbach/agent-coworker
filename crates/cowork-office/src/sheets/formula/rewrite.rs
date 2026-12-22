@@ -33,6 +33,15 @@ impl Shift {
         index.checked_add(self.count).filter(|&i| i < self.limit())
     }
 
+    /// Where the row or column that is now at `index` was before.
+    pub fn origin(self, index: u32) -> u32 {
+        match (index < self.at, self.delete) {
+            (true, _) => index,
+            (false, true) => (index + self.count).min(self.limit() - 1),
+            (false, false) => index.saturating_sub(self.count),
+        }
+    }
+
     /// Where a span went, or none when all of it is gone.
     pub fn span(self, first: u32, last: u32) -> Option<(u32, u32)> {
         if first == 0 && last == self.limit() - 1 {
@@ -205,6 +214,37 @@ pub fn structure_shift(formula: &str, sheet: &str, own_sheet: bool, shift: Shift
     })
 }
 
+/// Follows deleted rows or columns in a formula that is written for the first cell of an area, such
+/// as the one of a rule. When that cell goes, the formula counts from the new first cell, and what
+/// it says about neighbors stays true: `A2<>A1` is still about the row above.
+pub fn anchored_shift(
+    formula: &str,
+    sheet: &str,
+    shift: Shift,
+    old: (u32, u32),
+    new: crate::sheets::model::Area,
+) -> String {
+    let delta = |a: u32, b: u32| i64::from(a) - i64::from(b);
+    let lost = formula.matches(LOST).count();
+    let mut result = None;
+    // The last cell helps when the formula reads deleted cells next to the first one.
+    for (row, col) in [(new.top, new.left), (new.bottom, new.right)] {
+        let from = if shift.columns {
+            (row, shift.origin(col))
+        } else {
+            (shift.origin(row), col)
+        };
+        let moved = wrapping_shift(formula, delta(from.0, old.0), delta(from.1, old.1));
+        let moved = structure_shift(&moved, sheet, true, shift);
+        let moved = wrapping_shift(&moved, delta(new.top, row), delta(new.left, col));
+        if moved.matches(LOST).count() <= lost {
+            return moved;
+        }
+        result.get_or_insert(moved);
+    }
+    result.unwrap_or_default()
+}
+
 /// A sheet name as it is written before an exclamation mark.
 pub fn quote_sheet(name: &str) -> String {
     let plain = !name.is_empty()
@@ -254,7 +294,7 @@ pub fn rename_sheet(formula: &str, old: &str, new: Option<&str>) -> String {
         }
         let same = |name: &str| super::token::same_name(name, old);
         let Some(new) = new else {
-            // A reference across sheets loses only an end, which needs the sheet order to fix.
+            // References across sheets need the sheet order: see [`delete_sheet`].
             return prefix.is(old).then(|| LOST.to_owned());
         };
         match &prefix.last {
@@ -271,6 +311,64 @@ pub fn rename_sheet(formula: &str, old: &str, new: Option<&str>) -> String {
             }
             _ => None,
         }
+    })
+}
+
+/// Takes a sheet out of a formula. `order` has the names of all sheets as they were. References to
+/// the sheet are lost, and those that run from or to it go on with the next sheet.
+pub fn delete_sheet(formula: &str, sheet: &str, order: &[String]) -> String {
+    let kept = replace(formula, |tok, _| {
+        let (Some(prefix), rest) = (match tok {
+            Tok::Reference(prefix, reference) => (prefix, reference.to_string()),
+            Tok::Name(prefix, name) => (prefix, name.clone()),
+            _ => return None,
+        }) else {
+            return None;
+        };
+        let (mut first, mut last) = sheet_span(prefix, order)?;
+        let gone = place_of(sheet, order)?;
+        if first == last && first == gone {
+            return Some(LOST.to_owned());
+        }
+        let next = |from: usize, to: usize| if from < to { from + 1 } else { from - 1 };
+        if first == gone {
+            first = next(first, last);
+        } else if last == gone {
+            last = next(last, first);
+        } else {
+            return None;
+        }
+        let sheets = if first == last {
+            quote_sheet(&order[first])
+        } else {
+            quote_sheet(&format!("{}:{}", order[first], order[last]))
+        };
+        Some(format!("{sheets}!{rest}"))
+    });
+    rename_sheet(&kept, sheet, None)
+}
+
+fn place_of(sheet: &str, order: &[String]) -> Option<usize> {
+    let mut names = order.iter();
+    names.position(|name| super::token::same_name(name, sheet))
+}
+
+/// The places of the first and last sheet of a reference across sheets.
+fn sheet_span(prefix: &SheetPrefix, order: &[String]) -> Option<(usize, usize)> {
+    let last = prefix.last.as_ref().filter(|_| !prefix.external)?;
+    Some((place_of(&prefix.name, order)?, place_of(last, order)?))
+}
+
+/// Whether a formula has a reference across sheets that includes the one at `place`.
+pub fn runs_across(formula: &str, place: usize, order: &[String]) -> bool {
+    tokenize(formula).is_ok_and(|tokens| {
+        tokens.iter().any(|t| match &t.tok {
+            Tok::Reference(Some(prefix), _) | Tok::Name(Some(prefix), _) => {
+                sheet_span(prefix, order)
+                    .is_some_and(|(a, b)| (a.min(b)..=a.max(b)).contains(&place))
+            }
+            _ => false,
+        })
     })
 }
 
@@ -536,6 +634,17 @@ mod tests {
             "SUM('Start:End'!A1)"
         );
         assert_eq!(rename_sheet("Old!A1*2", "Old", None), "#REF!*2");
+        let order = ["Jan", "Feb", "Mar", "Q 2"].map(str::to_owned);
+        for (formula, sheet, expected) in [
+            ("SUM(Jan:Mar!A1)", "Jan", "SUM('Feb:Mar'!A1)"),
+            ("SUM(Jan:Mar!A1)", "Mar", "SUM('Jan:Feb'!A1)"),
+            ("SUM(Mar:Jan!A1)", "mar", "SUM('Feb:Jan'!A1)"),
+            ("SUM(Jan:Mar!A1)+Feb!B1", "Feb", "SUM(Jan:Mar!A1)+#REF!"),
+            ("SUM('Mar:Q 2'!A1)", "Mar", "SUM('Q 2'!A1)"),
+            ("SUM(Jan:Jan!A1)", "Jan", "SUM(#REF!)"),
+        ] {
+            assert_eq!(delete_sheet(formula, sheet, &order), expected, "{formula}");
+        }
         assert_eq!(
             rename_sheet("\"Old!A1\"&[1]Old!A1", "Old", Some("X")),
             "\"Old!A1\"&[1]Old!A1"

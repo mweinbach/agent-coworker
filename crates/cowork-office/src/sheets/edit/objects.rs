@@ -7,10 +7,10 @@ use super::cells::{Content, read_color, read_content, read_look};
 use super::chart::{KINDS, NewChart, NewSeries};
 use super::ops::{Action, BorderSpec, Look, Rule};
 use super::sheets::WORKBOOK_ORDER;
-use super::structure::resize_columns;
+use super::structure::{bounds, each_rule, resize_columns};
 use super::{Editor, element, format_number, split_range};
 use crate::sheets::formula::parse::parse;
-use crate::sheets::formula::rewrite::{rename_columns, to_file, uses_name};
+use crate::sheets::formula::rewrite::{rename_columns, to_file, uses_name, wrapping_shift};
 use crate::sheets::formula::token::{Tok, same_name, tokenize};
 use crate::sheets::model::{Area, MAX_COLS, Value, cell_name, col_name};
 use crate::sheets::sheet_xml::ORDER;
@@ -373,8 +373,28 @@ impl Editor<'_> {
         Ok(existed)
     }
 
-    /// Calculates the formulas that use a name again.
-    fn touch_users(&mut self, name: &str) -> Result<(), String> {
+    /// Calculates formulas again that are `wanted`, or use a name whose formula is.
+    pub fn touch_users(&mut self, wanted: impl Fn(&str) -> bool) -> Result<(), String> {
+        let list = self.file.workbook.root.child("definedNames");
+        let mut names: Vec<(String, String)> = list
+            .into_iter()
+            .flat_map(Element::elements)
+            .filter_map(|n| Some((n.attr("name")?, n.text())))
+            .collect();
+        let mut found: Vec<String> = Vec::new();
+        let is_wanted = |formula: &str, found: &[String]| {
+            wanted(formula) || found.iter().any(|name| uses_name(formula, name))
+        };
+        // Names can use other names.
+        loop {
+            let (more, rest): (Vec<_>, Vec<_>) =
+                names.into_iter().partition(|(_, f)| is_wanted(f, &found));
+            names = rest;
+            if more.is_empty() {
+                break;
+            }
+            found.extend(more.into_iter().map(|(name, _)| name));
+        }
         for sheet in 0..self.file.sheets.len() {
             let Some(xml) = &self.file.sheets[sheet].xml else {
                 continue;
@@ -382,7 +402,7 @@ impl Editor<'_> {
             let mut users = Vec::new();
             for (row, col) in xml.formula_cells() {
                 let text = xml.cell(row, col).and_then(|e| Some(e.child("f")?.text()));
-                if text.is_some_and(|t| t.trim().is_empty() || uses_name(&t, name)) {
+                if text.is_some_and(|t| t.trim().is_empty() || is_wanted(&t, &found)) {
                     users.push(Area::cell(row, col));
                 }
             }
@@ -415,7 +435,7 @@ impl Editor<'_> {
             }
         };
         self.set_name(name, None, Some(&target))?;
-        self.touch_users(name)?;
+        self.touch_users(|f| uses_name(f, name))?;
         Ok(format!("Defined the name \"{name}\" as {target}."))
     }
 
@@ -425,7 +445,7 @@ impl Editor<'_> {
                 "There is no name \"{name}\" for the whole workbook."
             ));
         }
-        self.touch_users(name)?;
+        self.touch_users(|f| uses_name(f, name))?;
         Ok(format!("Deleted the name \"{name}\"."))
     }
 
@@ -552,7 +572,7 @@ impl Editor<'_> {
             Area::new((area.top, area.left), (area.top, area.right)),
         );
         self.sync_tables()?;
-        self.touch_users(&name)?;
+        self.touch_users(|f| uses_name(f, &name))?;
         Ok(format!(
             "Added table \"{name}\" at {}.",
             self.name_of(sheet, area)
@@ -613,7 +633,7 @@ impl Editor<'_> {
             self.xml_mut(sheet)?;
             self.sync_tables()?;
         }
-        self.touch_users(&table.name)?;
+        self.touch_users(|f| uses_name(f, &table.name))?;
         Ok(format!(
             "Table \"{}\" now covers {}.",
             table.name,
@@ -649,6 +669,17 @@ impl Editor<'_> {
             (!left.is_empty()).then(|| left.join(" "))
         };
         let root = &mut self.xml_mut(sheet)?.doc.root;
+        // Formulas are written for the first cell of a rule, which can be cut out.
+        each_rule(root, &[kind], &mut |areas, formula| {
+            let left = cut(areas).and_then(|a| bounds(&a));
+            if let (Some(old), Some(new)) = (bounds(areas), left) {
+                let (rows, cols) = (new.top - old.top, new.left - old.left);
+                if (rows, cols) != (0, 0) {
+                    let text = wrapping_shift(&formula.text(), rows.into(), cols.into());
+                    formula.set_text(&text);
+                }
+            }
+        });
         root.walk_mut(&mut |e| {
             for rule in e.elements_mut().filter(|r| r.local() == kind) {
                 if let Some(list) = rule.attr("sqref") {

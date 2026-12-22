@@ -2,7 +2,7 @@
 
 use super::ops::{Action, Size};
 use super::{Editor, element};
-use crate::sheets::formula::rewrite::{quote_sheet, rename_sheet};
+use crate::sheets::formula::rewrite::{delete_sheet, quote_sheet, rename_sheet, runs_across};
 use crate::sheets::formula::token::same_name;
 use crate::sheets::model::{
     Area, DEFAULT_COLUMN_CHARS, MAX_COLS, MAX_ROWS, Visibility, cell_name, col_name,
@@ -256,6 +256,9 @@ impl Editor<'_> {
     fn move_sheet(&mut self, sheet: &str, position: usize) -> Result<String, String> {
         let index = self.find_sheet(sheet)?;
         let name = self.sheet_name(index).to_owned();
+        // A sheet can move into or out of references that run across sheets.
+        let order: Vec<String> = self.file.sheets.iter().map(|s| s.name.clone()).collect();
+        self.touch_users(|f| (0..order.len()).any(|place| runs_across(f, place, &order)))?;
         self.reorder(index, position)?;
         Ok(format!("Moved sheet \"{name}\" to position {position}."))
     }
@@ -312,6 +315,8 @@ impl Editor<'_> {
             return Err("A workbook needs at least one visible sheet.".into());
         }
         let name = self.sheet_name(index).to_owned();
+        let order: Vec<String> = self.file.sheets.iter().map(|s| s.name.clone()).collect();
+        self.touch_users(|f| delete_sheet(f, &name, &order) != f || runs_across(f, index, &order))?;
         let entry = self
             .file
             .workbook
@@ -335,7 +340,7 @@ impl Editor<'_> {
             std::cmp::Ordering::Equal => None,
             std::cmp::Ordering::Greater => Some(old - 1),
         })?;
-        self.rewrite_formulas(|_, formula| rename_sheet(formula, &name, None), true)?;
+        self.rewrite_formulas(|_, formula| delete_sheet(formula, &name, &order), true)?;
         Ok(format!("Deleted sheet \"{name}\"."))
     }
 
@@ -842,6 +847,7 @@ impl Editor<'_> {
                     self.file.package.set(&table.part, doc.to_xml());
                 }
             }
+            self.rewrite_text_links(sheet, |formula| change(Some(sheet), formula))?;
         }
         let names = self.file.workbook.root.child_mut("definedNames");
         for name in names.into_iter().flat_map(Element::elements_mut) {
@@ -929,6 +935,37 @@ impl Editor<'_> {
         let mut root = self.xml(sheet)?.doc.root.clone();
         if change_elements(&mut root, NAMES, &change) {
             self.xml_mut(sheet)?.doc.root = root;
+        }
+        Ok(())
+    }
+
+    /// Text boxes and shapes can show what a cell has.
+    fn rewrite_text_links(
+        &mut self,
+        sheet: usize,
+        change: impl Fn(&str) -> String,
+    ) -> Result<(), String> {
+        let owner = self.file.sheets[sheet].part.clone();
+        for link in self.file.package.relationships(&owner)? {
+            if link.kind != "drawing" || link.external || !self.file.package.contains(&link.target)
+            {
+                continue;
+            }
+            let mut doc = self.document(&link.target)?;
+            let mut changed = false;
+            doc.root.walk_mut(&mut |e| {
+                let Some(old) = e.attr("textlink").filter(|t| !t.is_empty()) else {
+                    return;
+                };
+                let new = change(&old);
+                if new != old {
+                    e.set_attr("textlink", &new);
+                    changed = true;
+                }
+            });
+            if changed {
+                self.file.package.set(&link.target, doc.to_xml());
+            }
         }
         Ok(())
     }

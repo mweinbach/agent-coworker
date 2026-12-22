@@ -435,7 +435,7 @@ impl Test {
                 if values.contains(&shown.trim().to_lowercase()) {
                     return true;
                 }
-                let is_date = style().is_some_and(|s| is_date(s));
+                let is_date = style().is_some_and(is_date);
                 let date = number().filter(|_| !dates.is_empty() && is_date);
                 date.and_then(|n| date_parts(n, book.date1904, 0))
                     .is_some_and(|date| {

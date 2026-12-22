@@ -241,7 +241,7 @@ fn condition(value: &Value) -> Res<String> {
 fn listed(value: &Value) -> Res<Vec<Value>> {
     Ok(match value {
         Value::Missing => Vec::new(),
-        Value::Array(list) => list.values().iter().cloned().collect(),
+        Value::Array(list) => list.values().to_vec(),
         value => vec![value.clone()],
     })
 }

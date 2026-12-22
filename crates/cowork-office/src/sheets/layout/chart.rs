@@ -142,6 +142,8 @@ struct Scale {
     min: f64,
     max: f64,
     step: f64,
+    /// The base of a scale with even factors. Its limits and steps are powers of it then.
+    log: Option<f64>,
     format: String,
 }
 
@@ -164,6 +166,26 @@ impl Scale {
         if high - low <= f64::EPSILON * high.abs() {
             high = low + low.abs().max(1.0);
         }
+        let own_format = if axis.format.is_empty() {
+            format
+        } else {
+            &axis.format
+        };
+        // Zero and less have no place among factors.
+        if let Some(base) = axis.log.filter(|_| high > 0.0) {
+            let power = |v: f64| v.log(base);
+            let least = axis.min.filter(|v| *v > 0.0);
+            let least = least.unwrap_or(if low > 0.0 { low.min(1.0) } else { 1.0 });
+            let min = (power(least) + 1e-9).floor();
+            let max = (power(axis.max.filter(|v| *v > 0.0).unwrap_or(high)) - 1e-9).ceil();
+            return Self {
+                min,
+                max: max.max(min + 1.0),
+                step: 1.0,
+                log: Some(base),
+                format: own_format.to_owned(),
+            };
+        }
         let low = axis.min.unwrap_or(low);
         let high = axis.max.unwrap_or(high).max(low + f64::MIN_POSITIVE);
         let count = f64::from((room / 28.0).clamp(2.0, 10.0));
@@ -174,6 +196,9 @@ impl Scale {
             .find(|s| s * power >= raw)
             .unwrap_or(10.0)
             * power;
+        // More marks than can be told apart are not drawn.
+        let own = axis.step.filter(|s| (high - low) / s <= MAX_TICKS as f64 - 3.0);
+        let step = own.unwrap_or(step);
         let room = (high - low) * 0.05;
         let min = axis.min.unwrap_or_else(|| {
             let edge = if low < 0.0 || !starts_at_zero && low != 0.0 {
@@ -187,20 +212,21 @@ impl Scale {
             let edge = if high > 0.0 { high + room } else { high };
             (edge / step).ceil() * step
         });
-        let format = if axis.format.is_empty() {
-            format
-        } else {
-            &axis.format
-        };
         Self {
             min,
             max: if max > min { max } else { min + step },
             step,
-            format: format.to_owned(),
+            log: None,
+            format: own_format.to_owned(),
         }
     }
 
     fn part(&self, value: f64) -> f32 {
+        let value = match self.log {
+            Some(_) if value <= 0.0 => self.min,
+            Some(base) => value.log(base),
+            None => value,
+        };
         ((value - self.min) / (self.max - self.min)).clamp(0.0, 1.0) as f32
     }
 
@@ -209,12 +235,13 @@ impl Scale {
         (0..MAX_TICKS)
             .map(|i| (first + i as f64) * self.step)
             .take_while(|v| *v <= self.max + self.step * 1e-6)
+            .map(|v| self.log.map_or(v, |base| base.powf(v)))
             .collect()
     }
 
     fn label(&self, value: f64) -> String {
         // Rounds away what adding steps leaves behind.
-        let value = if value.abs() < self.step * 1e-6 {
+        let value = if self.log.is_none() && value.abs() < self.step * 1e-6 {
             0.0
         } else {
             value
@@ -396,18 +423,33 @@ impl Painter<'_> {
         self.shape(path, fill, None);
     }
 
-    fn joined(&mut self, points: &[Option<(f32, f32)>], color: Color) {
+    fn joined(&mut self, points: &[Option<(f32, f32)>], color: Color, series: &Series) {
         let mut path = PathBuilder::new();
         let mut is_open = false;
-        for point in points {
+        let at = |i: Option<usize>| i.and_then(|i| points.get(i).copied().flatten());
+        for (i, point) in points.iter().enumerate() {
             match point {
+                Some((x, y)) if is_open && series.smooth => {
+                    // The curve runs through each point in the direction of those beside it.
+                    let from = at(i.checked_sub(1)).unwrap_or((*x, *y));
+                    let before = at(i.checked_sub(2)).unwrap_or(from);
+                    let after = at(Some(i + 1)).unwrap_or((*x, *y));
+                    path.cubic_to(
+                        from.0 + (x - before.0) / 6.0,
+                        from.1 + (y - before.1) / 6.0,
+                        x - (after.0 - from.0) / 6.0,
+                        y - (after.1 - from.1) / 6.0,
+                        *x,
+                        *y,
+                    );
+                }
                 Some((x, y)) if is_open => path.line_to(*x, *y),
                 Some((x, y)) => path.move_to(*x, *y),
                 None => {}
             }
             is_open = point.is_some();
         }
-        let mut stroke = Stroke::solid(color, 2.0);
+        let mut stroke = Stroke::solid(color, series.width.unwrap_or(2.0));
         stroke.join = crate::render::LineJoin::Round;
         stroke.cap = crate::render::LineCap::Round;
         self.out.extend(path.finish().map(|path| Op::Path {
@@ -692,38 +734,11 @@ impl Painter<'_> {
             .plots
             .iter()
             .any(|p| matches!(p.kind, PlotKind::Scatter(_)));
-        let has_second = chart.plots.iter().any(|p| p.secondary) && !sideways;
-        let format_of = |second: bool| {
-            let mut plots = chart
-                .plots
-                .iter()
-                .filter(|p| p.secondary == second || !has_second);
-            let Some(plot) = plots.next() else {
-                return String::new();
-            };
-            if stacking(plot.kind) == Stacking::Percent {
-                return "0%".into();
-            }
-            plot.series
-                .first()
-                .map(|s| s.format.clone())
-                .unwrap_or_default()
-        };
-        let scale_of = |second: bool, axis: &Axis, room: f32| {
-            let plots = chart
-                .plots
-                .iter()
-                .filter(|p| p.secondary == second || !has_second);
-            let (low, high, starts_at_zero) = extent(plots);
-            Scale::new(axis, low, high, starts_at_zero, room, &format_of(second))
-        };
+        let has_second = has_second(chart);
         let value_room = if sideways { area.w } else { area.h };
-        let scale = scale_of(
-            false,
-            &chart.value_axis,
-            value_room * if sideways { 0.5 } else { 0.8 },
-        );
-        let second = has_second.then(|| scale_of(true, &chart.second_axis, value_room * 0.8));
+        let share = if sideways { 0.5 } else { 0.8 };
+        let scale = value_scale(chart, false, value_room * share);
+        let second = has_second.then(|| value_scale(chart, true, value_room * 0.8));
 
         let count = chart.plots.iter().map(points).max().unwrap_or(0);
         let names: Vec<String> = {
@@ -739,24 +754,7 @@ impl Painter<'_> {
                 })
                 .collect()
         };
-        let across = scatter.then(|| {
-            let xs = chart
-                .plots
-                .iter()
-                .flat_map(|p| &p.series)
-                .flat_map(|s| (0..s.values.len()).map(|i| x_of(s, i)));
-            let (low, high) = xs.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| {
-                (l.min(x), h.max(x))
-            });
-            Scale::new(
-                &chart.category_axis,
-                low,
-                high,
-                false,
-                area.w / 2.0,
-                "General",
-            )
-        });
+        let across = scatter.then(|| across_scale(chart, area.w));
 
         // Room for titles and labels around the plot.
         let mut plot = area;
@@ -785,7 +783,7 @@ impl Painter<'_> {
         };
         let tick_width = widest(self, &mut ticks.iter().map(|t| &t.1));
         let name_width = widest(self, &mut names.iter().take(2_000));
-        let left = if left_axis.hidden {
+        let left = if !left_axis.has_labels() {
             0.0
         } else if sideways {
             name_width.min(area.w * 0.4)
@@ -800,7 +798,7 @@ impl Painter<'_> {
             .iter()
             .flat_map(|s| s.ticks().into_iter().map(|v| (v, s.label(v))))
             .collect();
-        if !chart.second_axis.hidden && has_second {
+        if chart.second_axis.has_labels() && has_second {
             plot.w -= widest(self, &mut second_ticks.iter().map(|t| &t.1)) + 6.0;
         }
         let slot = plot.w / count.max(1) as f32;
@@ -813,7 +811,7 @@ impl Painter<'_> {
                     && self.width(n) < (slot - 4.0) * 2.5
             });
         let turned = is_wide && !wraps && count > 1;
-        if !bottom_axis.hidden {
+        if bottom_axis.has_labels() {
             plot.h -= if turned {
                 (name_width * 0.71 + 12.0).min(area.h * 0.35)
             } else if wraps {
@@ -855,7 +853,11 @@ impl Painter<'_> {
                 Side::Middle,
             );
         }
-        let base = scale.min.max(0.0).min(scale.max);
+        // Bars on a scale with factors start at its end, as there is no zero.
+        let base = match scale.log {
+            Some(_) => 0.0,
+            None => scale.min.max(0.0).min(scale.max),
+        };
 
         for (value, text) in &ticks {
             let part = scale.part(*value);
@@ -869,7 +871,7 @@ impl Painter<'_> {
                 if chart.value_axis.gridlines {
                     self.line((x, plot.y), (x, bottom), GRID, 0.75);
                 }
-                if !chart.value_axis.hidden {
+                if chart.value_axis.has_labels() {
                     self.label(text, x, bottom + 9.0, Side::Middle);
                 }
             } else {
@@ -877,12 +879,12 @@ impl Painter<'_> {
                 if chart.value_axis.gridlines {
                     self.line((plot.x, y), (plot.x + plot.w, y), GRID, 0.75);
                 }
-                if !chart.value_axis.hidden {
+                if chart.value_axis.has_labels() {
                     self.label(text, plot.x - 5.0, y, Side::End);
                 }
             }
         }
-        if let Some(second) = second.as_ref().filter(|_| !chart.second_axis.hidden) {
+        if let Some(second) = second.as_ref().filter(|_| chart.second_axis.has_labels()) {
             for (value, text) in &second_ticks {
                 self.label(
                     text,
@@ -916,11 +918,11 @@ impl Painter<'_> {
                 if chart.category_axis.gridlines {
                     self.line((x, plot.y), (x, bottom), GRID, 0.75);
                 }
-                if !chart.category_axis.hidden {
+                if chart.category_axis.has_labels() {
                     self.label(&across.label(value), x, bottom + 9.0, Side::Middle);
                 }
             }
-        } else if !chart.category_axis.hidden {
+        } else if chart.category_axis.has_labels() {
             let slot = if sideways { plot.h / slots } else { slot };
             let every = (12.0 / slot).ceil().max(1.0) as usize;
             for (i, name) in names.iter().enumerate().step_by(every) {
@@ -1031,7 +1033,7 @@ impl Painter<'_> {
                             .enumerate()
                             .map(|(i, v)| Some((middle(i), y_of(scale, (*v)?.1))))
                             .collect();
-                        self.joined(&spots, *fill);
+                        self.joined(&spots, *fill, series);
                         for (i, spot) in spots.iter().enumerate() {
                             let Some((x, y)) = spot else { continue };
                             if series.markers && count <= 60 {
@@ -1080,7 +1082,7 @@ impl Painter<'_> {
                             })
                             .collect();
                         if is_joined {
-                            self.joined(&spots, *fill);
+                            self.joined(&spots, *fill, series);
                         }
                         for (i, (x, y)) in spots
                             .iter()
@@ -1131,6 +1133,69 @@ impl Painter<'_> {
     }
 }
 
+fn has_second(chart: &Chart) -> bool {
+    let is_sideways = |p: &Plot| matches!(p.kind, PlotKind::Bar(_));
+    chart.plots.iter().any(|p| p.secondary) && !chart.plots.iter().any(is_sideways)
+}
+
+/// The scale of the values on one side.
+fn value_scale(chart: &Chart, second: bool, room: f32) -> Scale {
+    let has_second = has_second(chart);
+    let plots = || {
+        let plots = chart.plots.iter();
+        plots.filter(move |p| p.secondary == second || !has_second)
+    };
+    let format = match plots().next() {
+        Some(plot) if stacking(plot.kind) == Stacking::Percent => "0%",
+        Some(plot) => plot.series.first().map_or("", |s| s.format.as_str()),
+        None => "",
+    };
+    let axis = if second {
+        &chart.second_axis
+    } else {
+        &chart.value_axis
+    };
+    let (low, high, starts_at_zero) = extent(plots());
+    Scale::new(axis, low, high, starts_at_zero, room, format)
+}
+
+/// The scale along the bottom of a chart with points.
+fn across_scale(chart: &Chart, width: f32) -> Scale {
+    let series = chart.plots.iter().flat_map(|p| &p.series);
+    let xs = series.flat_map(|s| (0..s.values.len()).map(|i| x_of(s, i)));
+    let (low, high) = xs.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| {
+        (l.min(x), h.max(x))
+    });
+    let axis = &chart.category_axis;
+    Scale::new(axis, low, high, false, width / 2.0, "General")
+}
+
+/// The lowest value, the highest one, and the distance between marks of an axis in a chart of a
+/// size in points. Axes with names have none.
+pub fn scale_of(
+    chart: &Chart,
+    is_values: bool,
+    is_second: bool,
+    (width, height): (f32, f32),
+) -> Option<[f64; 3]> {
+    let has = |fits: fn(&PlotKind) -> bool| chart.plots.iter().any(|p| fits(&p.kind));
+    let scale = if is_values {
+        let room = match has(|k| matches!(k, PlotKind::Bar(_))) {
+            true => width * 0.45,
+            false => height * 0.6,
+        };
+        value_scale(chart, is_second, room)
+    } else if has(|k| matches!(k, PlotKind::Scatter(_))) {
+        across_scale(chart, width)
+    } else {
+        return None;
+    };
+    Some(match scale.log {
+        Some(base) => [base.powf(scale.min), base.powf(scale.max), base],
+        None => [scale.min, scale.max, scale.step],
+    })
+}
+
 fn x_of(series: &Series, index: usize) -> f64 {
     series
         .xs
@@ -1171,6 +1236,19 @@ mod tests {
             let ticks = ticks(low, high, true);
             assert!((1..=MAX_TICKS).contains(&ticks.len()), "{low} {high}");
         }
+    }
+
+    #[test]
+    fn a_scale_with_factors_has_a_mark_for_each_power() {
+        let mut own = axis();
+        own.log = Some(10.0);
+        let scale = Scale::new(&own, 3.0, 4_000.0, true, 200.0, "General");
+        assert_eq!(scale.ticks(), [1.0, 10.0, 100.0, 1_000.0, 10_000.0]);
+        assert_eq!((scale.part(100.0), scale.part(0.0)), (0.5, 0.0));
+        own.log = None;
+        own.step = Some(1_000.0);
+        let scale = Scale::new(&own, 0.0, 4_000.0, true, 200.0, "General");
+        assert_eq!(scale.ticks()[1], 1_000.0);
     }
 
     fn series(values: &[f64]) -> Series {

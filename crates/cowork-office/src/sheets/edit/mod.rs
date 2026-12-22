@@ -6,7 +6,10 @@
 mod arrays;
 mod cells;
 mod chart;
+mod chart_font;
 mod chart_look;
+mod chart_parts;
+pub mod chart_plots;
 mod checks;
 mod clip;
 mod comments;
@@ -47,6 +50,7 @@ use super::xlsx::{KnownParts, XlsxFile};
 use super::xml::{Document, Element};
 pub use clip::{DrawingClip, Which, link_address};
 use objects::TableFile;
+pub use objects::absolute;
 pub use ops::{EditOp, USAGE, parse_ops};
 pub use pivots::is_in_the_way;
 

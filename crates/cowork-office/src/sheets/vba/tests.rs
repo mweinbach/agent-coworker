@@ -1,4 +1,5 @@
 mod cells;
+mod charts;
 mod events;
 mod excel;
 mod form_runs;

@@ -229,6 +229,14 @@ pub(super) fn part(shape: Thing, part: Part) -> Res {
     feature(Feature::ShapePart(Box::new(shape), part))
 }
 
+/// Charts are objects of their own kind.
+fn shape_thing(at: usize, is_chart: bool) -> Thing {
+    match is_chart {
+        true => Thing::Drawing(at),
+        false => Thing::Feature(Feature::Shape(at)),
+    }
+}
+
 fn outline_of(number: i32) -> Res<&'static str> {
     let at = usize::try_from(number - 1).ok();
     let found = at.and_then(|i| OUTLINES.get(i)).copied();
@@ -272,7 +280,7 @@ fn usual_name(outline: &str) -> String {
 
 impl Machine<'_> {
     /// The place of a shape in the list of those that the macro knows.
-    fn know_shape(&mut self, sheet: u32, name: &str, nth: usize) -> Res<usize> {
+    pub(super) fn know_shape(&mut self, sheet: u32, name: &str, nth: usize) -> Res<usize> {
         let known = &mut self.excel.shapes.known;
         let own = |k: &Known| (k.sheet, &*k.name, k.nth, k.is_deleted) == (sheet, name, nth, false);
         if let Some(at) = known.iter().position(own) {
@@ -290,7 +298,7 @@ impl Machine<'_> {
         Ok(known.len() - 1)
     }
 
-    fn known_shape(&self, at: usize) -> Res<Known> {
+    pub(super) fn known_shape(&self, at: usize) -> Res<Known> {
         let known = self.excel.shapes.known.get(at).cloned();
         let known = known.filter(|k| !k.is_deleted);
         known.ok_or_else(|| Fault::with(424, "The shape was deleted."))
@@ -309,29 +317,22 @@ impl Machine<'_> {
     }
 
     /// Everything on a sheet from back to front. Charts are objects of their own kind.
-    fn shapes_on(&mut self, sheet: u32) -> Res<Vec<(String, Thing, Option<Drawing>)>> {
-        // Charts of the macro are in the file as well, but the macro knows them as its own.
-        let charts = self.drawings_on(sheet, true)?;
+    pub(super) fn shapes_on(&mut self, sheet: u32) -> Res<Vec<(String, Thing, Option<Drawing>)>> {
         self.excel.book.refresh()?;
         let model = self.excel.book.sheet(sheet)?;
         let all = model.drawings.iter().chain(&model.hidden_drawings);
         let all: Vec<Drawing> = all.cloned().collect();
         self.charge_steps(all.len())?;
-        let mut charts = charts.into_iter();
         let mut seen = std::collections::HashMap::new();
         let mut out = Vec::new();
         for drawing in all {
             let nth = seen.entry(drawing.name.clone()).or_insert(0);
             *nth += 1;
-            if matches!(drawing.kind, DrawingKind::Chart(_)) {
-                out.extend(charts.next().map(|(name, chart)| (name, chart, None)));
-                continue;
-            }
             let at = self.know_shape(sheet, &drawing.name, *nth)?;
-            let shape = Thing::Feature(Feature::Shape(at));
-            out.push((drawing.name.clone(), shape, Some(drawing)));
+            let is_chart = matches!(drawing.kind, DrawingKind::Chart(_));
+            let name = drawing.name.clone();
+            out.push((name, shape_thing(at, is_chart), (!is_chart).then_some(drawing)));
         }
-        out.extend(charts.map(|(name, chart)| (name, chart, None)));
         Ok(out)
     }
 
@@ -624,7 +625,7 @@ impl Machine<'_> {
     }
 
     /// Left, top, width, and height of a shape in points.
-    fn shape_place(&mut self, at: usize) -> Res<[f64; 4]> {
+    pub(super) fn shape_place(&mut self, at: usize) -> Res<[f64; 4]> {
         let last = self.excel.book.last_logged();
         let open = self.excel.shapes.open.as_ref();
         let open = open.filter(|o| o.shape == at && Some(o.at) == last);
@@ -715,7 +716,6 @@ impl Machine<'_> {
                 let sheet = &self.excel.book.sheet(known.sheet)?.name;
                 let op = json!({"op": "delete_drawing", "sheet": sheet, "name": known.name, "nth": known.nth});
                 self.excel.book.apply(op)?;
-                self.settle_charts(known.sheet)?;
             }
         }
         for other in &mut self.excel.shapes.known {
@@ -729,7 +729,7 @@ impl Machine<'_> {
     }
 
     /// Puts another copy of a shape on a sheet, beside the original or at the chosen cells.
-    fn copy_shape(&mut self, at: usize, to: Option<(u32, Area)>) -> Res {
+    pub(super) fn copy_shape(&mut self, at: usize, to: Option<(u32, Area)>) -> Res {
         self.excel.book.refresh()?;
         let known = self.known_shape(at)?;
         let target = to.map_or(known.sheet, |t| t.0);
@@ -751,6 +751,7 @@ impl Machine<'_> {
                 .name(sheet, Area::cell(cell.top, cell.left))?
                 .into();
         }
+        let is_chart = matches!(drawing.kind, DrawingKind::Chart(_));
         let before = self.excel.book.sheet(target)?.drawings.len();
         self.excel.book.apply(op)?;
         // The copy is in front of the others and may have the name of the original.
@@ -768,7 +769,7 @@ impl Machine<'_> {
         if new != name && count > 1 {
             self.rearrange(shape, "new_name", name.as_str().into(), Some(&name))?;
         }
-        feature(Feature::Shape(shape))
+        object(shape_thing(shape, is_chart))
     }
 
     /// Pastes the shape that was copied. False when cells were copied after it, or nothing.
@@ -792,7 +793,7 @@ impl Machine<'_> {
     }
 
     /// Selects shapes in place of cells.
-    fn choose_shape(&mut self, shape: Thing, sheet: u32, args: &Args) -> Res {
+    pub(super) fn choose_shape(&mut self, shape: Thing, sheet: u32, args: &Args) -> Res {
         let [replace] = args.bind(["replace"])?;
         if sheet != self.excel.active {
             return Err(Fault::excel("Select the sheet before its shapes."));
@@ -1006,7 +1007,8 @@ impl Machine<'_> {
             "hastable" | "hassmartart" | "child" => Value::Long(0),
             "locked" | "printobject" | "enabled" => Value::Bool(true),
             "zorderposition" | "id" | "index" => {
-                let own = Thing::Feature(Feature::Shape(at));
+                let is_chart = matches!(drawing.kind, DrawingKind::Chart(_));
+                let own = shape_thing(at, is_chart);
                 let all = self.shapes_on(known.sheet)?;
                 let place = all.iter().position(|s| super::is_same(&s.1, &own));
                 place.map_or(0, |i| i + 1).into()
@@ -1016,11 +1018,9 @@ impl Machine<'_> {
     }
 
     fn order_shape(&mut self, at: usize, order: &str) -> Res {
-        let sheet = self.known_shape(at)?.sheet;
         self.rearrange(at, "order", order.into(), None)?;
         // Each step counts, so the next one is an operation of its own.
         self.excel.shapes.open = None;
-        self.settle_charts(sheet)?;
         Ok(Value::Empty)
     }
 
@@ -1052,9 +1052,7 @@ impl Machine<'_> {
             }
             "visible" => {
                 let is_shown = self.truth(&value, true)?;
-                let sheet = self.known_shape(at)?.sheet;
-                self.rearrange(at, "hidden", (!is_shown).into(), None)?;
-                self.settle_charts(sheet)
+                self.rearrange(at, "hidden", (!is_shown).into(), None)
             }
             "rotation" => {
                 let degrees = self.number(&value)?.rem_euclid(360.0);

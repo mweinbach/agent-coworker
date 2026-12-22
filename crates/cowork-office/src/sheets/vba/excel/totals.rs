@@ -115,9 +115,12 @@ impl Machine<'_> {
             self.outline_do(&rows, "group", &Args::default())?;
             // The totals of the groups before this one push it down.
             let row = row + before as u32;
-            if is_below && before + 1 < count {
-                starts.push(row + 1);
-            } else if !is_below && before > 0 {
+            let starts_page = if is_below {
+                before + 1 < count
+            } else {
+                before > 0
+            };
+            if starts_page {
                 starts.push(row + 1);
             }
         }

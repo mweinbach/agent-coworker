@@ -234,6 +234,7 @@ impl Machine<'_> {
         self.excel.active = range.sheet;
         self.excel.selections.insert(range.sheet, range.clone());
         self.excel.shapes.chosen = None;
+        self.excel.active_chart = None;
         if !self.excel.chosen_sheets.contains(&range.sheet) {
             self.excel.chosen_sheets = vec![range.sheet];
         }

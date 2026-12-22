@@ -5,6 +5,9 @@ mod application;
 mod breaks;
 mod cell_parts;
 mod cell_styles;
+mod chart_looks;
+mod chart_parts;
+mod chart_series;
 mod charts;
 mod comments;
 mod conditions;
@@ -53,7 +56,7 @@ use super::objects::{Content, Object};
 use super::value::Value;
 use crate::sheets::model::{self, Area, ErrorKind};
 use cell_parts::CellPart;
-use charts::NewChart;
+use chart_parts::ChartPart;
 use features::Feature;
 use filters::FilterThing;
 use order::Sorting;
@@ -145,17 +148,10 @@ pub enum Thing {
     Page(u32),
     /// Charts only, or all drawings of a sheet.
     Drawings(u32, bool),
-    /// A chart, picture, or shape of the file, by its name and its place among those with it.
-    Drawing(u32, String, usize),
-    Chart(u32, String, usize),
-    NewDrawing(usize),
-    NewChart(usize),
-    ChartTitle(Box<Thing>),
-    ChartLegend(usize),
-    ChartAxis(usize, i32),
-    AxisTitle(usize, i32),
-    SeriesList(usize),
-    Series(usize, usize),
+    /// The frame of a chart, by its place among the shapes that the macro knows.
+    Drawing(usize),
+    Chart(usize),
+    ChartPart(Box<ChartPart>),
     Pivot(PivotThing),
     Feature(Feature),
     /// A part whose looks stay as they are, whatever the macro asks for.
@@ -184,9 +180,11 @@ pub struct Excel<'a> {
     /// Orders that a macro made for sorting.
     custom_lists: Vec<Vec<String>>,
     last_find: Option<range_find::Search>,
-    charts: Vec<NewChart>,
-    /// The charts and pictures that each sheet had at the start. New ones come after them.
-    old_drawings: HashMap<u32, usize>,
+    /// Charts of the macro that get a legend as soon as they have several series, by their sheet
+    /// and name.
+    bare_charts: Vec<(u32, String)>,
+    /// Sheets that were added to hold one chart.
+    chart_sheets: Vec<u32>,
     active_chart: Option<Thing>,
     shapes: shapes::Shapes,
     /// The sheets that are selected together.
@@ -218,13 +216,6 @@ impl<'a> Excel<'a> {
             active: book.id(book.model.active.min(book.model.sheets.len() - 1)),
             sheet_modules: sheets.map(|(i, name)| (book.id(i), name)).collect(),
             workbook_module: modules.0,
-            old_drawings: book
-                .model
-                .sheets
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (book.id(i), s.drawings.len()))
-                .collect(),
             book,
             file_name: file_name.to_owned(),
             application: Object::new(Content::Excel(Thing::Application)),
@@ -236,7 +227,8 @@ impl<'a> Excel<'a> {
             custom_lists: Vec::new(),
             known_looks: None,
             last_find: None,
-            charts: Vec::new(),
+            bare_charts: Vec::new(),
+            chart_sheets: Vec::new(),
             active_chart: None,
             shapes: shapes::Shapes::default(),
             chosen_sheets: Vec::new(),
@@ -407,21 +399,13 @@ impl Thing {
     /// Whether it still means the same after the workbook was opened again. Others are known by
     /// their place in what one run did.
     pub fn is_lasting(&self) -> bool {
-        match self {
-            Self::ChartTitle(chart) => chart.is_lasting(),
+        !matches!(
+            self,
             Self::Condition(_)
-            | Self::ConditionFont(_)
-            | Self::ConditionFill(_)
-            | Self::ConditionColor(..)
-            | Self::NewDrawing(_)
-            | Self::NewChart(_)
-            | Self::ChartLegend(_)
-            | Self::ChartAxis(..)
-            | Self::AxisTitle(..)
-            | Self::SeriesList(_)
-            | Self::Series(..) => false,
-            _ => true,
-        }
+                | Self::ConditionFont(_)
+                | Self::ConditionFill(_)
+                | Self::ConditionColor(..)
+        )
     }
 }
 
@@ -625,6 +609,22 @@ const CLASSES: &[&str] = &[
     "axistitle",
     "seriescollection",
     "series",
+    "chartarea",
+    "plotarea",
+    "axes",
+    "gridlines",
+    "ticklabels",
+    "points",
+    "point",
+    "datalabels",
+    "datalabel",
+    "trendlines",
+    "trendline",
+    "chartgroups",
+    "chartgroup",
+    "chartformat",
+    "colorformat",
+    "characters",
     "window",
     "windows",
     "tab",
@@ -686,14 +686,9 @@ pub fn type_name(thing: &Thing) -> &'static str {
         Thing::Page(_) => "PageSetup",
         Thing::Drawings(_, true) => "ChartObjects",
         Thing::Drawings(_, false) => "Shapes",
-        Thing::Drawing(..) | Thing::NewDrawing(_) => "ChartObject",
-        Thing::Chart(..) | Thing::NewChart(_) => "Chart",
-        Thing::ChartTitle(_) => "ChartTitle",
-        Thing::ChartLegend(_) => "Legend",
-        Thing::ChartAxis(..) => "Axis",
-        Thing::AxisTitle(..) => "AxisTitle",
-        Thing::SeriesList(_) => "SeriesCollection",
-        Thing::Series(..) => "Series",
+        Thing::Drawing(_) => "ChartObject",
+        Thing::Chart(_) => "Chart",
+        Thing::ChartPart(part) => part.type_name(),
         Thing::ConditionColor(..) => "FormatColor",
         Thing::Pivot(part) => pivots::type_name(part),
         Thing::Feature(feature) => features::type_name(feature),
@@ -708,7 +703,7 @@ pub fn is_a(thing: &Thing, class: &str) -> bool {
         || class == "object"
         || match thing {
             Thing::Sheets(_) => class == "worksheets",
-            Thing::Drawing(..) | Thing::NewDrawing(_) => class == "shape",
+            Thing::Drawing(_) => class == "shape",
             Thing::Condition(_) => matches!(class, "colorscale" | "databar" | "top10"),
             Thing::Feature(feature) => features::is_a(feature, class),
             _ => false,
@@ -723,11 +718,9 @@ pub fn is_same(a: &Thing, b: &Thing) -> bool {
         (Thing::Name(a, b), Thing::Name(c, d)) => (a, b) == (c, d),
         (Thing::Feature(a), Thing::Feature(b)) => features::is_same(a, b),
         (Thing::Range(a), Thing::Range(b)) => Rc::ptr_eq(&a.areas, &b.areas),
-        (Thing::NewDrawing(a), Thing::NewDrawing(b)) | (Thing::NewChart(a), Thing::NewChart(b)) => {
-            a == b
-        }
+        (Thing::Drawing(a), Thing::Drawing(b)) | (Thing::Chart(a), Thing::Chart(b)) => a == b,
+        (Thing::ChartPart(a), Thing::ChartPart(b)) => a.is_same(b),
         (Thing::Pivot(a), Thing::Pivot(b)) => a == b,
-        (Thing::Drawing(a, b, c), Thing::Drawing(d, e, f)) => (a, b, c) == (d, e, f),
         _ => false,
     }
 }
@@ -842,15 +835,9 @@ impl Machine<'_> {
                     false => self.shapes_get(*sheet, name, args),
                 }
             }
-            Thing::Drawing(sheet, drawing, nth) => self.drawing_get(*sheet, drawing, *nth, name),
-            Thing::NewDrawing(at) => self.new_drawing_get(*at, name),
-            Thing::Chart(..) | Thing::NewChart(_) => self.chart_get(thing, name, args),
-            Thing::ChartTitle(chart) => self.chart_title_get(chart, name),
-            Thing::ChartLegend(_) | Thing::ChartAxis(..) | Thing::AxisTitle(..) => {
-                self.chart_part_get(thing, name)
-            }
-            Thing::SeriesList(at) => self.series_list_get(*at, name, args),
-            Thing::Series(at, nth) => self.series_get(*at, *nth, name),
+            Thing::Drawing(at) => self.drawing_get(*at, name, args),
+            Thing::Chart(_) => self.chart_get(thing, name, args),
+            Thing::ChartPart(part) => self.chart_part_get(part, name, args),
             Thing::ConditionColor(at, nth) => match name {
                 "formatcolor" | "barcolor" => object(Thing::ConditionColor(*at, *nth)),
                 _ => no_member(),
@@ -904,17 +891,9 @@ impl Machine<'_> {
             Thing::SortField(sheet, at) => self.sort_field_put(*sheet, *at, name, value),
             Thing::SortColor(sheet, at) => self.sort_color_put(*sheet, *at, name, value),
             Thing::Page(sheet) => self.page_put(*sheet, name, value),
-            Thing::Drawing(sheet, drawing, nth) => {
-                self.excel.book.guard_part(*sheet, "objects")?;
-                self.drawing_put(*sheet, drawing, *nth, name, value)
-            }
-            Thing::NewDrawing(at) => self.new_drawing_put(*at, name, value),
-            Thing::Chart(..) | Thing::NewChart(_) => self.chart_put(thing, name, value),
-            Thing::ChartTitle(chart) => self.chart_title_put(chart, name, value),
-            Thing::ChartLegend(at) => self.chart_legend_put(*at, name, value),
-            Thing::ChartAxis(at, axis) => self.chart_axis_put(*at, *axis, name, value),
-            Thing::AxisTitle(at, axis) => self.axis_title_put(*at, *axis, name, value),
-            Thing::Series(at, nth) => self.series_put(*at, *nth, name, value),
+            Thing::Drawing(at) => self.drawing_put(*at, name, value),
+            Thing::Chart(_) => self.chart_put(thing, name, args, value),
+            Thing::ChartPart(part) => self.chart_part_put(part, name, value),
             Thing::ConditionColor(at, nth) => self.condition_color_put(*at, *nth, name, value),
             Thing::Pivot(part) => self.pivot_put(part, name, args, value),
             Thing::Feature(feature) => self.feature_put(feature, name, value),

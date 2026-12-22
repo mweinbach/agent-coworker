@@ -618,7 +618,7 @@ impl Editor<'_> {
             );
         let clip = DrawingClip {
             name: label.unwrap_or("Picture 1").to_owned(),
-            anchor: drawings::new_anchor(picture, (0, 0), (width, height))
+            anchor: drawings::new_anchor(picture, (0, 0), (0.0, 0.0), (width, height))
                 .with("xmlns:r", RELATIONSHIPS)
                 .to_xml(),
             width,

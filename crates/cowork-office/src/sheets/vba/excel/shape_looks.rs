@@ -74,7 +74,7 @@ const DASHES: [&str; 12] = [
 ];
 
 /// The places of the colors of the theme by their number for shapes, which starts at 1.
-const THEME: [usize; 16] = [1, 0, 3, 2, 4, 5, 6, 7, 8, 9, 10, 11, 1, 0, 3, 2];
+pub(super) const THEME: [usize; 16] = [1, 0, 3, 2, 4, 5, 6, 7, 8, 9, 10, 11, 1, 0, 3, 2];
 
 impl Machine<'_> {
     /// What Characters or TextRange means with its arguments.

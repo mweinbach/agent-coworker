@@ -223,6 +223,7 @@ impl Editor<'_> {
             }
             Action::AddChart { .. } => self.add_chart(action),
             Action::ChangeChart { .. } => self.change_chart(action),
+            Action::FormatChart(change) => self.format_chart(change),
             Action::PlaceDrawing { .. } => self.place_drawing(action),
             Action::CopyDrawing {
                 sheet,
@@ -1254,6 +1255,7 @@ impl Editor<'_> {
     fn add_chart(&mut self, action: &Action) -> Result<String, String> {
         let Action::AddChart {
             sheet,
+            name,
             kind,
             range,
             series,
@@ -1262,6 +1264,8 @@ impl Editor<'_> {
             x_title,
             y_title,
             at,
+            dx,
+            dy,
             width,
             height,
             legend,
@@ -1285,7 +1289,16 @@ impl Editor<'_> {
         }
         let sheet = self.sheet(sheet)?;
         self.xml(sheet)?;
-        let data = self.chart_series(sheet, kind == "scatter", range, series, categories)?;
+        let is_empty = range.is_none() && series.as_ref().is_some_and(Vec::is_empty);
+        let data = if is_empty {
+            Some(ChartSource {
+                series: Vec::new(),
+                categories: None,
+                points: 0,
+            })
+        } else {
+            self.chart_series(sheet, kind == "scatter", range, series, categories)?
+        };
         let data = data.ok_or("A chart needs a \"range\", or \"series\" with \"values\".")?;
         if range.is_none() && matches!(kind.as_str(), "pie" | "doughnut") && data.series.len() > 1 {
             return Err("A round chart shows one series.".into());
@@ -1328,7 +1341,11 @@ impl Editor<'_> {
         const TYPE: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
         let part = self.file.package.free_name("xl/charts/chart", "xml");
         self.file.package.add_part(&part, TYPE, xml)?;
-        let name = self.place_chart(sheet, &part, from, size)?;
+        if ![dx, dy].iter().all(|d| (0.0..=10_000.0).contains(*d)) {
+            return Err("\"dx\" and \"dy\" are points from the corner of the cell.".into());
+        }
+        let offset = (*dx, *dy);
+        let name = self.place_chart(sheet, &part, from, offset, size, name.as_deref())?;
         Ok(format!(
             "Added {name} at {}.",
             self.name_of(sheet, Area::cell(from.0, from.1))
@@ -1373,7 +1390,9 @@ impl Editor<'_> {
         sheet: usize,
         part: &str,
         from: (u32, u32),
+        offset: (f64, f64),
         size: (f64, f64),
+        name: Option<&str>,
     ) -> Result<String, String> {
         let drawing = self.drawing_part(sheet)?;
         let id = self
@@ -1387,7 +1406,8 @@ impl Editor<'_> {
                 last = last.max(e.index("id").unwrap_or(0));
             }
         });
-        let name = format!("Chart {last}");
+        let name = name.map(str::trim).filter(|n| !n.is_empty());
+        let name = name.map_or_else(|| format!("Chart {last}"), str::to_owned);
         let e = |name: &str| element("xdr:", name);
         let frame = e("graphicFrame")
             .with("macro", "")
@@ -1413,7 +1433,7 @@ impl Editor<'_> {
                         ),
                 ),
             );
-        let anchor = new_anchor(frame, from, size);
+        let anchor = new_anchor(frame, from, offset, size);
         doc.root.push(anchor);
         self.file.package.set(&drawing, doc.to_xml());
         Ok(name)

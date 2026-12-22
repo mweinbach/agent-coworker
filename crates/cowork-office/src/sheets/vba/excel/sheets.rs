@@ -23,7 +23,7 @@ impl Machine<'_> {
         match name {
             "" | "name" | "fullname" => Ok(self.excel.file_name.as_str().into()),
             "path" => Ok("".into()),
-            "codename" => Ok(self.excel.workbook_module.as_str().into()),
+            "codename" => Ok(self.module_name(&self.excel.workbook_module)),
             "sheets" => self.sheet_list(SheetKind::All, args),
             "worksheets" => self.sheet_list(SheetKind::Worksheets, args),
             "charts" => self.sheet_list(SheetKind::Charts, args),
@@ -173,6 +173,12 @@ impl Machine<'_> {
                 };
                 object(Thing::Sheet(found))
             }
+            "add" | "add2" if *kind == SheetKind::Charts => {
+                let [before, after, _, _] =
+                    args.bind(["before", "after", "count", "newlayout"])?;
+                let position = self.position(&before, &after)?;
+                self.add_chart_sheet(position)
+            }
             "add" | "add2" => {
                 let [before, after, count, kind] =
                     args.bind(["before", "after", "count", "type"])?;
@@ -258,7 +264,7 @@ impl Machine<'_> {
     }
 
     /// A name for a new sheet that no sheet has.
-    fn free_name(&self, base: &str) -> String {
+    pub(super) fn free_name(&self, base: &str) -> String {
         let model = &self.excel.book.model;
         let mut number = 1;
         loop {
@@ -275,13 +281,10 @@ impl Machine<'_> {
         let all = Area::new((0, 0), (MAX_ROWS - 1, MAX_COLS - 1));
         match name {
             "name" => Ok(self.excel.book.model.sheets[index].name.as_str().into()),
-            "codename" => Ok(self
-                .excel
-                .sheet_modules
-                .get(&id)
-                .cloned()
-                .unwrap_or_default()
-                .into()),
+            "codename" => {
+                let own = self.excel.sheet_modules.get(&id);
+                Ok(self.module_name(own.map_or("", String::as_str)))
+            }
             "index" => Ok((index + 1).into()),
             "type" => Ok(Value::Long(-4167)),
             "parent" => object(Thing::Workbook),
@@ -322,7 +325,12 @@ impl Machine<'_> {
                 if self.excel.book.model.sheets[index].visibility != Visibility::Visible {
                     return Err(Fault::excel("A hidden sheet cannot be selected."));
                 }
-                if replaces {
+                // Sheets that are selected together stay so when another of them comes to the front.
+                let stays = name == "activate" && self.excel.chosen_sheets.contains(&id);
+                if stays {
+                    self.excel.active = id;
+                    self.excel.shapes.chosen = None;
+                } else if replaces {
                     self.show_sheet(id);
                 } else {
                     for id in [self.excel.active, id] {
@@ -625,16 +633,21 @@ impl Machine<'_> {
             number += 1;
         };
         let new = self.excel.book.copy_sheet(id, &name, position)?;
-        let drawings = self.excel.book.sheet(new)?.drawings.len();
-        self.excel.old_drawings.insert(new, drawings);
         self.show_sheet(new);
         Ok(())
     }
 
+    /// The name of a module as people see it, from the one in lower case.
+    fn module_name(&self, lower: &str) -> Value {
+        let known = self.modules.iter().find(|m| *m.name.lower == *lower);
+        known.map_or("", |m| &*m.name.shown).into()
+    }
+
     /// Makes a sheet the active one, and the only one that is selected.
-    fn show_sheet(&mut self, id: u32) {
+    pub(super) fn show_sheet(&mut self, id: u32) {
         self.excel.active = id;
         self.excel.shapes.chosen = None;
+        self.excel.active_chart = None;
         self.excel.chosen_sheets = vec![id];
     }
 

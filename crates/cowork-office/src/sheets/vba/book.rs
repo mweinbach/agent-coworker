@@ -21,6 +21,7 @@ use crate::sheets::model::{
     Area, Cell, ColumnSpan, MAX_COLS, MAX_ROWS, Sheet, Table, Value, Workbook, cell_name,
 };
 use crate::sheets::numfmt::NumberFormat;
+use crate::sheets::xml::Element;
 
 /// Cells that one statement may write.
 pub const MAX_WRITE: u64 = 1_000_000;
@@ -44,6 +45,8 @@ pub struct Book<'a> {
     log: Vec<Json>,
     /// How many operations the file has seen.
     applied: usize,
+    /// Whether the file has seen some that the workbook in memory has not.
+    is_behind: bool,
     /// Written cells that are not in the log yet, by sheet, row, and column.
     cells: BTreeMap<(u32, u32, u32), Json>,
     /// Looks that are not in the log yet.
@@ -101,6 +104,7 @@ impl<'a> Book<'a> {
             model,
             log: Vec::new(),
             applied: 0,
+            is_behind: false,
             cells: BTreeMap::new(),
             looks: Vec::new(),
             stale: Vec::new(),
@@ -149,7 +153,10 @@ impl<'a> Book<'a> {
 
     /// The cells that changed since the last time, or none while nobody asked for them.
     pub fn take_touched(&mut self) -> Vec<(u32, Area)> {
-        self.touched.as_mut().map(std::mem::take).unwrap_or_default()
+        self.touched
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     pub fn has_touched(&self) -> bool {
@@ -390,7 +397,9 @@ impl<'a> Book<'a> {
         let own = sheet.cell(row, col).and_then(Cell::array);
         let around = || {
             let mut arrays = self.arrays.iter();
-            arrays.find(|a| a.0 == index && a.1.contains(row, col)).map(|a| a.1)
+            arrays
+                .find(|a| a.0 == index && a.1.contains(row, col))
+                .map(|a| a.1)
         };
         Ok(own.or_else(around).map(|area| {
             let first = sheet.cell(area.top, area.left);
@@ -608,6 +617,28 @@ impl<'a> Book<'a> {
         Ok(())
     }
 
+    /// Applies an operation to the file only. The workbook is read again when something asks for
+    /// what the operation changed, as charts are given one look after the other.
+    pub fn apply_behind(&mut self, op: Json) -> Res<()> {
+        self.guard(&op)?;
+        self.catch_up()?;
+        if let Err(error) = self.file.apply(&op) {
+            self.reopen()?;
+            return Err(failed(error));
+        }
+        self.log.push(op);
+        self.applied = self.log.len();
+        self.is_behind = true;
+        Ok(())
+    }
+
+    /// Everything that the file says about a chart.
+    pub fn chart(&mut self, id: u32, name: &str, nth: usize) -> Res<Element> {
+        self.catch_up()?;
+        let index = self.index(id)?;
+        self.file.chart(index, name, nth).map_err(failed)
+    }
+
     /// Writes an operation down whose effect is not in the workbook in memory, and gives its place.
     /// It must not depend on values or looks that are written later.
     pub fn note(&mut self, op: Json) -> usize {
@@ -654,7 +685,8 @@ impl<'a> Book<'a> {
 
     /// Reads the workbook again after operations that were only written down.
     pub fn refresh(&mut self) -> Res<()> {
-        if self.applied == self.log.len() && self.cells.is_empty() && self.looks.is_empty() {
+        let is_known = self.applied == self.log.len() && !self.is_behind;
+        if is_known && self.cells.is_empty() && self.looks.is_empty() {
             return Ok(());
         }
         self.catch_up()?;
@@ -678,6 +710,7 @@ impl<'a> Book<'a> {
 
     fn reload(&mut self) -> Res<()> {
         self.model = self.file.read().map_err(failed)?;
+        self.is_behind = false;
         self.stale.clear();
         self.typed.clear();
         self.styles.clear();

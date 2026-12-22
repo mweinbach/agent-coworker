@@ -6,12 +6,12 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value as Json;
 
 use super::DrawingClip;
-use super::filter::ColumnFilter;
 use super::checks::CheckMore;
+use super::filter::ColumnFilter;
+use super::outline::OutlineChange;
 use super::page::PageMore;
 use super::shapes::ShapeLook;
 use super::view::ViewMore;
-use super::outline::OutlineChange;
 use crate::sheets::pivot::change::Wish;
 
 /// Tells a field that is null from one that is missing.
@@ -417,6 +417,7 @@ pub enum Action {
     },
     AddChart {
         sheet: Option<String>,
+        name: Option<String>,
         #[serde(rename = "type")]
         kind: String,
         range: Option<String>,
@@ -426,6 +427,10 @@ pub enum Action {
         x_title: Option<String>,
         y_title: Option<String>,
         at: Option<String>,
+        #[serde(default)]
+        dx: f64,
+        #[serde(default)]
+        dy: f64,
         width: Option<f64>,
         height: Option<f64>,
         legend: Option<String>,
@@ -456,6 +461,7 @@ pub enum Action {
         #[serde(default, deserialize_with = "present")]
         number_format: Option<Option<String>>,
     },
+    FormatChart(Box<super::chart_parts::ChartChange>),
     PlaceDrawing {
         sheet: Option<String>,
         name: String,
@@ -860,12 +866,17 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "add_chart",
         r#"{"op":"add_chart","sheet":"Budget","type":"column","title":"Costs by month","categories":"Budget!A2:A13","series":[{"name":"Budget!B1","values":"Budget!B2:B13"}],"at":"H2","width":480,"height":280}"#,
-        r#"Types: column, bar, line, area, pie, doughnut, scatter. Instead of "series" and "categories", "range" can name a block such as "Budget!A1:C13" with labels in its first column and names in its first row, or parts of it such as "Budget!A1:A13,C1:C13". Optional: x_title, y_title, legend (top, bottom, left, right, none), stacked, labels, number_format, and a "color" for a series. Sizes are in points."#,
+        r#"Types: column, bar, line, area, pie, doughnut, scatter. Instead of "series" and "categories", "range" can name a block such as "Budget!A1:C13" with labels in its first column and names in its first row, or parts of it such as "Budget!A1:A13,C1:C13". An empty list for "series" makes a chart that gets its data later. Optional: name, x_title, y_title, legend (top, bottom, left, right, none), stacked, labels, number_format, a "color" for a series, and "dx" and "dy" for the distance from the corner of the cell. Sizes are in points."#,
     ),
     (
         "change_chart",
         r#"{"op":"change_chart","sheet":"Budget","name":"Chart 1","type":"line","title":"Costs so far","range":"Budget!A1:B13"}"#,
         r##"Give only what changes: "type", "title", "x_title", and "y_title" (null removes one), "legend", "labels" (true or false), "number_format", and the data as in add_chart. "colors" has one color for each series, or for each slice of a round chart, such as ["#1F4E78", null]; null keeps one. Everything else stays where the new type has it."##,
+    ),
+    (
+        "format_chart",
+        r##"{"op":"format_chart","sheet":"Budget","name":"Chart 1","part":"y_axis","min":0,"max":500,"major":100,"number_format":"#,##0"}"##,
+        r##"Changes one "part" of a chart. chart_area, plot_area, legend ("place"), title, x_title, y_title ("text"), and all other parts take "fill", "line", "line_width", "dash" (solid, dot, dash, dash_dot, long_dash), and "font" ({"bold","italic","underline","size","color","font"}). x_axis, y_axis, second_x_axis, and second_y_axis also take "min", "max", "major", "minor", "log" (null means automatic), "number_format", "reversed", "hidden", "gridlines", "minor_gridlines", "tick_labels" (next_to, low, high, none), "ticks", "minor_ticks" (none, in, out, cross), "crosses" (a number, auto, min, max), and "rotation". x_gridlines and y_gridlines have a line. series needs "series" (1, 2, ...), or "add":true, and takes "text" (its name), "values" and "categories" (a range or a list), "type" (column, line, or area for this series alone), "axis" (first or second), "smooth", "marker", "marker_size", "marker_fill", and "point" for one point. labels needs "series" and takes "show" (any of value, category, series, percent, legend_key), "position", "separator", and "number_format". trendline needs "series" and "add":true or "trendline":1, and takes "type" (linear, exponential, logarithmic, polynomial, power, moving_average), "order", "period", "forward", "backward", "intercept", "equation", and "r_squared". group takes "stacking" (none, stacked, percent), "gap", "overlap", "hole", "angle", "markers", "lines", and "smooth" for all series of one type. "delete":true removes a series, its labels, or a trendline. chart takes "style" (1 to 48), "blanks" (gap, zero, or span for empty cells), and "hidden_cells" (whether they count)."##,
     ),
     (
         "place_drawing",
@@ -935,7 +946,7 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "page_setup",
         r#"{"op":"page_setup","sheet":"Budget","orientation":"landscape","fit_width":1,"fit_height":0,"repeat_rows":"1:1"}"#,
-        r#"Optional: paper (letter, a4, ...), scale, print_area, repeat_columns, gridlines, center, center_vertically, header, footer, margins in inches such as {"left": 0.5, "header": 0.3}, headings, black_and_white, draft, across_first, first_page, row_breaks such as [20, 40] and column_breaks such as ["F"] for the rows and columns that start a page (they replace the old ones), and no_fit to use scale again. 0 pages means as many as needed. "none" ends repeat_rows and repeat_columns."#,
+        r#"Optional: paper (letter, a4, ...), scale, print_area (one or more ranges with commas between), repeat_columns, gridlines, center, center_vertically, header, footer, margins in inches such as {"left": 0.5, "header": 0.3}, headings, black_and_white, draft, across_first, first_page, row_breaks such as [20, 40] and column_breaks such as ["F"] for the rows and columns that start a page (they replace the old ones), and no_fit to use scale again. 0 pages means as many as needed. "none" ends repeat_rows and repeat_columns."#,
     ),
 ];
 

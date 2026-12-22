@@ -10,6 +10,7 @@ use crate::sheets::formula::{Scope, recalculate};
 use crate::sheets::model::{Borders, Edge, Style, Workbook};
 use crate::sheets::styles::Change;
 use crate::sheets::xlsx::KnownParts;
+use crate::sheets::xml::Element;
 
 pub struct LiveEdit<'a>(Editor<'a>);
 
@@ -25,6 +26,12 @@ impl<'a> LiveEdit<'a> {
             self.0.apply(&op)?;
         }
         Ok(())
+    }
+
+    /// The part of the file with a chart, which says more about it than the workbook does.
+    pub fn chart(&mut self, sheet: usize, name: &str, nth: usize) -> Result<Element, String> {
+        let part = self.0.chart_part(sheet, name, Some(nth))?;
+        Ok(self.0.document(&part)?.root)
     }
 
     /// The workbook as it is now, with the values that its formulas have.

@@ -2,12 +2,13 @@
 
 use super::chart::{self, KINDS, NewChart, NewSeries};
 use super::chart_look::{Look, axes_of};
+use super::chart_plots::has_text;
 use super::objects::{CHART_SPACE, ChartSource, DRAWING_MAIN, DRAWING_SPACE, EMU_PER_POINT};
 use super::ops::Action;
 use super::{Editor, element};
 use crate::sheets::drawings::{is_shown, name_of};
 use crate::sheets::layout::{Metrics, drawing_rect};
-use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, Value, Workbook};
+use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS};
 use crate::sheets::package::Package;
 use crate::sheets::xml::Element;
 
@@ -118,18 +119,23 @@ pub fn find(
 }
 
 /// The entry for something new, with its corner in a cell.
-pub fn new_anchor(content: Element, from: (u32, u32), size: (f64, f64)) -> Element {
+pub fn new_anchor(
+    content: Element,
+    from: (u32, u32),
+    offset: (f64, f64),
+    size: (f64, f64),
+) -> Element {
     let e = |name: &str| element("xdr:", name);
-    let number = |name: &str, value: u32| e(name).with_text(&value.to_string());
+    let number = |name: &str, value: i64| e(name).with_text(&value.to_string());
     e("oneCellAnchor")
         .with("xmlns:xdr", DRAWING_SPACE)
         .with("xmlns:a", DRAWING_MAIN)
         .with_child(
             e("from")
-                .with_child(number("col", from.1))
-                .with_child(number("colOff", 0))
-                .with_child(number("row", from.0))
-                .with_child(number("rowOff", 0)),
+                .with_child(number("col", from.1.into()))
+                .with_child(number("colOff", emu(offset.0)))
+                .with_child(number("row", from.0.into()))
+                .with_child(number("rowOff", emu(offset.1))),
         )
         .with_child(e("ext").with("cx", emu(size.0)).with("cy", emu(size.1)))
         .with_child(content)
@@ -244,7 +250,7 @@ pub fn is_axis(e: &Element) -> bool {
 }
 
 /// The type of a plot, as operations name it.
-fn kind_of(plot: &Element) -> Option<&'static str> {
+pub fn kind_of(plot: &Element) -> Option<&'static str> {
     Some(match plot.local() {
         "barChart" if plot.child_val("barDir").as_deref() == Some("bar") => "bar",
         "barChart" => "column",
@@ -286,16 +292,15 @@ fn own_color(ser: &Element) -> Option<String> {
     Some(format!("#{color}"))
 }
 
-fn read_series(plots: &[Element]) -> Result<ChartSource, String> {
+fn read_series(plots: &[Element]) -> ChartSource {
     let mut source = ChartSource {
         series: Vec::new(),
         categories: None,
         points: 0,
     };
     for ser in plots.iter().flat_map(|p| p.all("ser")) {
-        let values = reference_of(ser, ["val", "yVal"]).ok_or(
-            "The values of this chart do not come from cells. Give its data with \"range\" as well.",
-        )?;
+        // Values that stand in the chart itself are put back by keep_lists.
+        let values = reference_of(ser, ["val", "yVal"]).unwrap_or_default();
         let points = values
             .rsplit('!')
             .next()
@@ -314,10 +319,38 @@ fn read_series(plots: &[Element]) -> Result<ChartSource, String> {
             color: own_color(ser),
         });
     }
-    if source.series.is_empty() {
-        return Err("This chart has no series. Give its data with \"range\" as well.".into());
+    source
+}
+
+/// Puts values and categories that stand in the chart itself, and not in cells, into the series
+/// of a new type.
+fn keep_lists(area: &mut Element, old: &[Element]) {
+    let Some(plot) = area.elements_mut().find(|e| is_plot(e)) else {
+        return;
+    };
+    let is_scatter = plot.local() == "scatterChart";
+    let own = if is_scatter {
+        ["xVal", "yVal"]
+    } else {
+        ["cat", "val"]
+    };
+    let new = plot.elements_mut().filter(|e| e.local() == "ser");
+    for (new, old) in new.zip(old.iter().flat_map(|p| p.all("ser"))) {
+        for (own, names) in own.into_iter().zip([["cat", "xVal"], ["val", "yVal"]]) {
+            if reference_of(old, names).is_some() {
+                continue;
+            }
+            let list = names.iter().find_map(|n| old.child(n));
+            if own != "cat" && own != "xVal" || list.is_some() {
+                new.remove_all(own);
+            }
+            if let Some(list) = list {
+                let mut list = list.clone();
+                list.name = format!("{}{own}", list.prefix());
+                new.insert_ordered(list, SERIES);
+            }
+        }
     }
-    Ok(source)
 }
 
 /// Puts other data into the series of a plot, which keep their look.
@@ -537,19 +570,6 @@ fn corner(metrics: &Metrics, (x, y): (f64, f64)) -> [(&'static str, i64); 4] {
     ]
 }
 
-fn has_text(book: &Workbook, reference: Option<&String>) -> bool {
-    let place = reference.and_then(|r| {
-        let (sheet, address) = super::split_range(r).ok()?;
-        let area = Area::parse(&address.replace('$', ""))?;
-        Some((book.sheet_index(&sheet?)?, area))
-    });
-    place.is_some_and(|(sheet, area)| {
-        let rows = book.sheets[sheet].rows.range(area.top..=area.bottom);
-        rows.flat_map(|(_, row)| row.cells_in(area.left, area.right))
-            .any(|(_, cell)| matches!(cell.value, Value::Text(_)))
-    })
-}
-
 impl Editor<'_> {
     fn find_drawing(
         &mut self,
@@ -662,6 +682,30 @@ impl Editor<'_> {
         ))
     }
 
+    /// The part of the file that a chart is in.
+    pub fn chart_part(
+        &mut self,
+        sheet: usize,
+        name: &str,
+        nth: Option<usize>,
+    ) -> Result<String, String> {
+        let found = self.find_drawing(sheet, name, nth)?;
+        let mut id = None;
+        if let Some(anchor) = self.document(&found.part)?.root.elements().nth(found.index) {
+            anchor.walk(&mut |e| {
+                if e.local() == "chart" && id.is_none() {
+                    id = e.rel_id("id");
+                }
+            });
+        }
+        let links = self.file.package.relationships(&found.part)?;
+        links
+            .into_iter()
+            .find(|l| Some(&l.id) == id.as_ref() && !l.external)
+            .map(|l| l.target)
+            .ok_or_else(|| format!("\"{name}\" is not a chart."))
+    }
+
     pub fn change_chart(&mut self, action: &Action) -> Result<String, String> {
         let Action::ChangeChart {
             sheet,
@@ -691,21 +735,7 @@ impl Editor<'_> {
             ));
         }
         let sheet = self.sheet(sheet)?;
-        let found = self.find_drawing(sheet, name, *nth)?;
-        let mut id = None;
-        if let Some(anchor) = self.document(&found.part)?.root.elements().nth(found.index) {
-            anchor.walk(&mut |e| {
-                if e.local() == "chart" && id.is_none() {
-                    id = e.rel_id("id");
-                }
-            });
-        }
-        let links = self.file.package.relationships(&found.part)?;
-        let part = links
-            .into_iter()
-            .find(|l| Some(&l.id) == id.as_ref() && !l.external)
-            .map(|l| l.target)
-            .ok_or_else(|| format!("\"{name}\" is not a chart."))?;
+        let part = self.chart_part(sheet, name, *nth)?;
         let mut doc = self.document(&part)?;
         let root = {
             let mut root = doc.root.clone();
@@ -753,10 +783,8 @@ impl Editor<'_> {
             )?;
             let given =
                 self.chart_series(sheet, new_kind == "scatter", range, series, categories)?;
-            let source = match given {
-                Some(source) => source,
-                None => read_series(&plots)?,
-            };
+            let is_given = given.is_some();
+            let source = given.unwrap_or_else(|| read_series(&plots));
             let points = source.points.min(200) as usize;
             let mut new = NewChart {
                 kind: new_kind,
@@ -773,13 +801,17 @@ impl Editor<'_> {
             let area = body.child_mut("plotArea").ok_or("The chart has no plot.")?;
             if is_same_kind {
                 let book = self.file.read()?;
-                let has_text = has_text(&book, new.categories.as_ref());
+                let categories = new.categories.as_deref();
+                let has_text = categories.is_some_and(|c| has_text(&book, c));
                 if let Some(plot) = area.elements_mut().find(|e| is_plot(e)) {
                     change_data(plot, &new, points, has_text, &root);
                 }
             } else {
                 let is_round = new.is_round();
                 change_kind(area, &mut new, points, &root);
+                if !is_given {
+                    keep_lists(area, &plots);
+                }
                 // Without a legend, nothing says what the slices are.
                 if is_round && body.child("legend").is_none() {
                     body.insert_ordered(fitting(chart::legend("b"), &root), CHART);

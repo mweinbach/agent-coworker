@@ -79,7 +79,7 @@ impl Machine<'_> {
             let sheet = book.sheet(target.sheet)?;
             for (row, col) in cells_of(place) {
                 let style = book.model.style(sheet.style_at(row, col));
-                old.push((row, col, style.borders.clone()));
+                old.push((row, col, style.borders));
             }
         }
         self.copy_cells(source, target, "all")?;

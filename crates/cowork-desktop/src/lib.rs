@@ -500,14 +500,26 @@ fn scene_comparison_csv(state: &mut AppState) {
 /// `menu`, `numbers`, `fill`, `chart`, `chart-kinds`, or `chart-insert`.
 fn scene_sheet_editor(state: &mut AppState) {
     scene_comparison(state);
-    let book = match views::preview::sheet::sample_book() {
+    let pose = std::env::var("COWORK_SCENE_SHEET").unwrap_or_default();
+    let has_macros = pose.starts_with("macro");
+    let book = if has_macros {
+        views::preview::sheet::sample_with_macros()
+    } else {
+        views::preview::sheet::sample_book()
+    };
+    let name = if has_macros {
+        "Budget.xlsm"
+    } else {
+        "Budget.xlsx"
+    };
+    let book = match book {
         Ok(book) => book,
         Err(err) => return eprintln!("Could not build the sample workbook: {err}"),
     };
     let preview = state::FilePreviewState {
         workspace_id: "ws-demo".into(),
-        path: "Budget.xlsx".into(),
-        title: "Budget.xlsx".into(),
+        path: name.into(),
+        title: name.into(),
         is_binary: true,
         spreadsheet: Some(book),
         ..Default::default()
@@ -516,7 +528,6 @@ fn scene_sheet_editor(state: &mut AppState) {
         preview,
     ))));
     state.shell_ui.preview_maximized = true;
-    let pose = std::env::var("COWORK_SCENE_SHEET").unwrap_or_default();
     views::preview::sheet::pose_sample(state, &pose);
 }
 

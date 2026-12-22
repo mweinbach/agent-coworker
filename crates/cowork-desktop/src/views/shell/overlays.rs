@@ -196,7 +196,7 @@ pub(crate) fn extract_external_url_domain(raw_url: &str) -> String {
 
 /// Wraps modal content (and optional description) with padding matching `Dialog`'s header
 /// so wrapped descriptions and footers never clip or sit flush against modal borders.
-fn padded_dialog_body(desc: Option<&str>, content: El, t: &ThemeTokens) -> El {
+pub(crate) fn padded_dialog_body(desc: Option<&str>, content: El, t: &ThemeTokens) -> El {
     let mut wrap = col()
         .w_full()
         .px(layout::SPACE_LG)
@@ -235,7 +235,7 @@ fn error_note(k: &Kit, t: &ThemeTokens, body: impl Into<String>) -> El {
 }
 
 /// The trailing button row of a dialog: actions pushed to the end.
-fn dialog_footer(actions: impl IntoIterator<Item = El>) -> El {
+pub(crate) fn dialog_footer(actions: impl IntoIterator<Item = El>) -> El {
     row()
         .w_full()
         .pt(layout::SPACE_XS)

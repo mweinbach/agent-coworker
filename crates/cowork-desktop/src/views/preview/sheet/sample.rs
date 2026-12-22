@@ -1,12 +1,15 @@
 //! The workbook of the "sheet-editor" scene.
 
 use std::path::Path;
+use std::sync::Arc;
 
+use cowork_office::sheets::model::{Anchor, AnchorPoint, MacroButton};
+use cowork_office::sheets::vba::{ModuleKind, sample::with_macros};
 use cowork_office::sheets::write::blank_xlsx;
 use cowork_office::sheets::{convert::edit_file, edit::parse_ops};
 use serde_json::{Value, json};
 
-use super::{Menu, Mode, SpreadsheetPreviewData, read_spreadsheet, view_mut};
+use super::{Menu, Mode, SpreadsheetPreviewData, macros, read_spreadsheet, view_mut};
 use crate::state::AppState;
 
 pub(crate) fn sample_book() -> Result<SpreadsheetPreviewData, String> {
@@ -79,8 +82,71 @@ pub(crate) fn sample_book() -> Result<SpreadsheetPreviewData, String> {
     Ok(data)
 }
 
+const MACROS: &str = r##"Option Explicit
+
+' Adds sales tax to every cost, after asking.
+Public Sub AddTax()
+    Dim last As Long, at As Long
+    last = Cells(Rows.Count, 1).End(xlUp).Row
+    If MsgBox("Add 8% tax to " & (last - 2) & " months?", vbYesNo + vbQuestion, "Sales tax") = vbNo Then Exit Sub
+    For at = 2 To last - 1
+        Cells(at, 6).Value = Cells(at, 6).Value * 1.08
+    Next at
+End Sub
+
+Public Sub AskRate()
+    Dim rate As String
+    rate = InputBox("Which tax rate, in percent?", "Sales tax", "8")
+    If rate <> "" Then Range("I1").Value = Val(rate) / 100
+End Sub
+
+Public Sub PrintTotals()
+    Dim cell As Range
+    For Each cell In Range("A2:A7")
+        Debug.Print cell.Value, Format(cell.Offset(0, 5).Value, "#,##0.00")
+    Next cell
+End Sub
+
+Public Sub Fail()
+    Dim book As Object
+    Range("A1").Value = "Changed"
+    Set book = Workbooks.Open("C:\Prices.xlsx")
+End Sub
+"##;
+
+/// The same workbook with macros, and a button that runs one.
+pub(crate) fn sample_with_macros() -> Result<SpreadsheetPreviewData, String> {
+    let plain = sample_book()?;
+    let modules = [
+        ("ThisWorkbook", ModuleKind::Document, ""),
+        ("Module1", ModuleKind::Standard, MACROS),
+    ];
+    let file = with_macros(&plain.bytes, &modules)?;
+    let mut data = read_spreadsheet(Path::new("Budget.xlsm"), file, false)?;
+    data.file_version = plain.file_version;
+    if let Some(sheet) = Arc::make_mut(&mut data.book).sheets.first_mut() {
+        sheet.buttons.push(MacroButton {
+            macro_name: "Module1.AddTax".into(),
+            text: "Add tax".into(),
+            anchor: Anchor {
+                from: AnchorPoint {
+                    row: 11,
+                    ..Default::default()
+                },
+                to: None,
+                size: Some((60.0, 24.0)),
+            },
+            is_drawing: false,
+        });
+    }
+    Ok(data)
+}
+
 /// Shows a moment of using the editor.
 pub(crate) fn pose_sample(s: &mut AppState, pose: &str) {
+    if pose.starts_with("macro-") {
+        return macros::pose(s, pose);
+    }
     let Some(v) = view_mut(s) else { return };
     v.input.focused = true;
     v.choose((1, 1), if pose.is_empty() { (1, 1) } else { (4, 3) });

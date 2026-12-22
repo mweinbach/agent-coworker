@@ -1021,7 +1021,8 @@ pub(super) fn grid(v: &SheetView, k: &Kit, t: &ThemeTokens) -> El {
         .on_secondary_press_local(right_click);
     for (number, pane) in g.panes().iter().enumerate() {
         let drawings = v.drawings_in(&g, pane, number, t);
-        root = root.child(v.pane(&g, pane, t).children(drawings));
+        let buttons = v.macro_buttons_in(&g, pane, number, t);
+        root = root.child(v.pane(&g, pane, t).children(drawings).children(buttons));
     }
     root = root
         .children(v.headings(&g, true, t))

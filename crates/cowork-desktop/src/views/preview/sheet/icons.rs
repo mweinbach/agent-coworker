@@ -87,3 +87,8 @@ line_icon!(
     r#"<path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M8 17v-5"/><path d="M13 17V7"/><path d="M18 17v-8"/>"#
 );
 line_icon!(SUM, "sheet-sum", r#"<path d="M18 7V4H6l6 8-6 8h12v-3"/>"#);
+line_icon!(
+    MACRO,
+    "sheet-macro",
+    r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="m9 8 6 4-6 4Z"/>"#
+);

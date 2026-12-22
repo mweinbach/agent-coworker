@@ -4,12 +4,15 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::ast::{Argument, Binding, Expr, Procedure, ProcedureKind};
+use super::byte_text::{to_array, to_bytes};
 use super::constants;
 use super::convert::{self, Mixed, Operator, calculate, coerce, to_long};
 use super::excel;
 use super::fault::{Fault, Res};
 use super::functions;
+use super::interfaces::declared_class;
 use super::lexer::Name;
+use super::library;
 use super::machine::{Frame, Machine, Slot};
 use super::objects::{Content, Object};
 use super::project::ModuleKind;
@@ -108,10 +111,11 @@ pub enum Target {
         name: Name,
         args: Args,
     },
-    /// The Property Let or Set of a module that has no objects.
+    /// A property of a module that has no objects.
     Property {
         module: u32,
-        at: u32,
+        name: Name,
+        args: Args,
     },
     Value(Value),
 }
@@ -249,6 +253,7 @@ impl Machine<'_> {
         match &*name.lower {
             "collection" => Ok(Object::collection()),
             "dictionary" => Ok(functions::dictionary()),
+            class if let Some(object) = library::create(class) => Ok(object),
             _ => self.refuse(&format!("create objects of the class {}", name.shown)),
         }
     }
@@ -401,7 +406,11 @@ impl Machine<'_> {
                 return functions::call(self, at, &args).map(Target::Value);
             }
             Binding::Global | Binding::Own => {
-                let object = match (found, self.document(f.module)) {
+                let own = match self.module(f.module).kind {
+                    ModuleKind::Form => f.me.clone(),
+                    _ => self.document(f.module),
+                };
+                let object = match (found, own) {
                     (Binding::Own, Some(object)) => object,
                     _ => self.excel.application(),
                 };
@@ -451,6 +460,11 @@ impl Machine<'_> {
                 return self.index_written(f, target, written);
             }
         }
+        let declared = if self.has_interfaces {
+            declared_class(&target)
+        } else {
+            None
+        };
         let object = match self.read(target)? {
             Value::Object(object) => object,
             Value::Nothing => return Err(Fault::new(91)),
@@ -462,7 +476,14 @@ impl Machine<'_> {
         };
         if let Content::Instance { module, .. } = &object.content {
             let module = *module;
-            let own = f.module == module;
+            let implemented = if self.has_interfaces {
+                self.implemented(module, name, declared.as_deref())
+            } else {
+                None
+            };
+            // Such a procedure is private in its class.
+            let own = f.module == module || implemented.is_some();
+            let name = implemented.as_ref().unwrap_or(name);
             let kinds = [ProcedureKind::Sub, ProcedureKind::Function];
             if let Some(at) = self.find_procedure(module, name, &kinds, own)? {
                 return self
@@ -478,6 +499,9 @@ impl Machine<'_> {
                 self.make_object(&variable, module)?;
                 return self.index_written(f, Target::variable(variable), written);
             }
+            let args = self.args(f, written)?;
+            let name = name.clone();
+            return Ok(Target::Member { object, name, args });
         }
         if let Some(target) = self.reach_document_member(f, &object, name, written)? {
             return Ok(target);
@@ -562,7 +586,13 @@ impl Machine<'_> {
             },
             _ => return Ok(None),
         };
-        match self.look_up_outside(name) {
+        // An enumeration can be for its own module only.
+        let own = self.module(f.module);
+        let is_own = own.enumerations.iter().any(|e| e.lower == base_name.lower);
+        let found = is_own
+            .then(|| super::machine::in_module(own, f.module, name, true))
+            .flatten();
+        match found.or_else(|| self.look_up_outside(name)) {
             Some(found) => Ok(Some(found)),
             None => self.invalid(format!(
                 "\"{}.{}\" is not known.",
@@ -632,11 +662,11 @@ impl Machine<'_> {
                 let name = (!name.is_empty()).then_some(&name);
                 self.member(&object, name, args)
             }
-            Target::Property { module, at } => {
-                let name = self.module(module).procedures[at as usize].name.clone();
+            Target::Property { module, name, args } => {
                 let get = self.module(module).procedure(&name, &[ProcedureKind::Get]);
                 let get = get.ok_or_else(|| Fault::new(451))?;
-                self.invoke(module, get as u32, None, Vec::new())
+                let passed = self.passed(module, get, &args, None)?;
+                self.invoke(module, get as u32, None, passed)
             }
         }
     }
@@ -645,7 +675,7 @@ impl Machine<'_> {
     pub fn member(&mut self, object: &Rc<Object>, name: Option<&Name>, args: Args) -> Res {
         self.check_stack()?;
         let value = match &object.content {
-            Content::Instance { module, .. } => {
+            Content::Instance { module, form, .. } if form.is_none() || self.has(*module, name) => {
                 let module = *module;
                 let default = self.module(module).default_member.clone();
                 let Some(name) = name.or(default.as_ref()) else {
@@ -656,15 +686,16 @@ impl Machine<'_> {
                     ProcedureKind::Function,
                     ProcedureKind::Sub,
                 ];
-                let Some(at) = self.module(module).procedure(name, &kinds) else {
-                    return Err(unknown_member(name));
-                };
-                let passed = self.passed(module, at, &args, None)?;
-                return self.invoke(module, at as u32, Some(object.clone()), passed);
+                if let Some(at) = self.module(module).procedure(name, &kinds) {
+                    let passed = self.passed(module, at, &args, None)?;
+                    return self.invoke(module, at as u32, Some(object.clone()), passed);
+                }
+                let variable = self.public_variable(module, object, name)?;
+                variable.value.borrow().clone()
             }
-            Content::Excel(thing) => {
+            Content::Excel(_) => {
                 let name = name.map_or("", |n| &n.lower);
-                self.excel_get(thing, name, &args)
+                self.excel_get(object.known()?, name, &args)
                     .map_err(|fault| named(fault, name))?
             }
             _ => {
@@ -685,6 +716,28 @@ impl Machine<'_> {
             Value::Object(object) => self.member(&object, None, args),
             _ => Err(Fault::new(450)),
         }
+    }
+
+    /// A variable of a class that other modules can use as a member of its objects.
+    fn public_variable(
+        &mut self,
+        module: u32,
+        object: &Rc<Object>,
+        name: &Name,
+    ) -> Res<Rc<Variable>> {
+        let mut variables = self.module(module).variables.iter();
+        let at = variables.position(|v| v.is_public && v.name.lower == name.lower);
+        let at = at.ok_or_else(|| unknown_member(name))?;
+        self.module_variable(module, at as u32, Some(object))
+    }
+
+    /// Whether the module of a form has a member itself. The form has the others.
+    fn has(&self, module: u32, name: Option<&Name>) -> bool {
+        let module = self.module(module);
+        name.is_some_and(|name| {
+            module.variables.iter().any(|v| v.name.lower == name.lower)
+                || module.procedures.iter().any(|p| p.name.lower == name.lower)
+        })
     }
 
     /// Puts arguments in the order of the parameters of a procedure.
@@ -753,11 +806,42 @@ impl Machine<'_> {
             Target::Place { variable, path } => {
                 self.assign(f.module, &variable, &path, value, is_set)
             }
-            Target::Property { module, at } => {
-                let passed = vec![super::machine::Passed::Value(value)];
-                self.invoke(module, at, None, passed).map(|_| ())
+            Target::Property { module, name, args } => {
+                let put = self.module(module).procedure(&name, putting(is_set));
+                let Some(put) = put else {
+                    return self.invalid(format!("\"{}\" cannot be given a value.", name.shown));
+                };
+                let passed = self.passed(module, put, &args, Some(value))?;
+                self.invoke(module, put as u32, None, passed).map(|_| ())
             }
         }
+    }
+
+    /// Finds the property that a statement gives a value to, when its module has no objects.
+    pub fn reach_property(&mut self, f: &Frame, target: &Expr) -> Res<Option<Target>> {
+        let (callee, written) = match target {
+            Expr::Call(callee, written) => (&**callee, &**written),
+            _ => (target, &[][..]),
+        };
+        let (name, binding) = match callee {
+            Expr::Name(name, cell) => (name, Some(self.bind(f, name, cell)?)),
+            Expr::Member(base, name) => (name, self.reach_through_prefix(f, base, name)?),
+            _ => return Ok(None),
+        };
+        let Some(Binding::Procedure { module, .. }) = binding else {
+            return Ok(None);
+        };
+        let puts = [ProcedureKind::Let, ProcedureKind::Set];
+        let is_property = self.module(module).procedure(name, &puts).is_some();
+        // A function can still give an object that takes the value.
+        if self.module(module).is_class() || !is_property && !written.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Target::Property {
+            module,
+            name: name.clone(),
+            args: self.args(f, written)?,
+        }))
     }
 
     pub fn put_member(
@@ -769,35 +853,23 @@ impl Machine<'_> {
         is_set: bool,
     ) -> Res<()> {
         match &object.content {
-            Content::Instance { module, .. } => {
+            Content::Instance { module, form, .. } if form.is_none() || self.has(*module, name) => {
                 let module = *module;
                 let default = self.module(module).default_member.clone();
                 let Some(name) = name.or(default.as_ref()) else {
                     return Err(Fault::new(438));
                 };
-                let kinds: &[ProcedureKind] = if is_set {
-                    &[ProcedureKind::Set, ProcedureKind::Let]
-                } else {
-                    &[ProcedureKind::Let]
-                };
-                if let Some(at) = self.module(module).procedure(name, kinds) {
+                if let Some(at) = self.module(module).procedure(name, putting(is_set)) {
                     let passed = self.passed(module, at, args, Some(value))?;
                     self.invoke(module, at as u32, Some(object.clone()), passed)?;
                     return Ok(());
                 }
-                let variables = &self.module(module).variables;
-                let Some(at) = variables
-                    .iter()
-                    .position(|v| v.is_public && v.name.lower == name.lower)
-                else {
-                    return Err(unknown_member(name));
-                };
-                let variable = self.module_variable(module, at as u32, Some(object))?;
+                let variable = self.public_variable(module, object, name)?;
                 self.assign(module, &variable, &[], value, is_set)
             }
-            Content::Excel(thing) => {
+            Content::Excel(_) => {
                 let name = name.map_or("", |n| &n.lower);
-                self.excel_put(thing, name, args, value)
+                self.excel_put(object.known()?, name, args, value)
                     .map_err(|fault| named(fault, name))
             }
             _ => {
@@ -831,6 +903,11 @@ impl Machine<'_> {
                     )),
                     Value::Array(_) => {
                         variable.value.replace(loose(value));
+                        Ok(())
+                    }
+                    // An array of bytes takes a text apart.
+                    Value::Text(_) | Value::Bytes(_) if holds_bytes(variable) => {
+                        variable.value.replace(to_array(&to_bytes(&value)?)?);
                         Ok(())
                     }
                     _ => Err(Fault::new(13)),
@@ -914,6 +991,19 @@ fn loose(value: Value) -> Value {
     }
 }
 
+/// The kinds of procedures that take the new value of a property.
+fn putting(is_set: bool) -> &'static [ProcedureKind] {
+    if is_set {
+        &[ProcedureKind::Set, ProcedureKind::Let]
+    } else {
+        &[ProcedureKind::Let]
+    }
+}
+
+fn holds_bytes(variable: &Variable) -> bool {
+    matches!(&*variable.value.borrow(), Value::Array(a) if a.element == Type::Byte)
+}
+
 /// Copying an array that is shared needs memory, so there must be enough.
 fn check_shared(variable: &Variable) -> Res<()> {
     match &*variable.value.borrow() {
@@ -995,6 +1085,9 @@ pub fn change(
 fn is_same(a: &Rc<Object>, b: &Rc<Object>) -> bool {
     match (a.as_excel(), b.as_excel()) {
         (Some(a), Some(b)) => excel::is_same(a, b),
-        _ => Rc::ptr_eq(a, b),
+        _ => match (&a.content, &b.content) {
+            (Content::Form(form, a), Content::Form(other, b)) => form.id == other.id && a == b,
+            _ => Rc::ptr_eq(a, b),
+        },
     }
 }

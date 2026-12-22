@@ -1,5 +1,6 @@
 //! The functions of the language, by name.
 
+mod bytes;
 mod dates;
 mod information;
 mod math;
@@ -11,7 +12,8 @@ use super::fault::{Fault, Res};
 use super::machine::Machine;
 use super::value::Value;
 
-pub use information::short;
+pub use dates::{day_of_year, week};
+pub use information::{pause, short};
 pub use objects::{dictionary, get as object_get, put as object_put};
 
 type Run = fn(&mut Machine<'_>, &[Value]) -> Res;
@@ -32,10 +34,16 @@ const fn function(name: &'static str, parameters: &'static str, run: Run) -> Fun
     }
 }
 
-const TABLES: [&[Function]; 4] = [text::TABLE, math::TABLE, dates::TABLE, information::TABLE];
+const TABLES: [&[Function]; 5] = [
+    text::TABLE,
+    math::TABLE,
+    dates::TABLE,
+    information::TABLE,
+    bytes::TABLE,
+];
 
 /// Functions that get objects as they are, and not the values of their default members.
-const KEEP_OBJECTS: [&str; 9] = [
+const KEEP_OBJECTS: [&str; 11] = [
     "isobject",
     "typename",
     "array",
@@ -45,10 +53,12 @@ const KEEP_OBJECTS: [&str; 9] = [
     "callbyname",
     "ismissing",
     "isarray",
+    "load",
+    "unload",
 ];
 
 /// Functions that reach outside of the workbook, with what they would do.
-const REFUSED: [(&str, &str); 33] = [
+const REFUSED: [(&str, &str); 34] = [
     ("shell", "start programs (Shell)"),
     ("getobject", "use other programs (GetObject)"),
     ("sendkeys", "press keys (SendKeys)"),
@@ -71,16 +81,17 @@ const REFUSED: [(&str, &str); 33] = [
     ("getattr", "read files (GetAttr)"),
     ("setattr", "change files (SetAttr)"),
     ("freefile", "open files (FreeFile)"),
+    ("fileattr", "read files (FileAttr)"),
+    ("input", "read files (Input)"),
+    ("inputb", "read files (InputB)"),
     ("eof", "read files (EOF)"),
     ("lof", "read files (LOF)"),
     ("loc", "read files (Loc)"),
     ("reset", "close files (Reset)"),
-    ("loadpicture", "read files (LoadPicture)"),
     ("strptr", "use memory addresses (StrPtr)"),
     ("varptr", "use memory addresses (VarPtr)"),
     ("objptr", "use memory addresses (ObjPtr)"),
-    ("load", "show forms (Load)"),
-    ("unload", "show forms (Unload)"),
+    ("addressof", "use memory addresses (AddressOf)"),
     ("macscript", "run scripts (MacScript)"),
 ];
 
@@ -152,12 +163,10 @@ pub fn is_refused_class(name: &str) -> bool {
         "domdocument60",
         "internetexplorer",
         "htmldocument",
-        "regexp",
         "document",
         "mailitem",
         "presentation",
         "database",
-        "userform",
         "commandbar",
         "commandbarbutton",
         "commandbarcontrol",
@@ -173,11 +182,6 @@ pub fn is_refused_class(name: &str) -> bool {
         "paragraphs",
     ]
     .contains(&name)
-}
-
-/// The day of the year and the week of the year, for Format.
-pub fn week_parts(serial: f64) -> (i32, i32) {
-    (dates::day_of_year(serial), dates::week(serial, 0, 1))
 }
 
 /// The text of an argument, or a default when it is left out.

@@ -168,6 +168,8 @@ pub enum Step {
         start: Expr,
         length: Option<Expr>,
         value: Expr,
+        /// Whether the places are those of bytes, as with MidB.
+        in_bytes: bool,
     },
     /// `LSet` and `RSet`
     Align {
@@ -179,6 +181,8 @@ pub enum Step {
     Raise(Expr),
     RaiseEvent(Name, Vec<Argument>),
     Refused(&'static str),
+    /// `Stop`
+    Pause,
     Exit,
     End,
 }
@@ -235,6 +239,8 @@ pub struct Procedure {
     pub body: Vec<Statement>,
     /// Places for loops and With blocks.
     pub slots: u32,
+    /// The numbers of lines that have one, with the step that comes after it.
+    pub numbers: Vec<(usize, i32)>,
     /// Whether it is a procedure of a library outside of the file, which cannot be called.
     pub is_foreign: bool,
 }
@@ -242,6 +248,12 @@ pub struct Procedure {
 impl Procedure {
     /// The place of the variable that holds the result.
     pub const RESULT: u32 = 0;
+
+    /// The number of the last line before a step that has one, as Erl tells it.
+    pub fn line_number(&self, step: usize) -> i32 {
+        let before = self.numbers.partition_point(|(at, _)| *at <= step);
+        before.checked_sub(1).map_or(0, |at| self.numbers[at].1)
+    }
 
     pub fn has_result(&self) -> bool {
         matches!(self.kind, ProcedureKind::Function | ProcedureKind::Get)
@@ -283,9 +295,21 @@ pub struct Module {
     /// The member that is used when only the object is named.
     pub default_member: Option<Name>,
     pub enumerator: Option<Name>,
+    /// The types of names that are declared without one, by their first letter. The last one is for
+    /// letters outside of the English alphabet.
+    pub letters: [Type; 27],
 }
 
 impl Module {
+    /// The type of a variable or function that is declared without one, as DefInt and others say.
+    pub fn type_for(&self, name: &Name) -> Type {
+        let letter = match name.lower.as_bytes().first() {
+            Some(letter @ b'a'..=b'z') => usize::from(letter - b'a'),
+            _ => 26,
+        };
+        self.letters[letter].clone()
+    }
+
     /// Whether each object of the module has its own variables.
     pub fn is_class(&self) -> bool {
         matches!(self.kind, ModuleKind::Class | ModuleKind::Form)

@@ -168,6 +168,12 @@ impl Parser {
                     ("null", None) => return Ok(Expr::Constant(Value::Null)),
                     ("me", None) => return Ok(Expr::Me),
                     ("new", None) => return Ok(Expr::New(self.class_name()?)),
+                    ("addressof", None) => {
+                        // The name of the procedure is not one of its calls.
+                        let name = Expr::Name(name, Cell::new(Binding::Unknown));
+                        self.class_name()?;
+                        return Ok(Expr::Call(Box::new(name), Vec::new()));
+                    }
                     ("typeof", None) => {
                         self.enter()?;
                         let value = self.operand(false)?;

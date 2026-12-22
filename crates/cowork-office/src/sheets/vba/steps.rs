@@ -3,20 +3,26 @@
 use std::rc::Rc;
 
 use super::ast::{After, Case, Expr, OnError, ProcedureKind, Resume, Step};
+use super::byte_text::{from_bytes, to_bytes};
 use super::convert::{
     Mixed, Operator, calculate, coerce, compare, to_bool, to_double, to_long, to_text,
 };
 use super::eval::{Args, Target, change};
 use super::fault::{Fault, Res};
+use super::functions;
 use super::machine::{ErrorState, Frame, Items, Machine, Slot};
 use super::objects::{self, Content, Object};
-use super::value::{Array, Type, Value, check_memory};
+use super::record_bytes::overlay;
+use super::value::{Array, Type, Value, Variable, check_memory};
 
 /// Text that Debug.Print may write in all.
 const MAX_PRINTED: usize = 1 << 20;
 /// The width of the columns that a comma in Debug.Print goes to.
 const COLUMN: usize = 14;
 const MAX_GOSUBS: usize = 10_000;
+
+/// A procedure that listens to an event: its module, its place there, and the object it is of.
+pub type Listener = (u32, u32, Option<Rc<Object>>);
 
 /// Where to go on after a statement.
 pub enum Next {
@@ -68,6 +74,15 @@ impl Machine<'_> {
                     None => Value::Integer(1),
                 };
                 let target = self.reach_to_write(f, counter)?;
+                // The counter decides how far and in which steps it can count.
+                let (to, step) = match &target {
+                    Target::Place { variable, path }
+                        if path.is_empty() && is_number_type(&variable.kind) =>
+                    {
+                        (coerce(to, &variable.kind)?, coerce(step, &variable.kind)?)
+                    }
+                    _ => (to, step),
+                };
                 self.write(f, target.clone(), from, false)?;
                 let current = self.read(target)?;
                 let goes_on = has_next(&current, &to, &step)?;
@@ -211,15 +226,22 @@ impl Machine<'_> {
                 start,
                 length,
                 value,
+                in_bytes,
             } => {
                 let place = self.reach_to_write(f, target)?;
-                let text = to_text(&self.read(place.clone())?)?;
+                let old = self.read(place.clone())?;
                 let start = to_long(&self.value(f, start)?)?;
-                let new = to_text(&self.value(f, value)?)?;
+                let new = self.value(f, value)?;
                 let length = match length {
                     Some(length) => to_long(&self.value(f, length)?)?,
                     None => i32::MAX,
                 };
+                if *in_bytes {
+                    let changed = with_bytes(&old, start, length, &new)?;
+                    self.write(f, place, changed, false)?;
+                    return Ok(Next::Step);
+                }
+                let (text, new) = (to_text(&old)?, to_text(&new)?);
                 let count = text.count();
                 if start < 1 || start as usize > count || length < 0 {
                     return Err(Fault::new(5));
@@ -242,7 +264,14 @@ impl Machine<'_> {
             } => {
                 let value = self.eval(f, value)?;
                 let place = self.reach_to_write(f, target)?;
-                if matches!(value, Value::Record(_)) {
+                if let Value::Record(source) = &value {
+                    let old = self.read(place.clone())?;
+                    let value = match &old {
+                        Value::Record(old) if !Rc::ptr_eq(&old.kind, &source.kind) => {
+                            overlay(old, source)?
+                        }
+                        _ => value,
+                    };
                     self.write(f, place, value, false)?;
                     return Ok(Next::Step);
                 }
@@ -267,6 +296,7 @@ impl Machine<'_> {
                 self.raise_event(f, name, arguments)?;
             }
             Step::Refused(what) => return self.refuse(what),
+            Step::Pause => functions::pause(self, "The macro reached a Stop statement.")?,
             Step::Exit => {
                 if f.handling.get().is_some() {
                     self.error = ErrorState::default();
@@ -294,26 +324,20 @@ impl Machine<'_> {
 
     /// Finds what an assignment writes to. The name of a function is its result here.
     fn reach_to_write(&mut self, f: &Frame, target: &Expr) -> Res<Target> {
-        if let Expr::Name(name, _) = target {
-            // A property of a module that is not a class has no object to go through.
-            let binding = match target {
-                Expr::Name(_, cell) => self.bind(f, name, cell)?,
-                _ => super::ast::Binding::Unknown,
-            };
-            if let super::ast::Binding::Procedure { module, .. } = binding
-                && !self.module(module).is_class()
-            {
-                let kinds = [ProcedureKind::Let, ProcedureKind::Set];
-                let Some(at) = self.module(module).procedure(name, &kinds) else {
-                    return self.invalid(format!("\"{}\" cannot be given a value.", name.shown));
-                };
-                return Ok(Target::Property {
-                    module,
-                    at: at as u32,
-                });
-            }
+        if let Some(property) = self.reach_property(f, target)? {
+            return Ok(property);
         }
-        self.reach(f, target)
+        let found = self.reach(f, target)?;
+        // In `names(1)(2) = 3`, the array can be a copy that only lives until the statement ends.
+        if let (Target::Value(value), Expr::Call(callee, _)) = (&found, target)
+            && !matches!(value, Value::Object(_))
+            && matches!(&**callee, Expr::Call(..))
+        {
+            let variable = Variable::new(value.clone(), Type::Variant);
+            let path = Vec::new();
+            return Ok(Target::Place { variable, path });
+        }
+        Ok(found)
     }
 
     /// The same for ReDim, which also declares its array.
@@ -332,7 +356,7 @@ impl Machine<'_> {
                     Some(super::ast::Binding::Variable { .. })
                 );
             if !is_known {
-                self.add_local(procedure, name)?;
+                self.add_local(module, procedure, name)?;
             }
         }
         self.reach(f, target)
@@ -366,6 +390,15 @@ impl Machine<'_> {
         }
     }
 
+    /// Everything that For Each would find in a collection or list.
+    pub fn values_of(&mut self, group: Value) -> Res<Vec<Value>> {
+        match self.items(group)? {
+            Items::List(values) => Ok(values),
+            Items::Array(array) => Ok(array.values().to_vec()),
+            Items::Range(..) => Err(Fault::new(13)),
+        }
+    }
+
     /// What For Each goes through.
     fn items(&mut self, group: Value) -> Res<Items> {
         let object = match group {
@@ -377,6 +410,15 @@ impl Machine<'_> {
         match &object.content {
             Content::Collection(items) => Ok(Items::List(items.borrow().values())),
             Content::Dictionary(items) => Ok(Items::List(items.borrow().keys())),
+            Content::Library(library) => library.items().map(Items::List),
+            Content::Form(form, piece) => {
+                let form = form.clone();
+                self.piece_items(&form, piece).map(Items::List)
+            }
+            Content::Forms => {
+                let forms = self.forms.owners().into_iter().map(Value::Object);
+                Ok(Items::List(forms.collect()))
+            }
             Content::Instance { module, .. } => {
                 let Some(name) = self.module(*module).enumerator.clone() else {
                     return Err(Fault::new(438));
@@ -400,28 +442,47 @@ impl Machine<'_> {
         enum Found {
             Value(Value),
             Cell(Rc<Object>, usize),
+            End { of_array: bool },
         }
         let found = match &mut f.slots.borrow_mut()[slot as usize] {
             Slot::Each { items, at } => {
                 *at += 1;
                 let place = *at - 1;
-                match items {
+                let found = match items {
                     Items::List(values) => values.get(place).cloned().map(Found::Value),
                     Items::Array(array) => array.values().get(place).cloned().map(Found::Value),
                     Items::Range(range, count) => {
                         (place < *count).then(|| Found::Cell(range.clone(), place))
                     }
-                }
+                };
+                found.unwrap_or(Found::End {
+                    of_array: matches!(items, Items::Array(_)),
+                })
             }
             _ => return Err(Fault::new(92)),
         };
         let value = match found {
-            None => {
+            Found::End { of_array } => {
                 self.keep(f, slot, Slot::Empty);
+                if !of_array {
+                    // Macros ask with `Is Nothing` whether the loop came to its end.
+                    let target = self.reach_to_write(f, item)?;
+                    let is_variant = matches!(
+                        &target,
+                        Target::Place { variable, path }
+                            if path.is_empty() && variable.kind == Type::Variant
+                    );
+                    let none = if is_variant {
+                        Value::Empty
+                    } else {
+                        Value::Nothing
+                    };
+                    self.write(f, target, none, !is_variant)?;
+                }
                 return Ok(false);
             }
-            Some(Found::Value(value)) => value,
-            Some(Found::Cell(range, place)) => match range.as_excel() {
+            Found::Value(value) => value,
+            Found::Cell(range, place) => match range.as_excel() {
                 Some(range) => self.excel_range_item(range, place)?,
                 None => return Err(Fault::new(51)),
             },
@@ -551,6 +612,19 @@ impl Machine<'_> {
         let Some(me) = &f.me else {
             return Ok(());
         };
+        for (module, procedure, owner) in self.listeners(&name.lower, &|o| Rc::ptr_eq(o, me))? {
+            self.call(f, module, procedure, owner, arguments)?;
+        }
+        Ok(())
+    }
+
+    /// The procedures of variables declared WithEvents that listen to an event of an object: their
+    /// module, their place in it, and the object that they belong to.
+    pub fn listeners(
+        &mut self,
+        event: &str,
+        is_source: &dyn Fn(&Rc<Object>) -> bool,
+    ) -> Res<Vec<Listener>> {
         let modules = self.modules.clone();
         let mut calls = Vec::new();
         let instances = objects::instances();
@@ -561,7 +635,7 @@ impl Machine<'_> {
                 .enumerate()
                 .filter(|(_, v)| v.has_events)
             {
-                let handler = format!("{}_{}", module.variables[at].name.lower, name.lower);
+                let handler = format!("{}_{event}", module.variables[at].name.lower);
                 let Some(procedure) = module.procedure(&handler, &[ProcedureKind::Sub]) else {
                     continue;
                 };
@@ -572,17 +646,13 @@ impl Machine<'_> {
                 }
                 for owner in owners {
                     let variable = self.module_variable(i as u32, at as u32, owner.as_ref())?;
-                    if matches!(&*variable.value.borrow(), Value::Object(o) if Rc::ptr_eq(o, me)) {
+                    if matches!(&*variable.value.borrow(), Value::Object(o) if is_source(o)) {
                         calls.push((i as u32, procedure as u32, owner));
                     }
                 }
             }
         }
-        drop(instances);
-        for (module, procedure, owner) in calls {
-            self.call(f, module, procedure, owner, arguments)?;
-        }
-        Ok(())
+        Ok(calls)
     }
 }
 
@@ -595,10 +665,43 @@ fn go_sub(f: &Frame, at: usize) -> Res<()> {
     Ok(())
 }
 
+fn is_number_type(kind: &Type) -> bool {
+    matches!(
+        kind,
+        Type::Byte
+            | Type::Integer
+            | Type::Long
+            | Type::LongLong
+            | Type::Single
+            | Type::Double
+            | Type::Currency
+            | Type::Decimal
+            | Type::Date
+    )
+}
+
+/// A text with some of its bytes replaced, which keeps its length.
+fn with_bytes(text: &Value, start: i32, length: i32, new: &Value) -> Res {
+    let (mut bytes, new) = (to_bytes(text)?, to_bytes(new)?);
+    let start = usize::try_from(start).ok().and_then(|at| at.checked_sub(1));
+    let start = start.filter(|at| *at < bytes.len());
+    let (Some(start), Ok(length)) = (start, usize::try_from(length)) else {
+        return Err(Fault::new(5));
+    };
+    let count = length.min(new.len()).min(bytes.len() - start);
+    bytes[start..start + count].copy_from_slice(&new[..count]);
+    from_bytes(bytes)
+}
+
 /// Whether a loop has not reached its end.
 fn has_next(current: &Value, to: &Value, step: &Value) -> Res<bool> {
-    if let (Value::Long(current), Value::Long(to), Value::Integer(step)) = (current, to, step) {
-        return Ok(if *step >= 0 {
+    let long = |v: &Value| match v {
+        Value::Integer(v) => Some(i32::from(*v)),
+        Value::Long(v) => Some(*v),
+        _ => None,
+    };
+    if let (Some(current), Some(to), Some(step)) = (long(current), long(to), long(step)) {
+        return Ok(if step >= 0 {
             current <= to
         } else {
             current >= to

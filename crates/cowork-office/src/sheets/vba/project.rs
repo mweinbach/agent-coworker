@@ -21,8 +21,9 @@ const MAX_ENTRIES: usize = 20_000;
 const CHUNK: usize = 4096;
 const DAMAGED: &str = "The macros in this file are damaged and cannot be read.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ModuleKind {
+    #[default]
     Standard,
     Class,
     /// The code of the workbook or of one sheet.
@@ -41,7 +42,7 @@ impl ModuleKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Module {
     pub name: String,
     pub kind: ModuleKind,
@@ -59,6 +60,8 @@ pub struct Module {
 pub struct Project {
     pub name: String,
     pub modules: Vec<Module>,
+    /// The constants for #If that the settings of the project give, as in `a = 1 : b = 2`.
+    pub constants: String,
 }
 
 /// The macros of an Excel file, or none when it has no macros.
@@ -197,6 +200,7 @@ pub fn parse_project(bytes: &[u8]) -> Result<Option<Project>, String> {
     Ok(Some(Project {
         name: dir.name,
         modules,
+        constants: dir.constants,
     }))
 }
 
@@ -281,6 +285,7 @@ impl Entry {
 
 struct Directory {
     name: String,
+    constants: String,
     encoding: &'static Encoding,
     modules: Vec<Entry>,
 }
@@ -289,6 +294,7 @@ impl Directory {
     fn read(bytes: &[u8]) -> Result<Self, String> {
         let mut dir = Self {
             name: String::new(),
+            constants: String::new(),
             encoding: encoding_rs::WINDOWS_1252,
             modules: Vec::new(),
         };
@@ -306,6 +312,7 @@ impl Directory {
                     dir.encoding = encoding_of(u16::from_le_bytes([data[0], data[1]]));
                 }
                 (0x0004, _) => dir.name = decode(dir.encoding, data),
+                (0x000C, _) => dir.constants = decode(dir.encoding, data),
                 (0x0019, _) => {
                     if dir.modules.len() >= MAX_MODULES {
                         return Err("The file has too many macro modules.".into());

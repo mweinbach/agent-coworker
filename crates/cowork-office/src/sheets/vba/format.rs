@@ -1,17 +1,38 @@
 //! The Format function.
 
-use super::convert::{to_date, to_double, to_text};
+mod number;
+
+use super::convert::{to_date, to_decimal, to_double, to_text};
 use super::dates::{self, DAYS, MONTHS};
 use super::fault::Res;
-use super::functions::week_parts;
+use super::functions::{day_of_year, week};
 use super::value::Value;
 use crate::sheets::model;
 use crate::sheets::numfmt;
 
+/// How weeks are counted: the day that starts one, where zero is Sunday, and which one is the
+/// first of the year.
+#[derive(Debug, Clone, Copy)]
+pub struct Weeks {
+    pub first_day: i32,
+    pub rule: i32,
+}
+
+impl Weeks {
+    pub const USUAL: Self = Self {
+        first_day: 0,
+        rule: 1,
+    };
+}
+
 /// A value as text, in a format with a name or one made of signs.
-pub fn format(value: &Value, code: &str) -> Res<String> {
+pub fn format(value: &Value, code: &str, weeks: Weeks) -> Res<String> {
     if matches!(value, Value::Null) {
-        return Ok(String::new());
+        // Only the fourth part of a format is for Null.
+        let text = sections(code).get(3).map(|code| quoted(code));
+        return Ok(text.map_or(String::new(), |code| {
+            numfmt::format_value(&code, &model::Value::Number(0.0), false).text
+        }));
     }
     if code.is_empty() {
         return Ok(to_text(value)?.to_string());
@@ -19,7 +40,7 @@ pub fn format(value: &Value, code: &str) -> Res<String> {
     let lower = code.to_lowercase();
     if let Some(code) = date_name(&lower) {
         return Ok(match to_date(value) {
-            Ok(serial) => date(serial, code),
+            Ok(serial) => date(serial, code, weeks),
             Err(_) => to_text(value)?.to_string(),
         });
     }
@@ -32,7 +53,12 @@ pub fn format(value: &Value, code: &str) -> Res<String> {
         None => Ok(to_text(value)?.to_string()),
     };
     let code = match &*lower {
-        "general number" => return Ok(to_text(value)?.to_string()),
+        "general number" => {
+            return Ok(match (value, number) {
+                (Value::Text(_), Some(v)) => to_text(&Value::Double(v))?.to_string(),
+                _ => to_text(value)?.to_string(),
+            });
+        }
         "currency" => "$#,##0.00;($#,##0.00)",
         "fixed" => "0.00",
         "standard" => "#,##0.00",
@@ -45,7 +71,7 @@ pub fn format(value: &Value, code: &str) -> Res<String> {
     };
     if is_date_code(code) && (matches!(value, Value::Date(_)) || !has_placeholder(code)) {
         if let Ok(serial) = to_date(value) {
-            return Ok(date(serial, code));
+            return Ok(date(serial, code, weeks));
         }
         return Ok(to_text(value)?.to_string());
     }
@@ -53,11 +79,55 @@ pub fn format(value: &Value, code: &str) -> Res<String> {
         return Ok(text(&to_text(value)?, code));
     }
     match number {
-        Some(number) => {
-            Ok(numfmt::format_value(&quoted(code), &model::Value::Number(number), false).text)
-        }
+        Some(number) => Ok(number_text(value, number, code)),
         None => Ok(to_text(value)?.to_string()),
     }
+}
+
+/// The parts of a format for positive and negative numbers, zero, and Null.
+fn sections(code: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let (mut is_quoted, mut is_escaped) = (false, false);
+    for (at, c) in code.char_indices() {
+        match c {
+            _ if std::mem::take(&mut is_escaped) => {}
+            '\\' => is_escaped = true,
+            '"' => is_quoted = !is_quoted,
+            ';' if !is_quoted => {
+                out.push(&code[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&code[start..]);
+    out
+}
+
+/// A number in the part of the format that is for it. A part that is empty is the first one.
+fn number_text(value: &Value, number: f64, code: &str) -> String {
+    let sections = sections(code);
+    let part = |at: usize| sections.get(at).copied().filter(|s| !s.is_empty());
+    let own = match number {
+        v if v < 0.0 => part(1),
+        0.0 => part(2),
+        _ => None,
+    };
+    let is_plain = own.is_some();
+    let section = own.unwrap_or(sections[0]);
+    if section.is_empty() {
+        return String::new();
+    }
+    if let Value::Decimal(_) | Value::Currency(_) | Value::LongLong(_) = value
+        && !signs(section).any(|c| matches!(c, 'e' | 'E'))
+        && let Ok(exact) = to_decimal(value)
+        && let Ok(text) = number::write(if is_plain { exact.abs() } else { exact }, section)
+    {
+        return text;
+    }
+    let number = if is_plain { number.abs() } else { number };
+    numfmt::format_value(&quoted(section), &model::Value::Number(number), false).text
 }
 
 fn date_name(name: &str) -> Option<&'static str> {
@@ -180,7 +250,7 @@ fn text(value: &str, code: &str) -> String {
     out
 }
 
-fn date(serial: f64, code: &str) -> String {
+fn date(serial: f64, code: &str, weeks: Weeks) -> String {
     let p = dates::parts(serial);
     let lower = code.to_ascii_lowercase();
     let has_half = lower.contains("am/pm") || lower.contains("a/p") || lower.contains("ampm");
@@ -247,7 +317,7 @@ fn date(serial: f64, code: &str) -> String {
             ('m', 2) => format!("{:02}", p.month),
             ('m', 3) => MONTHS[p.month as usize - 1][..3].to_owned(),
             ('m', _) => MONTHS[p.month as usize - 1].to_owned(),
-            ('y', 1) => week_parts(serial).0.to_string(),
+            ('y', 1) => day_of_year(serial).to_string(),
             ('y', 2) => format!("{:02}", p.year % 100),
             ('y', _) => format!("{:04}", p.year),
             ('h', 1) => hour.to_string(),
@@ -255,8 +325,8 @@ fn date(serial: f64, code: &str) -> String {
             ('s', 1) => p.second.to_string(),
             ('s', _) => format!("{:02}", p.second),
             ('q', _) => ((p.month - 1) / 3 + 1).to_string(),
-            ('w', 1) => (p.weekday + 1).to_string(),
-            ('w', _) => week_parts(serial).1.to_string(),
+            ('w', 1) => ((p.weekday as i32 + 7 - weeks.first_day) % 7 + 1).to_string(),
+            ('w', _) => week(serial, weeks.first_day, weeks.rule).to_string(),
             ('c', _) => dates::to_text(serial),
             ('t', 5..) => {
                 used = 5;

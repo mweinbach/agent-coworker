@@ -111,7 +111,7 @@ fn part(value: &Value, read: impl FnOnce(Parts) -> i32) -> Res {
 }
 
 /// The day that a week starts with, where zero is Sunday.
-fn first_day(value: &Value) -> Res<i32> {
+pub(super) fn first_day(value: &Value) -> Res<i32> {
     match long_or(value, 1)? {
         0 => Ok(0),
         day @ 1..=7 => Ok(day - 1),
@@ -178,13 +178,13 @@ fn difference(_: &mut Machine<'_>, a: &[Value]) -> Res {
         .map_err(|_| Fault::new(6))
 }
 
-pub(in super::super) fn day_of_year(serial: f64) -> i32 {
+pub fn day_of_year(serial: f64) -> i32 {
     let year = i64::from(dates::parts(serial).year);
     (serial.floor() - dates::from_parts(year, 1, 1).unwrap_or(serial)) as i32 + 1
 }
 
 /// The number of the week in its year. `rule` says which week is the first one.
-pub(in super::super) fn week(serial: f64, first: i32, rule: i32) -> i32 {
+pub fn week(serial: f64, first: i32, rule: i32) -> i32 {
     let year = i64::from(dates::parts(serial).year);
     let start = |year: i64| {
         let new_year = dates::from_parts(year, 1, 1).unwrap_or(serial);

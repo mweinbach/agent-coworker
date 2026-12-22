@@ -163,6 +163,10 @@ pub fn parse(text: &str) -> Option<f64> {
         if end.is_some() && (clock.is_empty() || clock.starts_with(|c: char| c.is_ascii_digit())) {
             half = end;
             if clock.is_empty() {
+                // The hour can stand alone, as in `4 PM`.
+                if time.is_none() {
+                    time = Some(read_time(parts.pop()?)?);
+                }
                 continue;
             }
         }

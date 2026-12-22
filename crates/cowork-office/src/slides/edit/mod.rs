@@ -5,6 +5,8 @@
 
 mod args;
 mod charts;
+mod inherit;
+mod lines;
 mod look;
 mod pages;
 mod shapes;
@@ -25,6 +27,7 @@ use super::deck::{Deck, Placeholder, SlideRef};
 use super::draw::{DrawOptions, ShapeBox, can_draw, shape_id};
 use super::text::Fit;
 use super::xml::{Element, Node, XmlDoc};
+use crate::render::Rect;
 
 /// Operations in one batch.
 const MAX_OPERATIONS: usize = 1_000;
@@ -84,6 +87,12 @@ pub(super) struct Editor<'a> {
     names: HashMap<String, Named>,
     /// Shapes whose text or size changed, by slide part and shape id.
     refit: BTreeSet<(String, String)>,
+    /// The new ids of shapes that shared theirs, by slide part and former id.
+    renamed: HashMap<(String, String), String>,
+    /// Those the answer to this operation has to mention.
+    unsaid: Vec<(String, String, String)>,
+    /// Shapes by slide part, as they were before the first of them moved.
+    before: HashMap<String, Vec<ShapeBox>>,
 }
 
 /// The picture files that operations, or the outline of a new deck, name.
@@ -135,7 +144,7 @@ impl Deck {
                 .map_err(|e| format!("Operation {} ({name}): {e}", index + 1))?;
             changes.push(done);
         }
-        editor.fit_text()?;
+        editor.fit_text();
         *self = editor.deck;
         Ok(changes)
     }
@@ -286,13 +295,20 @@ impl<'a> Editor<'a> {
             files,
             names: HashMap::new(),
             refit: BTreeSet::new(),
+            renamed: HashMap::new(),
+            unsaid: Vec::new(),
+            before: HashMap::new(),
         }
     }
 
     pub fn apply(&mut self, name: &str, map: &Map<String, Value>) -> Result<Value, String> {
         let args = Args::new(map);
         args.skip("op");
-        let done = match name {
+        // Shapes that move together count as one step for the lines between them.
+        if name != "set_position" {
+            self.follow()?;
+        }
+        let mut done = match name {
             "add_slide" => self.add_slide(&args),
             "duplicate_slide" => self.duplicate_slide(&args),
             "delete_slide" => self.delete_slide(&args),
@@ -337,6 +353,14 @@ impl<'a> Editor<'a> {
             }
         }?;
         args.finish()?;
+        let renamed: Map<String, Value> = std::mem::take(&mut self.unsaid)
+            .into_iter()
+            .filter(|(part, _, new)| self.path_of(part, new).is_ok())
+            .map(|(_, old, new)| (old, new.into()))
+            .collect();
+        if !renamed.is_empty() {
+            done["new_ids"] = renamed.into();
+        }
         Ok(answer(name, done))
     }
 
@@ -418,6 +442,7 @@ impl<'a> Editor<'a> {
             return Ok((part.clone(), id.clone()));
         }
         let (index, slide) = self.slide(args)?;
+        let id = self.id_now(&slide.part, &id);
         let doc = self.deck.package.xml(&slide.part)?;
         let shapes = shape_paths(&doc);
         if !shapes.iter().any(|(own, _)| *own == id) {
@@ -433,6 +458,55 @@ impl<'a> Editor<'a> {
 
     fn shape(&self, args: &Args<'_>) -> Result<(String, String), String> {
         self.shape_at(args, args.need("shape")?)
+    }
+
+    /// The id of a shape that was known as `id` when the batch began.
+    fn id_now(&self, part: &str, id: &str) -> String {
+        let renamed = self.renamed.get(&(part.to_owned(), id.to_owned()));
+        renamed.map_or(id, String::as_str).to_owned()
+    }
+
+    /// Gives shapes that share a number with this one, or with a shape in it, numbers of their own.
+    /// The ids of the others count repeats, so they would change when this one goes or moves.
+    /// Returns the shape's id from now on.
+    fn own_ids(&mut self, part: &str, id: &str) -> Result<String, String> {
+        let id = self.id_now(part, id);
+        let mut shared = Vec::new();
+        self.peek(part, &id)?.walk(&mut |e| {
+            if e.is("cNvPr") {
+                shared.extend(e.attr("id").map(str::to_owned));
+            }
+        });
+        let doc = self.deck.package.xml(part)?;
+        let mut free = self.free_id(part)?..;
+        for (old, path) in shape_paths(&doc) {
+            let Some((own, _)) = old
+                .split_once('#')
+                .filter(|(n, _)| shared.iter().any(|s| s == n))
+            else {
+                continue;
+            };
+            let new = free.next().unwrap_or(u32::MAX).to_string();
+            self.change_at(part, &path, own, |shape| {
+                shapes::properties_of(shape)?.set("id", new.clone());
+                Ok(())
+            })?;
+            let key = (part.to_owned(), old);
+            if self.refit.remove(&key) {
+                self.refit.insert((key.0.clone(), new.clone()));
+            }
+            for named in self.names.values_mut() {
+                if let Named::Shape(p, id) = named
+                    && (&*p, &*id) == (&key.0, &key.1)
+                {
+                    id.clone_from(&new);
+                }
+            }
+            self.unsaid
+                .push((key.0.clone(), key.1.clone(), new.clone()));
+            self.renamed.insert(key, new);
+        }
+        Ok(self.id_now(part, &id))
     }
 
     fn path_of(&self, part: &str, id: &str) -> Result<ShapePath, String> {
@@ -471,18 +545,29 @@ impl<'a> Editor<'a> {
         &mut self,
         part: &str,
         id: &str,
-        mut work: impl FnMut(&mut Element) -> Result<R, String>,
+        work: impl FnMut(&mut Element) -> Result<R, String>,
     ) -> Result<R, String> {
         let path = self.path_of(part, id)?;
+        let number = id.split('#').next().unwrap_or(id);
+        self.change_at(part, &path, number, work)
+    }
+
+    /// The same for the shape at `path`, whose number in the file is `number`.
+    fn change_at<R>(
+        &mut self,
+        part: &str,
+        path: &[usize],
+        number: &str,
+        mut work: impl FnMut(&mut Element) -> Result<R, String>,
+    ) -> Result<R, String> {
         let tree = self.tree(part)?;
-        let missing = || format!("There is no shape '{id}'.");
-        let done = work(at_mut(tree, &path).ok_or_else(missing)?)?;
+        let missing = || format!("There is no shape '{number}'.");
+        let done = work(at_mut(tree, path).ok_or_else(missing)?)?;
         // `[.., AlternateContent, branch, shape]`: look for the same shape in the other branch.
-        if let [parents @ .., branch, _] = path.as_slice()
+        if let [parents @ .., branch, _] = path
             && let Some(outer) = at_mut(tree, parents)
             && outer.is("AlternateContent")
         {
-            let own = id.split('#').next().unwrap_or(id).to_owned();
             for (i, node) in outer.children.iter_mut().enumerate() {
                 let Node::Element(other) = node else { continue };
                 if i == *branch {
@@ -492,7 +577,7 @@ impl<'a> Editor<'a> {
                     let same = super::deck::non_visual(e)
                         .and_then(|n| n.child("cNvPr"))
                         .and_then(|p| p.attr("id"))
-                        == Some(&own);
+                        == Some(number);
                     if same {
                         // A fallback is often a plain picture that this change does not suit.
                         let _ = work(e);
@@ -562,6 +647,17 @@ impl<'a> Editor<'a> {
             .unwrap_or_default()
     }
 
+    /// The place and id of the placeholder that a new table or chart replaces.
+    fn taken(&mut self, part: &str, args: &Args<'_>) -> Result<Option<(Rect, String)>, String> {
+        let Some(name) = args.text("placeholder")? else {
+            return Ok(None);
+        };
+        let missing = |_| format!("There is no placeholder '{name}' on this slide.");
+        let id = self.own_ids(part, name).map_err(missing)?;
+        let rect = self.drawn(part, &id).map_err(missing)?.rect;
+        Ok(Some((rect, id)))
+    }
+
     /// What an operation on one shape reports: where it is now.
     fn placed(&self, part: &str, id: &str) -> Result<Value, String> {
         let mut out = json!({ "slide": self.slide_id(part), "shape": id });
@@ -575,15 +671,16 @@ impl<'a> Editor<'a> {
         Ok(out)
     }
 
-    /// Shrinks text, or grows shapes, whose own settings ask for it.
-    pub fn fit_text(&mut self) -> Result<(), String> {
+    /// Shrinks text, or grows shapes, whose own settings ask for it, and then moves lines along.
+    /// The changes stand without this, so a shape that cannot be fitted keeps its size.
+    pub fn fit_text(&mut self) {
         for (part, id) in std::mem::take(&mut self.refit) {
             // Later operations may have removed the shape.
             if self.deck.package.has(&part) && self.path_of(&part, &id).is_ok() {
-                self.fit_one(&part, &id)?;
+                let _ = self.fit_one(&part, &id);
             }
         }
-        Ok(())
+        let _ = self.follow();
     }
 
     fn fit_one(&mut self, part: &str, id: &str) -> Result<(), String> {
@@ -600,7 +697,22 @@ impl<'a> Editor<'a> {
                 if (height - shape.rect.h).abs() < 0.5 || fit.is_empty {
                     return Ok(());
                 }
-                self.resize(part, id, None, None, None, Some(height.max(1.0)))
+                let height = height.max(1.0);
+                self.before_move(part)?;
+                // Its own height grows in the group's coordinates, so the group may be turned.
+                let scale = height / shape.rect.h;
+                let grown = self.change(part, id, |shape| {
+                    let own = shape
+                        .path_mut(&["spPr", "xfrm", "ext"])
+                        .filter(|_| scale.is_finite())
+                        .ok_or("The shape has no height of its own.")?;
+                    own.set("cy", to_emu(shapes::emu_attr(own, "cy") * scale));
+                    Ok(())
+                });
+                match grown {
+                    Ok(()) => Ok(()),
+                    Err(_) => self.resize(part, id, None, None, None, Some(height)),
+                }
             }
             Fit::Text => {
                 // PowerPoint shrinks in steps like these, tightening the lines along the way.

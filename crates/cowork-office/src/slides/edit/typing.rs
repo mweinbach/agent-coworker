@@ -287,7 +287,7 @@ impl Deck {
             Ok(())
         })?;
         editor.refit.insert((slide.part, of.shape.clone()));
-        editor.fit_text()?;
+        editor.fit_text();
         *self = editor.deck;
         Ok(())
     }

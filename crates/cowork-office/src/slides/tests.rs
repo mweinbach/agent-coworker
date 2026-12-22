@@ -673,6 +673,61 @@ fn table_cells_can_be_typed_in() {
     );
 }
 
+/// Adds shapes as XML on top of the others.
+fn draw_in(deck: &mut Deck, position: usize, source: &str) {
+    let part = deck.slides().unwrap()[position - 1].part.clone();
+    let root = &mut deck.package.edit(&part).unwrap().root;
+    let tree = root.path_mut(&["cSld", "spTree"]).unwrap();
+    tree.push(xml::snippet(source).unwrap());
+}
+
+/// A box at (100, 100), 200 points wide, that grows with its text.
+fn growing(id: &str, text: &str) -> String {
+    format!(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="Box"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1270000" y="1270000"/><a:ext cx="2540000" cy="381000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr wrap="square"><a:spAutoFit/></a:bodyPr><a:lstStyle/><a:p><a:r><a:rPr sz="1800"/><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"#
+    )
+}
+
+fn turned(inner: &str) -> String {
+    format!(
+        r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="40" name="Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm rot="900000" flipH="1"><a:off x="1270000" y="1270000"/><a:ext cx="2540000" cy="381000"/><a:chOff x="1270000" y="1270000"/><a:chExt cx="2540000" cy="381000"/></a:xfrm></p:grpSpPr>{inner}</p:grpSp>"#
+    )
+}
+
+fn boxed(deck: &Deck, position: usize, id: &str) -> ShapeBox {
+    let part = &deck.slides().unwrap()[position - 1].part;
+    let shapes = deck.draw(part, 1, DrawOptions::default()).unwrap().shapes;
+    shapes.into_iter().find(|s| s.id == id).unwrap()
+}
+
+#[test]
+fn a_box_in_a_turned_group_grows_with_its_text() {
+    let mut deck = build(json!([{ "layout": "blank" }]));
+    draw_in(&mut deck, 1, &turned(&growing("50", "Hi")));
+    let before = boxed(&deck, 1, "50").rect;
+    let long = "Words that need a second and a third line in this box";
+    let (mut deck, _) = edited(
+        deck,
+        json!([{ "op": "set_text", "slide": 1, "shape": "50", "text": long }]),
+    );
+    let after = boxed(&deck, 1, "50");
+    let fit = after.text.clone().unwrap();
+    assert!((fit.height - fit.room).abs() < 1.0, "{fit:?}");
+    assert!(after.rect.h > before.h + 20.0 && (after.rect.w - before.w).abs() < 0.1);
+
+    let of = WordsOf {
+        shape: "50".into(),
+        cell: None,
+        hide: false,
+    };
+    typed(&mut deck, "1", &of, long, &format!("{long}, and a fourth"));
+    assert_eq!(words(&deck, 1, &of).text, format!("{long}, and a fourth"));
+    edited(
+        deck,
+        json!([{ "op": "set_theme_fonts", "body": "Arial" }, { "op": "set_slide_size", "size": "4:3" }]),
+    );
+}
+
 #[test]
 fn reading_a_part_again_does_not_use_up_the_limit() {
     // Zeros pack well, so the file stays small. PNG allows data after its end.
@@ -743,6 +798,148 @@ fn part_names_may_differ_in_case() {
     assert_eq!(titles(&deck), ["New"]);
     assert_eq!(deck.package.part_names().len(), count);
     assert_sound(&deck);
+}
+
+#[test]
+fn copies_of_placeholders_look_the_same() {
+    let deck =
+        build(json!([{ "title": "My title", "body": ["First", { "text": "Sub", "level": 2 }] }]));
+    let (deck, done) = edited(
+        deck,
+        json!([
+            { "op": "duplicate_shape", "slide": 1, "shape": "2" },
+            { "op": "duplicate_shape", "slide": 1, "shape": "3" },
+        ]),
+    );
+    for (old, done) in ["2", "3"].into_iter().zip(&done) {
+        let new = done["shape"].as_str().unwrap();
+        let look = |id: &str| {
+            let of = WordsOf {
+                shape: id.into(),
+                cell: None,
+                hide: false,
+            };
+            let words = words(&deck, 1, &of);
+            let looks: Vec<String> = words
+                .paragraphs
+                .iter()
+                .map(|p| format!("{p:?} {:?}", words.look_at(p.range.clone())))
+                .collect();
+            let shape = boxed(&deck, 1, id);
+            let fit = shape.text.unwrap();
+            (looks, fit.height, fit.room, fit.lines, shape.fill)
+        };
+        assert_eq!(look(old), look(new));
+        assert!(boxed(&deck, 1, new).placeholder.is_none());
+    }
+    assert_sound(&deck);
+}
+
+#[test]
+fn a_copy_from_a_turned_group_is_turned() {
+    let mut deck = build(json!([{ "layout": "blank" }]));
+    draw_in(&mut deck, 1, &turned(&growing("50", "Hi")));
+    let (deck, done) = edited(
+        deck,
+        json!([{ "op": "duplicate_shape", "slide": 1, "shape": "50" }]),
+    );
+    let old = boxed(&deck, 1, "50");
+    let new = boxed(&deck, 1, done[0]["shape"].as_str().unwrap());
+    assert_eq!((new.rotation, new.flip), (15.0, (true, false)));
+    assert_eq!((new.rotation, new.flip), (old.rotation, old.flip));
+}
+
+#[test]
+fn shapes_that_share_an_id_stay_apart() {
+    let mut deck = build(json!([{ "layout": "blank" }]));
+    for text in ["one", "two", "three"] {
+        draw_in(&mut deck, 1, &growing("4", text));
+    }
+    let texts = |deck: &Deck| -> Vec<Value> {
+        let read = slide(deck, 1);
+        let shapes = read["shapes"].as_array().unwrap();
+        shapes.iter().map(|s| s["text"].clone()).collect()
+    };
+    let ways = [
+        json!([{ "op": "delete_shape", "slide": 1, "shapes": ["4", "4#2"] }]),
+        json!([
+            { "op": "delete_shape", "slide": 1, "shape": "4" },
+            { "op": "delete_shape", "slide": 1, "shape": "4#2" },
+        ]),
+    ];
+    for operations in ways {
+        let (deck, done) = edited(deck.clone(), operations);
+        assert_eq!(texts(&deck), ["three"]);
+        let new = done[0]["new_ids"]["4#3"].as_str().unwrap();
+        assert_eq!(slide(&deck, 1)["shapes"][0]["id"], new);
+    }
+    let (deck, done) = edited(
+        deck,
+        json!([
+            { "op": "order_shape", "slide": 1, "shape": "4#2", "to": "front" },
+            { "op": "order_shape", "slide": 1, "shape": "4", "to": "front" },
+            { "op": "set_text", "slide": 1, "shape": "4", "text": "ONE" },
+            { "op": "set_text", "slide": 1, "shape": "4#2", "text": "TWO" },
+        ]),
+    );
+    assert_eq!(texts(&deck), ["three", "TWO", "ONE"]);
+    let new = done[0]["shape"].as_str().unwrap();
+    assert_eq!(shape(&slide(&deck, 1), new)["text"], "TWO");
+}
+
+#[test]
+fn lines_follow_the_shapes_they_connect() {
+    let deck = build(json!([{ "layout": "blank" }]));
+    let (deck, done) = edited(
+        deck,
+        json!([
+            { "op": "add_shape", "slide": 1, "x": 50, "y": 50, "width": 80, "height": 40, "ref": "a" },
+            { "op": "add_shape", "slide": 1, "x": 300, "y": 200, "width": 80, "height": 40, "ref": "b" },
+            { "op": "add_line", "slide": 1, "from_shape": "a", "to_shape": "b" },
+            { "op": "add_line", "slide": 1, "from_shape": "a", "to_shape": "b", "style": "elbow" },
+        ]),
+    );
+    let ids: Vec<&str> = done.iter().map(|d| d["shape"].as_str().unwrap()).collect();
+    let near = |a: [(f32, f32); 2], b: [(f32, f32); 2]| {
+        let gap = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+        gap(a[0], b[0]) < 0.1 && gap(a[1], b[1]) < 0.1
+    };
+    let ends = |deck: &Deck, i: usize| boxed(deck, 1, ids[i]).ends();
+    let start = [(90.0, 90.0), (340.0, 200.0)];
+    assert!(near(ends(&deck, 2), start));
+
+    // Past the other shape, so that the line turns around.
+    let (moved, _) = edited(
+        deck.clone(),
+        json!([{ "op": "set_position", "slide": 1, "shape": ids[0], "x": 500, "y": 400 }]),
+    );
+    for i in [2, 3] {
+        assert!(near(ends(&moved, i), [(540.0, 440.0), start[1]]));
+    }
+    // Growing and turning count too.
+    let (grown, _) = edited(
+        deck.clone(),
+        json!([{ "op": "set_position", "slide": 1, "shape": ids[1], "x": 200, "y": 200, "width": 80, "height": 80, "rotation": 90 }]),
+    );
+    assert!(near(ends(&grown, 2), [start[0], (280.0, 240.0)]));
+
+    // Everything together, as an editor nudges a selection, in any order and many times.
+    let mut deck = deck;
+    let elbow = ends(&deck, 3);
+    for _ in 0..20 {
+        let moves: Vec<Value> = [3, 0, 2, 1]
+            .into_iter()
+            .map(|i| {
+                let r = boxed(&deck, 1, ids[i]).rect;
+                json!({ "op": "set_position", "slide": 1, "shape": ids[i], "x": r.x + 1.0, "y": r.y })
+            })
+            .collect();
+        deck.edit(&moves, &files()).unwrap();
+    }
+    let shift = |ends: [(f32, f32); 2]| ends.map(|(x, y)| (x + 20.0, y));
+    assert!(near(ends(&deck, 2), shift(start)));
+    assert!(near(ends(&deck, 3), shift(elbow)));
+    assert_eq!(boxed(&deck, 1, ids[0]).rect.x, 70.0);
 }
 
 #[test]

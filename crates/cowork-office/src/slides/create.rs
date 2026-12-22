@@ -420,6 +420,6 @@ pub fn create(spec: &Map<String, Value>, files: &Files) -> Result<(Deck, Vec<Val
         }
         editor.apply("set_footer", &fields)?;
     }
-    editor.fit_text()?;
+    editor.fit_text();
     Ok((editor.deck, out))
 }

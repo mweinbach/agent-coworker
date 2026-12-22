@@ -751,15 +751,7 @@ impl Editor<'_> {
             x_title: args.text("x_title")?,
             y_title: args.text("y_title")?,
         };
-        let taken = match args.text("placeholder")? {
-            Some(name) => Some((
-                self.drawn(&part, name)
-                    .map_err(|_| format!("There is no placeholder '{name}' on this slide."))?
-                    .rect,
-                name.to_owned(),
-            )),
-            None => None,
-        };
+        let taken = self.taken(&part, args)?;
         let rect = match &taken {
             Some((rect, _)) => Rect::new(
                 args.number("x")?.unwrap_or(rect.x),

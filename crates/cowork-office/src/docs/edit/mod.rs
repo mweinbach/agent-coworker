@@ -27,6 +27,7 @@ use super::document::Docx;
 use super::markdown;
 use super::xml::NodeId;
 
+pub(super) use self::review::change_kind;
 pub use self::review::{Comment, Tracked, changes, comments};
 pub use self::spec::{
     Align, BandSpec, BlockSpec, CellSpec, ListItem, ListKind, Op, PageSpec, ParaFormat, Run,
@@ -118,12 +119,7 @@ impl Editor {
                 p.xml
                     .descendants(p.xml.root())
                     .into_iter()
-                    .filter(|n| {
-                        matches!(
-                            p.xml.tag(*n),
-                            "ins" | "del" | "moveFrom" | "moveTo" | "rPrChange" | "pPrChange"
-                        )
-                    })
+                    .filter(|n| change_kind(&p.xml, *n).is_some())
                     .filter_map(|n| p.xml.attr(n, "id")?.parse::<u64>().ok())
                     .max()
             })

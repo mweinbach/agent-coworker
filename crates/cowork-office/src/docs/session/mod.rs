@@ -24,7 +24,8 @@ pub use self::look::{Look, ParagraphStyle, TableSpot};
 use super::content::Para;
 use super::document::Docx;
 use super::edit::{
-    Align, Comment, EditOptions, Editor, ListKind, Op, ParaFormat, TextFormat, comments,
+    Align, Comment, EditOptions, Editor, ListKind, Op, ParaFormat, TextFormat, Tracked, changes,
+    comments,
 };
 use super::layout::{Cache, Options, Placed, each_para, lay_out};
 
@@ -543,6 +544,23 @@ impl Session {
         Ok(())
     }
 
+    /// Puts text in place of the selection.
+    fn put_over(&mut self, text: &str) -> Result<(), String> {
+        let (from, to) = self.range();
+        if !self.tracking() || from.block != to.block || from.offset == to.offset {
+            self.remove_selection()?;
+            return self.put(text);
+        }
+        // The new text goes after the text it replaces, which stays visible.
+        self.focus = to.clone();
+        self.anchor = to.clone();
+        self.put(text)?;
+        self.delete_text(&from.block, from.offset, to.offset)?;
+        self.focus.offset -= to.offset - from.offset;
+        self.anchor = self.focus.clone();
+        Ok(())
+    }
+
     /// Typed or pasted text. Each line of it becomes a paragraph.
     pub fn insert(&mut self, text: &str) -> Result<(), String> {
         let text: String = text
@@ -571,16 +589,8 @@ impl Session {
             self.burst = None;
         }
         self.change(Some(Burst::Typing), |s| {
-            let (from, to) = s.range();
-            if s.tracking() && from.block == to.block && from.offset < to.offset && lines.len() == 1
-            {
-                // The new text goes after the text it replaces, which stays visible.
-                s.focus = to.clone();
-                s.anchor = to.clone();
-                s.put(&text)?;
-                s.delete_text(&from.block, from.offset, to.offset)?;
-                s.focus.offset -= to.offset - from.offset;
-                s.anchor = s.focus.clone();
+            if lines.len() == 1 {
+                s.put_over(&text)?;
                 s.pending = None;
                 return Ok(());
             }
@@ -1042,11 +1052,10 @@ impl Session {
     pub fn replace(&mut self, found: &Match, with: &str) -> Result<(), String> {
         self.select(found);
         self.change(None, |s| {
-            s.remove_selection()?;
             if with.is_empty() {
-                return Ok(());
+                return s.remove_selection();
             }
-            s.put(with)
+            s.put_over(with)
         })
     }
 
@@ -1115,8 +1124,27 @@ impl Session {
         })
     }
 
-    pub fn settle_changes(&mut self, accept: bool) -> Result<(), String> {
-        let (changes, author) = (Vec::new(), None);
+    pub fn changes(&self) -> Vec<Tracked> {
+        changes(&self.editor.docx)
+    }
+
+    /// Where the text of a tracked change is or was. `None` when the caret cannot go there now.
+    pub fn change_spot(&self, change: &Tracked) -> Option<Match> {
+        let block = change.block.clone()?;
+        let para = &self.paras[*self.index.get(&block)?];
+        let mut own = para
+            .pieces
+            .iter()
+            .filter(|p| p.change.as_ref().is_some_and(|c| c.id == change.id));
+        let (start, end) = own.next().map_or((0, 0), |first| {
+            (first.start, own.next_back().unwrap_or(first).end)
+        });
+        Some(Match { block, start, end })
+    }
+
+    /// Accepts or rejects the tracked changes with these ids, or all of them without any.
+    pub fn settle_changes(&mut self, accept: bool, changes: Vec<String>) -> Result<(), String> {
+        let author = None;
         self.review(&if accept {
             Op::AcceptChanges { changes, author }
         } else {

@@ -124,8 +124,8 @@ fn type_text(rt: &mut Runtime<AppState>, text: &str) {
 /// The whole deck as the agent reads it, after a save and a new start.
 fn saved_text(rt: &mut Runtime<AppState>) -> String {
     let office = rt.state.preview_ui.office.as_deref_mut().unwrap();
-    let file = office.deck.as_deref_mut().unwrap().encode().unwrap();
-    let bytes = BASE64.decode(file.as_bytes()).unwrap();
+    let deck = office.deck.as_deref_mut().unwrap().snapshot();
+    let bytes = deck.save().unwrap();
     cowork_office::slides::to_text(&bytes, "Plan.pptx").unwrap()
 }
 
@@ -295,7 +295,7 @@ fn edits_made_while_a_save_runs_stay_unsaved() {
     let mut rt = open_deck();
     with(&mut rt.state, |e| {
         e.add_shape("rect");
-        e.encode().unwrap();
+        e.snapshot();
         e.add_shape("ellipse");
         e.accept_saved();
         assert!(e.is_dirty());

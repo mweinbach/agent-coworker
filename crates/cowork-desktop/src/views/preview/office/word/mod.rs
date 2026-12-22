@@ -11,17 +11,19 @@ mod tests;
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, Weak};
 
+use cowork_office::docs::edit::Tracked;
 use cowork_office::docs::session::{Clip, Match, Session};
-use rune::{El, TextEdit, Tx, Waker, col};
+use rune::{El, TextEdit, Tx, col};
 use rune_kit::{Kit, Spinner};
 
 pub(in crate::views) use bar::push_overlays;
 pub(crate) use input::on_ime;
 pub(super) use panels::editor;
 
+use super::finished;
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
 use crate::views::base::hairline;
@@ -139,8 +141,13 @@ pub(crate) struct Word {
     draft: Option<Draft>,
     /// What was copied last, with its formatting.
     clip: Option<Clip>,
-    /// Whether the user opened or closed the comments. Without a choice they show if there are any.
+    /// The tracked changes of an edited document, and the revision they were read at.
+    changes: Vec<Tracked>,
+    changes_of: u64,
+    /// Whether the user opened or closed the comments and changes. Without a choice they show if
+    /// there are comments, or if the file came with changes.
     comments: Option<bool>,
+    came_with_changes: bool,
     /// The width around the pages, once it is known.
     wide: Option<f32>,
     active_comment: Option<String>,
@@ -151,7 +158,15 @@ pub(crate) struct Word {
 
 impl Word {
     fn new(session: Session, editable: bool) -> Self {
+        let changes = if editable {
+            session.changes()
+        } else {
+            Vec::new()
+        };
         Self {
+            came_with_changes: !changes.is_empty(),
+            changes,
+            changes_of: session.revision(),
             session,
             preview: 0,
             file: Weak::new(),
@@ -193,7 +208,7 @@ impl Word {
 
     fn comments_shown(&self) -> bool {
         self.comments
-            .unwrap_or_else(|| !self.session.comments().is_empty())
+            .unwrap_or_else(|| self.came_with_changes || !self.session.comments().is_empty())
     }
 
     /// Closes the topmost thing that is open. False when nothing is.
@@ -217,6 +232,14 @@ impl Word {
         }
     }
 
+    fn note_changes(&mut self) {
+        let revision = self.session.revision();
+        if self.editable && self.changes_of != revision {
+            self.changes = self.session.changes();
+            self.changes_of = revision;
+        }
+    }
+
     fn note_comment(&mut self) {
         let caret = self.session.caret();
         self.active_comment = caret.and_then(|at| {
@@ -234,40 +257,6 @@ impl Word {
     }
 }
 
-/// Runs slow work on a thread of its own, or at once in a scene, which has no later frame.
-pub(super) fn background<T: Send + 'static>(
-    now: bool,
-    waker: Option<Waker>,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Receiver<T> {
-    let (send, receive) = mpsc::channel();
-    if now {
-        let _ = send.send(work());
-        return receive;
-    }
-    // Without a thread the sender is dropped, which the receiver reports as lost work.
-    let _ = std::thread::Builder::new()
-        .name("cowork-word".into())
-        .spawn(move || {
-            let _ = send.send(work());
-            if let Some(waker) = waker {
-                waker();
-            }
-        });
-    receive
-}
-
-/// The result of finished work, taken out of its slot. `Err` when the work was lost.
-pub(super) fn finished<T>(job: &mut Option<Receiver<T>>) -> Option<Result<T, ()>> {
-    let result = match job.as_ref()?.try_recv() {
-        Ok(value) => Ok(value),
-        Err(TryRecvError::Empty) => return None,
-        Err(TryRecvError::Disconnected) => Err(()),
-    };
-    *job = None;
-    Some(result)
-}
-
 /// After any change: search again, draw what changed, and keep the caret in sight.
 fn settle(s: &mut AppState, slot: Slot, reveal: bool, tx: &mut Tx) {
     let (now, waker) = (s.scene_mode, waker_for(s));
@@ -276,6 +265,7 @@ fn settle(s: &mut AppState, slot: Slot, reveal: bool, tx: &mut Tx) {
     };
     word.search();
     word.note_comment();
+    word.note_changes();
     word.view.ask(&word.session, now, waker);
     if reveal && let Some(caret) = word.session.caret() {
         word.view

@@ -5,8 +5,9 @@ use cowork_office::docs::session::{Look, Session, TableEdit, Toggle};
 use rune::{Align, El, FileDialogOptions, Icon, Side, Tx, el, row, text};
 use rune_kit::{ControlSize, Kit, glyphs};
 
+use super::super::background;
 use super::pages::Zoom;
-use super::{Menu, Slot, Word, background, choose, input, panels, settle};
+use super::{Menu, Slot, Word, choose, input, panels, settle};
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, document_color};
 use crate::views::base::trailing::Trailing;
@@ -367,8 +368,8 @@ pub(super) fn toolbar(word: &Word, k: &Kit, t: &ThemeTokens) -> El {
     bar = bar
         .child(opener(word, slot, Menu::Review, &REVIEW, "Review", k, t))
         .child(
-            ToolbarButton::new(&icons::MESSAGE_SQUARE, "Comments")
-                .help("Comments")
+            ToolbarButton::new(&icons::MESSAGE_SQUARE, "Comments and changes")
+                .help("Comments and changes")
                 .toggled(word.comments_shown())
                 .on_click_tx(|s, tx| {
                     if let Some(word) = Slot::Editor.get_mut(s) {
@@ -675,8 +676,14 @@ fn review_rows(doc: &Session, k: &Kit, t: &ThemeTokens) -> Vec<El> {
         })
         .build(k, t),
         menu_separator(t),
-        pick("Accept all changes", false, |doc| doc.settle_changes(true)).build(k, t),
-        pick("Reject all changes", false, |doc| doc.settle_changes(false)).build(k, t),
+        pick("Accept all changes", false, |doc| {
+            doc.settle_changes(true, Vec::new())
+        })
+        .build(k, t),
+        pick("Reject all changes", false, |doc| {
+            doc.settle_changes(false, Vec::new())
+        })
+        .build(k, t),
     ]
 }
 

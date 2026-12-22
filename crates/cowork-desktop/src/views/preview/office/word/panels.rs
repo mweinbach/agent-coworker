@@ -1,6 +1,6 @@
 //! What surrounds the pages: the search, the link field, the comments, and the editor's frame.
 
-use cowork_office::docs::edit::Comment;
+use cowork_office::docs::edit::{Comment, Tracked};
 use cowork_office::docs::session::Session;
 use rune::{El, Key, ScrollSpec, TextEdit, Tx, col, row, text};
 use rune_kit::{ControlSize, Kit, TextArea, TextInput};
@@ -18,6 +18,8 @@ use crate::views::preview::office::view::notice;
 /// Narrower than this, the comments go below the pages.
 const SIDE_BY_SIDE: f32 = 700.;
 const COMMENTS: f32 = 252.;
+/// Most tracked edits listed at once. Settling some makes room for the next.
+const MAX_CHANGES: usize = 100;
 
 /// The frame of the Word editor.
 pub(in crate::views::preview::office) fn editor(
@@ -529,29 +531,33 @@ fn draft_box(draft: &Draft, k: &Kit, t: &ThemeTokens) -> El {
         )
 }
 
-fn said(comment: &Comment, k: &Kit, t: &ThemeTokens) -> El {
+/// Who did something and on which day.
+fn signed(author: &str, date: &str, badge: Option<El>, t: &ThemeTokens) -> El {
     // "2026-03-04T10:15:00Z" reads as its day.
-    let day = comment.date.split('T').next().unwrap_or_default();
-    let mut head = row().w_full().items_center().gap(6.).child(
-        text(if comment.author.is_empty() {
-            "Unknown"
-        } else {
-            &comment.author
-        })
-        .font(t.label)
-        .color(t.text_base)
-        .truncate()
-        .grow(1.)
-        .shrink()
-        .min_w(0.),
-    );
-    if comment.resolved {
-        head = head.child(soft_badge(k, t, "Resolved"));
-    }
+    let day = date.split('T').next().unwrap_or_default();
+    row()
+        .w_full()
+        .items_center()
+        .gap(6.)
+        .child(
+            text(if author.is_empty() { "Unknown" } else { author })
+                .font(t.label)
+                .color(t.text_base)
+                .truncate()
+                .grow(1.)
+                .shrink()
+                .min_w(0.),
+        )
+        .children(badge)
+        .child(text(day).font(t.caption).color(t.text_faint))
+}
+
+fn said(comment: &Comment, k: &Kit, t: &ThemeTokens) -> El {
+    let badge = comment.resolved.then(|| soft_badge(k, t, "Resolved"));
     col()
         .w_full()
         .gap(2.)
-        .child(head.child(text(day).font(t.caption).color(t.text_faint)))
+        .child(signed(&comment.author, &comment.date, badge, t))
         .child(
             text(comment.text.as_str())
                 .font(t.ui_small)
@@ -656,6 +662,99 @@ fn thread(
         .label("Comment")
 }
 
+/// What a tracked change did, and the text it did it to.
+fn describe(change: &Tracked) -> (&'static str, String) {
+    const LONGEST: usize = 240;
+    let what = match change.kind {
+        "insertion" => "Added",
+        "deletion" => "Removed",
+        "paragraph insertion" => "Added a paragraph break",
+        "paragraph deletion" => "Removed a paragraph break",
+        "row insertion" => "Added a table row",
+        "row deletion" => "Removed a table row",
+        "cell insertion" => "Added a table cell",
+        "cell deletion" => "Removed a table cell",
+        _ => "Changed the formatting",
+    };
+    let mut said = change.text.trim().to_owned();
+    if let Some((end, _)) = said.char_indices().nth(LONGEST) {
+        said.truncate(end);
+        said.push('…');
+    }
+    (what, said)
+}
+
+/// One edit: a change, or the removal and addition that make up a replacement.
+fn change_card(parts: &[Tracked], k: &Kit, t: &ThemeTokens) -> El {
+    let first = &parts[0];
+    let mut card = col()
+        .w_full()
+        .gap(6.)
+        .child(signed(&first.author, &first.date, None, t));
+    for part in parts {
+        let (what, said) = describe(part);
+        let mut line = col()
+            .w_full()
+            .child(text(what).font(t.caption).color(t.text_muted));
+        if !said.is_empty() {
+            line = line.child(text(said).font(t.ui_small).color(t.text_base).wrap());
+        }
+        card = card.child(line);
+    }
+    let settle_as = |label: &str, accept: bool| {
+        let ids: Vec<String> = parts.iter().map(|c| c.id.clone()).collect();
+        LinkButton::new(label)
+            .on_click_tx(move |s, tx| {
+                choose(s, tx, |doc| doc.settle_changes(accept, ids.clone()));
+            })
+            .build(k, t)
+            .key(format!("office-{}-{}", label.to_lowercase(), first.id))
+    };
+    card = card.child(
+        row()
+            .gap(8.)
+            .child(settle_as("Accept", true))
+            .child(settle_as("Reject", false)),
+    );
+    // The new text of a replacement is what the page can show.
+    let target = parts.last().unwrap_or(first).clone();
+    content_card(t, card.padding(10.))
+        .w_full()
+        .key(format!("office-change-{}", first.id))
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            if let Some(word) = Slot::Editor.get_mut(s)
+                && let Some(spot) = word.session.change_spot(&target)
+            {
+                word.session.select(&spot);
+                settle(s, Slot::Editor, true, tx);
+            }
+        })
+        .role("group")
+        .label("Tracked change")
+}
+
+fn change_cards(changes: &[Tracked], k: &Kit, t: &ThemeTokens) -> Vec<El> {
+    let edits: Vec<&[Tracked]> = changes.chunk_by(|_, next| next.joined).collect();
+    let title = |words: String| text(words).font(t.caption).color(t.text_muted).wrap();
+    let mut out = vec![title(match edits.len() {
+        1 => "1 tracked change".into(),
+        n => format!("{n} tracked changes"),
+    })];
+    out.extend(
+        edits
+            .iter()
+            .take(MAX_CHANGES)
+            .map(|edit| change_card(edit, k, t)),
+    );
+    if edits.len() > MAX_CHANGES {
+        out.push(title(format!(
+            "{} more follow once some of these are accepted or rejected.",
+            edits.len() - MAX_CHANGES
+        )));
+    }
+    out
+}
+
 fn comments(word: &Word, slot: Slot, k: &Kit, t: &ThemeTokens) -> El {
     let all = word.session.comments();
     let mut list = col()
@@ -668,10 +767,14 @@ fn comments(word: &Word, slot: Slot, k: &Kit, t: &ThemeTokens) -> El {
         .padding(10.)
         .gap(8.)
         .role("list")
-        .label("Comments");
+        .label(if word.editable {
+            "Comments and changes"
+        } else {
+            "Comments"
+        });
     if let Some(draft) = word.draft.as_ref().filter(|d| d.answers.is_none()) {
         list = list.child(draft_box(draft, k, t));
-    } else if all.is_empty() {
+    } else if all.is_empty() && word.changes.is_empty() {
         list = list.child(
             text(if word.editable {
                 "No comments. Select some text, then choose Insert, Comment."
@@ -687,6 +790,9 @@ fn comments(word: &Word, slot: Slot, k: &Kit, t: &ThemeTokens) -> El {
     let known = |id: &String| all.iter().any(|c| &c.id == id);
     for first in all.iter().filter(|c| !c.parent.as_ref().is_some_and(known)) {
         list = list.child(thread(word, first, &all, slot, k, t));
+    }
+    if !word.changes.is_empty() {
+        list = list.children(change_cards(&word.changes, k, t));
     }
     list
 }

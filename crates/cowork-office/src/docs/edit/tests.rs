@@ -307,6 +307,36 @@ fn tracked_changes_accept_and_reject_cleanly() {
     }
 }
 
+/// Files from other programs can use one id for all changes.
+#[test]
+fn changes_that_share_an_id_are_settled_one_at_a_time() {
+    let bytes = document("one two three");
+    let ops = json!([
+        {"op": "replace_text", "find": "one", "replace": "1"},
+        {"op": "replace_text", "find": "three", "replace": "3"}
+    ]);
+    let mut docx = run_tracked(&bytes, ops, true).unwrap().docx;
+    let main = docx.main.clone();
+    let xml = docx.xml_mut(&main);
+    for node in xml.descendants(xml.root()) {
+        if change_kind(xml, node).is_some() {
+            xml.set_attr(node, "id", "0");
+        }
+    }
+    let bytes = docx.save().unwrap();
+    let listed = changes(&Docx::open(&bytes).unwrap());
+    let names: std::collections::HashSet<&String> = listed.iter().map(|c| &c.id).collect();
+    assert_eq!((listed.len(), names.len()), (4, 4));
+    // Each id keeps naming the same change while the operations run, and when read again.
+    let first: Vec<&String> = listed[..2].iter().map(|c| &c.id).collect();
+    let last: Vec<&String> = listed[2..].iter().map(|c| &c.id).collect();
+    let edited = run(
+        &bytes,
+        json!([{"op": "accept_changes", "changes": first}, {"op": "reject_changes", "changes": last}]),
+    );
+    assert_eq!(text(&edited.bytes).trim(), "1 two three");
+}
+
 #[test]
 fn tables_can_be_reshaped() {
     let bytes = document("| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |");

@@ -3,19 +3,15 @@
 //! The project is an OLE compound file. Its `dir` stream lists the modules, and each module has a
 //! stream with the source text at a known place. Both are packed as [MS-OVBA] describes.
 
-use std::io::{Cursor, Read};
-
 use encoding_rs::Encoding;
 
 use crate::sheets::binary::is_compound_file;
 use crate::sheets::package::Package;
+use crate::vba::Storage;
 
-const MAX_PROJECT_BYTES: usize = 32 << 20;
-const MAX_STREAM_BYTES: u64 = 16 << 20;
 /// Text of all modules together, unpacked.
 const MAX_SOURCE_BYTES: usize = 16 << 20;
 const MAX_MODULES: usize = 2_000;
-const MAX_ENTRIES: usize = 20_000;
 /// A packed chunk holds this much text at most.
 const CHUNK: usize = 4096;
 const DAMAGED: &str = "The macros in this file are damaged and cannot be read.";
@@ -81,8 +77,7 @@ pub fn read_project(bytes: &[u8]) -> Result<Option<Project>, String> {
 /// Whether a file has macros, without reading them.
 pub fn has_project(bytes: &[u8]) -> bool {
     if is_compound_file(bytes) {
-        return cfb::CompoundFile::open(Cursor::new(bytes))
-            .is_ok_and(|mut file| find_storage(&mut file).is_some());
+        return crate::vba::has_project(bytes);
     }
     bytes.starts_with(b"PK")
         && Package::open(bytes)
@@ -118,57 +113,23 @@ fn project_part(package: &mut Package<'_>) -> Result<Option<String>, String> {
     Ok(package.contains(usual).then(|| usual.to_owned()))
 }
 
-type Compound<'a> = cfb::CompoundFile<Cursor<&'a [u8]>>;
-
-/// The storage that has the module streams.
-fn find_storage(file: &mut Compound<'_>) -> Option<std::path::PathBuf> {
-    let found = file
-        .walk()
-        .take(MAX_ENTRIES)
-        .find(|e| e.is_stream() && e.name().eq_ignore_ascii_case("dir"))?;
-    let storage = found.path().parent()?.to_path_buf();
-    storage
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("VBA"))
-        .then_some(storage)
-}
-
-fn stream(file: &mut Compound<'_>, path: &std::path::Path) -> Result<Vec<u8>, String> {
-    let stream = file.open_stream(path).map_err(|_| DAMAGED)?;
-    if stream.len() > MAX_STREAM_BYTES {
-        return Err("The macros in this file are too large to read.".into());
-    }
-    let mut bytes = Vec::new();
-    stream
-        .take(MAX_STREAM_BYTES)
-        .read_to_end(&mut bytes)
-        .map_err(|_| DAMAGED)?;
-    Ok(bytes)
-}
-
 /// Reads a project on its own, such as the content of `xl/vbaProject.bin`.
 pub fn parse_project(bytes: &[u8]) -> Result<Option<Project>, String> {
-    if bytes.len() > MAX_PROJECT_BYTES.max(crate::zip_guard::MAX_OOXML_ENTRY_BYTES) {
-        return Err("The macros in this file are too large to read.".into());
-    }
-    let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|_| DAMAGED)?;
-    let Some(storage) = find_storage(&mut file) else {
+    let Some(storage) = Storage::read(bytes)? else {
         return Ok(None);
     };
     let mut left = MAX_SOURCE_BYTES;
-    let dir = unpack(&stream(&mut file, &storage.join("dir"))?, &mut left)?;
+    let dir = unpack(storage.stream("VBA/dir").ok_or(DAMAGED)?, &mut left)?;
     let dir = Directory::read(&dir)?;
     // The list of kinds is text. Without it, the directory still tells modules from classes.
     let kinds = storage
-        .parent()
-        .map(|p| p.join("PROJECT"))
-        .and_then(|p| stream(&mut file, &p).ok())
-        .map(|text| decode(dir.encoding, &text))
+        .stream("PROJECT")
+        .map(|text| decode(dir.encoding, text))
         .unwrap_or_default();
     let mut modules = Vec::new();
     for entry in &dir.modules {
-        let bytes = stream(&mut file, &storage.join(&entry.stream))?;
-        let packed = bytes.get(entry.offset..).ok_or(DAMAGED)?;
+        let bytes = storage.stream(&format!("VBA/{}", entry.stream));
+        let packed = bytes.and_then(|b| b.get(entry.offset..)).ok_or(DAMAGED)?;
         let source = decode(dir.encoding, &unpack(packed, &mut left)?);
         modules.push(entry.module(&source, &kinds));
     }

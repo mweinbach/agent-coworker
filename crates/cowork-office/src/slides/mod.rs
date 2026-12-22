@@ -81,88 +81,96 @@ pub fn layout(bytes: &[u8], _file_name: &str, pages: PageSelection) -> Result<La
     Slides::open(bytes)?.layout(pages)
 }
 
-/// Any presentation that can be read and drawn, old or new.
-#[derive(Clone)]
-pub struct Slides(Kind);
+/// Whether a file has the format of PowerPoint 97-2003 rather than a newer one.
+pub fn is_old(bytes: &[u8]) -> bool {
+    ppt::is_compound_file(bytes)
+}
 
+/// The extension that a file with an old one, such as `ppt`, gets when it is saved in the new
+/// format.
+pub fn new_extension(old: &str) -> Option<&'static str> {
+    match old.to_ascii_lowercase().as_str() {
+        "ppt" => Some("pptx"),
+        "pps" => Some("ppsx"),
+        "pot" => Some("potx"),
+        _ => None,
+    }
+}
+
+/// Opens a presentation of any format. One in the old format becomes a new deck, and the notes
+/// say what did not come along.
+pub fn open_any(bytes: &[u8]) -> Result<(Deck, Vec<String>), String> {
+    if is_old(bytes) {
+        let converted = ppt::convert(bytes)?;
+        return Ok((converted.deck, converted.notes));
+    }
+    Ok((Deck::open(bytes)?, Vec::new()))
+}
+
+/// A presentation that can be read and drawn.
 #[derive(Clone)]
-enum Kind {
-    Deck {
-        deck: Box<Deck>,
-        slides: Vec<SlideRef>,
-    },
-    Legacy(ppt::LegacyDeck),
+pub struct Slides {
+    deck: Deck,
+    slides: Vec<SlideRef>,
+    /// What is missing because the file had the old format.
+    notes: Vec<String>,
 }
 
 impl Slides {
     pub fn open(bytes: &[u8]) -> Result<Self, String> {
-        if ppt::is_compound_file(bytes) {
-            return Ok(Self(Kind::Legacy(ppt::LegacyDeck::open(bytes)?)));
-        }
-        Self::of(Deck::open(bytes)?)
+        let (deck, notes) = open_any(bytes)?;
+        Ok(Self {
+            notes,
+            ..Self::of(deck)?
+        })
     }
 
     pub fn of(deck: Deck) -> Result<Self, String> {
-        Ok(Self(Kind::Deck {
+        Ok(Self {
             slides: deck.slides()?,
-            deck: Box::new(deck),
-        }))
+            deck,
+            notes: Vec::new(),
+        })
     }
 
-    /// The deck behind the slides, unless the file has the old format.
-    pub fn deck(&self) -> Option<&Deck> {
-        match &self.0 {
-            Kind::Deck { deck, .. } => Some(deck),
-            Kind::Legacy(_) => None,
-        }
+    /// What did not come along from a file in the old format.
+    pub fn left_out(&self) -> &[String] {
+        &self.notes
+    }
+
+    pub fn deck(&self) -> &Deck {
+        &self.deck
     }
 
     pub fn len(&self) -> usize {
-        match &self.0 {
-            Kind::Deck { slides, .. } => slides.len(),
-            Kind::Legacy(deck) => deck.len(),
-        }
+        self.slides.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.slides.is_empty()
     }
 
     /// The slide's id, which stays the same when slides move.
     pub fn id(&self, index: usize) -> String {
-        match &self.0 {
-            Kind::Deck { slides, .. } => slides[index].id.clone(),
-            Kind::Legacy(deck) => deck.id(index),
-        }
+        self.slides[index].id.clone()
     }
 
     pub fn title(&self, index: usize) -> Option<String> {
-        match &self.0 {
-            Kind::Deck { deck, slides } => {
-                let doc = deck.package.xml(&slides[index].part).ok()?;
-                deck::slide_title(&doc)
-            }
-            Kind::Legacy(deck) => deck.title(index),
-        }
+        let doc = self.deck.package.xml(&self.slides[index].part).ok()?;
+        deck::slide_title(&doc)
     }
 
     /// The slide's text, one entry per shape.
     pub fn text(&self, index: usize) -> Vec<String> {
-        match &self.0 {
-            Kind::Deck { deck, slides } => deck
-                .package
-                .xml(&slides[index].part)
-                .map(|doc| deck::slide_text(&doc))
-                .unwrap_or_default(),
-            Kind::Legacy(deck) => deck.text(index).into_iter().map(str::to_owned).collect(),
-        }
+        self.deck
+            .package
+            .xml(&self.slides[index].part)
+            .map(|doc| deck::slide_text(&doc))
+            .unwrap_or_default()
     }
 
     pub fn speaker_notes(&self, index: usize) -> String {
-        match &self.0 {
-            Kind::Deck { deck, slides } => deck.speaker_notes(&slides[index].part),
-            Kind::Legacy(_) => String::new(),
-        }
+        self.deck.speaker_notes(&self.slides[index].part)
     }
 
     pub fn layout(&self, pages: PageSelection) -> Result<LaidOut, String> {
@@ -174,37 +182,29 @@ impl Slides {
     pub fn layout_slides(&self, chosen: &[usize]) -> Result<LaidOut, String> {
         let mut out = LaidOut {
             total: self.len(),
+            notes: self.notes.clone(),
             ..LaidOut::default()
         };
         let shared = paint::Shared::default();
         for index in chosen.iter().copied().filter(|i| *i < self.len()) {
-            let (page, hidden) = match &self.0 {
-                Kind::Deck { deck, slides } => {
-                    let chain = deck.chain(&slides[index].part)?;
-                    let number = deck.first_number() + index;
-                    let mut drawn =
-                        draw::draw_slide(deck, &chain, &shared, number, DrawOptions::default());
-                    drawn.page.name = Some(slides[index].part.clone());
-                    (drawn.page, chain.slide.root.flag("show") == Some(false))
-                }
-                Kind::Legacy(deck) => {
-                    shared.note(
-                        "This older format is drawn with its text and pictures only. Save it as .pptx to see it in full.",
-                    );
-                    (deck.page(index), false)
-                }
-            };
+            let part = &self.slides[index].part;
+            let chain = self.deck.chain(part)?;
+            let number = self.deck.first_number() + index;
+            let options = DrawOptions::default();
+            let mut page = draw::draw_slide(&self.deck, &chain, &shared, number, options).page;
+            page.name = Some(part.clone());
+            let is_hidden = chain.slide.root.flag("show") == Some(false);
             out.pages.push(LaidOutPage {
                 index,
                 label: format!(
                     "Slide {}{}",
                     index + 1,
-                    if hidden { " (hidden)" } else { "" }
+                    if is_hidden { " (hidden)" } else { "" }
                 ),
                 page,
             });
         }
-        out.notes = shared.take_notes();
+        out.notes.extend(shared.take_notes());
         Ok(out)
     }
 }

@@ -823,11 +823,6 @@ impl BuiltinTool for ReadTool {
         }
 
         let file_size = meta.len();
-        if matches!(ext.as_str(), "doc" | "ppt") {
-            return Ok(ToolOutput::Text(format!(
-                "Cannot read {file_name}: the old .{ext} format is not supported. Ask for a copy saved as .{ext}x."
-            )));
-        }
         if let Some(mime) = Self::known_binary_mime_for_ext(&ext) {
             return Ok(ToolOutput::Text(format!(
                 "Cannot read {file_name} as text ({mime}, {file_size} bytes). Use dedicated tools or python/bash scripts to inspect this file."

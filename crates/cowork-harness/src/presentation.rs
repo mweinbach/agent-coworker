@@ -26,8 +26,9 @@ pub const MAX_PRESENTATION_SLIDES: usize = 200;
 pub const MAX_SLIDE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TOTAL_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const PREVIEW_TIMEOUT_MS: u64 = 25_000;
-const PRESENTATION_EXTENSIONS: &[&str] =
-    &[".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".ppt"];
+const PRESENTATION_EXTENSIONS: &[&str] = &[
+    ".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".ppt", ".pps", ".pot",
+];
 const TIMED_OUT: &str = "Presentation preview timed out.";
 pub const TEXT_PREVIEW_WARNING: &str = "Text-only preview: images, charts, layout, and original styling are not shown. Long slide text may be shortened.";
 

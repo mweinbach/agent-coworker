@@ -531,7 +531,7 @@ fn operations_copy_from_another_file() {
         ),
         (
             json!({ "op": "copy_slides", "from_file": "old.pptx", "all": true }),
-            "old .ppt format",
+            "Cannot copy from 'old.pptx'",
         ),
         (
             json!({ "op": "copy_shapes", "from_file": "other.pptx", "slide": 1, "shape": "2" }),

@@ -43,6 +43,10 @@ fn draws_a_file_for_review() {
         bytes = deck.save().unwrap();
         std::fs::write(format!("{output}/deck.pptx"), &bytes).unwrap();
     }
+    if input.ends_with(".ppt") {
+        let deck = open_any(&bytes).unwrap().0;
+        std::fs::write(format!("{output}/deck.pptx"), deck.save().unwrap()).unwrap();
+    }
     let laid_out = layout(&bytes, "deck.pptx", PageSelection::ALL).unwrap();
     for note in &laid_out.notes {
         println!("note: {note}");
@@ -79,7 +83,7 @@ fn fails(deck: &mut Deck, operations: Value) -> String {
         .unwrap_err()
 }
 
-fn slide(deck: &Deck, position: usize) -> Value {
+pub(super) fn slide(deck: &Deck, position: usize) -> Value {
     deck.read_slide(position - 1, ReadOptions::default())
         .unwrap()
 }
@@ -103,7 +107,7 @@ fn titles(deck: &Deck) -> Vec<String> {
 }
 
 /// Every relationship must lead to a part, and every part must have a type and a link to it.
-fn assert_sound(deck: &Deck) {
+pub(super) fn assert_sound(deck: &Deck) {
     let names = deck.package.part_names();
     for name in &names {
         if name.ends_with(".rels") || name == "[Content_Types].xml" {

@@ -80,7 +80,7 @@ impl BuiltinTool for OfficeToPdfTool {
                 Some(DocumentKind::Pdf) => return Err("The file is already a PDF.".into()),
                 None => {
                     return Err(
-                        "office_to_pdf opens .docx, .rtf, .odt, .xlsx, .xls, .xlsb, .ods, .csv, .tsv, .pptx, and .ppt files."
+                        "office_to_pdf opens .docx, .rtf, .odt, .xlsx, .xls, .xlsb, .ods, .csv, .tsv, .pptx, .ppt, .pps, and .pot files."
                             .into(),
                     );
                 }

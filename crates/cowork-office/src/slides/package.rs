@@ -581,7 +581,7 @@ fn decode_text(bytes: &[u8]) -> Result<String, String> {
     }
 }
 
-fn relative_target(owner: &str, target: &str) -> String {
+pub(super) fn relative_target(owner: &str, target: &str) -> String {
     let from: Vec<&str> = owner.split('/').collect();
     let from = &from[..from.len().saturating_sub(1)];
     let to: Vec<&str> = target.split('/').collect();

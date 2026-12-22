@@ -98,6 +98,11 @@ impl ImageData {
         }
     }
 
+    /// Decodes a Windows bitmap without its file header, as older Office files store them.
+    pub fn decode_bitmap(bytes: &[u8]) -> Option<Self> {
+        metafile::packed_bitmap(bytes)
+    }
+
     /// Makes each square of `factor` by `factor` pixels into one.
     pub(super) fn reduced(&self, factor: u32) -> Self {
         let step = factor.max(1) as usize;

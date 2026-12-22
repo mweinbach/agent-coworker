@@ -539,10 +539,11 @@ fn quote_mark() -> String {
     )
 }
 
-fn theme_xml(design: &Design) -> String {
+/// A theme part with flat fills and no effects. The names must be escaped already.
+pub(super) fn theme_xml(name: &str, colors: &[&str; 12], heading: &str, text: &str) -> String {
     let colors: String = COLOR_SLOTS
         .iter()
-        .zip(design.colors)
+        .zip(colors)
         .map(|(slot, hex)| format!(r#"<a:{slot}><a:srgbClr val="{hex}"/></a:{slot}>"#))
         .collect();
     let font = |tag: &str, name: &str| {
@@ -556,11 +557,10 @@ fn theme_xml(design: &Design) -> String {
             r#"<a:ln w="{width}" cap="flat" cmpd="sng" algn="ctr">{fill}<a:prstDash val="solid"/></a:ln>"#
         )
     };
-    let name = design.name;
     format!(
         r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="{name}"><a:themeElements><a:clrScheme name="{name}">{colors}</a:clrScheme><a:fontScheme name="{name}">{}{}</a:fontScheme><a:fmtScheme name="{name}"><a:fillStyleLst>{fill}{fill}{fill}</a:fillStyleLst><a:lnStyleLst>{}{}{}</a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst>{fill}{fill}{fill}</a:bgFillStyleLst></a:fmtScheme></a:themeElements><a:objectDefaults/><a:extraClrSchemeLst/></a:theme>"#,
-        font("majorFont", design.heading),
-        font("minorFont", design.body),
+        font("majorFont", heading),
+        font("minorFont", text),
         line(6_350),
         line(12_700),
         line(19_050),
@@ -618,7 +618,7 @@ pub fn blank(design: &Design, title: &str) -> Result<Deck, String> {
         &mut package,
         "ppt/theme/theme1.xml",
         THEME_TYPE,
-        &theme_xml(design),
+        &theme_xml(design.name, &design.colors, design.heading, design.body),
     )?;
 
     let small = |name, kind, index, at| {

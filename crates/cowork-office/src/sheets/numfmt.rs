@@ -832,7 +832,10 @@ fn format_digits(tokens: &[Token], value: f64, negative: bool) -> Formatted {
     let grouped = integer_places
         .last()
         .is_some_and(|&last| tokens[first.min(last)..last].contains(&Token::Comma));
-    let scale = tokens[last_digit + 1..mantissa_end]
+    // A format can have all its digits in the exponent.
+    let scale = tokens
+        .get(last_digit + 1..mantissa_end)
+        .unwrap_or_default()
         .iter()
         .take_while(|t| **t == Token::Comma)
         .count()
@@ -1484,5 +1487,51 @@ mod tests {
             assert_eq!(builtin_id(builtin_format(id).unwrap()), Some(id));
         }
         assert_eq!(builtin_id("0.000"), None);
+    }
+
+    /// Formats come from files, so any text has to be safe.
+    #[test]
+    fn no_format_breaks_a_value() {
+        const PARTS: &[&str] = &[
+            "0", "#", "?", ".", ",", "%", "E+", "E-", "/", "1", "300", ";", "@", "General", "[h]",
+            "[m]", "[s]", "[$-409]", "[Red]", "[>1]", "[<=-5]", "[", "]", "\"", "\"x\"", "\\", "_",
+            "_)", "*", "* ", "y", "yyyy", "m", "mm", "mmmmm", "d", "dddd", "h", "hh", "s", "ss",
+            ".000", "AM/PM", "A/P", " ", "-", "(", ")", "é", "😀", "e", "b", "g",
+        ];
+        let values = [
+            0.0,
+            1.0,
+            -1.0,
+            0.5,
+            1234.5678,
+            -1e9,
+            45292.75,
+            1e15,
+            1e300,
+            -1e300,
+            1e-300,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            2958465.99999,
+        ];
+        let rounds: usize = std::env::var("ROUNDS").map_or(3_000, |r| r.parse().unwrap());
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |count: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % count as u64) as usize
+        };
+        for _ in 0..rounds {
+            let code: String = (0..=next(8)).map(|_| PARTS[next(PARTS.len())]).collect();
+            for value in values {
+                let run = || format_value(&code, &Value::Number(value), false);
+                assert!(
+                    std::panic::catch_unwind(run).is_ok(),
+                    "{code:?} with {value}"
+                );
+            }
+            format_value(&code, &Value::text("é"), true);
+        }
     }
 }

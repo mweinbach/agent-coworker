@@ -335,13 +335,19 @@ impl Calendar {
     }
 }
 
+/// A day of a calendar, which is far below the numbers that days are counted with.
+fn day_of(value: &Value) -> Res<i64> {
+    let day = to_number(value)?.floor();
+    if day.abs() > 1e9 {
+        return Err(ErrorKind::Num.into());
+    }
+    Ok(day as i64)
+}
+
 fn net_days(env: &Env<'_>, args: &[Operand], weekend_at: Option<usize>) -> Res {
     let calendar = Calendar::new(env, args, weekend_at)?;
     env.map(&args[..2], |v| {
-        let (start, end) = (
-            to_number(&v[0])?.floor() as i64,
-            to_number(&v[1])?.floor() as i64,
-        );
+        let (start, end) = (day_of(&v[0])?, day_of(&v[1])?);
         let (low, high) = (start.min(end), start.max(end));
         env.spend((high - low) as u64)?;
         let mut count = 0;
@@ -355,7 +361,7 @@ fn net_days(env: &Env<'_>, args: &[Operand], weekend_at: Option<usize>) -> Res {
 fn work_day(env: &Env<'_>, args: &[Operand], weekend_at: Option<usize>) -> Res {
     let calendar = Calendar::new(env, args, weekend_at)?;
     env.map(&args[..2], |v| {
-        let mut day = to_number(&v[0])?.floor() as i64;
+        let mut day = day_of(&v[0])?;
         let mut left = to_number(&v[1])?.trunc() as i64;
         let step = left.signum();
         while left != 0 {

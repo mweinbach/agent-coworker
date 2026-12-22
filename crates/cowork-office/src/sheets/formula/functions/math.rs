@@ -406,16 +406,17 @@ fn precise_ceiling(_: &Env<'_>, v: &[Value]) -> Res<Value> {
 /// Rounds the size of a number at a decimal place, so both signs behave alike.
 fn round_with(v: &[Value], round: fn(f64) -> f64) -> Res<Value> {
     let value = to_number(&v[0])?;
-    let digits = whole_at(v, 1, 0.0)?.clamp(-320, 320) as i32;
-    if digits > 15 || value == 0.0 {
-        return Ok(number(value));
-    }
+    let digits = whole_at(v, 1, 0.0)?.clamp(-308, 308) as i32;
     let scale = 10f64.powi(digits.abs());
     let scaled = if digits >= 0 {
         value.abs() * scale
     } else {
         value.abs() / scale
     };
+    // A number has about 15 digits, so there is nothing to round after them.
+    if value == 0.0 || (digits > 0 && scaled >= 1e15) {
+        return Ok(number(value));
+    }
     let rounded = round(tidy(scaled));
     let result = if digits >= 0 {
         rounded / scale

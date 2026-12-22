@@ -1044,6 +1044,9 @@ pub fn power(a: f64, b: f64) -> Res<Value> {
 
 /// Turns an area that is moved or resized back into one that fits the sheet.
 pub fn area_at(row: i64, col: i64, rows: i64, cols: i64) -> Res<Area> {
+    // Far outside any sheet, and small enough to add
+    let near = |v: i64| v.clamp(-(1 << 40), 1 << 40);
+    let (row, col, rows, cols) = (near(row), near(col), near(rows), near(cols));
     let (row, rows) = if rows < 0 {
         (row + rows + 1, -rows)
     } else {

@@ -77,11 +77,17 @@ pub const FUNCTIONS: &[Function] = &[
     arrays("SORTBY", 2, ANY, |env, args| {
         let source = env.array(&args[0])?;
         let mut keys = Vec::new();
-        let mut by_row = true;
+        let first = env.array(&args[1])?;
+        // Every key has to sort the same way as the first.
+        let by_row = first.cols == 1 && first.rows == source.rows;
+        let size = if by_row {
+            (source.rows, 1)
+        } else {
+            (1, source.cols)
+        };
         for pair in args[1..].chunks(2) {
             let by = env.array(&pair[0])?;
-            by_row = by.cols == 1 && by.rows == source.rows;
-            if !by_row && !(by.rows == 1 && by.cols == source.cols) {
+            if (by.rows, by.cols) != size {
                 return Err(ErrorKind::Value.into());
             }
             let descending = number_of(env, pair, 1, 1.0)? < 0.0;

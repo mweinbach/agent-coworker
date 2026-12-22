@@ -62,25 +62,25 @@ const fn operands(name: &'static str, min: usize, max: usize, run: OperandFn) ->
     new(name, min, max, Kind::Operands(run))
 }
 
+pub fn all() -> impl Iterator<Item = &'static Function> {
+    [
+        arrays::FUNCTIONS,
+        dates::FUNCTIONS,
+        finance::FUNCTIONS,
+        logic::FUNCTIONS,
+        lookup::FUNCTIONS,
+        math::FUNCTIONS,
+        stats::FUNCTIONS,
+        text::FUNCTIONS,
+    ]
+    .into_iter()
+    .flatten()
+}
+
 pub fn find(name: &str) -> Option<&'static Function> {
     static TABLE: OnceLock<HashMap<&'static str, &'static Function>> = OnceLock::new();
     TABLE
-        .get_or_init(|| {
-            [
-                arrays::FUNCTIONS,
-                dates::FUNCTIONS,
-                finance::FUNCTIONS,
-                logic::FUNCTIONS,
-                lookup::FUNCTIONS,
-                math::FUNCTIONS,
-                stats::FUNCTIONS,
-                text::FUNCTIONS,
-            ]
-            .into_iter()
-            .flatten()
-            .map(|f| (f.name, f))
-            .collect()
-        })
+        .get_or_init(|| all().map(|f| (f.name, f)).collect())
         .get(name)
         .copied()
 }

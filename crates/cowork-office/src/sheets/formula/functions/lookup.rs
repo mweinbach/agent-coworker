@@ -53,8 +53,8 @@ pub const FUNCTIONS: &[Function] = &[
         let get = |i, default| number_of(env, args, i, default).map(|v| v.trunc() as i64);
         let area = place.area;
         let area = area_at(
-            i64::from(area.top) + get(1, 0.0)?,
-            i64::from(area.left) + get(2, 0.0)?,
+            i64::from(area.top).saturating_add(get(1, 0.0)?),
+            i64::from(area.left).saturating_add(get(2, 0.0)?),
             get(3, f64::from(area.rows()))?,
             get(4, f64::from(area.cols()))?,
         )?;

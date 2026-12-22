@@ -149,7 +149,7 @@ pub const FUNCTIONS: &[Function] = &[
             whole_at(v, 3, 1.0)?,
         );
         let months = number_at(v, 4, 12.0)?.trunc();
-        let last = life.trunc() as i64 + i64::from(months < 12.0);
+        let last = (life.trunc() as i64).saturating_add(i64::from(months < 12.0));
         if cost <= 0.0
             || rest < 0.0
             || life <= 0.0

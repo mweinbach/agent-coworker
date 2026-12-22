@@ -214,6 +214,10 @@ fn math() {
         ("ROUND(-2.5,0)", "-3"),
         ("ROUND(1.005,2)", "1.01"),
         ("ROUND(1234.5,-2)", "1200"),
+        ("ROUND(1.234E-18,20)=1.23E-18", "TRUE"),
+        ("ROUNDUP(1.234E-18,20)=1.24E-18", "TRUE"),
+        ("ROUND(1234.5678,300)", "1234.5678"),
+        ("ROUND(1234.5,-300)", "0"),
         ("ROUNDUP(3.2,0)", "4"),
         ("ROUNDUP(-3.21,1)", "-3.3"),
         ("ROUNDDOWN(-3.9,0)", "-3"),
@@ -431,6 +435,8 @@ fn arrays() {
             "\"East\";\"North\";\"north\";\"South\";\"West\"",
         ),
         ("SORT(B2:C4,2,-1)", "30,4;10,2.5;20,1.5"),
+        ("SORTBY({1,2,3;4,5,6},{1;2},1,{1,2,3},1)", "#VALUE!"),
+        ("SORTBY({1,2,3;4,5,6},{3,1,2},1)", "2,3,1;5,6,4"),
         ("SORTBY(A2:A4,B2:B4,-1)", "\"East\";\"South\";\"North\""),
         ("UNIQUE(A2:A6)", "\"North\";\"South\";\"East\";\"West\""),
         ("UNIQUE({#N/A;#DIV/0!;#N/A})", "#N/A;#DIV/0!"),
@@ -768,4 +774,93 @@ fn names_without_dollar_signs_count_from_their_cell() {
     // Seen from A1, two columns to the left runs over the edge and comes back on the right.
     recalculate(&mut book, Scope::All);
     assert_eq!(show(&book.sheets[0].cell(1, 2).unwrap().value), "20");
+}
+
+/// Whatever a function is given, it answers with a value or an error.
+#[test]
+fn no_arguments_break_a_function() {
+    const ARGUMENTS: &[&str] = &[
+        "",
+        "0",
+        "1",
+        "2",
+        "3",
+        "-1",
+        "0.5",
+        "-2.5",
+        "15",
+        "16",
+        "255",
+        "1E9",
+        "-1E9",
+        "1E15",
+        "1E300",
+        "-1E300",
+        "1E-300",
+        "45292",
+        "2958465",
+        "TRUE",
+        "FALSE",
+        "\"\"",
+        "\"a\"",
+        "\"é😀b\"",
+        "\"12\"",
+        "\"*\"",
+        "\"~\"",
+        "\">1\"",
+        "\"yyyy-mm-dd\"",
+        "\"#,##0.00\"",
+        "\"2024-02-30\"",
+        "#N/A",
+        "{1,2,3}",
+        "{1;2}",
+        "{1,2;3,4}",
+        "{1,2,3;4,5,6}",
+        "{\"a\",TRUE;#N/A,0}",
+        "A1",
+        "A1:A6",
+        "B2:B5",
+        "A1:D6",
+        "A2:D2",
+        "Z90:Z95",
+        "F:F",
+        "2:2",
+        "XFD1048576",
+        "LAMBDA(x,x)",
+        "LAMBDA(a,b,a+b)",
+        "SEQUENCE(3)",
+        "SEQUENCE(2,3)",
+    ];
+    let rounds: usize = std::env::var("ROUNDS").map_or(12, |r| r.parse().unwrap());
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = |count: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % count as u64) as usize
+    };
+    let mut broken = Vec::new();
+    for function in super::functions::all() {
+        let most = function.max.min(function.min + 5);
+        for _ in 0..rounds {
+            let count = function.min + next(most - function.min + 1);
+            let arguments: Vec<&str> = (0..count)
+                .map(|_| ARGUMENTS[next(ARGUMENTS.len())])
+                .collect();
+            let formula = format!("{}({})", function.name, arguments.join(","));
+            let mut book = sales();
+            let cell = book.sheets[0].cell_mut(20, 10);
+            cell.formula = Some(formula.as_str().into());
+            cell.extra_mut().array = Some(Area::cell(20, 10));
+            cell.extra_mut().spills = true;
+            let start = std::time::Instant::now();
+            let run = std::panic::AssertUnwindSafe(|| recalculate(&mut book, Scope::All));
+            if std::panic::catch_unwind(run).is_err() {
+                broken.push(formula);
+            } else if start.elapsed().as_secs() > 5 {
+                broken.push(format!("slow: {formula}"));
+            }
+        }
+    }
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
 }

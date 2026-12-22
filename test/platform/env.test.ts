@@ -250,14 +250,12 @@ describe("runtimePathDirs", () => {
     node: "C:\\rt\\node\\node.exe",
     python: "C:\\rt\\python\\python.exe",
     git: "C:\\rt\\git\\cmd\\git.exe",
-    popplerBin: "C:\\rt\\poppler\\bin",
   };
   const posixRuntime = {
     bin: "/rt/bin",
     node: "/rt/node/bin/node",
     python: "/rt/python/bin/python3",
     git: "/rt/git/bin/git",
-    popplerBin: "/rt/poppler/bin",
   };
 
   test("win32: <pythonDir>\\Scripts is appended right after the python dir", () => {
@@ -267,20 +265,13 @@ describe("runtimePathDirs", () => {
       "C:\\rt\\python",
       "C:\\rt\\python\\Scripts",
       "C:\\rt\\git\\cmd",
-      "C:\\rt\\poppler\\bin",
     ]);
   });
 
   for (const platform of POSIX_PLATFORMS) {
     test(`${platform}: no Scripts dir is ever added`, () => {
       const dirs = runtimePathDirs(posixRuntime, platform);
-      expect(dirs).toEqual([
-        "/rt/bin",
-        "/rt/node/bin",
-        "/rt/python/bin",
-        "/rt/git/bin",
-        "/rt/poppler/bin",
-      ]);
+      expect(dirs).toEqual(["/rt/bin", "/rt/node/bin", "/rt/python/bin", "/rt/git/bin"]);
       expect(dirs.some((dir) => dir.includes("Scripts"))).toBe(false);
     });
   }
@@ -470,14 +461,9 @@ describe("sandboxEnvAllowlist", () => {
     "COWORK_RUNTIME_GIT",
     "COWORK_RUNTIME_NODE_MODULES",
     "COWORK_RUNTIME_NODE_RESOLVER",
-    "COWORK_RUNTIME_POPPLER_BIN",
-    "COWORK_RUNTIME_SOFFICE",
-    "COWORK_RUNTIME_LIBREOFFICE_DIR",
-    "COWORK_RUNTIME_LIBREOFFICE_BINARY",
     "NODE_OPTIONS",
     "NODE_PATH",
     "PYTHONDONTWRITEBYTECODE",
-    "SAL_DISABLE_SYNCHRONOUS_PRINTER_DETECTION",
   ];
   const win32Extra = [
     "USERPROFILE",

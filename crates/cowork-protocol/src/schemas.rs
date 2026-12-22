@@ -1165,46 +1165,6 @@ pub struct ServerRequestResolvedParams {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct RuntimeLibreOfficeCheckParams {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub smoke: Option<bool>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RuntimeLibreOfficeSmokeStatus {
-    pub ok: bool,
-    pub duration_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub size_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RuntimeLibreOfficeStatusView {
-    pub status: String,
-    pub checked_at: String,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub resolved_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub smoke: Option<RuntimeLibreOfficeSmokeStatus>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RuntimeLibreOfficeCheckResult {
-    pub status: RuntimeLibreOfficeStatusView,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeDiagnosticsReadParams {}
 
@@ -1375,8 +1335,6 @@ pub fn export_protocol_schema_manifest() -> Value {
     insert_schema!(ConnectorsOpenAiNativeListParams);
     insert_schema!(ConnectorsOpenAiNativeRefreshParams);
     insert_schema!(ConnectorsOpenAiNativeSetEnabledParams);
-    insert_schema!(RuntimeLibreOfficeCheckParams);
-    insert_schema!(RuntimeLibreOfficeCheckResult);
     insert_schema!(RuntimeDiagnosticsReadParams);
     insert_schema!(RuntimeDiagnosticsReadResult);
     insert_schema!(AlertSeverity);

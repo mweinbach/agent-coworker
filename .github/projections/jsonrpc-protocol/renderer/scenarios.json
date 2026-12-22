@@ -1909,17 +1909,6 @@
           {
             "data": {
               "direction": "client ΓåÆ server",
-              "namespace": "cowork/runtime",
-              "params": ["cwd?: string", "smoke?: boolean"],
-              "result": ["status: object"]
-            },
-            "id": "request:cowork/runtime/libreoffice/check",
-            "kind": "request",
-            "label": "cowork/runtime/libreoffice/check"
-          },
-          {
-            "data": {
-              "direction": "client ΓåÆ server",
               "namespace": "cowork/session",
               "params": ["agentId: string", "threadId: string"],
               "result": []
@@ -4744,17 +4733,6 @@
             "id": "request:cowork/runtime/diagnostics/read",
             "kind": "request",
             "label": "cowork/runtime/diagnostics/read"
-          },
-          {
-            "data": {
-              "direction": "client ΓåÆ server",
-              "namespace": "cowork/runtime",
-              "params": ["cwd?: string", "smoke?: boolean"],
-              "result": ["status: object"]
-            },
-            "id": "request:cowork/runtime/libreoffice/check",
-            "kind": "request",
-            "label": "cowork/runtime/libreoffice/check"
           },
           {
             "data": {
@@ -7587,17 +7565,6 @@
             "id": "request:cowork/runtime/diagnostics/read",
             "kind": "request",
             "label": "cowork/runtime/diagnostics/read"
-          },
-          {
-            "data": {
-              "direction": "client ΓåÆ server",
-              "namespace": "cowork/runtime",
-              "params": ["cwd?: string", "smoke?: boolean"],
-              "result": ["status: object"]
-            },
-            "id": "request:cowork/runtime/libreoffice/check",
-            "kind": "request",
-            "label": "cowork/runtime/libreoffice/check"
           },
           {
             "data": {

@@ -91,8 +91,7 @@ fn non_login_shell_plan_uses_bash_dash_c_on_unix_and_pwsh_noprofile_on_windows_w
 // unambiguously when the temp dir is a Windows drive path.
 #[cfg(unix)]
 #[test]
-fn canonical_shell_env_strips_secrets_and_injects_runtime_and_uv_vars_without_libreoffice_program_on_path()
- {
+fn canonical_shell_env_strips_secrets_and_injects_runtime_and_uv_vars() {
     let (_tmp, root) = canonical_temp_dir("cowork-shell-env-");
     let home = root.join("home");
     let rt_dir = root.join("runtime");
@@ -104,11 +103,7 @@ fn canonical_shell_env_strips_secrets_and_injects_runtime_and_uv_vars_without_li
         version: "2026-06-22".to_owned(),
         asset: "darwin-arm64".to_owned(),
         root_dir: rt_dir.clone(),
-        installed_packs: vec![
-            "core".to_owned(),
-            "python-wheels".to_owned(),
-            "libreoffice".to_owned(),
-        ],
+        installed_packs: vec!["core".to_owned(), "python-wheels".to_owned()],
         paths: RuntimePaths {
             bin: rt_dir.join("dependencies/bin"),
             node: rt_dir.join("dependencies/node/bin/node"),
@@ -116,11 +111,6 @@ fn canonical_shell_env_strips_secrets_and_injects_runtime_and_uv_vars_without_li
             git: Some(rt_dir.join("dependencies/git/bin/git")),
             node_modules: rt_dir.join("node_modules"),
             node_resolver,
-            poppler_bin: Some(rt_dir.join("dependencies/poppler/bin")),
-            pdftoppm: Some(rt_dir.join("dependencies/poppler/bin/pdftoppm")),
-            libreoffice: Some(rt_dir.join("dependencies/libreoffice")),
-            soffice: Some(rt_dir.join("dependencies/bin/soffice")),
-            libreoffice_binary: Some(rt_dir.join("dependencies/libreoffice/program/soffice")),
             uv: Some(rt_dir.join("dependencies/bin/uv")),
             wheelhouse: Some(rt_dir.join("wheels")),
         },
@@ -189,10 +179,10 @@ fn canonical_shell_env_strips_secrets_and_injects_runtime_and_uv_vars_without_li
         Some("2026-06-22")
     );
     assert_eq!(
-        built.get("COWORK_RUNTIME_SOFFICE").map(String::as_str),
+        built.get("COWORK_RUNTIME_NODE").map(String::as_str),
         Some(
             rt_dir
-                .join("dependencies/bin/soffice")
+                .join("dependencies/node/bin/node")
                 .to_string_lossy()
                 .as_ref()
         )
@@ -229,26 +219,10 @@ fn canonical_shell_env_strips_secrets_and_injects_runtime_and_uv_vars_without_li
             .contains(&rt_dir.join("node_modules").to_string_lossy().into_owned())
     );
 
-    // PATH order: ephemeral venv bin first, runtime dirs next, and NEVER LibreOffice's private program dir.
+    // PATH order: ephemeral venv bin first, runtime dirs next.
     let path_entries: Vec<&str> = built.get("PATH").expect("PATH").split(':').collect();
     assert_eq!(path_entries[0], venv_dir.join("bin").to_string_lossy());
     assert!(path_entries.contains(&rt_dir.join("dependencies/bin").to_string_lossy().as_ref()));
-    assert!(
-        path_entries.contains(
-            &rt_dir
-                .join("dependencies/poppler/bin")
-                .to_string_lossy()
-                .as_ref()
-        )
-    );
-    let lo_program = rt_dir
-        .join("dependencies/libreoffice/program")
-        .to_string_lossy()
-        .into_owned();
-    assert!(
-        !path_entries.iter().any(|entry| *entry == lo_program),
-        "LibreOffice private program dir must never be placed on PATH"
-    );
 }
 
 // Executes bash scripts under the host OS sandbox (Seatbelt / bwrap).

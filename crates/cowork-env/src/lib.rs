@@ -5,13 +5,11 @@
 //!   explicit canonical environment map (`COWORK_DESKTOP_PARENT_MANAGED` and host credentials
 //!   stripped from child processes) and zero `export PATH=... &&` command string mutation.
 //! - **Dual-format runtime pack manager** (`manifest`, `archive`, `integrity`, `installer`):
-//!   Verifies signed v1 `.zip` archives and v2 modular `.tar.zst` packs (`core`, `python-wheels`,
-//!   `libreoffice`) via `ed25519-dalek` + parallel `rayon` (`blake3` + `sha256`), seals installed
-//!   directories read-only, and coordinates cross-process bootstrap via `fs4`.
+//!   Verifies signed v1 `.zip` archives and v2 modular `.tar.zst` packs (`core`, `python-wheels`)
+//!   via `ed25519-dalek` + parallel `rayon` (`blake3` + `sha256`), seals installed directories
+//!   read-only, and coordinates cross-process bootstrap via `fs4`.
 //! - **`uv` ephemeral Python environments** (`uv`): Configures `<cowork_home>/cache/uv` and
 //!   provisions copy-on-write/ephemeral `.venv` environments without mutating sealed runtime files.
-//! - **Isolated `SofficeRunner` pool** (`soffice`): Bounded-concurrency headless LibreOffice +
-//!   `pdftoppm` conversions wrapped in `cowork-sandbox` with disposable temporary user profiles.
 
 pub mod archive;
 pub mod error;
@@ -19,11 +17,7 @@ pub mod installer;
 pub mod integrity;
 pub mod manifest;
 pub mod shell;
-pub mod soffice;
 pub mod uv;
-
-/// Modular v2 `.tar.zst` runtime pack identifiers.
-pub const RUNTIME_V2_PACK_IDS: [&str; 3] = ["core", "python-wheels", "libreoffice"];
 
 pub use archive::{
     ArchiveFormat, MAX_ARCHIVE_ENTRY_COUNT, MAX_ARCHIVE_UNPACKED_BYTES,
@@ -70,32 +64,4 @@ pub use shell::{
     powershell_encoding_prelude, powershell_script, redact_env_for_diagnostics, redact_secrets,
     select_shell_candidate, select_shell_candidate_with, split_path_value,
 };
-pub use soffice::{
-    LibreOfficeCapabilityDiagnostic, LibreOfficeCheckStatus, LibreOfficeSmokeResult,
-    PdftoppmJobRequest, SofficeConvertRequest, SofficeConvertResult, SofficeRunner,
-    SofficeRunnerConfig, soffice_read_denied_roots, soffice_read_denied_roots_with_env,
-    validate_pdftoppm_args, validate_soffice_args,
-};
 pub use uv::{EphemeralPythonEnv, UvEnvironmentPaths, UvManagerConfig, UvPythonManager};
-
-/// Returns the default child sandbox mode used for isolated LibreOffice conversions.
-pub const fn default_soffice_sandbox_mode() -> cowork_sandbox::SandboxMode {
-    cowork_sandbox::SandboxMode::NoProjectWrite
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn runtime_env_invariants_are_defined() {
-        assert_eq!(
-            RUNTIME_V2_PACK_IDS,
-            ["core", "python-wheels", "libreoffice"]
-        );
-        assert_eq!(
-            default_soffice_sandbox_mode(),
-            cowork_sandbox::SandboxMode::NoProjectWrite
-        );
-    }
-}

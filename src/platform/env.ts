@@ -145,12 +145,12 @@ export function mergePathDirs(
 
 /**
  * THE single answer to which PATH directories a cowork runtime install
- * contributes: bin, node dir, python dir, git dir, poppler bin — and
+ * contributes: bin, node dir, python dir, git dir — and
  * <pythonDir>/Scripts on win32 ONLY (pip installs console scripts there;
  * POSIX pythons put them next to the interpreter). Deduplicated, ordered.
  */
 export function runtimePathDirs(
-  runtime: { bin?: string; node?: string; python?: string; git?: string; popplerBin?: string },
+  runtime: { bin?: string; node?: string; python?: string; git?: string },
   platform: NodeJS.Platform = hostPlatform(),
 ): string[] {
   const pathImpl = pathImplForPlatform(platform);
@@ -163,7 +163,6 @@ export function runtimePathDirs(
     if (platform === "win32") dirs.push(pathImpl.join(pythonDir, "Scripts"));
   }
   if (runtime.git) dirs.push(pathImpl.dirname(runtime.git));
-  if (runtime.popplerBin) dirs.push(runtime.popplerBin);
   return dedupePathDirs(dirs, platform);
 }
 
@@ -277,14 +276,9 @@ const SANDBOX_ENV_ALLOWLIST_BASE = [
   "COWORK_RUNTIME_GIT",
   "COWORK_RUNTIME_NODE_MODULES",
   "COWORK_RUNTIME_NODE_RESOLVER",
-  "COWORK_RUNTIME_POPPLER_BIN",
-  "COWORK_RUNTIME_SOFFICE",
-  "COWORK_RUNTIME_LIBREOFFICE_DIR",
-  "COWORK_RUNTIME_LIBREOFFICE_BINARY",
   "NODE_OPTIONS",
   "NODE_PATH",
   "PYTHONDONTWRITEBYTECODE",
-  "SAL_DISABLE_SYNCHRONOUS_PRINTER_DETECTION",
 ] as const;
 
 const SANDBOX_ENV_ALLOWLIST_WIN32_EXTRA = [

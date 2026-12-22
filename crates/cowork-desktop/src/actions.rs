@@ -690,9 +690,6 @@ pub enum SettingsAction {
     UpdatePrivacyTelemetry(PrivacyTelemetrySettings),
     RefreshTelemetryStatus,
     DownloadUpdate,
-    CheckLibreOfficeRuntime {
-        workspace_id: String,
-    },
     RestartOnboarding,
 }
 

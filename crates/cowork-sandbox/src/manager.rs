@@ -72,7 +72,7 @@ pub struct TransformOptions<'a> {
     pub sandbox_exec_path: Option<&'a Path>,
     pub env_source: Option<&'a HashMap<String, String>>,
     /// Additional paths the wrapped command must be able to read on deny-by-default backends
-    /// (Windows MXC ProcessContainer), such as skill/plugin roots or LibreOffice input files.
+    /// (Windows MXC ProcessContainer), such as skill/plugin roots.
     pub read_allowed_roots: &'a [PathBuf],
     /// Credential paths the wrapped command must not read or write (see
     /// `SandboxExecutionRequest::read_denied_roots`). Enforced by Seatbelt, bwrap, and Windows

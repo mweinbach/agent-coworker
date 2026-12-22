@@ -19,7 +19,6 @@ use cowork_protocol::{
     PersistedJournalEventView, ProjectedTurn, ReplayHealth, RuntimeDiagnosticsDbLocks,
     RuntimeDiagnosticsJournal, RuntimeDiagnosticsPayload, RuntimeDiagnosticsProgress,
     RuntimeDiagnosticsReadResult, RuntimeDiagnosticsSendQueue, RuntimeDiagnosticsStartup,
-    RuntimeLibreOfficeCheckResult, RuntimeLibreOfficeSmokeStatus, RuntimeLibreOfficeStatusView,
     ThreadStatus, ThreadTurnProjector, TurnInput, TurnStartParams, error_codes,
 };
 use cowork_storage::{
@@ -846,8 +845,6 @@ pub struct ServerRuntimeState {
     pub browser_access_token: Option<String>,
     pub network_exposed_listener: bool,
     pub max_pending_requests: usize,
-    pub sandbox_manager: cowork_sandbox::SandboxManager,
-    pub soffice_runner: Arc<cowork_env::SofficeRunner>,
     pub worktree_service: Arc<cowork_tools::WorktreeService>,
     pub mcp_tool_cache: Arc<cowork_mcp::WorkspaceMcpToolCache>,
     pub artifact_store: Arc<cowork_storage::ArtifactVersionStore>,
@@ -949,17 +946,6 @@ impl ServerRuntimeState {
         network_exposed_listener: bool,
         max_pending_requests: usize,
     ) -> Self {
-        // Shares the process-wide cache with shell commands: it waits only briefly for the OS to
-        // start watching a folder, so a busy host cannot stall a document preview.
-        let sandbox_manager = cowork_sandbox::SandboxManager::new();
-        let soffice_runner = Arc::new(cowork_env::SofficeRunner::new(
-            cowork_env::SofficeRunnerConfig {
-                max_concurrent: 2,
-                default_timeout: Duration::from_secs(30),
-                sandbox_manager: sandbox_manager.clone(),
-                homedir: homedir.clone(),
-            },
-        ));
         let runtime_disabled = matches!(
             env.get("COWORK_DISABLE_RUNTIME")
                 .map(|s| s.trim().to_ascii_lowercase())
@@ -1066,8 +1052,6 @@ impl ServerRuntimeState {
             browser_access_token,
             network_exposed_listener,
             max_pending_requests,
-            sandbox_manager,
-            soffice_runner,
             worktree_service,
             mcp_tool_cache: Arc::new(cowork_mcp::WorkspaceMcpToolCache::new()),
             artifact_store,
@@ -5499,36 +5483,6 @@ impl ServerRuntimeState {
         *self.bootstrap_task.lock() = Some(handle);
     }
 
-    pub async fn handle_runtime_libreoffice_check(
-        &self,
-        smoke: bool,
-    ) -> RuntimeLibreOfficeCheckResult {
-        let env = self.effective_tool_env();
-        let diag = self
-            .soffice_runner
-            .check_capability(&self.working_directory, &env, smoke)
-            .await;
-        let status_str = match diag.status {
-            cowork_env::LibreOfficeCheckStatus::Available => "available",
-            cowork_env::LibreOfficeCheckStatus::Unavailable => "unavailable",
-        };
-        RuntimeLibreOfficeCheckResult {
-            status: RuntimeLibreOfficeStatusView {
-                status: status_str.to_owned(),
-                checked_at: diag.checked_at,
-                message: diag.message,
-                version: diag.version,
-                resolved_path: diag.resolved_path,
-                smoke: diag.smoke.map(|s| RuntimeLibreOfficeSmokeStatus {
-                    ok: s.ok,
-                    duration_ms: s.duration_ms,
-                    size_bytes: s.size_bytes,
-                    error: s.error,
-                }),
-            },
-        }
-    }
-
     pub fn handle_runtime_diagnostics_read(&self) -> RuntimeDiagnosticsReadResult {
         let startup = self.startup_snapshot();
         let q = self.send_queue.stats();
@@ -5610,7 +5564,6 @@ impl ServerRuntimeState {
             ctrl.interrupt_running_children();
         }
         self.mcp_tool_cache.close_all().await;
-        self.soffice_runner.shutdown().await;
         *self.runtime_lease.lock() = None;
         let cleared_logins = std::mem::take(&mut *self.pending_codex_logins.write());
         drop(cleared_logins);

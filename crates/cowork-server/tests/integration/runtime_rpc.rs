@@ -100,7 +100,7 @@ async fn handshake_http_rpc(client: &reqwest::Client, rpc_url: &str, client_id: 
 }
 
 #[tokio::test]
-async fn runtime_diagnostics_and_unavailable_libreoffice_rpc_match_strict_wire_contract() {
+async fn runtime_diagnostics_rpc_matches_strict_wire_contract() {
     let (_tmp, root) = canonical_temp_dir("cowork-srv-rt-unavail-");
     let home = root.join("home");
     let workspace = root.join("workspace");
@@ -135,11 +135,11 @@ async fn runtime_diagnostics_and_unavailable_libreoffice_rpc_match_strict_wire_c
     let cold_boot_ms = started.elapsed().as_millis();
     // Unoptimized test builds on shared CI runners (with this binary's other tests running in
     // parallel) occasionally take ~500ms just to open SQLite and bind; a startup that actually
-    // waited on LibreOffice/runtime probes takes seconds, so 1.5s still catches that in debug.
+    // waited on runtime probes takes seconds, so 1.5s still catches that in debug.
     let cold_boot_budget_ms = if cfg!(debug_assertions) { 1_500 } else { 500 };
     assert!(
         cold_boot_ms < cold_boot_budget_ms,
-        "server startup should never block on LibreOffice/runtime checks: {cold_boot_ms}ms \
+        "server startup should never block on runtime checks: {cold_boot_ms}ms \
          (budget {cold_boot_budget_ms}ms)"
     );
 
@@ -189,26 +189,6 @@ async fn runtime_diagnostics_and_unavailable_libreoffice_rpc_match_strict_wire_c
     assert!(d["dbLocks"]["waitCount"].is_u64());
     assert!(d["dbLocks"]["maxWaitMs"].is_u64());
 
-    // 3. `cowork/runtime/libreoffice/check` reports `unavailable` cleanly when runtime is disabled.
-    let (_, lo_res) = rpc_post(
-        &client,
-        &rpc_url,
-        cid,
-        &json!({
-            "id": 4,
-            "method": "cowork/runtime/libreoffice/check",
-            "params": { "smoke": false }
-        }),
-    )
-    .await;
-    assert_eq!(lo_res["result"]["status"]["status"], "unavailable");
-    assert!(
-        lo_res["result"]["status"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("active Cowork runtime")
-    );
-
     server.shutdown().await;
 }
 
@@ -225,31 +205,6 @@ fn install_signed_runtime(
     write_executable(
         &staging.join("dependencies/python/bin/python3"),
         "#!/bin/bash\nexec /usr/bin/python3 \"$@\"\n",
-    );
-    write_executable(
-        &staging.join("dependencies/bin/soffice"),
-        r#"#!/bin/bash
-set -euo pipefail
-for arg in "$@"; do
-  if [[ "$arg" == "--version" ]]; then
-    echo "LibreOffice 26.2.3.2"
-    exit 0
-  fi
-done
-outdir=""
-input_file=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --outdir) outdir="$2"; shift 2 ;;
-    --convert-to) shift 2 ;;
-    -*) shift ;;
-    *) input_file="$1"; shift ;;
-  esac
-done
-base="$(basename "$input_file")"
-stem="${base%.*}"
-printf '%%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%%%EOF\n' > "${outdir}/${stem}.pdf"
-"#,
     );
     std::fs::create_dir_all(staging.join("cowork/node-resolver")).unwrap();
     std::fs::write(
@@ -345,98 +300,8 @@ async fn a_managed_lease_failure_blocks_startup_and_keeps_the_tool_environment_u
         !server
             .runtime()
             .effective_tool_env()
-            .contains_key("COWORK_RUNTIME_SOFFICE")
+            .contains_key("COWORK_RUNTIME_NODE")
     );
-    server.shutdown().await;
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn runtime_libreoffice_check_succeeds_with_smoke_true_against_verified_sealed_runtime() {
-    let (_tmp, root) = canonical_temp_dir("cowork-srv-rt-lo-");
-    let home = root.join("home");
-    let workspace = root.join("workspace");
-    std::fs::create_dir_all(&workspace).unwrap();
-
-    let (installed, _) = install_signed_runtime(&root, &home);
-
-    let mut env = HashMap::new();
-    env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
-    env.insert(
-        "COWORK_HOME_OVERRIDE".to_owned(),
-        home.to_string_lossy().into_owned(),
-    );
-    env.insert("COWORK_DISABLE_RUNTIME".to_owned(), "1".to_owned());
-    env.insert("COWORK_RUNTIME_ALLOW_NETWORK".to_owned(), "0".to_owned());
-    env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
-    env.insert(
-        "COWORK_RUNTIME_SOFFICE".to_owned(),
-        installed
-            .paths
-            .soffice
-            .as_ref()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
-    );
-
-    let server = start_server(ServerOptions {
-        working_directory: workspace,
-        host: "127.0.0.1".to_owned(),
-        port: 0,
-        yolo: false,
-        mobile_h3: false,
-        mobile_h3_host: "127.0.0.1".to_owned(),
-        mobile_h3_port: 0,
-        homedir: Some(home),
-        built_in_dir: None,
-        env,
-    })
-    .await
-    .expect("start server");
-
-    let client = reqwest::Client::new();
-    let rpc_url = server.rpc_url().to_owned();
-    let cid = "client-rt-lo";
-    handshake_http_rpc(&client, &rpc_url, cid).await;
-
-    // 1. Version-only check (`smoke: false`).
-    let (_, ver_res) = rpc_post(
-        &client,
-        &rpc_url,
-        cid,
-        &json!({
-            "id": 10,
-            "method": "cowork/runtime/libreoffice/check",
-            "params": { "cwd": "C:/unhydrated-client-cwd", "smoke": false }
-        }),
-    )
-    .await;
-    assert_eq!(ver_res["result"]["status"]["status"], "available");
-    assert_eq!(ver_res["result"]["status"]["version"], "26.2.3.2");
-    assert!(ver_res["result"]["status"].get("smoke").is_none());
-
-    // 2. Sandboxed PDF smoke conversion (`smoke: true`).
-    let (_, smoke_res) = rpc_post(
-        &client,
-        &rpc_url,
-        cid,
-        &json!({
-            "id": 11,
-            "method": "cowork/runtime/libreoffice/check",
-            "params": { "smoke": true }
-        }),
-    )
-    .await;
-    assert_eq!(smoke_res["result"]["status"]["status"], "available");
-    assert_eq!(smoke_res["result"]["status"]["smoke"]["ok"], true);
-    assert!(
-        smoke_res["result"]["status"]["smoke"]["sizeBytes"]
-            .as_u64()
-            .unwrap_or(0)
-            > 10
-    );
-
     server.shutdown().await;
 }
 

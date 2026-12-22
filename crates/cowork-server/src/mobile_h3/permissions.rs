@@ -67,7 +67,6 @@ const ALWAYS_ALLOWED_H3_RPC_METHODS: &[&str] = &[
     "cowork/provider/capabilities/check",
     "cowork/provider/codexAppServer/status",
     "cowork/provider/runtime/status",
-    "cowork/runtime/libreoffice/check",
     "cowork/agentProfiles/catalog/read",
     "cowork/skills/catalog/read",
     "cowork/skills/list",
@@ -141,17 +140,6 @@ pub fn get_required_h3_permissions(message: &JsonRpcLiteClientMessage) -> Vec<Mo
         JsonRpcLiteClientMessage::Notification(n) => (n.method.as_str(), n.params.as_ref()),
     };
 
-    // The LibreOffice probe is always allowed, but its `smoke` conversion launches a headless
-    // `soffice` render, so it needs `turns` like any other command execution. Anything but an
-    // omitted, `null` or `false` flag fails closed.
-    if method == "cowork/runtime/libreoffice/check"
-        && params
-            .and_then(|p| p.get("smoke"))
-            .is_some_and(|smoke| !smoke.is_null() && smoke != &Value::Bool(false))
-    {
-        return vec![MobilePermissionKey::Turns];
-    }
-
     if ALWAYS_ALLOWED_H3_RPC_METHODS.contains(&method) {
         return Vec::new();
     }
@@ -202,10 +190,9 @@ pub fn get_required_h3_permissions(message: &JsonRpcLiteClientMessage) -> Vec<Mo
         return vec![MobilePermissionKey::WorkspaceSettings];
     }
 
-    // Routes that spawn a local process or run a model job: starting the local LM Studio server,
+    // Routes that spawn a local process, render a document, or run a model job: starting the local LM Studio server,
     // replacing the managed Codex app-server binary, listing/refreshing OpenAI native connectors
-    // (which spawns the Codex app-server), rendering presentation previews (which spawns headless
-    // `soffice`), generating memories from a thread's conversation, and running or restoring
+    // (which spawns the Codex app-server), rendering presentation previews, generating memories from a thread's conversation, and running or restoring
     // skill-improvement jobs. They keep the `workspaceSettings` grant and also need `turns`; memory
     // generation reads the source thread's conversation, so it needs `conversations` too.
     if matches!(
@@ -1244,28 +1231,6 @@ mod tests {
         );
         assert!(required("cowork/provider/codexAppServer/status").is_empty());
         assert!(required("cowork/provider/runtime/status").is_empty());
-    }
-
-    #[test]
-    fn libreoffice_smoke_check_requires_turns() {
-        let check = |params: Value| {
-            get_required_h3_permissions(&request("cowork/runtime/libreoffice/check", params))
-        };
-        for params in [
-            json!({}),
-            json!({ "smoke": false }),
-            json!({ "smoke": null }),
-            json!({ "cwd": "/tmp" }),
-        ] {
-            assert!(check(params.clone()).is_empty(), "{params}");
-        }
-        for params in [
-            json!({ "smoke": true }),
-            json!({ "smoke": "true" }),
-            json!({ "smoke": 1 }),
-        ] {
-            assert_eq!(check(params.clone()), vec![Turns], "{params}");
-        }
     }
 
     #[test]

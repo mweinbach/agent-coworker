@@ -5,7 +5,7 @@ use super::desktop::{
     DEFAULT_QUICK_CHAT_SHORTCUT_ACCELERATOR, format_quick_chat_shortcut_label,
     parse_quick_chat_accelerator, shortcut_to_accelerator,
 };
-use super::developer::{parse_libreoffice_status, resolve_workspace_overflow_config};
+use super::developer::resolve_workspace_overflow_config;
 use super::experiments::{KNOWN_FEATURE_FLAGS, is_flag_enabled, resolve_flag_enabled};
 use super::manage_models_dialog::{
     can_add_custom_model, can_configure_compaction, custom_model_placeholder,
@@ -1048,27 +1048,7 @@ fn chats_import_source_params_match_server_schema() {
 }
 
 #[test]
-fn developer_libreoffice_and_overflow_config_parse_runtime_shapes() {
-    let nested = serde_json::json!({
-        "status": {
-            "status": "available",
-            "version": "24.8.3",
-            "resolvedPath": "/Applications/LibreOffice.app/Contents/MacOS/soffice",
-            "message": "Ready"
-        }
-    });
-    let (avail, detail) = parse_libreoffice_status(&nested);
-    assert_eq!(avail, Some(true));
-    let detail_str = detail.expect("formatted LibreOffice detail");
-    assert!(detail_str.contains("24.8.3"));
-    assert!(detail_str.contains("soffice"));
-
-    let missing = serde_json::json!({ "status": "missing", "message": "soffice not found" });
-    assert_eq!(
-        parse_libreoffice_status(&missing),
-        (Some(false), Some("soffice not found".to_string()))
-    );
-
+fn developer_overflow_config_parses_runtime_shapes() {
     let ws_explicit = WorkspaceRecord {
         id: "ws-1".to_string(),
         defaults: serde_json::json!({ "defaultToolOutputOverflowChars": 12000 }),

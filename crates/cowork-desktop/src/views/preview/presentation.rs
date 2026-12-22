@@ -1,7 +1,7 @@
 //! Read-only PowerPoint presentation preview renderer (`PptxPreview.tsx` parity).
 //!
 //! Renders slides returned by JSON-RPC `cowork/workspace/presentation/preview`
-//! (verified LibreOffice PNGs or deterministic text-only SVGs) in Deck or Grid
+//! (rendered PNGs or deterministic text-only SVGs) in Deck or Grid
 //! mode with thumbnail strip, prev/next controls, keyboard navigation, and notices.
 
 use std::borrow::Cow;

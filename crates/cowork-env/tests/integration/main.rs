@@ -8,8 +8,9 @@ mod runtime_review_hardening_tests;
 mod runtime_review_round_tests;
 #[cfg(unix)]
 mod runtime_target_version_tests;
+#[cfg(unix)]
+mod runtime_with_libreoffice_tests;
 mod shell_and_env;
-mod soffice_runner;
 #[cfg(unix)]
 mod v2_pack_set_promotion_tests;
 mod windows_shell_plan;

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::render::{Color, Rect};
-use crate::slides::motion::{Paint, Part, Playing, Style, Timeline, Tint, Variant};
+use crate::slides::motion::{Paint, Part, Playing, Region, Style, Timeline, Tint, Variant};
 use crate::slides::stage::{Actor, Layer};
 use crate::slides::xml::{XmlDoc, snippet};
 use crate::slides::{Piece, Spot, Stage};
@@ -234,6 +234,50 @@ fn a_movement_swings_around_its_end_and_leans() {
     assert!(far > 0.01 && far < 0.1, "{far}");
     assert!(at(0.8).shift.0 < 0.0);
     assert!(at(1.0).shift.0.abs() < 1e-6 && at(1.0).lean.0.abs() < 1e-6);
+}
+
+#[test]
+fn shapes_slide_and_stretch_inside_their_place() {
+    let steps = r#"<p:childTnLst><p:animEffect transition="in" filter="FILTER"><p:cBhvr><p:cTn id="7" dur="1000"/>TARGET</p:cBhvr></p:animEffect></p:childTnLst>"#;
+    let base = Rect::new(0.4, 0.4, 0.2, 0.2);
+    let half = |filter: &str| {
+        let (deck, id) = with_effect(ENTRANCE, &steps.replace("FILTER", filter));
+        let stage = staged(&deck);
+        let mut playing = Playing::default();
+        playing.next(&stage.timeline, 0.0);
+        playing.pose(&stage.timeline, (&id, Part::Whole), base, 0.5)
+    };
+    let is_near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() + (a.1 - b.1).abs() < 1e-4;
+    // The lower half comes into sight at the top, and only that is drawn.
+    let pose = half("slide(fromTop)");
+    assert!(is_near(pose.shift, (0.0, -0.1)), "{pose:?}");
+    assert!(is_near(pose.scale, (1.0, 1.0)), "{pose:?}");
+    assert_eq!(
+        pose.regions,
+        Some(vec![Region::Rect(Rect::new(0.0, 0.5, 1.0, 0.5))])
+    );
+    // The left edge stays where it is.
+    let pose = half("stretch(fromLeft)");
+    assert!(is_near(pose.shift, (-0.05, 0.0)), "{pose:?}");
+    assert!(is_near(pose.scale, (0.5, 1.0)), "{pose:?}");
+    let pose = half("stretch(across)");
+    assert!(is_near(pose.shift, (0.0, 0.0)) && is_near(pose.scale, (0.5, 1.0)));
+}
+
+#[test]
+fn a_change_by_an_amount_starts_where_the_shape_is() {
+    let steps = r#"<p:childTnLst><p:anim by="0.2" calcmode="lin" valueType="num"><p:cBhvr additive="base"><p:cTn id="6" dur="1000" fill="hold"/>TARGET<p:attrNameLst><p:attrName>ppt_x</p:attrName></p:attrNameLst></p:cBhvr></p:anim><p:anim from="10" by="80" calcmode="lin" valueType="num"><p:cBhvr><p:cTn id="7" dur="1000" fill="hold"/>TARGET<p:attrNameLst><p:attrName>r</p:attrName></p:attrNameLst></p:cBhvr></p:anim></p:childTnLst>"#;
+    let (deck, id) = with_effect(
+        r#"presetID="0" presetClass="emph" presetSubtype="0""#,
+        steps,
+    );
+    let stage = staged(&deck);
+    let mut playing = Playing::default();
+    playing.next(&stage.timeline, 0.0);
+    let base = Rect::new(0.4, 0.4, 0.2, 0.2);
+    let at = |now: f64| playing.pose(&stage.timeline, (&id, Part::Whole), base, now);
+    assert!(at(0.0).shift.0.abs() < 1e-4 && (at(0.0).turn - 10.0).abs() < 1e-3);
+    assert!((at(1.0).shift.0 - 0.2).abs() < 1e-4 && (at(1.0).turn - 90.0).abs() < 1e-3);
 }
 
 #[test]

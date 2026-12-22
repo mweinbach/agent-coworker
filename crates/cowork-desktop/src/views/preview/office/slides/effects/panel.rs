@@ -112,7 +112,10 @@ pub(super) fn reveal(s: &mut AppState, tx: &mut Tx) {
 
 fn header(e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
     let is_playing = e.rehearsal.is_some();
-    let has_steps = |m: &SlideMotion| !m.motion.timeline.steps.is_empty();
+    let has_steps = |m: &SlideMotion| {
+        let motion = &m.motion;
+        !(motion.timeline.steps.is_empty() && motion.inherited.steps.is_empty())
+    };
     let has_motion = e.transition().is_some() || e.motion.as_ref().is_some_and(has_steps);
     let (icon, name) = if is_playing {
         (&STOP, "Stop")
@@ -448,6 +451,10 @@ fn animations(e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
     let Some(motion) = &e.motion else {
         return out;
     };
+    if !motion.motion.inherited.is_empty() {
+        let words = "The layout of this slide has animations too. They play before the ones here.";
+        out = out.child(hint(words, t).key("slides-motion-inherited"));
+    }
     let mut list = col().w_full().gap(2.0);
     let mut trigger = None;
     for (i, own) in rows.iter().enumerate().filter(|(_, own)| is_listed(own)) {

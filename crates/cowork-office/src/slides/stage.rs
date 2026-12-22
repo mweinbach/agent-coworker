@@ -87,6 +87,8 @@ pub struct Stage {
     pub pieces: Vec<Piece>,
     pub shapes: Vec<ShapeBox>,
     pub timeline: Timeline,
+    /// The part of that which is the slide's own, and not its layout's.
+    pub own: Timeline,
     pub transition: Option<Transition>,
     pub media: Vec<Media>,
 }
@@ -579,10 +581,12 @@ impl Deck {
     /// Takes a slide apart for a show. `is_split` draws every shape by itself, for a morph.
     pub fn stage(&self, part: &str, number: usize, is_split: bool) -> Result<Stage, String> {
         let Motion {
-            timeline,
+            timeline: own,
+            inherited,
             transition,
             media,
         } = self.motion(part)?;
+        let timeline = inherited.then(own.clone());
         let drawn = self.draw(part, number, DrawOptions::default())?;
         let (width, height) = self.size();
         let looks = variants_of(&timeline);
@@ -597,8 +601,9 @@ impl Deck {
             texts: &texts,
             room: std::cell::Cell::new(MAX_BITS),
         };
+        let is_outer = |id: &str| drawn.outer.iter().any(|shape| shape.id == id);
         let moves = |id: &str| {
-            is_split
+            is_split && !is_outer(id)
                 || timeline.effects().any(|e| e.shape == id)
                 || timeline.triggers.iter().any(|t| t.cause.is_click_on(id))
                 || media.iter().any(|m| m.shape == id)
@@ -631,7 +636,8 @@ impl Deck {
             })
         };
         for mark in &drawn.marks {
-            let shape = drawn.shapes.iter().find(|s| s.id == mark.shape);
+            let mut shapes = drawn.shapes.iter().chain(&drawn.outer);
+            let shape = shapes.find(|s| s.id == mark.shape);
             let Some(shape) = shape.filter(|s| actors < MAX_ACTORS && moves(&s.id)) else {
                 continue;
             };
@@ -650,6 +656,7 @@ impl Deck {
             pieces,
             shapes: drawn.shapes,
             timeline,
+            own,
             transition,
             media,
         })

@@ -5,6 +5,7 @@ use crate::render::{RasterOptions, encode_png, rasterize};
 
 mod copying;
 mod filming;
+mod inheriting;
 mod moving;
 mod spelling;
 

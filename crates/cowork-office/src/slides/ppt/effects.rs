@@ -8,12 +8,34 @@ use super::motion::{Cast, Paragraph};
 use super::props::Color;
 use super::record::Record;
 use super::shape::Shape;
+use super::sheet::{Role, kind_of_place};
 use super::timeline::paragraphs_xml;
 use crate::slides::xml::escape;
 
 const INFO: u16 = 4116;
 const INFO_ATOM: u16 = 4081;
 const FOLLOWS_MASTER: i16 = -2;
+/// The effect that stands for any of the others.
+const RANDOM: u8 = 1;
+/// What a random effect can be: the number of an effect and its direction.
+const LOTS: [(u8, u8); 14] = [
+    (2, 1),
+    (3, 0),
+    (5, 0),
+    (8, 1),
+    (9, 7),
+    (10, 2),
+    (11, 0),
+    (12, 3),
+    (12, 16),
+    (12, 28),
+    (13, 3),
+    (17, 0),
+    (19, 0),
+    (26, 4),
+];
+/// The build of a shape that does what its master does.
+const LIKE_MASTER: u8 = 0xfe;
 const MAX_STEPS: usize = 5_000;
 
 const ON_PREVIOUS: &str = r#"<p:prevCondLst><p:cond evt="onPrev" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst>"#;
@@ -62,8 +84,7 @@ impl Entrance {
         let line = |across: u8| if turn == across { 10 } else { 5 };
         Some(match effect {
             0 => Self::new(1, 0, 1),
-            // Any effect will do for a random one.
-            1 | 5 => Self::filter(9, 0, 500, "dissolve"),
+            5 => Self::filter(9, 0, 500, "dissolve"),
             2 if turn == 0 => Self::filter(3, 5, 500, "blinds(vertical)"),
             2 => Self::filter(3, 10, 500, "blinds(horizontal)"),
             3 if turn == 0 => Self::filter(5, line(0), 500, "checkerboard(across)"),
@@ -254,7 +275,8 @@ struct Step<'e> {
 
 /// The animation settings of one shape.
 struct Info {
-    order: i16,
+    /// Whether the order is its own, and its place in it.
+    order: (bool, i16),
     old_id: u32,
     new_id: u32,
     dim: Option<Color>,
@@ -271,15 +293,40 @@ struct Info {
 
 impl Info {
     fn read(cast: &Cast<'_, '_, '_>, shape: &Shape<'_>) -> Option<Self> {
-        let atom: Record<'_> = shape.client_child(INFO)?.child(INFO_ATOM)?;
+        let own: Record<'_> = shape.client_child(INFO)?.child(INFO_ATOM)?;
         let new_id = cast.sheet.shown_id(shape.id)?;
-        let (order, build) = (atom.i16(16)?, atom.u8(20)?);
-        if order == FOLLOWS_MASTER || build == 0xfe {
-            cast.lose();
-            return None;
-        }
+        // What a shape takes over from its master is written on the slide, since other shapes of
+        // the same kind may not follow the master.
+        let follows = own.i16(16)? == FOLLOWS_MASTER || own.u8(20)? == LIKE_MASTER;
+        let atom = if follows {
+            let mut master = cast.sheet.masters.of_shape(shape);
+            let mut found = None;
+            for _ in 0..4 {
+                let Some(shape) = master else { break };
+                let atom = shape.client_child(INFO).and_then(|e| e.child(INFO_ATOM));
+                found = atom.filter(|a| a.u8(20) != Some(LIKE_MASTER));
+                if found.is_some() {
+                    break;
+                }
+                master = cast.sheet.masters.of_shape(shape);
+            }
+            // Without an effect there, nothing moves here.
+            found?
+        } else {
+            own
+        };
+        // The effects of the master come first.
+        let order = match own.i16(16)? {
+            FOLLOWS_MASTER => (false, atom.i16(16)?),
+            order => (true, order),
+        };
+        let build = atom.u8(20)?;
         let flags = atom.u32(4)?;
-        let (effect, turn) = (atom.u8(21)?, atom.u8(22)?);
+        let (effect, turn) = match atom.u8(21)? {
+            // PowerPoint takes another one in each show. Here each shape has its own.
+            RANDOM => LOTS[shape.id as usize % LOTS.len()],
+            effect => (effect, atom.u8(22)?),
+        };
         let entrance = (build != 0).then(|| {
             Entrance::of(effect, turn).unwrap_or_else(|| {
                 cast.lose();
@@ -328,6 +375,8 @@ pub fn to_xml(cast: &Cast<'_, '_, '_>) -> Option<String> {
     let mut all: Vec<Info> = cast
         .shapes
         .iter()
+        // What the placeholders of a master do is written on the slides whose shapes follow them.
+        .filter(|shape| cast.sheet.role == Role::Slide || kind_of_place(shape).is_none())
         .filter_map(|shape| Info::read(cast, shape))
         .collect();
     all.sort_by_key(|info| info.order);

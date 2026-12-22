@@ -265,7 +265,7 @@ const OPERATIONS: [(&str, &str); 48] = [
     ),
     (
         "add_animation",
-        "shape, effect, kind? (default: what the effect is for), direction?, start?, delay?, duration?, repeat?, by_paragraph?, trigger?, bookmark?, position?, ref?, color? (needed for fill_color, line_color, and font_color), size? (grow_shrink, percent), degrees? (spin), transparency? (percent), path? (custom_path), sound? (as in set_transition)",
+        "shape, effect, kind? (default: what the effect is for), direction?, start?, delay?, duration?, repeat?, by_paragraph?, trigger?, bookmark?, position?, ref?, text_by? (word or letter), text_delay? (percent), bounce_end? (seconds), color? (needed for fill_color, line_color, font_color, object_color, and color_pulse), size? (grow_shrink, percent), degrees? (spin), transparency? (percent), path? (custom_path), sound? (as in set_transition)",
     ),
     (
         "change_animation",
@@ -636,6 +636,9 @@ fn motion_fields() -> Map<String, Value> {
         "duration": { "type": "number", "minimum": 0, "description": "Seconds." },
         "repeat": { "type": ["number", "string"], "description": "How many times, 'until_click', or 'until_end' of the slide." },
         "by_paragraph": { "type": "boolean", "description": "One paragraph after another." },
+        "text_by": { "type": "string", "enum": ["whole", "word", "letter"], "description": "Text moves as a whole, or one word or letter after the other." },
+        "text_delay": { "type": "number", "minimum": 0, "description": "With text_by: how long each word or letter waits for the one before, in percent of the duration." },
+        "bounce_end": { "type": "number", "minimum": 0, "description": "For effects that move the shape: how many of the last seconds it swings around its new place." },
         "trigger": { "type": ["string", "integer"], "description": "A shape. The animation plays when that shape is clicked." },
         "degrees": { "type": "number" },
         "transparency": { "type": "number", "minimum": 0, "maximum": 100 },

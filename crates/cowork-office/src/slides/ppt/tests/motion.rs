@@ -2,6 +2,7 @@
 //! the versions before it.
 
 use super::*;
+use crate::slides::stage::Piece;
 use crate::slides::xml::snippet;
 
 const PAR: u32 = 0;
@@ -535,4 +536,63 @@ fn every_older_effect_has_a_new_one() {
     );
     assert!(xml.contains(r#"presetID="1""#), "{xml}");
     assert_eq!(notes.len(), 1);
+}
+
+#[test]
+fn shapes_do_what_their_master_does() {
+    let like_master = || info([0, 0], -2, [0xfe, 0, 0, 0], 0);
+    let still = || info([0, 0], 1, [0, 0, 0, 0], 0);
+    let made = |body: Vec<u8>, master: Option<Vec<u8>>, line: Vec<Vec<u8>>| {
+        let slide = page(
+            256,
+            1,
+            leveled(&[("One", 0), ("More", 1), ("", 0), ("Two", 0)]),
+            &placeholders_with(vec![info([0, 0], 1, [1, 10, 2, 0], 0)], vec![body]),
+        );
+        let mut made = file(vec![slide]);
+        made.masters = vec![master_with(master.into_iter().collect(), line)];
+        let (deck, notes) = open(&made);
+        assert_eq!(notes, Vec::<String>::new());
+        deck
+    };
+    // The text wipes in by paragraph as the master says, before what the slide does itself.
+    let wipe = || info([0, 0], 3, [2, 10, 3, 0], 0);
+    let deck = made(like_master(), Some(wipe()), Vec::new());
+    let xml = timing(&deck);
+    assert_eq!(xml.matches(r#"nodeType="clickEffect""#).count(), 3, "{xml}");
+    assert_eq!(xml.matches(r#"filter="wipe(up)""#).count(), 3, "{xml}");
+    assert!(xml.find("wipe(up)") < xml.find("wipe(left)"), "{xml}");
+    assert!(xml.contains(r#"<p:bldP spid="3" grpId="0" build="p" bldLvl="1"#));
+    // The master has it only for the slides, where it would run twice otherwise.
+    let master = source(&deck, "ppt/slideMasters/slideMaster1.xml");
+    assert!(!master.contains("<p:timing>"), "{master}");
+
+    // A shape that says no, or a master that has nothing to say.
+    for (own, master) in [(still(), Some(wipe())), (like_master(), None)] {
+        let xml = timing(&made(own, master, Vec::new()));
+        assert!(!xml.contains(r#"spid="3""#), "{xml}");
+    }
+
+    // The master's own line comes in on every slide, and on it first.
+    let grows = info([0x4, 0], 1, [1, 12, 22, 0], 0);
+    let deck = made(still(), None, vec![grows]);
+    let master = source(&deck, "ppt/slideMasters/slideMaster1.xml");
+    assert!(master.contains(r#"presetID="17""#), "{master}");
+    let stage = deck.stage("ppt/slides/slide1.xml", 1, true).unwrap();
+    let moving: Vec<&str> = stage.timeline.effects().map(|e| e.shape.as_str()).collect();
+    assert_eq!(moving.len(), 2);
+    assert!(moving[0].starts_with("master:"), "{moving:?}");
+    let is_line = |p: &&Piece| matches!(p, Piece::Moves(a) if a.shape.id == moving[0]);
+    assert_eq!(stage.pieces.iter().filter(is_line).count(), 1);
+    assert_eq!(stage.own.effects().count(), 1);
+}
+
+#[test]
+fn a_random_effect_is_one_of_the_others() {
+    let random = |order| info([0, 0], order, [1, 1, 0, 0], 0);
+    let (_, xml, notes) = older(random(1), random(2));
+    assert_eq!(notes, Vec::<String>::new());
+    let presets: Vec<&str> = xml.split(r#"presetID=""#).skip(1).collect();
+    assert_eq!(presets.len(), 2, "{xml}");
+    assert_ne!(presets[0][..2], presets[1][..2], "{xml}");
 }

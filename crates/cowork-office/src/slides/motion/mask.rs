@@ -49,6 +49,10 @@ pub enum Filter {
         right: bool,
         bottom: bool,
     },
+    /// Comes from behind an edge of its own place.
+    Slide(Edge),
+    /// Grows from an edge, or from the middle to both sides.
+    Stretch(Option<Edge>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +64,15 @@ pub enum Edge {
 }
 
 impl Edge {
+    fn side(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Top => "up",
+            Self::Bottom => "down",
+        }
+    }
+
     pub fn opposite(self) -> Self {
         match self {
             Self::Left => Self::Right,
@@ -181,14 +194,18 @@ impl Filter {
         };
         let inward = detail.eq_ignore_ascii_case("in");
         let upright = detail.eq_ignore_ascii_case("vertical");
+        let edge = match detail.to_ascii_lowercase().as_str() {
+            "left" | "fromleft" => Some(Edge::Left),
+            "right" | "fromright" => Some(Edge::Right),
+            "up" | "fromtop" => Some(Edge::Top),
+            "down" | "frombottom" => Some(Edge::Bottom),
+            _ => None,
+        };
         Some(match name.to_ascii_lowercase().as_str() {
             "fade" => Self::Fade,
-            "wipe" | "slide" => Self::Wipe(match detail.to_ascii_lowercase().as_str() {
-                "right" | "fromright" => Edge::Right,
-                "up" | "fromtop" => Edge::Top,
-                "down" | "frombottom" => Edge::Bottom,
-                _ => Edge::Left,
-            }),
+            "wipe" => Self::Wipe(edge.unwrap_or(Edge::Left)),
+            "slide" => Self::Slide(edge.unwrap_or(Edge::Left)),
+            "stretch" => Self::Stretch(edge),
             "barn" => Self::Barn {
                 upright: detail.ends_with("Vertical"),
                 inward: detail.starts_with("in"),
@@ -205,7 +222,7 @@ impl Filter {
                 down: detail.eq_ignore_ascii_case("down"),
             },
             "randombar" => Self::RandomBars { upright },
-            "dissolve" => Self::Dissolve,
+            "dissolve" | "pixelate" => Self::Dissolve,
             // The direction names where it goes, so it starts across from there.
             "strips" => Self::Strips {
                 right: detail.ends_with("Left"),
@@ -220,15 +237,17 @@ impl Filter {
         let lie = |upright| if upright { "vertical" } else { "horizontal" };
         match self {
             Self::Fade => "fade".into(),
-            Self::Wipe(edge) => format!(
-                "wipe({})",
+            Self::Wipe(edge) => format!("wipe({})", edge.side()),
+            Self::Slide(edge) => format!(
+                "slide({})",
                 match edge {
-                    Edge::Left => "left",
-                    Edge::Right => "right",
-                    Edge::Top => "up",
-                    Edge::Bottom => "down",
+                    Edge::Left => "fromLeft",
+                    Edge::Right => "fromRight",
+                    Edge::Top => "fromTop",
+                    Edge::Bottom => "fromBottom",
                 }
             ),
+            Self::Stretch(edge) => format!("stretch({})", edge.map_or("across", Edge::side)),
             Self::Barn { upright, inward } => format!(
                 "barn({}{})",
                 way(inward),
@@ -304,6 +323,26 @@ impl Filter {
                 out
             }
             _ => self.shown(left),
+        }
+    }
+
+    /// How far a shape is from its place, in shares of its size, and how large it is, while
+    /// `shown` of it can be seen.
+    pub(super) fn place(self, shown: f32) -> ((f32, f32), (f32, f32)) {
+        let left = 1.0 - shown.clamp(0.0, 1.0);
+        match self {
+            Self::Slide(Edge::Left) => ((-left, 0.0), (1.0, 1.0)),
+            Self::Slide(Edge::Right) => ((left, 0.0), (1.0, 1.0)),
+            Self::Slide(Edge::Top) => ((0.0, -left), (1.0, 1.0)),
+            Self::Slide(Edge::Bottom) => ((0.0, left), (1.0, 1.0)),
+            Self::Stretch(edge) => match edge {
+                None => ((0.0, 0.0), (1.0 - left, 1.0)),
+                Some(Edge::Left) => ((-left / 2.0, 0.0), (1.0 - left, 1.0)),
+                Some(Edge::Right) => ((left / 2.0, 0.0), (1.0 - left, 1.0)),
+                Some(Edge::Top) => ((0.0, -left / 2.0), (1.0, 1.0 - left)),
+                Some(Edge::Bottom) => ((0.0, left / 2.0), (1.0, 1.0 - left)),
+            },
+            _ => ((0.0, 0.0), (1.0, 1.0)),
         }
     }
 
@@ -430,6 +469,14 @@ impl Filter {
                     rect((n % columns) as f32 * w, (n / columns) as f32 * h, w, h);
                 }
             }
+            // The part that is still behind the edge can't be seen.
+            Self::Slide(edge) => match edge {
+                Edge::Left => rect(left, 0.0, share, 1.0),
+                Edge::Right => rect(0.0, 0.0, share, 1.0),
+                Edge::Top => rect(0.0, left, 1.0, share),
+                Edge::Bottom => rect(0.0, 0.0, 1.0, share),
+            },
+            Self::Stretch(_) => out.push(Region::Whole(1.0)),
             Self::Strips { right, bottom } => {
                 let (a, b) = (
                     if right { -1.0f32 } else { 1.0 },
@@ -450,7 +497,9 @@ impl Filter {
 mod tests {
     use super::*;
 
-    const ALL: [&str; 23] = [
+    const ALL: [&str; 25] = [
+        "slide(fromBottom)",
+        "slide(fromLeft)",
         "fade",
         "wipe(left)",
         "wipe(right)",

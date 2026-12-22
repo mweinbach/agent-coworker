@@ -91,7 +91,7 @@ pub fn footer_place(kind: &'static str) -> Place {
     Place::new(kind, index)
 }
 
-fn kind_of_place(shape: &Shape<'_>) -> Option<u8> {
+pub(super) fn kind_of_place(shape: &Shape<'_>) -> Option<u8> {
     shape
         .client_child(PLACEHOLDER)
         .and_then(|a| a.u8(4))

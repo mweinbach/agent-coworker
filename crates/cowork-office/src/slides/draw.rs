@@ -1,14 +1,16 @@
 //! Draws a slide: background, inherited shapes, and the slide's own shapes.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::deck::{Chain, Deck, Placeholder, non_visual, shape_tree};
 use super::geometry::{Geometry, custom, preset, read_adjusts};
+use super::motion::inherit::outer_id;
 use super::paint::{Ctx, Line, Paint, Shared, effects_below};
 use super::stage::{Lines, Mark};
 use super::text::{BodyProps, Fields, Levels, TextLayout, layout_body};
 use super::words::{Words, WordsOf};
-use super::xml::Element;
+use super::xml::{Element, XmlDoc};
 use super::{chart, emu, table};
 use crate::render::fonts::FontBook;
 use crate::render::{Color, Op, Page, PathBuilder, Rect, Stroke, Transform};
@@ -124,6 +126,8 @@ pub struct DrawnSlide {
     pub words: Option<Words>,
     /// Which steps of the page draw each shape that is not in a group.
     pub(super) marks: Vec<Mark>,
+    /// The shapes of the layout and the master.
+    pub(super) outer: Vec<ShapeBox>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -315,6 +319,9 @@ struct Painter<'a> {
     count: usize,
     words: Option<Words>,
     marks: Vec<Mark>,
+    /// The layout (1) or master (2) that is drawn now, and its shapes.
+    layer: usize,
+    outer: Vec<ShapeBox>,
     /// The paragraphs of the text that was drawn last.
     paragraphs: Vec<Lines>,
 }
@@ -371,27 +378,17 @@ pub fn draw_slide(
         count: 0,
         words: None,
         marks: Vec::new(),
+        layer: 0,
+        outer: Vec::new(),
         paragraphs: Vec::new(),
     };
-    // A slide or layout can hide what is behind it.
-    let shows_parents = |e: &Element| e.flag("showMasterSp").unwrap_or(true);
-    let visible = layers
-        .iter()
-        .take_while({
-            let mut open = true;
-            move |(_, doc)| {
-                let show = open;
-                open = open && shows_parents(&doc.root);
-                show
-            }
-        })
-        .count();
-    for (i, (part, doc)) in layers[..visible].iter().enumerate().rev() {
+    for (i, (part, doc)) in layers[..visible_layers(chain)].iter().enumerate().rev() {
         let ctx = Ctx {
             part: part.clone(),
             ..ctx.clone()
         };
         painter.record = i == 0;
+        painter.layer = i;
         if let Some(tree) = shape_tree(doc) {
             painter.tree(&ctx, tree, &Space::root(), &mut page.ops);
         }
@@ -402,7 +399,17 @@ pub fn draw_slide(
         background: color,
         words: painter.words,
         marks: painter.marks,
+        outer: painter.outer,
     }
+}
+
+/// How many of the slide, its layout, and its master are drawn. Each can hide what is behind it.
+pub(super) fn visible_layers(chain: &Chain) -> usize {
+    let parents = [&chain.layout, &chain.master];
+    let parents = parents.into_iter().flatten().map(|(_, doc)| doc);
+    let all: Vec<_> = [&chain.slide].into_iter().chain(parents).collect();
+    let hides = |doc: &&Arc<XmlDoc>| doc.root.flag("showMasterSp") == Some(false);
+    all.iter().position(hides).map_or(all.len(), |at| at + 1)
 }
 
 fn background_paint(ctx: &Ctx<'_>, bg: &Element) -> Option<Paint> {
@@ -467,6 +474,9 @@ impl Painter<'_> {
         let id = if self.record {
             let own = properties.and_then(|p| p.attr("id")).unwrap_or("0");
             shape_id(own, &mut self.ids)
+        } else if self.layer > 0 && space.depth == 0 {
+            let own = properties.and_then(|p| p.attr("id")).unwrap_or("0");
+            outer_id(self.layer, own)
         } else {
             String::new()
         };
@@ -496,7 +506,8 @@ impl Painter<'_> {
             grid: None,
             merged: Vec::new(),
         };
-        let mark = (self.record && space.depth == 0).then(|| (shape.id.clone(), out.len()));
+        let mark =
+            (space.depth == 0 && !shape.id.is_empty()).then(|| (shape.id.clone(), out.len()));
         self.paragraphs.clear();
         match e.local() {
             "grpSp" => self.group(ctx, e, space, shape, out),
@@ -514,6 +525,14 @@ impl Painter<'_> {
                 ops: from..out.len(),
                 paragraphs,
             });
+        }
+    }
+
+    fn keep(&mut self, shape: ShapeBox) {
+        if self.record {
+            self.shapes.push(shape);
+        } else if !shape.id.is_empty() {
+            self.outer.push(shape);
         }
     }
 
@@ -551,9 +570,7 @@ impl Painter<'_> {
         shape.rotation = placed.rotation;
         shape.flip = placed.flip;
         let id = shape.id.clone();
-        if self.record {
-            self.shapes.push(shape);
-        }
+        self.keep(shape);
         let (sx, sy) = xfrm.scale();
         let fill = properties
             .and_then(|p| Paint::child(ctx, p, None))
@@ -759,9 +776,7 @@ impl Painter<'_> {
         // Links on words come later, so they win over the shape's own.
         out.extend(link_over(ctx, e, &placed));
         out.extend(text_ops);
-        if self.record {
-            self.shapes.push(shape);
-        }
+        self.keep(shape);
     }
 
     fn picture(
@@ -977,9 +992,7 @@ impl Painter<'_> {
             });
         }
         out.extend(link_over(ctx, e, &placed));
-        if self.record {
-            self.shapes.push(shape);
-        }
+        self.keep(shape);
     }
 
     /// Draws the picture of a SmartArt diagram that PowerPoint stores next to its data.
@@ -1013,9 +1026,11 @@ impl Painter<'_> {
             matrix: Transform::from_translate(placed.rect.x, placed.rect.y),
             ..Space::root()
         };
+        // Its shapes are a part of this one.
         let record = std::mem::replace(&mut self.record, false);
+        let layer = std::mem::replace(&mut self.layer, 0);
         self.tree(&ctx, tree, &space, out);
-        self.record = record;
+        (self.record, self.layer) = (record, layer);
         true
     }
 }

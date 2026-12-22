@@ -293,7 +293,7 @@ fn unknown_effects_still_do_what_their_steps_say() {
         <p:par><p:cTn id="4" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>
           <p:par><p:cTn id="5" presetID="999" presetClass="entr" nodeType="clickEffect"><p:stCondLst><p:cond delay="500"/></p:stCondLst><p:childTnLst>
             <p:set><p:cBhvr><p:cTn id="6" dur="1"/><p:tgtEl><p:spTgt spid="4"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set>
-            <p:animEffect transition="in" filter="stretch(across)"><p:cBhvr><p:cTn id="7" dur="1000"/><p:tgtEl><p:spTgt spid="4"/></p:tgtEl></p:cBhvr></p:animEffect>
+            <p:animEffect transition="in" filter="swirl(in)"><p:cBhvr><p:cTn id="7" dur="1000"/><p:tgtEl><p:spTgt spid="4"/></p:tgtEl></p:cBhvr></p:animEffect>
           </p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq>
       <p:seq><p:cTn id="8" nodeType="interactiveSeq"><p:stCondLst><p:cond evt="onClick" delay="0"><p:tgtEl><p:spTgt spid="7"/></p:tgtEl></p:cond></p:stCondLst><p:childTnLst><p:par><p:cTn id="9"><p:childTnLst>
         <p:par><p:cTn id="10"><p:childTnLst><p:par><p:cTn id="11" presetClass="mediacall" presetID="2" nodeType="clickEffect"><p:childTnLst><p:cmd type="call" cmd="togglePause"><p:cBhvr><p:cTn id="12" dur="1"/><p:tgtEl><p:spTgt spid="7"/></p:tgtEl></p:cBhvr></p:cmd></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq>

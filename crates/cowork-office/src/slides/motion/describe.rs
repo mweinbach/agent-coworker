@@ -203,6 +203,8 @@ impl Media {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Motion {
     pub timeline: Timeline,
+    /// What the layout and the master move here, before that. It can't be edited on the slide.
+    pub inherited: Timeline,
     pub transition: Option<Transition>,
     pub media: Vec<Media>,
 }
@@ -217,6 +219,15 @@ impl Motion {
         if !rows.is_empty() {
             let rows = rows.iter().enumerate().map(|(i, row)| row.to_json(i + 1));
             out.insert("animations".into(), rows.collect());
+        }
+        let rows = self.inherited.rows();
+        if !rows.is_empty() {
+            let rows = rows.iter().map(|row| {
+                let mut own = row.to_json(0);
+                own.as_object_mut().map(|own| own.remove("animation"));
+                own
+            });
+            out.insert("animations_from_layout".into(), rows.collect());
         }
         if !self.media.is_empty() {
             out.insert(
@@ -245,6 +256,7 @@ impl Deck {
         find_files(&self.package, part, transition.as_mut(), &mut timeline);
         let media = super::media::read(&self.package, part, slide, &timeline);
         Ok(Motion {
+            inherited: super::inherit::read(&self.package, &chain),
             transition,
             media,
             timeline,

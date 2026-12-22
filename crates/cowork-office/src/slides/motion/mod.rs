@@ -8,6 +8,7 @@ pub(super) mod captions;
 mod describe;
 pub(super) mod form;
 mod formula;
+pub(super) mod inherit;
 mod mask;
 pub(super) mod media;
 mod path;

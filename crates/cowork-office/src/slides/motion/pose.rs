@@ -299,6 +299,11 @@ impl Playing {
         }
         pose.opacity = pose.opacity.clamp(0.0, 1.0);
         for (filter, share, opens) in masks {
+            let (shift, scale) = filter.place(if opens { share } else { 1.0 - share });
+            pose.shift.0 += shift.0 * base.w * pose.scale.0;
+            pose.shift.1 += shift.1 * base.h * pose.scale.1;
+            pose.scale.0 *= scale.0;
+            pose.scale.1 *= scale.1;
             match filter.regions(share, opens).as_slice() {
                 [Region::Whole(opacity)] => pose.opacity *= opacity,
                 regions => pose.regions = Some(regions.to_vec()),

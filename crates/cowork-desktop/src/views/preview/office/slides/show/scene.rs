@@ -262,7 +262,7 @@ impl SceneWant {
             Moves::All => {}
             Moves::Transition => stage.timeline = Timeline::default(),
             Moves::Animation(number) => {
-                stage.timeline = stage.timeline.only(number);
+                stage.timeline = stage.own.only(number);
                 stage.transition = None;
             }
         }

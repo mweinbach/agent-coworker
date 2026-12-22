@@ -217,6 +217,29 @@ fn change_of(e: &Element, names: &[String], scheme: &Scheme) -> Vec<Change> {
                 })
                 .collect()
         }
+        "anim" if e.attr("by").is_some() && e.child("tavLst").is_none() => {
+            // From where it is, or from what is given, by so much.
+            let by = e.attr("by").unwrap_or_default();
+            let keys = |name: &str| -> Option<Vec<Key>> {
+                let now = if name.starts_with("ppt_") { name } else { "0" };
+                let from = e.attr("from").unwrap_or(now);
+                let key = |at: f32, value: Formula| Key {
+                    at,
+                    value,
+                    around: None,
+                };
+                let end = Formula::read(&format!("({from})+({by})"))?;
+                Some(vec![key(0.0, Formula::read(from)?), key(1.0, end)])
+            };
+            let changes = names.iter().filter_map(|name| {
+                Some(Change::Value {
+                    property: property(name)?,
+                    keys: keys(name)?,
+                    jumps: false,
+                })
+            });
+            changes.collect()
+        }
         "anim" => {
             // Letters change their form at once, or fade over to it.
             let to = e.attr("to").or_else(|| {

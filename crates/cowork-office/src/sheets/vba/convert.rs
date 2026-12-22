@@ -545,49 +545,88 @@ pub fn compare(a: &Value, b: &Value, ignores_case: bool, mixed: Mixed) -> Res<Op
     }))
 }
 
-/// Calculates with the whole numbers that most loops count in, before all other types are looked at.
-fn count(op: Operator, a: &Value, b: &Value) -> Option<Value> {
-    let (x, y) = match (a, b) {
-        (Value::Long(x), Value::Long(y)) => (*x, *y),
-        (Value::Long(x), Value::Integer(y)) => (*x, i32::from(*y)),
-        (Value::Integer(x), Value::Long(y)) => (i32::from(*x), *y),
+/// Calculates with the numbers that most loops use, before all other types are looked at.
+fn quick(op: Operator, a: &Value, b: &Value) -> Option<Value> {
+    let long = |v: &Value| match v {
+        Value::Integer(v) => Some(i32::from(*v)),
+        Value::Long(v) => Some(*v),
+        _ => None,
+    };
+    let order = match (a, b) {
+        // Two Integers can have a result that is an Integer.
+        (Value::Integer(_), Value::Integer(_)) => return None,
+        (Value::Integer(_) | Value::Long(_), Value::Integer(_) | Value::Long(_)) => {
+            let (x, y) = (long(a)?, long(b)?);
+            let result = match op {
+                Operator::Add => x.checked_add(y),
+                Operator::Subtract => x.checked_sub(y),
+                Operator::Multiply => x.checked_mul(y),
+                _ => None,
+            };
+            if result.is_some() {
+                return result.map(Value::Long);
+            }
+            x.cmp(&y)
+        }
+        (Value::Double(_), Value::Double(_) | Value::Integer(_) | Value::Long(_))
+        | (Value::Integer(_) | Value::Long(_), Value::Double(_)) => {
+            let double = |v: &Value| match v {
+                Value::Double(v) => Some(*v),
+                v => long(v).map(f64::from),
+            };
+            let (x, y) = (double(a)?, double(b)?);
+            let result = match op {
+                Operator::Add => Some(x + y),
+                Operator::Subtract => Some(x - y),
+                Operator::Multiply => Some(x * y),
+                _ => None,
+            };
+            if let Some(result) = result.filter(|v| v.is_finite()) {
+                return Some(Value::Double(result));
+            }
+            x.partial_cmp(&y)?
+        }
+        (Value::Currency(x), Value::Currency(y)) => {
+            let result = match op {
+                Operator::Add => x.checked_add(*y),
+                Operator::Subtract => x.checked_sub(*y),
+                _ => None,
+            };
+            if result.is_some() {
+                return result.map(Value::Currency);
+            }
+            x.cmp(y)
+        }
         _ => return None,
     };
-    let is_true = match op {
-        Operator::Add => return x.checked_add(y).map(Value::Long),
-        Operator::Subtract => return x.checked_sub(y).map(Value::Long),
-        Operator::Multiply => return x.checked_mul(y).map(Value::Long),
-        Operator::Equal => x == y,
-        Operator::NotEqual => x != y,
-        Operator::Less => x < y,
-        Operator::LessOrEqual => x <= y,
-        Operator::Greater => x > y,
-        Operator::GreaterOrEqual => x >= y,
+    ordered(op, order).map(Value::Bool)
+}
+
+/// The answer of a comparison, when the operator is one.
+fn ordered(op: Operator, order: Ordering) -> Option<bool> {
+    Some(match op {
+        Operator::Equal => order.is_eq(),
+        Operator::NotEqual => order.is_ne(),
+        Operator::Less => order.is_lt(),
+        Operator::LessOrEqual => order.is_le(),
+        Operator::Greater => order.is_gt(),
+        Operator::GreaterOrEqual => order.is_ge(),
         _ => return None,
-    };
-    Some(Value::Bool(is_true))
+    })
 }
 
 pub fn calculate(op: Operator, a: &Value, b: &Value, ignores_case: bool, mixed: Mixed) -> Res {
     use Operator as O;
-    if let Some(result) = count(op, a, b) {
+    if let Some(result) = quick(op, a, b) {
         return Ok(result);
     }
     match op {
         O::Join => return join(a, b),
         O::And | O::Or | O::Xor | O::Equivalent | O::Implies => return logic(op, a, b),
         O::Equal | O::NotEqual | O::Less | O::LessOrEqual | O::Greater | O::GreaterOrEqual => {
-            return Ok(match compare(a, b, ignores_case, mixed)? {
-                None => Value::Null,
-                Some(order) => Value::Bool(match op {
-                    O::Equal => order.is_eq(),
-                    O::NotEqual => order.is_ne(),
-                    O::Less => order.is_lt(),
-                    O::LessOrEqual => order.is_le(),
-                    O::Greater => order.is_gt(),
-                    _ => order.is_ge(),
-                }),
-            });
+            let order = compare(a, b, ignores_case, mixed)?;
+            let is_true = order.and_then(|order| ordered(op, order));
+            return Ok(is_true.map_or(Value::Null, Value::Bool));
         }
         _ => {}
     }

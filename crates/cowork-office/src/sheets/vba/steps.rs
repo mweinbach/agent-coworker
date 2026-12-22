@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use super::ast::{After, Case, Expr, OnError, ProcedureKind, Resume, Step};
+use super::ast::{After, Binding, Case, Expr, OnError, ProcedureKind, Resume, Step};
 use super::byte_text::{from_bytes, to_bytes};
 use super::convert::{
     Mixed, Operator, calculate, coerce, compare, to_bool, to_double, to_long, to_text,
@@ -324,6 +324,16 @@ impl Machine<'_> {
 
     /// Finds what an assignment writes to. The name of a function is its result here.
     fn reach_to_write(&mut self, f: &Frame, target: &Expr) -> Res<Target> {
+        let callee = match target {
+            Expr::Call(callee, _) => callee,
+            target => target,
+        };
+        // Most statements change a variable of their procedure.
+        if let Expr::Name(_, binding) = callee
+            && matches!(binding.get(), Binding::Local(_))
+        {
+            return self.reach(f, target);
+        }
         if let Some(property) = self.reach_property(f, target)? {
             return Ok(property);
         }
@@ -343,7 +353,7 @@ impl Machine<'_> {
     /// The same for ReDim, which also declares its array.
     fn reach_to_resize(&mut self, f: &Frame, target: &Expr) -> Res<Target> {
         if let Expr::Name(name, cell) = target
-            && cell.get() == super::ast::Binding::Unknown
+            && cell.get() == Binding::Unknown
             && self.module(f.module).has_explicit
         {
             let modules = self.modules.clone();
@@ -353,7 +363,7 @@ impl Machine<'_> {
                 || super::machine::in_module(module, f.module, name, true).is_some()
                 || matches!(
                     self.look_up_outside(name),
-                    Some(super::ast::Binding::Variable { .. })
+                    Some(Binding::Variable { .. })
                 );
             if !is_known {
                 self.add_local(module, procedure, name)?;

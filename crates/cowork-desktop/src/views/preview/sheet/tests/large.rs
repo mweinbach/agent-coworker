@@ -147,8 +147,8 @@ fn wait_for_notice(rt: &mut Rt, secs: f64) -> bool {
         s.app_elapsed_secs += secs;
         opening::poll(s, tx);
     });
-    let (kit, _) = crate::theme::build_kit(false, false, false);
-    opening::notice(&rt.state, &kit).is_some()
+    let (kit, tokens) = crate::theme::build_kit(false, false, false);
+    opening::notice(&rt.state, &kit, &tokens).is_some()
 }
 
 #[test]

@@ -8,6 +8,7 @@ mod bars;
 mod clipboard;
 mod drawings;
 mod fill;
+mod find;
 mod grid;
 mod history;
 mod icons;
@@ -342,6 +343,8 @@ pub(crate) struct SheetView {
     is_loading: bool,
     /// What to do when everything is saved, such as closing the preview.
     next: Option<Action>,
+    /// The search, while its bar is open.
+    find: Option<find::Find>,
     /// Tells the app that something in the background is done.
     wake: Option<rune::Waker>,
     /// Counts changes to what is shown.
@@ -429,6 +432,7 @@ impl SheetView {
             missed: None,
             is_loading: false,
             next: None,
+            find: None,
             wake: None,
             revision: 0,
         };
@@ -765,6 +769,7 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
         Err(message) => {
             // Nothing may close or replace the file because of a change that was not made.
             v.next = None;
+            v.stay_at_match();
             match change.typed {
                 Some(typed) if v.is_ready() => v.put_back(typed, message),
                 Some(typed) => v.unused.push_back((typed, message)),
@@ -836,6 +841,7 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
         v.pick(last);
         v.reveal_drawing(last);
     }
+    v.look_for_matches();
     send(s);
     true
 }
@@ -1319,7 +1325,7 @@ pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
         return false;
     };
     v.wake = wake;
-    let mut is_changed = v.take_results();
+    let mut is_changed = v.take_results() | v.look_for_matches();
     if let Some(job) = &v.job {
         let outcome = match job.result.try_recv() {
             Ok(outcome) => Some(outcome),
@@ -1467,6 +1473,7 @@ impl AppState {
         fresh.size = v.size;
         fresh.zoom = v.zoom;
         fresh.wake = v.wake.take();
+        fresh.find = v.find.take();
         fresh.show_raw(v.raw.is_some());
         fresh.input.focused = v.input.focused;
         if let Some(index) = fresh.book.sheet_index(&name) {
@@ -1562,6 +1569,9 @@ pub fn render_spreadsheet_preview(s: &AppState, k: &Kit, t: &ThemeTokens) -> El 
         root = root
             .child(bars::formula_bar(v, k, t))
             .child(base::hairline(t));
+        if let Some(find) = find::bar(v, k, t) {
+            root = root.child(find).child(base::hairline(t));
+        }
         if let Some(notice) = bars::notice(v, k, t) {
             root = root.child(notice);
         }

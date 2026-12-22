@@ -5,10 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cowork_office::progress::Progress;
-use rune::{El, Tx};
+use rune::{El, Tx, icon};
 use rune_kit::{Kit, Toast};
 
 use crate::state::AppState;
+use crate::theme::{ThemeTokens, layout};
+use crate::views::shell::icons;
 
 /// Most files are open before anyone would read a notice.
 const QUIET_SECS: f64 = 0.4;
@@ -47,6 +49,15 @@ pub(crate) fn begin(s: &mut AppState, request_id: &str, path: &str) -> ReadProgr
         shown: None,
     });
     progress
+}
+
+/// The notice for a scene, which has no time to wait for it.
+pub(crate) fn pose(s: &mut AppState, path: &str) {
+    begin(s, "sample", path);
+    s.active_file_preview_request_id = Some("sample".into());
+    if let Some(opening) = &mut s.opening_file {
+        opening.shown = Some("42% read".into());
+    }
 }
 
 fn stop(s: &mut AppState) {
@@ -89,11 +100,16 @@ pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
     is_changed
 }
 
-pub(crate) fn notice(s: &AppState, k: &Kit) -> Option<El> {
+pub(crate) fn notice(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
     let opening = s.opening_file.as_ref()?;
     let text = opening.shown.as_ref()?;
     let notice = Toast::new(NOTICE, format!("Opening {}", opening.name))
+        .lead(
+            icon(&icons::INFO, layout::ICON_SM)
+                .color(t.info)
+                .a11y_hidden(),
+        )
         .description(text.clone())
-        .action(k, "Cancel", false, |s: &mut AppState, _tx| cancel(s));
+        .action(k, "Cancel", true, |s: &mut AppState, _tx| cancel(s));
     Some(notice.build(k))
 }

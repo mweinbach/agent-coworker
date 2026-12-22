@@ -6,8 +6,10 @@ use cowork_office::sheets::write::blank_xlsx;
 use cowork_office::sheets::{convert::edit_file, edit::parse_ops};
 use serde_json::{Value, json};
 
+use super::find::Find;
 use super::{Menu, Mode, SpreadsheetPreviewData, read_spreadsheet, view_mut};
 use crate::state::AppState;
+use crate::views::preview::opening;
 
 pub(crate) fn sample_book() -> Result<SpreadsheetPreviewData, String> {
     let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun"];
@@ -101,6 +103,12 @@ pub(crate) fn pose_sample(s: &mut AppState, pose: &str) {
         "chart-insert" => v.menu = Some(Menu::Chart),
         "numbers" => v.menu = Some(Menu::Numbers),
         "fill" => v.menu = Some(Menu::FillColor),
+        "find" => {
+            v.choose((1, 0), (1, 0));
+            v.find = Some(Find::new("re"));
+            v.look_for_matches();
+        }
+        "opening" => opening::pose(s, "/Budgets/All regions 2026.xlsx"),
         _ => {}
     }
 }

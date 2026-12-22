@@ -11,6 +11,7 @@ pub mod csv;
 pub mod describe;
 mod drawings;
 pub mod edit;
+pub mod find;
 pub mod formula;
 pub mod html;
 pub mod input;

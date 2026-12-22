@@ -6,8 +6,8 @@ use serde_json::json;
 
 use super::select::{Cell, Way, cycle, jump, step};
 use super::{
-    Mode, SheetView, clear_contents, commit, commit_with, copy, drawings, fill_selection, format,
-    paste, redo, settle_up, undo, view, view_mut,
+    Mode, SheetView, clear_contents, commit, commit_with, copy, drawings, fill_selection, find,
+    format, paste, redo, settle_up, undo, view, view_mut,
 };
 use crate::state::AppState;
 
@@ -120,6 +120,7 @@ fn handle_command(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ if ev.is_command('c') && !shift => copy(s, false, tx),
         _ if ev.is_command('x') && !shift => copy(s, true, tx),
         _ if ev.is_command('v') && shift && v.can_edit => paste_values(tx),
+        _ if ev.is_command('f') => find::open(s, tx),
         _ if ev.is_command('z') && !shift => undo(s),
         _ if ev.is_command('z') || ev.is_command('y') => redo(s),
         _ if ev.is_command('d') && v.can_edit => fill_selection(s, true),

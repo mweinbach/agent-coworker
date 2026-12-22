@@ -121,7 +121,7 @@ fn build_toast_region(s: &AppState, k: &Kit, t: &ThemeTokens) -> Option<El> {
         .filter(|toast| !is_toast_claimed_inline(s, &toast.key))
         .collect();
 
-    let opening = crate::views::preview::opening::notice(s, k);
+    let opening = crate::views::preview::opening::notice(s, k, t);
     if visible.is_empty() && opening.is_none() {
         return None;
     }

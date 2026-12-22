@@ -497,7 +497,7 @@ fn scene_comparison_csv(state: &mut AppState) {
 }
 
 /// The spreadsheet editor with a small workbook. `COWORK_SCENE_SHEET` poses it: `select`, `type`,
-/// `menu`, `numbers`, `fill`, `chart`, `chart-kinds`, or `chart-insert`.
+/// `menu`, `numbers`, `fill`, `chart`, `chart-kinds`, `chart-insert`, `find`, or `opening`.
 fn scene_sheet_editor(state: &mut AppState) {
     scene_comparison(state);
     let book = match views::preview::sheet::sample_book() {

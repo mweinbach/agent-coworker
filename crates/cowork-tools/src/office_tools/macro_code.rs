@@ -12,7 +12,7 @@ use cowork_office::sheets::vba::{self, CodeChange};
 use serde_json::{Map, Value, json};
 
 use super::macros::{PASSWORD, approve, check_lock, clean, on_one_line, project_of};
-use super::sheets::{file_name, report_text, text_arg};
+use super::sheets::{file_name, keep_old, report_text, text_arg};
 use super::{Target, deny_read_only, file_text, required_str, with_file, write_file};
 use crate::context::{BuiltinTool, ToolError, ToolExecutionContext, ToolOutput, ToolResult};
 
@@ -93,7 +93,7 @@ impl BuiltinTool for SheetEditMacrosTool {
     }
 
     fn description(&self) -> &str {
-        "Change the VBA code of an Excel workbook (.xlsm, .xltm): write, add, rename, or delete modules. The user has to approve each change. Read the code with sheet_macros first. An .xlsx has no macros and stays as it is: pass an 'output' that ends in .xlsm to make a workbook with its first macro from it."
+        "Change the VBA code of an Excel workbook (.xlsm, .xltm, .xls, .xlsb): write, add, rename, or delete modules. The user has to approve each change. Read the code with sheet_macros first. Files of other types stay as they are: pass an 'output' that ends in .xlsm, also for the first macro of an .xlsx."
     }
 
     fn input_schema(&self) -> Value {
@@ -150,10 +150,14 @@ impl BuiltinTool for SheetEditMacrosTool {
             Target::InPlace => file.clone(),
             Target::New(path) => path.clone(),
         };
+        let is_in_place = matches!(target, Target::InPlace);
         // The change is made before the question, so nobody is asked about one that fails.
         let asked = changes.clone();
         let plan = with_file(ctx, &file, move |bytes, path| {
             check_lock(&bytes, password.as_deref())?;
+            if is_in_place {
+                keep_old(&bytes, path)?;
+            }
             let saved = edit_file(&bytes, &file_name(path), &output, &ops, None)?;
             let mistakes = mistakes(&saved.bytes, &asked)?;
             let is_signed = has_signed_macros(&bytes);

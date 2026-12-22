@@ -3,7 +3,6 @@
 //! [`read`] turns any spreadsheet file into one [`model::Workbook`]. Editing works on the parts of an
 //! .xlsx instead of the model, so that whatever the model leaves out stays in the file.
 
-mod binary;
 pub mod chart_data;
 pub mod charts;
 pub mod convert;
@@ -22,7 +21,7 @@ mod measure;
 pub mod model;
 mod notes;
 pub mod numfmt;
-mod ods;
+pub mod older;
 mod package;
 mod packed;
 pub mod pivot;
@@ -49,27 +48,33 @@ use package::Package;
 /// Reads a spreadsheet. The contents decide the format, because exports are often saved with the
 /// extension of another one.
 pub fn read(bytes: &[u8], file_name: &str) -> Result<Workbook, String> {
-    match kind(bytes, file_name)? {
+    let kind = kind(bytes, file_name)?;
+    match kind {
         FileKind::Csv => {
             let book = csv::read_csv(bytes, file_name);
             crate::progress::add(0)?;
             Ok(book)
         }
-        FileKind::Xls => binary::read_xls(bytes),
-        FileKind::Xlsb => binary::read_xlsb(bytes),
-        FileKind::Ods => ods::read_ods(Package::open(bytes)?),
+        FileKind::Xls | FileKind::Xlsb | FileKind::Ods => {
+            let (new, mut notes) = older::modern(bytes, file_name)?;
+            let mut book = xlsx::XlsxFile::open(&new)?.read()?;
+            book.kind = kind;
+            notes.append(&mut book.notes);
+            book.notes = notes;
+            Ok(book)
+        }
         FileKind::Xlsx => xlsx::XlsxFile::open(bytes)?.read(),
     }
 }
 
 /// The format of a file.
 pub fn kind(bytes: &[u8], file_name: &str) -> Result<FileKind, String> {
-    if binary::is_compound_file(bytes) {
+    if older::is_compound_file(bytes) {
         return Ok(FileKind::Xls);
     }
     if bytes.starts_with(b"PK") {
         let mut package = Package::open(bytes)?;
-        if ods::is_ods(&mut package) {
+        if older::ods::is_ods(&mut package) {
             return Ok(FileKind::Ods);
         }
         let is_binary = package

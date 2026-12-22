@@ -24,7 +24,9 @@ impl DocumentKind {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         Some(match ext.as_str() {
             "docx" | "docm" | "dotx" | "dotm" | "doc" | "odt" => Self::Word,
-            "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xls" | "xlsb" | "ods" => Self::Excel,
+            "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xls" | "xlt" | "xla" | "xlsb" | "ods" => {
+                Self::Excel
+            }
             "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" | "ppt" | "pps" => Self::PowerPoint,
             "pdf" => Self::Pdf,
             // A `.pot` file is more often a list of translations than a PowerPoint template.

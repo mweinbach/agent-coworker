@@ -653,7 +653,6 @@ fn a_modeless_form_stays_open() {
     let desk = Desk::default();
     let (send, replies) = channel();
     let session = Session::start(
-        "Test.xlsm",
         false,
         TEST_LIMITS,
         Box::new(desk.clone()),
@@ -662,6 +661,7 @@ fn a_modeless_form_stays_open() {
     .unwrap();
     let task = |what| Task {
         bytes: bytes.clone(),
+        file_name: "Test.xlsm".into(),
         sheet: "Data".into(),
         selection: Vec::new(),
         what,

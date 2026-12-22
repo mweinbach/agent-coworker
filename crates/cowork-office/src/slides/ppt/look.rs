@@ -2,7 +2,6 @@
 
 use std::fmt::Write as _;
 
-use super::Book;
 use super::geometry::{is_open, turn};
 use super::props::{Color, Look, Tone, fixed, id, stops};
 
@@ -15,13 +14,22 @@ const FILL: std::ops::RangeInclusive<u16> = 0x180..=0x1bf;
 const LINE: std::ops::RangeInclusive<u16> = 0x1c0..=0x1ff;
 const SHADOW: std::ops::RangeInclusive<u16> = 0x200..=0x23f;
 
+/// Where the pictures and patterns that fill shapes come from.
+pub trait Pictures {
+    /// Links the part `owner` to the picture that fills a shape, and returns the link's id.
+    fn fill_picture(&self, owner: &str, look: &Look<'_, '_>) -> Option<String>;
+
+    /// The name of a two-color pattern, when the file uses one of the usual ones.
+    fn pattern_name(&self, look: &Look<'_, '_>) -> Option<&'static str>;
+}
+
 pub enum Fill {
     Xml(String),
     /// The shape shows the slide's background.
     Background,
 }
 
-pub fn fill(book: &Book<'_>, part: &str, look: &Look<'_, '_>, kind: u16) -> Fill {
+pub fn fill(book: &dyn Pictures, part: &str, look: &Look<'_, '_>, kind: u16) -> Fill {
     let is_filled = match kind {
         PICTURE => look.flag_of_picture(id::FILL_FLAGS, 4).unwrap_or(false),
         _ => look
@@ -49,7 +57,7 @@ pub fn fill(book: &Book<'_>, part: &str, look: &Look<'_, '_>, kind: u16) -> Fill
 }
 
 fn picture(
-    book: &Book<'_>,
+    book: &dyn Pictures,
     part: &str,
     look: &Look<'_, '_>,
     opacity: Option<u32>,
@@ -65,7 +73,7 @@ fn picture(
     Some(format!(r#"<a:blip r:embed="{rel}">{alpha}</a:blip>"#))
 }
 
-fn pattern(book: &Book<'_>, part: &str, look: &Look<'_, '_>) -> Option<String> {
+fn pattern(book: &dyn Pictures, part: &str, look: &Look<'_, '_>) -> Option<String> {
     let front = Tone::read(look, id::FILL_COLOR, WHITE);
     let back = Tone::read(look, id::FILL_BACK, WHITE);
     if let Some(name) = book.pattern_name(look) {
@@ -261,7 +269,7 @@ pub struct Surface {
 }
 
 pub fn surface(
-    book: &Book<'_>,
+    book: &dyn Pictures,
     part: &str,
     look: &Look<'_, '_>,
     kind: u16,
@@ -290,4 +298,56 @@ pub fn surface(
         }
     }
     out
+}
+
+/// The element with the picture that a shape shows, cut and changed the way the shape says. `rel` is
+/// the link to the picture, and `prefix` the one for the elements of the drawing.
+pub fn picture_fill(look: &Look<'_, '_>, rel: &str, prefix: &str) -> String {
+    let mut effects = String::new();
+    if look.get(id::CLEAR_COLOR).is_some() {
+        let color = Tone::read(look, id::CLEAR_COLOR, Color::Rgb([0xff; 3]));
+        let _ = write!(
+            effects,
+            "<a:clrChange><a:clrFrom>{}</a:clrFrom><a:clrTo>{}</a:clrTo></a:clrChange>",
+            color.to_xml(None),
+            color.to_xml(Some(0))
+        );
+    }
+    if look.flag(id::PICTURE_FLAGS, 1) == Some(true) {
+        effects.push_str(r#"<a:biLevel thresh="50000"/>"#);
+    }
+    if look.flag(id::PICTURE_FLAGS, 2) == Some(true) {
+        effects.push_str("<a:grayscl/>");
+    }
+    let brightness = f64::from(look.int(id::BRIGHTNESS).unwrap_or(0)) / 32_768.0;
+    let gain = look
+        .get(id::CONTRAST)
+        .map_or(1.0, |c| f64::from(c) / 65_536.0);
+    let contrast = if gain <= 1.0 {
+        gain - 1.0
+    } else {
+        1.0 - 1.0 / gain
+    };
+    if brightness != 0.0 || contrast != 0.0 {
+        let share = |v: f64| (v.clamp(-1.0, 1.0) * 100_000.0).round() as i64;
+        let _ = write!(
+            effects,
+            r#"<a:lum bright="{}" contrast="{}"/>"#,
+            share(brightness),
+            share(contrast)
+        );
+    }
+    let edge = |id: u16| {
+        let share = look.get(id).map_or(0.0, fixed);
+        (share.clamp(-10.0, 10.0) * 100_000.0).round() as i64
+    };
+    let mut edges = [id::CROP_LEFT, id::CROP_TOP, id::CROP_RIGHT, id::CROP_BOTTOM].map(edge);
+    // Cutting off everything is a mistake of the program that wrote the file.
+    if edges[0] + edges[2] >= 100_000 || edges[1] + edges[3] >= 100_000 {
+        edges = [0; 4];
+    }
+    let [left, top, right, bottom] = edges;
+    format!(
+        r#"<{prefix}:blipFill><a:blip r:embed="{rel}">{effects}</a:blip><a:srcRect l="{left}" t="{top}" r="{right}" b="{bottom}"/><a:stretch><a:fillRect/></a:stretch></{prefix}:blipFill>"#
+    )
 }

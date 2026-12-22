@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use serde::Deserialize;
 
 use super::code::is_hidden;
-use crate::sheets::binary::is_compound_file;
+use crate::sheets::older::is_compound_file;
 use crate::sheets::package::Package;
 use crate::vba::dir::{CONSTANTS, Directory, Entry, PROJECT_NAME, decode};
 use crate::vba::listing::{Listed, Listing};
@@ -105,19 +105,6 @@ pub fn has_project(bytes: &[u8]) -> bool {
         && Package::open(bytes)
             .and_then(|mut p| project_part(&mut p))
             .is_ok_and(|part| part.is_some())
-}
-
-/// Whether the app can change a file, which running its macros needs. Older and binary workbooks
-/// can only be read.
-pub fn is_editable(bytes: &[u8]) -> bool {
-    let main = |mut package: Package<'_>| {
-        let root = package.relationships("").ok()?;
-        let main = root
-            .iter()
-            .find(|r| r.kind == "officeDocument" && !r.external)?;
-        Some(main.target.ends_with(".xml"))
-    };
-    bytes.starts_with(b"PK") && Package::open(bytes).ok().and_then(main).unwrap_or(false)
 }
 
 pub fn project_part(package: &mut Package<'_>) -> Result<Option<String>, String> {

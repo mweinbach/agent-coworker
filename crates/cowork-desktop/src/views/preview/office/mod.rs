@@ -644,6 +644,17 @@ impl AppState {
         self.preview_ui.active_path = new_path.to_owned();
     }
 
+    /// Shows that the open editor goes on in another file.
+    pub(crate) fn move_open_file(&mut self, workspace: &str, old: &str, new: &str) {
+        let title = new.rsplit(['/', '\\']).next().unwrap_or(new);
+        side_tabs::rename_file(self, workspace, old, new, title);
+        if let Some(p) = self.active_file_preview.as_mut() {
+            p.path = new.to_owned();
+            p.title = title.to_owned();
+            self.preview_ui.active_path = new.to_owned();
+        }
+    }
+
     pub(crate) fn handle_office_response(
         &mut self,
         workspace: &str,
@@ -706,17 +717,18 @@ impl AppState {
         };
         let saved = method == SAVE;
         let path = snapshot.path.clone();
-        let (mut moved, mut replaced) = (None, None);
+        let (mut replaced, mut moved) = (None, None);
         if saved && path != e.path {
             let before = std::mem::replace(&mut e.path, path.clone());
-            moved = Some(before.clone());
-            replaced = e.old.take().map(|_| before);
-            if let Some(p) = self.active_file_preview.as_mut() {
-                p.path = path.clone();
-                p.title = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
-                self.preview_ui.active_path = path.clone();
-            }
+            replaced = e.old.take().map(|_| before.clone());
+            moved = Some(before);
         }
+        if let Some(before) = moved {
+            self.move_open_file(workspace, &before, &path);
+        }
+        let Some(e) = self.preview_ui.office.as_deref_mut() else {
+            return true;
+        };
         e.version = Some(snapshot.version);
         // What was read before belongs to an older version, or to the file this is a copy of.
         e.looking = None;
@@ -754,26 +766,11 @@ impl AppState {
         if let Some(exit) = next {
             finish(self, exit);
         }
-        if let Some(before) = moved {
-            self.follow_in_tabs(&before, &path);
-        }
         if let Some(before) = replaced {
             older::tell_saved(self, &before, &path);
         }
         look(self);
         true
-    }
-
-    /// Shows the tab of a file that was saved under a new name. The tab of the old one would show
-    /// the editor beside the main area, where it is already.
-    fn follow_in_tabs(&mut self, before: &str, path: &str) {
-        let active = self.shell_ui.active_side_tab.as_ref();
-        if active.is_some_and(|tab| matches!(tab, SideTab::File { path, .. } if path == before))
-            && let Some(open) = self.active_file_preview.as_ref().filter(|p| p.path == path)
-        {
-            let title = open.title.clone();
-            side_tabs::open_file_tab(self, path.to_owned(), title);
-        }
     }
 
     /// Takes the answer to [`look`]. False when the answer is to another request.

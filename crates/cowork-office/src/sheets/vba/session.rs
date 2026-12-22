@@ -23,6 +23,8 @@ use crate::sheets::model::Area;
 pub struct Task {
     /// The file as it is now.
     pub bytes: Arc<[u8]>,
+    /// The name that the file has now.
+    pub file_name: String,
     /// The sheet that is shown, and the cells that are chosen on it.
     pub sheet: String,
     pub selection: Vec<Area>,
@@ -74,22 +76,18 @@ impl Session {
     /// `has_events` says whether a person turned macros on for the workbook. Without that only
     /// what a person starts runs.
     pub fn start(
-        file_name: &str,
         has_events: bool,
         limits: Limits,
         mut host: Box<dyn Host + Send>,
         mut done: Box<dyn FnMut(Reply) + Send>,
     ) -> Result<Self, String> {
         let (send, tasks) = mpsc::channel();
-        let file_name = file_name.to_owned();
         std::thread::Builder::new()
             .name("macros".into())
             .stack_size(STACK)
             .spawn(move || {
                 let work = std::panic::AssertUnwindSafe(|| {
-                    serve(
-                        &file_name, has_events, limits, &tasks, &mut *host, &mut *done,
-                    );
+                    serve(has_events, limits, &tasks, &mut *host, &mut *done);
                     objects::clear();
                 });
                 if std::panic::catch_unwind(work).is_err() {
@@ -107,7 +105,6 @@ impl Session {
 }
 
 fn serve(
-    file_name: &str,
     has_events: bool,
     limits: Limits,
     tasks: &Receiver<Task>,
@@ -117,7 +114,7 @@ fn serve(
     let mut next = tasks.recv().ok();
     let mut program = loop {
         let Some(task) = &next else { return };
-        match Program::read(&task.bytes, file_name) {
+        match Program::read(&task.bytes, &task.file_name) {
             Ok(program) => break program,
             Err(fault) => done(fault.into()),
         }
@@ -134,6 +131,8 @@ fn serve(
             done(fault.into());
             return;
         }
+        // Saving can give the file another name.
+        program.file_name.clone_from(&task.file_name);
         let kept = std::mem::take(&mut memory);
         objects::opened_again();
         let mut machine = match program.start(&bytes, host, limits, kept) {
@@ -165,7 +164,9 @@ fn serve(
             done(reply);
             next = tasks.recv().ok();
             // The workbook in memory serves as long as the file is the same.
-            current = next.take_if(|next| is_same && Arc::ptr_eq(&next.bytes, &bytes));
+            current = next.take_if(|next| {
+                is_same && Arc::ptr_eq(&next.bytes, &bytes) && next.file_name == program.file_name
+            });
         }
         memory = machine.release();
     }

@@ -1,11 +1,13 @@
 //! The slow part of a change, which can run on another thread.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cowork_config::{cowork_home, env_map_from_process};
-use cowork_office::sheets::edit::{CHANGE_MACROS, parse_ops};
+use cowork_office::sheets::edit::{CHANGE_MACROS, allow_macros, parse_ops};
 use cowork_office::sheets::layout::SheetCanvas;
+use cowork_office::sheets::older::fit_file_kind;
 use cowork_office::sheets::session::OpenFile;
 use cowork_office::spreadsheet_staging::{discard, stage};
 use serde_json::{Value, json};
@@ -13,6 +15,15 @@ use serde_json::{Value, json};
 use super::history::Stored;
 use super::{Macros, canvas_of, raw};
 use crate::state::AppState;
+
+/// How a change gets into the file.
+pub(super) enum Save {
+    Now,
+    /// Not at all, because the file is saved as a whole later.
+    Later,
+    /// Like `Now`, for a file that has to be made to fit its name.
+    Fitting,
+}
 
 /// Larger files are not sent to the server. It takes them from a folder instead.
 const MAX_SENT_BYTES: usize = 1024 * 1024;
@@ -36,6 +47,7 @@ pub(super) struct Work {
     /// Whether the file is shown as text.
     pub is_raw: bool,
     pub macros: Option<Arc<Macros>>,
+    pub save: Save,
     pub home: PathBuf,
 }
 
@@ -60,14 +72,29 @@ impl Work {
         let (file, ops) = match self.make {
             Make::Edit(mut ops) => {
                 load_files(&mut ops)?;
+                let has_code = ops.iter().any(|op| op["op"] == CHANGE_MACROS);
+                let mut old = self.file;
+                if has_code && self.macros.is_none() && matches!(self.save, Save::Later) {
+                    // The new file can have macros, although the older one has none.
+                    let new = allow_macros(old.bytes())?;
+                    old = OpenFile::new(new.into(), &self.name, old.book().clone());
+                }
                 let list = Value::Array(ops);
-                let file = self.file.edit(&parse_ops(&list)?)?.file;
+                let file = old.edit(&parse_ops(&list)?)?.file;
                 let Value::Array(ops) = list else {
                     return Err("The change could not be made.".into());
                 };
                 (file, Some(ops))
             }
-            Make::Restore(stored) => (OpenFile::read(stored.bytes(), &self.name)?, None),
+            Make::Restore(stored) => {
+                let mut bytes = stored.bytes();
+                if matches!(self.save, Save::Fitting)
+                    && let Cow::Owned(new) = fit_file_kind(&bytes, &self.name)?
+                {
+                    bytes = new.into();
+                }
+                (OpenFile::read(bytes, &self.name)?, None)
+            }
         };
         let bytes = file.bytes();
         // Undo can take back a change to the code.
@@ -78,13 +105,12 @@ impl Work {
         } else {
             self.macros
         };
-        let whole = if bytes.len() > MAX_SENT_BYTES || ops.as_ref().is_some_and(|o| is_large(o)) {
-            let path = stage(&self.home, bytes)
-                .map_err(|e| format!("The change could not be saved. {e}"))?;
-            Some(json!({"type": "replace", "path": path, "size": bytes.len()}))
-        } else {
-            ops.is_none()
-                .then(|| json!({"type": "restore", "content": data_encoding::BASE64.encode(bytes)}))
+        let is_whole = bytes.len() > MAX_SENT_BYTES || ops.as_ref().is_none_or(|ops| is_large(ops));
+        let whole = match self.save {
+            _ if !is_whole => None,
+            Save::Later => None,
+            Save::Now => Some(whole(bytes, &self.home)?),
+            Save::Fitting => Some(whole(&fit_file_kind(bytes, &self.name)?, &self.home)?),
         };
         // The whole file has them, and those of a large paste take a lot of memory.
         let ops = ops.filter(|_| whole.is_none());
@@ -99,6 +125,15 @@ impl Work {
             file,
         })
     }
+}
+
+/// The operation that makes these the contents of the file.
+pub(super) fn whole(bytes: &[u8], home: &Path) -> Result<Value, String> {
+    if bytes.len() <= MAX_SENT_BYTES {
+        return Ok(json!({"type": "restore", "content": data_encoding::BASE64.encode(bytes)}));
+    }
+    let path = stage(home, bytes).map_err(|e| format!("The change could not be saved. {e}"))?;
+    Ok(json!({"type": "replace", "path": path, "size": bytes.len()}))
 }
 
 /// Puts the pictures and the data for pivot tables into the operations that name their files.

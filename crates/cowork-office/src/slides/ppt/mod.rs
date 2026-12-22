@@ -5,21 +5,22 @@
 //! settings. Everything after that treats the result like any other deck. The old file is never
 //! written.
 
+pub(crate) mod art;
 mod effects;
 mod extras;
 mod file;
-mod geometry;
+pub(crate) mod geometry;
 mod links;
-mod look;
+pub(crate) mod look;
 mod masters;
-mod media;
+pub(crate) mod media;
 mod motion;
 mod objects;
 mod parts;
-mod props;
-mod record;
+pub(crate) mod props;
+pub(crate) mod record;
 mod remarks;
-mod shape;
+pub(crate) mod shape;
 mod sheet;
 mod show;
 mod style;

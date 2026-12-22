@@ -11,6 +11,7 @@ use cowork_office::sheets::edit::{
     CHANGE_MACROS, EditOp, EditReport, USAGE, parse_ops, split_range, unknown_sheet,
 };
 use cowork_office::sheets::model::{Area, Workbook};
+use cowork_office::sheets::older::{has_old_name, is_old};
 use cowork_office::sheets::text::{Show, grid};
 use cowork_office::sheets::vba::has_project;
 use cowork_office::sheets::{describe, layout, read, write};
@@ -77,6 +78,15 @@ pub(super) fn sheet_index(book: &Workbook, name: Option<&str>) -> Result<usize, 
             ))
         }
     }
+}
+
+/// Refuses to write over a file of an older format.
+pub(super) fn keep_old(bytes: &[u8], path: &Path) -> Result<(), String> {
+    let name = file_name(path);
+    if is_old(bytes, &name) || has_old_name(&name) {
+        return Err("This file has an older format and stays as it is. Pass 'output' with a name that ends in .xlsx, or in .xlsm to keep its macros.".into());
+    }
+    Ok(())
 }
 
 pub(super) fn file_name(path: &Path) -> String {
@@ -715,7 +725,7 @@ impl BuiltinTool for SheetEditTool {
     }
 
     fn description(&self) -> &str {
-        "Edit an Excel spreadsheet or workbook (.xlsx, .xlsm) or a CSV/TSV file: set cells and formulas, format, insert or delete rows and columns, sort, add sheets, tables, pivot tables, slicers, charts, pictures, conditional formatting, validation, and print settings. Formulas are recalculated, and everything else in the file stays as it is. Also converts: an .xls, .xlsb, .ods, or .csv file with an 'output' that ends in .xlsx, or a sheet to .csv."
+        "Edit an Excel spreadsheet or workbook (.xlsx, .xlsm, .xls, .xlsb, .ods) or a CSV/TSV file: set cells and formulas, format, insert or delete rows and columns, sort, add sheets, tables, pivot tables, slicers, charts, pictures, conditional formatting, validation, and print settings. Formulas are recalculated, and everything else in the file stays as it is. An .xls, .xlsb, or .ods file is never changed itself: pass an 'output' that ends in .xlsx, or in .xlsm to keep its macros. Also converts, without operations: those files or a .csv to .xlsx, or a sheet to .csv."
     }
 
     fn input_schema(&self) -> Value {
@@ -751,7 +761,11 @@ impl BuiltinTool for SheetEditTool {
             Target::InPlace => file.clone(),
             Target::New(path) => path.clone(),
         };
+        let is_in_place = matches!(target, Target::InPlace);
         let (path, answer) = write_file(ctx, &file, target, move |bytes, source| {
+            if is_in_place {
+                keep_old(&bytes, source)?;
+            }
             let Saved {
                 bytes,
                 report,

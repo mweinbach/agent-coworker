@@ -52,8 +52,8 @@ pub use fault::{Fault, FaultKind, Place};
 pub use forms::{Act, Action, FormView, Mouse, PartView, Press};
 pub use host::{Button, Host, Message, MessageIcon, Question};
 pub use project::{
-    Module, ModuleKind, Project, extract_project, has_project, is_editable, parse_project,
-    project_part, read_lock, read_project,
+    Module, ModuleKind, Project, extract_project, has_project, parse_project, project_part,
+    read_lock, read_project,
 };
 pub use run::{Limits, Macro, Outcome, find_macro, heard_events, macros, run_macro};
 pub use session::{Reply, Session, Task, What};

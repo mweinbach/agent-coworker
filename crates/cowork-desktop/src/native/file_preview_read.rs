@@ -79,9 +79,8 @@ pub fn classify_file_preview_kind(file_path: &Path) -> FilePreviewKind {
         ".docx" | ".docm" => FilePreviewKind::Docx,
         ".doc" | ".odt" | ".rtf" => FilePreviewKind::WordText,
         ".csv" | ".tsv" => FilePreviewKind::Csv,
-        ".xlsx" | ".xlsm" | ".xltx" | ".xltm" | ".xlam" | ".xlsb" | ".xls" | ".xla" | ".ods" => {
-            FilePreviewKind::Xlsx
-        }
+        ".xlsx" | ".xlsm" | ".xltx" | ".xltm" | ".xlam" | ".xlsb" | ".xls" | ".xlt" | ".xla"
+        | ".ods" => FilePreviewKind::Xlsx,
         ".pptx" | ".pptm" | ".ppsx" | ".ppsm" | ".potx" | ".potm" | ".ppt" | ".pps" | ".odp" => {
             FilePreviewKind::Pptx
         }

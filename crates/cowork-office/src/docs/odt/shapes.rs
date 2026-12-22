@@ -15,7 +15,7 @@ const MAX_DEPTH: usize = 60;
 type Area = [i64; 4];
 
 /// A shape of the format under the name that Word has for it.
-fn preset_of(name: &str) -> &'static str {
+pub fn preset_of(name: &str) -> &'static str {
     match name {
         "round-rectangle" => "roundRect",
         "ellipse" | "ooxml-ellipse" => "ellipse",
@@ -54,7 +54,7 @@ fn preset_of(name: &str) -> &'static str {
 }
 
 /// How far a shape is turned, in radians counterclockwise, and moved.
-fn transform(raw: &str) -> (f64, (i64, i64)) {
+pub fn transform(raw: &str) -> (f64, (i64, i64)) {
     let inside = |name: &str| {
         let (_, rest) = raw.split_once(name)?;
         rest.trim_start().strip_prefix('(')?.split(')').next()
@@ -313,7 +313,7 @@ impl<'a> Reader<'a, '_> {
 }
 
 /// How much of a picture is cut off at the left, top, right, and bottom.
-fn crop(clip: Option<&str>, size: [i64; 2]) -> [i32; 4] {
+pub fn crop(clip: Option<&str>, size: [i64; 2]) -> [i32; 4] {
     let inside = clip.and_then(|c| c.trim().strip_prefix("rect(")?.strip_suffix(')'));
     let Some(inside) = inside else {
         return [0; 4];

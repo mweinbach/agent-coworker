@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 
 use super::macro_code::SheetEditMacrosTool;
 use super::macro_forms::{self, Filler};
-use super::sheets::{file_name, report_text, text_arg};
+use super::sheets::{file_name, keep_old, report_text, text_arg};
 use super::{Target, deny_read_only, file_text, required_str, with_file, write_file};
 use crate::context::{
     ApprovalDecisionRequest, BuiltinTool, ToolError, ToolExecutionContext, ToolExecutionPolicy,
@@ -112,8 +112,8 @@ fn overview(bytes: &[u8], name: &str) -> Result<String, String> {
             button.macro_name
         );
     }
-    if !vba::is_editable(bytes) {
-        out.push_str("The macros in this kind of file can be read but not run or changed.\n");
+    if keep_old(bytes, Path::new(name)).is_err() {
+        out.push_str("Running or changing a macro makes a new file here: pass an 'output' that ends in .xlsm.\n");
     }
     match vba::read_lock(bytes)? {
         Lock::Open => {}
@@ -313,13 +313,10 @@ struct Plan {
     name: String,
 }
 
-fn plan(bytes: Vec<u8>, path: &Path, name: &str) -> Result<Plan, String> {
+fn plan(bytes: Vec<u8>, path: &Path, name: &str, is_in_place: bool) -> Result<Plan, String> {
     let macros = vba::macros(&project_of(&bytes)?);
-    if !vba::is_editable(&bytes) {
-        return Err(
-            "The macros in this kind of file can be read but not run. Ask the user to save it as .xlsm in Excel."
-                .into(),
-        );
+    if is_in_place {
+        keep_old(&bytes, path)?;
     }
     let Some(found) = vba::find_macro(&macros, name) else {
         let names: Vec<String> = macros.iter().take(50).map(Macro::full_name).collect();
@@ -420,7 +417,7 @@ impl BuiltinTool for SheetRunMacroTool {
     }
 
     fn description(&self) -> &str {
-        "Run a VBA macro of an Excel workbook (.xlsm, .xltm) and save the changed workbook. The user has to approve each run. Read the code with sheet_macros first. The macro can change only this workbook: files, programs, the network, and other workbooks are refused. It gets the answers and forms that you pass. The code for events of the workbook, such as Workbook_Open, does not run. If it fails, nothing is saved."
+        "Run a VBA macro of an Excel workbook (.xlsm, .xltm, .xls, .xlsb) and save the changed workbook. An .xls or .xlsb file stays as it is: pass an 'output' that ends in .xlsm. The user has to approve each run. Read the code with sheet_macros first. The macro can change only this workbook: files, programs, the network, and other workbooks are refused. It gets the answers and forms that you pass. The code for events of the workbook, such as Workbook_Open, does not run. If it fails, nothing is saved."
     }
 
     fn input_schema(&self) -> Value {
@@ -448,13 +445,17 @@ impl BuiltinTool for SheetRunMacroTool {
         let file = required_str(&args, "file")?.to_owned();
         let name = required_str(&args, "macro")?.to_owned();
         let target = Target::from_args(&args)?;
+        let is_in_place = matches!(target, Target::InPlace);
         let answers = args.get("answers").and_then(Value::as_array);
         let answers = answers.into_iter().flatten();
         let answers = answers.map(|a| a.as_str().map(str::to_owned)).collect();
         let forms = Filler::new(args.get("forms"));
         let forms =
             forms.ok_or_else(|| ToolError::InvalidArguments("'forms' is not right.".into()))?;
-        let plan = with_file(ctx, &file, move |bytes, path| plan(bytes, path, &name)).await?;
+        let plan = with_file(ctx, &file, move |bytes, path| {
+            plan(bytes, path, &name, is_in_place)
+        })
+        .await?;
         let what = format!(
             "Run the Excel macro {} in {}",
             plan.name,
@@ -630,6 +631,53 @@ End Sub
 
     fn run(name: &str) -> Value {
         json!({ "file": "book.xlsm", "macro": name, "in_place": true })
+    }
+
+    #[tokio::test]
+    async fn macros_of_an_old_workbook_run_into_a_new_file() {
+        let mut bench = bench().await;
+        let asked = person(&mut bench, true, || ());
+        let old = include_bytes!("../../../cowork-office/tests/fixtures/macros.xls").as_slice();
+        // An old workbook can have the name of a new one.
+        for (file, new) in [("old.xls", "a.xlsm"), ("old.xlsm", "b.xlsm")] {
+            fs::write(bench.path(file), old).unwrap();
+            let listed = bench.call("sheet_macros", json!({ "file": file })).await;
+            has(&listed, &["Module1.Fill", "'output' that ends in .xlsm"]);
+            let changes = json!([{ "action": "add", "name": "More", "code": "Sub B()\nEnd Sub" }]);
+            for (tool, args) in [
+                (RUN, json!({ "file": file, "macro": "Fill" })),
+                (
+                    "sheet_edit_macros",
+                    json!({ "file": file, "changes": changes }),
+                ),
+                ("sheet_edit", json!({ "file": file, "operations": [] })),
+            ] {
+                let mut args = args;
+                args["in_place"] = true.into();
+                has(&bench.call(tool, args).await, &["error", "stays as it is"]);
+            }
+            assert!(asked.asked.lock().unwrap().is_empty());
+            let args = json!({ "file": file, "macro": "Fill", "output": new });
+            has(&bench.call(RUN, args).await, &["Ran Module1.Fill"]);
+            asked.asked.lock().unwrap().clear();
+            let read = json!({ "file": new, "range": "Sales!A1" });
+            has(&bench.call("sheet_read", read).await, &["42"]);
+            let args = json!({ "file": file, "changes": changes, "output": format!("more-{new}") });
+            has(&bench.call("sheet_edit_macros", args).await, &["Saved "]);
+            asked.asked.lock().unwrap().clear();
+            let read = json!({ "file": format!("more-{new}") });
+            has(
+                &bench.call("sheet_macros", read).await,
+                &["More.B", "Module1.Fill"],
+            );
+            assert!(fs::read(bench.path(file)).unwrap() == old);
+        }
+        // Without its macros it becomes an .xlsx, and the answer says so.
+        let args = json!({ "file": "old.xls", "output": "c.xlsx", "operations": [{ "op": "set", "range": "Sales!A1", "value": "x" }] });
+        has(
+            &bench.call("sheet_edit", args).await,
+            &["Saved ", "macros are left out"],
+        );
     }
 
     #[tokio::test]

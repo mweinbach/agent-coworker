@@ -16,8 +16,9 @@ use super::host::Host;
 use super::machine::{self, Machine, Memory, STACK};
 use super::objects;
 use super::parser::parse;
-use super::project::{Module, ModuleKind, Project, extract_project, is_editable, parse_project};
+use super::project::{Module, ModuleKind, Project, extract_project, parse_project};
 use crate::sheets::model::{Area, Workbook};
+use crate::sheets::older::modern;
 
 /// How much a macro may do before it is stopped.
 #[derive(Debug, Clone, Copy)]
@@ -190,8 +191,10 @@ fn run(
     host: &mut (dyn Host + Send),
     limits: Limits,
 ) -> Result<Outcome, Fault> {
-    let program = Program::read(bytes, file_name)?;
-    let mut machine = program.start(bytes, host, limits, Memory::default())?;
+    // A macro works on the converted workbook, and so does what it changes.
+    let (bytes, _) = modern(bytes, file_name).map_err(problem)?;
+    let program = Program::read(&bytes, file_name)?;
+    let mut machine = program.start(&bytes, host, limits, Memory::default())?;
     let result = program.run_macro(&mut machine, name);
     // Forms that stay open get the answers that are left.
     let result = result.and_then(|()| machine.let_forms_work());
@@ -207,7 +210,7 @@ struct Broken {
 
 /// The code of a workbook, ready to run.
 pub struct Program {
-    file_name: String,
+    pub file_name: String,
     /// The project as the file has it.
     content: Vec<u8>,
     project: Project,
@@ -225,11 +228,6 @@ impl Program {
         let content = extract_project(bytes).map_err(problem)?.ok_or_else(none)?;
         let project = parse_project(&content).map_err(problem)?.ok_or_else(none)?;
         let forms = read_forms(&content).map_err(problem)?;
-        if !is_editable(bytes) {
-            return Err(problem(
-                "Macros can only be read in this kind of file. Save it as an Excel macro-enabled workbook (.xlsm) in Excel to run them here.",
-            ));
-        }
         let mut modules: Vec<ast::Module> = Vec::new();
         let mut broken = Vec::new();
         for module in &project.modules {

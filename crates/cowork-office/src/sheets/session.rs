@@ -1,5 +1,6 @@
 //! A spreadsheet that stays open between changes, so that each one costs only what it touches.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::convert::check_text_ops;
@@ -31,12 +32,21 @@ pub struct Changed {
 }
 
 impl OpenFile {
+    /// Opens a file. One in an older format becomes an .xlsx in memory.
     pub fn read(bytes: Arc<[u8]>, name: &str) -> Result<Self, String> {
+        let (new, notes) = super::older::modern(&bytes, name)?;
+        let bytes = match new {
+            Cow::Owned(new) => new.into(),
+            Cow::Borrowed(_) => bytes.clone(),
+        };
         if super::kind(&bytes, name)? != FileKind::Xlsx {
             let book = Arc::new(super::read(&bytes, name)?);
             return Ok(Self::new(bytes, name, book));
         }
-        let known = Known::show(&bytes)?;
+        let mut known = Known::show(&bytes)?;
+        if !notes.is_empty() {
+            Arc::make_mut(&mut known.book).notes.splice(..0, notes);
+        }
         let mut file = Self::new(bytes, name, known.book.clone());
         file.parts = Parts::Workbook(known);
         Ok(file)
@@ -158,7 +168,9 @@ mod tests {
         assert!(refused.contains("holds only values"), "{refused}");
         let old = include_bytes!("../../tests/fixtures/workbook.xls");
         let old = OpenFile::read(old.to_vec().into(), "a.xls").unwrap();
-        let ops = json!([{"op": "set", "range": "A1", "value": 1}]);
-        assert!(old.edit(&parse_ops(&ops).unwrap()).is_err());
+        let ops = json!([{"op": "set", "range": "Sales!A1", "value": 1}]);
+        let new = old.edit(&parse_ops(&ops).unwrap()).unwrap().file;
+        assert_eq!(shown(old.book())[1..], shown(new.book())[1..]);
+        assert!(new.bytes().starts_with(b"PK"));
     }
 }

@@ -5,7 +5,7 @@ use super::edit::{
 };
 use super::model::{FileKind, Visibility, Workbook};
 use super::text_file::TextFile;
-use super::{csv, kind, read, write};
+use super::{csv, kind, older, read, write};
 
 /// What a text file such as .csv can keep.
 const TEXT_OPS: &[&str] = &[
@@ -52,11 +52,11 @@ pub fn edit_file(
     if is_text(&to) && kind == FileKind::Csv {
         return edit_text(bytes, source, output, ops);
     }
-    let is_office = matches!(to.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm");
+    let is_office = older::is_workbook(output);
+    let has_code = ops.iter().any(|op| op.name() == CHANGE_MACROS);
     let mut notes = Vec::new();
     let workbook = match kind {
         FileKind::Xlsx => {
-            let has_code = ops.iter().any(|op| op.name() == CHANGE_MACROS);
             if is_office && from != to && has_code && gets_macros(&from, &to) {
                 Some(allow_macros(bytes)?)
             } else if is_office && from != to {
@@ -66,6 +66,20 @@ pub fn edit_file(
             } else {
                 None
             }
+        }
+        FileKind::Xls | FileKind::Xlsb | FileKind::Ods if is_office || is_text(&to) => {
+            let keeps_macros = older::can_hold_macros(output);
+            let new = older::convert_for(bytes, source, keeps_macros);
+            let new = new.ok_or("The file cannot be converted.")??;
+            if keeps_macros && !new.has_macros && !has_code {
+                return Err("The file has no macros. End the output in .xlsx.".into());
+            }
+            notes.extend(new.notes);
+            Some(if is_office {
+                older::fit_file_kind(&new.bytes, output)?.into_owned()
+            } else {
+                new.bytes
+            })
         }
         _ if to != "xlsx" && !is_text(&to) => {
             return Err(format!(
@@ -78,11 +92,6 @@ pub fn edit_file(
                 return Err("The file is too large to convert.".into());
             }
             notes.extend(book.notes.iter().cloned());
-            if kind != FileKind::Csv {
-                notes.push(format!(
-                    "Charts, pictures, comments, and conditional formats of the .{from} file are not in the new file."
-                ));
-            }
             Some(write::to_xlsx(&book)?)
         }
     };
@@ -320,5 +329,11 @@ mod tests {
             "{text}"
         );
         assert!(save("b.xlsx", &saved.bytes, "b.xlsm", json!([])).is_err());
+        assert!(save("a.xls", source, "b.xlsm", json!([])).is_err());
+        // Its first macro can go into the new file at once.
+        let code = json!([{"op": "change_macros", "changes": [{"action": "add", "name": "Module1", "code": "Sub A()\nRange(\"A1\") = 1\nEnd Sub"}]}]);
+        let saved = save("a.xls", source, "b.xltm", code).unwrap();
+        let project = crate::sheets::vba::read_project(&saved.bytes).unwrap();
+        assert_eq!(project.unwrap().modules.last().unwrap().name, "Module1");
     }
 }

@@ -76,7 +76,7 @@ impl Drop for Engine {
 
 impl Engine {
     /// `has_events` says whether a person turned macros on.
-    pub fn start(file: &str, has_events: bool, waker: Option<rune::Waker>) -> Result<Self, String> {
+    pub fn start(has_events: bool, waker: Option<rune::Waker>) -> Result<Self, String> {
         let (send, news) = mpsc::channel();
         let link = Arc::<Link>::default();
         let remote = Remote {
@@ -87,7 +87,6 @@ impl Engine {
         };
         let reply = remote.clone();
         let session = Session::start(
-            file,
             has_events,
             Limits::PERSON,
             Box::new(remote),

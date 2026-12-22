@@ -7,7 +7,7 @@ use serde_json::json;
 use super::select::{Cell, Way, cycle, jump, step};
 use super::{
     INPUT, Mode, SheetView, clear_contents, clips, commit, commit_with, copy, drawings,
-    fill_selection, find, format, macros, paste, redo, settle_up, undo, view, view_mut,
+    fill_selection, find, format, macros, older, paste, redo, settle_up, undo, view, view_mut,
 };
 use crate::state::AppState;
 
@@ -105,11 +105,7 @@ pub(super) fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn handle_command(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let shift = ev.mods.shift;
     if ev.is_command('s') {
-        if commit(s)
-            && let Some(v) = view_mut(s)
-        {
-            v.tell_save();
-        }
+        older::save(s);
         return true;
     }
     if ev.key == Key::Enter {
@@ -173,7 +169,7 @@ fn handle_plain(s: &mut AppState, ev: &KeyEvent) -> bool {
                 return true;
             }
             // Escape goes on to close the preview when there is nothing to give up here.
-            return v.copied.take().is_some();
+            return v.copied.take().is_some() || older::take_back(v);
         }
         Key::Enter | Key::Tab => {
             if commit(s)

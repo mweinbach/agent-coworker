@@ -119,7 +119,7 @@ pub(super) fn rest(rt: &mut Rt) {
     }
 }
 
-fn turn_on(rt: &mut Rt) {
+pub(super) fn turn_on(rt: &mut Rt) {
     press(rt, "sheet-macros");
     press(rt, "macro-events");
     assert!(!sheet(rt).live.is_on);
@@ -143,7 +143,7 @@ fn enter(rt: &mut Rt, cell: &str, text: &str) {
     rest(rt);
 }
 
-fn output(rt: &Rt) -> String {
+pub(super) fn output(rt: &Rt) -> String {
     sheet(rt).live.output.join(" ")
 }
 

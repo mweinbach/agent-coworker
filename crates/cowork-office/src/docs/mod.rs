@@ -1,6 +1,6 @@
 //! Word documents: reading, editing, pagination, and drawing.
 
-mod codepage;
+pub(crate) mod codepage;
 mod content;
 mod convert;
 pub mod create;
@@ -12,7 +12,7 @@ mod look;
 mod macros;
 mod markdown;
 mod numbering;
-mod odt;
+pub(crate) mod odt;
 mod package;
 mod plain;
 mod props;

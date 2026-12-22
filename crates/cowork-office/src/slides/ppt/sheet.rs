@@ -8,7 +8,7 @@ use super::Book;
 use super::links::Click;
 use super::look::{line, surface};
 use super::masters::{Slot, Styles};
-use super::props::{Color, Look, Tone, id};
+use super::props::{Look, id};
 use super::shape::{Area, Drawing, Ends, Item, Masters, Shape};
 use super::style::{Levels, ThemeFont, levels_xml};
 use super::text::{Body, Context, FieldText, INTERACTION, NEWER_STYLE, OTHER};
@@ -624,53 +624,7 @@ impl<'s, 'a> Sheet<'s, 'a> {
     /// The `p:blipFill` of a shape that shows a picture.
     pub fn picture_fill(&self, look: &Look<'_, 'a>) -> Option<String> {
         let rel = self.book.picture(self.part, look.get(id::PICTURE)?)?;
-        let mut effects = String::new();
-        if look.get(id::CLEAR_COLOR).is_some() {
-            let color = Tone::read(look, id::CLEAR_COLOR, Color::Rgb([0xff; 3]));
-            let _ = write!(
-                effects,
-                "<a:clrChange><a:clrFrom>{}</a:clrFrom><a:clrTo>{}</a:clrTo></a:clrChange>",
-                color.to_xml(None),
-                color.to_xml(Some(0))
-            );
-        }
-        if look.flag(id::PICTURE_FLAGS, 1) == Some(true) {
-            effects.push_str(r#"<a:biLevel thresh="50000"/>"#);
-        }
-        if look.flag(id::PICTURE_FLAGS, 2) == Some(true) {
-            effects.push_str("<a:grayscl/>");
-        }
-        let brightness = f64::from(look.int(id::BRIGHTNESS).unwrap_or(0)) / 32_768.0;
-        let gain = look
-            .get(id::CONTRAST)
-            .map_or(1.0, |c| f64::from(c) / 65_536.0);
-        let contrast = if gain <= 1.0 {
-            gain - 1.0
-        } else {
-            1.0 - 1.0 / gain
-        };
-        if brightness != 0.0 || contrast != 0.0 {
-            let share = |v: f64| (v.clamp(-1.0, 1.0) * 100_000.0).round() as i64;
-            let _ = write!(
-                effects,
-                r#"<a:lum bright="{}" contrast="{}"/>"#,
-                share(brightness),
-                share(contrast)
-            );
-        }
-        let edge = |id: u16| {
-            let share = look.get(id).map_or(0.0, super::props::fixed);
-            (share.clamp(-10.0, 10.0) * 100_000.0).round() as i64
-        };
-        let mut edges = [id::CROP_LEFT, id::CROP_TOP, id::CROP_RIGHT, id::CROP_BOTTOM].map(edge);
-        // Cutting off everything is a mistake of the program that wrote the file.
-        if edges[0] + edges[2] >= 100_000 || edges[1] + edges[3] >= 100_000 {
-            edges = [0; 4];
-        }
-        let [left, top, right, bottom] = edges;
-        Some(format!(
-            r#"<p:blipFill><a:blip r:embed="{rel}">{effects}</a:blip><a:srcRect l="{left}" t="{top}" r="{right}" b="{bottom}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>"#
-        ))
+        Some(super::look::picture_fill(look, &rel, "p"))
     }
 
     /// WordArt as text that keeps its bend.
@@ -681,54 +635,14 @@ impl<'s, 'a> Sheet<'s, 'a> {
         if !matches!(shape.kind, 24 | 136) {
             self.book.remarks.add(super::remarks::Remark::WordArt);
         }
-        let lines: Vec<&str> = text.split(['\r', '\n', '\u{b}']).collect();
-        // The letters fill the shape, whatever size the file mentions.
-        let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1);
-        let height = f64::from(area.height()) / 8.0 / 1.2 / lines.len() as f64;
-        let width = f64::from(area.width()) / 8.0 / 0.55 / longest.max(1) as f64;
-        let size = height.min(width).clamp(4.0, 400.0).round();
-        let flag = |bit: u32| u8::from(look.flag(id::ART_FLAGS, bit) == Some(true));
-        let font = look
-            .own()
-            .text(id::ART_FONT)
-            .map(|name| format!(r#"<a:latin typeface="{}"/>"#, escape(&name)))
-            .unwrap_or_default();
         let surface = surface(self.book, self.part, look, shape.kind, false);
-        // Lines come before fills inside letters.
-        let (outline, rest) = match surface.xml.find("<a:ln") {
-            Some(at) => {
-                let end = surface.xml[at..]
-                    .find("</a:ln>")
-                    .map_or(surface.xml.len(), |e| at + e + "</a:ln>".len());
-                (
-                    surface.xml[at..end].to_owned(),
-                    format!("{}{}", &surface.xml[..at], &surface.xml[end..]),
-                )
-            }
-            None => (String::new(), surface.xml),
-        };
-        let align = match look.get(id::ART_ALIGN).unwrap_or(1) {
-            2 => "l",
-            3 => "r",
-            _ => "ctr",
-        };
-        let paragraphs: String = lines
-            .iter()
-            .map(|text| {
-                format!(
-                    r#"<a:p><a:pPr algn="{align}"/><a:r><a:rPr sz="{:.0}" b="{}" i="{}">{outline}{rest}{font}</a:rPr><a:t>{}</a:t></a:r></a:p>"#,
-                    size * 100.0,
-                    flag(5),
-                    flag(4),
-                    escape(text)
-                )
-            })
-            .collect();
+        let points = |v: i32| f64::from(v) / 8.0;
+        let size = (points(area.width()), points(area.height()));
         format!(
-            r#"<p:sp><p:nvSpPr>{}<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>{}</a:xfrm>{RECTANGLE}<a:noFill/></p:spPr><p:txBody><a:bodyPr wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="ctr" fromWordArt="1"><a:prstTxWarp prst="{}"><a:avLst/></a:prstTxWarp></a:bodyPr><a:lstStyle/>{paragraphs}</p:txBody></p:sp>"#,
+            r#"<p:sp><p:nvSpPr>{}<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>{}</a:xfrm>{RECTANGLE}<a:noFill/></p:spPr><p:txBody>{}</p:txBody></p:sp>"#,
             self.name(shape, "WordArt"),
             frame(shape, area),
-            text_warp(shape.kind)
+            super::art::body(look, shape.kind, text, size, &surface.xml)
         )
     }
 }
@@ -750,55 +664,6 @@ fn label(kind: u16) -> &'static str {
         75 => "Picture",
         _ => "Shape",
     }
-}
-
-fn text_warp(kind: u16) -> &'static str {
-    const NAMES: [&str; 40] = [
-        "textPlain",
-        "textStop",
-        "textTriangle",
-        "textTriangleInverted",
-        "textChevron",
-        "textChevronInverted",
-        "textRingInside",
-        "textRingOutside",
-        "textArchUp",
-        "textArchDown",
-        "textCircle",
-        "textButton",
-        "textArchUpPour",
-        "textArchDownPour",
-        "textCirclePour",
-        "textButtonPour",
-        "textCurveUp",
-        "textCurveDown",
-        "textCascadeUp",
-        "textCascadeDown",
-        "textWave1",
-        "textWave2",
-        "textDoubleWave1",
-        "textWave4",
-        "textInflate",
-        "textDeflate",
-        "textInflateBottom",
-        "textDeflateBottom",
-        "textInflateTop",
-        "textDeflateTop",
-        "textDeflateInflate",
-        "textDeflateInflateDeflate",
-        "textFadeRight",
-        "textFadeLeft",
-        "textFadeUp",
-        "textFadeDown",
-        "textSlantUp",
-        "textSlantDown",
-        "textCanUp",
-        "textCanDown",
-    ];
-    usize::from(kind)
-        .checked_sub(136)
-        .and_then(|i| NAMES.get(i))
-        .unwrap_or(&NAMES[0])
 }
 
 /// The start of an `a:xfrm`, up to where a group adds its own space.

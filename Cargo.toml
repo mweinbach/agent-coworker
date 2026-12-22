@@ -185,7 +185,6 @@ anyhow = "1"
 async-trait = "0.1"
 aws-lc-rs = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
-calamine = "0.39"
 cfb = "0.16"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 data-encoding = "2"

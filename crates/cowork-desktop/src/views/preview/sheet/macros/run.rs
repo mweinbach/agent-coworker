@@ -203,7 +203,7 @@ impl SheetView {
 
     fn can_start(&self, kind: &Kind) -> bool {
         let is_saved = self.is_refused || (self.pending.is_none() && self.unsent.is_empty());
-        self.job.is_none()
+        !self.is_busy()
             && (*kind == Kind::Edit || self.live.has_edit() || !self.is_changing())
             && (*kind != Kind::Saved || is_saved)
     }
@@ -223,7 +223,7 @@ impl SheetView {
             return Ok(());
         }
         if self.live.engine.is_none() {
-            let engine = Engine::start(&self.name, self.live.is_on, waker)?;
+            let engine = Engine::start(self.live.is_on, waker)?;
             self.live.engine = Some(engine);
             self.live.code.clone_from(&self.macros);
         }
@@ -240,6 +240,7 @@ impl SheetView {
         run.place = Some(place);
         let task = Task {
             bytes,
+            file_name: self.name.clone(),
             sheet,
             selection,
             what,
@@ -267,7 +268,7 @@ pub(in crate::views::preview::sheet) fn go_on(s: &mut AppState) {
             v.shown_macros = Some(Shown::Report(Report::ended(trouble)));
             v.revision += 1;
         }
-        if v.job.is_some() || v.holds_changes() {
+        if v.is_busy() || v.holds_changes() {
             return;
         }
         let Some(next) = v.waiting.pop_front() else {

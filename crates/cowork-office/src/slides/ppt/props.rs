@@ -148,6 +148,8 @@ pub fn list(data: &[u8]) -> (usize, impl Iterator<Item = &[u8]>) {
 #[derive(Clone, Default)]
 pub struct Look<'p, 'a> {
     pub layers: Vec<&'p Props<'a>>,
+    /// The colors that a workbook names by number, where a presentation has its color scheme.
+    pub palette: &'p [[u8; 3]],
 }
 
 impl<'a> Look<'_, 'a> {
@@ -255,7 +257,8 @@ impl Tone {
             return Self::plain(default);
         }
         if flags & 0x08 != 0 {
-            return Self::plain(Color::Scheme(r & 7));
+            let own = look.palette.get(usize::from(r)).copied();
+            return Self::plain(own.map_or(Color::Scheme(r & 7), Color::Rgb));
         }
         if flags & 0x10 == 0 {
             return Self::plain(Color::Rgb([r, g, b]));

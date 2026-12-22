@@ -39,6 +39,9 @@ pub const MAX_CSV_BYTES: usize = 100 * 1024 * 1024;
 
 pub use cowork_protocol::file_change::{FileChangeVersion, file_change_version_from_metadata};
 
+const OLD_FILE_MESSAGE: &str =
+    "This file has an older format and stays as it is. Save the changes as a new .xlsx file.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpreadsheetFileKind {
@@ -51,9 +54,15 @@ impl SpreadsheetFileKind {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         match ext.as_str() {
             "csv" | "tsv" => Some(Self::Csv),
-            "xlsx" | "xlsm" | "xltx" | "xltm" => Some(Self::Xlsx),
+            "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" => Some(Self::Xlsx),
             _ => None,
         }
+    }
+
+    /// The same for reading, where an older workbook is like the .xlsx that it becomes.
+    fn to_read(path: &Path) -> Option<Self> {
+        let is_old = sheets::older::has_old_name(&path.to_string_lossy());
+        Self::from_path(path).or(is_old.then_some(Self::Xlsx))
     }
 }
 
@@ -584,10 +593,10 @@ pub fn read_spreadsheet_file_version(cwd: &Path, file_path: &str) -> Spreadsheet
             return SpreadsheetFileVersionResult::err(kind, msg);
         }
     };
-    if SpreadsheetFileKind::from_path(&resolved).is_none() {
+    if SpreadsheetFileKind::to_read(&resolved).is_none() {
         return SpreadsheetFileVersionResult::err(
             "unsupported_format",
-            "Spreadsheet file versions support CSV and XLSX files.",
+            "Spreadsheet file versions support CSV and Excel files.",
         );
     }
     match fs::metadata(&resolved) {
@@ -613,10 +622,10 @@ pub fn read_spreadsheet_workbook_snapshot(
             return SpreadsheetWorkbookSnapshotResult::err(kind, msg);
         }
     };
-    let Some(kind) = SpreadsheetFileKind::from_path(&resolved) else {
+    let Some(kind) = SpreadsheetFileKind::to_read(&resolved) else {
         return SpreadsheetWorkbookSnapshotResult::err(
             "unsupported_format",
-            "Spreadsheet workbook snapshots support CSV and XLSX files.",
+            "Spreadsheet workbook snapshots support CSV and Excel files.",
         );
     };
     let max_bytes = match kind {
@@ -716,6 +725,10 @@ pub fn read_spreadsheet_workbook_snapshot(
             })
         }
         SpreadsheetFileKind::Xlsx => {
+            let (bytes, left_out) = match sheets::older::modern(&bytes, &filename) {
+                Ok(new) => new,
+                Err(msg) => return SpreadsheetWorkbookSnapshotResult::err("parse_error", msg),
+            };
             if let Err(msg) = validate_xlsx_zip_signature(&bytes) {
                 return SpreadsheetWorkbookSnapshotResult::err("parse_error", msg);
             }
@@ -758,7 +771,7 @@ pub fn read_spreadsheet_workbook_snapshot(
 
             let mut remaining = MAX_WORKBOOK_SNAPSHOT_CELLS;
             let mut viewports = BTreeMap::new();
-            let mut warnings = Vec::new();
+            let mut warnings = left_out;
             for (name, rc, cc) in prioritized.drain(..) {
                 let vp = build_bounded_viewport(*rc, *cc, remaining);
                 remaining = remaining.saturating_sub(vp.row_count.saturating_mul(vp.col_count));
@@ -1085,7 +1098,13 @@ fn execute_locked_ops(
     }
     let source_id = stat_identity(&source_meta);
 
-    match SpreadsheetFileKind::from_path(resolved_path) {
+    let name = resolved_path.to_string_lossy();
+    // The changes to an older file go into a new one.
+    let kind = match copy {
+        Some(_) => SpreadsheetFileKind::to_read(resolved_path),
+        None => SpreadsheetFileKind::from_path(resolved_path),
+    };
+    match kind {
         Some(kind) => run_ops(
             resolved_path,
             kind,
@@ -1096,6 +1115,7 @@ fn execute_locked_ops(
         ),
         None => {
             let msg = match operations.first() {
+                _ if sheets::older::has_old_name(&name) => OLD_FILE_MESSAGE,
                 Some(SpreadsheetBatchPatchOperation::Format { .. }) => {
                     "Formatting supports XLSX files."
                 }
@@ -1295,6 +1315,39 @@ fn engine_op(
     Ok(json)
 }
 
+/// The contents of a restored file, which has to be one of its kind that opens.
+fn restored_bytes(
+    content: &str,
+    name: &str,
+    kind: SpreadsheetFileKind,
+) -> Result<Vec<u8>, BatchOpFailure> {
+    let failed = |message| BatchOpFailure {
+        index: Some(0),
+        kind: "parse_error",
+        message,
+    };
+    let restored = data_encoding::BASE64
+        .decode(content.as_bytes())
+        .map_err(|_| failed("content is not Base64.".to_owned()))?;
+    let read = sheets::read(&restored, name).map_err(failed)?;
+    let is_same = match kind {
+        SpreadsheetFileKind::Csv => read.kind == sheets::model::FileKind::Csv,
+        SpreadsheetFileKind::Xlsx => is_workbook(&restored),
+    };
+    if !is_same {
+        return Err(failed("content is not a file of this type.".to_owned()));
+    }
+    Ok(restored)
+}
+
+/// Whether the bytes are a workbook of a type that is written, and not of an older one.
+fn is_workbook(bytes: &[u8]) -> bool {
+    matches!(
+        sheets::kind(bytes, "a.xlsx"),
+        Ok(sheets::model::FileKind::Xlsx)
+    )
+}
+
 /// The new contents of the file.
 fn patched_bytes(
     bytes: &[u8],
@@ -1308,21 +1361,6 @@ fn patched_bytes(
         kind,
         message,
     };
-    if let [SpreadsheetBatchPatchOperation::Restore { content }] = operations
-        && name == output
-    {
-        let restored = data_encoding::BASE64
-            .decode(content.as_bytes())
-            .map_err(|_| failed(Some(0), "parse_error", "content is not Base64.".to_owned()))?;
-        // The file has to stay a workbook of its kind that opens.
-        let read = sheets::read(&restored, name)
-            .map_err(|message| failed(Some(0), "parse_error", message))?;
-        if (read.kind == sheets::model::FileKind::Csv) != (kind == SpreadsheetFileKind::Csv) {
-            let message = "content is not a file of this type.".to_owned();
-            return Err(failed(Some(0), "parse_error", message));
-        }
-        return Ok(restored);
-    }
     let is_csv = kind == SpreadsheetFileKind::Csv;
     let mut list = Vec::with_capacity(operations.len());
     for (index, op) in operations.iter().enumerate() {
@@ -1361,12 +1399,7 @@ fn staged_bytes(
     let is_same = match kind {
         // Any text is a text file.
         SpreadsheetFileKind::Csv => !bytes.starts_with(b"PK"),
-        SpreadsheetFileKind::Xlsx => {
-            matches!(
-                sheets::kind(&bytes, "a.xlsx"),
-                Ok(sheets::model::FileKind::Xlsx)
-            )
-        }
+        SpreadsheetFileKind::Xlsx => is_workbook(&bytes),
     };
     if !is_same {
         return Err(failed("The prepared file is not of this type.".into()));
@@ -1386,11 +1419,40 @@ fn run_ops(
         SpreadsheetFileKind::Csv => MAX_CSV_BYTES,
         SpreadsheetFileKind::Xlsx => MAX_OOXML_COMPRESSED_BYTES,
     };
-    if let [SpreadsheetBatchPatchOperation::Replace { path, size }] = operations
-        && copy.is_none()
-    {
-        let bytes = staged_bytes(cowork_home, path, *size, limit, kind)?;
-        return write_file_atomic_checked(file_path, &bytes, source_id);
+    let target = copy.unwrap_or(file_path);
+    let output = target.file_name().unwrap_or_default().to_string_lossy();
+    let is_whole = matches!(
+        operations,
+        [SpreadsheetBatchPatchOperation::Replace { .. }
+            | SpreadsheetBatchPatchOperation::Restore { .. }]
+    );
+    if is_whole && SpreadsheetFileKind::from_path(target) != Some(kind) {
+        let message = match kind {
+            SpreadsheetFileKind::Csv => "saveAs has to end in .csv or .tsv.",
+            SpreadsheetFileKind::Xlsx => "saveAs has to end in .xlsx, or in .xlsm to keep macros.",
+        };
+        return Err(BatchOpFailure {
+            index: None,
+            kind: "unsupported_format",
+            message: message.to_owned(),
+        });
+    }
+    // The whole file as it was made elsewhere.
+    let whole = match operations {
+        [SpreadsheetBatchPatchOperation::Replace { path, size }] => {
+            Some(staged_bytes(cowork_home, path, *size, limit, kind)?)
+        }
+        [SpreadsheetBatchPatchOperation::Restore { content }] => {
+            Some(restored_bytes(content, &output, kind)?)
+        }
+        _ => None,
+    };
+    let write = |bytes: &[u8]| match copy {
+        Some(copy) => write_new_file(copy, bytes),
+        None => write_file_atomic_checked(file_path, bytes, source_id),
+    };
+    if let Some(whole) = whole {
+        return write(&whole);
     }
     let (bytes, read_meta) =
         read_bounded_regular_file(file_path, limit).map_err(|e| BatchOpFailure {
@@ -1410,13 +1472,15 @@ fn run_ops(
         });
     }
     let name = file_path.file_name().unwrap_or_default().to_string_lossy();
-    let Some(copy) = copy else {
-        let edited = patched_bytes(&bytes, &name, &name, kind, operations)?;
-        return write_file_atomic_checked(file_path, &edited, source_id);
-    };
-    let output = copy.file_name().unwrap_or_default().to_string_lossy();
-    let edited = patched_bytes(&bytes, &name, &output, kind, operations)?;
-    write_new_file(copy, &edited)
+    // An old workbook can have the name of a new one.
+    if copy.is_none() && sheets::older::is_old(&bytes, &name) {
+        return Err(BatchOpFailure {
+            index: None,
+            kind: "unsupported_format",
+            message: OLD_FILE_MESSAGE.to_owned(),
+        });
+    }
+    write(&patched_bytes(&bytes, &name, &output, kind, operations)?)
 }
 
 /// The path of a new file in the folder of another one.
@@ -1613,6 +1677,86 @@ mod tests {
             name.to_string_lossy().ends_with(".tmp")
         });
         assert_eq!(left.count(), 0);
+    }
+
+    #[test]
+    fn an_old_workbook_is_saved_as_a_new_one_and_never_written() {
+        let old = include_bytes!("../tests/fixtures/workbook.xls").as_slice();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let home = root.join("home");
+        // An old workbook can have the name of a new one.
+        for name in ["a.xls", "b.xlsx"] {
+            fs::write(root.join(name), old).unwrap();
+        }
+        let save = |name: &str, operations: Value, save_as: Option<&str>| {
+            let result = patch_spreadsheet_batch(&SpreadsheetBatchPatchRequest {
+                cwd: root.clone(),
+                cowork_home: home.clone(),
+                file_path: name.into(),
+                operations: serde_json::from_value(operations).unwrap(),
+                expected_file_version: None,
+                save_as: save_as.map(str::to_owned),
+            });
+            match result {
+                SpreadsheetEditResult::Ok { .. } => Ok(()),
+                SpreadsheetEditResult::Err { error, .. } => Err(error.kind),
+            }
+        };
+        let edit =
+            json!([{"type": "edit", "operation": {"op": "set", "range": "Sales!C2", "value": 7}}]);
+        let new = sheets::older::convert(old, "a.xls").unwrap().unwrap().bytes;
+        let whole = json!([{"type": "restore", "content": data_encoding::BASE64.encode(&new)}]);
+        for name in ["a.xls", "b.xlsx"] {
+            let refused = Err("unsupported_format".to_owned());
+            assert_eq!(save(name, edit.clone(), None), refused);
+            assert_eq!(
+                save(name, edit.clone(), Some("c.xls")),
+                Err("parse_error".to_owned())
+            );
+            assert_eq!(save(name, whole.clone(), Some("c.csv")), refused);
+        }
+        let first = json!([{"type": "restore", "content": data_encoding::BASE64.encode(old)}]);
+        assert_eq!(
+            save("a.xls", first, Some("c.xlsx")),
+            Err("parse_error".to_owned())
+        );
+        save("a.xls", edit, Some("edited.xlsx")).unwrap();
+        save("a.xls", whole, Some("whole.xlsx")).unwrap();
+        let staged = spreadsheet_staging::stage(&home, &new).unwrap();
+        let replace = json!([{"type": "replace", "path": staged, "size": new.len()}]);
+        assert_eq!(
+            save("a.xls", replace.clone(), Some("whole.xlsx")),
+            Err("already_exists".to_owned())
+        );
+        // The prepared file waits for another name.
+        save("a.xls", replace, Some("staged.xlsx")).unwrap();
+        assert!(!staged.exists());
+        for (name, value) in [
+            ("edited.xlsx", 7.0),
+            ("whole.xlsx", 1234.5),
+            ("staged.xlsx", 1234.5),
+        ] {
+            let book = sheets::read(&fs::read(root.join(name)).unwrap(), name).unwrap();
+            let cell = book.sheets[0].cell(1, 2).unwrap();
+            assert_eq!(cell.value.as_number(), Some(value), "{name}");
+        }
+        for name in ["a.xls", "b.xlsx"] {
+            assert!(fs::read(root.join(name)).unwrap() == old);
+            let read = read_spreadsheet_workbook_snapshot(&SpreadsheetWorkbookRequest {
+                cwd: root.clone(),
+                file_path: name.into(),
+                sheet_name: None,
+            });
+            let SpreadsheetWorkbookSnapshotResult::Ok { workbook, .. } = read else {
+                panic!("{read:?}");
+            };
+            assert_eq!(workbook.sheets[0].name, "Sales");
+            assert!(matches!(
+                read_spreadsheet_file_version(&root, name),
+                SpreadsheetFileVersionResult::Ok { .. }
+            ));
+        }
     }
 
     #[test]

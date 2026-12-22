@@ -63,7 +63,7 @@ fn open(is_on: bool, code: Code) -> Opened {
     let done = Box::new(move |reply| drop(send.send(reply)));
     let own = Box::new(host.clone());
     Opened {
-        session: Session::start("Test.xlsm", is_on, TEST_LIMITS, own, done).unwrap(),
+        session: Session::start(is_on, TEST_LIMITS, own, done).unwrap(),
         replies,
         host,
         bytes: with_macros(&blank, &modules).unwrap().into(),
@@ -76,6 +76,7 @@ impl Opened {
     fn send(&mut self, what: What) -> Reply {
         let task = Task {
             bytes: self.bytes.clone(),
+            file_name: "Test.xlsm".into(),
             sheet: self.sheet.clone(),
             selection: self.selection.clone(),
             what,

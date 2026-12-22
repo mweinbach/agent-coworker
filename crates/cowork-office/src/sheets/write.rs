@@ -13,7 +13,7 @@ const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const TYPES: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml";
 
 /// The colors and fonts of a new workbook.
-fn new_theme() -> Theme {
+pub fn new_theme() -> Theme {
     Theme {
         colors: [
             [255, 255, 255],
@@ -33,7 +33,7 @@ fn new_theme() -> Theme {
     }
 }
 
-fn theme_xml(theme: &Theme) -> String {
+pub fn theme_xml(theme: &Theme) -> String {
     const NAMES: [(&str, usize); 12] = [
         ("dk1", 1),
         ("lt1", 0),

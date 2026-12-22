@@ -16,7 +16,7 @@ use super::run::{Due, Kind, Run, Then, go_on};
 use super::{Macros, Shown, close};
 use crate::state::AppState;
 use crate::views::preview::sheet::drawings::has_picked_chart;
-use crate::views::preview::sheet::{Change, Menu, SheetView, view, view_mut};
+use crate::views::preview::sheet::{Change, Menu, SheetView, older, view, view_mut};
 
 const CHANGED: &str =
     "The macros in this file changed, so they were turned off. You can turn them on again.";
@@ -292,6 +292,13 @@ impl SheetView {
             let kind = Kind::Other("saving the workbook");
             self.live.add(Event::BeforeSave, kind, None);
         }
+        // An older file is saved later, when it is known where to.
+        if self.old.is_none() {
+            self.tell_saved();
+        }
+    }
+
+    pub(in crate::views::preview::sheet) fn tell_saved(&mut self) {
         if self.live.hears("aftersave") {
             self.live.add(Event::AfterSave, Kind::Saved, None);
         }
@@ -319,6 +326,7 @@ impl SheetView {
     pub(super) fn canceled(&mut self, then: Option<&Then>) {
         if matches!(then, Some(Then::Leave)) {
             self.next = None;
+            older::take_back(self);
             self.error = Some(
                 "A macro in this workbook wants it to stay open. To close it anyway, turn macros off first."
                     .into(),

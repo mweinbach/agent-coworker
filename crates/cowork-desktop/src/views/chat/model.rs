@@ -2730,7 +2730,7 @@ pub(super) fn attachment_display_info_meta(
         (AttachmentCategory::Spreadsheet, "CSV spreadsheet")
     } else if matches!(
         ext.as_str(),
-        "xlsx" | "xlsm" | "xlam" | "xlsb" | "xls" | "xla" | "ods"
+        "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xlsb" | "xls" | "xlt" | "xla" | "ods"
     ) || lower_mime.contains("spreadsheet")
     {
         (AttachmentCategory::Spreadsheet, "Spreadsheet")

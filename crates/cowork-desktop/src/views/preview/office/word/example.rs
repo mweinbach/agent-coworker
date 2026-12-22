@@ -2,13 +2,25 @@
 
 use cowork_office::docs::create::{NewDocument, create};
 use cowork_office::docs::edit::EditOptions;
-use cowork_office::docs::session::Session;
+use cowork_office::docs::session::{Motion, Session, Side};
 
 use rune::TextEdit;
 
 use super::{Find, Menu, Word, WordPreview};
 use crate::state::{AppState, FilePreviewState, PreviewImage};
 use crate::views::preview::office::OfficeEditor;
+
+/// What a browser puts on the clipboard.
+const WEB_PAGE: &str = r##"<h1 style="font-family:Arial">Studio visit</h1>
+<p style="font-family:Georgia;font-size:14px;color:#444">Finch Films showed us <b>two rooms</b>, with
+<a href="https://example.com/rooms">photos online</a> and <span style="background:#ffff00">a quote for March</span>.</p>
+<ol><li>Room A<ul><li>Daylight</li><li>Seats four</li></ul></li><li>Room B</li></ol>
+<table border="1"><tr><th>Room</th><th>Day rate</th><th>Notes</th></tr>
+<tr><td>A</td><td style="text-align:right">$900</td><td rowspan="2" style="vertical-align:middle;background:#eef4fa">Both need a deposit</td></tr>
+<tr><td>B</td><td style="text-align:right">$650</td></tr></table>
+<blockquote>We can hold either room for a week.</blockquote>
+<pre>room = "A"
+hold(room, days=7)</pre>"##;
 
 fn document() -> Result<Session, String> {
     let markdown = include_str!("../../../../../examples/vendor-review/Report.md");
@@ -57,8 +69,15 @@ pub(crate) fn show(state: &mut AppState, edit: bool) -> Result<(), String> {
     });
     state.sync_preview_ui();
     if edit {
-        let mut word = Word::editor(doc);
         let popup = std::env::var("COWORK_SCENE_POPUP");
+        let mut doc = doc;
+        if popup.as_deref() == Ok("paste") {
+            doc.go(Motion::Document(Side::Back), false);
+            doc.enter()?;
+            doc.go(Motion::Document(Side::Back), false);
+            doc.paste_rich(&cowork_office::html::read(WEB_PAGE))?;
+        }
+        let mut word = Word::editor(doc);
         if popup.as_deref() == Ok("find") {
             word.find = Some(Find {
                 query: TextEdit::new("Finch"),

@@ -524,7 +524,8 @@ fn scene_word(state: &mut AppState) {
     show_sample_document(state, false);
 }
 
-/// `COWORK_SCENE_POPUP` opens something: style, color, table, insert, context, or find.
+/// `COWORK_SCENE_POPUP` opens something: style, color, table, insert, context, or find. With
+/// `paste` it pastes part of a web page.
 fn scene_word_editor(state: &mut AppState) {
     show_sample_document(state, true);
 }

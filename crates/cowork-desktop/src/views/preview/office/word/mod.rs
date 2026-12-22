@@ -15,7 +15,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, Weak};
 
 use cowork_office::docs::edit::Tracked;
-use cowork_office::docs::session::{Clip, Match, Session};
+use cowork_office::docs::session::{Match, Session};
 use rune::{El, TextEdit, Tx, col};
 use rune_kit::{Kit, Spinner};
 
@@ -139,8 +139,6 @@ pub(crate) struct Word {
     find: Option<Find>,
     link: Option<TextEdit>,
     draft: Option<Draft>,
-    /// What was copied last, with its formatting.
-    clip: Option<Clip>,
     /// The tracked changes of an edited document, and the revision they were read at.
     changes: Vec<Tracked>,
     changes_of: u64,
@@ -178,7 +176,6 @@ impl Word {
             find: None,
             link: None,
             draft: None,
-            clip: None,
             comments: None,
             wide: None,
             active_comment: None,

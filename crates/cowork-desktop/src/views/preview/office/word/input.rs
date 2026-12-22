@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use cowork_office::docs::edit::ListKind;
-use cowork_office::docs::session::{Motion, Side, Toggle};
-use rune::{Drag, Ime, Key, KeyEvent, Phase, PointerEvent, TextEdit, Tx};
+use cowork_office::docs::session::{Clip, Motion, Session, Side, Toggle};
+use cowork_office::html;
+use rune::{ClipboardContent, Drag, Ime, Key, KeyEvent, Phase, PointerEvent, TextEdit, Tx};
 
 use super::{Find, Menu, Slot, edit, settle};
 use crate::actions::NativeCommand;
@@ -126,9 +127,17 @@ pub(super) fn copy(s: &mut AppState, slot: Slot, tx: &mut Tx) {
     if let Some(word) = slot.get_mut(s)
         && let Some(clip) = word.session.copy()
     {
-        tx.copy(clip.text());
-        word.clip = Some(clip);
+        put_on_clipboard(s, clip, tx);
     }
+}
+
+/// Other programs get the text and its formatting. Documents here get everything.
+fn put_on_clipboard(s: &mut AppState, clip: Clip, tx: &mut Tx) {
+    match clip.html() {
+        Some(html) => tx.copy_rich(ClipboardContent::new(clip.text()).with_html(html)),
+        None => tx.copy(clip.text()),
+    }
+    s.preview_ui.word_clip = Some(clip);
 }
 
 pub(super) fn cut(s: &mut AppState, tx: &mut Tx) {
@@ -137,32 +146,53 @@ pub(super) fn cut(s: &mut AppState, tx: &mut Tx) {
         cut = doc.cut()?;
         Ok(())
     });
-    if let Some(clip) = cut
-        && let Some(word) = Slot::Editor.get_mut(s)
-    {
-        tx.copy(clip.text());
-        word.clip = Some(clip);
+    if let Some(clip) = cut {
+        put_on_clipboard(s, clip, tx);
     }
 }
 
-/// Text that was copied in this document keeps its look when `formatted` is set.
+/// Pastes with formatting, or as plain text. What was copied in a document here comes with
+/// everything in it, as long as it is still what the clipboard holds.
 pub(super) fn paste(tx: &mut Tx, formatted: bool) {
     tx.read_clipboard(move |s: &mut AppState, content, tx| {
-        let Some(word) = Slot::Editor.get(s) else {
+        if Slot::Editor.get(s).is_none() {
             return;
-        };
-        if !content.text().is_empty() {
-            let text = content.text().replace("\r\n", "\n");
-            let clip = word.clip.clone().filter(|c| formatted && c.text() == text);
-            edit(s, tx, |doc| match &clip {
-                Some(clip) => doc.paste(clip),
-                None => doc.insert(&text),
-            });
+        }
+        let text = content.text().replace("\r\n", "\n");
+        let from_web = content.html().filter(|_| formatted);
+        let clip = s.preview_ui.word_clip.clone();
+        if let Some(clip) = clip.filter(|c| c.is_on_clipboard(&text, from_web)) {
+            paste_with_note(s, tx, |doc| doc.paste(&clip));
+            return;
+        }
+        let rich = from_web.map(html::read).filter(html::Rich::has_content);
+        if let Some(rich) = rich {
+            paste_with_note(s, tx, |doc| doc.paste_rich(&rich));
+        } else if !text.is_empty() {
+            edit(s, tx, |doc| doc.insert(&text));
         } else if let Some(image) = content.image() {
             let png = Arc::from(image.png());
             edit(s, tx, |doc| doc.insert_picture("Pasted picture.png", png));
         }
     });
+}
+
+/// A paste that says what it had to leave out.
+fn paste_with_note(
+    s: &mut AppState,
+    tx: &mut Tx,
+    paste: impl FnOnce(&mut Session) -> Result<Option<String>, String>,
+) {
+    let mut note = None;
+    edit(s, tx, |doc| {
+        note = paste(doc)?;
+        Ok(())
+    });
+    if let Some(note) = note
+        && let Some(word) = Slot::Editor.get_mut(s)
+    {
+        word.problem = Some(note);
+    }
 }
 
 /// Opens the search with the selected words in it.

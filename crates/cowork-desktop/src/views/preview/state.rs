@@ -179,6 +179,8 @@ pub struct PreviewUiState {
     pub(crate) office: Option<Box<super::office::OfficeEditor>>,
     /// Word documents shown read-only.
     pub(crate) word: Vec<super::office::word::Word>,
+    /// What was last copied from a Word document, with everything in it, for this or another one.
+    pub(crate) word_clip: Option<cowork_office::docs::session::Clip>,
     pub(crate) pdf: super::pdf::PdfViewerState,
     // Rune can finish a focus change just after a preview has been replaced.
     pub(super) retired_field: rune::TextEdit,
@@ -196,6 +198,7 @@ impl Default for PreviewUiState {
         Self {
             office: None,
             word: Vec::new(),
+            word_clip: None,
             pdf: super::pdf::PdfViewerState::default(),
             retired_field: rune::TextEdit::default(),
             sheet: None,

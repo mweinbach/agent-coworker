@@ -35,7 +35,7 @@ pub(super) fn button_key(index: usize) -> String {
     format!("macro-button-{index}")
 }
 
-pub(super) fn no_stick() -> ScrollSpec {
+pub(in crate::views::preview::sheet) fn no_stick() -> ScrollSpec {
     ScrollSpec {
         stick_bottom: false,
     }

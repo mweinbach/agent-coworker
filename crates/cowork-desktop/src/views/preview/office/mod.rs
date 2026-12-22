@@ -644,6 +644,17 @@ impl AppState {
         self.preview_ui.active_path = new_path.to_owned();
     }
 
+    /// Shows that the open editor goes on in another file.
+    pub(crate) fn move_open_file(&mut self, workspace: &str, old: &str, new: &str) {
+        let title = new.rsplit(['/', '\\']).next().unwrap_or(new);
+        side_tabs::rename_file(self, workspace, old, new, title);
+        if let Some(p) = self.active_file_preview.as_mut() {
+            p.path = new.to_owned();
+            p.title = title.to_owned();
+            self.preview_ui.active_path = new.to_owned();
+        }
+    }
+
     pub(crate) fn handle_office_response(
         &mut self,
         workspace: &str,
@@ -706,16 +717,18 @@ impl AppState {
         };
         let saved = method == SAVE;
         let path = snapshot.path.clone();
-        let mut replaced = None;
+        let (mut replaced, mut moved) = (None, None);
         if saved && path != e.path {
             let before = std::mem::replace(&mut e.path, path.clone());
-            replaced = e.old.take().map(|_| before);
-            if let Some(p) = self.active_file_preview.as_mut() {
-                p.path = path.clone();
-                p.title = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
-                self.preview_ui.active_path = path.clone();
-            }
+            replaced = e.old.take().map(|_| before.clone());
+            moved = Some(before);
         }
+        if let Some(before) = moved {
+            self.move_open_file(workspace, &before, &path);
+        }
+        let Some(e) = self.preview_ui.office.as_deref_mut() else {
+            return true;
+        };
         e.version = Some(snapshot.version);
         // What was read before belongs to an older version, or to the file this is a copy of.
         e.looking = None;

@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use super::find::Find;
 use super::pivots::{Choice, Place};
 use super::{
-    Change, Menu, Mode, SpreadsheetPreviewData, change, macros, read_spreadsheet, slicers, view_mut,
+    Change, Menu, Mode, SpreadsheetPreviewData, change, macros, older, read_spreadsheet, slicers,
+    view_mut,
 };
 use crate::state::AppState;
 use crate::views::preview::opening;
@@ -210,12 +211,27 @@ pub(crate) fn sample_with_macros(pose: &str) -> Result<SpreadsheetPreviewData, S
     Ok(data)
 }
 
+/// The same workbook as it opens from an older file.
+pub(crate) fn sample_old(pose: &str) -> Result<SpreadsheetPreviewData, String> {
+    let mut data = match pose {
+        "old-macros" => sample_with_macros(pose)?,
+        _ => sample_book()?,
+    };
+    data.file_name = "Budget.xls".into();
+    data.old = Some(vec![
+        "Pictures in the header or footer are left out.".into(),
+        "2 formulas could not be read, so the new file keeps only their values.".into(),
+    ]);
+    Ok(data)
+}
+
 /// Shows a moment of using the editor.
 pub(crate) fn pose_sample(s: &mut AppState, pose: &str) {
     if pose.starts_with("macro-") {
         return macros::pose(s, pose);
     }
     let Some(v) = view_mut(s) else { return };
+    older::pose(v, pose);
     v.input.focused = true;
     v.choose((1, 1), if pose.is_empty() { (1, 1) } else { (4, 3) });
     match pose {

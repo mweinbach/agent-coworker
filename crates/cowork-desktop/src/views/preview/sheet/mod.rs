@@ -17,6 +17,7 @@ mod icons;
 mod keys;
 mod macros;
 mod menus;
+mod older;
 mod pivots;
 mod raw;
 mod rich;
@@ -36,6 +37,7 @@ use std::time::Duration;
 use cowork_office::sheets::html;
 use cowork_office::sheets::layout::SheetCanvas;
 use cowork_office::sheets::model::{Area, FileKind, Sheet, Style, Visibility, Workbook};
+use cowork_office::sheets::older::{convert, has_old_name, is_workbook};
 use cowork_office::sheets::session::OpenFile;
 use cowork_office::sheets::{self, edit::full_name};
 use rune::{ClipboardContent, Color, El, TextEdit, Tx, col};
@@ -50,11 +52,11 @@ use grid::Tiles;
 use history::{Step, Stored, add_step};
 pub use macros::Macros;
 use select::Cell;
-use work::{Changed, Make, Outcome, Work, give_up, is_whole};
+use work::{Changed, Make, Outcome, Save, Work, give_up, is_whole};
 
 pub(crate) use clips::{Copied as CopiedDrawing, TOKEN as DRAWING_TOKEN, copied_chart};
 pub(crate) use menus::push_menus;
-pub(crate) use sample::{pose_sample, sample_book, sample_with_macros};
+pub(crate) use sample::{pose_sample, sample_book, sample_old, sample_with_macros};
 
 const PATCH: &str = "cowork/workspace/spreadsheet/patch";
 /// The field that has the keyboard while the grid is used.
@@ -82,6 +84,9 @@ pub struct SpreadsheetPreviewData {
     /// Whether this computer lets the file be read but not changed.
     pub is_read_only: bool,
     pub macros: Option<Arc<Macros>>,
+    /// What a new file leaves out, for a file of an older format. The bytes are those of the
+    /// converted workbook then.
+    pub old: Option<Vec<String>>,
 }
 
 impl PartialEq for SpreadsheetPreviewData {
@@ -107,14 +112,27 @@ pub fn read_spreadsheet(
                 .into(),
         );
     }
-    let mut book = sheets::read(&bytes, &file_name).map_err(|message| {
+    let plain = |message: String| {
         // The limits on unpacked data name parts of the file that nobody knows.
         if message.contains("-byte") && message.contains("limit") {
             "This workbook holds too much data to open here. Split it into smaller files.".into()
         } else {
             message
         }
-    })?;
+    };
+    let converted = match convert(&bytes, &file_name) {
+        Some(new) => Some(new.map_err(plain)?),
+        None => None,
+    };
+    let (bytes, mut old) = match converted {
+        Some(new) => (new.bytes, Some(new.notes)),
+        None => (bytes, None),
+    };
+    let mut book = sheets::read(&bytes, &file_name).map_err(plain)?;
+    if book.kind == FileKind::Xlsx && has_old_name(&file_name) {
+        // A new workbook can have an old name. It does not fit under that either.
+        old.get_or_insert_default();
+    }
     if is_partial {
         book.notes = vec![
             "Only the first 100 MB of this file are shown, and it can only be read here. Split it into smaller files to change it."
@@ -127,6 +145,7 @@ pub fn read_spreadsheet(
         macros: Macros::read(&bytes),
         bytes: bytes.into(),
         book: Arc::new(book),
+        old,
         is_partial,
         is_read_only: !cowork_office::spreadsheet::can_write(path),
     })
@@ -324,6 +343,10 @@ pub(crate) struct SheetView {
     canvas: SheetCanvas,
     can_edit: bool,
     is_read_only: bool,
+    /// An older format, whose changes go into a new file.
+    old: Option<Box<older::Old>>,
+    /// Whether this is the new file of an older one. Earlier states can have macros that it lost.
+    is_converted: bool,
 
     /// Where the chosen cells start and end.
     anchor: Cell,
@@ -425,11 +448,16 @@ impl SheetView {
             .unwrap_or_default()
             .to_ascii_lowercase();
         let can_write = match data.book.kind {
-            FileKind::Xlsx => matches!(extension.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm"),
+            _ if data.old.is_some() => true,
+            FileKind::Xlsx => is_workbook(&data.file_name),
             FileKind::Csv => matches!(extension.as_str(), "csv" | "tsv"),
             _ => false,
         };
         let is_whole = !data.is_partial && !data.book.sheets.iter().any(|s| s.truncated);
+        // An older file is not written, so nobody has to be allowed to.
+        let is_read_only = data.is_read_only && data.old.is_none();
+        let can_edit = can_write && is_whole && !is_read_only && data.file_version.is_some();
+        let old = data.old.clone().filter(|_| can_edit);
         let shown = first_shown(&data.book);
         let file = OpenFile::new(data.bytes.clone(), &data.file_name, data.book.clone());
         let mut view = Self {
@@ -439,8 +467,10 @@ impl SheetView {
             book: data.book.clone(),
             canvas: canvas_of(&file, shown),
             file,
-            can_edit: can_write && is_whole && !data.is_read_only && data.file_version.is_some(),
-            is_read_only: data.is_read_only,
+            can_edit,
+            is_read_only,
+            old: old.map(|left_out| Box::new(older::Old::new(left_out))),
+            is_converted: false,
             anchor: (0, 0),
             head: (0, 0),
             cursor: (0, 0),
@@ -728,7 +758,17 @@ impl SheetView {
 
     /// Whether changes are still being made, or could not be made yet.
     fn is_changing(&self) -> bool {
-        self.job.is_some() || !self.waiting.is_empty() || !self.unused.is_empty()
+        self.is_busy() || !self.waiting.is_empty() || !self.unused.is_empty()
+    }
+
+    /// Whether the next change has to wait.
+    fn is_busy(&self) -> bool {
+        self.job.is_some() || self.old.as_ref().is_some_and(|old| old.is_saving())
+    }
+
+    /// Whether changes to an older file are in no file yet.
+    fn has_unsaved_copy(&self) -> bool {
+        self.old.as_ref().is_some_and(|old| old.is_dirty)
     }
 
     fn saves(&self) -> bool {
@@ -739,6 +779,7 @@ impl SheetView {
         !self.is_ready()
             || self.has_typed_chart()
             || self.saves()
+            || self.has_unsaved_copy()
             || self.runs_macro()
             || self.has_new_code()
     }
@@ -798,7 +839,7 @@ fn change(s: &mut AppState, mut change: Change) -> bool {
     if !change.keeps_copy {
         v.copied = None;
     }
-    if v.job.is_some() {
+    if v.is_busy() {
         v.waiting.push_back(change);
         return true;
     }
@@ -824,6 +865,13 @@ fn change(s: &mut AppState, mut change: Change) -> bool {
         near: near.map_or_else(Stored::default, |step| step.file.clone()),
         is_raw: v.raw.is_some(),
         macros: v.macros.clone(),
+        save: if v.old.is_some() {
+            Save::Later
+        } else if v.is_converted {
+            Save::Fitting
+        } else {
+            Save::Now
+        },
         home,
     };
     let is_quick = v.is_small() && !change.has_files();
@@ -844,6 +892,9 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
         Err(message) => {
             // Nothing may close or replace the file because of a change that was not made.
             v.next = None;
+            if let Some(old) = &mut v.old {
+                old.stop();
+            }
             v.keep_blocked(&change.what, &message);
             v.stay_at_match();
             match change.typed {
@@ -870,7 +921,7 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
         What::Edit(_) => {
             add_step(&mut v.undo, before);
             v.redo.clear();
-            if changed.whole.is_none() {
+            if changed.whole.is_none() && v.old.is_none() {
                 let ops = std::mem::take(&mut changed.ops).into_iter();
                 v.unsent
                     .extend(ops.map(|op| json!({"type": "edit", "operation": op})));
@@ -892,6 +943,9 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
         // The whole file replaces everything that was not sent yet.
         let old = std::mem::replace(&mut v.unsent, vec![whole]);
         give_up(&home, &old);
+    }
+    if let Some(old) = &mut v.old {
+        old.is_dirty = true;
     }
     let picked = v.picked_name();
     v.accept(changed, has_moved);
@@ -926,6 +980,16 @@ fn finish(s: &mut AppState, change: Change, outcome: Outcome) -> bool {
     v.look_for_matches();
     send(s);
     true
+}
+
+/// Makes the changes that waited for another one, or for saving.
+fn go_on(s: &mut AppState) {
+    while let Some(next) = view_mut(s)
+        .filter(|v| !v.is_busy())
+        .and_then(|v| v.waiting.pop_front())
+    {
+        change(s, next);
+    }
 }
 
 /// Sends the next changes to the server, one request at a time.
@@ -1385,6 +1449,13 @@ fn settle_up(s: &mut AppState) -> bool {
     if v.runs_macro() {
         return false;
     }
+    if v.has_unsaved_copy() && is_missed {
+        // Saving makes a new file, so both versions stay.
+        v.missed = None;
+        v.error = Some("Someone else changed this file. Save to keep your version as a new file, or close it without saving and open it again to see the other one.".into());
+        v.revision += 1;
+        return true;
+    }
     if v.has_edits() {
         let is_new = is_missed && !v.saves() && v.error.is_none();
         if is_new {
@@ -1431,15 +1502,10 @@ pub(crate) fn poll(s: &mut AppState, tx: &mut Tx) -> bool {
         {
             is_changed = true;
             finish(s, job.change, outcome);
-            while let Some(next) = view_mut(s)
-                .filter(|v| v.job.is_none())
-                .and_then(|v| v.waiting.pop_front())
-            {
-                change(s, next);
-            }
+            go_on(s);
         }
     }
-    is_changed |= macros::poll(s, tx);
+    is_changed |= macros::poll(s, tx) | older::poll(s);
     is_changed |= settle_up(s);
     let Some(v) = s.preview_ui.sheet.as_deref_mut() else {
         return is_changed;
@@ -1475,7 +1541,11 @@ impl AppState {
             );
         }
         // A request on its way finishes without the editor.
-        !v.is_changing() && !v.runs_macro() && !v.has_new_code() && v.unsent.is_empty()
+        !v.is_changing()
+            && !v.runs_macro()
+            && !v.has_new_code()
+            && !v.has_unsaved_copy()
+            && v.unsent.is_empty()
     }
 
     /// Goes on with an action once the open sheet is saved.
@@ -1484,8 +1554,10 @@ impl AppState {
         let Some(v) = view_mut(self).filter(|v| v.is_ready() && !v.is_refused) else {
             return false;
         };
-        v.next = Some(action.clone());
-        true
+        older::hold(v, action).unwrap_or_else(|| {
+            v.next = Some(action.clone());
+            true
+        })
     }
 
     pub(crate) fn rename_sheet_file(&mut self, new_path: &str) {
@@ -1578,6 +1650,9 @@ impl AppState {
         // The report of a macro can be about this very change of the file.
         fresh.shown_macros = v.shown_macros.take();
         fresh.macro_password = v.macro_password.take();
+        if let (Some(new), Some(before)) = (&mut fresh.old, &v.old) {
+            new.stay_explained(before);
+        }
         let new = std::mem::replace(&mut fresh.macros, v.macros.take());
         fresh.take_macros(new);
         if let Some(index) = fresh.book.sheet_index(&name) {
@@ -1598,7 +1673,7 @@ impl AppState {
         if method != PATCH {
             return false;
         }
-        if macros::answer_first(self, ws, id, &result) {
+        if macros::answer_first(self, ws, id, &result) || older::answer(self, ws, id, &result) {
             return true;
         }
         let home = work::home(self);
@@ -1679,9 +1754,9 @@ pub fn render_spreadsheet_preview(s: &AppState, k: &Kit, t: &ThemeTokens) -> El 
         if let Some(find) = find::bar(v, k, t) {
             root = root.child(find).child(base::hairline(t));
         }
-        if let Some(notice) = bars::notice(v, k, t) {
-            root = root.child(notice);
-        }
+        root = root
+            .children(bars::notice(v, k, t))
+            .children(older::notice(v, k, t));
         root = root.child(pivots::beside(grid::grid(v, k, t), v, k, t));
     }
     root.child(base::hairline(t)).child(bars::footer(v, k, t))

@@ -503,12 +503,17 @@ fn scene_sheet_editor(state: &mut AppState) {
     scene_comparison(state);
     let pose = std::env::var("COWORK_SCENE_SHEET").unwrap_or_default();
     let has_macros = pose.starts_with("macro") && pose != "macro-first";
-    let book = if has_macros {
+    let is_old = pose.starts_with("old");
+    let book = if is_old {
+        views::preview::sheet::sample_old(&pose)
+    } else if has_macros {
         views::preview::sheet::sample_with_macros(&pose)
     } else {
         views::preview::sheet::sample_book()
     };
-    let name = if has_macros {
+    let name = if is_old {
+        "Budget.xls"
+    } else if has_macros {
         "Budget.xlsm"
     } else {
         "Budget.xlsx"

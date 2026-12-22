@@ -390,7 +390,7 @@ fn the_first_macro_of_an_xlsx_goes_into_a_copy() {
     );
 }
 
-fn last_request(rt: &Rt) -> u64 {
+pub(super) fn last_request(rt: &Rt) -> u64 {
     let commands = rt.state.services.emitted_ws_commands.iter().rev();
     let mut ids = commands.filter_map(|c| match c {
         WsCommand::SendRequest {

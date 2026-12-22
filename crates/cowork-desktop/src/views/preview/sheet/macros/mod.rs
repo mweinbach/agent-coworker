@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use cowork_office::sheets::edit::has_signed_macros;
 use cowork_office::sheets::model::FileKind;
+use cowork_office::sheets::older::can_hold_macros;
 use cowork_office::sheets::vba::{self, Lock, Macro, Module};
 use rune::{El, Tx};
 use rune_kit::Kit;
@@ -27,7 +28,7 @@ use crate::views::base::ToolbarButton;
 
 pub(super) use code::save as save_code;
 use code::show_code;
-pub(super) use dialogs::push_dialog;
+pub(super) use dialogs::{no_stick, push_dialog};
 pub(super) use first::{answer as answer_first, ask as ask_first, is_needed as needs_copy};
 
 /// What was found when the file was read.
@@ -111,10 +112,8 @@ impl SheetView {
     }
 
     /// Whether macros can be saved in this type of file.
-    fn can_hold_macros(&self) -> bool {
-        let extension = self.name.rsplit('.').next().unwrap_or_default();
-        self.book.kind == FileKind::Xlsx
-            && ["xlsm", "xltm"].contains(&&*extension.to_ascii_lowercase())
+    pub(super) fn can_hold_macros(&self) -> bool {
+        self.book.kind == FileKind::Xlsx && (self.old.is_some() || can_hold_macros(&self.name))
     }
 
     /// Whether a macro is at work, which decides later what becomes of the file.
@@ -130,12 +129,8 @@ impl SheetView {
             Some("The file is still loading.")
         } else if self.is_read_only {
             Some("This file is read-only, so its macros can only be read.")
-        } else if self.book.kind == FileKind::Xlsx {
-            Some("This file can only be read here, and so can its macros.")
         } else {
-            Some(
-                "Macros in this kind of file can only be read here. To run them, save the file as an Excel macro-enabled workbook (.xlsm) in Excel.",
-            )
+            Some("This file can only be read here, and so can its macros.")
         }
     }
 }

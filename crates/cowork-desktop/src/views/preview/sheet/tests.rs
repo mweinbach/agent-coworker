@@ -1,5 +1,6 @@
 mod macro_code;
 mod macros;
+mod older;
 mod pivot_forms;
 mod pivot_outside;
 mod pivots;
@@ -877,22 +878,6 @@ fn a_text_file_keeps_what_was_typed_and_shows_its_lines() {
             .iter()
             .any(|e| e.text.as_deref() == Some("007,"))
     );
-}
-
-#[test]
-fn an_old_workbook_can_be_read_and_copied_but_not_changed() {
-    let bytes = include_bytes!("../../../../tests/fixtures/spreadsheets/workbook.xls");
-    let mut rt = runtime(state("old.xls", bytes.to_vec()));
-    let (from, to) = (place(&rt, "A1"), place(&rt, "B2"));
-    drag(&mut rt, from, to);
-    rt.update(|s, tx| copy(s, false, tx));
-    assert!(sheet(&rt).copied.as_ref().unwrap().text.contains('\t'));
-    let before = input(&rt, "A1");
-    write_text(&mut rt, "x");
-    key(&mut rt, Key::Enter, NONE);
-    key(&mut rt, Key::Delete, NONE);
-    assert_eq!(input(&rt, "A1"), before);
-    assert!(!rt.state.sheet_has_edits());
 }
 
 #[test]

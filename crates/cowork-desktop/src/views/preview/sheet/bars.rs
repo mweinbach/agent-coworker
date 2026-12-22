@@ -11,7 +11,7 @@ use serde_json::json;
 use super::select::{self, Cell};
 use super::{
     Change, INPUT, Menu, Mode, SheetView, ask, change, commit, drawings, find, format, icons, keys,
-    macros, menus, pivots, redo, reload, retry, rgb, undo, view, view_mut,
+    macros, menus, older, pivots, redo, reload, retry, rgb, undo, view, view_mut,
 };
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
@@ -597,6 +597,8 @@ pub(super) fn status(v: &SheetView) -> &'static str {
         "Loading…"
     } else if v.is_refused {
         "Not saved"
+    } else if let Some(old) = &v.old {
+        older::status(old)
     } else if v.saves() {
         "Saving…"
     } else if !v.own_versions.is_empty() {
@@ -666,6 +668,7 @@ pub(super) fn footer(v: &SheetView, k: &Kit, t: &ThemeTokens) -> El {
     .children(
         (!state.is_empty()).then(|| note(state.into()).key("spreadsheet-status").role("status")),
     )
+    .children(v.old.as_ref().map(|old| older::save_button(old, k)))
 }
 
 fn tab(v: &SheetView, index: usize, k: &Kit, t: &ThemeTokens) -> El {

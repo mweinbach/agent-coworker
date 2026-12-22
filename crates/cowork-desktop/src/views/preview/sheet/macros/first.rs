@@ -60,7 +60,7 @@ fn new_name(name: &str, number: u32) -> Option<String> {
 
 /// Whether macros need another file than this one.
 pub(in crate::views::preview::sheet) fn is_needed(v: &SheetView) -> bool {
-    v.can_edit && new_name(&v.name, 1).is_some()
+    v.can_edit && !v.can_hold_macros() && new_name(&v.name, 1).is_some()
 }
 
 pub(in crate::views::preview::sheet) fn ask(s: &mut AppState, tx: &mut Tx) {

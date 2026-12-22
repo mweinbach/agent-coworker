@@ -287,3 +287,60 @@ fn slides_are_drawn_in_the_background() {
     press_key(&mut rt, Key::Right);
     assert!(!deck(&rt).is_showing());
 }
+
+/// Which letters of a text can be seen: how much is dark in each fifth of the slide's middle.
+fn ink(rt: &mut Runtime<AppState>) -> [usize; 5] {
+    let zoom = deck(rt).show_width / deck(rt).now.deck.size().0;
+    let pixels = rt.capture_subtree_pixels("slides-show-page").unwrap();
+    let (width, _, rgba) = pixels.to_rgba().unwrap();
+    let mut out = [0; 5];
+    for y in (300.0 * zoom) as usize..(400.0 * zoom) as usize {
+        for x in 0..(500.0 * zoom) as usize {
+            let at = (y * width as usize + x) * 4;
+            if rgba[at] < 100 {
+                out[(x as f32 / zoom / 100.0) as usize % 5] += 1;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn letters_come_one_by_one_and_become_bold() {
+    let mut rt = present(json!([
+        { "op": "add_text_box", "slide": 1, "x": 0, "y": 300, "width": 500, "text": "MMMMMMMMMM", "size": 40, "wrap": false, "ref": "words" },
+        { "op": "add_animation", "slide": 1, "shape": "words", "effect": "wipe", "direction": "from_top", "duration": 0.2, "text_by": "letter", "text_delay": 100 },
+        { "op": "add_animation", "slide": 1, "shape": "words", "effect": "bold_reveal" },
+    ]));
+    wait(&mut rt, 1.0);
+    assert_eq!(ink(&mut rt), [0; 5]);
+    press_key(&mut rt, Key::Right);
+    wait(&mut rt, 1.0);
+    let half = ink(&mut rt);
+    assert!(half[0] > 100 && half[1] > 100, "{half:?}");
+    assert_eq!(half[3], 0, "{half:?}");
+    wait(&mut rt, 1.5);
+    let all = ink(&mut rt);
+    assert!(all[0] == half[0] && all[2] > 100, "{half:?} {all:?}");
+    press_key(&mut rt, Key::Right);
+    wait(&mut rt, 1.0);
+    let bold = ink(&mut rt);
+    assert!(bold[0] as f32 > all[0] as f32 * 1.1, "{all:?} {bold:?}");
+}
+
+#[test]
+fn a_shape_gets_all_of_its_new_colors() {
+    let mut rt = present(json!([
+        { "op": "add_shape", "slide": 1, "x": 100, "y": 300, "width": 200, "height": 100, "fill": "CCE0FF", "line": "204080", "text": "MM", "ref": "sign" },
+        { "op": "add_animation", "slide": 1, "shape": "sign", "effect": "object_color", "color": "E08030" },
+    ]));
+    wait(&mut rt, 1.0);
+    press_key(&mut rt, Key::Right);
+    wait(&mut rt, 2.5);
+    // The text and the outline are as orange as the inside.
+    for x in 110..290 {
+        let own = color_at(&mut rt, x as f32, 350.0);
+        let mut both = own.iter().zip([0xE0u8, 0x80, 0x30]);
+        assert!(both.all(|(a, b)| a.abs_diff(b) < 3), "{x}: {own:?}");
+    }
+}

@@ -7,6 +7,7 @@ mod deck;
 mod draw;
 mod edit;
 mod geometry;
+mod letters;
 mod motion;
 mod number;
 mod package;
@@ -30,11 +31,13 @@ pub use create::{THEMES, create};
 pub use deck::{Deck, SlideRef};
 pub use draw::{DrawOptions, DrawnSlide, ShapeBox, TextFit};
 pub use edit::{Clip, Files, OPERATIONS, Source, file_paths};
+pub use letters::Spot;
 pub use motion::{
-    Bookmark, Caption, CaptionTrack, Cause, Class, Command, DIRECTIONS, EFFECTS, Edge, Effect,
-    EffectKind, Filter, Media, MediaFile, MediaSpot, MediaStart, MorphBy, Motion, Paint, Part,
-    Playing, Pose, Probe, Region, Row, Shade, ShadeKind, Sound, Start, Step, Timeline, Transition,
-    TransitionGroup, TransitionInfo, TransitionKind, captions, probe, transitions,
+    Bookmark, Caption, CaptionTrack, Cause, Class, Command, DIRECTIONS, Dress, EFFECTS, Edge,
+    Effect, EffectKind, Filter, Media, MediaFile, MediaSpot, MediaStart, MorphBy, Motion, Paint,
+    Part, Playing, Pose, Probe, Region, Row, Shade, ShadeKind, Sound, Spread, Start, Step, Style,
+    Timeline, Tint, Transition, TransitionGroup, TransitionInfo, TransitionKind, Unit, Variant,
+    captions, probe, transitions,
 };
 pub use read::ReadOptions;
 pub use stage::{Actor, Layer, Piece, Stage, View};

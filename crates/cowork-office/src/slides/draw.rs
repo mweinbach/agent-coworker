@@ -1,12 +1,11 @@
 //! Draws a slide: background, inherited shapes, and the slide's own shapes.
 
 use std::collections::HashMap;
-use std::ops::Range;
 
 use super::deck::{Chain, Deck, Placeholder, non_visual, shape_tree};
 use super::geometry::{Geometry, custom, preset, read_adjusts};
 use super::paint::{Ctx, Line, Paint, Shared, effects_below};
-use super::stage::Mark;
+use super::stage::{Lines, Mark};
 use super::text::{BodyProps, Fields, Levels, TextLayout, layout_body};
 use super::words::{Words, WordsOf};
 use super::xml::Element;
@@ -317,7 +316,7 @@ struct Painter<'a> {
     words: Option<Words>,
     marks: Vec<Mark>,
     /// The paragraphs of the text that was drawn last.
-    paragraphs: Vec<(usize, Range<usize>)>,
+    paragraphs: Vec<Lines>,
 }
 
 /// Draws one slide. `number` is the slide number shown in footers.

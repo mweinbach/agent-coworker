@@ -4,7 +4,7 @@
 use std::f32::consts::{FRAC_PI_2, PI};
 
 use cowork_office::render::Rect;
-use cowork_office::slides::{Edge, Part, Pose, Region, TransitionKind};
+use cowork_office::slides::{Dress, Edge, Paint, Part, Pose, Region, Style, Tint, TransitionKind};
 use rune::{Color, El, Pixels, SurfaceFit, TextStyle, Tx, col, el, text};
 
 use super::super::media::Clip;
@@ -85,6 +85,14 @@ pub(super) struct Frame<'a> {
 fn pressable(out: El, name: String, shape: String) -> El {
     let press = move |s: &mut AppState, tx: &mut Tx| press_shape(s, &shape, tx);
     out.role("button").label(name).on_press(press)
+}
+
+/// Leans an element around its middle.
+fn leaning(out: El, (across, down): (f32, f32)) -> El {
+    if (across, down) == (0.0, 0.0) {
+        return out;
+    }
+    out.transform_matrix([1.0, down, across, 1.0, 0.0, 0.0])
 }
 
 /// Turns, mirrors, and stretches an element around its middle. `along` is the turn, in degrees, of
@@ -258,27 +266,86 @@ impl Frame<'_> {
         ];
         let mirror = (pose.scale.0.signum(), pose.scale.1.signum());
         let out = transformed(at(place), mirror, 0.0, pose.turn);
-        Some(out.layer_opacity(pose.opacity).child(content(own)))
+        let mut inner = content(own);
+        if pose.lean != (0.0, 0.0) {
+            inner = leaning(at([0.0, 0.0, w, h]), pose.lean).child(inner);
+        }
+        Some(out.layer_opacity(pose.opacity).child(inner))
     }
 
     /// The picture of a part, inside of an element that starts at `from`.
-    fn sprite(&self, sprite: &Sprite, from: (f32, f32), zoom: (f32, f32), pose: &Pose) -> El {
-        let r = sprite.rect;
-        let area = [
-            (r.x - from.0) * zoom.0,
-            (r.y - from.1) * zoom.1,
-            r.w * zoom.0,
-            r.h * zoom.1,
-        ];
-        let colors = pose.colors.iter().filter_map(|(paint, to, share)| {
-            let mut own = sprite.colors.iter();
-            let (.., pixels) = own.find(|(p, c, _)| (p, c) == (paint, to))?;
-            Some((pixels, *share))
+    fn sprite(&self, sprite: &Sprite, from: (f32, f32), zoom: (f32, f32), dress: &Dress) -> El {
+        let area = |r: &Rect| {
+            [
+                (r.x - from.0) * zoom.0,
+                (r.y - from.1) * zoom.1,
+                r.w * zoom.0,
+                r.h * zoom.1,
+            ]
+        };
+        let find = |styles: &[Style], color: Option<(Paint, Tint)>| {
+            let mut own = sprite.looks.iter();
+            let own = own.find(|(own, ..)| own.styles == styles && own.color == color);
+            own.map(|(_, rect, pixels)| image(area(rect), pixels))
+        };
+        // New colors cover the picture. Letters in another form take its place.
+        let dressed = |styles: &[Style]| {
+            let own = find(styles, None);
+            let own = own.unwrap_or_else(|| image(area(&sprite.rect), &sprite.pixels));
+            let colors = dress.colors.iter().filter_map(|(paint, tint, share)| {
+                let color = Some((*paint, *tint));
+                let own = find(styles, color).or_else(|| find(&[], color))?;
+                Some(own.layer_opacity(*share))
+            });
+            // New letters would leave the old ones to be seen around their edges.
+            let is_text = matches!(sprite.part, Some(Part::Paragraphs(..)));
+            let is_new = |(paint, tint, share): &(Paint, Tint, f32)| {
+                *share >= 1.0 && find(styles, Some((*paint, *tint))).is_some()
+            };
+            let covers = is_text && dress.colors.iter().any(is_new);
+            let own = (!covers).then_some(own);
+            el().absolute(0.0, 0.0).children(own).children(colors)
+        };
+        // The shape around the letters stays as it is.
+        let mut looks = sprite.looks.iter();
+        let has_styles = looks.any(|(own, ..)| !own.styles.is_empty());
+        match dress.before.as_ref().filter(|_| has_styles) {
+            None => dressed(&dress.styles),
+            Some((before, share)) => el()
+                .absolute(0.0, 0.0)
+                .child(dressed(before).layer_opacity(1.0 - share))
+                .child(dressed(&dress.styles).layer_opacity(*share)),
+        }
+    }
+
+    /// The words or letters of a paragraph, inside of an element that starts at `from`.
+    fn bits(
+        &self,
+        shape: &str,
+        (paragraph, sprite): (usize, &Sprite),
+        dress: &Dress,
+        from: (f32, f32),
+        zoom: (f32, f32),
+    ) -> El {
+        let (w, h) = (self.scene.width, self.scene.height);
+        let bits = sprite.bits.iter().filter_map(|(spot, bit)| {
+            let f = bit.frame;
+            let base = Rect::new(f.x / w, f.y / h, f.w / w, f.h / h);
+            let timeline = &self.scene.timeline;
+            let playing = &self.act.playing;
+            let pose = playing.pose_text(timeline, (shape, paragraph), spot, base, self.now);
+            let corner = (f.x, f.y);
+            let dress = pose.dress.over(dress);
+            self.posed(&pose, (f, from), zoom, |zoom| {
+                let picture = || self.sprite(bit, corner, zoom, &dress);
+                let pieces = pose.regions.as_ref().map_or(1, Vec::len);
+                if pieces * sprite.bits.len() > MAX_COPIES {
+                    return picture();
+                }
+                masked(&pose, bit.rect, corner, zoom, &picture)
+            })
         });
-        let whole = [0.0, 0.0, area[2], area[3]];
-        at(area)
-            .child(image(whole, &sprite.pixels))
-            .children(colors.map(|(pixels, share)| image(whole, pixels).layer_opacity(share)))
+        el().absolute(0.0, 0.0).children(bits)
     }
 
     /// The pictures of a shape, inside of an element for its frame.
@@ -286,13 +353,23 @@ impl Frame<'_> {
         let from = (actor.frame.x, actor.frame.y);
         let sprites = actor.sprites.iter().filter_map(|sprite| {
             let Some(part) = sprite.part else {
-                return Some(self.sprite(sprite, from, zoom, pose));
+                return Some(self.sprite(sprite, from, zoom, &pose.dress));
             };
             let own = self.pose(&actor.shape.id, part, sprite.frame);
             let r = sprite.rect;
             let corner = (sprite.frame.x, sprite.frame.y);
+            let dress = own.dress.over(&pose.dress);
             self.posed(&own, (sprite.frame, from), zoom, |zoom| {
-                let picture = || self.sprite(sprite, corner, zoom, &own);
+                let picture = || match part {
+                    Part::Paragraphs(n, _) if !sprite.bits.is_empty() => {
+                        self.bits(&actor.shape.id, (n, sprite), &dress, corner, zoom)
+                    }
+                    _ => self.sprite(sprite, corner, zoom, &dress),
+                };
+                let pieces = own.regions.as_ref().map_or(1, Vec::len);
+                if pieces * sprite.bits.len() > MAX_COPIES {
+                    return picture();
+                }
                 masked(&own, r, corner, zoom, &picture)
             })
         });

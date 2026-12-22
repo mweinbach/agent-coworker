@@ -266,7 +266,7 @@ fn from_linear(c: f32) -> u8 {
     (c * 255.0).round() as u8
 }
 
-fn to_hsl(c: Color) -> (f32, f32, f32) {
+pub(super) fn to_hsl(c: Color) -> (f32, f32, f32) {
     let [r, g, b] = [c.r, c.g, c.b].map(|v| f32::from(v) / 255.0);
     let (max, min) = (r.max(g).max(b), r.min(g).min(b));
     let l = (max + min) / 2.0;
@@ -285,7 +285,7 @@ fn to_hsl(c: Color) -> (f32, f32, f32) {
     (h * 60.0, s, l)
 }
 
-fn from_hsl(h: f32, s: f32, l: f32, a: u8) -> Color {
+pub(super) fn from_hsl(h: f32, s: f32, l: f32, a: u8) -> Color {
     let (s, l) = (s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let h = h.rem_euclid(360.0) / 60.0;

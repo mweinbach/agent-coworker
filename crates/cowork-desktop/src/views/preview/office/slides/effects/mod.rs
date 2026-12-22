@@ -23,6 +23,8 @@ enum Field {
     Duration,
     Delay,
     Amount,
+    TextDelay,
+    Bounce,
     TrimStart,
     TrimEnd,
     FadeIn,

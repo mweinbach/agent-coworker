@@ -2,7 +2,7 @@
 
 use cowork_office::slides::{
     Cause, Class, EFFECTS, EffectKind, MediaStart, Row, Sound, Start, Transition, TransitionGroup,
-    TransitionInfo, transitions,
+    TransitionInfo, Unit, transitions,
 };
 use rune::{El, text};
 use rune_kit::Kit;
@@ -41,6 +41,8 @@ pub(in super::super) enum Choice {
     Color,
     Start,
     Repeat,
+    /// Whether the text moves as one, by word, or by letter.
+    Text,
     MediaStart,
     Sound(SoundOf),
 }
@@ -101,6 +103,15 @@ pub(super) fn media_start(start: MediaStart) -> &'static str {
         MediaStart::Automatic => "With the slide",
         MediaStart::OnClick => "When clicked",
         MediaStart::InSequence => "In click order",
+    }
+}
+
+/// How an effect goes through the text of its shape.
+pub(super) fn text_by(unit: Option<Unit>) -> &'static str {
+    match unit {
+        None => "All at once",
+        Some(Unit::Word) => "By word",
+        Some(Unit::Letter) => "By letter",
     }
 }
 
@@ -344,6 +355,17 @@ pub(in super::super) fn rows(e: &DeckEditor, choice: Choice, k: &Kit, t: &ThemeT
                     let times = name.parse::<u32>();
                     let times = times.map_or_else(|_| json!(name), |n| json!(n));
                     e.change_animation(json!({ "repeat": times }), false);
+                })
+            });
+            rows.collect()
+        }
+        Choice::Text => {
+            let now = own.and_then(Row::spread).map(|spread| spread.unit);
+            let all = [None].into_iter().chain(Unit::ALL.map(Some));
+            let rows = all.map(|unit| {
+                item(text_by(unit), now == unit, k, t, move |e| {
+                    let name = unit.map_or("whole", Unit::name);
+                    e.change_animation(json!({ "text_by": name }), false);
                 })
             });
             rows.collect()

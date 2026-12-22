@@ -2,10 +2,10 @@
 
 use std::hash::{BuildHasher as _, RandomState};
 
-use cowork_office::render::{Color, Page, RasterOptions, Rect, rasterize};
+use cowork_office::render::{Page, RasterOptions, Rect, rasterize};
 use cowork_office::slides::{
-    Deck, Layer, Paint, Part, Piece, ShapeBox, Sound, Stage, Timeline, Transition, TransitionKind,
-    View,
+    Deck, Layer, Part, Piece, ShapeBox, Sound, Spot, Stage, Timeline, Transition, TransitionKind,
+    Variant, View,
 };
 use rune::Pixels;
 use rune::media::MediaSource;
@@ -49,7 +49,10 @@ pub(in super::super) struct Sprite {
     pub rect: Rect,
     pub frame: Rect,
     pub pixels: Pixels,
-    pub colors: Vec<(Paint, Color, Pixels)>,
+    /// The same in other colors and forms of letters, with their places.
+    pub looks: Vec<(Variant, Rect, Pixels)>,
+    /// Its words or letters, when they move by themselves. Then it has no picture of its own.
+    pub bits: Vec<(Spot, Sprite)>,
 }
 
 pub(in super::super) struct Actor {
@@ -131,12 +134,18 @@ fn picture(page: &Page, scale: f32) -> Pixels {
 }
 
 fn sprite(layer: Layer, scale: f32) -> Sprite {
-    let colors = layer.colors.iter();
+    let looks = layer.looks.into_iter();
+    let bits = layer.bits.into_iter();
     Sprite {
-        pixels: picture(&layer.page, scale),
-        colors: colors
-            .map(|(paint, color, page)| (*paint, *color, picture(page, scale)))
+        pixels: if layer.page.ops.is_empty() {
+            Pixels::new()
+        } else {
+            picture(&layer.page, scale)
+        },
+        looks: looks
+            .map(|(look, rect, page)| (look, rect, picture(&page, scale)))
             .collect(),
+        bits: bits.map(|(spot, bit)| (spot, sprite(bit, scale))).collect(),
         part: layer.part,
         rect: layer.rect,
         frame: layer.frame,
@@ -149,7 +158,11 @@ fn draw(stage: Stage, want: SceneWant) -> Scene {
         let own = stage.timeline.effects().filter(|e| e.shape == shape);
         own.map(|e| e.growth()).fold(1.0, f32::max).min(MAX_GROWTH)
     };
-    let area = |layer: &Layer| layer.rect.w * layer.rect.h * (1 + layer.colors.len()) as f32;
+    fn area(layer: &Layer) -> f32 {
+        let looks = layer.looks.iter().map(|(_, rect, _)| rect.w * rect.h);
+        let bits = layer.bits.iter().map(|(_, bit)| area(bit));
+        layer.rect.w * layer.rect.h + looks.chain(bits).sum::<f32>()
+    }
     let total: f32 = stage
         .pieces
         .iter()

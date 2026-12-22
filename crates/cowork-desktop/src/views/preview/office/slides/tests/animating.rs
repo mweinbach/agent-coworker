@@ -4,7 +4,7 @@ use super::super::media::tests::sound;
 use super::super::media::{Place, read, read_sound};
 use super::*;
 use cowork_office::render::{RasterOptions, rasterize};
-use cowork_office::slides::{Class, DrawOptions, MediaFile, Sound, Start, Timeline};
+use cowork_office::slides::{Class, DrawOptions, MediaFile, Sound, Start, Timeline, Unit};
 
 /// Slide 2 with its panel open and its second shape chosen.
 fn open_panel() -> Runtime<AppState> {
@@ -146,6 +146,31 @@ fn an_animation_can_start_with_a_click_on_another_shape() {
     choose(&mut rt, "slides-motion-Start", "choose-With previous");
     let own = timeline(&rt);
     assert!(own.triggers.is_empty() && own.starts_itself);
+}
+
+#[test]
+fn a_text_comes_by_letter_and_swings_at_its_end() {
+    let mut rt = open_panel();
+    let before = saved_text(&mut rt);
+    add(&mut rt, "entrance", "fly");
+    choose(&mut rt, "slides-motion-Text", "choose-By letter");
+    let spread = |rt: &Runtime<AppState>| timeline(rt).rows()[0].spread();
+    assert_eq!(spread(&rt).unwrap().unit, Unit::Letter);
+    type_number(&mut rt, "TextDelay", "30");
+    assert!((spread(&rt).unwrap().gap - 0.15).abs() < 1e-4);
+    type_number(&mut rt, "Bounce", "0.25");
+    assert_eq!(timeline(&rt).rows()[0].first().bounce, 0.5);
+    // It stays when another setting changes.
+    choose(&mut rt, "slides-motion-Direction", "choose-From left");
+    assert_eq!(spread(&rt).unwrap().unit, Unit::Letter);
+    assert_eq!(timeline(&rt).rows()[0].first().bounce, 0.5);
+    choose(&mut rt, "slides-motion-Text", "choose-All at once");
+    assert_eq!(spread(&rt), None);
+    for _ in 0..6 {
+        undo(&mut rt);
+    }
+    assert!(!deck(&rt).is_dirty());
+    assert_eq!(saved_text(&mut rt), before);
 }
 
 #[test]

@@ -100,8 +100,10 @@ fn each_effect_reads_back_as_itself_and_ends_where_it_should() {
                     assert_eq!(end.regions, None, "{what}");
                 }
                 // On the way something is different from both ends.
-                if kind.duration > 0.01 {
-                    let middle = at(&timeline, &playing, 10.0 + f64::from(kind.duration) * 0.4);
+                let jumps = ["underline", "bold_reveal"].contains(&kind.name);
+                if kind.duration > 0.01 && !jumps {
+                    let part = if kind.name == "bold_flash" { 0.55 } else { 0.4 };
+                    let middle = at(&timeline, &playing, 10.0 + f64::from(kind.duration) * part);
                     assert!(middle != end || class == Class::Exit, "{what}: {middle:?}");
                     assert_ne!(middle, before, "{what}");
                 }

@@ -5,7 +5,9 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 
 use super::sound::{Sound, find_files};
-use super::{Class, Effect, EffectKind, Media, MediaFile, Part, Row, Start, Timeline, Transition};
+use super::{
+    Class, Effect, EffectKind, Media, MediaFile, Part, Row, Spread, Start, Timeline, Transition,
+};
 use crate::render::Rect;
 use crate::slides::{Deck, DrawOptions};
 
@@ -53,6 +55,11 @@ impl Row<'_> {
             .any(|e| matches!(e.part, Part::Paragraphs(..)))
     }
 
+    /// How it goes through words or letters.
+    pub fn spread(&self) -> Option<Spread> {
+        self.effects.iter().find_map(|e| e.spread)
+    }
+
     /// How the row starts. Only the first of its paragraphs may wait for a click.
     fn to_json(&self, number: usize) -> Value {
         let first = self.first();
@@ -97,6 +104,17 @@ impl Row<'_> {
         }
         if self.is_by_paragraph() {
             put("by_paragraph", true.into());
+        }
+        if let Some(spread) = self.spread() {
+            put("text_by", spread.unit.name().into());
+            if first.pace.duration > 0.0 {
+                let share = spread.gap / first.pace.duration;
+                put("text_delay", (share * 100.0).round().into());
+            }
+        }
+        if first.bounce > 0.0 {
+            let own = first.bounce * first.pace.duration;
+            put("bounce_end", seconds(own).into());
         }
         if let Some(sound) = &first.sound {
             put("sound", sound.word().into());

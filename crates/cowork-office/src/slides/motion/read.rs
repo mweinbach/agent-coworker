@@ -6,9 +6,8 @@ use super::mask::Filter;
 use super::path::MotionPath;
 use super::{
     Act, Cause, Change, Class, Command, Effect, Key, MAX_EFFECTS, MAX_SECONDS, Pace, Paint, Part,
-    Property, Sound, Start, Step, Timeline, Trigger,
+    Property, Sound, Spread, Start, Step, Style, Timeline, Tint, Trigger,
 };
-use crate::render::Color;
 use crate::slides::theme::{Scheme, percent};
 use crate::slides::xml::Element;
 
@@ -82,6 +81,11 @@ fn bends(raw: Option<&str>) -> Vec<(f32, f32)> {
     out
 }
 
+/// PowerPoint 2010's "bounce end", as a share of the time.
+fn bounce_of(e: &Element, name: &str) -> f32 {
+    share(e.prefixed(name)).unwrap_or(0.0).clamp(0.0, 0.95)
+}
+
 /// The shape a step works on, and which part of it.
 fn target_of(node: &Element) -> Option<(String, Part)> {
     let target = node.child("tgtEl")?.child("spTgt")?;
@@ -92,9 +96,8 @@ fn target_of(node: &Element) -> Option<(String, Part)> {
         let range = text.child("pRg").or_else(|| text.child("charRg"))?;
         let number = |name: &str| range.attr(name)?.trim().parse::<usize>().ok();
         let (from, to) = (number("st")?, number("end")?);
-        // Letters are not told apart here, so all of the text moves.
         if range.is("charRg") {
-            Part::Whole
+            Part::Letters(from.min(to), from.max(to))
         } else {
             Part::Paragraphs(from.min(to), from.max(to).min(from + 20_000))
         }
@@ -112,6 +115,8 @@ pub(super) fn property(name: &str) -> Option<Property> {
         "ppt_h" => Property::Height,
         "r" | "ppt_r" | "style.rotation" => Property::Turn,
         "style.opacity" => Property::Opacity,
+        "xshear" | "ppt_xshear" => Property::Lean,
+        "yshear" | "ppt_yshear" => Property::LeanDown,
         _ => return None,
     })
 }
@@ -165,11 +170,6 @@ fn pair(e: Option<&Element>) -> Option<(f32, f32)> {
     Some((share(e.attr("x"))?, share(e.attr("y"))?))
 }
 
-fn color_of(e: &Element, scheme: &Scheme) -> Option<Color> {
-    let to = e.child("to")?;
-    scheme.child_color(to, None)
-}
-
 /// What one basic step changes. `None` for those that are not drawn.
 fn change_of(e: &Element, names: &[String], scheme: &Scheme) -> Vec<Change> {
     let properties = || names.iter().filter_map(|name| property(name));
@@ -180,13 +180,27 @@ fn change_of(e: &Element, names: &[String], scheme: &Scheme) -> Vec<Change> {
                 .and_then(|to| to.elements().next()?.attr("val"));
             let Some(value) = value else {
                 let paints = names.iter().filter_map(|name| paint(name));
-                let color = color_of(e, scheme);
+                let color = Tint::read(e, scheme);
                 return paints
-                    .filter_map(|paint| Some(Change::Color { paint, to: color? }))
+                    .filter_map(|paint| {
+                        Some(Change::Color {
+                            paint,
+                            to: color?,
+                            jumps: true,
+                        })
+                    })
                     .collect();
             };
             if names.iter().any(|n| n == "style.visibility") {
                 return vec![Change::Show(value != "hidden")];
+            }
+            let styles: Vec<Change> = names
+                .iter()
+                .filter_map(|name| Style::read(name, value))
+                .map(|to| Change::Style { to, jumps: true })
+                .collect();
+            if !styles.is_empty() {
+                return styles;
             }
             let Some(value) = Formula::read(value) else {
                 return Vec::new();
@@ -204,6 +218,18 @@ fn change_of(e: &Element, names: &[String], scheme: &Scheme) -> Vec<Change> {
                 .collect()
         }
         "anim" => {
+            // Letters change their form at once, or fade over to it.
+            let to = e.attr("to").or_else(|| {
+                let last = e.child("tavLst")?.named("tav").next_back()?;
+                last.child("val")?.elements().next()?.attr("val")
+            });
+            let styles = names.iter().filter_map(|name| Style::read(name, to?));
+            let styles: Vec<Change> = styles
+                .map(|to| Change::Style { to, jumps: false })
+                .collect();
+            if !styles.is_empty() {
+                return styles;
+            }
             let keys = keys(e);
             if keys.is_empty() {
                 return Vec::new();
@@ -265,10 +291,16 @@ fn change_of(e: &Element, names: &[String], scheme: &Scheme) -> Vec<Change> {
             path.map(Change::Move).into_iter().collect()
         }
         "animClr" => {
-            let color = color_of(e, scheme);
+            let color = Tint::read(e, scheme);
             let paints = names.iter().filter_map(|name| paint(name));
             paints
-                .filter_map(|paint| Some(Change::Color { paint, to: color? }))
+                .filter_map(|paint| {
+                    Some(Change::Color {
+                        paint,
+                        to: color?,
+                        jumps: false,
+                    })
+                })
                 .collect()
         }
         _ => Vec::new(),
@@ -295,6 +327,21 @@ fn command_of(e: &Element) -> Option<Command> {
         "stop" => Command::Stop,
         _ => return None,
     })
+}
+
+/// The moments at which letters change their form, for steps that go back and forth.
+fn flips(e: &Element, names: &[String]) -> Vec<(f32, Style)> {
+    if !e.is("anim") || e.attr("calcmode") != Some("discrete") {
+        return Vec::new();
+    }
+    let keys = e.child("tavLst").into_iter().flat_map(|l| l.named("tav"));
+    let keys = keys.take(MAX_KEYS).filter_map(|tav| {
+        let at = share(tav.attr("tm"))?.clamp(0.0, 1.0);
+        let value = tav.child("val")?.elements().next()?.attr("val")?;
+        let style = names.iter().find_map(|name| Style::read(name, value))?;
+        Some((at, style))
+    });
+    keys.collect()
 }
 
 struct Reader<'a> {
@@ -344,6 +391,20 @@ impl Reader<'_> {
             if e.is("cmd") {
                 found.command = command_of(e);
             }
+            let flips = flips(e, &names);
+            if !flips.is_empty() {
+                found.acts.extend(flips.into_iter().map(|(at, to)| Act {
+                    begin: begin + at * pace.duration,
+                    pace: Pace {
+                        duration: 0.0,
+                        ..pace
+                    },
+                    bends: Vec::new(),
+                    bounce: 0.0,
+                    change: Change::Style { to, jumps: true },
+                }));
+                continue;
+            }
             let changes = if e.is("cmd") {
                 vec![Change::Wait]
             } else {
@@ -354,6 +415,7 @@ impl Reader<'_> {
                 begin,
                 pace,
                 bends: bends.clone(),
+                bounce: bounce_of(e, "bounceEnd"),
                 change,
             }));
         }
@@ -412,6 +474,8 @@ impl Reader<'_> {
             start,
             begin: wait + delay,
             delay,
+            spread: Spread::read(node, pace.duration),
+            bounce: found.acts.iter().map(|a| a.bounce).fold(0.0, f32::max),
             pace,
             rewinds: node.attr("fill") == Some("remove"),
             until_click,
@@ -523,6 +587,7 @@ impl Timeline {
                 out.steps = steps;
             }
         }
+        super::spread::count(&mut out, slide);
         out
     }
 }

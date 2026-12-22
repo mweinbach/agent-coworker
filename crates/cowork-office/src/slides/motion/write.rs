@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use super::form::{close, open, timing_of};
 use super::presets::Wish;
 use super::read::{delay_of, sequences, trigger_of};
-use super::{Cause, Class, Effect, Part, Start};
+use super::{Cause, Class, Effect, Part, Start, Unit};
 use crate::slides::edit::Repeat;
 use crate::slides::xml::{Element, Node, snippet};
 
@@ -50,7 +50,7 @@ impl Entry {
                 new.set(name, value);
             }
         }
-        for name in ["endCondLst", "subTnLst"] {
+        for name in ["endCondLst", "iterate", "subTnLst"] {
             if let Some(own) = old.child(name) {
                 let before = [
                     "stCondLst",
@@ -59,10 +59,10 @@ impl Entry {
                     "iterate",
                     "childTnLst",
                 ];
-                let count = if name == "endCondLst" {
-                    1
-                } else {
-                    before.len()
+                let count = match name {
+                    "endCondLst" => 1,
+                    "iterate" => 3,
+                    _ => before.len(),
                 };
                 new.insert_after(&before[..count], own.clone());
             }
@@ -131,7 +131,7 @@ pub(crate) fn entries(sequence: &Element, effects: &[&Effect]) -> Result<Vec<Ent
                 out.push(Entry {
                     start: effect.start,
                     delay: delay_of(own),
-                    length: effect.pace.length(),
+                    length: effect.length(),
                     node: node.clone(),
                 });
             }
@@ -521,6 +521,43 @@ pub(crate) fn new_effect(
     let mut out = Element::new("p:par");
     out.push(node);
     Ok(out)
+}
+
+/// Makes the words or letters of a text move one after another, each `share` of the time of one
+/// after the one before.
+pub(crate) fn set_spread(entry: &mut Entry, spread: Option<(Unit, f32)>) {
+    // The shape around the text moves as one.
+    let spread = spread.filter(|_| !entry.is_body());
+    let Some(node) = entry.node.child_mut("cTn") else {
+        return;
+    };
+    node.remove("iterate");
+    if let Some((unit, share)) = spread {
+        let mut own = Element::new("p:iterate").with(&[("type", unit.code())]);
+        let share = format!("{:.0}", share * 100_000.0);
+        own.push(Element::new("p:tmPct").with(&[("val", &share)]));
+        node.insert_after(&["stCondLst", "endCondLst", "endSync"], own);
+    }
+}
+
+/// Makes the movements of an effect swing around their end for a share of their time.
+pub(crate) fn set_bounce(entry: &mut Entry, share: f32) {
+    let value = (share > 0.0).then(|| format!("{:.0}", share * 100_000.0));
+    let put = |e: &mut Element, name: &str| match &value {
+        Some(value) => e.set(name, value.clone()),
+        None => e.unset(name),
+    };
+    let Some(node) = entry.node.child_mut("cTn") else {
+        return;
+    };
+    put(node, "p14:presetBounceEnd");
+    if let Some(list) = node.child_mut("childTnLst") {
+        list.walk_mut(&mut |e| {
+            if matches!(e.local(), "anim" | "animMotion" | "animRot" | "animScale") {
+                put(e, "p14:bounceEnd");
+            }
+        });
+    }
 }
 
 /// Sets how often an effect runs.

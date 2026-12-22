@@ -594,6 +594,21 @@ fn settings(e: &DeckEditor, number: usize, own: &Row<'_>, k: &Kit, t: &ThemeToke
             change(e, json!({ "duration": seconds }));
         }));
     }
+    if kind.is_some_and(|(kind, _)| kind.can_bounce()) {
+        let swing = Number::seconds(
+            Field::Bounce,
+            "Bounce end",
+            "Seconds of bouncing at the end",
+            Some(first.bounce * first.pace.duration),
+        );
+        let swing = Number {
+            range: 0.0..=f64::from(first.pace.duration * 0.95),
+            ..swing
+        };
+        out = out.child(swing.build(e, k, t, move |e, seconds| {
+            change(e, json!({ "bounce_end": seconds }));
+        }));
+    }
     let delay = Number::seconds(
         Field::Delay,
         "Delay",
@@ -619,6 +634,25 @@ fn settings(e: &DeckEditor, number: usize, own: &Row<'_>, k: &Kit, t: &ThemeToke
             .shape(&first.shape)
             .is_some_and(|s| matches!(s.kind, "shape" | "text"));
         let is_split = own.is_by_paragraph();
+        if has_text && kind.is_some() {
+            let spread = own.spread();
+            let now = menus::text_by(spread.map(|spread| spread.unit));
+            out = out.child(choice(e, "Text", now.into(), Choice::Text, k, t));
+            if let Some(spread) = spread {
+                let gap = Number {
+                    field: Field::TextDelay,
+                    name: "Each after",
+                    label: "Delay between words or letters",
+                    now: Some(spread.gap / first.pace.duration.max(0.001) * 100.0),
+                    range: 0.0..=100.0,
+                    step: 5.0,
+                    unit: "%",
+                };
+                out = out.child(gap.build(e, k, t, move |e, share| {
+                    change(e, json!({ "text_delay": share }));
+                }));
+            }
+        }
         if kind.is_some() && (has_text || is_split) {
             out = out.child(check("By paragraph", is_split, k, t, move |e| {
                 change(e, json!({ "by_paragraph": !is_split }));

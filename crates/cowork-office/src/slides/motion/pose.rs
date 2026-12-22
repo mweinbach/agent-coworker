@@ -1,10 +1,10 @@
 //! Where a shape is at a moment, and what can be seen of it.
 
-use std::collections::HashMap;
-
 use super::mask::Region;
-use super::{Act, Cause, Change, Class, Effect, Key, Paint, Part, Property, Step, Timeline};
-use crate::render::{Color, Rect};
+use super::variant::Dress;
+use super::{Act, Cause, Change, Class, Effect, Key, Part, Property, Step, Timeline};
+use crate::render::Rect;
+use crate::slides::letters::Spot;
 
 /// How a shape differs from how it was drawn.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,8 +19,10 @@ pub struct Pose {
     pub turn: f32,
     /// The parts that can be seen, when it is not all of it.
     pub regions: Option<Vec<Region>>,
-    /// Other colors, with how much of them shows.
-    pub colors: Vec<(Paint, Color, f32)>,
+    /// How far it leans to the right for the way up, and up for the way to the right.
+    pub lean: (f32, f32),
+    /// Its colors and the form of its letters.
+    pub dress: Dress,
 }
 
 impl Default for Pose {
@@ -32,7 +34,8 @@ impl Default for Pose {
             scale: (1.0, 1.0),
             turn: 0.0,
             regions: None,
-            colors: Vec::new(),
+            lean: (0.0, 0.0),
+            dress: Dress::default(),
         }
     }
 }
@@ -179,12 +182,10 @@ impl Playing {
         }
     }
 
-    /// Whether the first effect that shows or hides a part brings it in.
-    fn starts_hidden(timeline: &Timeline, shape: &str, part: Part) -> bool {
-        let mut acts = timeline
-            .effects()
-            .filter(|e| e.shape == shape && covers(e.part, part))
-            .flat_map(|e| &e.acts);
+    /// Whether the first effect that shows or hides something brings it in.
+    fn starts_hidden(timeline: &Timeline, waits: &impl Fn(&Effect) -> Option<f32>) -> bool {
+        let own = timeline.effects().filter(|e| waits(e).is_some());
+        let mut acts = own.flat_map(|e| &e.acts);
         acts.find_map(|act| match act.change {
             Change::Show(on) => Some(on),
             _ => None,
@@ -199,8 +200,55 @@ impl Playing {
         base: Rect,
         now: f64,
     ) -> Pose {
+        let waits = |effect: &Effect| {
+            // What goes through the text takes the shape around it along with the first piece.
+            let is_own = match effect.spread {
+                None => covers(effect.part, part),
+                Some(_) => effect.part == Part::Whole && part == Part::Body,
+            };
+            (is_own && effect.shape == shape).then_some(0.0)
+        };
+        self.follow(timeline, &waits, base, now)
+    }
+
+    /// The pose of a piece of text by effects that tell its letters or words apart. Its paragraph
+    /// has a pose besides.
+    pub fn pose_text(
+        &self,
+        timeline: &Timeline,
+        (shape, paragraph): (&str, usize),
+        spot: &Spot,
+        base: Rect,
+        now: f64,
+    ) -> Pose {
+        let waits = |effect: &Effect| {
+            if effect.shape != shape {
+                return None;
+            }
+            let wait = effect.spread.map(|own| own.wait(spot));
+            match effect.part {
+                Part::Letters(from, to) => {
+                    let is_own = from <= spot.chars.0 && spot.chars.1 <= to;
+                    is_own.then_some(wait.unwrap_or(0.0))
+                }
+                Part::Paragraphs(from, to) => wait.filter(|_| (from..=to).contains(&paragraph)),
+                Part::Whole => wait,
+                Part::Body => None,
+            }
+        };
+        self.follow(timeline, &waits, base, now)
+    }
+
+    /// Plays every effect for which `waits` gives seconds, that many after its start.
+    fn follow(
+        &self,
+        timeline: &Timeline,
+        waits: &impl Fn(&Effect) -> Option<f32>,
+        base: Rect,
+        now: f64,
+    ) -> Pose {
         let mut pose = Pose {
-            is_visible: !Self::starts_hidden(timeline, shape, part),
+            is_visible: !Self::starts_hidden(timeline, waits),
             ..Pose::default()
         };
         let mut masks = Vec::new();
@@ -213,19 +261,17 @@ impl Playing {
             let is_past = self.started[i + 1..]
                 .iter()
                 .any(|s| s.trigger == started.trigger);
-            let mut order: Vec<&Effect> = step
-                .effects
-                .iter()
-                .filter(|e| e.shape == shape && covers(e.part, part))
-                .collect();
-            order.sort_by(|a, b| a.begin.total_cmp(&b.begin));
-            for effect in order {
+            let own = step.effects.iter();
+            let own = own.filter_map(|e| Some((e, e.begin + waits(e)?)));
+            let mut order: Vec<(&Effect, f32)> = own.collect();
+            order.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (effect, begin) in order {
                 let goes_on = effect.is_endless()
                     && !self.is_still
                     && !(started.is_over && effect.until_click);
-                let is_over =
-                    !goes_on && (started.is_over || self.is_still || time >= effect.end());
-                if !is_over && time < effect.begin {
+                let is_over = !goes_on
+                    && (started.is_over || self.is_still || time >= begin + effect.pace.length());
+                if !is_over && time < begin {
                     continue;
                 }
                 match (is_over, effect.class) {
@@ -233,11 +279,7 @@ impl Playing {
                     // What left is gone. When it comes back, it does so at its own place.
                     (true, Class::Exit) => pose.is_visible = false,
                     _ => {
-                        let time = if is_over {
-                            f32::INFINITY
-                        } else {
-                            time - effect.begin
-                        };
+                        let time = if is_over { f32::INFINITY } else { time - begin };
                         let at = effect.pace.at(time) * effect.pace.duration;
                         play(&effect.acts, at, is_over, base, &mut pose, &mut masks);
                     }
@@ -336,10 +378,12 @@ fn play(
             }
             Change::Turn { from, by } => pose.turn = from.unwrap_or(pose.turn) + by * share,
             Change::Move(path) => pose.shift = path.at(share),
-            Change::Color { paint, to } => {
-                pose.colors
-                    .retain(|(own, _, share)| own != paint || *share >= 1.0);
-                pose.colors.push((*paint, *to, share));
+            Change::Color { paint, to, jumps } => {
+                pose.dress
+                    .recolor(*paint, *to, if *jumps { 1.0 } else { share });
+            }
+            Change::Style { to, jumps } => {
+                pose.dress.restyle(to, if *jumps { 1.0 } else { share });
             }
             Change::Wait => {}
         }
@@ -355,6 +399,8 @@ fn get(pose: &Pose, property: Property, base: Rect) -> f32 {
         Property::Height => base.h * pose.scale.1,
         Property::Turn => pose.turn,
         Property::Opacity => pose.opacity,
+        Property::Lean => pose.lean.0,
+        Property::LeanDown => pose.lean.1,
     }
 }
 
@@ -368,6 +414,8 @@ fn set(pose: &mut Pose, property: Property, value: f32, base: Rect) {
         Property::Height => pose.scale.1 = size(base.h),
         Property::Turn => pose.turn = value,
         Property::Opacity => pose.opacity = value,
+        Property::Lean => pose.lean.0 = value.clamp(-10.0, 10.0),
+        Property::LeanDown => pose.lean.1 = value.clamp(-10.0, 10.0),
     }
 }
 
@@ -389,6 +437,8 @@ fn value_at(keys: &[Key], share: f32, jumps: bool, base: Rect, pose: &Pose) -> O
     };
     let next = keys.iter().position(|key| key.at > share);
     let (last, next) = match next {
+        // A swing goes past the end, the way the last stretch went.
+        None if share > 1.0 && keys.len() > 1 => (&keys[keys.len() - 2], keys.last()),
         Some(0) => (keys.first()?, None),
         Some(i) => (&keys[i - 1], keys.get(i)),
         None => (keys.last()?, None),
@@ -415,20 +465,4 @@ fn value_at(keys: &[Key], share: f32, jumps: bool, base: Rect, pose: &Pose) -> O
         }),
         None => Some(value),
     }
-}
-
-/// Colors that the parts of a slide change to, so that they can be drawn before the show.
-pub(crate) fn colors_of(timeline: &Timeline) -> HashMap<String, Vec<(Paint, Color)>> {
-    let mut out: HashMap<String, Vec<(Paint, Color)>> = HashMap::new();
-    for effect in timeline.effects() {
-        for act in effect.acts.iter().chain(&effect.after) {
-            if let Change::Color { paint, to } = act.change {
-                let list = out.entry(effect.shape.clone()).or_default();
-                if !list.contains(&(paint, to)) {
-                    list.push((paint, to));
-                }
-            }
-        }
-    }
-    out
 }

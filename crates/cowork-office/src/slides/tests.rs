@@ -6,6 +6,7 @@ use crate::render::{RasterOptions, encode_png, rasterize};
 mod copying;
 mod filming;
 mod moving;
+mod spelling;
 
 /// Draws every slide of `COWORK_SLIDES_IN` into the folder `COWORK_SLIDES_OUT` for checking by eye.
 /// A .json file holds a deck to create under "create", and operations for it, or for the file named

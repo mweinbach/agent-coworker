@@ -8,9 +8,10 @@ use crate::slides::motion::form::timing_of;
 use crate::slides::motion::presets::Wish;
 use crate::slides::motion::transition::{NewTransition, find as find_transition};
 use crate::slides::motion::write::{
-    Entry, clear, entries, new_effect, next_group, put_entries, sequence, set_repeat, stretch,
+    Entry, clear, entries, new_effect, next_group, put_entries, sequence, set_bounce, set_repeat,
+    set_spread, stretch,
 };
-use crate::slides::motion::{Cause, Class, Effect, EffectKind, Part, Row, Start, Timeline};
+use crate::slides::motion::{Cause, Class, Effect, EffectKind, Part, Row, Start, Timeline, Unit};
 use crate::slides::xml::Element;
 
 /// One line of the animation list, with where its effects are in their sequence.
@@ -91,6 +92,79 @@ impl Timing {
             }
             if let Some(repeat) = self.repeat {
                 set_repeat(entry, repeat);
+            }
+        }
+    }
+}
+
+/// How words, letters, and the end of a movement are timed. What is `None` stays.
+struct Detail {
+    /// `Some(None)` moves the text as one.
+    spread: Option<Option<(Unit, f32)>>,
+    /// The share of the time that it swings.
+    bounce: Option<f32>,
+}
+
+impl Detail {
+    /// `old` is how the effect was, and `kind` and `seconds` how it will be.
+    fn read(
+        args: &Args<'_>,
+        old: Option<&Row<'_>>,
+        kind: Option<EffectKind>,
+        seconds: f32,
+    ) -> Result<Self, String> {
+        let units = Unit::ALL.map(Unit::name);
+        let unit = args.choice("text_by", &["whole", units[0], units[1]])?;
+        let delay = args.size("text_delay")?;
+        if delay.is_some_and(|share| share > 100.0) {
+            return Err("'text_delay' is in percent and can be at most 100.".into());
+        }
+        let was = old.and_then(|row| {
+            let own = row.spread()?;
+            let length = row.first().pace.duration;
+            Some((own.unit, if length > 0.0 { own.gap / length } else { 0.1 }))
+        });
+        // An effect that is new here goes through the text in its own way.
+        let old_kind = old.and_then(Row::kind).map(|(kind, _)| kind.name);
+        let usual = kind.filter(|kind| Some(kind.name) != old_kind);
+        let usual = usual.and_then(EffectKind::spread);
+        let chosen = Unit::ALL.into_iter().find(|u| Some(u.name()) == unit);
+        let spread = match (unit, delay) {
+            (None, None) => usual.map(Some),
+            (Some("whole"), _) => Some(None),
+            _ => {
+                let was = was.or(usual);
+                let unit = chosen.or(was.map(|(unit, _)| unit));
+                let unit = unit.ok_or("Give 'text_by', word or letter, with 'text_delay'.")?;
+                let share = delay.map(|share| share / 100.0);
+                let share = share.or(was.map(|(_, share)| share)).unwrap_or(0.1);
+                Some(Some((unit, share)))
+            }
+        };
+        let can_bounce = kind.is_some_and(EffectKind::can_bounce);
+        let bounce = match args.size("bounce_end")? {
+            Some(own) if own > 0.0 && !can_bounce => {
+                return Err("'bounce_end' is only for fly, spin, grow_shrink, and paths.".into());
+            }
+            Some(own) if own > seconds => {
+                return Err("'bounce_end' can't take longer than the animation.".into());
+            }
+            Some(own) => Some((own / seconds.max(0.001)).min(0.95)),
+            None => {
+                let was = old.map(|row| row.first().bounce);
+                was.filter(|share| *share > 0.0 && can_bounce)
+            }
+        };
+        Ok(Self { spread, bounce })
+    }
+
+    fn write(&self, entries: &mut [Entry]) {
+        for entry in entries {
+            if let Some(spread) = self.spread {
+                set_spread(entry, spread);
+            }
+            if let Some(share) = self.bounce {
+                set_bounce(entry, share);
             }
         }
     }
@@ -289,6 +363,7 @@ impl Editor<'_> {
         let trigger = self.cause(args, &part, None)?;
         let mut new = self.effects(&part, &id, &wish, &parts, None)?;
         timing.write(&mut new, wish.seconds);
+        Detail::read(args, None, Some(wish.kind), wish.seconds)?.write(&mut new);
         self.give_sound(args, &part, &mut new)?;
         let timeline = self.timeline(&part)?;
         let mut list = self.entries(&part, &timeline, trigger.as_ref())?;
@@ -298,8 +373,16 @@ impl Editor<'_> {
         };
         list.splice(at..at, new);
         put_entries(self.root(&part)?, trigger.as_ref(), list)?;
+        self.settle(&part, trigger.as_ref())?;
         self.remember(args, Named::Shape(part.clone(), id.clone()))?;
         self.told(&part, trigger.as_ref(), at)
+    }
+
+    /// Writes the waits again, once it is known how long repeats, words, and letters take.
+    fn settle(&mut self, part: &str, trigger: Option<&Cause>) -> Result<(), String> {
+        let timeline = self.timeline(part)?;
+        let list = self.entries(part, &timeline, trigger)?;
+        put_entries(self.root(part)?, trigger, list)
     }
 
     /// What starts an animation when it is not the next click. `old` is what did before.
@@ -353,13 +436,15 @@ impl Editor<'_> {
 
     fn change_one(&mut self, args: &Args<'_>, part: &str) -> Result<Value, String> {
         let timeline = self.timeline(part)?;
-        let (_, place) = self.animation(args, &timeline)?;
+        let (number, place) = self.animation(args, &timeline)?;
         let trigger = place.trigger.as_ref();
         let mut list = self.entries(part, &timeline, trigger)?;
+        let mut new_kind = None;
         let effects = effects_of(&timeline, trigger);
         let mut range = place.from..place.from + place.count;
         let first = effects[place.from];
         let mut timing = Timing::read(args)?;
+        let mut seconds = timing.duration.unwrap_or(first.pace.duration);
         let by_paragraph = args.flag("by_paragraph")?;
         let changes_effect = [
             "effect",
@@ -390,6 +475,7 @@ impl Editor<'_> {
             if let Some(seconds) = timing.duration.take() {
                 wish.seconds = seconds.max(0.001);
             }
+            (new_kind, seconds) = (Some(wish.kind), wish.seconds);
             let was_split = first.part != Part::Whole;
             let parts = match by_paragraph {
                 Some(split) => self.parts(part, &first.shape, split)?,
@@ -411,10 +497,15 @@ impl Editor<'_> {
         } else {
             timing.write(&mut list[range.clone()], first.pace.duration);
         }
+        let rows = timeline.rows();
+        let row = rows.get(number - 1);
+        let kind = Wish::of(first, &list[range.start].node).map(|wish| wish.kind);
+        Detail::read(args, row, new_kind.or(kind), seconds)?.write(&mut list[range.clone()]);
         self.give_sound(args, part, &mut list[range.clone()])?;
         let other = self.cause(args, part, trigger)?;
         if other == place.trigger {
             put_entries(self.root(part)?, trigger, list)?;
+            self.settle(part, trigger)?;
             return self.told(part, trigger, place.from);
         }
         // It goes to the end of what the other click starts.
@@ -425,6 +516,7 @@ impl Editor<'_> {
         let at = list.len();
         list.extend(own);
         put_entries(self.root(part)?, other.as_ref(), list)?;
+        self.settle(part, other.as_ref())?;
         self.told(part, other.as_ref(), at)
     }
 

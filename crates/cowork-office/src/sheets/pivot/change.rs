@@ -115,6 +115,12 @@ pub struct FieldWish {
     pub show_empty: Option<bool>,
     #[serde(default, deserialize_with = "present")]
     pub group: Option<Option<GroupWish>>,
+    /// The form of its labels, as for the whole table.
+    pub layout: Option<String>,
+    /// Whether its subtotals stand at the "top" or "bottom" of their items.
+    pub subtotals_at: Option<String>,
+    pub repeat_labels: Option<bool>,
+    pub blank_lines: Option<bool>,
 }
 
 /// What should be different. What is not given stays as it is.
@@ -557,6 +563,7 @@ fn item_places(pivot: &Pivot, field: usize, labels: &[Label]) -> Result<Vec<usiz
 
 fn change_field(pivot: &mut Pivot, name: &str, wish: &FieldWish) -> Result<(), String> {
     let field = find(pivot, name)?;
+    change_form(&mut pivot.fields[field], wish)?;
     if let Some(caption) = &wish.caption {
         let taken = caption
             .as_ref()
@@ -1006,12 +1013,7 @@ pub fn apply(pivot: &mut Pivot, wish: &Wish) -> Result<(), String> {
         add_calculated(pivot, name, formula)?;
     }
     if let Some(layout) = &wish.layout {
-        let (compact, outline) = match layout.as_str() {
-            "compact" => (true, true),
-            "outline" => (false, true),
-            "tabular" => (false, false),
-            _ => return Err("\"layout\" is \"compact\", \"outline\", or \"tabular\".".into()),
-        };
+        let (compact, outline) = form(layout)?;
         pivot.compact = compact;
         pivot.outline = outline;
         for field in &mut pivot.fields {
@@ -1194,6 +1196,32 @@ pub fn rebase(
     new.cache = cache;
     place_values(&mut new);
     (new, gone)
+}
+
+/// Whether labels share a column, and whether groups start on a row of their own.
+fn form(layout: &str) -> Result<(bool, bool), String> {
+    match layout {
+        "compact" => Ok((true, true)),
+        "outline" => Ok((false, true)),
+        "tabular" => Ok((false, false)),
+        _ => Err("\"layout\" is \"compact\", \"outline\", or \"tabular\".".into()),
+    }
+}
+
+/// Changes how the labels and subtotals of one field stand.
+fn change_form(own: &mut PivotField, wish: &FieldWish) -> Result<(), String> {
+    if let Some(layout) = &wish.layout {
+        (own.compact, own.outline) = form(layout)?;
+    }
+    match wish.subtotals_at.as_deref() {
+        None => {}
+        Some("top") => own.subtotal_on_top = true,
+        Some("bottom") => own.subtotal_on_top = false,
+        Some(_) => return Err("\"subtotals_at\" is \"top\" or \"bottom\".".into()),
+    }
+    own.repeat_labels = wish.repeat_labels.unwrap_or(own.repeat_labels);
+    own.blank_line = wish.blank_lines.unwrap_or(own.blank_line);
+    Ok(())
 }
 
 #[cfg(test)]

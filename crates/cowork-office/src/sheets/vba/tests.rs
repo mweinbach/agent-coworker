@@ -1,6 +1,12 @@
+mod events;
 mod excel;
+mod form_runs;
 mod forms;
 mod language;
+mod lists;
+mod macros;
+mod pivots;
+mod words;
 
 use std::time::Duration;
 

@@ -8,13 +8,13 @@ use super::super::fault::{Fault, Res};
 use super::super::machine::Machine;
 use super::super::objects::Object;
 use super::super::value::Value;
+use super::filters::{FilterOf, FilterThing};
+use super::pivots::PivotThing;
 use super::{By, Range, SheetKind, Thing, color_number, color_text, no_member, object};
 use crate::sheets::formula::rewrite::quote_sheet;
 use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, Visibility};
 
 const PROTECTION: &str = "Protection of sheets and workbooks was left as it is.";
-
-const NO_PIVOTS: &str = "Macros cannot make or change pivot tables here.";
 
 impl Machine<'_> {
     pub(super) fn workbook_get(&mut self, name: &str, args: &Args) -> Res {
@@ -26,7 +26,8 @@ impl Machine<'_> {
             "worksheets" => self.sheet_list(SheetKind::Worksheets, args),
             "charts" => self.sheet_list(SheetKind::Charts, args),
             "activesheet" => object(Thing::Sheet(self.excel.active)),
-            "pivotcaches" => Err(Fault::with(438, NO_PIVOTS)),
+            "pivotcaches" => object(Thing::Pivot(PivotThing::Caches)),
+            "refreshall" => self.refresh_all(),
             "names" => {
                 if args.is_empty() {
                     return object(Thing::Names);
@@ -60,7 +61,7 @@ impl Machine<'_> {
             "sendmail" | "sendforreview" | "followhyperlink" => {
                 self.refuse(&format!("use the internet or mail (Workbook.{name})"))
             }
-            "refreshall" | "connections" | "queries" | "updatelink" | "linksources" => {
+            "connections" | "queries" | "updatelink" | "linksources" => {
                 self.refuse(&format!("load data from outside (Workbook.{name})"))
             }
             "vbproject" => self.refuse("change macros (Workbook.VBProject)"),
@@ -262,6 +263,7 @@ impl Machine<'_> {
                 Ok(Value::Empty)
             }
             "delete" => {
+                self.before_delete(id)?;
                 self.excel.book.delete_sheet(id)?;
                 if self.excel.active == id {
                     let next = index.min(self.excel.book.model.sheets.len() - 1);
@@ -306,26 +308,26 @@ impl Machine<'_> {
             "listobjects" => self.tables_get(id, "item", args),
             "chartobjects" if args.is_empty() => object(Thing::Drawings(id, true)),
             "chartobjects" => self.drawings_get(id, true, "item", args),
-            "pivottables" | "pivottablewizard" => Err(Fault::with(438, NO_PIVOTS)),
+            "pivottables" => object(Thing::Pivot(PivotThing::Tables(id))),
+            "pivottablewizard" => self.pivot_wizard(args),
             "shapes" if args.is_empty() => object(Thing::Drawings(id, false)),
             "shapes" => self.drawings_get(id, false, "item", args),
             "hyperlinks" => object(Thing::Links(id, None)),
+            "outline" => object(Thing::Outline(id)),
             "sort" => object(Thing::Sort(id, None)),
             "pagesetup" => object(Thing::Page(id)),
             "autofilter" => Ok(match self.excel.book.model.sheets[index].auto_filter {
-                Some(_) => Object::excel(Thing::Filter(id)),
+                Some(_) => Object::excel(Thing::Filter(FilterThing::Whole(FilterOf {
+                    sheet: id,
+                    table: None,
+                }))),
                 None => Value::Nothing,
             }),
             "autofiltermode" => Ok(self.excel.book.model.sheets[index]
                 .auto_filter
                 .is_some()
                 .into()),
-            "filtermode" => Ok(self
-                .excel
-                .filters
-                .get(&id)
-                .is_some_and(super::order::Filtered::is_active)
-                .into()),
+            "filtermode" => Ok(self.is_filter_on(id)?.into()),
             "showalldata" => {
                 self.clear_filter(id)?;
                 Ok(Value::Empty)

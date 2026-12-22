@@ -489,6 +489,12 @@ impl Editor<'_> {
             .into_iter()
             .filter_map(|col| Some((col, xml.cell(before, col)?.index("s").filter(|s| *s > 0)?)))
             .collect();
+        // Rows added inside of a group belong to it.
+        let level = |row: u32| xml.row(row).and_then(|r| r.element.index("outlineLevel"));
+        let level = level(before).min(level(shift.at + shift.count));
+        if let Some(level) = level.filter(|l| *l > 0) {
+            look.set_attr("outlineLevel", &level.to_string());
+        }
         if styles.is_empty() && look.attrs().next().is_none() {
             return Ok(());
         }

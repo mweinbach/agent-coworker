@@ -8,7 +8,6 @@ use super::super::eval::Args;
 use super::super::fault::{Fault, Res};
 use super::super::machine::Machine;
 use super::super::value::Value;
-use super::order::Filtered;
 use super::{By, Range, Thing, from_model, no_member, object};
 use crate::sheets::formula::rewrite::{Shift, copy_shift};
 use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, Sheet};
@@ -103,6 +102,12 @@ impl Machine<'_> {
             "replace" => self.replace(range, args),
             "specialcells" => self.special_cells(range, args),
             "texttocolumns" => self.text_to_columns(range, args),
+            "advancedfilter" => self.advanced_filter(range, args),
+            "subtotal" => self.subtotal(range, args),
+            "removesubtotal" => self.remove_subtotal(range),
+            "consolidate" => self.consolidate(range, args),
+            "goalseek" => self.goal_seek(range, args),
+            "dataseries" => self.data_series(range, args),
             "merge" => {
                 let [across] = args.bind(["across"])?;
                 let across = self.truth(&across, false)?;
@@ -187,12 +192,9 @@ impl Machine<'_> {
                 Ok(Value::Empty)
             }
             "show" | "dirty" => Ok(Value::Empty),
-            "group" | "ungroup" | "autooutline" | "clearoutline" => {
-                args.all();
-                self.excel
-                    .note("Rows and columns were not grouped, since that cannot be done here.");
-                Ok(Value::Bool(true))
-            }
+            "group" if self.group_pivot(range, Some(args))? => Ok(Value::Bool(true)),
+            "ungroup" if self.group_pivot(range, None)? => Ok(Value::Bool(true)),
+            "group" | "ungroup" | "autooutline" | "clearoutline" => self.outline_do(range, name, args),
             "printout" | "printpreview" => self.refuse("print (Range.PrintOut)"),
             "exportasfixedformat" => self.refuse("write other files (Range.ExportAsFixedFormat)"),
             "speak" => self.refuse("speak (Range.Speak)"),
@@ -245,12 +247,7 @@ impl Machine<'_> {
     /// The areas that are copied. Rows that a filter hides stay out.
     fn copied(&mut self, range: &Range) -> Res<Vec<Area>> {
         let areas = range.all()?;
-        if !self
-            .excel
-            .filters
-            .get(&range.sheet)
-            .is_some_and(Filtered::is_active)
-        {
+        if !self.is_filter_on(range.sheet)? {
             return Ok(areas);
         }
         Ok(visible_rows(self.excel.book.sheet(range.sheet)?, &areas))
@@ -644,6 +641,13 @@ impl Machine<'_> {
     }
 
     pub(super) fn clear_contents(&mut self, id: u32, area: Area) -> Res<()> {
+        let sheet = self.excel.book.sheet(id)?;
+        if sheet.pivots.iter().any(|p| p.frame().touches(area)) {
+            // Whole pivot tables go with their cells.
+            let name = self.excel.book.name(id, area)?;
+            let op = json!({"op": "clear", "range": name, "what": "contents"});
+            return self.excel.book.apply(op);
+        }
         let sheet = self.excel.book.sheet(id)?;
         let rows = sheet.rows.range(area.top..=area.bottom);
         let filled: Vec<(u32, u32)> = rows

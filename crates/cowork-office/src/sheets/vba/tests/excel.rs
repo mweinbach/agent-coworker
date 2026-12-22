@@ -10,15 +10,15 @@ use crate::sheets::vba::sample::with_macros;
 use crate::sheets::write::blank_xlsx;
 
 /// A workbook with macros, two sheets, and a small table of data.
-fn sales(code: &str) -> Vec<u8> {
+pub(super) fn sales(code: &str) -> Vec<u8> {
+    sales_with(&[("Module1", Standard, code)])
+}
+
+pub(super) fn sales_with(modules: &super::Modules) -> Vec<u8> {
+    let documents = ["ThisWorkbook", "Sheet1", "Sheet2"].map(|name| (name, Document, ""));
     let xlsm = with_macros(
         &blank_xlsx(&["Data".into(), "Other".into()]).unwrap(),
-        &[
-            ("ThisWorkbook", Document, ""),
-            ("Sheet1", Document, ""),
-            ("Sheet2", Document, ""),
-            ("Module1", Standard, code),
-        ],
+        &[&documents, modules].concat(),
     )
     .unwrap();
     let rows = serde_json::json!([
@@ -32,22 +32,22 @@ fn sales(code: &str) -> Vec<u8> {
     save(&xlsm, &ops)
 }
 
-fn save(bytes: &[u8], ops: &serde_json::Value) -> Vec<u8> {
+pub(super) fn save(bytes: &[u8], ops: &serde_json::Value) -> Vec<u8> {
     let ops = parse_ops(ops).unwrap_or_else(|e| panic!("{e}: {ops}"));
     edit_file(bytes, "a.xlsm", "a.xlsm", &ops, None)
         .unwrap_or_else(|e| panic!("{e}: {ops:?}"))
         .bytes
 }
 
-struct Ran {
-    book: Workbook,
-    bytes: Vec<u8>,
-    outcome: Outcome,
-    lines: Vec<String>,
-    shown: Vec<String>,
+pub(super) struct Ran {
+    pub book: Workbook,
+    pub bytes: Vec<u8>,
+    pub outcome: Outcome,
+    pub lines: Vec<String>,
+    pub shown: Vec<String>,
 }
 
-fn run_on(bytes: &[u8], host: TestHost) -> Result<Ran, Fault> {
+pub(super) fn run_on(bytes: &[u8], host: TestHost) -> Result<Ran, Fault> {
     let mut host = host;
     let outcome = run_macro(bytes, "Sales.xlsm", "Main", &mut host, TEST_LIMITS)?;
     let bytes = if outcome.ops.is_empty() {
@@ -65,13 +65,13 @@ fn run_on(bytes: &[u8], host: TestHost) -> Result<Ran, Fault> {
     })
 }
 
-fn run(code: &str) -> Ran {
+pub(super) fn run(code: &str) -> Ran {
     let code = format!("Sub Main()\n{code}\nEnd Sub");
     run_on(&sales(&code), TestHost::default()).unwrap_or_else(|f| panic!("{f}"))
 }
 
 /// What the cells of an area show, with "|" between cells and "/" between rows.
-fn cells(book: &Workbook, sheet: &str, area: &str) -> String {
+pub(super) fn cells(book: &Workbook, sheet: &str, area: &str) -> String {
     let sheet = &book.sheets[book.sheet_index(sheet).unwrap()];
     let area = Area::parse(area).unwrap();
     let row = |r: u32| {
@@ -91,7 +91,7 @@ fn cells(book: &Workbook, sheet: &str, area: &str) -> String {
         .join("/")
 }
 
-fn formula(book: &Workbook, sheet: &str, cell: &str) -> String {
+pub(super) fn formula(book: &Workbook, sheet: &str, cell: &str) -> String {
     let at = Area::parse(cell).unwrap();
     let sheet = &book.sheets[book.sheet_index(sheet).unwrap()];
     let cell = sheet.cell(at.top, at.left);

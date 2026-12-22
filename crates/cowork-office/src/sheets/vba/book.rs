@@ -62,21 +62,38 @@ pub struct Book<'a> {
     /// gone are taken out.
     ranges: (Vec<(u32, WeakAreas)>, usize),
     new_cells: usize,
+    /// The cells that got new contents, by sheet, while events want to know about them.
+    touched: Option<Vec<(u32, Area)>>,
+    /// How many cells were written.
+    writes: u64,
 }
+
+/// What macros remember of a workbook while its file is changed and opened again.
+#[derive(Default)]
+pub struct Known {
+    /// The number, the part, and the name of each sheet.
+    sheets: Vec<(u32, String, String)>,
+    next_id: u32,
+    ranges: Vec<(u32, WeakAreas)>,
+}
+
+/// More changed places than this are taken as one large one.
+const MAX_TOUCHED: usize = 1_000;
 
 fn failed(text: String) -> Box<Fault> {
     Fault::excel(text)
 }
 
 impl<'a> Book<'a> {
-    pub fn open(bytes: &'a [u8]) -> Result<Self, String> {
+    pub fn open(bytes: &'a [u8], known: Known) -> Result<Self, String> {
         let mut file = LiveEdit::open(bytes)?;
         let model = file.read()?;
-        let ids: Vec<u32> = (0..model.sheets.len() as u32).collect();
+        let (ids, next_id) = known.number(&model);
+        let limit = (known.ranges.len() * 2).max(1024);
         let mut book = Self {
             bytes,
             file,
-            next_id: ids.len() as u32,
+            next_id,
             ids,
             model,
             log: Vec::new(),
@@ -89,11 +106,89 @@ impl<'a> Book<'a> {
             has_spills: false,
             arrays: Vec::new(),
             styles: HashMap::new(),
-            ranges: (Vec::new(), 1024),
+            ranges: (known.ranges, limit),
             new_cells: 0,
+            touched: None,
+            writes: 0,
         };
         book.scan();
         Ok(book)
+    }
+
+    /// What the next book of the same workbook has to know.
+    pub fn known(&mut self) -> Known {
+        let sheets = self.ids.iter().zip(&self.model.sheets);
+        Known {
+            sheets: sheets
+                .map(|(id, s)| (*id, s.part.clone(), s.name.clone()))
+                .collect(),
+            next_id: self.next_id,
+            ranges: std::mem::take(&mut self.ranges.0),
+        }
+    }
+
+    /// Another value after every change of cells.
+    pub fn stamp(&self) -> (usize, u64) {
+        (self.log.len(), self.writes)
+    }
+
+    /// Whether anything was changed, so that the file is not the same any more.
+    pub fn is_changed(&self) -> bool {
+        !self.log.is_empty() || !self.cells.is_empty() || !self.looks.is_empty()
+    }
+
+    /// Starts or stops to keep the cells that change.
+    pub fn track(&mut self, is_on: bool) {
+        self.touched = is_on.then(Vec::new);
+    }
+
+    /// The cells that changed since the last time, or none while nobody asked for them.
+    pub fn take_touched(&mut self) -> Vec<(u32, Area)> {
+        self.touched.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    pub fn has_touched(&self) -> bool {
+        self.touched.as_ref().is_some_and(|t| !t.is_empty())
+    }
+
+    /// Keeps cells that change. Those next to each other become one area.
+    fn remember_touched(&mut self, id: u32, area: Area) {
+        let Some(touched) = &mut self.touched else {
+            return;
+        };
+        let is_full = touched.len() >= MAX_TOUCHED;
+        if let Some((sheet, last)) = touched.last_mut()
+            && *sheet == id
+        {
+            let joined = last.union(area);
+            if is_full || joined.cells() <= last.cells() + area.cells() {
+                *last = joined;
+                // Whole rows that are complete are joined too.
+                if let [.., (sheet_before, before), (_, last)] = touched.as_mut_slice()
+                    && *sheet_before == id
+                    && before.union(*last).cells() == before.cells() + last.cells()
+                {
+                    *before = before.union(*last);
+                    touched.pop();
+                }
+                return;
+            }
+        }
+        touched.push((id, area));
+    }
+
+    /// The same for an operation. It is asked before the operation is applied, while its sheet
+    /// still has its name.
+    fn remember_operation(&mut self, op: &Json) {
+        if self.touched.is_none() {
+            return;
+        }
+        for (sheet, area) in super::changes::changed_cells(op) {
+            let index = sheet.and_then(|name| self.model.sheet_index(&name));
+            if let Some(index) = index {
+                self.remember_touched(self.ids[index], area);
+            }
+        }
     }
 
     pub fn id(&self, index: usize) -> u32 {
@@ -224,6 +319,8 @@ impl<'a> Book<'a> {
             self.has_formulas = true;
         }
         self.touch(index, Area::cell(row, col));
+        self.remember_touched(id, Area::cell(row, col));
+        self.writes += 1;
         self.cells.insert((id, row, col), json);
         if let Some(format) = new_format.filter(|_| is_general) {
             let look = Map::from_iter([("number_format".to_owned(), Json::String(format))]);
@@ -474,6 +571,7 @@ impl<'a> Book<'a> {
             self.reopen()?;
             return Err(failed(error));
         }
+        self.remember_operation(&op);
         self.log.push(op);
         self.applied = self.log.len();
         self.reload()?;
@@ -563,9 +661,10 @@ impl<'a> Book<'a> {
     }
 
     /// All operations, after making sure that they can be applied.
-    pub fn finish(mut self) -> Res<Vec<Json>> {
+    pub fn finish(&mut self) -> Res<Vec<Json>> {
         self.catch_up()?;
-        let ops: Vec<Json> = self.log.into_iter().filter(|op| !op.is_null()).collect();
+        let ops = self.log.iter().filter(|op| !op.is_null());
+        let ops: Vec<Json> = ops.cloned().collect();
         if ops.len() > MAX_OPS {
             return Err(Fault::limit("The macro makes too many changes."));
         }
@@ -584,6 +683,7 @@ impl<'a> Book<'a> {
         let op = json!({"op": name, "sheet": sheet, "at": shift.at + 1, "count": shift.count});
         if self.can_shift_here(id, shift)? {
             self.flush();
+            self.remember_operation(&op);
             self.log.push(op);
             self.shift_here(id, shift)?;
         } else {
@@ -648,6 +748,9 @@ impl<'a> Book<'a> {
         }
         if let (false, Some(mut new)) = (shift.delete, above) {
             new.hidden = false;
+            new.collapsed = false;
+            let next = sheet.rows.get(shift.at + shift.count);
+            new.level = new.level.min(next.map_or(0, |r| r.level));
             new.cells.retain(|c| c.1.style != 0);
             for (_, cell) in &mut new.cells {
                 *cell = Cell {
@@ -729,6 +832,7 @@ impl<'a> Book<'a> {
             return self.apply(op);
         };
         self.flush();
+        self.remember_operation(&op);
         self.log.push(op);
         self.copy_here(from, (to.0, target), what)
     }
@@ -976,6 +1080,31 @@ impl<'a> Book<'a> {
     }
 }
 
+impl Known {
+    /// Gives the sheets of a workbook the numbers that they had before.
+    fn number(&self, model: &Workbook) -> (Vec<u32>, u32) {
+        let mut next = self.next_id;
+        let mut left: Vec<_> = self.sheets.iter().collect();
+        let mut take = |fits: &dyn Fn(&(u32, String, String)) -> bool| {
+            let at = left.iter().position(|known| fits(known))?;
+            Some(left.remove(at).0)
+        };
+        let by_part: Vec<Option<u32>> = model
+            .sheets
+            .iter()
+            .map(|s| take(&|known| known.1 == s.part))
+            .collect();
+        let ids = by_part.into_iter().zip(&model.sheets).map(|(id, sheet)| {
+            id.or_else(|| take(&|known| known.2 == sheet.name))
+                .unwrap_or_else(|| {
+                    next += 1;
+                    next - 1
+                })
+        });
+        (ids.collect(), next)
+    }
+}
+
 fn changed_span(
     old: Option<&ColumnSpan>,
     first: u32,
@@ -988,6 +1117,8 @@ fn changed_span(
         last,
         width: width.or(old.and_then(|o| o.width)),
         hidden: hidden.unwrap_or(old.is_some_and(|o| o.hidden)),
+        level: old.map_or(0, |o| o.level),
+        collapsed: old.is_some_and(|o| o.collapsed),
         style: old.and_then(|o| o.style),
     }
 }

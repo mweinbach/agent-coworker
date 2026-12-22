@@ -3,7 +3,7 @@
 use serde_json::{Map, Value as Json};
 
 use super::super::book::{MAX_WRITE, Written};
-use super::super::convert::{to_double, to_long};
+use super::super::convert::{to_double, to_long, to_text};
 use super::super::eval::Args;
 use super::super::fault::{Fault, Res};
 use super::super::machine::Machine;
@@ -107,6 +107,14 @@ impl Machine<'_> {
                 let all = range.all()?;
                 Ok(self.excel.range(id, all, By::Cells))
             }
+            // The cells of a row count along it, and not from row to row.
+            "cells" if range.by != By::Cells => {
+                let cells = Range {
+                    by: By::Cells,
+                    ..range.clone()
+                };
+                self.item(&cells, args)
+            }
             "cells" | "item" | "_default" => self.item(range, args),
             "rows" | "columns" => self.lines(range, name == "rows", args),
             "range" => {
@@ -202,6 +210,7 @@ impl Machine<'_> {
                     .excel
                     .cells(id, merged.unwrap_or(Area::cell(area.top, area.left))))
             }
+            "pivottable" | "pivotfield" | "pivotitem" => self.pivot_of_range(range, name),
             "hasformula" => self.common(range, |_, cell| {
                 Value::Bool(cell.is_some_and(|c| c.formula.is_some()))
             }),
@@ -322,7 +331,8 @@ impl Machine<'_> {
             }
             "locked" => Ok(Value::Bool(true)),
             "formulahidden" => Ok(Value::Bool(false)),
-            "outlinelevel" => Ok(Value::Long(1)),
+            "outlinelevel" => self.outline_level(range),
+            "showdetail" => self.detail_shown(range),
             _ => self.range_do(range, name, args),
         }
     }
@@ -622,7 +632,8 @@ impl Machine<'_> {
     ) -> Res<()> {
         if !args.is_empty() && matches!(name, "" | "item" | "cells" | "_default") {
             // `range(1, 2) = 5`
-            let cell = self.item(range, args)?;
+            let name = if name.is_empty() { "item" } else { name };
+            let cell = self.range_get(range, name, args)?;
             if let Value::Object(cell) = cell
                 && let Some(Thing::Range(cell)) = cell.as_excel()
             {
@@ -649,6 +660,11 @@ impl Machine<'_> {
             "numberformat" | "numberformatlocal" => {
                 let format = self.text(&value)?;
                 self.look(range, "number_format", format.into())
+            }
+            "outlinelevel" => self.set_outline_level(range, &value),
+            "showdetail" => {
+                let shows = self.truth(&value, true)?;
+                self.show_detail(range, shows)
             }
             "horizontalalignment"
             | "verticalalignment"
@@ -743,6 +759,7 @@ impl Machine<'_> {
         Ok(match value {
             Value::Empty | Value::Null | Value::Missing => Written::Empty,
             Value::Text(text) => Written::Typed(text.to_string()),
+            Value::Bytes(_) => Written::Typed(to_text(value)?.to_string()),
             Value::Bool(v) => Written::Bool(*v),
             Value::Error(code) => {
                 let error = error_of(*code).ok_or_else(|| Fault::new(13))?;

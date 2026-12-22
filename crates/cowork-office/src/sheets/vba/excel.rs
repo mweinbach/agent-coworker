@@ -1,22 +1,33 @@
 //! The objects of Excel that macros use, on top of the workbook in memory.
 
+mod advanced;
 mod application;
 mod charts;
 mod conditions;
+mod filters;
+pub mod events;
+pub mod schedule;
 mod looks;
 mod order;
+mod outline;
 mod page;
+mod pivot_fields;
+mod pivot_state;
+mod pivot_table;
+mod pivots;
 mod range;
 mod range_edit;
 mod range_find;
 mod sheets;
+mod solve;
 mod tables;
+mod totals;
 mod worksheet_function;
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::book::{Areas, Book};
+use super::book::{Areas, Book, Known};
 use super::convert::{to_long, to_text};
 use super::eval::Args;
 use super::fault::{Fault, Res, message};
@@ -25,7 +36,10 @@ use super::objects::{Content, Object};
 use super::value::Value;
 use crate::sheets::model::{self, Area, ErrorKind};
 use charts::NewChart;
-use order::{Filtered, Sorting};
+use filters::FilterThing;
+use order::Sorting;
+use pivot_state::OpenPivot;
+use pivots::PivotThing;
 
 /// How a range counts and what it gives one by one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,9 +114,13 @@ pub enum Thing {
     TableRows(String),
     TableRow(String, u32),
     TableStyle(String),
+    Outline(u32),
     Sort(u32, Option<String>),
     SortFields(u32),
-    Filter(u32),
+    /// One key of a sort, and the color that it looks for.
+    SortField(u32, usize),
+    SortColor(u32, usize),
+    Filter(FilterThing),
     Page(u32),
     /// Charts only, or all drawings of a sheet.
     Drawings(u32, bool),
@@ -117,6 +135,7 @@ pub enum Thing {
     AxisTitle(usize, i32),
     SeriesList(usize),
     Series(usize, usize),
+    Pivot(PivotThing),
     /// A part whose looks stay as they are, whatever the macro asks for.
     Decoration,
 }
@@ -136,7 +155,10 @@ pub struct Excel<'a> {
     /// Settings that change nothing here, but that a macro may read again.
     settings: HashMap<String, Value>,
     sorting: HashMap<u32, Sorting>,
-    filters: HashMap<u32, Filtered>,
+    /// The cells whose rows an advanced filter hides.
+    filters: HashMap<u32, Range>,
+    /// Orders that a macro made for sorting.
+    custom_lists: Vec<Vec<String>>,
     last_find: Option<range_find::Search>,
     charts: Vec<NewChart>,
     /// The charts and pictures that each sheet had at the start. New ones come after them.
@@ -144,8 +166,15 @@ pub struct Excel<'a> {
     active_chart: Option<Thing>,
     /// Old and new names of tables, for variables that still know the old one.
     renamed_tables: Vec<(String, String)>,
+    /// The same for the values of pivot tables, with the part of the pivot table before them.
+    renamed_values: Vec<(String, String, String)>,
+    /// The pivot table that is being changed.
+    open_pivot: Option<OpenPivot>,
     /// Things that were left out, for the person.
     pub notes: Vec<String>,
+    /// Nothing unless a person turned macros on for the workbook.
+    events: Option<events::Events>,
+    schedule: schedule::Schedule,
 }
 
 impl<'a> Excel<'a> {
@@ -170,11 +199,16 @@ impl<'a> Excel<'a> {
             settings: HashMap::new(),
             sorting: HashMap::new(),
             filters: HashMap::new(),
+            custom_lists: Vec::new(),
             last_find: None,
             charts: Vec::new(),
             active_chart: None,
             renamed_tables: Vec::new(),
+            renamed_values: Vec::new(),
+            open_pivot: None,
             notes: Vec::new(),
+            events: None,
+            schedule: schedule::Schedule::default(),
         }
     }
 
@@ -256,6 +290,93 @@ impl<'a> Excel<'a> {
             return selection.clone();
         }
         self.new_range(self.active, vec![Area::cell(0, 0)], By::Cells)
+    }
+}
+
+/// What macros keep of Excel between runs, while the workbook is changed by others.
+#[derive(Default)]
+pub struct Kept {
+    pub known: Known,
+    settings: HashMap<String, Value>,
+    selections: HashMap<u32, Range>,
+    renamed_tables: Vec<(String, String)>,
+    events: Option<events::Events>,
+    schedule: schedule::Schedule,
+}
+
+impl Excel<'_> {
+    pub fn keep(&mut self) -> Kept {
+        Kept {
+            known: self.book.known(),
+            settings: std::mem::take(&mut self.settings),
+            selections: std::mem::take(&mut self.selections),
+            renamed_tables: std::mem::take(&mut self.renamed_tables),
+            events: self.events.take(),
+            schedule: std::mem::take(&mut self.schedule),
+        }
+    }
+
+    pub fn go_on(&mut self, kept: Kept) {
+        self.settings = kept.settings;
+        self.selections = kept.selections;
+        // An undone change can have given a table its old name back.
+        let names = kept.renamed_tables.iter().map(|(old, _)| {
+            let new = kept.renamed_tables.iter().fold(old, |name, (from, to)| {
+                if from.eq_ignore_ascii_case(name) {
+                    to
+                } else {
+                    name
+                }
+            });
+            (old.clone(), new.clone())
+        });
+        let tables = || self.book.model.sheets.iter().flat_map(|s| &s.tables);
+        let has = |name: &str| tables().any(|t| t.name.eq_ignore_ascii_case(name));
+        self.renamed_tables = names.filter(|(old, new)| has(new) && !has(old)).collect();
+        self.schedule = kept.schedule;
+        self.events = kept.events;
+        self.book.track(self.events.is_some());
+    }
+
+    pub fn shown_sheet(&self) -> u32 {
+        self.active
+    }
+
+    /// Takes over which sheet is shown and which cells are chosen on it.
+    pub fn look_at(&mut self, sheet: &str, areas: &[Area]) {
+        let Some(index) = self.book.model.sheet_index(sheet) else {
+            return;
+        };
+        self.active = self.book.id(index);
+        let is_known = (self.selections.get(&self.active))
+            .is_some_and(|known| *known.areas.borrow() == *areas);
+        if !is_known && !areas.is_empty() {
+            let range = self.new_range(self.active, areas.to_vec(), By::Cells);
+            self.selections.insert(self.active, range);
+        }
+        self.see();
+    }
+}
+
+impl Thing {
+    /// Whether it still means the same after the workbook was opened again. Others are known by
+    /// their place in what one run did.
+    pub fn is_lasting(&self) -> bool {
+        match self {
+            Self::ChartTitle(chart) => chart.is_lasting(),
+            Self::Condition(_)
+            | Self::ConditionFont(_)
+            | Self::ConditionFill(_)
+            | Self::ConditionColor(..)
+            | Self::NewDrawing(_)
+            | Self::NewChart(_)
+            | Self::ChartLegend(_)
+            | Self::ChartAxis(..)
+            | Self::AxisTitle(..)
+            | Self::SeriesList(_)
+            | Self::Series(..) => false,
+            _ => true,
+        }
     }
 }
 
@@ -343,9 +464,11 @@ pub fn is_own(document: Option<&Rc<Object>>, name: &str) -> bool {
             "hyperlinks",
             "codename",
             "showalldata",
+            "pivottables",
             "activate",
             "select",
             "sort",
+            "outline",
         ]
         .contains(&name),
         Some(Thing::Workbook) => [
@@ -370,7 +493,7 @@ pub fn is_own(document: Option<&Rc<Object>>, name: &str) -> bool {
     }
 }
 
-const CLASSES: [&str; 52] = [
+const CLASSES: &[&str] = &[
     "application",
     "workbook",
     "workbooks",
@@ -379,6 +502,7 @@ const CLASSES: [&str; 52] = [
     "sheets",
     "range",
     "areas",
+    "outline",
     "font",
     "interior",
     "borders",
@@ -423,6 +547,14 @@ const CLASSES: [&str; 52] = [
     "colorscale",
     "databar",
     "top10",
+    "pivotcaches",
+    "pivotcache",
+    "pivottables",
+    "pivottable",
+    "pivotfields",
+    "pivotfield",
+    "pivotitems",
+    "pivotitem",
 ];
 
 pub fn is_class(name: &str) -> bool {
@@ -459,9 +591,12 @@ pub fn type_name(thing: &Thing) -> &'static str {
         Thing::TableRows(_) => "ListRows",
         Thing::TableRow(..) => "ListRow",
         Thing::TableStyle(_) => "TableStyle",
+        Thing::Outline(_) => "Outline",
         Thing::Sort(..) => "Sort",
         Thing::SortFields(_) => "SortFields",
-        Thing::Filter(_) => "AutoFilter",
+        Thing::SortField(..) => "SortField",
+        Thing::SortColor(..) => "SortOnValue",
+        Thing::Filter(part) => filters::type_name(part),
         Thing::Page(_) => "PageSetup",
         Thing::Drawings(_, true) => "ChartObjects",
         Thing::Drawings(_, false) => "Shapes",
@@ -474,6 +609,7 @@ pub fn type_name(thing: &Thing) -> &'static str {
         Thing::SeriesList(_) => "SeriesCollection",
         Thing::Series(..) => "Series",
         Thing::ConditionColor(..) => "FormatColor",
+        Thing::Pivot(part) => pivots::type_name(part),
         Thing::Decoration => "Format",
     }
 }
@@ -500,6 +636,7 @@ pub fn is_same(a: &Thing, b: &Thing) -> bool {
         (Thing::NewDrawing(a), Thing::NewDrawing(b)) | (Thing::NewChart(a), Thing::NewChart(b)) => {
             a == b
         }
+        (Thing::Pivot(a), Thing::Pivot(b)) => a == b,
         (Thing::Drawing(a, b, c), Thing::Drawing(d, e, f)) => (a, b, c) == (d, e, f),
         _ => false,
     }
@@ -543,11 +680,26 @@ fn color_text(value: &Value) -> Res<String> {
 impl Machine<'_> {
     /// Asks something of Excel for a member. An empty name is the default member.
     pub fn excel_get(&mut self, thing: &Thing, name: &str, args: &Args) -> Res {
-        self.get(thing, name, args)
-            .map_err(|fault| named(fault, thing, name))
+        let is_first = self.excel.enter();
+        let result = self
+            .get(thing, name, args)
+            .map_err(|fault| named(fault, thing, name));
+        self.leave(is_first, result)
+    }
+
+    /// Tells the events what a member did, unless it was used by another member.
+    fn leave<T>(&mut self, is_first: bool, result: Res<T>) -> Res<T> {
+        if is_first {
+            self.excel.set_inside(false);
+            if result.is_ok() {
+                self.tell_events()?;
+            }
+        }
+        result
     }
 
     fn get(&mut self, thing: &Thing, name: &str, args: &Args) -> Res {
+        self.leave_pivot(thing, name)?;
         match (thing, name) {
             (_, "application") => return Ok(Value::Object(self.excel.application())),
             // Who made it does not matter to a macro.
@@ -586,9 +738,12 @@ impl Machine<'_> {
                 "" | "name" => Ok(style.as_str().into()),
                 _ => no_member(),
             },
+            Thing::Outline(sheet) => self.outline_get(*sheet, name, args),
             Thing::Sort(sheet, table) => self.sort_get(*sheet, table.as_deref(), name, args),
             Thing::SortFields(sheet) => self.sort_fields_get(*sheet, name, args),
-            Thing::Filter(sheet) => self.filter_get(*sheet, name),
+            Thing::SortField(sheet, at) => self.sort_field_get(*sheet, *at, name, args),
+            Thing::SortColor(sheet, at) => self.sort_color_get(*sheet, *at, name),
+            Thing::Filter(part) => self.filter_get(part, name, args),
             Thing::Page(sheet) => self.page_get(*sheet, name),
             Thing::Drawings(sheet, only_charts) => {
                 self.drawings_get(*sheet, *only_charts, name, args)
@@ -606,6 +761,7 @@ impl Machine<'_> {
                 "formatcolor" | "barcolor" => object(Thing::ConditionColor(*at, *nth)),
                 _ => no_member(),
             },
+            Thing::Pivot(part) => self.pivot_get(part, name, args),
             Thing::Decoration => {
                 args.all();
                 object(Thing::Decoration)
@@ -614,11 +770,15 @@ impl Machine<'_> {
     }
 
     pub fn excel_put(&mut self, thing: &Thing, name: &str, args: &Args, value: Value) -> Res<()> {
-        self.put(thing, name, args, value)
-            .map_err(|fault| named(fault, thing, name))
+        let is_first = self.excel.enter();
+        let result = self
+            .put(thing, name, args, value)
+            .map_err(|fault| named(fault, thing, name));
+        self.leave(is_first, result)
     }
 
     fn put(&mut self, thing: &Thing, name: &str, args: &Args, value: Value) -> Res<()> {
+        self.leave_pivot(thing, name)?;
         match thing {
             Thing::Application => self.application_put(name, value),
             Thing::Workbook => self.workbook_put(name, value),
@@ -642,7 +802,10 @@ impl Machine<'_> {
             Thing::Name(defined) => self.name_put(defined, name, value),
             Thing::Table(table) => self.table_put(table, name, value),
             Thing::TableColumn(table, at) => self.table_column_put(table, *at, name, value),
-            Thing::Sort(sheet, _) => self.sort_put(*sheet, name, value),
+            Thing::Outline(sheet) => self.outline_put(*sheet, name, &value),
+            Thing::Sort(sheet, _) => self.sort_put(*sheet, name, &value),
+            Thing::SortField(sheet, at) => self.sort_field_put(*sheet, *at, name, value),
+            Thing::SortColor(sheet, at) => self.sort_color_put(*sheet, *at, name, value),
             Thing::Page(sheet) => self.page_put(*sheet, name, value),
             Thing::Drawing(sheet, drawing, nth) => {
                 self.drawing_put(*sheet, drawing, *nth, name, value)
@@ -655,6 +818,7 @@ impl Machine<'_> {
             Thing::AxisTitle(at, axis) => self.axis_title_put(*at, *axis, name, value),
             Thing::Series(at, nth) => self.series_put(*at, *nth, name, value),
             Thing::ConditionColor(at, nth) => self.condition_color_put(*at, *nth, name, value),
+            Thing::Pivot(part) => self.pivot_put(part, name, args, value),
             Thing::Decoration => Ok(()),
             _ => no_member(),
         }

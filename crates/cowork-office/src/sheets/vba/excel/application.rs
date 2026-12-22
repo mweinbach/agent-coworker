@@ -15,10 +15,8 @@ use crate::sheets::formula::is_supported;
 use crate::sheets::model::Area;
 
 /// Members of Application that would reach outside of the workbook.
-const REFUSED: [(&str, &str); 24] = [
+const REFUSED: [(&str, &str); 22] = [
     ("quit", "close the app (Application.Quit)"),
-    ("ontime", "start macros later (Application.OnTime)"),
-    ("onkey", "take over keys (Application.OnKey)"),
     ("sendkeys", "press keys (Application.SendKeys)"),
     (
         "getopenfilename",
@@ -139,6 +137,11 @@ impl Machine<'_> {
                 Some(chart) => object(chart.clone()),
                 None => Ok(Value::Nothing),
             },
+            "customlistcount"
+            | "addcustomlist"
+            | "deletecustomlist"
+            | "getcustomlistcontents"
+            | "getcustomlistnum" => self.custom_lists(name, args),
             "inchestopoints" | "centimeterstopoints" => {
                 let [length] = args.bind([if name == "inchestopoints" {
                     "inches"
@@ -202,6 +205,8 @@ impl Machine<'_> {
                 }
             }
             "inputbox" => self.ask_for_input(args),
+            "ontime" => self.on_time(args),
+            "onkey" => self.on_key(args),
             "run" => {
                 let mut values = args.all().iter().cloned();
                 let name = values.next().ok_or_else(|| Fault::new(449))?;
@@ -343,7 +348,7 @@ impl Machine<'_> {
     }
 
     /// Runs a macro by its name, such as `Module1.Update`.
-    fn run_named(&mut self, name: &str, values: Vec<Value>) -> Res {
+    pub(super) fn run_named(&mut self, name: &str, values: Vec<Value>) -> Res {
         let own = name.rsplit_once('!');
         if let Some((file, _)) = own {
             let file = file.trim_matches('\'');

@@ -8,6 +8,7 @@ use super::super::eval::Args;
 use super::super::fault::{Fault, Res};
 use super::super::machine::Machine;
 use super::super::value::Value;
+use super::filters::{FilterOf, FilterThing};
 use super::{By, Thing, no_member, object};
 use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, Table};
 
@@ -154,7 +155,10 @@ impl Machine<'_> {
             "showheaders" => Ok((table.header_rows > 0).into()),
             "showtotals" => Ok((table.totals_rows > 0).into()),
             "showautofilter" => Ok(Value::Bool(true)),
-            "autofilter" => object(Thing::Filter(sheet)),
+            "autofilter" => object(Thing::Filter(FilterThing::Whole(FilterOf {
+                sheet,
+                table: Some(table.name),
+            }))),
             "sort" => object(Thing::Sort(sheet, Some(table.name))),
             "parent" => object(Thing::Sheet(sheet)),
             "resize" => {

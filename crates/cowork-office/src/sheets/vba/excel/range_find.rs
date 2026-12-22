@@ -18,7 +18,6 @@ const MAX_AREAS: usize = 100_000;
 #[derive(Debug, Clone)]
 pub struct Pattern {
     parts: Vec<Part>,
-    text: String,
     ignores_case: bool,
 }
 
@@ -56,13 +55,8 @@ impl Pattern {
         }
         Ok(Self {
             parts,
-            text: text.to_owned(),
             ignores_case,
         })
-    }
-
-    pub fn text(&self) -> &str {
-        &self.text
     }
 
     fn chars(&self, text: &str) -> Vec<char> {

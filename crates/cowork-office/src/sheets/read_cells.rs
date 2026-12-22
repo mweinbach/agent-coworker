@@ -254,6 +254,8 @@ pub fn set_row_attribute(
         }
         "customHeight" => row.custom_height = flag(),
         "hidden" => row.hidden = flag(),
+        "outlineLevel" => row.level = value.parse::<u8>().map_or(0, |v| v.min(7)),
+        "collapsed" => row.collapsed = flag(),
         "customFormat" => custom_style.0 = flag(),
         "s" => custom_style.1 = value.parse::<usize>().ok().map(|s| s as u32),
         _ => {}

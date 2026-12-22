@@ -85,6 +85,9 @@ pub enum Passed {
     Variable(Rc<Variable>),
 }
 
+/// Messages and questions that one macro may show.
+const MAX_QUESTIONS: usize = 1_000;
+
 pub struct Machine<'a> {
     pub modules: Rc<Vec<Module>>,
     /// Modules that could not be read, and why.
@@ -111,6 +114,8 @@ pub struct Machine<'a> {
     steps: u64,
     started: Instant,
     waited: Duration,
+    /// How many messages and questions there were.
+    questions: usize,
     stack: usize,
 }
 
@@ -155,6 +160,7 @@ impl<'a> Machine<'a> {
             steps: 0,
             started: Instant::now(),
             waited: Duration::ZERO,
+            questions: 0,
             stack: stack_place(),
         }
     }
@@ -184,7 +190,7 @@ impl<'a> Machine<'a> {
     /// Counts one step, and stops the macro when it should not go on.
     pub fn tick(&mut self) -> Res<()> {
         self.steps += 1;
-        if self.steps % STEPS_BETWEEN_CHECKS != 0 {
+        if !self.steps.is_multiple_of(STEPS_BETWEEN_CHECKS) {
             return Ok(());
         }
         self.check()
@@ -221,6 +227,10 @@ impl<'a> Machine<'a> {
 
     /// Waits for a person without counting the time.
     pub fn wait<R>(&mut self, wait: impl FnOnce(&mut dyn Host) -> R) -> Res<R> {
+        self.questions += 1;
+        if self.questions > MAX_QUESTIONS {
+            return Err(Fault::limit("The macro shows too many messages."));
+        }
         let start = Instant::now();
         let result = wait(self.host);
         self.waited += start.elapsed();
@@ -317,6 +327,13 @@ impl<'a> Machine<'a> {
         }));
         procedure.names.borrow_mut().insert(name.lower.clone(), at);
         Ok(at)
+    }
+
+    /// Whether the procedure has a declaration for a variable, or uses it without one.
+    pub fn is_declared(&self, f: &Frame, at: u32) -> bool {
+        let procedure = &self.modules[f.module as usize].procedures[f.procedure as usize];
+        let locals = procedure.locals.borrow();
+        locals.get(at as usize).is_some_and(|d| d.line != 0)
     }
 
     /// Finds a name that every module can use.
@@ -850,7 +867,13 @@ impl<'a> Machine<'a> {
             Some((module as u32, at as u32))
         });
         let (module, at) = found.ok_or_else(|| Fault::new(35))?;
-        self.invoke(module, at, None, Vec::new())
+        let result = self.invoke(module, at, None, Vec::new());
+        // A line can end with a semicolon, and nothing comes after it.
+        let line = std::mem::take(&mut self.printed);
+        if !line.is_empty() {
+            self.host.print(&line);
+        }
+        result
     }
 
     /// Runs a procedure and gives its result.

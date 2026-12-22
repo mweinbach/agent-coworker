@@ -195,6 +195,12 @@ fn move_relative(formula: &str, rows: i64, cols: i64, wrap: bool) -> String {
 /// Follows rows or columns that were added to or removed from `sheet`. `own_sheet` says whether
 /// references without a sheet name are to that sheet.
 pub fn structure_shift(formula: &str, sheet: &str, own_sheet: bool, shift: Shift) -> String {
+    // Most formulas are before the change, and need no closer look.
+    let mut numbers = formula.split(|c: char| !c.is_ascii_digit());
+    let is_after = |n: &str| !n.is_empty() && n.parse::<u32>().is_ok_and(|n| n > shift.at);
+    if !shift.columns && !numbers.any(is_after) {
+        return formula.to_owned();
+    }
     replace(formula, |tok, raw| {
         let Tok::Reference(prefix, reference) = tok else {
             return None;

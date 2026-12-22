@@ -370,6 +370,57 @@ impl Machine<'_> {
         self.look(range, "borders", Json::Object(sides))
     }
 
+    /// The cell styles of Excel, written as plain formatting.
+    pub(super) fn cell_style_put(&mut self, range: &Range, value: Value) -> Res<()> {
+        const MONEY: &str = r#"_($* #,##0.00_);_($* \(#,##0.00\);_($* "-"??_);_(@_)"#;
+        const WHOLE_MONEY: &str = r#"_($* #,##0_);_($* \(#,##0\);_($* "-"_);_(@_)"#;
+        let name = self.text(&value)?.to_string();
+        let look = match name.to_lowercase().as_str() {
+            "normal" => return self.clear(range, "formats").map(|_| ()),
+            "percent" => json!({"number_format": "0%"}),
+            "currency" => json!({"number_format": MONEY}),
+            "currency [0]" => json!({"number_format": WHOLE_MONEY}),
+            "comma" => json!({"number_format": MONEY.replace("$* ", "* ")}),
+            "comma [0]" => json!({"number_format": WHOLE_MONEY.replace("$* ", "* ")}),
+            "good" => json!({"fill": "#C6EFCE", "color": "#006100"}),
+            "bad" => json!({"fill": "#FFC7CE", "color": "#9C0006"}),
+            "neutral" => json!({"fill": "#FFEB9C", "color": "#9C5700"}),
+            "input" => json!({"fill": "#FFCC99", "color": "#3F3F76"}),
+            "output" => json!({"fill": "#F2F2F2", "color": "#3F3F3F", "bold": true}),
+            "calculation" => json!({"fill": "#F2F2F2", "color": "#FA7D00", "bold": true}),
+            "note" => json!({"fill": "#FFFFCC"}),
+            "warning text" => json!({"color": "#FF0000"}),
+            "explanatory text" => json!({"color": "#7F7F7F", "italic": true}),
+            "title" => json!({"size": 18, "color": "#44546A"}),
+            "heading 1" => {
+                json!({"size": 15, "bold": true, "color": "#44546A", "borders": {"bottom": "thick #4472C4"}})
+            }
+            "heading 2" => {
+                json!({"size": 13, "bold": true, "color": "#44546A", "borders": {"bottom": "thick #A2B8E1"}})
+            }
+            "heading 3" => {
+                json!({"bold": true, "color": "#44546A", "borders": {"bottom": "medium #8EA9DB"}})
+            }
+            "heading 4" => json!({"bold": true, "color": "#44546A"}),
+            "total" => {
+                json!({"bold": true, "borders": {"top": "thin #4472C4", "bottom": "double #4472C4"}})
+            }
+            _ => {
+                return Err(Fault::excel(format!(
+                    "The cell style \"{name}\" is not known here."
+                )));
+            }
+        };
+        let Json::Object(look) = look else {
+            return Ok(());
+        };
+        for area in range.all()? {
+            self.charge_steps(area.cells().min(200_000) as usize / 8)?;
+            self.excel.book.look(range.sheet, area, look.clone())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn alignment_get(&mut self, range: &Range, name: &str) -> Res {
         self.common(range, |s, _| match name {
             "horizontalalignment" => Value::Long(match s.align.horizontal {

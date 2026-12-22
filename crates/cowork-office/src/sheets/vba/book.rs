@@ -14,10 +14,12 @@ use serde_json::{Map, Value as Json, json};
 use super::fault::{Fault, Res};
 use crate::sheets::edit::live::{LiveEdit, restyled};
 use crate::sheets::edit::{MAX_OPS, full_name};
-use crate::sheets::formula::rewrite::Shift;
+use crate::sheets::formula::rewrite::{Shift, copy_shift, structure_shift};
 use crate::sheets::formula::{ArrayNeed, Scope, array_need, parse, recalculate};
 use crate::sheets::input::{Input, parse_typed};
-use crate::sheets::model::{Area, Cell, ColumnSpan, MAX_COLS, Sheet, Value, Workbook, cell_name};
+use crate::sheets::model::{
+    Area, Cell, ColumnSpan, MAX_COLS, MAX_ROWS, Sheet, Table, Value, Workbook, cell_name,
+};
 use crate::sheets::numfmt::NumberFormat;
 
 /// Cells that one statement may write.
@@ -30,6 +32,7 @@ const MAX_CHARS: usize = 32_767;
 
 /// The areas of a range. They move when rows or columns are added before them.
 pub type Areas = Rc<RefCell<Vec<Area>>>;
+type WeakAreas = Weak<RefCell<Vec<Area>>>;
 
 pub struct Book<'a> {
     bytes: &'a [u8],
@@ -50,10 +53,14 @@ pub struct Book<'a> {
     /// Formulas that the macro wrote since then.
     typed: Vec<(usize, u32, u32)>,
     has_formulas: bool,
+    /// Whether a formula may fill more or fewer cells when it is calculated.
+    has_spills: bool,
     /// Areas that one formula fills, by the place of their sheet.
     arrays: Vec<(usize, Area)>,
     styles: HashMap<(u32, String, [bool; 4]), u32>,
-    ranges: (Vec<(u32, Weak<RefCell<Vec<Area>>>)>, usize),
+    /// The areas of all ranges with their sheets, and how many there may be before those that are
+    /// gone are taken out.
+    ranges: (Vec<(u32, WeakAreas)>, usize),
     new_cells: usize,
 }
 
@@ -79,6 +86,7 @@ impl<'a> Book<'a> {
             stale: Vec::new(),
             typed: Vec::new(),
             has_formulas: false,
+            has_spills: false,
             arrays: Vec::new(),
             styles: HashMap::new(),
             ranges: (Vec::new(), 1024),
@@ -120,11 +128,12 @@ impl<'a> Book<'a> {
 
     /// Looks for formulas, and for those that fill several cells.
     fn scan(&mut self) {
-        self.has_formulas = false;
+        (self.has_formulas, self.has_spills) = (false, false);
         self.arrays.clear();
         for (i, sheet) in self.model.sheets.iter().enumerate() {
             for (_, cell) in sheet.rows.values().flat_map(|r| &r.cells) {
                 self.has_formulas |= cell.formula.is_some();
+                self.has_spills |= cell.extra.as_ref().is_some_and(|e| e.spills);
                 self.arrays
                     .extend(cell.array().filter(|a| a.cells() > 1).map(|a| (i, a)));
             }
@@ -237,7 +246,7 @@ impl<'a> Book<'a> {
                 last.left == area.left && last.right == area.right && area.top == last.bottom + 1;
             let beside =
                 last.top == area.top && last.bottom == area.bottom && area.left == last.right + 1;
-            if below || beside || last.covers(area) {
+            if below || beside || last.covers(area) || area.covers(*last) {
                 *last = last.union(area);
                 return;
             }
@@ -276,7 +285,10 @@ impl<'a> Book<'a> {
         if !self.stale.is_empty() {
             let cell = self.model.sheets[index].cell(row, col);
             // A cell without a formula can still be filled by one next to it.
-            if cell.is_none_or(|c| c.formula.is_some() || c.value.is_empty()) && self.has_formulas {
+            let can_be_filled = self.has_spills || !self.typed.is_empty();
+            let is_formula = cell.is_some_and(|c| c.formula.is_some());
+            let is_empty = cell.is_none_or(|c| c.value.is_empty());
+            if is_formula || (is_empty && can_be_filled) {
                 self.calculate();
             }
         }
@@ -588,59 +600,241 @@ impl<'a> Book<'a> {
         Ok(())
     }
 
-    /// Whether nothing in the workbook refers to cells, so that moving rows is only that.
+    /// Whether rows can move in the workbook in memory, with the same result as in the file.
     fn can_shift_here(&self, id: u32, shift: Shift) -> Res<bool> {
-        let sheet = self.sheet(id)?;
-        let has_users = !sheet.tables.is_empty()
-            || !sheet.merges.is_empty()
-            || !sheet.conditional.is_empty()
-            || !sheet.validations.is_empty()
-            || !sheet.links.is_empty()
-            || !sheet.comments.is_empty()
-            || !sheet.drawings.is_empty()
-            || sheet.auto_filter.is_some()
-            || sheet.freeze != (0, 0)
-            || !sheet.page.row_breaks.is_empty()
-            || !sheet.page.col_breaks.is_empty()
-            || !self.model.names.is_empty();
-        let has_charts = self.model.sheets.iter().any(|s| !s.drawings.is_empty());
+        let index = self.index(id)?;
+        let sheet = &self.model.sheets[index];
         let last = sheet.rows.last_key_value().map_or(0, |r| *r.0);
-        let fits =
-            shift.delete || shift.columns || last + shift.count < crate::sheets::model::MAX_ROWS;
-        Ok(fits && !shift.columns && !has_users && !has_charts && !self.has_formulas)
+        let fits = shift.delete || last + shift.count < MAX_ROWS;
+        let has_arrays = self.arrays.iter().any(|a| a.0 == index);
+        // The file refuses some changes to tables, and gives other tables new rows.
+        let keeps_table = |table: &Table| {
+            let data = (
+                table.area.top + table.header_rows,
+                (table.area.bottom + 1).saturating_sub(table.totals_rows),
+            );
+            shift.at > table.area.bottom
+                || shift.at + shift.count <= table.area.top
+                || (shift.at > data.0 && shift.at + shift.count <= data.1)
+        };
+        let keeps_tables = sheet.tables.iter().all(keeps_table);
+        Ok(!shift.columns && fits && !has_arrays && keeps_tables)
     }
 
     fn shift_here(&mut self, id: u32, shift: Shift) -> Res<()> {
         let index = self.index(id)?;
+        let name = self.model.sheets[index].name.clone();
+        if self.has_formulas {
+            self.shift_formulas(index, &name, shift);
+        }
+        for known in &mut self.model.names {
+            known.formula = structure_shift(&known.formula, &name, false, shift);
+        }
         let sheet = &mut self.model.sheets[index];
         let below = sheet.rows.split_off(&shift.at);
         // New rows look like the row above, as in the file.
         let above = sheet.rows.get(&shift.at.wrapping_sub(1)).cloned();
-        for (row, data) in below {
+        for (row, mut data) in below {
             if let Some(row) = shift.position(row) {
+                for (_, cell) in &mut data.cells {
+                    if let Some(extra) = &mut cell.extra {
+                        extra.array = extra.array.and_then(|a| shift.area(a));
+                    }
+                }
                 sheet.rows.insert(row, data);
             }
         }
-        if let (false, Some(above)) = (shift.delete, above) {
-            for row in shift.at..shift.at + shift.count {
-                let mut new = above.clone();
-                (new.height, new.custom_height, new.hidden) = (None, false, false);
-                for (_, cell) in &mut new.cells {
-                    (cell.value, cell.extra) = (Value::Empty, None);
-                }
-                new.cells.retain(|c| c.1.style != 0);
-                sheet.rows.insert(row, new);
+        if let (false, Some(mut new)) = (shift.delete, above) {
+            new.hidden = false;
+            new.cells.retain(|c| c.1.style != 0);
+            for (_, cell) in &mut new.cells {
+                *cell = Cell {
+                    style: cell.style,
+                    ..Cell::default()
+                };
+            }
+            for row in shift.at..shift.at + shift.count.min(10_000) {
+                sheet.rows.insert(row, new.clone());
             }
         }
+        let move_all = |areas: &mut Vec<Area>| {
+            *areas = areas.iter().filter_map(|a| shift.area(*a)).collect();
+        };
+        move_all(&mut sheet.merges);
+        sheet.merges.retain(|m| m.cells() > 1);
+        sheet
+            .conditional
+            .iter_mut()
+            .for_each(|c| move_all(&mut c.areas));
+        sheet
+            .validations
+            .iter_mut()
+            .for_each(|v| move_all(&mut v.areas));
+        sheet.auto_filter = sheet.auto_filter.and_then(|a| shift.area(a));
+        for table in &mut sheet.tables {
+            table.area = shift.area(table.area).unwrap_or(table.area);
+        }
+        sheet.links.retain_mut(|(area, _)| {
+            let new = shift.area(*area);
+            *area = new.unwrap_or(*area);
+            new.is_some()
+        });
+        sheet.comments.retain_mut(|comment| {
+            let new = shift.position(comment.row);
+            comment.row = new.unwrap_or(comment.row);
+            new.is_some()
+        });
         Ok(())
     }
 
-    /// Copies cells inside the workbook in memory when that gives the same as in the file.
+    /// Lets the formulas follow rows that move, and marks what has to be calculated again.
+    fn shift_formulas(&mut self, index: usize, name: &str, shift: Shift) {
+        for (i, sheet) in self.model.sheets.iter_mut().enumerate() {
+            for (_, cell) in sheet.rows.values_mut().flat_map(|r| &mut r.cells) {
+                let Some(formula) = &cell.formula else {
+                    continue;
+                };
+                if i == index || formula.contains('!') {
+                    let new = structure_shift(formula, name, i == index, shift);
+                    if new != **formula {
+                        cell.formula = Some(new.into());
+                    }
+                }
+            }
+        }
+        let place = |(sheet, area): (usize, Area)| {
+            let area = if sheet == index {
+                shift.area(area)
+            } else {
+                Some(area)
+            };
+            Some((sheet, area?))
+        };
+        let stale = std::mem::take(&mut self.stale);
+        self.stale = stale.into_iter().filter_map(place).collect();
+        let typed = std::mem::take(&mut self.typed);
+        let typed = typed.into_iter().filter_map(|(sheet, row, col)| {
+            let (_, area) = place((sheet, Area::cell(row, col)))?;
+            Some((sheet, area.top, col))
+        });
+        self.typed = typed.collect();
+        self.touch(
+            index,
+            Area::new((shift.at, 0), (MAX_ROWS - 1, MAX_COLS - 1)),
+        );
+    }
+
+    /// Copies cells as the "copy" operation does.
     pub fn copy(&mut self, from: (u32, Area), to: (u32, Area), what: &str) -> Res<()> {
         let op = json!({
             "op": "copy", "from": self.name(from.0, from.1)?, "to": self.name(to.0, to.1)?, "what": what,
         });
-        self.apply(op)
+        let Some(target) = self.copy_target(from, to, what)? else {
+            return self.apply(op);
+        };
+        self.flush();
+        self.log.push(op);
+        self.copy_here(from, (to.0, target), what)
+    }
+
+    /// The cells that a copy fills, or none when only the file can do it.
+    fn copy_target(&self, from: (u32, Area), to: (u32, Area), what: &str) -> Res<Option<Area>> {
+        let (source, target) = (from.1, to.1);
+        let is_whole = |a: Area| a.is_all_rows() || a.is_all_cols();
+        let size = |target: u32, source: u32| {
+            if target.is_multiple_of(source) {
+                target
+            } else {
+                source
+            }
+        };
+        let bottom = u64::from(target.top) + u64::from(size(target.rows(), source.rows())) - 1;
+        let right = u64::from(target.left) + u64::from(size(target.cols(), source.cols())) - 1;
+        if is_whole(source)
+            || is_whole(target)
+            || bottom >= u64::from(MAX_ROWS)
+            || right >= u64::from(MAX_COLS)
+        {
+            return Ok(None);
+        }
+        let filled = Area::new((target.top, target.left), (bottom as u32, right as u32));
+        let (from, to) = (self.index(from.0)?, self.index(to.0)?);
+        let has_array = |sheet: usize, area: Area| {
+            let mut arrays = self.arrays.iter();
+            arrays.any(|a| a.0 == sheet && a.1.intersect(area).is_some())
+        };
+        let has_merge = |sheet: usize, area: Area| {
+            let mut merges = self.model.sheets[sheet].merges.iter();
+            merges.any(|m| m.intersect(area).is_some())
+        };
+        let is_simple = filled.cells() <= MAX_LOOK
+            && !(from == to && source.intersect(filled).is_some())
+            && !has_array(from, source)
+            && !has_array(to, filled)
+            && !has_merge(to, filled)
+            && !(what == "all" && has_merge(from, source));
+        Ok(is_simple.then_some(filled))
+    }
+
+    fn copy_here(&mut self, from: (u32, Area), to: (u32, Area), what: &str) -> Res<()> {
+        if what == "values" {
+            self.calculate();
+        }
+        let (source, target) = (from.1, to.1);
+        let (from, to) = (self.index(from.0)?, self.index(to.0)?);
+        for row in target.top..=target.bottom {
+            for col in target.left..=target.right {
+                let old_row = source.top + (row - target.top) % source.rows();
+                let old_col = source.left + (col - target.left) % source.cols();
+                let sheet = &self.model.sheets[from];
+                let style = sheet.style_at(old_row, old_col);
+                let old = sheet.cell(old_row, old_col);
+                let value = old.map_or(Value::Empty, |c| c.value.clone());
+                let formula = old.and_then(|c| c.formula.as_deref()).map(|formula| {
+                    let rows = i64::from(row) - i64::from(old_row);
+                    copy_shift(formula, rows, i64::from(col) - i64::from(old_col))
+                });
+                let sheet = &mut self.model.sheets[to];
+                let is_empty = value.is_empty() && formula.is_none();
+                let is_new = sheet.cell(row, col).is_none();
+                let keeps_style = matches!(what, "values" | "contents");
+                let new_style = if keeps_style {
+                    sheet.style_at(row, col)
+                } else {
+                    style
+                };
+                if is_new
+                    && (is_empty || what == "formats")
+                    && new_style == sheet.style_at(row, col)
+                {
+                    continue;
+                }
+                self.new_cells += usize::from(is_new);
+                if self.new_cells > MAX_NEW_CELLS {
+                    return Err(Fault::limit("The macro fills too many cells."));
+                }
+                let cell = sheet.cell_mut(row, col);
+                cell.style = new_style;
+                if what == "formats" {
+                    continue;
+                }
+                let formula = formula.filter(|_| what != "values");
+                if formula.is_some() {
+                    self.typed.push((to, row, col));
+                    self.has_formulas = true;
+                }
+                *cell = Cell {
+                    value,
+                    style: new_style,
+                    formula: formula.map(Into::into),
+                    extra: None,
+                };
+            }
+        }
+        if what != "formats" {
+            self.touch(to, target);
+        }
+        Ok(())
     }
 
     /// Adds a sheet before the one at `position`, counted from zero.

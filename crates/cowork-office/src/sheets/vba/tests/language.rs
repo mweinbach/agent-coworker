@@ -415,6 +415,8 @@ fn limits_stop_macros_that_never_end() {
         "Dim c As New Collection: Do: c.Add \"abc\": Loop",
         "Dim a() As Double: ReDim a(2000000000)",
         "Do: Debug.Print String(1000, \"x\"): Loop",
+        "Do: MsgBox 1: Loop",
+        "x = Application.InputBox(\"A number\", Type:=1)",
     ] {
         let fault = run_code(&format!("Sub Main()\n{code}\nEnd Sub")).unwrap_err();
         assert!(fault.kind == FaultKind::Limit, "{code}: {fault:?}");

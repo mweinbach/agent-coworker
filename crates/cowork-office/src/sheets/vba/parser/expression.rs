@@ -107,7 +107,21 @@ impl Parser {
                 }
                 Kind::Sign(".") if is_joined => {
                     self.at += 1;
-                    Expr::Member(Box::new(left), self.name()?.0)
+                    // `sheet.[A1]` is short for `sheet.Evaluate("A1")`.
+                    if let Some(Kind::Bracketed(text)) = self.peek().map(|t| &t.kind) {
+                        let text = Expr::Constant(Value::text(&**text));
+                        self.at += 1;
+                        let evaluate = Expr::Member(Box::new(left), Name::new("Evaluate"));
+                        Expr::Call(
+                            Box::new(evaluate),
+                            vec![Argument {
+                                name: None,
+                                value: Some(text),
+                            }],
+                        )
+                    } else {
+                        Expr::Member(Box::new(left), self.name()?.0)
+                    }
                 }
                 Kind::Sign("!") if is_joined => {
                     self.at += 1;

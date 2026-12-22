@@ -480,7 +480,10 @@ impl Machine<'_> {
                 },
                 args,
             ),
-            "selectedsheets" => object(Thing::Sheets(SheetKind::All)),
+            "selectedsheets" => {
+                let active = SheetKind::Listed([self.excel.active].into());
+                object(Thing::Sheets(active))
+            }
             "caption" => Ok(self.excel.file_name.as_str().into()),
             "activate" | "smallscroll" | "largescroll" => {
                 args.all();

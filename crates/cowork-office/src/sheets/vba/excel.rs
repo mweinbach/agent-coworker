@@ -55,11 +55,13 @@ impl Range {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SheetKind {
     All,
     Worksheets,
     Charts,
+    /// The sheets of a list of names, as in `Sheets(Array("A", "B"))`.
+    Listed(Rc<[u32]>),
 }
 
 /// Something of Excel.
@@ -528,10 +530,8 @@ fn color_number([r, g, b]: [u8; 3]) -> Value {
 }
 
 fn color_text(value: &Value) -> Res<String> {
+    // Recorded macros have more bits, which say where Excel took the color from.
     let v = to_long(value)?;
-    if !(0..=0xFF_FFFF).contains(&v) {
-        return Err(Fault::new(5));
-    }
     Ok(format!(
         "#{:02X}{:02X}{:02X}",
         v & 255,
@@ -560,7 +560,7 @@ impl Machine<'_> {
             Thing::Workbooks => self.workbooks_get(name, args),
             Thing::Workbook => self.workbook_get(name, args),
             Thing::Window => self.window_get(name, args),
-            Thing::Sheets(kind) => self.sheets_get(*kind, name, args),
+            Thing::Sheets(kind) => self.sheets_get(kind, name, args),
             Thing::Sheet(id) => self.sheet_get(*id, name, args),
             Thing::Tab(id) => self.tab_get(*id, name),
             Thing::Range(range) => self.range_get(range, name, args),
@@ -624,6 +624,12 @@ impl Machine<'_> {
             Thing::Workbook => self.workbook_put(name, value),
             Thing::Window => self.window_put(name, value),
             Thing::Sheet(id) => self.sheet_put(*id, name, value),
+            Thing::Sheets(SheetKind::Listed(sheets)) => {
+                for id in sheets.iter() {
+                    self.sheet_put(*id, name, value.clone())?;
+                }
+                Ok(())
+            }
             Thing::Tab(id) => self.tab_put(*id, name, value),
             Thing::Range(range) => self.range_put(range, name, args, value),
             Thing::Font(range) => self.font_put(range, name, value),

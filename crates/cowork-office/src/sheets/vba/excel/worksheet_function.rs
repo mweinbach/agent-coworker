@@ -124,6 +124,11 @@ impl Machine<'_> {
                 Ok(self.excel.range(sheet, areas, By::Cells))
             }
             Answer::Values(array) if array.data.len() == 1 => Ok(from_model(&array.data[0])),
+            // One row of results is a plain list.
+            Answer::Values(array) if array.rows == 1 => {
+                let list = array.data.iter().map(from_model).collect();
+                Ok(Value::Array(Array::list(1, list)?.into()))
+            }
             Answer::Values(array) => {
                 let table = Array::table(array.rows as usize, array.cols as usize, |r, c| {
                     from_model(array.get(r as u32, c as u32))

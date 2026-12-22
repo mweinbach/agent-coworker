@@ -1,5 +1,6 @@
 //! A worksheet part split into its cells and everything else, for reading and lossless editing.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -254,14 +255,50 @@ impl SheetXml {
         }
     }
 
-    /// The addresses of all cells that have a formula.
-    pub fn formula_cells(&self) -> Vec<(u32, u32)> {
+    /// Whether a cell has a formula that is more than a text: a shared one, or one that fills an
+    /// area.
+    fn has_special_formula(&self, cell: &RawCell) -> bool {
+        match &cell.source {
+            Source::Read(range) => {
+                let text = &self.text[range.clone()];
+                let mut starts = text.match_indices("<f").chain(text.match_indices(":f"));
+                starts.any(|(at, found)| !text[at + found.len()..].starts_with('>'))
+            }
+            Source::New(element) => {
+                let formula = element.child("f");
+                formula.is_some_and(|f| f.attrs().next().is_some())
+            }
+        }
+    }
+
+    /// The formula of a cell, without copying the rest of the cell.
+    pub fn formula(&self, row: u32, col: u32) -> Option<Cow<'_, Element>> {
+        match &self.rows.get(&row)?.cells.get(&col)?.source {
+            Source::Read(range) => {
+                let cell = parse_cell(&self.text[range.clone()]).ok()?;
+                cell.child("f").cloned().map(Cow::Owned)
+            }
+            Source::New(element) => element.child("f").map(Cow::Borrowed),
+        }
+    }
+
+    fn cells_where(&self, fits: impl Fn(&RawCell) -> bool) -> Vec<(u32, u32)> {
         let mut found = Vec::new();
         for (&row, data) in &self.rows {
-            let cells = data.cells.iter().filter(|c| self.has_formula(c.1));
+            let cells = data.cells.iter().filter(|c| fits(c.1));
             found.extend(cells.map(|(&col, _)| (row, col)));
         }
         found
+    }
+
+    /// The addresses of all cells that have a formula.
+    pub fn formula_cells(&self) -> Vec<(u32, u32)> {
+        self.cells_where(|c| self.has_formula(c))
+    }
+
+    /// The addresses of the cells with shared formulas and with formulas that fill an area.
+    pub fn special_formula_cells(&self) -> Vec<(u32, u32)> {
+        self.cells_where(|c| self.has_special_formula(c))
     }
 
     pub fn row_mut(&mut self, row: u32) -> &mut RawRow {

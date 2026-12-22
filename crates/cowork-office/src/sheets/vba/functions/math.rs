@@ -75,7 +75,11 @@ pub(super) const TABLE: &[Function] = &[
     function("cvdate", "expression", |_, a| {
         Ok(Value::Date(to_date(&a[0])?))
     }),
-    function("cstr", "expression", |_, a| to(&a[0], &Type::String)),
+    function("cstr", "expression", |_, a| match &a[0] {
+        // Only this one tells an error in words.
+        Value::Error(code) => Ok(Value::text(format!("Error {code}"))),
+        value => to(value, &Type::String),
+    }),
     function("cvar", "expression", |_, a| Ok(a[0].clone())),
     function("cverr", "expression", |_, a| {
         Ok(Value::Error(to_long(&a[0])?))
@@ -157,7 +161,7 @@ fn random(m: &mut Machine<'_>, a: &[Value]) -> Res {
         m.seed = bits.wrapping_add(bits >> 24) & 0xFF_FFFF;
     }
     if number != 0.0 {
-        m.seed = m.seed.wrapping_mul(0x43_FD43_FD).wrapping_add(0xC3_9EC3) & 0xFF_FFFF;
+        m.seed = m.seed.wrapping_mul(0x43FD_43FD).wrapping_add(0xC3_9EC3) & 0xFF_FFFF;
     }
     Ok(Value::Single(m.seed as f32 / 16_777_216.0))
 }

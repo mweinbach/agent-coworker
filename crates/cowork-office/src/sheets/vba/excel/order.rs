@@ -298,16 +298,14 @@ impl Machine<'_> {
             ..t.area
         });
         let existing = sheet.auto_filter.filter(|a| a.intersect(own).is_some());
-        if field.is_missing() {
-            if table_area.is_some() || existing.is_some() {
-                self.clear_filter(id)?;
-                if existing.is_some() {
-                    self.excel
-                        .book
-                        .apply(json!({"op": "auto_filter", "sheet": name, "remove": true}))?;
-                }
-                return Ok(Value::Bool(true));
+        if field.is_missing() && (table_area.is_some() || existing.is_some()) {
+            self.clear_filter(id)?;
+            if existing.is_some() {
+                self.excel
+                    .book
+                    .apply(json!({"op": "auto_filter", "sheet": name, "remove": true}))?;
             }
+            return Ok(Value::Bool(true));
         }
         let area = match (table_area, existing) {
             (Some(area), _) | (None, Some(area)) => area,
@@ -423,14 +421,14 @@ impl Machine<'_> {
 
     fn filter_test(&mut self, id: u32, area: Area, col: u32, rule: &Filter) -> Res<Test> {
         Ok(match rule.operator {
-            1 | 2 | 0 => {
-                let first = Criterion::new(&*to_text(&rule.first)?)?;
+            0..=2 => {
+                let first = Criterion::new(&to_text(&rule.first)?)?;
                 if rule.second.is_missing() {
                     return Ok(Test::One(first));
                 }
                 Test::Two(
                     first,
-                    Criterion::new(&*to_text(&rule.second)?)?,
+                    Criterion::new(&to_text(&rule.second)?)?,
                     rule.operator == 2,
                 )
             }

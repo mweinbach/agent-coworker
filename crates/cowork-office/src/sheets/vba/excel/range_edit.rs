@@ -107,6 +107,19 @@ impl Machine<'_> {
                 let [across] = args.bind(["across"])?;
                 let across = self.truth(&across, false)?;
                 for area in range.all()? {
+                    // Only the first cell with something in it stays.
+                    let step = if across { 1 } else { area.rows() };
+                    for top in (area.top..=area.bottom).step_by(step as usize) {
+                        let bottom = top + step - 1;
+                        self.keep_first(
+                            id,
+                            Area {
+                                top,
+                                bottom,
+                                ..area
+                            },
+                        )?;
+                    }
                     let name = self.excel.book.name(id, area)?;
                     self.excel
                         .book
@@ -596,7 +609,7 @@ impl Machine<'_> {
         }
     }
 
-    fn clear(&mut self, range: &Range, what: &str) -> Res {
+    pub(super) fn clear(&mut self, range: &Range, what: &str) -> Res {
         for area in range.all()? {
             let name = self.excel.book.name(range.sheet, area)?;
             self.excel
@@ -604,6 +617,30 @@ impl Machine<'_> {
                 .apply(json!({"op": "clear", "range": name, "what": what}))?;
         }
         Ok(Value::Bool(true))
+    }
+
+    /// Empties an area that becomes one cell, which keeps only the first content.
+    fn keep_first(&mut self, id: u32, area: Area) -> Res<()> {
+        let book = &mut self.excel.book;
+        let sheet = book.sheet(id)?;
+        let rows = sheet.rows.range(area.top..=area.bottom);
+        let filled = rows.flat_map(|(row, data)| {
+            let cells = data.cells_in(area.left, area.right).iter();
+            cells.filter(|c| c.1.has_content()).map(|c| (*row, c.0))
+        });
+        let filled: Vec<(u32, u32)> = filled.collect();
+        let first = (area.top, area.left);
+        let Some(kept) = filled.first().copied() else {
+            return Ok(());
+        };
+        if kept != first {
+            let (from, to) = (Area::cell(kept.0, kept.1), Area::cell(first.0, first.1));
+            book.copy((id, from), (id, to), "contents")?;
+        }
+        for (row, col) in filled.into_iter().filter(|c| *c != first) {
+            self.excel.book.write(id, row, col, Written::Empty)?;
+        }
+        Ok(())
     }
 
     pub(super) fn clear_contents(&mut self, id: u32, area: Area) -> Res<()> {
@@ -749,6 +786,9 @@ impl Machine<'_> {
             self.tick()?;
             if area.is_all_cols() || area.is_all_rows() {
                 self.excel.book.shift(id, whole_lines(area, true))?;
+                continue;
+            }
+            if self.delete_table_rows(id, area)? {
                 continue;
             }
             let default = if area.rows() > area.cols() {

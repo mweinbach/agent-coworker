@@ -1,3 +1,4 @@
+mod excel;
 mod language;
 
 use std::time::Duration;
@@ -75,6 +76,8 @@ struct TestHost {
     shown: Vec<String>,
     buttons: Vec<Button>,
     answers: Vec<Option<String>>,
+    /// Stops the macro after so many lines.
+    lines_until_stop: Option<usize>,
 }
 
 impl Host for TestHost {
@@ -97,7 +100,8 @@ impl Host for TestHost {
     }
 
     fn is_stopped(&self) -> bool {
-        false
+        let limit = self.lines_until_stop;
+        limit.is_some_and(|limit| self.lines.len() >= limit)
     }
 }
 

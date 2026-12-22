@@ -30,6 +30,34 @@ pub(super) const TABLE: &[Function] = &[
         let value = index.ok().filter(|i| *i > 0).and_then(|i| a.get(i));
         Ok(value.cloned().unwrap_or(Value::Null))
     }),
+    function("partition", "number,start,stop,interval", |_, a| {
+        let mut parts = [0; 4];
+        for (part, value) in parts.iter_mut().zip(a) {
+            if matches!(value, Value::Null) {
+                return Ok(Value::Null);
+            }
+            *part = i64::from(to_long(value)?);
+        }
+        let [number, start, stop, interval] = parts;
+        if start < 0 || stop <= start || interval < 1 {
+            return Err(Fault::new(5));
+        }
+        let (low, high) = if number < start {
+            (None, Some(start - 1))
+        } else if number > stop {
+            (Some(stop + 1), None)
+        } else {
+            let low = start + (number - start) / interval * interval;
+            (Some(low), Some((low + interval - 1).min(stop)))
+        };
+        let width = (stop + 1).to_string().len();
+        let shown = |v: Option<i64>| v.map_or(String::new(), |v| v.to_string());
+        Ok(Value::text(format!(
+            "{:>width$}:{:>width$}",
+            shown(low),
+            shown(high)
+        )))
+    }),
     function("switch", "...", |m, a| {
         for pair in a.chunks(2) {
             let [test, value] = pair else {

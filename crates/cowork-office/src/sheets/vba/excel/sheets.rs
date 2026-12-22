@@ -14,6 +14,8 @@ use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, Visibility};
 
 const PROTECTION: &str = "Protection of sheets and workbooks was left as it is.";
 
+const NO_PIVOTS: &str = "Macros cannot make or change pivot tables here.";
+
 impl Machine<'_> {
     pub(super) fn workbook_get(&mut self, name: &str, args: &Args) -> Res {
         match name {
@@ -24,6 +26,7 @@ impl Machine<'_> {
             "worksheets" => self.sheet_list(SheetKind::Worksheets, args),
             "charts" => self.sheet_list(SheetKind::Charts, args),
             "activesheet" => object(Thing::Sheet(self.excel.active)),
+            "pivotcaches" => Err(Fault::with(438, NO_PIVOTS)),
             "names" => {
                 if args.is_empty() {
                     return object(Thing::Names);
@@ -79,27 +82,42 @@ impl Machine<'_> {
         if args.is_empty() {
             return object(Thing::Sheets(kind));
         }
-        self.sheets_get(kind, "item", args)
+        self.sheets_get(&kind, "item", args)
     }
 
-    fn sheets_of(&self, kind: SheetKind) -> Vec<u32> {
+    fn sheets_of(&self, kind: &SheetKind) -> Vec<u32> {
+        if let SheetKind::Listed(sheets) = kind {
+            return sheets.to_vec();
+        }
         let sheets = self.excel.book.model.sheets.iter().enumerate();
         // A sheet that is only a chart has no cells to work with, so it is not offered.
         let fits = sheets.filter(|(_, s)| match kind {
-            SheetKind::All => true,
+            SheetKind::All | SheetKind::Listed(_) => true,
             SheetKind::Worksheets => !s.part.contains("chartsheets"),
             SheetKind::Charts => s.part.contains("chartsheets"),
         });
         fits.map(|(i, _)| self.excel.book.id(i)).collect()
     }
 
-    pub(super) fn sheets_get(&mut self, kind: SheetKind, name: &str, args: &Args) -> Res {
+    pub(super) fn sheets_get(&mut self, kind: &SheetKind, name: &str, args: &Args) -> Res {
         let sheets = self.sheets_of(kind);
         match name {
             "count" => Ok(sheets.len().into()),
             "" | "item" => {
                 let [index] = args.bind(["index"])?;
                 let index = self.plain(index)?;
+                if let Value::Array(names) = &index {
+                    let mut listed = Vec::new();
+                    for name in names.values() {
+                        let args = Args::new(vec![name.clone()]);
+                        if let Value::Object(sheet) = self.sheets_get(kind, "item", &args)?
+                            && let Some(Thing::Sheet(id)) = sheet.as_excel()
+                        {
+                            listed.push(*id);
+                        }
+                    }
+                    return object(Thing::Sheets(SheetKind::Listed(listed.into())));
+                }
                 let found = match &index {
                     Value::Text(text) => {
                         let index = self.excel.book.model.sheet_index(text);
@@ -126,19 +144,33 @@ impl Machine<'_> {
                 if !(1..=255).contains(&count) {
                     return Err(Fault::new(5));
                 }
-                let mut position = self.position(&before, &after)?;
+                let first = self.position(&before, &after)?;
                 let mut last = Value::Nothing;
-                for _ in 0..count {
+                for position in first..first + count as usize {
                     let name = self.free_name("Sheet");
                     let id = self.excel.book.add_sheet(&name, position)?;
                     self.excel.active = id;
-                    position += 1;
                     last = Object::excel(Thing::Sheet(id));
                 }
                 Ok(last)
             }
-            "select" => {
-                args.all();
+            "select" => match (kind, sheets.first()) {
+                (SheetKind::Listed(_), Some(first)) => self.sheet_get(*first, "activate", args),
+                _ => Ok(Value::Empty),
+            },
+            "delete" | "move" | "copy" | "printout" | "printpreview" => {
+                // Each one goes right after the given sheet, so the last one has to go first.
+                let is_after = matches!(name, "move" | "copy")
+                    && args
+                        .bind(["before", "after"])
+                        .is_ok_and(|[before, _]| before.is_missing());
+                let mut sheets = sheets;
+                if is_after {
+                    sheets.reverse();
+                }
+                for id in sheets {
+                    self.sheet_get(id, name, args)?;
+                }
                 Ok(Value::Empty)
             }
             "parent" => object(Thing::Workbook),
@@ -274,6 +306,7 @@ impl Machine<'_> {
             "listobjects" => self.tables_get(id, "item", args),
             "chartobjects" if args.is_empty() => object(Thing::Drawings(id, true)),
             "chartobjects" => self.drawings_get(id, true, "item", args),
+            "pivottables" | "pivottablewizard" => Err(Fault::with(438, NO_PIVOTS)),
             "shapes" if args.is_empty() => object(Thing::Drawings(id, false)),
             "shapes" => self.drawings_get(id, false, "item", args),
             "hyperlinks" => object(Thing::Links(id, None)),

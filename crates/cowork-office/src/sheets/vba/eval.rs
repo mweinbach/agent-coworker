@@ -345,7 +345,18 @@ impl Machine<'_> {
     ) -> Res<Target> {
         let written = arguments.unwrap_or(NO_ARGUMENTS);
         let variable = match found {
-            Binding::Local(at) => self.local(f, at)?,
+            Binding::Local(at) => {
+                let variable = self.local(f, at)?;
+                // A name that nothing declares or sets, and that is called, is a missing procedure.
+                let is_called = arguments.is_some() && !self.is_declared(f, at);
+                if is_called && matches!(*variable.value.borrow(), Value::Empty) {
+                    return self.invalid(format!(
+                        "There is no Sub or Function with the name \"{}\".",
+                        name.shown
+                    ));
+                }
+                variable
+            }
             Binding::Variable { module, at } => self.module_variable(module, at, f.me.as_ref())?,
             Binding::Procedure { module, at } => {
                 let is_property = !matches!(
@@ -583,11 +594,11 @@ impl Machine<'_> {
             return Ok(target);
         }
         let mut target = target;
-        if let Target::Place { variable, path } = &mut target {
-            if with_place(variable, path, |v| matches!(v, Value::Array(_)))? {
-                path.push(Key::Index(self.indexes(&args)?));
-                return Ok(target);
-            }
+        if let Target::Place { variable, path } = &mut target
+            && with_place(variable, path, |v| matches!(v, Value::Array(_)))?
+        {
+            path.push(Key::Index(self.indexes(&args)?));
+            return Ok(target);
         }
         match self.read(target)? {
             Value::Array(array) => {
@@ -727,7 +738,17 @@ impl Machine<'_> {
             Target::Value(_) => Err(Fault::with(450, "This cannot be given a value.")),
             Target::Member { object, name, args } => {
                 let name = (!name.is_empty()).then_some(&name);
-                self.put_member(&object, name, &args, value, is_set)
+                let result = self.put_member(&object, name, &args, value.clone(), is_set);
+                // `Range("A1") = 5` gives the value to what the member holds.
+                let is_missing = result.as_ref().is_err_and(|f| f.number == 438);
+                if is_missing
+                    && !is_set
+                    && name.is_some()
+                    && let Ok(Value::Object(inner)) = self.member(&object, name, args)
+                {
+                    return self.put_member(&inner, None, &Args::default(), value, false);
+                }
+                result
             }
             Target::Place { variable, path } => {
                 self.assign(f.module, &variable, &path, value, is_set)
@@ -897,7 +918,7 @@ fn loose(value: Value) -> Value {
 fn check_shared(variable: &Variable) -> Res<()> {
     match &*variable.value.borrow() {
         Value::Array(array) if Rc::strong_count(array) > 1 => {
-            check_memory(array.values().len() * size_of::<Value>())
+            check_memory(std::mem::size_of_val(array.values()))
         }
         _ => Ok(()),
     }

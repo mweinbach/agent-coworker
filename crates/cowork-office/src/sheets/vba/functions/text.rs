@@ -8,6 +8,7 @@ use super::super::format;
 use super::super::machine::Machine;
 use super::super::value::{Array, Text, Value, check_memory};
 use super::{Function, function, long_or, text_or};
+use crate::sheets::package::{from_windows, to_windows};
 
 pub(super) const TABLE: &[Function] = &[
     function("len", "expression", |_, a| match &a[0] {
@@ -368,13 +369,8 @@ fn code(value: &Value, is_ansi: bool) -> Res {
     let letter = text.chars().next().ok_or_else(|| Fault::new(5))?;
     let code = u32::from(letter);
     if is_ansi && code >= 128 {
-        let (bytes, _, _) = encoding_rs::WINDOWS_1252.encode(text.part(0, 1));
-        let is_known = bytes.len() == 1;
-        return Ok(Value::Integer(if is_known {
-            i16::from(bytes[0])
-        } else {
-            63
-        }));
+        let code = to_windows(letter).unwrap_or(b'?');
+        return Ok(Value::Integer(i16::from(code)));
     }
     // Codes over 32767 are negative, as in VBA.
     Ok(Value::Integer(code.min(0xFFFF) as u16 as i16))
@@ -383,9 +379,7 @@ fn code(value: &Value, is_ansi: bool) -> Res {
 /// The letter of a code of the code page of Windows.
 fn letter(code: i32) -> Res<char> {
     let code = u8::try_from(code).map_err(|_| Fault::new(5))?;
-    let code = [code];
-    let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(&code);
-    Ok(text.chars().next().unwrap_or(char::from(code[0])))
+    Ok(from_windows(code))
 }
 
 /// The number at the start of a text, where spaces do not matter.

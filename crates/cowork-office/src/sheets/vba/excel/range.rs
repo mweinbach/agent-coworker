@@ -634,8 +634,14 @@ impl Machine<'_> {
             "" | "value" | "value2" | "cells" => {
                 self.write_values(range, value, |m, value| m.written(value))
             }
-            "formula" | "formula2" | "formulalocal" | "formulaarray" => {
-                self.write_formulas(range, value, false)
+            "formula" | "formula2" | "formulalocal" => self.write_formulas(range, value, false),
+            "formulaarray" => {
+                // Its first cell holds the formula, and the result fills the others.
+                let area = range.first()?;
+                self.clear_contents(range.sheet, area)?;
+                let first = Area::cell(area.top, area.left);
+                let first = self.excel.new_range(range.sheet, vec![first], By::Cells);
+                self.write_formulas(&first, value, false)
             }
             "formular1c1" | "formula2r1c1" | "formular1c1local" => {
                 self.write_formulas(range, value, true)
@@ -650,6 +656,7 @@ impl Machine<'_> {
             | "shrinktofit"
             | "indentlevel"
             | "orientation" => self.alignment_put(range, name, value),
+            "style" => self.cell_style_put(range, value),
             "columnwidth" | "usestandardwidth" => {
                 let width = if name == "columnwidth" {
                     self.number(&value)?

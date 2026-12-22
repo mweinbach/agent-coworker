@@ -186,6 +186,8 @@ fn number_of(chart: &Chart) -> i32 {
 
 impl Machine<'_> {
     fn old_drawings(&mut self, sheet: u32) -> Res<Vec<Drawing>> {
+        // Rows that were added or removed move drawings.
+        self.excel.book.refresh()?;
         let count = self.excel.old_drawings.get(&sheet).copied().unwrap_or(0);
         let drawings = &self.excel.book.sheet(sheet)?.drawings;
         Ok(drawings.iter().take(count).cloned().collect())

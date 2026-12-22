@@ -16,6 +16,7 @@ chrono.workspace = true
 cowork-config.workspace = true
 cowork-protocol.workspace = true
 data-encoding.workspace = true
+encoding_rs.workspace = true
 flate2.workspace = true
 fontdb.workspace = true
 harfrust.workspace = true

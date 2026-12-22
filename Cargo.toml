@@ -253,6 +253,7 @@ zune-jpeg = "0.5"
 # Storage, locks, runtime crypto & archives
 blake3 = "1"
 crc32fast = "1"
+encoding_rs = "0.8"
 flate2 = "1"
 png = "0.18"
 rusqlite = { version = "0.43", features = ["bundled"] }

@@ -347,14 +347,14 @@ impl Package {
 }
 
 /// Builds a package from text parts.
-pub fn build(parts: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+pub fn build(parts: &[(&str, impl AsRef<[u8]>)]) -> Result<Vec<u8>, String> {
     let fail = |e: &dyn std::fmt::Display| format!("Could not write the document: {e}");
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, text) in parts {
+    for (name, content) in parts {
         writer
             .start_file(*name, SimpleFileOptions::default())
             .map_err(|e| fail(&e))?;
-        writer.write_all(text.as_bytes()).map_err(|e| fail(&e))?;
+        writer.write_all(content.as_ref()).map_err(|e| fail(&e))?;
     }
     Ok(writer.finish().map_err(|e| fail(&e))?.into_inner())
 }

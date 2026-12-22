@@ -1,7 +1,5 @@
 //! Text of older and other word processor formats: .doc, .rtf, and .odt.
 
-use std::io::{Cursor, Read as _};
-
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
@@ -9,15 +7,10 @@ use crate::zip_guard::{
     MAX_OOXML_TEXT_CHARS, decode_general_ref, decode_xml_text, open_bounded_zip, read_zip_text,
 };
 
-/// Largest stream read from a .doc file.
-const MAX_STREAM: u64 = 200 * 1024 * 1024;
-
-const OLE: &[u8] = &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
-
 /// The text, when the file is one of these formats going by its contents.
 pub fn text(bytes: &[u8]) -> Option<Result<String, String>> {
-    if bytes.starts_with(OLE) {
-        return Some(doc(bytes));
+    if super::doc::is_doc(bytes) {
+        return Some(super::doc::plain_text(bytes).map(|text| tidy(&text)));
     }
     if bytes.starts_with(b"{\\rtf") {
         return Some(Ok(rtf(bytes)));
@@ -63,120 +56,6 @@ fn tidy(text: &str) -> String {
     out.truncate(out.trim_end().len());
     out.push('\n');
     out
-}
-
-fn doc(bytes: &[u8]) -> Result<String, String> {
-    const DAMAGED: &str = "The .doc file is damaged.";
-    let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|_| DAMAGED)?;
-    if file.is_stream("/EncryptedPackage") {
-        return Err("The document has a password. Remove it in Word first.".into());
-    }
-    let mut stream = |name: &str| -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
-        file.open_stream(name)
-            .and_then(|s| s.take(MAX_STREAM).read_to_end(&mut out))
-            .map_err(|_| "This is not a Word document.".to_owned())?;
-        Ok(out)
-    };
-    let main = stream("/WordDocument")?;
-    let short = |data: &[u8], at: usize| -> Option<u16> {
-        Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?))
-    };
-    let long = |data: &[u8], at: usize| -> Option<u32> {
-        Some(u32::from_le_bytes(
-            data.get(at..at.checked_add(4)?)?.try_into().ok()?,
-        ))
-    };
-    let flags = short(&main, 0x0a).ok_or(DAMAGED)?;
-    if flags & 0x0100 != 0 {
-        return Err("The document has a password. Remove it in Word first.".into());
-    }
-    if short(&main, 0) != Some(0xa5ec) || short(&main, 2).is_none_or(|version| version < 0x00c1) {
-        return Err(
-            "The document is from a version of Word before 97, which cannot be read.".into(),
-        );
-    }
-    let table = stream(if flags & 0x0200 != 0 {
-        "/1Table"
-    } else {
-        "/0Table"
-    })?;
-    let body = long(&main, 0x4c).ok_or(DAMAGED)? as usize;
-    let start = long(&main, 0x01a2).ok_or(DAMAGED)? as usize;
-    let length = long(&main, 0x01a6).ok_or(DAMAGED)? as usize;
-    let clx = table
-        .get(start..start.saturating_add(length).min(table.len()))
-        .ok_or(DAMAGED)?;
-    // Skips formatting to get to the list of text pieces.
-    let mut at = 0;
-    while clx.get(at) == Some(&1) {
-        at += 3 + usize::from(short(clx, at + 1).ok_or(DAMAGED)?);
-    }
-    if clx.get(at) != Some(&2) {
-        return Err(DAMAGED.into());
-    }
-    let pieces = clx.get(at + 5..).ok_or(DAMAGED)?;
-    let size = (long(clx, at + 1).ok_or(DAMAGED)? as usize).min(pieces.len());
-    let count = size.saturating_sub(4) / 12;
-    let mut raw = String::new();
-    let mut read = 0;
-    for piece in 0..count {
-        let from = long(pieces, piece * 4).ok_or(DAMAGED)? as usize;
-        let to = long(pieces, piece * 4 + 4).ok_or(DAMAGED)? as usize;
-        let place = long(pieces, (count + 1) * 4 + piece * 8 + 2).ok_or(DAMAGED)?;
-        let chars = to.saturating_sub(from).min(body.saturating_sub(read));
-        read += chars;
-        let offset = (place & 0x3fff_ffff) as usize;
-        let slice = |offset: usize, length: usize| {
-            let end = offset.saturating_add(length).min(main.len());
-            main.get(offset..end).unwrap_or_default()
-        };
-        if place & 0x4000_0000 != 0 {
-            raw.extend(slice(offset / 2, chars).iter().map(|b| ansi(*b)));
-        } else {
-            let units = slice(offset, chars * 2)
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c));
-            raw.extend(char::decode_utf16(units).map(|c| c.unwrap_or('\u{fffd}')));
-        }
-        if raw.len() > MAX_OOXML_TEXT_CHARS {
-            return Err("The document has too much text.".into());
-        }
-    }
-    let mut out = String::with_capacity(raw.len());
-    // For each open field, whether its instructions are being skipped.
-    let mut fields: Vec<bool> = Vec::new();
-    let mut hidden = 0_usize;
-    for c in raw.chars() {
-        match c {
-            '\u{13}' => {
-                fields.push(true);
-                hidden += 1;
-            }
-            '\u{14}' => {
-                if let Some(code) = fields.last_mut().filter(|code| **code) {
-                    *code = false;
-                    hidden -= 1;
-                }
-            }
-            '\u{15}' => hidden -= usize::from(fields.pop() == Some(true)),
-            _ if hidden > 0 => {}
-            '\r' | '\u{b}' | '\u{c}' => out.push('\n'),
-            // A row ends with an extra cell mark.
-            '\u{7}' if out.ends_with(" | ") => {
-                out.truncate(out.len() - 3);
-                out.push('\n');
-            }
-            '\u{7}' => out.push_str(" | "),
-            '\u{1e}' => out.push('-'),
-            '\t' => out.push('\t'),
-            c if c < ' ' => {}
-            c => out.push(c),
-        }
-    }
-    Ok(tidy(&out))
 }
 
 fn rtf(bytes: &[u8]) -> String {
@@ -433,7 +312,7 @@ mod tests {
 
     #[test]
     fn damaged_files_give_an_error() {
-        assert!(text(OLE).unwrap().is_err());
+        assert!(text(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1").unwrap().is_err());
         assert!(text(b"PK\x03\x04").is_none());
         assert_eq!(rtf(b"{\\rtf1 \\'"), "\n");
     }

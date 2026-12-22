@@ -7,7 +7,7 @@ use crate::html::{Block, Inline, Rich};
 use super::create::{NewDocument, create};
 use super::document::Docx;
 use super::edit::{EditOptions, Editor, Op, PageSpec, ParaFormat, TextFormat};
-use super::{odt, rtf};
+use super::{doc, odt, rtf};
 
 /// What is read from a file of another format.
 #[derive(Debug, Default)]
@@ -33,6 +33,14 @@ pub(super) fn page_length(points: f32, least: f32) -> Option<f32> {
 /// headings, lists, tables, links, and pictures come along. Headers, footers, comments, and exact
 /// spacing don't.
 pub fn to_docx(bytes: &[u8]) -> Option<Result<Converted, String>> {
+    if doc::is_doc(bytes) {
+        return Some(doc::read(bytes).and_then(|(parts, notes)| {
+            Ok(Converted {
+                bytes: parts.build()?,
+                notes,
+            })
+        }));
+    }
     let source = if bytes.starts_with(b"{\\rtf") {
         Ok(rtf::read(bytes))
     } else {

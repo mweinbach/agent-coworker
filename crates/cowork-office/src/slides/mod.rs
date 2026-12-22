@@ -182,8 +182,9 @@ impl Slides {
                 Kind::Deck { deck, slides } => {
                     let chain = deck.chain(&slides[index].part)?;
                     let number = deck.first_number() + index;
-                    let drawn =
+                    let mut drawn =
                         draw::draw_slide(deck, &chain, &shared, number, DrawOptions::default());
+                    drawn.page.name = Some(slides[index].part.clone());
                     (drawn.page, chain.slide.root.flag("show") == Some(false))
                 }
                 Kind::Legacy(deck) => {

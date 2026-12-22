@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::deck::Deck;
 use super::package::{Package, Rel};
 use super::theme::{Scheme, contrast, mix, percent};
 use super::xml::Element;
@@ -68,6 +69,31 @@ impl Ctx<'_> {
             .or_insert_with(|| Arc::new(self.package.rels(&self.part)))
             .clone();
         rels.iter().find(|r| r.id == id).cloned()
+    }
+
+    /// Where an `a:hlinkClick` leads: a web address, or `#` and the part name of a slide.
+    pub fn link(&self, click: &Element) -> Option<String> {
+        let jump = click
+            .attr("action")
+            .and_then(|a| a.strip_prefix("ppaction://hlinkshowjump?jump="));
+        if let Some(jump) = jump {
+            let slides = Deck::of(self.package.clone()).ok()?.slides().ok()?;
+            let own = slides.iter().position(|s| s.part == self.part)?;
+            let to = match jump {
+                "firstslide" => 0,
+                "previousslide" => own.checked_sub(1)?,
+                "nextslide" => own + 1,
+                "lastslide" => slides.len() - 1,
+                _ => return None,
+            };
+            return Some(format!("#{}", slides.get(to)?.part));
+        }
+        let rel = self.rel(click.prefixed("id")?)?;
+        if rel.external {
+            Some(rel.target)
+        } else {
+            rel.is("slide").then(|| format!("#{}", rel.target))
+        }
     }
 
     /// The picture an `a:blip` shows, with its simple color effects applied.

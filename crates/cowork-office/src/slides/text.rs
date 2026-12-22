@@ -813,15 +813,11 @@ fn add_runs(
     if let Some(own) = e.child("rPr") {
         props.apply(ctx, own);
         if let Some(click) = own.child("hlinkClick") {
-            let target = click
-                .prefixed("id")
-                .filter(|id| !id.is_empty())
-                .and_then(|id| ctx.rel(id));
             if let Some(color) = ctx.scheme.named("hlink") {
                 props.color = Some(color);
             }
             props.underline = true;
-            link = target.filter(|r| r.external).map(|r| r.target);
+            link = ctx.link(click);
         }
         if own
             .elements()

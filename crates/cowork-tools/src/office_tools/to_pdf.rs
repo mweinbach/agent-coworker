@@ -125,6 +125,8 @@ fn convert(laid_out: &LaidOut, source: &Path, pages: &str) -> Result<(Vec<u8>, S
 mod tests {
     use cowork_office::render::text::{ParagraphOptions, TextRun, TextStyle, layout_paragraph};
     use cowork_office::render::{LaidOutPage, fonts::FontBook};
+    use reader_core::{LinkTarget, PageLink};
+    use std::io::{Cursor, Read, Write};
 
     use super::*;
 
@@ -183,5 +185,74 @@ mod tests {
         assert_eq!(read("all"), texts);
         assert_eq!(read("3,1"), [texts[2], texts[0]]);
         assert!(convert(&laid_out, source, "4").is_err());
+    }
+
+    /// A copy of a file with one part changed.
+    fn with_part(bytes: &[u8], part: &str, change: impl Fn(String) -> String) -> Vec<u8> {
+        let mut old = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut new = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..old.len() {
+            let mut entry = old.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            let mut content = Vec::new();
+            entry.read_to_end(&mut content).unwrap();
+            if name == part {
+                content = change(String::from_utf8(content).unwrap()).into_bytes();
+            }
+            new.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            new.write_all(&content).unwrap();
+        }
+        new.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn the_links_of_slides_work_in_the_pdf() {
+        let spec = json!({ "slides": [{ "layout": "blank" }, { "layout": "blank" }] });
+        let files = slides::Files::default();
+        let (mut deck, _) = slides::create(spec.as_object().unwrap(), &files).unwrap();
+        let web = "https://example.com/a";
+        deck.edit(
+            &[
+                json!({ "op": "add_text_box", "slide": 1, "x": 40, "y": 40, "width": 300,
+                    "text": [{ "runs": [{ "text": "web", "link": web }] }] }),
+                json!({ "op": "add_text_box", "slide": 1, "x": 40, "y": 100, "width": 300,
+                    "text": [{ "runs": [{ "text": "next", "link": "slide:2" }] }] }),
+                json!({ "op": "add_shape", "slide": 1, "geometry": "rectangle", "alt_text": "button",
+                    "x": 400, "y": 200, "width": 120, "height": 60 }),
+            ],
+            &files,
+        )
+        .unwrap();
+        // The whole button gets the link of the first text box.
+        let bytes = with_part(&deck.save().unwrap(), "ppt/slides/slide1.xml", |xml| {
+            let start = xml.find("<a:hlinkClick").unwrap();
+            let end = start + xml[start..].find("/>").unwrap() + 2;
+            let linked = format!("descr=\"button\">{}</p:cNvPr>", &xml[start..end]);
+            assert!(xml.contains("descr=\"button\"/>"));
+            xml.replace("descr=\"button\"/>", &linked)
+        });
+        let laid_out = slides::layout(&bytes, "Plan.pptx", PageSelection::ALL).unwrap();
+        let links = |pages: &str| {
+            let (bytes, _) = convert(&laid_out, Path::new("Plan.pptx"), pages).unwrap();
+            let doc = reader_core::Document::from_bytes(bytes, None).unwrap();
+            doc.links(0)
+        };
+        let all = links("all");
+        let to_web = |l: &&PageLink| l.target == LinkTarget::Uri(web.into());
+        let areas: Vec<_> = all.iter().filter(to_web).map(|l| l.rect).collect();
+        assert_eq!(areas.len(), 2, "{all:?}");
+        let button = [400.0, 200.0, 520.0, 260.0];
+        let is_button = |r: &[f32; 4]| r.iter().zip(button).all(|(a, b)| (a - b).abs() < 1.0);
+        assert!(areas.iter().any(is_button), "{all:?}");
+        assert!(
+            all.iter()
+                .any(|l| matches!(l.target, LinkTarget::Page { page: 1, .. })),
+            "{all:?}"
+        );
+        // A page that is left out cannot be linked to.
+        let first = links("1");
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert!(first.iter().all(|l| to_web(&l)));
     }
 }

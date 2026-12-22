@@ -504,6 +504,7 @@ impl Painter<'_> {
             depth: space.depth + 1,
         };
         let mut ops = Vec::new();
+        ops.extend(link_over(ctx, e, &placed));
         self.tree(ctx, e, &inner, &mut ops);
         if let Some(effects) = properties
             .and_then(|p| p.child("effectLst"))
@@ -690,6 +691,8 @@ impl Painter<'_> {
         shape.fill = fill.color().filter(|c| c.a > 0);
         shape.has_line = line.is_visible();
         out.extend(ops);
+        // Links on words come later, so they win over the shape's own.
+        out.extend(link_over(ctx, e, &placed));
         out.extend(text_ops);
         if self.record {
             self.shapes.push(shape);
@@ -907,6 +910,7 @@ impl Painter<'_> {
                 ops: local,
             });
         }
+        out.extend(link_over(ctx, e, &placed));
         if self.record {
             self.shapes.push(shape);
         }
@@ -1077,6 +1081,21 @@ fn fit_of(text: &TextLayout, origin: Rect) -> TextFit {
                 Rect::new(l, t, r - l, b - t)
             }),
     }
+}
+
+/// The clickable area of a shape, picture, or group that has a link itself.
+fn link_over(ctx: &Ctx<'_>, shape: &Element, placed: &Placed) -> Option<Op> {
+    let click = non_visual(shape)?.path(&["cNvPr", "hlinkClick"])?;
+    let url = ctx.link(click)?;
+    Some(Op::Group {
+        transform: placed.transform(),
+        clip: None,
+        opacity: 1.0,
+        ops: vec![Op::Link {
+            rect: Rect::new(0.0, 0.0, placed.rect.w, placed.rect.h),
+            url,
+        }],
+    })
 }
 
 fn rectangle(w: f32, h: f32) -> Geometry {

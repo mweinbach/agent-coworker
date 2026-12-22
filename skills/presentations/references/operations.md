@@ -27,6 +27,8 @@ Each line is one entry of `operations`. Shape ids come from `slides_read`.
 {"op": "add_text_box", "slide": "s257", "x": 54, "y": 440, "width": 400, "text": "Source: internal data", "size": 12, "color": "text2", "ref": "source"}
 ```
 
+- `format_text` changes the whole shape. `paragraphs` limits it to some paragraphs, counted from 1, also for `bullet`, `level`, and `align`. `find` limits it to some words.
+
 ## Shapes, lines, and pictures
 
 ```text
@@ -42,6 +44,9 @@ Each line is one entry of `operations`. Shape ids come from `slides_read`.
 {"op": "set_alt_text", "shape": "photo", "text": "The team in the new office"}
 {"op": "delete_shape", "shape": "again"}
 ```
+
+- A line made with `from_shape` and `to_shape` stays attached. When one of those shapes moves or changes size, its end moves too. Lines inside a turned or flipped group stay where they are.
+- In some files several shapes share an id. When an operation has to give such shapes new ids, its answer lists them as `new_ids`, from old to new. Use the new ids from then on.
 
 ## Tables and charts
 
@@ -60,7 +65,7 @@ Each line is one entry of `operations`. Shape ids come from `slides_read`.
 ```
 
 - `placeholder` fills an empty placeholder of the layout. Take its id from the answer to `add_slide` or from `slides_read`. Or give `x`, `y`, `width`, and `height`.
-- `set_chart_data` keeps the chart's look, and PowerPoint can still open its data.
+- `set_chart_data` keeps the chart's look, and PowerPoint can still open its data. Leave out `categories` to keep them as they are, such as the dates of a time axis.
 
 ## The whole deck
 

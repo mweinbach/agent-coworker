@@ -519,7 +519,7 @@ fn operation_schema() -> Value {
         "find": { "type": "string" },
         "replace": { "type": "string" },
         "match_case": { "type": "boolean", "description": "Default true." },
-        "paragraphs": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+        "paragraphs": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Only these paragraphs of the shape, counted from 1. Without it all of them change." },
         "x": { "type": "number", "description": "Left edge in points. A 16:9 slide is 960 by 540." },
         "y": { "type": "number", "description": "Top edge in points." },
         "width": { "type": "number" },

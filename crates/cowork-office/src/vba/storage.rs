@@ -22,6 +22,16 @@ struct Marks {
     times: [SystemTime; 2],
 }
 
+impl Marks {
+    fn none() -> Self {
+        Self {
+            clsid: uuid::Uuid::nil(),
+            state: 0,
+            times: [SystemTime::UNIX_EPOCH; 2],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Item {
     /// Such as `VBA/dir`.
@@ -130,6 +140,51 @@ impl Storage {
     /// The content of a stream such as `VBA/dir`.
     pub fn stream(&self, path: &str) -> Option<&[u8]> {
         self.items[self.position(path)?].data.as_deref()
+    }
+
+    /// An empty project.
+    pub fn of_new_project() -> Self {
+        let mut new = Self {
+            root: Marks::none(),
+            items: Vec::new(),
+        };
+        new.items.push(Item {
+            path: "VBA".into(),
+            marks: Marks::none(),
+            data: None,
+        });
+        new
+    }
+
+    /// Changes a stream, or adds one to a storage that is there.
+    pub fn set(&mut self, path: &str, data: Vec<u8>) {
+        match self.position(path) {
+            Some(at) => self.items[at].data = Some(data),
+            None => self.items.push(Item {
+                path: path.to_owned(),
+                marks: Marks::none(),
+                data: Some(data),
+            }),
+        }
+    }
+
+    pub fn rename(&mut self, path: &str, new: &str) {
+        if let Some(at) = self.position(path) {
+            new.clone_into(&mut self.items[at].path);
+        }
+    }
+
+    /// Takes out a stream, or a storage with everything in it.
+    pub fn remove(&mut self, path: &str) {
+        self.remove_where(|own| {
+            let start = own.get(..path.len());
+            start.is_some_and(|s| s.eq_ignore_ascii_case(path))
+                && matches!(own.as_bytes().get(path.len()), None | Some(b'/'))
+        });
+    }
+
+    pub fn remove_where(&mut self, is_gone: impl Fn(&str) -> bool) {
+        self.items.retain(|item| !is_gone(&item.path));
     }
 
     /// The project as a file of its own, as newer Office files hold it.

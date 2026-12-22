@@ -7,6 +7,7 @@
 mod ast;
 mod book;
 mod buttons;
+mod code;
 mod constants;
 mod convert;
 mod dates;
@@ -31,9 +32,10 @@ mod value;
 mod tests;
 
 pub use buttons::read_buttons;
+pub use code::{CodeChange, Owner, change_code, check_code, new_project};
 pub use fault::{Fault, FaultKind, Place};
 pub use host::{Button, Host, Message, MessageIcon, Question};
 pub use project::{
-    Module, ModuleKind, Project, has_project, is_editable, parse_project, read_project,
+    Module, ModuleKind, Project, has_project, is_editable, parse_project, read_lock, read_project,
 };
 pub use run::{Limits, Macro, Outcome, find_macro, macros, run_macro};

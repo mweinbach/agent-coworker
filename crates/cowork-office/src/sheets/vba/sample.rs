@@ -4,6 +4,7 @@ use std::io::{Cursor, Write as _};
 
 use super::project::ModuleKind;
 use crate::sheets::package::Package;
+use crate::vba::pack::pack;
 
 const PART: &str = "xl/vbaProject.bin";
 
@@ -11,21 +12,6 @@ fn record(out: &mut Vec<u8>, id: u16, data: &[u8]) {
     out.extend_from_slice(&id.to_le_bytes());
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     out.extend_from_slice(data);
-}
-
-/// Packs text without looking for repeats, which every reader accepts.
-fn pack(bytes: &[u8]) -> Vec<u8> {
-    let mut out = vec![1];
-    for chunk in bytes.chunks(3600) {
-        let mut packed = Vec::new();
-        for group in chunk.chunks(8) {
-            packed.push(0);
-            packed.extend_from_slice(group);
-        }
-        out.extend_from_slice(&(0xB000 | (packed.len() as u16 - 1)).to_le_bytes());
-        out.extend(packed);
-    }
-    out
 }
 
 /// The bytes of a project with these modules: name, kind, and source text.

@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
-    Axis, BaseItem, Cache, CacheField, Captions, Compare, DataField, Filter, FilterKind, Frame,
-    Function, Group, GroupBy, GroupKind, Item, Line, LineKind, MAX_FIELDS, MAX_ITEMS, Order, Page,
-    Pivot, PivotField, PivotItem, PivotStyle, ShowAs, Source, Steps, VALUES,
+    Axis, BaseItem, Cache, CacheField, Captions, DataField, Filter, Frame, Function, Group,
+    GroupBy, GroupKind, Item, Line, LineKind, MAX_FIELDS, MAX_ITEMS, Order, Page, Pivot,
+    PivotField, PivotItem, PivotStyle, ShowAs, Source, Steps, VALUES, filter,
 };
 use crate::sheets::model::{Area, ErrorKind, Workbook};
 use crate::sheets::numfmt::serial_from_date;
@@ -172,21 +172,31 @@ pub fn cache(
     });
     let obstacle = if has("cacheHierarchies") || has("dimensions") {
         Some("It is based on a data model or an OLAP cube, which only Excel can calculate.")
-    } else if has("calculatedItems") {
-        Some("It has calculated items, which only Excel can calculate.")
     } else if points_nowhere {
         Some("It groups a field in a way that only Excel can calculate.")
     } else {
         None
     };
-    Cache {
+    let mut cache = Cache {
         id,
         part: part.to_owned(),
         records_part,
         source: source(root),
         fields,
+        calculated: Vec::new(),
         obstacle: obstacle.map(str::to_owned),
+    };
+    match super::items::read(root, &cache) {
+        Some(items) => cache.calculated = items,
+        None if cache.obstacle.is_none() => {
+            cache.obstacle = Some(
+                "It has a calculated item for a part of the table, which only Excel can calculate."
+                    .into(),
+            );
+        }
+        None => {}
     }
+    cache
 }
 
 /// The settings that newer versions keep in an extension with this element inside.
@@ -199,26 +209,42 @@ fn text(e: &Element, name: &str) -> Option<Arc<str>> {
     e.attr(name).map(|t| unescape_text(t).into())
 }
 
-/// The data field that gives the order of a field's items. An error when it is one column only.
-fn order_by(e: &Element) -> Result<Option<usize>, ()> {
-    let Some(scope) = e.child("autoSortScope") else {
-        return Ok(None);
-    };
-    let references = scope.path(&["pivotArea", "references"]).ok_or(())?;
-    let mut all = references.all("reference");
-    let (Some(values), None) = (all.next(), all.next()) else {
-        return Err(());
-    };
-    if values.attr("field").as_deref() != Some(VALUES_REFERENCE) {
-        return Err(());
-    }
-    Ok(Some(
-        values.child("x").and_then(|x| x.index("v")).unwrap_or(0),
-    ))
+/// The values that give the order of a field's items.
+#[derive(Default)]
+struct Sorting {
+    by: Option<usize>,
+    /// Fields of the other axis with the place of the item whose values count.
+    within: Vec<(usize, usize)>,
 }
 
-fn pivot_field(e: &Element, shown: usize) -> (PivotField, bool) {
-    let by = order_by(e);
+/// Reads what a field is sorted by. An error when it is something that is not understood here.
+fn sorting(e: &Element) -> Result<Sorting, ()> {
+    let Some(scope) = e.child("autoSortScope") else {
+        return Ok(Sorting::default());
+    };
+    let references = scope.path(&["pivotArea", "references"]).ok_or(())?;
+    let mut sorting = Sorting::default();
+    for reference in references.all("reference").take(MAX_FIELDS) {
+        let mut chosen = reference.all("x");
+        let (Some(x), None) = (chosen.next(), chosen.next()) else {
+            return Err(());
+        };
+        let place = x.index("v").unwrap_or(0);
+        if reference.attr("field").as_deref() == Some(VALUES_REFERENCE) {
+            sorting.by = Some(place);
+        } else {
+            sorting
+                .within
+                .push((reference.index("field").ok_or(())?, place));
+        }
+    }
+    // Without a value there is only one, and that is not worth naming.
+    sorting.by.get_or_insert(0);
+    Ok(sorting)
+}
+
+fn pivot_field(e: &Element, shown: usize) -> (PivotField, Result<Sorting, ()>) {
+    let by = sorting(e);
     let order = match (e.attr("sortType").as_deref(), &by) {
         (Some("ascending"), Ok(_)) => Order::Ascending,
         (Some("descending"), Ok(_)) => Order::Descending,
@@ -258,14 +284,15 @@ fn pivot_field(e: &Element, shown: usize) -> (PivotField, bool) {
             .collect(),
         items,
         order,
-        order_by: by.unwrap_or(None),
+        order_by: by.as_ref().map_or(None, |s| s.by),
+        order_in: Vec::new(),
         show_empty: e.flag("showAll", true),
         blank_line: e.flag("insertBlankRow", false),
         repeat_labels: extension(e, "pivotField").is_some_and(|x| x.flag("fillDownLabels", false)),
         include_new: e.flag("includeNewItemsInFilter", false),
         several: e.flag("multipleItemSelectionAllowed", false),
     };
-    (field, by.is_err())
+    (field, by)
 }
 
 fn axis(list: Option<&Element>, fields: usize) -> Option<Vec<Axis>> {
@@ -352,67 +379,6 @@ fn data_field(e: &Element, styles: &StyleSheet, fields: usize) -> Option<DataFie
     })
 }
 
-fn filter(e: &Element, fields: usize, data: usize) -> Option<Filter> {
-    const COMPARE: [(&str, Compare); 14] = [
-        ("Equal", Compare::Equal),
-        ("NotEqual", Compare::NotEqual),
-        ("GreaterThan", Compare::Greater),
-        ("GreaterThanOrEqual", Compare::GreaterOrEqual),
-        ("LessThan", Compare::Less),
-        ("LessThanOrEqual", Compare::LessOrEqual),
-        ("Between", Compare::Between),
-        ("NotBetween", Compare::NotBetween),
-        ("BeginsWith", Compare::BeginsWith),
-        ("NotBeginsWith", Compare::NotBeginsWith),
-        ("EndsWith", Compare::EndsWith),
-        ("NotEndsWith", Compare::NotEndsWith),
-        ("Contains", Compare::Contains),
-        ("NotContains", Compare::NotContains),
-    ];
-    let compare = |name: &str| COMPARE.iter().find(|c| c.0 == name).map(|c| c.1);
-    let field = e.index("fld").filter(|f| *f < fields)?;
-    let kind = e.attr("type")?;
-    let column = e.path(&["autoFilter", "filterColumn"]);
-    let is_named = kind.starts_with("caption");
-    let measure = e.index("iMeasureFld").unwrap_or(0);
-    if !is_named && measure >= data {
-        return None;
-    }
-    let kind = if let Some(name) = kind.strip_prefix("caption") {
-        FilterKind::Name(
-            compare(name)?,
-            e.attr("stringValue1")?,
-            e.attr("stringValue2").unwrap_or_default(),
-        )
-    } else if let Some(name) = kind.strip_prefix("value") {
-        let values = column?.child("customFilters")?;
-        let mut values = values.all("customFilter").map(|v| v.number("val"));
-        let first = values.next()??;
-        FilterKind::Value(
-            compare(name)?,
-            first,
-            values.next().flatten().unwrap_or(first),
-        )
-    } else {
-        let rank = column?.child("top10")?;
-        let (value, top) = (rank.number("val")?, rank.flag("top", true));
-        match kind.as_str() {
-            "count" => FilterKind::Top { count: value, top },
-            "percent" => FilterKind::TopPercent {
-                percent: value,
-                top,
-            },
-            "sum" => FilterKind::TopSum { sum: value, top },
-            _ => return None,
-        }
-    };
-    Some(Filter {
-        field,
-        kind,
-        measure,
-    })
-}
-
 pub fn pivot(
     doc: &Document,
     part: &str,
@@ -425,7 +391,8 @@ pub fn pivot(
     let frame = frame(root)?;
     let count = cache.fields.len();
     let mut obstacle = None;
-    let mut fields = Vec::with_capacity(count);
+    let mut fields: Vec<PivotField> = Vec::with_capacity(count);
+    let mut sorted_within = Vec::new();
     for e in root
         .child("pivotFields")
         .into_iter()
@@ -433,11 +400,22 @@ pub fn pivot(
         .take(count)
     {
         let shown = cache.fields[fields.len()].shown_items().len();
-        let (field, by_one_column) = pivot_field(e, shown);
-        fields.push(field);
-        if by_one_column {
-            obstacle = Some("It is sorted by the values of one column, which only Excel can do.");
+        let (field, sorting) = pivot_field(e, shown);
+        match sorting {
+            Ok(own) if own.within.is_empty() => {}
+            Ok(own) => sorted_within.push((fields.len(), own.within)),
+            Err(()) => obstacle = Some("It is sorted in a way that only Excel can do."),
         }
+        fields.push(field);
+    }
+    for (index, within) in sorted_within {
+        let item = |(field, place): (usize, usize)| {
+            let item = fields.get(field)?.items.get(place)?;
+            Some((field, item.item))
+        };
+        let known: Option<Vec<(usize, u32)>> = within.into_iter().map(item).collect();
+        // Excel goes back to the totals as well when the column is gone.
+        fields[index].order_in = known.unwrap_or_default();
     }
     if fields.len() < count {
         // The cache was refreshed for another pivot table since.
@@ -466,7 +444,7 @@ pub fn pivot(
     };
     let entries = root.child("filters");
     let all = entries.into_iter().flat_map(|l| l.all("filter"));
-    let filters: Option<Vec<Filter>> = all.map(|e| filter(e, count, data.len())).collect();
+    let filters: Option<Vec<Filter>> = all.map(|e| filter::read(e, count, data.len())).collect();
     if filters.is_none() {
         obstacle = Some("It has a filter that only Excel can work out.");
     }
@@ -496,6 +474,7 @@ pub fn pivot(
         total_column: root.flag("colGrandTotals", true),
         show_headers: root.flag("showHeaders", true),
         indent: root.index("indent").unwrap_or(1).min(127) as u32,
+        merge_labels: root.flag("mergeItem", false),
         compact: root.flag("compact", true),
         outline: root.flag("outline", false),
         fits_columns: root.flag("useAutoFormatting", false),

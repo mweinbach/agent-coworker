@@ -8,8 +8,10 @@
 pub mod cache;
 pub mod change;
 pub mod compute;
+pub mod filter;
 pub mod find;
 pub mod group;
+pub mod items;
 pub mod looks;
 pub mod read;
 mod tree;
@@ -167,6 +169,8 @@ pub struct Cache {
     pub records_part: Option<String>,
     pub source: Source,
     pub fields: Vec<CacheField>,
+    /// Items that formulas work out, in the order in which that is done.
+    pub calculated: Vec<items::CalculatedItem>,
     /// Why layouts of this data cannot be worked out here, in plain words.
     pub obstacle: Option<String>,
 }
@@ -444,6 +448,9 @@ pub struct PivotField {
     pub order: Order,
     /// The data field whose values give the order.
     pub order_by: Option<usize>,
+    /// The one column or row whose values count, as fields of the other axis with an item of each,
+    /// from the outside in. Empty for the totals.
+    pub order_in: Vec<(usize, u32)>,
     /// Shows items without data.
     pub show_empty: bool,
     pub blank_line: bool,
@@ -465,6 +472,7 @@ impl Default for PivotField {
             items: Vec::new(),
             order: Order::Manual,
             order_by: None,
+            order_in: Vec::new(),
             show_empty: false,
             blank_line: false,
             repeat_labels: false,
@@ -499,7 +507,7 @@ pub struct Page {
     pub item: Option<u32>,
 }
 
-/// A filter by name, value, or rank. Those by date stay in the file and are not worked out.
+/// A filter by name, date, value, or rank.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Filter {
     pub field: usize,
@@ -529,6 +537,15 @@ pub enum Compare {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterKind {
     Name(Compare, String, String),
+    /// Compares the dates under a field, whose items may be groups of them.
+    Date {
+        compare: Compare,
+        first: f64,
+        second: f64,
+        /// Whether the time of day does not count.
+        whole_days: bool,
+    },
+    Period(filter::Period),
     Value(Compare, f64, f64),
     /// The first or last items by their value.
     Top {
@@ -713,6 +730,8 @@ pub struct Pivot {
     pub total_column: bool,
     pub show_headers: bool,
     pub indent: u32,
+    /// Whether a label is one merged cell beside or above everything that belongs to it.
+    pub merge_labels: bool,
     /// The form that new fields take.
     pub compact: bool,
     pub outline: bool,

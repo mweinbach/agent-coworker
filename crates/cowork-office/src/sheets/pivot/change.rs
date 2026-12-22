@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use super::cache::{Interner, refill};
+use super::filter::{self, FilterWishes};
 use super::tree::{compare_items, item_name};
 use super::{
     Axis, BaseItem, Cache, CacheField, DataField, Function, Group, GroupBy, GroupKind, Item, Order,
@@ -55,7 +56,7 @@ pub enum Label {
 }
 
 impl Label {
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         match self {
             Self::Bool(v) => if *v { "TRUE" } else { "FALSE" }.into(),
             Self::Number(v) => crate::sheets::numfmt::general(*v),
@@ -102,6 +103,11 @@ pub struct FieldWish {
     pub sort: Option<String>,
     #[serde(default, deserialize_with = "present")]
     pub sort_by: Option<Option<String>>,
+    /// The one column or row that `sort_by` looks at: fields of the other axis with an item of each.
+    pub sort_in: Option<BTreeMap<String, Label>>,
+    /// Filters by label, date, value, or rank. None removes them.
+    #[serde(default, deserialize_with = "present")]
+    pub filter: Option<Option<FilterWishes>>,
     /// Exactly these items are shown.
     pub show: Option<Vec<Label>>,
     /// Exactly these items are hidden.
@@ -113,6 +119,8 @@ pub struct FieldWish {
     #[serde(default, deserialize_with = "present")]
     pub caption: Option<Option<String>>,
     pub show_empty: Option<bool>,
+    /// Items that calculate with others of the field. None as the formula removes one.
+    pub calculated: Option<BTreeMap<String, Option<String>>>,
     #[serde(default, deserialize_with = "present")]
     pub group: Option<Option<GroupWish>>,
 }
@@ -134,6 +142,7 @@ pub struct Wish {
     pub subtotals: Option<String>,
     pub repeat_labels: Option<bool>,
     pub blank_lines: Option<bool>,
+    pub merge_labels: Option<bool>,
     pub style: Option<String>,
     pub row_stripes: Option<bool>,
     pub column_stripes: Option<bool>,
@@ -276,6 +285,7 @@ fn place_fields(pivot: &mut Pivot, wish: &Wish) -> Result<(), String> {
             (true, false) => {
                 pivot.fields[field].items.clear();
                 pivot.fields[field].order_by = None;
+                pivot.fields[field].order_in.clear();
                 pivot.filters.retain(|f| f.field != field);
             }
             (true, true) => {
@@ -455,7 +465,7 @@ fn place_data(pivot: &mut Pivot, values: &[ValueWish]) -> Result<(), String> {
                 filter.measure = at;
                 true
             }
-            None => matches!(filter.kind, super::FilterKind::Name(..)),
+            None => !filter.kind.needs_value(),
         });
     pivot.data = new;
     Ok(())
@@ -595,12 +605,18 @@ fn change_field(pivot: &mut Pivot, name: &str, wish: &FieldWish) -> Result<(), S
     if let Some(show) = wish.show_empty {
         pivot.fields[field].show_empty = show;
     }
+    if let Some(items) = &wish.calculated {
+        super::items::change(pivot, field, items)?;
+        settle_calculated(pivot, field);
+    }
     let needs_items = wish.show.is_some()
         || wish.hide.is_some()
         || wish.order.is_some()
         || wish.collapsed.is_some()
         || wish.sort.is_some()
-        || wish.sort_by.is_some();
+        || wish.sort_by.is_some()
+        || wish.sort_in.is_some()
+        || wish.filter.is_some();
     if !needs_items {
         return Ok(());
     }
@@ -623,34 +639,27 @@ fn change_field(pivot: &mut Pivot, name: &str, wish: &FieldWish) -> Result<(), S
             .filter(|_| own.order != Order::Manual && wish.sort_by.is_some());
     }
     if let Some(by) = &wish.sort_by {
-        let at = match by {
-            None => None,
-            Some(by) => {
-                let lower = by.to_lowercase();
-                let at = pivot
-                    .data
-                    .iter()
-                    .position(|d| d.name.to_lowercase() == lower);
-                Some(at.ok_or_else(|| {
-                    let names = pivot.data.iter().map(|d| d.name.to_string());
-                    format!(
-                        "There is no value \"{by}\" to sort by. The values are {}.",
-                        list(names)
-                    )
-                })?)
-            }
-        };
+        let by = by.as_deref();
+        let at = by.map(|by| filter::value_named(pivot, Some(by)));
+        let at = at.transpose()?;
         let own = &mut pivot.fields[field];
         own.order_by = at;
         if own.order == Order::Manual && at.is_some() {
             own.order = Order::Descending;
         }
     }
+    if wish.sort.is_some() || wish.sort_by.is_some() || wish.sort_in.is_some() {
+        pivot.fields[field].order_in = match &wish.sort_in {
+            Some(within) => one_line(pivot, field, within)?,
+            None => Vec::new(),
+        };
+    }
     if let Some(order) = &wish.order {
         let places = item_places(pivot, field, order)?;
         let own = &mut pivot.fields[field];
         own.order = Order::Manual;
         own.order_by = None;
+        own.order_in.clear();
         let first: Vec<PivotItem> = places.iter().map(|p| own.items[*p].clone()).collect();
         let mut at = 0;
         own.items.retain(|_| {
@@ -678,8 +687,17 @@ fn change_field(pivot: &mut Pivot, name: &str, wish: &FieldWish) -> Result<(), S
         }
         (None, None) => None,
     };
-    if let Some(hidden) = hidden {
-        choose(pivot, field, &hidden)?;
+    if let Some(hidden) = &hidden {
+        choose(pivot, field, hidden)?;
+    }
+    if let Some(filters) = &wish.filter {
+        filter::set(pivot, field, filters.as_ref())?;
+        if hidden.is_none() && filters.is_some() {
+            // A new filter starts from all items, as in Excel.
+            for item in &mut pivot.fields[field].items {
+                item.hidden = false;
+            }
+        }
     }
     match &wish.collapsed {
         None => {}
@@ -696,6 +714,84 @@ fn change_field(pivot: &mut Pivot, name: &str, wish: &FieldWish) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// Lists new calculated items in the table, so that the same change can already choose them.
+fn settle_calculated(pivot: &mut Pivot, field: usize) {
+    if pivot.fields[field].items.is_empty() {
+        return;
+    }
+    for own in &pivot.cache.calculated {
+        let items = &mut pivot.fields[field].items;
+        if own.field == field && !items.iter().any(|i| i.item == own.item) {
+            items.push(PivotItem::new(own.item));
+        }
+    }
+}
+
+/// The column or row that gives the order, from the outside in.
+fn one_line(
+    pivot: &mut Pivot,
+    field: usize,
+    within: &BTreeMap<String, Label>,
+) -> Result<Vec<(usize, u32)>, String> {
+    if within.is_empty() {
+        return Ok(Vec::new());
+    }
+    if pivot.fields[field].order_by.is_none() {
+        return Err("Say which value to sort by as \"sort_by\".".into());
+    }
+    let is_row = pivot.rows.contains(&Axis::Field(field));
+    let other = if is_row { &pivot.columns } else { &pivot.rows };
+    let levels: Vec<usize> = fields_of(other);
+    let mut items = vec![None; levels.len()];
+    for (name, label) in within {
+        let own = find(pivot, name)?;
+        let level = levels.iter().position(|f| *f == own).ok_or_else(|| {
+            let names = levels.iter().map(|f| pivot.field_name(*f).to_string());
+            let place = if is_row { "columns" } else { "rows" };
+            format!(
+                "\"{name}\" is not in the {place}. Fields there are {}.",
+                list(names)
+            )
+        })?;
+        fill_items(pivot, own);
+        let place = item_places(pivot, own, std::slice::from_ref(label))?[0];
+        items[level] = Some((own, pivot.fields[own].items[place].item));
+    }
+    let given: Vec<(usize, u32)> = items.iter().map_while(|i| *i).collect();
+    if given.len() < within.len() {
+        let missing = pivot.field_name(levels[given.len()]);
+        return Err(format!(
+            "Name an item of \"{missing}\" as well, because it stands outside of the others."
+        ));
+    }
+    Ok(given)
+}
+
+fn fields_of(axis: &[Axis]) -> Vec<usize> {
+    let field = |a: &Axis| match a {
+        Axis::Field(field) => Some(*field),
+        Axis::Values => None,
+    };
+    axis.iter().filter_map(field).collect()
+}
+
+/// Goes back to the order of the totals when the column that gave the order is no longer there.
+fn check_orders(pivot: &mut Pivot) {
+    let (rows, columns) = (fields_of(&pivot.rows), fields_of(&pivot.columns));
+    for (index, field) in pivot.fields.iter_mut().enumerate() {
+        let other = if rows.contains(&index) {
+            &columns
+        } else {
+            &rows
+        };
+        let within = field.order_in.iter().map(|o| o.0);
+        if field.order_by.is_none() || !other.iter().copied().take(field.order_in.len()).eq(within)
+        {
+            field.order_in.clear();
+        }
+    }
 }
 
 /// Hides items of a field, or chooses the item of a filter.
@@ -1035,6 +1131,7 @@ pub fn apply(pivot: &mut Pivot, wish: &Wish) -> Result<(), String> {
     if let Some(on) = wish.total_row {
         pivot.total_row = on;
     }
+    pivot.merge_labels = wish.merge_labels.unwrap_or(pivot.merge_labels);
     if let Some(on) = wish.total_column {
         pivot.total_column = on;
     }
@@ -1064,6 +1161,7 @@ pub fn apply(pivot: &mut Pivot, wish: &Wish) -> Result<(), String> {
         }
         pivot.style.name = (!style.is_empty()).then(|| style.as_str().into());
     }
+    check_orders(pivot);
     pivot.style.row_stripes = wish.row_stripes.unwrap_or(pivot.style.row_stripes);
     pivot.style.column_stripes = wish.column_stripes.unwrap_or(pivot.style.column_stripes);
     // Values that are compared with a field need it in the table.
@@ -1175,15 +1273,29 @@ pub fn rebase(
     let data_place = |old: usize| kept.iter().position(|k| k.0 == old);
     for field in &mut new.fields {
         field.order_by = field.order_by.and_then(data_place);
+        for (other, item) in &mut field.order_in {
+            let to = place(*other).and_then(|to| {
+                let item = match moved.get(to) {
+                    Some(Some(moved)) => moved.get(*item as usize).copied().flatten()?,
+                    _ => *item,
+                };
+                Some((to, item))
+            });
+            let Some(to) = to else {
+                field.order_in.clear();
+                break;
+            };
+            (*other, *item) = to;
+        }
     }
     new.filters.retain_mut(|filter| {
-        let is_name = matches!(filter.kind, super::FilterKind::Name(..));
+        let is_free = !filter.kind.needs_value();
         match (place(filter.field), data_place(filter.measure)) {
             (Some(field), Some(measure)) => {
                 (filter.field, filter.measure) = (field, measure);
                 true
             }
-            (Some(field), None) if is_name => {
+            (Some(field), None) if is_free => {
                 (filter.field, filter.measure) = (field, 0);
                 true
             }

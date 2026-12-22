@@ -4,7 +4,8 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use super::cache::{Data, shown_numbers};
-use super::{Axis, Compare, Filter, FilterKind, Function, Item, Order, Pivot, PivotItem};
+use super::{Axis, Compare, Filter, FilterKind, Function, Item, Order, Pivot, PivotItem, items};
+use crate::sheets::formula::now_serial;
 use crate::sheets::model::{ErrorKind, Value};
 use crate::sheets::numfmt::format_value;
 
@@ -49,6 +50,39 @@ impl Part {
 }
 
 impl Totals {
+    /// The totals of a single value that a formula gave, as the result of a function.
+    pub fn one(value: Result<f64, ErrorKind>, function: Function) -> Self {
+        let mut own = Self::default();
+        match value {
+            Err(error) => own.add(Part::Error(error)),
+            Ok(count) if matches!(function, Function::Count | Function::CountNumbers) => {
+                own.count = count.round().max(0.0) as u64;
+                own.numbers = own.count;
+            }
+            Ok(v) => own.add(Part::Number(v)),
+        }
+        own
+    }
+
+    /// Adds the totals of other records. The distances from the mean are not kept, because no
+    /// function that needs them goes together with calculated items.
+    fn merge(&mut self, other: &Self) {
+        self.count += other.count;
+        self.sum += other.sum;
+        self.error = self.error.or(other.error);
+        if other.numbers == 0 {
+            return;
+        }
+        if self.numbers == 0 {
+            (self.min, self.max, self.product) = (other.min, other.max, other.product);
+        } else {
+            self.min = self.min.min(other.min);
+            self.max = self.max.max(other.max);
+            self.product *= other.product;
+        }
+        self.numbers += other.numbers;
+    }
+
     fn add(&mut self, part: Part) {
         match part {
             Part::Nothing => {}
@@ -160,6 +194,16 @@ impl Tree {
         self.known.get(&(parent, item)).copied()
     }
 
+    /// The places of the items of a node, from the outside in.
+    pub fn path(&self, node: u32) -> Vec<u32> {
+        let nodes = &self.line(node)[1..];
+        nodes.iter().map(|n| self.nodes[*n as usize].item).collect()
+    }
+
+    pub fn is_leaf(&self, node: u32) -> bool {
+        self.nodes[node as usize].depth == self.fields.len()
+    }
+
     /// The node and those above it, down from the total of everything.
     pub fn line(&self, node: u32) -> Vec<u32> {
         let mut line = vec![node];
@@ -172,6 +216,9 @@ impl Tree {
         line
     }
 }
+
+/// Rows and columns that a filter leaves out: whether it is a row, and the places of its items.
+type Gone = HashSet<(bool, Vec<u32>)>;
 
 /// The totals of all groups.
 pub struct Sums {
@@ -188,6 +235,84 @@ impl Sums {
     pub fn at(&self, row: u32, column: u32) -> Option<&[Totals]> {
         let start = *self.places.get(&(row, column))? as usize * self.measures.len();
         self.totals.get(start..start + self.measures.len())
+    }
+
+    /// Adds the totals of a new row or column, given by the places of its items, in one group of the
+    /// other axis, and in all groups around both.
+    pub fn add_group(
+        &mut self,
+        is_row: bool,
+        path: &[u32],
+        other: u32,
+        measure: usize,
+        totals: Totals,
+    ) -> Result<(), String> {
+        let (tree, other_tree) = if is_row {
+            (&mut self.rows, &self.columns)
+        } else {
+            (&mut self.columns, &self.rows)
+        };
+        let leaf = path.iter().fold(0, |node, item| tree.child(node, *item));
+        let others = other_tree.line(other);
+        let width = self.measures.len();
+        for node in tree.line(leaf) {
+            for &other in &others {
+                let key = if is_row { (node, other) } else { (other, node) };
+                let next = self.places.len() as u32;
+                let place = *self.places.entry(key).or_insert(next);
+                if place == next {
+                    if (self.places.len() + 1) * width > MAX_TOTALS {
+                        return Err(TOO_LARGE.into());
+                    }
+                    let size = self.totals.len() + width;
+                    self.totals.resize(size, Totals::default());
+                }
+                self.totals[place as usize * width + measure].merge(&totals);
+            }
+        }
+        Ok(())
+    }
+
+    /// The same without hidden items and what filters left out.
+    fn without(&self, pivot: &Pivot, gone: &Gone) -> Result<Self, String> {
+        let shown = |tree: &Tree, is_row: bool| -> HashMap<u32, Vec<u32>> {
+            let leaves = (0..tree.nodes.len() as u32).filter(|n| tree.is_leaf(*n));
+            let is_shown = |path: &[u32]| {
+                let mut items = tree.fields.iter().zip(path);
+                let is_hidden = items.any(|(field, place)| {
+                    let item = pivot.fields[*field].items.get(*place as usize);
+                    item.is_some_and(|i| i.hidden)
+                });
+                let mut starts = 1..=path.len();
+                !is_hidden && !starts.any(|n| gone.contains(&(is_row, path[..n].to_vec())))
+            };
+            let paths = leaves.map(|n| (n, tree.path(n)));
+            paths.filter(|p| is_shown(&p.1)).collect()
+        };
+        let (rows, columns) = (shown(&self.rows, true), shown(&self.columns, false));
+        let mut new = Self {
+            rows: Tree::new(self.rows.fields.clone()),
+            columns: Tree::new(self.columns.fields.clone()),
+            measures: self.measures.clone(),
+            places: HashMap::new(),
+            totals: Vec::new(),
+        };
+        let mut groups: Vec<(u32, u32, u32)> = self
+            .places
+            .iter()
+            .map(|((row, column), place)| (*place, *row, *column))
+            .filter(|(_, row, column)| rows.contains_key(row) && columns.contains_key(column))
+            .collect();
+        groups.sort_unstable();
+        for (_, row, column) in groups {
+            let path = columns[&column].iter();
+            let other = path.fold(0, |node, item| new.columns.child(node, *item));
+            let totals = self.at(row, column).unwrap_or_default();
+            for (measure, totals) in totals.iter().enumerate() {
+                new.add_group(true, &rows[&row], other, measure, *totals)?;
+            }
+        }
+        Ok(new)
     }
 
     pub fn groups(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
@@ -280,7 +405,9 @@ pub fn add_up(pivot: &Pivot, data: &Data, measures: Vec<usize>) -> Result<Sums, 
             .iter()
             .map(|i| i.hidden)
             .collect();
-        if hidden.contains(&true) {
+        // Calculated items also work with items that are hidden, which are left out later.
+        let has_formulas = pivot.cache.calculated.iter().any(|c| c.field == *field);
+        if hidden.contains(&true) && !has_formulas {
             hide(&mut visible, lens, &hidden);
         }
     }
@@ -301,6 +428,7 @@ pub fn add_up(pivot: &Pivot, data: &Data, measures: Vec<usize>) -> Result<Sums, 
             hide(&mut visible, &lens(&index), &hidden);
         }
     }
+    hide_dates(pivot, data, &mut visible);
     let parts: Vec<(usize, Vec<Part>)> = measures
         .iter()
         .map(|&field| parts_of(pivot, field))
@@ -356,13 +484,33 @@ pub fn add_up(pivot: &Pivot, data: &Data, measures: Vec<usize>) -> Result<Sums, 
         Ok((sums, leaves))
     };
     let (mut sums, mut leaves) = run(&visible)?;
+    let has_formulas = pivot.cache.calculated.iter().any(|c| {
+        let field = &c.field;
+        row_fields.contains(field) || column_fields.contains(field)
+    });
+    // With calculated items everything is kept, and filters only choose from it.
+    let mut all = None;
+    let mut gone = Gone::new();
+    if has_formulas {
+        items::add(pivot, &mut sums, MAX_TOTALS)?;
+        let shown = sums.without(pivot, &gone)?;
+        all = Some(std::mem::replace(&mut sums, shown));
+    }
     for filter in &pivot.filters {
+        if filter.kind.is_by_date() {
+            continue;
+        }
         let is_row = row_fields.contains(&filter.field);
         if !is_row && !column_fields.contains(&filter.field) {
             continue;
         }
         let tree = if is_row { &sums.rows } else { &sums.columns };
         let out = left_out(pivot, &sums, tree, is_row, filter);
+        if let Some(all) = &all {
+            gone.extend(out.iter().map(|node| (is_row, tree.path(*node))));
+            sums = all.without(pivot, &gone)?;
+            continue;
+        }
         for (record, visible) in visible.iter_mut().enumerate() {
             let leaf = if is_row {
                 leaves[record].0
@@ -390,6 +538,30 @@ pub fn add_up(pivot: &Pivot, data: &Data, measures: Vec<usize>) -> Result<Sums, 
     Ok(sums)
 }
 
+/// Leaves out the records whose date a filter does not let through. The dates themselves count, also
+/// when the field shows groups of them.
+fn hide_dates(pivot: &Pivot, data: &Data, visible: &mut [bool]) {
+    let today = now_serial(pivot.date1904);
+    for filter in &pivot.filters {
+        if !filter.kind.is_by_date() {
+            continue;
+        }
+        let (base, _) = shown_numbers(&pivot.cache, filter.field, pivot.date1904);
+        let keeps = |item: &Item| {
+            let date = match item {
+                Item::Date(v) => Some(*v),
+                _ => None,
+            };
+            let kept = filter.kind.keeps_date(date, today, pivot.date1904);
+            kept.unwrap_or(true)
+        };
+        let kept: Vec<bool> = pivot.cache.fields[base].items.iter().map(keeps).collect();
+        for (visible, item) in visible.iter_mut().zip(&data.columns[base]) {
+            *visible &= kept.get(*item as usize).copied().unwrap_or(true);
+        }
+    }
+}
+
 /// Adds the items without data for the fields that show them.
 fn add_empty(pivot: &Pivot, tree: &mut Tree, fields: &[usize]) -> Result<(), String> {
     for (depth, field) in fields.iter().enumerate() {
@@ -414,14 +586,30 @@ fn add_empty(pivot: &Pivot, tree: &mut Tree, fields: &[usize]) -> Result<(), Str
     Ok(())
 }
 
-/// A value of one group for sorting and filters: the data field over all of the other axis.
-fn measure(pivot: &Pivot, sums: &Sums, node: u32, is_row: bool, data: usize) -> Option<f64> {
+/// The group of the other axis whose values give the order. None when it has no data.
+fn sorted_within(pivot: &Pivot, sums: &Sums, is_row: bool, within: &[(usize, u32)]) -> Option<u32> {
+    let tree = if is_row { &sums.columns } else { &sums.rows };
+    within.iter().try_fold(0, |node, (field, item)| {
+        let mut items = pivot.fields[*field].items.iter();
+        tree.find(node, items.position(|i| i.item == *item)? as u32)
+    })
+}
+
+/// A value of one group for sorting and filters: the data field in one group of the other axis,
+/// where 0 is all of it.
+fn measure(
+    pivot: &Pivot,
+    sums: &Sums,
+    (node, other): (u32, u32),
+    is_row: bool,
+    data: usize,
+) -> Option<f64> {
     let field = pivot.data.get(data)?;
     let place = sums.measures.iter().position(|m| *m == field.field)?;
     let totals = if is_row {
-        sums.at(node, 0)
+        sums.at(node, other)
     } else {
-        sums.at(0, node)
+        sums.at(other, node)
     };
     totals?[place].value(field.function).ok()
 }
@@ -437,10 +625,10 @@ fn put_in_order(pivot: &Pivot, sums: &Sums, tree: &mut Tree, is_row: bool) {
         match (field.order, field.order_by) {
             (Order::Manual, _) | (_, None) => children.sort_by_key(item),
             (order, Some(data)) => {
-                let mut keyed: Vec<(Option<f64>, u32)> = children
-                    .iter()
-                    .map(|&n| (measure(pivot, sums, n, is_row, data), n))
-                    .collect();
+                let other = sorted_within(pivot, sums, is_row, &field.order_in);
+                let value = |node: u32| measure(pivot, sums, (node, other?), is_row, data);
+                let mut keyed: Vec<(Option<f64>, u32)> =
+                    children.iter().map(|&n| (value(n), n)).collect();
                 keyed.sort_by(|a, b| {
                     let by_value = match (a.0, b.0) {
                         (Some(a), Some(b)) if order == Order::Ascending => a.total_cmp(&b),
@@ -457,20 +645,6 @@ fn put_in_order(pivot: &Pivot, sums: &Sums, tree: &mut Tree, is_row: bool) {
     }
 }
 
-fn compares<T: PartialOrd + ?Sized>(compare: Compare, value: &T, first: &T, second: &T) -> bool {
-    match compare {
-        Compare::Equal => value == first,
-        Compare::NotEqual => value != first,
-        Compare::Greater => value > first,
-        Compare::GreaterOrEqual => value >= first,
-        Compare::Less => value < first,
-        Compare::LessOrEqual => value <= first,
-        Compare::Between => value >= first && value <= second,
-        Compare::NotBetween => value < first || value > second,
-        _ => true,
-    }
-}
-
 fn name_matches(compare: Compare, name: &str, first: &str, second: &str) -> bool {
     let name = name.to_lowercase();
     let (first, second) = (first.to_lowercase(), second.to_lowercase());
@@ -483,9 +657,9 @@ fn name_matches(compare: Compare, name: &str, first: &str, second: &str) -> bool
         Compare::NotContains => !name.contains(&first),
         _ => match (name.parse::<f64>(), first.parse::<f64>()) {
             (Ok(value), Ok(first)) => {
-                compares(compare, &value, &first, &second.parse().unwrap_or(first))
+                compare.fits(&value, &first, &second.parse().unwrap_or(first))
             }
-            _ => compares(compare, name.as_str(), &first, &second),
+            _ => compare.fits(name.as_str(), &first, &second),
         },
     }
 }
@@ -502,7 +676,7 @@ fn left_out(
     let Some(depth) = tree.fields.iter().position(|f| *f == filter.field) else {
         return out;
     };
-    let value = |node: u32| measure(pivot, sums, node, is_row, filter.measure);
+    let value = |node: u32| measure(pivot, sums, (node, 0), is_row, filter.measure);
     for parent in tree.nodes.iter().filter(|n| n.depth == depth) {
         let children = parent.children.clone();
         match &filter.kind {
@@ -517,9 +691,10 @@ fn left_out(
                 out.extend(
                     children
                         .into_iter()
-                        .filter(|n| !compares(*compare, &value(*n).unwrap_or(0.0), first, second)),
+                        .filter(|n| !compare.fits(&value(*n).unwrap_or(0.0), first, second)),
                 );
             }
+            FilterKind::Date { .. } | FilterKind::Period(_) => {}
             FilterKind::Top { top, .. }
             | FilterKind::TopPercent { top, .. }
             | FilterKind::TopSum { top, .. } => {

@@ -2,8 +2,10 @@
 
 use super::change::VALUES_NAME;
 use super::tree::item_name;
-use super::{Axis, Pivot, ShowAs, Source};
+use super::{Axis, Compare, Filter, FilterKind, Pivot, ShowAs, Source};
 use crate::sheets::formula::rewrite::quote_sheet;
+use crate::sheets::model::Value;
+use crate::sheets::numfmt::{format_value, general};
 use crate::sheets::text::one_line;
 
 const MAX_FIELDS: usize = 40;
@@ -28,6 +30,67 @@ pub fn source(pivot: &Pivot) -> String {
         Source::Range { sheet, area } => format!("{}!{area}", quote_sheet(sheet)),
         Source::Name(name) => name.clone(),
         Source::Other(_) => String::new(),
+    }
+}
+
+/// A filter as part of a sentence that starts with its field, such as "is before 1/31/2026".
+pub fn filter(pivot: &Pivot, filter: &Filter) -> String {
+    let of = pivot.data.get(filter.measure);
+    let of = of.map_or_else(String::new, |d| quoted(&d.name));
+    let ends = |compare: Compare, first: String, second: String| {
+        if compare.is_range() {
+            format!("{first} and {second}")
+        } else {
+            first
+        }
+    };
+    let rank = |top: bool| if top { "top" } else { "bottom" };
+    match &filter.kind {
+        FilterKind::Name(compare, first, second) => {
+            let ends = ends(*compare, quoted(first), quoted(second));
+            format!("{} {ends}", compare.words())
+        }
+        FilterKind::Date {
+            compare,
+            first,
+            second,
+            ..
+        } => {
+            let words = match compare {
+                Compare::Less => "is before",
+                Compare::LessOrEqual => "is on or before",
+                Compare::Greater => "is after",
+                Compare::GreaterOrEqual => "is on or after",
+                other => other.words(),
+            };
+            let date = |v: &f64| {
+                let format = if v.fract() == 0.0 {
+                    "m/d/yyyy"
+                } else {
+                    "m/d/yyyy h:mm"
+                };
+                format_value(format, &Value::Number(*v), pivot.date1904).text
+            };
+            format!("{words} {}", ends(*compare, date(first), date(second)))
+        }
+        FilterKind::Period(period) => {
+            format!("is in {}", period.words()).replace("is in today", "is today")
+        }
+        FilterKind::Value(compare, first, second) => {
+            let ends = ends(*compare, general(*first), general(*second));
+            format!("has {of} that {} {ends}", compare.words())
+        }
+        FilterKind::Top { count, top } => {
+            format!("is in the {} {} by {of}", rank(*top), general(*count))
+        }
+        FilterKind::TopPercent { percent, top } => {
+            format!("is in the {} {}% by {of}", rank(*top), general(*percent))
+        }
+        FilterKind::TopSum { sum, top } => format!(
+            "is in the {} items that add up to {} of {of}",
+            rank(*top),
+            general(*sum)
+        ),
     }
 }
 
@@ -80,6 +143,13 @@ pub fn describe(pivot: &Pivot) -> String {
         } else if !hidden.is_empty() {
             parts.push(format!("{own} hides {}", some(hidden, MAX_ITEMS)));
         }
+    }
+    for own in &pivot.filters {
+        let name = quoted(&pivot.field_name(own.field));
+        parts.push(format!(
+            "{name} is filtered: {}",
+            one_line(&filter(pivot, own))
+        ));
     }
     let unused = (0..pivot.fields.len())
         .filter(|f| !pivot.is_on_axis(*f) && !pivot.data.iter().any(|d| d.field == *f));

@@ -1,15 +1,16 @@
 //! Stores pivot tables in the parts of an .xlsx. Elements that were there keep what is not
 //! understood here, so a file that Excel wrote stays close to what it was.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::cache::Data;
 use super::compute::shared_levels;
 use super::{
-    Axis, BaseItem, Cache, CacheField, DataField, Function, GroupBy, GroupKind, Item, Line,
-    LineKind, Order, Pivot, PivotField, PivotItem, ShowAs, Source, VALUES,
+    Axis, BaseItem, Cache, CacheField, DataField, Filter, Function, GroupBy, GroupKind, Item, Line,
+    LineKind, Order, Pivot, PivotItem, ShowAs, Source, VALUES, filter,
 };
+use crate::sheets::formula::now_serial;
 use crate::sheets::numfmt::date_parts;
 use crate::sheets::sheet_xml::escape_text;
 use crate::sheets::styles::StyleSheet;
@@ -47,6 +48,19 @@ const TABLE_ORDER: &[&str] = &[
     "extLst",
 ];
 const FIELD_ORDER: &[&str] = &["items", "autoSortScope", "extLst"];
+const DEFINITION_ORDER: &[&str] = &[
+    "cacheSource",
+    "cacheFields",
+    "cacheHierarchies",
+    "kpis",
+    "tupleCache",
+    "calculatedItems",
+    "calculatedMembers",
+    "dimensions",
+    "measureGroups",
+    "maps",
+    "extLst",
+];
 const CACHE_ORDER: &[&str] = &["sharedItems", "fieldGroup", "mpMap", "extLst"];
 
 /// How the numbers in a definition changed.
@@ -126,7 +140,8 @@ fn set_extension(e: &mut Element, uri: &str, element: &str, name: &str, value: O
     }
 }
 
-fn items(prefix: &str, field: &PivotField) -> Option<Element> {
+fn items(prefix: &str, pivot: &Pivot, index: usize) -> Option<Element> {
+    let field = &pivot.fields[index];
     if field.items.is_empty() {
         return None;
     }
@@ -136,6 +151,12 @@ fn items(prefix: &str, field: &PivotField) -> Option<Element> {
         flag(&mut e, "h", item.hidden, false);
         flag(&mut e, "sd", !item.collapsed, true);
         flag(&mut e, "m", item.gone, false);
+        flag(
+            &mut e,
+            "f",
+            pivot.cache.is_calculated(index, item.item),
+            false,
+        );
         e.set_attr("x", &item.item.to_string());
         e
     };
@@ -187,6 +208,9 @@ fn write_field(e: &mut Element, pivot: &Pivot, index: usize, styles: &mut StyleS
     flag(e, "showAll", field.show_empty, true);
     flag(e, "insertBlankRow", field.blank_line, false);
     flag(e, "includeNewItemsInFilter", field.include_new, false);
+    let mut filters = pivot.filters.iter();
+    let is_measured = filters.any(|f| f.field == index && f.kind.needs_value());
+    flag(e, "measureFilter", is_measured, false);
     let sort = match field.order {
         Order::Manual => None,
         Order::Ascending => Some("ascending"),
@@ -198,23 +222,32 @@ fn write_field(e: &mut Element, pivot: &Pivot, index: usize, styles: &mut StyleS
         let name = format!("{}Subtotal", function.subtotal_name());
         flag(e, &name, field.subtotals.contains(&function), false);
     }
-    replace(e, "items", items(&prefix, field), FIELD_ORDER);
+    replace(e, "items", items(&prefix, pivot, index), FIELD_ORDER);
     let element = |name: &str| Element::new(format!("{prefix}{name}"));
     let scope = field
         .order_by
         .filter(|_| field.order != Order::Manual)
         .map(|data| {
-            let reference = element("reference")
-                .with("field", VALUES_REFERENCE)
-                .with("count", 1)
-                .with("selected", 0)
-                .with_child(element("x").with("v", data));
-            let references = element("references").with("count", 1).with_child(reference);
-            let area = element("pivotArea")
+            let reference = |field: String, place: usize| {
+                element("reference")
+                    .with("field", field)
+                    .with("count", 1)
+                    .with("selected", 0)
+                    .with_child(element("x").with("v", place))
+            };
+            let mut all = vec![reference(VALUES_REFERENCE.into(), data)];
+            for (other, item) in &field.order_in {
+                let mut items = pivot.fields[*other].items.iter();
+                let place = items.position(|i| i.item == *item);
+                all.extend(place.map(|place| reference(other.to_string(), place)));
+            }
+            let mut area = element("pivotArea")
                 .with("dataOnly", 0)
                 .with("outline", 0)
-                .with("fieldPosition", 0)
-                .with_child(references);
+                .with("fieldPosition", 0);
+            if let Some(list) = list(&prefix, "references", all) {
+                area.push(list);
+            }
             element("autoSortScope").with_child(area)
         });
     replace(e, "autoSortScope", scope, FIELD_ORDER);
@@ -341,6 +374,7 @@ pub fn table(
     flag(root, "outline", pivot.outline, false);
     flag(root, "useAutoFormatting", pivot.fits_columns, false);
     root.set_attr("indent", &pivot.indent.to_string());
+    flag(root, "mergeItem", pivot.merge_labels, false);
     if changes.is_none() {
         // The settings of cells without fields follow the form as well.
         flag(root, "compactData", pivot.compact, true);
@@ -428,6 +462,7 @@ pub fn table(
         .collect();
     set("dataFields", list(&prefix, "dataFields", data));
 
+    write_filters(root, pivot, changes);
     if changes.is_none_or(|c| c.old.style != pivot.style) {
         let style = root.ensure_ordered("pivotTableStyleInfo", TABLE_ORDER);
         text(style, "name", pivot.style.name.as_deref());
@@ -483,7 +518,7 @@ fn new_places(pivot: &Pivot, changes: &Changes<'_>) -> Vec<Option<(usize, Vec<Op
     found
 }
 
-/// Brings formats and filters in line with fields and items that have other numbers now, and drops
+/// Brings formats in line with fields and items that have other numbers now, and drops
 /// those of fields that are gone.
 fn renumber(root: &mut Element, pivot: &Pivot, changes: &Changes<'_>) -> Vec<String> {
     let fields = new_places(pivot, changes);
@@ -583,36 +618,55 @@ fn renumber(root: &mut Element, pivot: &Pivot, changes: &Changes<'_>) -> Vec<Str
             root.remove_all(name);
         }
     }
-    if let Some(list) = root.child_mut("filters") {
-        let mut old = changes.old.filters.iter();
-        list.retain_elements(|e| {
-            let Some(filter) = old.next() else {
-                return e.local() != "filter";
-            };
-            pivot.filters.iter().any(|new| {
-                new.kind == filter.kind
-                    && changes.origin.get(new.field).copied().flatten() == Some(filter.field)
-            })
-        });
-        for e in list.elements_mut() {
-            let field = e.index("fld");
-            let new = changes
-                .origin
-                .iter()
-                .position(|o| o.is_some() && *o == field);
-            option(e, "fld", new);
-            if let Some(measure) = e.index("iMeasureFld") {
-                let new = data.get(measure).copied().flatten();
-                option(e, "iMeasureFld", new.or(Some(0)));
-            }
-        }
-        let count = list.elements().count();
-        list.set_attr("count", &count.to_string());
-        if count == 0 {
-            root.remove_all("filters");
-        }
-    }
     dropped
+}
+
+/// Stores the filters by name, date, value, and rank. Those that were there keep their element.
+fn write_filters(root: &mut Element, pivot: &Pivot, changes: Option<&Changes<'_>>) {
+    let prefix = root.prefix().to_owned();
+    let elements = root
+        .child("filters")
+        .into_iter()
+        .flat_map(|l| l.all("filter"));
+    let mut old: Vec<(&Filter, Element)> = changes
+        .into_iter()
+        .flat_map(|c| &c.old.filters)
+        .zip(elements.cloned())
+        .collect();
+    let today = now_serial(pivot.date1904);
+    let mut last = old
+        .iter()
+        .filter_map(|o| o.1.index("id"))
+        .max()
+        .unwrap_or(0);
+    let mut all = Vec::with_capacity(pivot.filters.len());
+    for new in &pivot.filters {
+        let origin = changes.and_then(|c| c.origin.get(new.field).copied().flatten());
+        let same = |o: &(&Filter, Element)| Some(o.0.field) == origin && o.0.kind == new.kind;
+        all.push(match old.iter().position(same) {
+            Some(at) => {
+                let mut e = old.swap_remove(at).1;
+                e.set_attr("fld", &new.field.to_string());
+                if new.kind.needs_value() || e.attr("iMeasureFld").is_some() {
+                    e.set_attr("iMeasureFld", &new.measure.to_string());
+                }
+                e
+            }
+            None => {
+                last += 1;
+                filter::write(&prefix, new, last, today, pivot.date1904)
+            }
+        });
+    }
+    replace(root, "filters", list(&prefix, "filters", all), TABLE_ORDER);
+    // Without this, a program may keep only one filter of each field.
+    let has_several = pivot.filters.iter().any(|f| {
+        let mut same = pivot.filters.iter().filter(|other| other.field == f.field);
+        same.nth(1).is_some() || pivot.fields[f.field].items.iter().any(|i| i.hidden)
+    });
+    if has_several {
+        root.remove_attr("multipleFieldFilters");
+    }
 }
 
 fn iso_date(serial: f64, date1904: bool) -> String {
@@ -666,7 +720,13 @@ fn item_element(prefix: &str, item: &Item, date1904: bool) -> Element {
 
 /// The list of a field's values, with what kinds of values there are. Excel repairs a file in which
 /// these do not match.
-fn shared_items(prefix: &str, field: &CacheField, used: &[bool], date1904: bool) -> Element {
+fn shared_items(
+    prefix: &str,
+    field: &CacheField,
+    calculated: &HashSet<u32>,
+    used: &[bool],
+    date1904: bool,
+) -> Element {
     let mut e = Element::new(format!("{prefix}sharedItems"));
     let items = &field.items;
     let any = |test: fn(&Item) -> bool| items.iter().any(test);
@@ -718,12 +778,10 @@ fn shared_items(prefix: &str, field: &CacheField, used: &[bool], date1904: bool)
         e.set_attr("count", &items.len().to_string());
         for (at, item) in items.iter().enumerate() {
             let mut item = item_element(prefix, item, date1904);
-            flag(
-                &mut item,
-                "u",
-                !used.get(at).copied().unwrap_or(true),
-                false,
-            );
+            let is_calculated = calculated.contains(&(at as u32));
+            let is_used = used.get(at).copied().unwrap_or(true);
+            flag(&mut item, "u", !is_used && !is_calculated, false);
+            flag(&mut item, "f", is_calculated, false);
             e.push(item);
         }
     }
@@ -822,8 +880,7 @@ pub fn set_source(root: &mut Element, source: &Source) {
     let source = Element::new(format!("{prefix}cacheSource"))
         .with("type", "worksheet")
         .with_child(place);
-    let order = &["cacheSource", "cacheFields", "cacheHierarchies", "extLst"];
-    replace(root, "cacheSource", Some(source), order);
+    replace(root, "cacheSource", Some(source), DEFINITION_ORDER);
 }
 
 /// Brings a cache definition in line with the model.
@@ -866,7 +923,9 @@ pub fn cache(
             for item in &data.columns[index] {
                 used[*item as usize] = true;
             }
-            let shared = shared_items(&prefix, field, &used, date1904);
+            let own = cache.calculated.iter().filter(|c| c.field == index);
+            let calculated = own.map(|c| c.item).collect();
+            let shared = shared_items(&prefix, field, &calculated, &used, date1904);
             replace(&mut e, "sharedItems", Some(shared), CACHE_ORDER);
         }
         replace(
@@ -877,13 +936,14 @@ pub fn cache(
         );
         fields.push(e);
     }
-    let order = &["cacheSource", "cacheFields", "cacheHierarchies", "extLst"];
     replace(
         root,
         "cacheFields",
         list(&prefix, "cacheFields", fields),
-        order,
+        DEFINITION_ORDER,
     );
+    let items = super::items::write(&prefix, cache);
+    replace(root, "calculatedItems", items, DEFINITION_ORDER);
 }
 
 /// The records part. None when it would be larger than a part may be.

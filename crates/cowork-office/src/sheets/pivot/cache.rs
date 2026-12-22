@@ -297,7 +297,9 @@ pub fn from_source(
             .field(&name)
             .filter(|f| old.fields[*f].is_stored && !origin.contains(&Some(*f)));
         let field = known.map(|f| &old.fields[f]);
-        let keeps = known.is_some_and(&keeps);
+        // Calculated items are only in the list, so it has to stay.
+        let has_formulas = old.calculated.iter().any(|c| Some(c.field) == known);
+        let keeps = has_formulas || known.is_some_and(&keeps);
         lists.push(Interner::new(match field {
             Some(field) if keeps => &field.items,
             _ => &[],
@@ -351,6 +353,12 @@ pub fn from_source(
         fields,
         ..old.clone()
     };
+    cache.calculated.retain_mut(|own| {
+        let place = origin.iter().position(|o| *o == Some(own.field));
+        own.field = place.unwrap_or(0);
+        // The data can have an item of the same name by now, and then that one counts.
+        place.is_some_and(|p| !columns[p].contains(&own.item))
+    });
     add_derived(old, &mut cache, &mut columns, &mut origin);
     for index in 0..cache.fields.len() {
         if let Some(mut group) = cache.fields[index].group.take() {

@@ -9,7 +9,7 @@ pub const CACHE: &str = "xl/pivotCache/pivotCacheDefinition1.xml";
 pub const RECORDS: &str = "xl/pivotCache/pivotCacheRecords1.xml";
 
 /// Sales by region, product, and day.
-fn sales() -> Vec<u8> {
+pub fn sales() -> Vec<u8> {
     edit(
         &new_book(&["Data", "Notes"]),
         json!([
@@ -26,7 +26,7 @@ fn sales() -> Vec<u8> {
     .bytes
 }
 
-fn with_pivot(more: Json) -> Vec<u8> {
+pub fn with_pivot(more: Json) -> Vec<u8> {
     let mut op = json!({"op": "create_pivot", "source": "Data!A1:E6", "sheet": "Pivot"});
     op.as_object_mut()
         .unwrap()
@@ -48,7 +48,7 @@ pub fn apply(bytes: &[u8], op: Json) -> Vec<u8> {
     bytes
 }
 
-fn change(bytes: &[u8], more: Json) -> Vec<u8> {
+pub fn change(bytes: &[u8], more: Json) -> Vec<u8> {
     let mut op = json!({"op": "change_pivot", "name": "PivotTable1"});
     op.as_object_mut()
         .unwrap()
@@ -199,7 +199,7 @@ pub fn rows(bytes: &[u8], sheet: &str, range: &str) -> Vec<String> {
         .collect()
 }
 
-fn whole(bytes: &[u8]) -> Vec<String> {
+pub fn whole(bytes: &[u8]) -> Vec<String> {
     rows(bytes, "Pivot", &pivot(bytes).frame().whole().to_string())
 }
 

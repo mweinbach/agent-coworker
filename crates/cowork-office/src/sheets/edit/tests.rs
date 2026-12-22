@@ -10,6 +10,8 @@ mod clips;
 mod html;
 mod moving;
 mod pivot_files;
+mod pivot_filters;
+mod pivot_items;
 mod pivots;
 
 fn new_book(sheets: &[&str]) -> Vec<u8> {

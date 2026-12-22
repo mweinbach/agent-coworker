@@ -143,7 +143,7 @@ fn what_cannot_be_calculated_keeps_its_values_and_says_why() {
         (external, "connection outside"),
         (workbook, "another workbook"),
         (cube, "OLAP"),
-        (items, "calculated items"),
+        (items, "calculated item"),
     ] {
         let book = read(&bytes);
         assert!(

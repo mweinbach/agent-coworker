@@ -6,7 +6,9 @@ use std::sync::Arc;
 use super::{Editor, element};
 use crate::sheets::formula::token::same_name;
 use crate::sheets::formula::{Scope, now_serial, recalculate};
-use crate::sheets::model::{Area, HAlign, MAX_COLS, MAX_ROWS, Sheet, Value, Workbook, cell_name};
+use crate::sheets::model::{
+    Area, HAlign, MAX_COLS, MAX_ROWS, Sheet, VAlign, Value, Workbook, cell_name,
+};
 use crate::sheets::pivot::cache::{Data, Moves, from_records, from_source, moves, source_area};
 use crate::sheets::pivot::change::{Wish, apply, rebase};
 use crate::sheets::pivot::compute::{Layout, Placed, Role, lay_out};
@@ -66,6 +68,7 @@ impl Update {
     /// Takes over new fields and groups, which belong to the data that all its pivot tables share.
     fn take_fields(&mut self, pivot: &Pivot) {
         self.cache.fields.clone_from(&pivot.cache.fields);
+        self.cache.calculated.clone_from(&pivot.cache.calculated);
         let count = self.cache.fields.len();
         self.origin.resize(count, None);
         self.data.columns.resize(count, Vec::new());
@@ -480,6 +483,7 @@ impl Editor<'_> {
             records_part: None,
             source,
             fields: Vec::new(),
+            calculated: Vec::new(),
             obstacle: None,
         });
         let mut update = self.load(&book, &cache, None, true)?;
@@ -522,6 +526,7 @@ impl Editor<'_> {
             total_column: true,
             show_headers: true,
             indent: 0,
+            merge_labels: false,
             compact: true,
             outline: true,
             fits_columns: true,
@@ -742,7 +747,9 @@ impl Editor<'_> {
         job: Option<Job>,
         overwrite: bool,
     ) -> Result<Option<Area>, String> {
-        let is_shared = update.refreshed || update.cache.fields != update.old.fields;
+        let is_shared = update.refreshed
+            || update.cache.fields != update.old.fields
+            || update.cache.calculated != update.old.calculated;
         let moves = update.moves();
         let own_part = job.as_ref().map(|j| j.new.part.clone());
         let mut jobs: Vec<Job> = job.into_iter().collect();
@@ -859,7 +866,9 @@ impl Editor<'_> {
         for (row, col) in taken {
             self.set_cell(sheet, row, col, super::cells::Content::Empty)?;
         }
-        for area in [Some(frame.area), frame.page_area()].into_iter().flatten() {
+        let old = old.iter().filter(|o| o.0 == sheet).map(|o| Some(o.1.area));
+        let areas = [Some(frame.area), frame.page_area()].into_iter().chain(old);
+        for area in areas.flatten() {
             self.remove_merges(sheet, area)?;
         }
         Ok(())
@@ -917,18 +926,35 @@ impl Editor<'_> {
         if let Some(old) = old {
             self.vacate(sheet, old.frame(), Some(&kept))?;
         }
-        let mut styles: HashMap<(u32, Option<Arc<str>>, Role), u32> = HashMap::new();
+        let merges: Vec<Area> = layout
+            .merges
+            .iter()
+            .filter_map(|m| {
+                let corner = (new.area.top + m.top, new.area.left + m.left);
+                area_at(corner, m.rows(), m.cols())
+            })
+            .collect();
+        let merged: HashSet<(u32, u32)> = merges.iter().map(|m| (m.top, m.left)).collect();
+        let was_merged = old.is_some_and(|o| o.merge_labels);
+        let mut styles = HashMap::new();
         for (row, col, cell, base) in cells {
-            let key = (base, cell.format.clone(), cell.role);
+            // Labels of merged cells stand in the middle, and go back when they no longer are.
+            let is_label = matches!(cell.role, Role::RowLabel { .. } | Role::ColumnLabel);
+            let is_merged = merged.contains(&(row, col));
+            let centers = (is_label && (is_merged || was_merged)).then_some(is_merged);
+            let key = (base, cell.format.clone(), cell.role, centers);
             let style = match styles.get(&key) {
                 Some(style) => *style,
                 None => {
-                    let style = self.pivot_style(new, base, cell)?;
+                    let style = self.pivot_style(new, base, cell, centers)?;
                     styles.insert(key, style);
                     style
                 }
             };
             self.put_value(sheet, (row, col), &cell.value, style)?;
+        }
+        for area in merges {
+            self.add_merge(sheet, area)?;
         }
         let areas = [Some(new.area), new.page_area()];
         for area in areas.into_iter().flatten() {
@@ -940,11 +966,24 @@ impl Editor<'_> {
         Ok(())
     }
 
-    fn pivot_style(&mut self, pivot: &Pivot, base: u32, cell: &Placed) -> Result<u32, String> {
+    fn pivot_style(
+        &mut self,
+        pivot: &Pivot,
+        base: u32,
+        cell: &Placed,
+        centers: Option<bool>,
+    ) -> Result<u32, String> {
         let mut patch = StylePatch {
             number_format: cell.format.as_ref().map(ToString::to_string),
             ..StylePatch::default()
         };
+        if let Some(centers) = centers {
+            (patch.horizontal, patch.vertical) = if centers {
+                (Some(HAlign::Center), Some(VAlign::Center))
+            } else {
+                (Some(HAlign::General), Some(VAlign::Bottom))
+            };
+        }
         if let Role::RowLabel { indent } = cell.role
             && pivot.compact
         {

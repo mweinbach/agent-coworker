@@ -64,6 +64,7 @@ sheet_edit {"file": "contacts.csv", "in_place": true, "operations": [{"op": "set
 - Inserting and deleting moves formulas, charts, names, and formats along. So does `move`. Never move cells by writing them again.
 - Charts and tables do not grow on their own when you add rows below them. Insert rows inside their range, or use `resize_table`.
 - A pivot table shows its data as it was at the last refresh. Call `refresh_pivot` after you change that data. Never write into its cells: change its fields instead. `sheet_read` names its fields, and the formula `GETPIVOTDATA` reads one of its values.
+- `fields` in `change_pivot` also filters: by date (`{"by": "date", "is": "this_month"}`), label, value, or top 10. Dates such as "this month" follow today's date, and are worked out again at each refresh.
 - A pivot table that would cover other cells is refused. Give it another place, and use `"overwrite": true` only when those cells are not needed.
 - Formulas that this app cannot calculate, or that take too much work, keep their last value until Excel opens the file. The answer names them. Tell the user.
 - CSV and TSV files take values only. Save as `.xlsx` for formats, formulas that stay, or several sheets.

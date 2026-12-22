@@ -6,7 +6,7 @@ use super::cache::{Data, shown_numbers};
 use super::tree::{TOO_LARGE, Tree, add_up, compare_items, item_format, item_text, label};
 use super::values::{Values, has_values, measures};
 use super::{Axis, Function, GroupKind, Item, Line, LineKind, MAX_CELLS, Order, Pivot, PivotItem};
-use crate::sheets::model::{MAX_COLS, MAX_ROWS, Value};
+use crate::sheets::model::{Area, MAX_COLS, MAX_ROWS, Value};
 
 /// The size of the frame that stands for a pivot table without fields.
 const EMPTY_SIZE: (u32, u32) = (18, 3);
@@ -42,6 +42,8 @@ pub struct Layout {
     pub cells: Vec<Placed>,
     /// The name and the choice of each filter above the table.
     pub pages: Vec<(Placed, Placed)>,
+    /// Cells that a label takes together, counted like the cells.
+    pub merges: Vec<Area>,
 }
 
 /// A line with what is needed to fill it.
@@ -71,6 +73,9 @@ fn settle(pivot: &mut Pivot, data: &Data) {
                 let item = numbers.as_ref().map_or(*item, |n| n[*item as usize]);
                 present[item as usize] = true;
             }
+        }
+        for own in cache.calculated.iter().filter(|c| c.field == index) {
+            present[own.item as usize] = true;
         }
         let field = &mut pivot.fields[index];
         field.items.retain(|i| (i.item as usize) < shown.len());
@@ -412,6 +417,9 @@ pub fn lay_out(pivot: &mut Pivot, data: &Data) -> Result<Layout, String> {
         return Err(reason.clone());
     }
     settle(pivot, data);
+    if let Some(reason) = super::items::why_not(pivot) {
+        return Err(reason);
+    }
     let mut painter = Painter {
         pivot: &*pivot,
         cells: Vec::new(),
@@ -429,8 +437,8 @@ pub fn lay_out(pivot: &mut Pivot, data: &Data) -> Result<Layout, String> {
         return Ok(Layout {
             rows,
             cols,
-            cells: Vec::new(),
             pages,
+            ..Layout::default()
         });
     }
     let sums = add_up(pivot, data, measures(pivot)?)?;
@@ -565,6 +573,41 @@ pub fn lay_out(pivot: &mut Pivot, data: &Data) -> Result<Layout, String> {
         label_cols + columns.len() as u32,
     );
     let cells = painter.cells;
+    let merges = if pivot.merge_labels {
+        let mut merges = merged(pivot, &rows, &pivot.rows, |level, first, last| {
+            let (col, _) = places[level];
+            // A label that shares its column stands above the others, not beside them.
+            let is_alone = places.get(level + 1).is_none_or(|p| p.0 != col)
+                && (level == 0 || places[level - 1].0 != col);
+            let end = if last.is_some() { col } else { label_cols - 1 };
+            let row = |at: usize| first_data_row + at as u32;
+            let area = Area::new((row(first), col), (row(last.unwrap_or(first)), end));
+            (is_alone && !is_outline(pivot, pivot.rows[level])).then_some(area)
+        });
+        if !only_values {
+            merges.extend(merged(
+                pivot,
+                &columns,
+                &pivot.columns,
+                |level, first, last| {
+                    let row = 1 + level as u32;
+                    let end = if last.is_some() {
+                        row
+                    } else {
+                        first_data_row - 1
+                    };
+                    let col = |at: usize| label_cols + at as u32;
+                    Some(Area::new(
+                        (row, col(first)),
+                        (end, col(last.unwrap_or(first))),
+                    ))
+                },
+            ));
+        }
+        merges
+    } else {
+        Vec::new()
+    };
     let keep = |lines: Vec<Row>| lines.into_iter().map(|r| r.line).collect();
     let (row_lines, column_lines) = (keep(rows), keep(columns));
     pivot.first_header_row = u32::from(!only_values);
@@ -577,7 +620,53 @@ pub fn lay_out(pivot: &mut Pivot, data: &Data) -> Result<Layout, String> {
         cols: size.1.max(1),
         cells,
         pages,
+        merges,
     })
+}
+
+fn is_outline(pivot: &Pivot, level: Axis) -> bool {
+    match level {
+        Axis::Field(field) => pivot.fields[field].outline,
+        Axis::Values => pivot.outline,
+    }
+}
+
+/// The cells that labels take together. `area` gives them for a level from the first to the last
+/// line of an item, or for the one line of a total.
+fn merged(
+    pivot: &Pivot,
+    lines: &[Row],
+    levels: &[Axis],
+    area: impl Fn(usize, usize, Option<usize>) -> Option<Area>,
+) -> Vec<Area> {
+    let mut found = Vec::new();
+    for (first, line) in lines.iter().enumerate().map(|(at, row)| (at, &row.line)) {
+        match line.kind {
+            LineKind::Blank => {}
+            LineKind::Grand | LineKind::Subtotal(_) => {
+                found.push((line.path.len().saturating_sub(1), first, None));
+            }
+            LineKind::Item => {
+                for level in 0..line.path.len().min(levels.len()) {
+                    let is_same = |other: &Line| {
+                        other.kind == LineKind::Item
+                            && other.path.get(..=level) == line.path.get(..=level)
+                    };
+                    let repeats =
+                        matches!(levels[level], Axis::Field(f) if pivot.fields[f].repeat_labels);
+                    let is_first = first == 0 || !is_same(&lines[first - 1].line);
+                    if repeats || !is_first || level + 1 == levels.len() {
+                        continue;
+                    }
+                    let rest = lines[first..].iter().take_while(|l| is_same(&l.line));
+                    found.push((level, first, Some(first + rest.count() - 1)));
+                }
+            }
+        }
+    }
+    let found = found.into_iter();
+    let areas = found.filter_map(|(level, first, last)| area(level, first, last));
+    areas.filter(|a| a.cells() > 1).collect()
 }
 
 fn own_function(line: &Line) -> Option<Function> {

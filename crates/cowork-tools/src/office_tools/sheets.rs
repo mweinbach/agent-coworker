@@ -464,6 +464,7 @@ fn fields() -> Value {
         ("total_column", flag()),
         ("subtotals", text()),
         ("repeat_labels", flag()),
+        ("merge_labels", flag()),
         ("blank_lines", flag()),
         ("row_stripes", flag()),
         ("column_stripes", flag()),

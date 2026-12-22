@@ -853,3 +853,151 @@ fn a_file_that_is_marked_read_only_cannot_be_changed() {
     assert!(sent(&rt).is_empty());
     assert_eq!(bars::status(sheet(&rt)), "This file is read-only");
 }
+
+#[test]
+fn merged_cells_take_one_value_and_are_passed_as_one() {
+    let merged = || {
+        let mut rt = workbook(json!([[1, 2, 3], ["a", null, null], [4, 5, 6]]));
+        edit(&mut rt, json!({"op": "merge", "range": "Data!A2:C2"}));
+        rt
+    };
+    let mut rt = merged();
+    click(&mut rt, "A2");
+    rt.paste("hello".to_owned());
+    settle(&mut rt);
+    assert_eq!(
+        (input(&rt, "A2").as_str(), &sheet(&rt).error),
+        ("hello", &None)
+    );
+    click(&mut rt, "A1");
+    rt.paste("7\t8\n9\tunder".to_owned());
+    settle(&mut rt);
+    assert_eq!(
+        (input(&rt, "B1").as_str(), input(&rt, "A2").as_str()),
+        ("8", "9")
+    );
+    assert!(sheet(&rt).error.as_ref().unwrap().contains("merged"));
+
+    for (text, last) in [("all", "all"), ("=A9", "=C11")] {
+        let mut rt = merged();
+        choose(&mut rt, "A1:C3");
+        write_text(&mut rt, text);
+        key(&mut rt, Key::Enter, CMD);
+        assert_eq!(
+            (input(&rt, "A1").as_str(), input(&rt, "C3").as_str()),
+            (text, last)
+        );
+        assert_eq!(
+            (input(&rt, "B2"), &sheet(&rt).error),
+            (String::new(), &None)
+        );
+    }
+
+    let mut rt = merged();
+    choose(&mut rt, "A1:C3");
+    for _ in 0..4 {
+        key(&mut rt, Key::Tab, NONE);
+    }
+    assert_eq!(sheet(&rt).cursor, (2, 0));
+    edit(
+        &mut rt,
+        json!({"op": "rows", "rows": "Data!3:3", "hidden": true}),
+    );
+    choose(&mut rt, "A1:A4");
+    key(&mut rt, Key::Enter, NONE);
+    key(&mut rt, Key::Enter, NONE);
+    write_text(&mut rt, "seen");
+    key(&mut rt, Key::Enter, NONE);
+    assert_eq!(
+        (input(&rt, "A3").as_str(), input(&rt, "A4").as_str()),
+        ("4", "seen")
+    );
+}
+
+#[test]
+fn the_cell_in_use_is_named() {
+    let mut rt = workbook(json!([["a"], ["b"], ["c"]]));
+    choose(&mut rt, "A1:A3");
+    key(&mut rt, Key::Enter, NONE);
+    let address = |rt: &Rt| {
+        let elements = rt.elements();
+        let address = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("spreadsheet-address"));
+        address.unwrap().text.clone().unwrap()
+    };
+    assert_eq!(address(&rt), "A2 in A1:A3");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.label.as_deref() == Some("Content of A2"))
+    );
+    click(&mut rt, "B2");
+    assert_eq!(address(&rt), "B2");
+}
+
+#[test]
+fn sums_go_into_the_first_empty_cell_after_the_numbers() {
+    let sum = |values: Value, area: &str| {
+        let mut rt = workbook(values);
+        choose(&mut rt, area);
+        rt.update(bars::add_sum);
+        settle(&mut rt);
+        rt
+    };
+    let column = json!([[1], [2], [3], ["Note"]]);
+    for area in ["A1:A3", "A1:A5", "A:A"] {
+        let rt = sum(column.clone(), area);
+        assert_eq!(
+            (input(&rt, "A4").as_str(), input(&rt, "A5").as_str()),
+            ("Note", "=SUM(A1:A3)"),
+            "{area}"
+        );
+        assert_eq!(sheet(&rt).sheet().used_area().unwrap().bottom, 4);
+    }
+    let rt = sum(json!([[1, 2, 3, null, "x"], [4]]), "A1:D1");
+    assert_eq!(
+        (input(&rt, "A1").as_str(), input(&rt, "D1").as_str()),
+        ("1", "=SUM(A1:C1)")
+    );
+    let rt = sum(json!([[1, 2, 3, "x"]]), "A1:C1");
+    assert_eq!(input(&rt, "E1"), "=SUM(A1:C1)");
+    // Sums of several columns share a row.
+    let rt = sum(json!([["n", 1, 2], ["m", 3, 4], [null, null, 5]]), "A1:C3");
+    assert_eq!(
+        [input(&rt, "A4"), input(&rt, "B4"), input(&rt, "C4")],
+        ["", "=SUM(B1:B3)", "=SUM(C1:C3)"]
+    );
+}
+
+#[test]
+fn the_edge_of_a_column_before_a_hidden_one_resizes_it() {
+    let mut rt = workbook(json!([["a", "b", "c", "d"]]));
+    edit(
+        &mut rt,
+        json!({"op": "columns", "columns": "Data!C:C", "hidden": true}),
+    );
+    let width = |rt: &Rt, col| sheet(rt).sheet().column_points(col);
+    let before = width(&rt, 1);
+    let grid = rt.presented("spreadsheet-grid").unwrap().0;
+    let edge = grid::cell_edge(&rt.state, "B1");
+    let from = (grid[0] + edge, grid[1] + 5.0);
+    drag(&mut rt, from, (from.0 + 40.0, from.1));
+    assert!(width(&rt, 1) > before + 10.0);
+    assert_eq!(width(&rt, 2), 0.0);
+}
+
+#[test]
+fn sorting_from_one_cell_takes_the_whole_table_and_reads_it_once() {
+    let mut rows: Vec<Value> = (0..30_000)
+        .map(|i| json!([30_000 - i, i, null, i]))
+        .collect();
+    // An L-shaped end, and a cell beyond a gap.
+    rows[29_999] = json!([1, null, null, 1]);
+    rows.push(json!([0]));
+    let rt = workbook(json!(rows));
+    let start = Instant::now();
+    assert_eq!(menus::region(sheet(&rt)).to_string(), "A1:B30001");
+    // This takes some milliseconds, and several seconds when each step reads every row.
+    assert!(start.elapsed().as_secs() < 1);
+}

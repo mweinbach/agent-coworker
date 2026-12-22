@@ -43,6 +43,14 @@ fn is_hidden(metrics: &Metrics, way: Way, (row, col): Cell) -> bool {
     }
 }
 
+/// Whether a value in this cell can be seen: its row and column are shown, and it does not lie
+/// under a merged cell.
+pub(super) fn is_seen(sheet: &Sheet, metrics: &Metrics, at: Cell) -> bool {
+    !is_hidden(metrics, Way::Down, at)
+        && !is_hidden(metrics, Way::Right, at)
+        && owner(sheet, at) == at
+}
+
 fn next(way: Way, (row, col): Cell) -> Option<Cell> {
     match way {
         Way::Up => Some((row.checked_sub(1)?, col)),
@@ -94,23 +102,40 @@ pub(super) fn jump(sheet: &Sheet, metrics: &Metrics, from: Cell, way: Way) -> Ce
     at
 }
 
-/// The next cell when Enter or Tab goes through a chosen area.
-pub(super) fn cycle(area: Area, (row, col): Cell, down: bool, back: bool) -> Cell {
+/// Cells that Enter or Tab may pass by in one go. More than the rows of a sheet, so only an area
+/// with next to nothing to be seen reaches it.
+const MAX_PASSED: u64 = 3_000_000;
+
+/// The next cell to be seen when Enter or Tab goes through a chosen area.
+pub(super) fn cycle(
+    sheet: &Sheet,
+    metrics: &Metrics,
+    area: Area,
+    from: Cell,
+    down: bool,
+    back: bool,
+) -> Cell {
     let (rows, cols) = (u64::from(area.rows()), u64::from(area.cols()));
-    let (r, c) = (u64::from(row - area.top), u64::from(col - area.left));
-    let (at, line) = if down {
+    let (r, c) = (u64::from(from.0 - area.top), u64::from(from.1 - area.left));
+    let (mut at, line) = if down {
         (c * rows + r, rows)
     } else {
         (r * cols + c, cols)
     };
     let all = rows * cols;
-    let to = if back { at + all - 1 } else { at + 1 } % all;
-    let (major, minor) = ((to / line) as u32, (to % line) as u32);
-    if down {
-        (area.top + minor, area.left + major)
-    } else {
-        (area.top + major, area.left + minor)
+    for _ in 1..all.min(MAX_PASSED) {
+        at = if back { at + all - 1 } else { at + 1 } % all;
+        let (major, minor) = ((at / line) as u32, (at % line) as u32);
+        let to = if down {
+            (area.top + minor, area.left + major)
+        } else {
+            (area.top + major, area.left + minor)
+        };
+        if is_seen(sheet, metrics, to) {
+            return to;
+        }
     }
+    from
 }
 
 #[cfg(test)]
@@ -163,10 +188,27 @@ mod tests {
 
     #[test]
     fn enter_and_tab_go_around_inside_an_area() {
+        let (mut book, metrics) = sheet(&["A1"]);
         let area = Area::parse("B2:C3").unwrap();
-        assert_eq!(cycle(area, at("B3"), true, false), at("C2"));
-        assert_eq!(cycle(area, at("C2"), false, false), at("B3"));
-        assert_eq!(cycle(area, at("C3"), false, false), at("B2"));
-        assert_eq!(cycle(area, at("B2"), true, true), at("C3"));
+        let go =
+            |from: &str, down, back| cycle(&book.sheets[0], &metrics, area, at(from), down, back);
+        assert_eq!(go("B3", true, false), at("C2"));
+        assert_eq!(go("C2", false, false), at("B3"));
+        assert_eq!(go("C3", false, false), at("B2"));
+        assert_eq!(go("B2", true, true), at("C3"));
+
+        // Covered and hidden cells are passed by.
+        book.sheets[0].merges.push(Area::parse("A2:C2").unwrap());
+        book.sheets[0].rows.entry(2).or_default().hidden = true;
+        let metrics = Metrics::new(&book, &book.sheets[0]);
+        let area = Area::parse("A1:C4").unwrap();
+        let go =
+            |from: &str, down, back| cycle(&book.sheets[0], &metrics, area, at(from), down, back);
+        assert_eq!(go("A2", false, false), at("A4"));
+        assert_eq!(go("B1", true, false), at("B4"));
+        assert_eq!(go("A4", false, true), at("A2"));
+        let hidden = Area::parse("A3:C3").unwrap();
+        let stays = cycle(&book.sheets[0], &metrics, hidden, at("B3"), true, false);
+        assert_eq!(stays, at("B3"));
     }
 }

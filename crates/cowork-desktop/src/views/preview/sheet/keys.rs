@@ -32,7 +32,8 @@ impl SheetView {
     fn advance(&mut self, is_down: bool, is_back: bool) {
         let area = self.area();
         if area.cells() > 1 && self.sheet().merge_at(self.cursor.0, self.cursor.1) != Some(area) {
-            self.cursor = cycle(area, self.cursor, is_down, is_back);
+            let metrics = self.canvas.metrics();
+            self.cursor = cycle(self.sheet(), metrics, area, self.cursor, is_down, is_back);
             self.show_value();
             self.reveal(self.cursor);
             return;
@@ -210,14 +211,8 @@ fn fill_with_typed(s: &mut AppState) -> bool {
         commit(s);
         return true;
     }
-    let text = &v.input.text;
-    let mut op = v.set(area, vec![vec![text.clone()]]);
-    if let Some(op) = op.as_object_mut()
-        && let Some(values) = op.remove("values")
-    {
-        op.insert("value".into(), values[0][0].clone());
-    }
-    commit_with(s, vec![op]);
+    let ops = v.set_all(area, &v.input.text);
+    commit_with(s, ops);
     true
 }
 

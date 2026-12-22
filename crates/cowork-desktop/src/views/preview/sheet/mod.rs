@@ -17,7 +17,7 @@ mod select;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -440,6 +440,17 @@ impl SheetView {
 
     fn area(&self) -> Area {
         select::area(self.sheet(), self.anchor, self.head)
+    }
+
+    /// The cell in use, with the chosen cells around it when there are more.
+    fn address(&self) -> String {
+        let (row, col) = self.cursor;
+        let (cell, area) = (Area::cell(row, col), self.area());
+        if self.sheet().merge_at(row, col).unwrap_or(cell) == area {
+            cell.to_string()
+        } else {
+            format!("{cell} in {area}")
+        }
     }
 
     /// The name of an area on the current sheet, as formulas and operations write it.
@@ -873,27 +884,87 @@ fn commit_with(s: &mut AppState, ops: Vec<Value>) -> bool {
 }
 
 impl SheetView {
-    /// The operation that types values into cells.
+    fn entry(&self, text: String) -> Value {
+        if text.is_empty() {
+            Value::Null
+        } else if self.is_text_file() {
+            // A text file keeps what was typed, letter for letter.
+            json!(format!("'{text}"))
+        } else {
+            json!(text)
+        }
+    }
+
+    /// The cells of an area that lie under merged cells and cannot hold anything.
+    fn covered(&self, area: Area) -> HashSet<Cell> {
+        let merges = &self.sheet().merges;
+        let parts = merges.iter().filter_map(|m| Some((m, m.intersect(area)?)));
+        parts
+            .flat_map(|(merge, part)| {
+                let first = (merge.top, merge.left);
+                (part.top..=part.bottom)
+                    .flat_map(move |row| (part.left..=part.right).map(move |col| (row, col)))
+                    .filter(move |cell| *cell != first)
+            })
+            .collect()
+    }
+
+    /// The operation that types values into the cells of an area, but not under merged cells.
     fn set(&self, area: Area, values: Vec<Vec<String>>) -> Value {
-        let rows = values.into_iter().map(|row| {
-            let cells = row.into_iter().map(|text| {
-                if text.is_empty() {
-                    Value::Null
-                } else if self.is_text_file() {
-                    // A text file keeps what was typed, letter for letter.
-                    json!(format!("'{text}"))
-                } else {
-                    json!(text)
-                }
+        let covered = self.covered(area);
+        if covered.is_empty() {
+            let rows = values.into_iter().map(|row| {
+                let cells = row.into_iter().map(|text| self.entry(text));
+                cells.collect::<Value>()
             });
-            cells.collect::<Value>()
-        });
-        json!({
-            "op": "set",
-            "range": self.named(area),
-            "values": rows.collect::<Value>(),
-            "as_typed": true,
-        })
+            return json!({
+                "op": "set",
+                "range": self.named(area),
+                "values": rows.collect::<Value>(),
+                "as_typed": true,
+            });
+        }
+        let cells: serde_json::Map<String, Value> = (area.top..)
+            .zip(values)
+            .flat_map(|(row, texts)| {
+                (area.left..)
+                    .zip(texts)
+                    .map(move |(col, t)| ((row, col), t))
+            })
+            .filter(|(at, _)| !covered.contains(at))
+            .map(|((row, col), text)| (self.named(Area::cell(row, col)), self.entry(text)))
+            .collect();
+        json!({"op": "set", "cells": cells, "as_typed": true})
+    }
+
+    /// The operations that type one value into every cell of an area.
+    fn set_all(&self, area: Area, text: &str) -> Vec<Value> {
+        let merges = &self.sheet().merges;
+        if area.cells() > clipboard::MAX_CELLS
+            || !merges.iter().any(|m| m.intersect(area).is_some())
+        {
+            return vec![json!({
+                "op": "set",
+                "range": self.named(area),
+                "value": self.entry(text.to_owned()),
+                "as_typed": true,
+            })];
+        }
+        if text.starts_with('=') && !self.is_text_file() {
+            // Copies of a formula name other cells, as they do without merged cells.
+            let first = Area::cell(area.top, area.left);
+            return vec![
+                self.set(first, vec![vec![text.to_owned()]]),
+                json!({
+                    "op": "copy",
+                    "from": self.named(first),
+                    "to": self.named(area),
+                    "what": "contents",
+                }),
+            ];
+        }
+        let row = vec![text.to_owned(); area.cols() as usize];
+        vec![self.set(area, vec![row; area.rows() as usize])]
     }
 }
 
@@ -959,7 +1030,7 @@ fn paste(s: &mut AppState, text: &str) {
             row.resize(cols, String::new());
         }
         let to = target(area, rows.len() as u32, cols as u32);
-        let values = (0..to.rows() as usize)
+        let values: Vec<Vec<String>> = (0..to.rows() as usize)
             .map(|r| {
                 let row = &rows[r % rows.len()];
                 (0..to.cols() as usize)
@@ -967,8 +1038,16 @@ fn paste(s: &mut AppState, text: &str) {
                     .collect()
             })
             .collect();
+        // One value for a merged cell loses nothing, but several do when it hides some of them.
+        let is_lost = (rows.len(), cols) != (1, 1)
+            && v.covered(to).iter().any(|(row, col)| {
+                !values[(row - to.top) as usize][(col - to.left) as usize].is_empty()
+            });
         let op = v.set(to, values);
-        change(s, Change::edit(vec![op]).choosing(to));
+        let is_made = change(s, Change::edit(vec![op]).choosing(to));
+        if let Some(v) = view_mut(s).filter(|_| is_made && is_lost) {
+            v.error = Some("Values that belong under merged cells were not pasted.".into());
+        }
         return;
     };
     let from = copied.area;

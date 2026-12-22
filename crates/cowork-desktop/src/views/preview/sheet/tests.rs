@@ -1,3 +1,5 @@
+mod macro_events;
+mod macro_forms;
 mod macros;
 mod pivots;
 

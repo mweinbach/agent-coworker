@@ -469,7 +469,7 @@ fn press(s: &mut AppState, d: &rune::Drag, tx: &mut Tx) {
             } else {
                 v.choose((row, col), (row, col));
             }
-            if d.clicks == 2 && !extend {
+            if d.clicks == 2 && !extend && !v.asks_before_typing() {
                 v.start_editing();
             }
         }
@@ -635,10 +635,13 @@ fn right_click(s: &mut AppState, p: PointerEvent, tx: &mut Tx) {
         Hit::Cell(row, col) if !area.contains(row, col) => v.choose((row, col), (row, col)),
         _ => {}
     }
-    v.menu = Some(Menu::Cells {
+    let menu = Menu::Cells {
         x: p.window_x,
         y: p.window_y,
-    });
+    };
+    if !v.asks_before_menu(&menu) {
+        v.menu = Some(menu);
+    }
     focus_input(tx);
 }
 
@@ -1004,8 +1007,9 @@ pub(super) fn grid(v: &SheetView, k: &Kit, t: &ThemeTokens) -> El {
         .min_h(0.0)
         .clip_rounded(0.0)
         .fill(t.sidebar_bg)
-        .on_layout_tx(|s: &mut AppState, [_, _, w, h], tx| {
+        .on_layout_tx(|s: &mut AppState, [x, y, w, h], tx| {
             if let Some(v) = view_mut(s) {
+                v.live.forms.room = [x, y, w, h];
                 let was_seen = v.corner(Area::cell(v.cursor.0, v.cursor.1)).is_some();
                 v.size = [w, h];
                 if was_seen && v.shows_panel() {

@@ -4,14 +4,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use cowork_office::sheets::model::{Anchor, AnchorPoint, MacroButton};
-use cowork_office::sheets::vba::{ModuleKind, sample::with_macros};
+use cowork_office::sheets::vba::{ModuleKind, sample::with_macros_and_forms};
 use cowork_office::sheets::write::blank_xlsx;
 use cowork_office::sheets::{convert::edit_file, edit::parse_ops};
 use serde_json::{Value, json};
 
 use super::find::Find;
 use super::pivots::{Choice, Place};
-use super::{Menu, Mode, SpreadsheetPreviewData, macros, read_spreadsheet, view_mut};
+use super::{Menu, Mode, SpreadsheetPreviewData, macros, read_spreadsheet, sample_form, view_mut};
 use crate::state::AppState;
 use crate::views::preview::opening;
 
@@ -127,6 +127,10 @@ Public Sub PrintTotals()
     Next cell
 End Sub
 
+Public Sub ShowEntry()
+    EntryForm.Show
+End Sub
+
 Public Sub Fail()
     Dim book As Object
     Range("A1").Value = "Changed"
@@ -140,8 +144,9 @@ pub(crate) fn sample_with_macros() -> Result<SpreadsheetPreviewData, String> {
     let modules = [
         ("ThisWorkbook", ModuleKind::Document, ""),
         ("Module1", ModuleKind::Standard, MACROS),
+        ("EntryForm", ModuleKind::Form, sample_form::CODE),
     ];
-    let file = with_macros(&plain.bytes, &modules)?;
+    let file = with_macros_and_forms(&plain.bytes, &modules, &[sample_form::form()])?;
     let mut data = read_spreadsheet(Path::new("Budget.xlsm"), file, false)?;
     data.file_version = plain.file_version;
     if let Some(sheet) = Arc::make_mut(&mut data.book).sheets.first_mut() {

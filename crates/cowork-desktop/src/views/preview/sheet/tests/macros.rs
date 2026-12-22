@@ -52,7 +52,7 @@ Sub Auto_Open()
 End Sub
 "#;
 
-fn root(s: &AppState, cx: &mut Cx<AppState>) -> El {
+pub(super) fn root(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let (k, t) = theme::build_kit(s.effective_dark(cx.system_dark()), false, false);
     cx.foreground(t.text_base);
     cx.web_focus();
@@ -72,7 +72,7 @@ fn file(values: Value) -> Vec<u8> {
     with_macros(&file.bytes, &modules).unwrap()
 }
 
-fn open_state(state: AppState) -> Rt {
+pub(super) fn open_state(state: AppState) -> Rt {
     let mut rt = Runtime::new(state, root, (900.0, 700.0), rune::Env::new(true, 1.0));
     settle(&mut rt);
     settle(&mut rt);
@@ -83,20 +83,21 @@ fn open_book(values: Value) -> Rt {
     open_state(state("book.xlsm", file(values)))
 }
 
-fn press(rt: &mut Rt, key: &str) {
+pub(super) fn press(rt: &mut Rt, key: &str) {
     let at = rt.find(key).unwrap_or_else(|| panic!("{key} is shown"));
     drag(rt, at, at);
 }
 
-fn text(rt: &Rt) -> String {
+pub(super) fn text(rt: &Rt) -> String {
     rt.accessibility_json().to_string()
 }
 
 /// Lets the macro work until it asks something or ends.
-fn work(rt: &mut Rt) {
+pub(super) fn work(rt: &mut Rt) {
     let start = Instant::now();
-    while let Some(Shown::Run(run)) = &sheet(rt).shown_macros
+    while let Some(run) = &sheet(rt).live.run
         && run.asked.is_none()
+        && !run.waits
     {
         assert!(start.elapsed().as_secs() < 60, "the macro takes too long");
         std::thread::sleep(Duration::from_millis(1));
@@ -464,10 +465,8 @@ fn closing_the_editor_stops_the_macro() {
     press(&mut rt, "sheet-macros");
     press(&mut rt, "macro-run-3");
     press(&mut rt, "macro-start");
-    let stop = match &sheet(&rt).shown_macros {
-        Some(Shown::Run(run)) => run.stop_flag(),
-        _ => panic!("the macro runs"),
-    };
+    let engine = sheet(&rt).live.engine.as_ref();
+    let is_stopped = engine.expect("the macro runs").is_stopped();
     rt.update(|s, _| s.preview_ui.sheet = None);
-    assert!(stop.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(is_stopped());
 }

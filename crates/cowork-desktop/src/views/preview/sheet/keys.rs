@@ -7,7 +7,7 @@ use serde_json::json;
 use super::select::{Cell, Way, cycle, jump, step};
 use super::{
     Mode, SheetView, clear_contents, clips, commit, commit_with, copy, drawings, fill_selection,
-    find, format, paste, redo, settle_up, undo, view, view_mut,
+    find, format, macros, paste, redo, settle_up, undo, view, view_mut,
 };
 use crate::state::AppState;
 
@@ -70,7 +70,14 @@ impl SheetView {
 /// Handles a key before the field does. True when the key is used up.
 pub(super) fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(v) = view_mut(s) else { return false };
-    if v.input.is_composing() || ev.mods.alt {
+    if v.input.is_composing() {
+        return false;
+    }
+    if macros::take_key(s, ev) {
+        tx.settle();
+        return true;
+    }
+    if ev.mods.alt {
         return false;
     }
     if let Some(is_used) = drawings::handle(s, ev, tx) {
@@ -98,7 +105,11 @@ pub(super) fn handle(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn handle_command(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let shift = ev.mods.shift;
     if ev.is_command('s') {
-        commit(s);
+        if commit(s)
+            && let Some(v) = view_mut(s)
+        {
+            v.tell_save();
+        }
         return true;
     }
     if ev.key == Key::Enter {

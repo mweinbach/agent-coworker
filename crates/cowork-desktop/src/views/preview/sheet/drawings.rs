@@ -4,6 +4,7 @@ use cowork_office::sheets::chart_data::{block_around, range_of};
 use cowork_office::sheets::charts::{Axis, Chart, PlotKind};
 use cowork_office::sheets::layout::drawing_rect;
 use cowork_office::sheets::model::{Area, Drawing, DrawingKind, MAX_COLS, MAX_ROWS};
+use cowork_office::sheets::vba::ChartEvent;
 use rune::{Cursor, El, Key, KeyEvent, Phase, TextEdit, Tx, el};
 use rune_kit::Kit;
 use serde_json::{Value, json};
@@ -378,10 +379,13 @@ impl SheetView {
                         if press(s, index, tx)
                             && let Some(v) = view_mut(s)
                         {
-                            v.menu = Some(Menu::Drawing {
+                            let menu = Menu::Drawing {
                                 x: p.window_x,
                                 y: p.window_y,
-                            });
+                            };
+                            if !v.asks_before_menu(&menu) {
+                                v.menu = Some(menu);
+                            }
                         }
                     }),
             );
@@ -448,6 +452,9 @@ fn drag(s: &mut AppState, index: usize, grip: Grip, d: &mut rune::Drag, tx: &mut
                 && let Some(from) = v.frame(index)
             {
                 v.drag = Some(Drag::Drawing { from, now: from });
+                if d.clicks == 2 {
+                    v.tell_chart_use(ChartEvent::BeforeDoubleClick);
+                }
             }
         }
         Phase::Move => {
@@ -473,6 +480,10 @@ fn drag(s: &mut AppState, index: usize, grip: Grip, d: &mut rune::Drag, tx: &mut
             let is_far = d.dx.abs().max(d.dy.abs()) > 2.0;
             if !d.cancelled() && is_far && now != from {
                 place(s, now);
+                let is_resized = (from.2, from.3) != (now.2, now.3);
+                if let Some(v) = view_mut(s).filter(|_| is_resized) {
+                    v.tell_chart_use(ChartEvent::Resize);
+                }
             }
         }
     }

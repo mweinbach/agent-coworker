@@ -4202,21 +4202,17 @@ pub(super) mod tests {
             .insert((preview.workspace_id.clone(), path.clone()), preview);
         crate::views::shell::side_tabs::open_file_tab(&mut state, path, title);
         state.sync_preview_ui();
+        state.shell_ui.viewport_width = 420.0;
 
         fn render_tab(s: &AppState, cx: &mut Cx<AppState>) -> El {
             let (k, t) = crate::theme::build_kit(cx.system_dark(), false, false);
             let mut layer = Vec::new();
             let panel =
                 crate::views::shell::side_tabs::build_side_tabs_panel(s, &k, &t, false, &mut layer);
-            let pane_w = if s.shell_ui.preview_maximized {
-                900.0
-            } else {
-                420.0
-            };
             row()
                 .w_full()
                 .h_full()
-                .child(col().w(pane_w).h(600.0).child(panel))
+                .child(col().w(s.shell_ui.viewport_width).h(600.0).child(panel))
         }
 
         let mut rt = Runtime::new(state, render_tab, (1000., 700.), Env::new(false, 1.));
@@ -4226,7 +4222,7 @@ pub(super) mod tests {
         assert!((narrow[2] - (420.0 - PAGE_PADDING * 2.0 - 2.0)).abs() < 1.5);
         assert!((narrow[2] / narrow[3] - 1.25).abs() < 0.02);
 
-        rt.update(|s, _| s.shell_ui.preview_maximized = true);
+        rt.update(|s, _| s.shell_ui.viewport_width = 900.0);
         rt.frame(0.);
         rt.frame(0.05);
         let wide = rect(&rt, "pdf-page-0");

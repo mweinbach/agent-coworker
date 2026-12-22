@@ -1,6 +1,7 @@
 use super::super::convert;
 use super::build::*;
-use super::{count, find, part_of, sheet, table, usual_formats};
+use super::{sheet, table, usual_formats};
+use crate::sheets::older::tests::{count, find, part_of};
 use crate::sheets::xml::Element;
 
 /// A way to draw series, the element that it becomes, and whether its series have lines.

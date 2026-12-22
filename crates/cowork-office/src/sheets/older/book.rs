@@ -6,25 +6,39 @@ use super::Converted;
 use super::cells::Cells;
 use super::filters::Table;
 use super::looks::Looks;
-use crate::sheets::package::{NewLink, Package, RELATIONSHIPS};
-use crate::sheets::sheet_xml::{ORDER, text_element};
+use super::texts::Strings;
+use crate::sheets::package::{NewLink, Package, RELATIONSHIPS, Relationship};
+use crate::sheets::sheet_xml::ORDER;
 use crate::sheets::write::{new_theme, theme_xml};
 use crate::sheets::xml::{Document, Element, Node};
 
 pub const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const TYPES: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml";
 const BOOK: &str = "xl/workbook.xml";
+pub const THEME: &str = "xl/theme/theme1.xml";
 const DRAWING_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawing+xml";
 pub const CHART_TYPE: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
 
 /// The connections of a part to others.
 #[derive(Default)]
-pub struct Links(Vec<NewLink>);
+pub struct Links {
+    list: Vec<NewLink>,
+    /// Ids that copied parts have, and those of them that are in the list.
+    taken: HashSet<String>,
+    kept: HashSet<String>,
+    count: usize,
+}
 
 impl Links {
     fn add_link(&mut self, kind: &str, target: &str, external: bool) -> String {
-        let id = format!("rId{}", self.0.len() + 1);
-        self.0.push(NewLink {
+        let id = loop {
+            self.count += 1;
+            let id = format!("rId{}", self.count);
+            if !self.taken.contains(&id) {
+                break id;
+            }
+        };
+        self.list.push(NewLink {
             id: id.clone(),
             kind: if kind.contains("://") {
                 kind.to_owned()
@@ -47,50 +61,17 @@ impl Links {
         self.add_link(kind, address, true)
     }
 
+    /// Leaves the ids of connections that can be kept later to them.
+    pub fn reserve(&mut self, links: &[Relationship]) {
+        self.taken.extend(links.iter().map(|l| l.id.clone()));
+    }
+
     /// Keeps a connection with the id that a copied part knows it by.
     pub fn keep(&mut self, link: NewLink) {
-        self.0.push(link);
-    }
-}
-
-/// The texts that cells refer to by number.
-#[derive(Default)]
-pub struct Strings {
-    text: String,
-    count: usize,
-}
-
-impl Strings {
-    pub fn add(&mut self, text: &str) {
-        self.text.push_str("<si>");
-        text_element("t".into(), text).write(&mut self.text);
-        self.text.push_str("</si>");
-        self.count += 1;
-    }
-
-    pub fn add_element(&mut self, item: &Element) {
-        item.write(&mut self.text);
-        self.count += 1;
-    }
-
-    pub fn count(&self) -> usize {
-        self.count
-    }
-}
-
-/// Text whose parts have their own looks, as an element with this name. Each part has the
-/// properties of its font, and none when it looks like the cell.
-pub fn rich_text(name: &str, parts: &[(String, Option<Element>)]) -> Element {
-    let mut item = Element::new(name);
-    for (text, look) in parts {
-        let mut run = Element::new("r");
-        if let Some(look) = look {
-            run.push(look.clone());
+        if self.kept.insert(link.id.clone()) {
+            self.list.push(link);
         }
-        run.push(text_element("t".into(), text));
-        item.push(run);
     }
-    item
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -165,6 +146,8 @@ pub struct Book {
     pub package: Package<'static>,
     types: BTreeMap<String, String>,
     pub links: Links,
+    /// The connections of the file itself, such as to its title.
+    pub roots: Links,
     pub looks: Looks,
     pub strings: Strings,
     pub properties: Element,
@@ -196,6 +179,7 @@ impl Book {
             package: Package::empty(),
             types: BTreeMap::new(),
             links: Links::default(),
+            roots: Links::default(),
             looks: Looks::new(),
             strings: Strings::default(),
             properties: Element::new("workbookPr"),
@@ -213,6 +197,27 @@ impl Book {
             note_blocks: 0,
             notes: Vec::new(),
             counts: BTreeMap::new(),
+        }
+    }
+
+    /// Sets the views of the workbook. `places` has the new number of each sheet.
+    pub fn set_windows(&mut self, windows: Vec<Element>, places: &[Option<usize>]) {
+        self.windows = windows.len();
+        let mut views = Element::new("bookViews");
+        for mut view in windows {
+            for name in ["firstSheet", "activeTab"] {
+                let old = view.index(name).unwrap_or(0);
+                // A sheet that is left out gives its place to the one after it.
+                let new = places.iter().skip(old).flatten().next().copied();
+                match new.unwrap_or(0) {
+                    0 => view.remove_attr(name),
+                    new => view.set_attr(name, &new.to_string()),
+                }
+            }
+            views.push(view);
+        }
+        if !views.children.is_empty() {
+            self.settings.push(views);
         }
     }
 
@@ -237,8 +242,14 @@ impl Book {
     /// A new name such as `xl/charts/chart3.xml`.
     pub fn part_name(&mut self, stem: &'static str, extension: &str) -> String {
         let count = self.counts.entry(stem).or_default();
-        *count += 1;
-        format!("{stem}{count}.{extension}")
+        loop {
+            *count += 1;
+            let name = format!("{stem}{count}.{extension}");
+            // Parts that were copied from the old file keep their names.
+            if !self.package.contains(&name) {
+                return name;
+            }
+        }
     }
 
     pub fn add_part(&mut self, name: &str, kind: &str, content: impl Into<Vec<u8>>) {
@@ -247,8 +258,8 @@ impl Book {
     }
 
     pub fn connect(&mut self, part: &str, links: &Links) {
-        if !links.0.is_empty() {
-            self.package.set_relationships(part, &links.0);
+        if !links.list.is_empty() {
+            self.package.set_relationships(part, &links.list);
         }
     }
 
@@ -367,19 +378,19 @@ impl Book {
             .theme
             .take()
             .unwrap_or_else(|| theme_xml(&new_theme()).into_bytes());
-        let part = "xl/theme/theme1.xml";
         self.add_part(
-            part,
+            THEME,
             "application/vnd.openxmlformats-officedocument.theme+xml",
             theme,
         );
-        self.links.add("theme", part);
-        if self.strings.count > 0 {
+        self.links.add("theme", THEME);
+        if self.strings.count() > 0 {
             let strings = std::mem::take(&mut self.strings);
             let part = "xl/sharedStrings.xml";
             let text = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"{MAIN}\" uniqueCount=\"{}\">{}</sst>",
-                strings.count, strings.text
+                strings.count(),
+                strings.into_text()
             );
             self.add_part(part, &format!("{TYPES}.sharedStrings+xml"), text);
             self.links.add("sharedStrings", part);
@@ -409,9 +420,8 @@ impl Book {
         }
         self.write_workbook(has_macros);
         self.write_types();
-        let mut root = Links::default();
-        root.add("officeDocument", BOOK);
-        self.package.set_relationships("", &root.0);
+        self.roots.add("officeDocument", BOOK);
+        self.package.set_relationships("", &self.roots.list);
         Ok(Converted {
             bytes: self.package.save()?,
             notes: self.notes,

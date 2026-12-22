@@ -3,7 +3,6 @@
 //! [`read`] turns any spreadsheet file into one [`model::Workbook`]. Editing works on the parts of an
 //! .xlsx instead of the model, so that whatever the model leaves out stays in the file.
 
-mod binary;
 pub mod chart_data;
 pub mod charts;
 pub mod convert;
@@ -51,7 +50,7 @@ pub fn read(bytes: &[u8], file_name: &str) -> Result<Workbook, String> {
             crate::progress::add(0)?;
             Ok(book)
         }
-        FileKind::Xls => {
+        FileKind::Xls | FileKind::Xlsb => {
             let (new, mut notes) = older::modern(bytes, file_name)?;
             let mut book = xlsx::XlsxFile::open(&new)?.read()?;
             book.kind = kind;
@@ -59,7 +58,6 @@ pub fn read(bytes: &[u8], file_name: &str) -> Result<Workbook, String> {
             book.notes = notes;
             Ok(book)
         }
-        FileKind::Xlsb => binary::read_xlsb(bytes),
         FileKind::Ods => ods::read_ods(Package::open(bytes)?),
         FileKind::Xlsx => xlsx::XlsxFile::open(bytes)?.read(),
     }
@@ -67,7 +65,7 @@ pub fn read(bytes: &[u8], file_name: &str) -> Result<Workbook, String> {
 
 /// The format of a file.
 pub fn kind(bytes: &[u8], file_name: &str) -> Result<FileKind, String> {
-    if binary::is_compound_file(bytes) {
+    if older::is_compound_file(bytes) {
         return Ok(FileKind::Xls);
     }
     if bytes.starts_with(b"PK") {

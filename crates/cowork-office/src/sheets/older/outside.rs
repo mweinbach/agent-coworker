@@ -1,6 +1,9 @@
 //! Other workbooks and programs that formulas take values from, with the values they had last.
 
 use super::book::Links;
+use super::bytes::{Bytes, error_name};
+use super::formula::sheet_prefix;
+use crate::sheets::model::cell_name;
 use crate::sheets::package::RELATIONSHIPS;
 use crate::sheets::sheet_xml::text_element;
 use crate::sheets::xml::Element;
@@ -167,7 +170,7 @@ impl Item {
 }
 
 fn known_cell(row: u32, col: u32, value: &Known) -> Element {
-    let mut e = Element::new("cell").with("r", crate::sheets::model::cell_name(row, col));
+    let mut e = Element::new("cell").with("r", cell_name(row, col));
     let (kind, text) = match value {
         Known::Empty => return e,
         Known::Number(v) => (None, crate::sheets::edit::format_number(*v)),
@@ -193,4 +196,35 @@ fn known_value(value: &Known) -> Element {
     Element::new("value")
         .with("t", kind)
         .with_child(text_element("val".into(), &text))
+}
+
+/// The place that a name in another workbook stands for.
+pub fn read_place(b: &mut Bytes<'_>, sheets: &[String]) -> Option<String> {
+    let kind = b.u8()?;
+    if kind == 0x1C {
+        return Some(error_name(b.u8()?).into());
+    }
+    let (first, last) = (b.i16()?, b.i16()?);
+    let name = |i: i16| sheets.get(usize::try_from(i).ok()?).map(String::as_str);
+    let prefix = sheet_prefix(None, name(first)?, name(last));
+    let place = |row: u16, col: u16| {
+        let cell = cell_name(row.into(), (col & 0x3FFF).into());
+        let split = cell.find(|c: char| c.is_ascii_digit()).unwrap_or(0);
+        let (letters, digits) = cell.split_at(split);
+        let mark = |bit: u16| if col & bit == 0 { "$" } else { "" };
+        format!("{}{letters}{}{digits}", mark(0x4000), mark(0x8000))
+    };
+    Some(match kind {
+        0x3A => format!("{prefix}!{}", place(b.u16()?, b.u16()?)),
+        0x3B => {
+            let rows = (b.u16()?, b.u16()?);
+            let cols = (b.u16()?, b.u16()?);
+            format!(
+                "{prefix}!{}:{}",
+                place(rows.0, cols.0),
+                place(rows.1, cols.1)
+            )
+        }
+        _ => format!("{prefix}!#REF!"),
+    })
 }

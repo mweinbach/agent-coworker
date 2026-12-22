@@ -5,7 +5,7 @@
 
 use encoding_rs::Encoding;
 
-use crate::sheets::binary::is_compound_file;
+use crate::sheets::older::is_compound_file;
 use crate::sheets::package::Package;
 use crate::vba::Storage;
 

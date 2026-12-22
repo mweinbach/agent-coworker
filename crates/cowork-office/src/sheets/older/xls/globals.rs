@@ -6,10 +6,9 @@ use super::links::{Links, is_link};
 use super::looks::{RawLooks, font_index};
 use super::records::{BEGIN, EOF, Joined, Record, Records};
 use crate::docs::codepage;
-use crate::sheets::binary::PASSWORD_PROTECTED;
-use crate::sheets::older::book::{Strings, rich_text};
+use crate::sheets::older::PASSWORD_PROTECTED;
 use crate::sheets::older::bytes::Bytes;
-use crate::sheets::sheet_xml::text_element;
+use crate::sheets::older::texts::{Strings, reading_aid, rich_text, split_looks};
 use crate::sheets::xml::Element;
 
 /// How the text of a workbook is stored.
@@ -320,28 +319,15 @@ impl Globals {
 
     /// Text with other looks from some characters on.
     pub fn rich(&self, name: &str, text: &str, looks: &[(usize, u16)]) -> Element {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let mut parts = Vec::new();
-        let mut from = 0;
-        let mut look = None;
-        let mut add = |from: usize, to: usize, look: Option<Element>| {
-            if from < to {
-                parts.push((String::from_utf16_lossy(&units[from..to]), look));
-            }
-        };
-        for (at, font) in looks {
-            let at = (*at).clamp(from, units.len());
-            add(from, at, look.take());
-            from = at;
+        let looks = looks.iter().map(|(at, font)| {
             let font = self.looks.fonts.get(font_index(*font));
-            look = font.map(|f| f.element("rPr", "rFont"));
-        }
-        add(from, units.len(), look);
-        rich_text(name, &parts)
+            (*at, font.map(|f| f.element("rPr", "rFont")))
+        });
+        rich_text(name, &split_looks(text, looks))
     }
 }
 
-/// How Japanese text is read aloud, which Excel can show above it.
+/// How Japanese text is read aloud.
 fn read_sounds(b: &mut Bytes<'_>) -> Option<Vec<Element>> {
     if b.u16()? != 1 {
         return None;
@@ -351,43 +337,10 @@ fn read_sounds(b: &mut Bytes<'_>) -> Option<Vec<Element>> {
     let count = b.len16()?;
     b.skip(2)?;
     let length = b.len16()?;
-    let units: Vec<u16> = b
-        .take(length * 2)?
-        .as_chunks()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .collect();
+    let sounds = b.wide(length)?;
     let mut runs = Vec::new();
     for _ in 0..count {
         runs.push((b.len16()?, b.len16()?, b.len16()?));
     }
-    if units.is_empty() || runs.is_empty() {
-        return None;
-    }
-    let mut out = Vec::new();
-    for (i, (from, start, length)) in runs.iter().enumerate() {
-        let to = runs.get(i + 1).map_or(units.len(), |r| r.0);
-        let text = String::from_utf16_lossy(units.get(*from..to)?);
-        out.push(
-            Element::new("rPh")
-                .with("sb", start)
-                .with("eb", start + length)
-                .with_child(text_element("t".into(), &text)),
-        );
-    }
-    let kinds = [
-        "halfwidthKatakana",
-        "fullwidthKatakana",
-        "Hiragana",
-        "noConversion",
-    ];
-    let places = ["noControl", "left", "center", "distributed"];
-    out.push(
-        Element::new("phoneticPr")
-            .with("fontId", font_index(font))
-            .with("type", kinds[usize::from(flags & 3)])
-            .with("alignment", places[usize::from(flags >> 2 & 3)]),
-    );
-    Some(out)
+    reading_aid(&sounds, &runs, font_index(font), flags)
 }

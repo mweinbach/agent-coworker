@@ -204,7 +204,7 @@ impl<'a> Shapes<'a> {
         if !out.is_empty() {
             book.add_shapes(sheet, &out, &links)?;
         }
-        book.add_notes(sheet, notes);
+        book.add_notes(sheet, notes, true);
         Ok(())
     }
 }

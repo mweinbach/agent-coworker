@@ -797,3 +797,67 @@ impl NamedStyle {
         e
     }
 }
+
+/// One part of a table style, such as its header.
+pub fn table_part(part: u32, size: u32, change: u32) -> Option<Element> {
+    const PARTS: [&str; 28] = [
+        "wholeTable",
+        "headerRow",
+        "totalRow",
+        "firstColumn",
+        "lastColumn",
+        "firstRowStripe",
+        "secondRowStripe",
+        "firstColumnStripe",
+        "secondColumnStripe",
+        "firstHeaderCell",
+        "lastHeaderCell",
+        "firstTotalCell",
+        "lastTotalCell",
+        "firstSubtotalColumn",
+        "secondSubtotalColumn",
+        "thirdSubtotalColumn",
+        "firstSubtotalRow",
+        "secondSubtotalRow",
+        "thirdSubtotalRow",
+        "blankRow",
+        "firstColumnSubheading",
+        "secondColumnSubheading",
+        "thirdColumnSubheading",
+        "firstRowSubheading",
+        "secondRowSubheading",
+        "thirdRowSubheading",
+        "pageFieldLabels",
+        "pageFieldValues",
+    ];
+    let mut e = Element::new("tableStyleElement").with("type", PARTS.get(part as usize)?);
+    if (5..=8).contains(&part) && (2..=9).contains(&size) {
+        e.set_attr("size", &size.to_string());
+    }
+    if change != u32::MAX {
+        e.set_attr("dxfId", &change.to_string());
+    }
+    Some(e)
+}
+
+pub fn table_styles(
+    mut styles: Vec<Element>,
+    table: Option<String>,
+    pivot: Option<String>,
+) -> Option<Element> {
+    if styles.is_empty() && table.is_none() {
+        return None;
+    }
+    let mut list = Element::new("tableStyles").with("count", styles.len());
+    for (attribute, name) in [("defaultTableStyle", table), ("defaultPivotStyle", pivot)] {
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            list.set_attr(attribute, &name);
+        }
+    }
+    for style in &mut styles {
+        let count = style.elements().count();
+        style.set_attr("count", &count.to_string());
+        list.push(style.clone());
+    }
+    Some(list)
+}

@@ -1,14 +1,14 @@
 //! The cells of a sheet in an .xls.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 use super::globals::Globals;
 use super::records::{FORMULA, Joined, NEWER_HEADER, Record, read_small_area};
 use super::rules::read_color;
-use crate::sheets::model::{Area, cell_name};
 use crate::sheets::older::bytes::{Bytes, error_name, packed_number};
-use crate::sheets::older::cells::{Cells, Content, Formula, RowLook};
-use crate::sheets::older::formula::{Formulas, Offsets, Tokens, Version, shared_cell};
+use crate::sheets::older::cells::{Cells, Content, RowLook};
+use crate::sheets::older::common::{Commons, Written};
+use crate::sheets::older::formula::{Formulas, Tokens, Version};
 use crate::sheets::older::looks::Color;
 use crate::sheets::xml::Element;
 
@@ -36,24 +36,11 @@ struct FormulaCell<'a> {
     result: Value,
 }
 
-/// A formula that fills an area, or that several cells use.
-struct Common<'a> {
-    area: Area,
-    tokens: Tokens<'a>,
-}
-
-struct DataTable {
-    area: Area,
-    element: Element,
-}
-
 #[derive(Default)]
 pub struct SheetCells<'a> {
     cells: Vec<Cell>,
     formulas: Vec<FormulaCell<'a>>,
-    shared: HashMap<(u32, u32), Common<'a>>,
-    arrays: HashMap<(u32, u32), Common<'a>>,
-    tables: HashMap<(u32, u32), DataTable>,
+    common: Commons<'a>,
     pub rows: BTreeMap<u16, (RowLook, Option<u16>)>,
     /// The formula that the records after it belong to.
     last: Option<(u32, u32)>,
@@ -201,22 +188,22 @@ impl<'a> SheetCells<'a> {
                 let area = read_small_area(&mut b)?;
                 b.skip(2)?;
                 let tokens = read_tokens(&mut b)?;
-                self.shared.insert(self.last?, Common { area, tokens });
+                self.common.add_shared(self.last?, area, tokens);
             }
             0x0221 => {
                 let area = read_small_area(&mut b)?;
                 b.skip(6)?;
                 let tokens = read_tokens(&mut b)?;
-                self.arrays
-                    .insert((area.top, area.left), Common { area, tokens });
+                self.common.add_array(area, tokens);
             }
             0x0236 => {
                 let area = read_small_area(&mut b)?;
-                let table = DataTable {
-                    area,
-                    element: data_table(area, &mut b)?,
-                };
-                self.tables.insert((area.top, area.left), table);
+                let flags = b.u16()?;
+                let places = [
+                    (b.u16()?.into(), b.u16()?.into()),
+                    (b.u16()?.into(), b.u16()?.into()),
+                ];
+                self.common.add_table(area, places, flags >> 2);
             }
             _ => {}
         }
@@ -265,13 +252,7 @@ impl<'a> SheetCells<'a> {
             version,
             names: &globals.links,
         };
-        let mut writer = FormulaWriter {
-            formulas,
-            cells: &self,
-            started: HashMap::new(),
-            spread: HashSet::new(),
-            unread: 0,
-        };
+        let mut common = std::mem::take(&mut self.common);
         let mut rows = self.rows.iter().peekable();
         let add_row = |out: &mut Cells, (row, (own, style)): (&u16, &(RowLook, Option<u16>))| {
             let own = RowLook {
@@ -294,7 +275,10 @@ impl<'a> SheetCells<'a> {
                 let (value, formula) = match &cell.value {
                     Value::Formula(number) => {
                         let own = &self.formulas[*number as usize];
-                        (&own.result, Some(writer.written(place, own)))
+                        (
+                            &own.result,
+                            Some(common.written(&formulas, place, own.tokens)),
+                        )
                     }
                     value => (value, None),
                 };
@@ -315,7 +299,7 @@ impl<'a> SheetCells<'a> {
             add_row(out, row);
         }
         Outcome {
-            unread: writer.unread,
+            unread: common.unread,
         }
     }
 }
@@ -326,127 +310,6 @@ fn read_tokens<'a>(b: &mut Bytes<'a>) -> Option<Tokens<'a>> {
         tokens: b.take(size)?,
         extra: b.0,
     })
-}
-
-fn data_table(area: Area, b: &mut Bytes<'_>) -> Option<Element> {
-    let flags = b.u16()?;
-    let on = |bit: u16| flags >> bit & 1 != 0;
-    let mut e = Element::new("f").with("t", "dataTable").with("ref", area);
-    let first = (b.u16()?, b.u16()?);
-    let second = (b.u16()?, b.u16()?);
-    let (is_row, is_both) = (on(2), on(3));
-    let (is_first_gone, is_second_gone) = (on(4), on(5));
-    if is_both {
-        e.set_attr("dt2D", "1");
-    }
-    if is_row || is_both {
-        e.set_attr("dtr", "1");
-    }
-    e.set_attr("r1", &cell_name(first.0.into(), first.1.into()));
-    if is_both {
-        e.set_attr("r2", &cell_name(second.0.into(), second.1.into()));
-    }
-    for (name, is_gone) in [("del1", is_first_gone), ("del2", is_second_gone && is_both)] {
-        if is_gone {
-            e.set_attr(name, "1");
-        }
-    }
-    Some(e)
-}
-
-/// A formula ready to be written.
-enum Written {
-    None,
-    Own(String),
-    SharedStart(String, Area, usize),
-    Shared(usize),
-    Array(String, Area),
-    Data(Element),
-}
-
-impl Written {
-    fn borrow(&self) -> Option<Formula<'_>> {
-        Some(match self {
-            Self::None => return None,
-            Self::Own(text) => Formula::Own(text),
-            Self::SharedStart(text, area, number) => Formula::SharedStart {
-                text,
-                area: *area,
-                number: *number,
-            },
-            Self::Shared(number) => Formula::Shared(*number),
-            Self::Array(text, area) => Formula::Array { text, area: *area },
-            Self::Data(element) => Formula::Data(element.clone()),
-        })
-    }
-}
-
-struct FormulaWriter<'w, 'a> {
-    formulas: Formulas<'w>,
-    cells: &'w SheetCells<'a>,
-    /// The number of each shared formula that was written once.
-    started: HashMap<(u32, u32), usize>,
-    /// Shared formulas whose text differs from cell to cell in ways a shared one cannot say.
-    spread: HashSet<(u32, u32)>,
-    unread: usize,
-}
-
-impl FormulaWriter<'_, '_> {
-    fn written(&mut self, cell: (u32, u32), own: &FormulaCell<'_>) -> Written {
-        let kind = own.tokens.tokens.first();
-        let written = match kind {
-            Some(1) => self.common(cell, own.tokens),
-            // A cell of a what-if table. Only its first one has the table.
-            Some(2) => {
-                let table = self.cells.tables.get(&cell);
-                return table.map_or(Written::None, |t| Written::Data(t.element.clone()));
-            }
-            _ => self.own(own.tokens, cell),
-        };
-        written.unwrap_or_else(|| {
-            self.unread += 1;
-            Written::None
-        })
-    }
-
-    fn own(&self, tokens: Tokens<'_>, cell: (u32, u32)) -> Option<Written> {
-        self.formulas
-            .text(tokens, cell, Offsets::Marked)
-            .map(Written::Own)
-    }
-
-    fn common(&mut self, cell: (u32, u32), tokens: Tokens<'_>) -> Option<Written> {
-        let first = shared_cell(tokens, self.formulas.version)?;
-        if let Some(array) = self.cells.arrays.get(&first) {
-            if first != cell {
-                return Some(Written::None);
-            }
-            let text = self.formulas.text(array.tokens, cell, Offsets::Marked)?;
-            return Some(Written::Array(text, array.area));
-        }
-        if let Some(table) = self.cells.tables.get(&first) {
-            debug_assert!(table.area.contains(first.0, first.1));
-            return Some(Written::None);
-        }
-        let shared = self.cells.shared.get(&first)?;
-        if let Some(number) = self.started.get(&first) {
-            return Some(Written::Shared(*number));
-        }
-        let area = shared.area;
-        if !self.spread.contains(&first) {
-            let ends = ((area.top, area.left), (area.bottom, area.right));
-            if area.contains(cell.0, cell.1)
-                && self.formulas.moves_freely(shared.tokens, ends.0, ends.1)
-            {
-                let text = self.formulas.text(shared.tokens, cell, Offsets::Marked)?;
-                let number = self.started.len();
-                self.started.insert(first, number);
-                return Some(Written::SharedStart(text, area, number));
-            }
-            self.spread.insert(first);
-        }
-        self.own(shared.tokens, cell)
-    }
 }
 
 /// Settings of rows without their own.

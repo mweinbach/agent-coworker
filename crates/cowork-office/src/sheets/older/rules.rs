@@ -5,6 +5,9 @@ use super::looks::Color;
 use crate::sheets::model::Area;
 use crate::sheets::xml::Element;
 
+/// The namespace of what Excel 2010 added.
+pub const NEWER: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+
 /// Ranges as one attribute has them.
 pub fn area_list(areas: &[Area]) -> String {
     let names: Vec<String> = areas.iter().map(ToString::to_string).collect();
@@ -18,6 +21,7 @@ pub fn first_cell(areas: &[Area]) -> (u32, u32) {
 }
 
 /// A value that a rule compares cells with, such as the lowest one of the range.
+#[derive(Clone)]
 pub struct Mark {
     pub kind: u32,
     pub number: f64,
@@ -26,16 +30,19 @@ pub struct Mark {
 }
 
 impl Mark {
-    fn element(&self) -> Element {
-        let kind = match self.kind {
+    pub fn kind_name(kind: u32) -> &'static str {
+        match kind {
             2 => "min",
             3 => "max",
             4 => "percent",
             5 => "percentile",
             7 => "formula",
             _ => "num",
-        };
-        let mut e = Element::new("cfvo").with("type", kind);
+        }
+    }
+
+    fn element(&self) -> Element {
+        let mut e = Element::new("cfvo").with("type", Self::kind_name(self.kind));
         match &self.formula {
             Some(formula) => e.set_attr("val", formula),
             None if matches!(self.kind, 2 | 3) => {}
@@ -99,6 +106,8 @@ pub struct Rule {
     pub change: Option<usize>,
     /// Colors, bars, or icons.
     pub visual: Option<Element>,
+    /// The identifier of more about the rule that only newer versions know.
+    pub id: Option<String>,
 }
 
 impl Rule {
@@ -199,6 +208,14 @@ impl Rule {
         }
         if let Some(visual) = &self.visual {
             e.push(visual.clone());
+        }
+        if let Some(id) = &self.id {
+            let id = Element::new("x14:id").with_text(id);
+            let more = Element::new("ext")
+                .with("uri", "{B025F937-C7B1-47D3-B67F-A62EFF666E3E}")
+                .with("xmlns:x14", NEWER)
+                .with_child(id);
+            e.push(Element::new("extLst").with_child(more));
         }
         e
     }

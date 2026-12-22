@@ -32,6 +32,11 @@ pub enum Filter {
         change: Box<Change>,
         is_fill: bool,
     },
+    /// A look that the styles have already.
+    Known {
+        change: u32,
+        is_fill: bool,
+    },
     Icon {
         set: u32,
         icon: Option<u32>,
@@ -74,13 +79,14 @@ fn changing_name(kind: u32) -> Option<String> {
     })
 }
 
-pub const ICON_SETS: [&str; 17] = [
+/// The sets of icons by the number that .xlsb files have for them.
+pub const ICON_SETS: [&str; 20] = [
     "3Arrows",
     "3ArrowsGray",
     "3Flags",
     "3TrafficLights1",
-    "3Signs",
     "3TrafficLights2",
+    "3Signs",
     "3Symbols",
     "3Symbols2",
     "4Arrows",
@@ -92,6 +98,9 @@ pub const ICON_SETS: [&str; 17] = [
     "5ArrowsGray",
     "5Rating",
     "5Quarters",
+    "3Stars",
+    "3Triangles",
+    "5Boxes",
 ];
 
 impl FilterColumn {
@@ -182,8 +191,11 @@ impl Filter {
                 Element::new("dynamicFilter").with("type", changing_name(kind)?)
             }
             Self::Look { change, is_fill } => {
-                let id = looks.add_change(*change)?;
-                let mut e = Element::new("colorFilter").with("dxfId", id);
+                let change = looks.add_change(*change)? as u32;
+                return Self::Known { change, is_fill }.element(looks);
+            }
+            Self::Known { change, is_fill } => {
+                let mut e = Element::new("colorFilter").with("dxfId", change);
                 if !is_fill {
                     e.set_attr("cellColor", "0");
                 }
@@ -201,14 +213,29 @@ impl Filter {
     }
 }
 
+/// What cells are sorted by, when it is not their value.
+#[derive(Debug, Clone, Copy)]
+pub enum SortLook {
+    Fill(u32),
+    Font(u32),
+    Icon { set: u32, icon: Option<u32> },
+}
+
+pub struct SortKey {
+    pub area: Area,
+    pub is_descending: bool,
+    /// The texts whose order counts, instead of the alphabet.
+    pub list: Option<String>,
+    pub look: Option<SortLook>,
+}
+
 /// How rows or columns were sorted last.
 #[derive(Default)]
 pub struct Sorting {
     pub area: Option<Area>,
     pub by_column: bool,
     pub minds_case: bool,
-    /// The keys, whether each is from high to low, and the list that gives the order.
-    pub keys: Vec<(Area, bool, Option<String>)>,
+    pub keys: Vec<SortKey>,
 }
 
 impl Sorting {
@@ -222,13 +249,33 @@ impl Sorting {
             e.set_attr("caseSensitive", "1");
         }
         e.set_attr("ref", &area.to_string());
-        for (key, is_descending, list) in self.keys.iter().take(64) {
+        for key in self.keys.iter().take(64) {
             let mut condition = Element::new("sortCondition");
-            if *is_descending {
+            if key.is_descending {
                 condition.set_attr("descending", "1");
             }
-            condition.set_attr("ref", &key.to_string());
-            if let Some(list) = list {
+            match key.look {
+                Some(SortLook::Fill(change)) => {
+                    condition.set_attr("sortBy", "cellColor");
+                    condition.set_attr("dxfId", &change.to_string());
+                }
+                Some(SortLook::Font(change)) => {
+                    condition.set_attr("sortBy", "fontColor");
+                    condition.set_attr("dxfId", &change.to_string());
+                }
+                Some(SortLook::Icon { set, icon }) => {
+                    condition.set_attr("sortBy", "icon");
+                    if let Some(set) = ICON_SETS.get(set as usize) {
+                        condition.set_attr("iconSet", set);
+                    }
+                    if let Some(icon) = icon {
+                        condition.set_attr("iconId", &icon.to_string());
+                    }
+                }
+                None => {}
+            }
+            condition.set_attr("ref", &key.area.to_string());
+            if let Some(list) = &key.list {
                 condition.set_attr("customList", list);
             }
             e.push(condition);
@@ -266,6 +313,8 @@ pub struct Column {
     pub total_text: Option<String>,
     pub total_formula: Option<String>,
     pub formula: Option<String>,
+    /// Changes to the look of its parts, by the attribute that names each.
+    pub looks: Vec<(&'static str, u32)>,
 }
 
 pub struct Table {
@@ -280,6 +329,8 @@ pub struct Table {
     pub style: Option<String>,
     /// First column, last column, bands of rows, and bands of columns.
     pub parts: [bool; 4],
+    /// Changes to the look of its parts, by the attribute that names each.
+    pub looks: Vec<(&'static str, u32)>,
 }
 
 impl Table {
@@ -327,6 +378,9 @@ impl Table {
         } else {
             e.set_attr("totalsRowShown", "0");
         }
+        for (name, change) in &self.looks {
+            e.set_attr(name, &change.to_string());
+        }
         for part in [&self.filter, &self.sorting].into_iter().flatten() {
             e.push(part.clone());
         }
@@ -335,6 +389,9 @@ impl Table {
             let mut item = Element::new("tableColumn").with("id", i + 1);
             let name = crate::sheets::sheet_xml::escape_text(&column.name);
             item.set_attr("name", &name.replace('\n', "_x000a_"));
+            for (name, change) in &column.looks {
+                item.set_attr(name, &change.to_string());
+            }
             if self.has_totals {
                 if let Some(total) = TOTALS.get(column.total as usize).filter(|t| **t != "none") {
                     item.set_attr("totalsRowFunction", total);

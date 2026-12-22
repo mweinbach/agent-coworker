@@ -2,11 +2,10 @@ mod build;
 mod charts;
 
 use self::build::*;
-use crate::sheets::binary::PASSWORD_PROTECTED;
 use crate::sheets::model::{Value, Workbook};
 use crate::sheets::older::Converted;
-use crate::sheets::package::Package;
-use crate::sheets::xml::Element;
+use crate::sheets::older::PASSWORD_PROTECTED;
+use crate::sheets::older::tests::{count, find, noise, part_of};
 
 const RED: u16 = 10;
 
@@ -44,28 +43,6 @@ fn sheet(records: Vec<Vec<u8>>) -> SheetPart {
         kind: 0,
         records,
     }
-}
-
-fn part_of(file: &[u8], name: &str) -> Element {
-    let mut package = Package::open(file).unwrap();
-    package.document(name).unwrap().expect(name).root
-}
-
-/// The first element with a name anywhere inside.
-fn find(e: &Element, name: &str) -> Element {
-    let mut found = None;
-    e.walk(&mut |e| {
-        if found.is_none() && e.name == name {
-            found = Some(e.clone());
-        }
-    });
-    found.unwrap_or_else(|| panic!("no {name}"))
-}
-
-fn count(e: &Element, name: &str) -> usize {
-    let mut count = 0;
-    e.walk(&mut |e| count += usize::from(e.name == name));
-    count
 }
 
 fn table() -> Vec<Vec<u8>> {
@@ -445,17 +422,6 @@ fn sheets_that_share_their_records_are_refused() {
     stream.extend(record(0x0A, &[]));
     let error = convert(&container("Workbook", &stream)).err().unwrap();
     assert_eq!(error, "The workbook is damaged and cannot be read.");
-}
-
-/// Numbers that look random and are the same each time.
-pub fn noise(seed: u64) -> impl FnMut(usize) -> usize {
-    let mut state = seed | 1;
-    move |limit| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % limit.max(1) as u64) as usize
-    }
 }
 
 #[test]

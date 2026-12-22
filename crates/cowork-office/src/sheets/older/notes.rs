@@ -2,7 +2,8 @@
 
 use std::fmt::Write as _;
 
-use super::book::{Book, Links, Sheet, rich_text};
+use super::book::{Book, Links, Sheet};
+use super::texts::rich_text;
 use crate::sheets::model::cell_name;
 use crate::sheets::xml::{Document, Element, escape};
 
@@ -52,8 +53,8 @@ impl Note {
 }
 
 impl Book {
-    /// Adds the notes of a sheet.
-    pub fn add_notes(&mut self, sheet: &mut Sheet, mut notes: Vec<Note>) {
+    /// Adds the notes of a sheet, with new boxes for them unless the sheet has some already.
+    pub fn add_notes(&mut self, sheet: &mut Sheet, mut notes: Vec<Note>, needs_boxes: bool) {
         notes.sort_by_key(|n| (n.row, n.col));
         notes.dedup_by_key(|n| (n.row, n.col));
         if notes.is_empty() {
@@ -93,6 +94,12 @@ impl Book {
             Document::new(root).to_xml(),
         );
         sheet.links.add("comments", &part);
+        if needs_boxes {
+            self.add_note_boxes(sheet, &notes);
+        }
+    }
+
+    fn add_note_boxes(&mut self, sheet: &mut Sheet, notes: &[Note]) {
         // The boxes of each sheet have numbers of their own, 1024 to a block.
         let block = self.note_blocks + 1;
         self.note_blocks += notes.len() / 1_024 + 1;

@@ -3,46 +3,32 @@
 use std::io::{Cursor, Write as _};
 
 use crate::render::{RasterPage, encode_png};
+use crate::sheets::older::tests::Data;
+pub use crate::sheets::older::tests::data;
 
-/// The contents of a record while it grows.
-#[derive(Default, Clone)]
-pub struct Data(pub Vec<u8>);
-
-impl Data {
-    pub fn u8(mut self, values: &[u8]) -> Self {
-        self.0.extend(values);
-        self
-    }
-
-    pub fn u16(mut self, values: &[u16]) -> Self {
-        self.0.extend(values.iter().flat_map(|v| v.to_le_bytes()));
-        self
-    }
-
-    pub fn u32(mut self, values: &[u32]) -> Self {
-        self.0.extend(values.iter().flat_map(|v| v.to_le_bytes()));
-        self
-    }
-
-    pub fn f64(mut self, values: &[f64]) -> Self {
-        self.0.extend(values.iter().flat_map(|v| v.to_le_bytes()));
-        self
-    }
-
+/// How the records of an .xls hold text.
+pub trait Texts: Sized {
     /// Narrow text after the byte that says so.
-    pub fn text(self, text: &str) -> Self {
+    fn text(self, text: &str) -> Self;
+    fn short_text(self, text: &str) -> Self;
+    fn long_text(self, text: &str) -> Self;
+    fn record(self, kind: u16) -> Vec<u8>;
+}
+
+impl Texts for Data {
+    fn text(self, text: &str) -> Self {
         self.u8(&[0]).u8(text.as_bytes())
     }
 
-    pub fn short_text(self, text: &str) -> Self {
+    fn short_text(self, text: &str) -> Self {
         self.u8(&[text.len() as u8]).text(text)
     }
 
-    pub fn long_text(self, text: &str) -> Self {
+    fn long_text(self, text: &str) -> Self {
         self.u16(&[text.len() as u16]).text(text)
     }
 
-    pub fn record(self, kind: u16) -> Vec<u8> {
+    fn record(self, kind: u16) -> Vec<u8> {
         record(kind, &self.0)
     }
 }
@@ -51,10 +37,6 @@ pub fn record(kind: u16, data: &[u8]) -> Vec<u8> {
     let mut out = [kind, data.len() as u16].map(u16::to_le_bytes).concat();
     out.extend(data);
     out
-}
-
-pub fn data() -> Data {
-    Data::default()
 }
 
 pub fn start(version: u16, kind: u16) -> Vec<u8> {

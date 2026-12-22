@@ -9,7 +9,9 @@ use super::rules::Context;
 use crate::sheets::edit::format_number;
 use crate::sheets::model::Area;
 use crate::sheets::older::bytes::{Bytes, error_name, packed_number};
-use crate::sheets::older::filters::{Column, Filter, FilterColumn, Sorting, Table, auto_filter};
+use crate::sheets::older::filters::{
+    Column, Filter, FilterColumn, SortKey, Sorting, Table, auto_filter,
+};
 use crate::sheets::older::formula::{Formulas, Offsets, Tokens, Version};
 use crate::sheets::older::looks::Looks;
 
@@ -173,7 +175,12 @@ impl Lists {
             None
         };
         let sorting = self.sorting(kind, id)?;
-        sorting.keys.push((area, flags & 1 != 0, list));
+        sorting.keys.push(SortKey {
+            area,
+            is_descending: flags & 1 != 0,
+            list,
+            look: None,
+        });
         Some(())
     }
 
@@ -264,6 +271,7 @@ impl Lists {
                 sorting: None,
                 style: None,
                 parts: [false; 4],
+                looks: Vec::new(),
             },
             has_filter: on(1),
             columns: Vec::new(),
@@ -450,6 +458,7 @@ fn read_column(
         total_text,
         total_formula,
         formula: None,
+        looks: Vec::new(),
     });
     Some(())
 }

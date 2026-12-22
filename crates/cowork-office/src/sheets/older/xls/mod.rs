@@ -23,9 +23,8 @@ use self::sheet::Shared;
 use super::Converted;
 use super::book::Book;
 use super::formula::Version;
-use crate::sheets::binary::PASSWORD_PROTECTED;
+use crate::sheets::older::PASSWORD_PROTECTED;
 use crate::sheets::xlsx::MAX_CELLS;
-use crate::sheets::xml::Element;
 
 const MAX_BYTES: u64 = 512 << 20;
 const MAX_SHEETS: usize = 5_000;
@@ -125,23 +124,7 @@ fn write_settings(globals: &mut Globals, places: &[Option<usize>], book: &mut Bo
     if !globals.is_exact {
         book.precision = Some("0");
     }
-    book.windows = globals.windows.len();
-    let mut views = Element::new("bookViews");
-    for mut view in std::mem::take(&mut globals.windows) {
-        for name in ["firstSheet", "activeTab"] {
-            let old = view.index(name).unwrap_or(0);
-            // A sheet that is left out gives its place to the one after it.
-            let new = places.iter().skip(old).flatten().next().copied();
-            match new.unwrap_or(0) {
-                0 => view.remove_attr(name),
-                new => view.set_attr(name, &new.to_string()),
-            }
-        }
-        views.push(view);
-    }
-    if !views.children.is_empty() {
-        book.settings.push(views);
-    }
+    book.set_windows(std::mem::take(&mut globals.windows), places);
     book.settings.extend(globals.sharing.take());
     book.settings.extend(globals.protection.take());
 }

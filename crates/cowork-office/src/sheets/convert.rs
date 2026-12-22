@@ -61,7 +61,7 @@ pub fn edit_file(
             }
             None
         }
-        FileKind::Xls if to == "xlsx" || to == "xlsm" || is_text(&to) => {
+        FileKind::Xls | FileKind::Xlsb if to == "xlsx" || to == "xlsm" || is_text(&to) => {
             let new = older::convert_for(bytes, source, to == "xlsm");
             let new = new.ok_or("The file cannot be converted.")??;
             if to == "xlsm" && !new.has_macros {

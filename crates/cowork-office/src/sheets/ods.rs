@@ -10,7 +10,6 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use quick_xml::name::QName;
 
-use super::binary::PASSWORD_PROTECTED;
 use super::formula::parse::parse;
 use super::formula::rewrite::quote_sheet;
 use super::input::parse_date_time;
@@ -18,6 +17,7 @@ use super::model::{
     Area, CellFill, ColumnSpan, DefinedName, Edge, FileKind, HAlign, LineStyle, MAX_COLS, MAX_ROWS,
     Sheet, Style, VAlign, Value, Visibility, Workbook,
 };
+use super::older::PASSWORD_PROTECTED;
 use super::package::Package;
 use super::styles::hex;
 use super::xlsx::MAX_CELLS;

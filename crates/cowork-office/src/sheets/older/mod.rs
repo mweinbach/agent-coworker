@@ -8,21 +8,36 @@ mod book;
 mod bytes;
 mod cells;
 mod changes;
+mod common;
 mod filters;
 mod formula;
 mod functions;
 mod links;
 mod looks;
+mod names;
 mod notes;
 mod outside;
 mod print;
 mod rules;
+mod settings;
+#[cfg(test)]
+mod tests;
+mod texts;
 mod views;
 mod xls;
+mod xlsb;
 
 use std::borrow::Cow;
 
 use super::model::FileKind;
+
+const COMPOUND_FILE_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+pub const PASSWORD_PROTECTED: &str = "The workbook is protected with a password.";
+
+/// Whether the bytes are an OLE compound file: an .xls workbook or an encrypted package.
+pub fn is_compound_file(bytes: &[u8]) -> bool {
+    bytes.starts_with(&COMPOUND_FILE_MAGIC)
+}
 
 /// A workbook as .xlsx, or as .xlsm when it has macros.
 pub struct Converted {
@@ -45,6 +60,7 @@ pub fn convert_for(
 ) -> Option<Result<Converted, String>> {
     match super::kind(bytes, file_name) {
         Ok(FileKind::Xls) => Some(xls::convert(bytes, keeps_macros)),
+        Ok(FileKind::Xlsb) => Some(xlsb::convert(bytes, keeps_macros)),
         _ => None,
     }
 }

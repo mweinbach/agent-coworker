@@ -199,6 +199,17 @@ impl Cell {
 }
 
 impl Rich {
+    /// Whether there is anything to paste. HTML of a picture on the web has only its address.
+    pub fn has_content(&self) -> bool {
+        self.blocks.iter().any(|block| match block {
+            Block::Paragraph(p) => p.inlines.iter().any(|inline| match inline {
+                Inline::Text(span) => !span.text.trim().is_empty(),
+                Inline::Picture(_) => true,
+            }),
+            Block::Table(_) | Block::Rule => true,
+        })
+    }
+
     /// The text without formatting: a line for each paragraph, and tabs between table cells.
     pub fn text(&self) -> String {
         text_of(&self.blocks)

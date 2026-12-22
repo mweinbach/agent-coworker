@@ -734,6 +734,15 @@ fn context_rows(word: &Word, slot: Slot, k: &Kit, t: &ThemeTokens) -> Vec<El> {
                 })
                 .build(k, t),
         );
+        rows.push(
+            MenuRow::new("Paste as plain text")
+                .trailing(Trailing::Shortcut("cmd+shift+v".into()))
+                .on_click_tx(move |s, tx| {
+                    close(s, slot);
+                    input::paste(tx, false);
+                })
+                .build(k, t),
+        );
         rows.push(menu_separator(t));
         rows.push(
             MenuRow::new("Comment")

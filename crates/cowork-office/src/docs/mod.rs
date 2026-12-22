@@ -1,6 +1,7 @@
 //! Word documents: reading, editing, pagination, and drawing.
 
 mod content;
+mod convert;
 pub mod create;
 mod document;
 pub mod edit;
@@ -8,10 +9,12 @@ pub mod layout;
 mod look;
 mod markdown;
 mod numbering;
+mod odt;
 mod package;
 mod plain;
 mod props;
 pub mod read;
+mod rtf;
 pub mod session;
 mod styles;
 #[cfg(test)]
@@ -19,6 +22,7 @@ mod tests;
 mod theme;
 mod xml;
 
+pub use self::convert::{Converted, to_docx};
 pub use self::document::Docx;
 
 use self::layout::{Cache, Options};
@@ -33,12 +37,25 @@ pub fn to_text(bytes: &[u8], _file_name: &str) -> Result<String, String> {
     Ok(read::to_markdown(&Docx::open(bytes)?))
 }
 
-/// Pages of the document as they would print.
+/// Pages of the document as they would print. Also draws .rtf and .odt files.
 pub fn layout(bytes: &[u8], _file_name: &str, pages: PageSelection) -> Result<LaidOut, String> {
-    let docx = Docx::open(bytes)?;
+    let (docx, notes) = open_any(bytes)?;
     let options = Options {
         pages,
         ..Options::default()
     };
-    Ok(layout::lay_out(&docx, options, &mut Cache::default())?.into_laid_out())
+    let mut laid_out = layout::lay_out(&docx, options, &mut Cache::default())?.into_laid_out();
+    laid_out.notes.extend(notes);
+    Ok(laid_out)
+}
+
+/// Opens a Word, .rtf, or .odt file to look at, with notes on what was left out.
+pub fn open_any(bytes: &[u8]) -> Result<(Docx, Vec<String>), String> {
+    match to_docx(bytes) {
+        Some(converted) => {
+            let converted = converted?;
+            Ok((Docx::open(&converted.bytes)?, converted.notes))
+        }
+        None => Ok((Docx::open(bytes)?, Vec::new())),
+    }
 }

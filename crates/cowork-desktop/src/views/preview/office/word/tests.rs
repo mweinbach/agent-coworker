@@ -3,7 +3,7 @@
 use cowork_office::docs::Docx;
 use cowork_office::docs::create::{NewDocument, create};
 use cowork_office::docs::edit::EditOptions;
-use rune::{Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, clipboard};
+use rune::{ClipboardContent, Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, clipboard};
 use serde_json::{Value, json};
 
 use super::*;
@@ -496,6 +496,85 @@ fn a_long_document_draws_only_pages_in_view_and_follows_the_caret() {
         word(&rt).text().trim_end().ends_with(&pages.to_string())
             || word(&rt).text().contains("quarter.!")
     );
+}
+
+fn paste_plain(rt: &mut Runtime<AppState>) {
+    let mods = Mods {
+        cmd: true,
+        shift: true,
+        ctrl: !cfg!(target_os = "macos"),
+        ..Default::default()
+    };
+    chord(rt, Key::Command('v'), mods);
+}
+
+#[test]
+fn formatted_text_from_another_program_is_pasted_as_one_step() {
+    let mut rt = open("Start");
+    let board = clipboard::memory();
+    rt.use_clipboard(&board);
+    chord(&mut rt, Key::End, Mods::default());
+    key(&mut rt, Key::Enter);
+    let html = "<h2>Plan</h2><ul><li>one</li><li><b>two</b></li></ul>\
+                <p>end<img src=\"https://example.com/a.png\"></p>";
+    board.set_content(ClipboardContent::new("Plan\none\ntwo\nend").with_html(html));
+    command(&mut rt, 'v');
+    let shown = |rt: &Runtime<AppState>| {
+        cowork_office::docs::read::to_markdown(word(rt).session.docx())
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(shown(&rt), "Start\n\n## Plan\n\n- one\n- two\n\nend");
+    assert!(
+        rt.presented("office-problem").is_some(),
+        "the picture that is missing is told"
+    );
+    command(&mut rt, 'z');
+    assert_eq!(shown(&rt), "Start");
+    paste_plain(&mut rt);
+    assert_eq!(shown(&rt), "Start\n\nPlan\n\none\n\ntwo\n\nend");
+    assert!(rt.presented("office-problem").is_none());
+}
+
+#[test]
+fn a_copy_goes_to_another_document_until_something_else_is_copied() {
+    let mut rt = open("## Plan\n\n3. three\n4. four");
+    let board = clipboard::memory();
+    rt.use_clipboard(&board);
+    command(&mut rt, 'a');
+    command(&mut rt, 'c');
+    let content = board.content().unwrap();
+    assert_eq!(content.text(), "Plan\nthree\nfour");
+    assert!(content.html().unwrap().contains("<h2>"));
+
+    rt.state.preview_ui.office = None;
+    start(&mut rt.state);
+    rt.frame(0.016);
+    answer(&mut rt, OPEN, &reply("one", Some(&docx("Other"))));
+    chord(&mut rt, Key::End, Mods::default());
+    key(&mut rt, Key::Enter);
+    command(&mut rt, 'v');
+    let shown = |rt: &Runtime<AppState>| {
+        cowork_office::docs::read::to_markdown(word(rt).session.docx())
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(shown(&rt), "Other\n\n## Plan\n\n3. three\n4. four");
+    assert!(
+        !rt.state
+            .preview_ui
+            .word_clip
+            .as_ref()
+            .unwrap()
+            .text()
+            .is_empty()
+    );
+
+    // The same words from somewhere else are not that copy.
+    command(&mut rt, 'z');
+    board.set_content(ClipboardContent::new("Plan\nthree\nfour"));
+    command(&mut rt, 'v');
+    assert_eq!(shown(&rt), "Other\n\nPlan\n\nthree\n\nfour");
 }
 
 #[test]

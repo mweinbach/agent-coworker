@@ -42,7 +42,7 @@ pub(in crate::views::preview::office) fn editor(
         pane = pane.child(notice(e, k, t));
     }
     if let Some(problem) = &word.problem {
-        pane = pane.child(problem_row(problem, k, t));
+        pane = pane.child(problem_row(problem, Slot::Editor, k, t));
     }
     if let Some(find) = &word.find {
         pane = pane.child(find_bar(find, Slot::Editor, true, k, t));
@@ -126,9 +126,9 @@ pub(super) fn beside(s: &AppState, word: &Word, slot: Slot, k: &Kit, t: &ThemeTo
     frame
 }
 
-fn problem_row(problem: &str, k: &Kit, t: &ThemeTokens) -> El {
+pub(super) fn problem_row(problem: &str, slot: Slot, k: &Kit, t: &ThemeTokens) -> El {
     row()
-        .key("office-problem")
+        .key(slot.key("problem"))
         .w_full()
         .items_center()
         .gap(8.)
@@ -146,8 +146,8 @@ fn problem_row(problem: &str, k: &Kit, t: &ThemeTokens) -> El {
                 .shrink()
                 .min_w(0.),
         )
-        .child(bar::close_button("Dismiss", k, t, |s, _| {
-            if let Some(word) = Slot::Editor.get_mut(s) {
+        .child(bar::close_button("Dismiss", k, t, move |s, _| {
+            if let Some(word) = slot.get_mut(s) {
                 word.problem = None;
             }
         }))

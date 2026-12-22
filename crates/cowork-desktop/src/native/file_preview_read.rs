@@ -341,7 +341,11 @@ pub fn load_file_preview_state(
             let opened = if kind == FilePreviewKind::Docx {
                 WordPreview::open(&read.bytes)
                     .map(|pages| preview.image = Some(PreviewImage::Word(pages)))
+            } else if let Some(Ok(pages)) = WordPreview::open_converted(&read.bytes) {
+                preview.image = Some(PreviewImage::Word(pages));
+                Ok(())
             } else {
+                // Without its formatting, the text is still worth reading.
                 cowork_office::docs::to_text(&read.bytes, &preview.title).map(|text| {
                     preview.content = Some(text);
                     preview.is_binary = false;

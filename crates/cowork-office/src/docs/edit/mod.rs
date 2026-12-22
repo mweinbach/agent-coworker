@@ -5,9 +5,13 @@
 
 mod blocks;
 mod clip;
+mod foreign;
 mod format;
 mod page;
 mod review;
+mod rich;
+#[cfg(test)]
+mod rich_tests;
 mod spec;
 mod styles;
 mod tables;

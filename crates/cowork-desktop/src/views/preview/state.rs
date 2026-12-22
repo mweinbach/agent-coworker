@@ -181,6 +181,8 @@ pub struct PreviewUiState {
     pub(crate) word: Vec<super::office::word::Word>,
     /// Shapes or slides to paste, also into another deck.
     pub(super) copied_slides: Option<super::office::CopiedSlides>,
+    /// What was last copied from a Word document, with everything in it, for this or another one.
+    pub(crate) word_clip: Option<cowork_office::docs::session::Clip>,
     pub(crate) pdf: super::pdf::PdfViewerState,
     // Rune can finish a focus change just after a preview has been replaced.
     pub(super) retired_field: rune::TextEdit,
@@ -199,6 +201,7 @@ impl Default for PreviewUiState {
             office: None,
             word: Vec::new(),
             copied_slides: None,
+            word_clip: None,
             pdf: super::pdf::PdfViewerState::default(),
             retired_field: rune::TextEdit::default(),
             sheet: None,

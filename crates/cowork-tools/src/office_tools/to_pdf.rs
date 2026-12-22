@@ -27,7 +27,7 @@ impl BuiltinTool for OfficeToPdfTool {
     }
 
     fn description(&self) -> &str {
-        "Convert, export, or save a Word document (.docx), Excel spreadsheet or workbook (.xlsx, .xls, .csv), or PowerPoint slides (.pptx) as a new PDF file with selectable text and links. The Office file stays as it is. Check the result with pdf_render."
+        "Convert, export, or save a Word document (.docx, .rtf, .odt), Excel spreadsheet or workbook (.xlsx, .xls, .csv), or PowerPoint slides (.pptx) as a new PDF file with selectable text and links. The Office file stays as it is. Check the result with pdf_render."
     }
 
     fn input_schema(&self) -> Value {
@@ -67,10 +67,12 @@ impl BuiltinTool for OfficeToPdfTool {
             let extension = extension.to_ascii_lowercase();
             let layout = match DocumentKind::from_path(&source) {
                 _ if matches!(&*extension, "csv" | "tsv") => sheets::layout,
-                _ if matches!(&*extension, "doc" | "rtf" | "odt") => {
-                    return Err(format!(
-                        "Only the text of a .{extension} file can be read, not its pages. Read it with doc_read, make a .docx with doc_create, and convert that."
-                    ));
+                _ if matches!(&*extension, "rtf" | "odt") => docs::layout,
+                _ if extension == "doc" => {
+                    return Err(
+                        "Only the text of a .doc file can be read, not its pages. Read it with doc_read, make a .docx with doc_create, and convert that."
+                            .into(),
+                    );
                 }
                 Some(DocumentKind::Word) => docs::layout,
                 Some(DocumentKind::Excel) => sheets::layout,
@@ -78,7 +80,7 @@ impl BuiltinTool for OfficeToPdfTool {
                 Some(DocumentKind::Pdf) => return Err("The file is already a PDF.".into()),
                 None => {
                     return Err(
-                        "office_to_pdf opens .docx, .xlsx, .xls, .xlsb, .ods, .csv, .tsv, .pptx, and .ppt files."
+                        "office_to_pdf opens .docx, .rtf, .odt, .xlsx, .xls, .xlsb, .ods, .csv, .tsv, .pptx, and .ppt files."
                             .into(),
                     );
                 }

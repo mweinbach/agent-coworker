@@ -15,7 +15,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, Weak};
 
 use cowork_office::docs::edit::Tracked;
-use cowork_office::docs::session::{Clip, Match, Session};
+use cowork_office::docs::session::{Match, Session};
 use rune::{El, TextEdit, Tx, col};
 use rune_kit::{Kit, Spinner};
 
@@ -66,16 +66,29 @@ pub struct WordPreview(Arc<ReadFile>);
 struct ReadFile {
     id: u64,
     session: Mutex<Option<Session>>,
+    /// What was left out of a file of another format.
+    note: Option<String>,
 }
 
 impl WordPreview {
     /// Slow for a long document. Call it from a background thread.
     pub fn open(bytes: &[u8]) -> Result<Self, String> {
+        Self::with_note(bytes, None)
+    }
+
+    /// Opens an .rtf or .odt file with its basic formatting. `None` for any other format.
+    pub fn open_converted(bytes: &[u8]) -> Option<Result<Self, String>> {
+        let converted = cowork_office::docs::to_docx(bytes)?;
+        Some(converted.and_then(|c| Self::with_note(&c.bytes, c.notes.into_iter().next())))
+    }
+
+    fn with_note(bytes: &[u8], note: Option<String>) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let session = Session::open(bytes, "")?;
         Ok(Self(Arc::new(ReadFile {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             session: Mutex::new(Some(session)),
+            note,
         })))
     }
 }
@@ -139,8 +152,6 @@ pub(crate) struct Word {
     find: Option<Find>,
     link: Option<TextEdit>,
     draft: Option<Draft>,
-    /// What was copied last, with its formatting.
-    clip: Option<Clip>,
     /// The tracked changes of an edited document, and the revision they were read at.
     changes: Vec<Tracked>,
     changes_of: u64,
@@ -178,7 +189,6 @@ impl Word {
             find: None,
             link: None,
             draft: None,
-            clip: None,
             comments: None,
             wide: None,
             active_comment: None,
@@ -356,6 +366,7 @@ pub(crate) fn preview(s: &AppState, file: &WordPreview, k: &Kit, t: &ThemeTokens
                     let mut word = Word::new(session, false);
                     word.preview = file.id;
                     word.file = Arc::downgrade(&file);
+                    word.problem.clone_from(&file.note);
                     s.preview_ui.word.push(word);
                 }
                 tx.instant();
@@ -368,6 +379,9 @@ pub(crate) fn preview(s: &AppState, file: &WordPreview, k: &Kit, t: &ThemeTokens
         .child(hairline(t));
     if let Some(find) = &word.find {
         pane = pane.child(panels::find_bar(find, slot, false, k, t));
+    }
+    if let Some(note) = &word.problem {
+        pane = pane.child(panels::problem_row(note, slot, k, t));
     }
     pane.child(panels::beside(s, word, slot, k, t))
 }

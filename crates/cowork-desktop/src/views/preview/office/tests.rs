@@ -126,6 +126,8 @@ fn a_deck_conflict_keeps_the_edits_and_leaving_waits_for_the_save() {
     assert!(editor(&rt).dirty() && editor(&rt).stale);
     rt.update(|s, _| s.dispatch(Action::Shell(ShellAction::CloseFilePreview)));
     rt.frame(0.016);
+    // The slide moves down to make room for the question.
+    rt.frame(1.);
     click(&mut rt, "office-stay");
     assert!(editor(&rt).dirty() && editor(&rt).leave.is_none());
     click(&mut rt, "file-preview-close");

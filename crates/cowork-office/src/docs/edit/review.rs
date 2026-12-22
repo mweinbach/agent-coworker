@@ -788,12 +788,20 @@ impl Editor {
     // --- Footnotes --------------------------------------------------------------------------
 
     pub(super) fn footnotes_part(&mut self) -> Result<String, String> {
+        self.notes_part("footnote")
+    }
+
+    pub(super) fn endnotes_part(&mut self) -> Result<String, String> {
+        self.notes_part("endnote")
+    }
+
+    fn notes_part(&mut self, note: &str) -> Result<String, String> {
         self.ensure_part(
-            "footnotes",
-            "word/footnotes.xml",
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml",
+            &format!("{note}s"),
+            &format!("word/{note}s.xml"),
+            &format!("application/vnd.openxmlformats-officedocument.wordprocessingml.{note}s+xml"),
             &format!(
-                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:footnotes {MAIN_NS}><w:footnote w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:footnote></w:footnotes>"#
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:{note}s {MAIN_NS}><w:{note} w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:separator/></w:r></w:p></w:{note}><w:{note} w:type="continuationSeparator" w:id="0"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:{note}></w:{note}s>"#
             ),
         )
     }

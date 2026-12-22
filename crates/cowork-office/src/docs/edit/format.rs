@@ -353,6 +353,12 @@ pub fn text(xml: &mut Xml, rpr: NodeId, f: &TextFormat) -> Result<(), String> {
     if let Some(name) = &f.highlight {
         if is_none(name) {
             put(xml, rpr, r#"<w:highlight w:val="none"/>"#, RUN)?;
+            // Other programs color the background of text by shading it, and so does code.
+            let shade = xml.child(rpr, "shd");
+            if let Some(shade) = shade.filter(|s| xml.attr(*s, "fill").as_deref() != Some("F2F2F2"))
+            {
+                xml.detach(shade);
+            }
         } else {
             let known = HIGHLIGHTS.iter().find(|h| h.0.eq_ignore_ascii_case(name));
             let known = known.ok_or_else(|| {

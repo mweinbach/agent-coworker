@@ -1,4 +1,4 @@
-//! Copying content with everything in it, and pasting it elsewhere in the same document.
+//! Copying content with everything in it, and pasting it in the same document or another one.
 
 use std::collections::HashSet;
 
@@ -13,9 +13,9 @@ use super::{At, Editor};
 /// Content copied from a document, and the document as it was then.
 #[derive(Debug, Clone)]
 pub struct Copied {
-    docx: Docx,
-    part: String,
-    nodes: Vec<NodeId>,
+    pub(super) docx: Docx,
+    pub(super) part: String,
+    pub(super) nodes: Vec<NodeId>,
     /// Whether the first and the last paragraph were copied from end to end.
     whole: (bool, bool),
 }
@@ -74,12 +74,14 @@ impl Editor {
         })
     }
 
-    /// Puts copied content at a place in the text. Returns the place after it.
+    /// Puts copied content at a place in the text. Returns the place after it. `is_own` tells whether
+    /// it was copied in this document, and not in another one.
     pub fn paste(
         &mut self,
         at: &At,
         offset: usize,
         copied: &Copied,
+        is_own: bool,
     ) -> Result<(At, usize), String> {
         let part = &at.part;
         let mut nodes = Vec::with_capacity(copied.nodes.len());
@@ -87,11 +89,27 @@ impl Editor {
             let xml = self.docx.xml_mut(part);
             nodes.push(xml.import(copied.docx.xml(&copied.part), *node)?);
         }
-        self.settle_copy(at, &nodes, copied)?;
+        if !is_own {
+            self.adopt(part, &nodes, &copied.docx)?;
+        }
+        self.settle_copy(at, &nodes, copied, is_own)?;
+        self.put_nodes(at, offset, &nodes, copied.whole)
+    }
+
+    /// Puts new blocks at a place in the text, joined to the text around it. `whole` tells whether
+    /// the first and the last paragraph keep their settings where they don't join other text.
+    pub(super) fn put_nodes(
+        &mut self,
+        at: &At,
+        offset: usize,
+        nodes: &[NodeId],
+        whole: (bool, bool),
+    ) -> Result<(At, usize), String> {
+        let part = &at.part;
         let before = self.para(at).text;
         let rest = self.split(at, offset)?;
         let mut place = at.node;
-        for node in &nodes {
+        for node in nodes {
             self.docx.xml_mut(part).insert_after(place, *node);
             place = *node;
             self.docx.name_new_paragraphs(part, *node);
@@ -109,13 +127,13 @@ impl Editor {
                 part: part.clone(),
                 node: last,
             };
-            let keep = copied.whole.1 && offset == before.len();
+            let keep = whole.1 && offset == before.len();
             end = (last.clone(), self.para(&last).text.len());
             self.absorb(part, last.node, rest.node, keep)?;
         }
         if self.docx.xml(part).is(first, "p") {
             // A paragraph that was copied whole keeps its settings in place of an empty one.
-            let takes = copied.whole.0 && offset == 0 && (nodes.len() > 1 || before.is_empty());
+            let takes = whole.0 && offset == 0 && (nodes.len() > 1 || before.is_empty());
             self.absorb(part, at.node, first, !takes)?;
             if nodes.len() == 1 {
                 end = (at.clone(), offset + end.1);
@@ -129,7 +147,13 @@ impl Editor {
 
     /// Makes a copy fit in the document: ids that are used once, and the pictures, notes, and
     /// comments it refers to.
-    fn settle_copy(&mut self, at: &At, nodes: &[NodeId], copied: &Copied) -> Result<(), String> {
+    fn settle_copy(
+        &mut self,
+        at: &At,
+        nodes: &[NodeId],
+        copied: &Copied,
+        is_own: bool,
+    ) -> Result<(), String> {
         let xml = self.docx.xml(&at.part);
         let in_body = xml.parent(at.node) == Some(self.docx.body()) && at.part == self.docx.main;
         let holds = |tag: &str| {
@@ -142,7 +166,12 @@ impl Editor {
         if at.part != self.docx.main && (holds("footnoteReference") || holds("endnoteReference")) {
             return Err("What you copied has a footnote or endnote, which can only be in the body of the document.".into());
         }
-        let back = self.restore_comments(at, nodes, copied)?;
+        // Comments are a talk about their document, and stay there.
+        let back = if is_own {
+            self.restore_comments(at, nodes, copied)?
+        } else {
+            Vec::new()
+        };
         // A bookmark moves with its text. The copy of one that is still there has none.
         let names = self.bookmark_names();
         let xml = self.docx.xml(&at.part);
@@ -171,12 +200,12 @@ impl Editor {
                 forget_changes(xml, *node);
             }
             self.renew_ids(&at.part, *node)?;
-            self.carry_relations(&at.part, *node, (&copied.docx, &copied.part))?;
+            self.carry_relations(&at.part, *node, (&copied.docx, &copied.part), is_own)?;
         }
-        self.carry_notes(&at.part, nodes, copied)
+        self.carry_notes(&at.part, nodes, copied, is_own)
     }
 
-    fn bookmark_names(&self) -> HashSet<String> {
+    pub(super) fn bookmark_names(&self) -> HashSet<String> {
         let parts = self.docx.parts.values();
         let all = parts.flat_map(|p| {
             let xml = &p.xml;
@@ -229,6 +258,7 @@ impl Editor {
         part: &str,
         copy: NodeId,
         (docx, from): (&Docx, &str),
+        is_own: bool,
     ) -> Result<(), String> {
         for (node, key, id) in self.docx.xml(part).relations(copy) {
             let Some(rel) = docx.package.rels_of(from).iter().find(|r| r.id == id) else {
@@ -237,6 +267,12 @@ impl Editor {
             let package = &mut self.docx.package;
             let mut target = rel.target.clone();
             let is_picture = rel.kind == "image" && !rel.external;
+            if !is_own && !rel.external {
+                target = self.bring_part(docx, &rel.kind, &target)?;
+                let new = self.docx.package.relate(part, &rel.kind, &target, false)?;
+                self.docx.xml_mut(part).change_attr(node, &key, &new);
+                continue;
+            }
             if !rel.external && !package.has(&target) {
                 if !is_picture {
                     return Err("What you copied is no longer in the document.".into());
@@ -259,7 +295,13 @@ impl Editor {
     }
 
     /// Gives a copy its footnotes and endnotes. One that is still in use is copied too.
-    fn carry_notes(&mut self, part: &str, nodes: &[NodeId], copied: &Copied) -> Result<(), String> {
+    fn carry_notes(
+        &mut self,
+        part: &str,
+        nodes: &[NodeId],
+        copied: &Copied,
+        is_own: bool,
+    ) -> Result<(), String> {
         let xml = self.docx.xml(part);
         let in_use = |xml: &Xml, reference: NodeId| {
             let tag = xml.tag(reference);
@@ -292,14 +334,13 @@ impl Editor {
             let Some((note, text, from)) = find(&copied.docx) else {
                 continue;
             };
-            if !in_use && find(&self.docx).is_some_and(|n| n.1 == text) {
+            if is_own && !in_use && find(&self.docx).is_some_and(|n| n.1 == text) {
                 continue;
             }
             let to = if kind == "footnotes" {
                 self.footnotes_part()?
             } else {
-                let part = self.docx.related(kind);
-                part.ok_or("What you copied has an endnote that is no longer in the document.")?
+                self.endnotes_part()?
             };
             let xml = self.docx.xml_mut(&to);
             let new = xml.import(copied.docx.xml(&from), note)?;
@@ -307,8 +348,11 @@ impl Editor {
             xml.set_attr(new, "w:id", &id);
             let root = xml.root();
             xml.append(root, new);
+            if !is_own {
+                self.adopt(&to, &[new], &copied.docx)?;
+            }
             self.renew_ids(&to, new)?;
-            self.carry_relations(&to, new, (&copied.docx, &from))?;
+            self.carry_relations(&to, new, (&copied.docx, &from), is_own)?;
             self.docx.name_new_paragraphs(&to, new);
             self.docx.xml_mut(part).set_attr(reference, "w:id", &id);
         }
@@ -365,7 +409,7 @@ impl Editor {
             let root = xml.root();
             xml.append(root, new);
             xml.set_attr(new, "w:id", &new_id);
-            self.carry_relations(&to, new, (&copied.docx, &from))?;
+            self.carry_relations(&to, new, (&copied.docx, &from), true)?;
             self.restore_thread((&to, new), (&copied.docx, &from, comment), &new_id)?;
             let xml = self.docx.xml_mut(&at.part);
             for node in nodes

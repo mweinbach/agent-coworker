@@ -668,7 +668,13 @@ fn accepted(session: &Session) -> Vec<String> {
         rows.any(|r| xml.path(r, &["trPr", "del"]).is_some())
     };
     let (mut out, mut line) = (Vec::new(), String::new());
+    let mut place = None;
     for para in session.paras.iter().filter(|p| !in_gone_row(p)) {
+        // Text does not join text in a table after it.
+        let here = xml.parent(para.node);
+        if std::mem::replace(&mut place, here) != here && !line.is_empty() {
+            out.push(std::mem::take(&mut line));
+        }
         line += &para.text;
         if para.mark_change.as_ref().is_none_or(|c| c.insertion) {
             out.push(std::mem::take(&mut line));
@@ -699,7 +705,22 @@ fn random_tracked_edits_can_all_be_rejected_or_accepted() {
         random ^= random << 5;
         random as usize % below
     };
-    for round in 0..150 {
+    let mut other = Session::open(&bytes, "Ada").unwrap();
+    other.select_all();
+    let mut foreign = vec![other.copy().unwrap()];
+    for (from, to) in [((0, 1), (1, 3)), ((2, 0), (4, 2))] {
+        select(&mut other, from, to);
+        foreign.push(other.copy().unwrap());
+    }
+    let pages = [
+        "<p>some <b>words</b></p>",
+        "<h1>One</h1><ol><li>two</li><li>three</li></ol>",
+        "<table border=1><tr><td rowspan=2>1</td><td>2</td></tr><tr><td>3</td></tr></table>",
+        "<p>a</p><hr><table><tr><td>b</td></tr></table><p>c</p>",
+    ]
+    .map(crate::html::read);
+    let rounds = std::env::var("ROUNDS").map_or(150, |r| r.parse().unwrap());
+    for round in 0..rounds {
         let mut s = Session::open(&bytes, "Ada").unwrap();
         let original = shape(&s);
         s.set_tracking(true).unwrap();
@@ -724,7 +745,7 @@ fn random_tracked_edits_can_all_be_rejected_or_accepted() {
             }
             s.moved();
             let side = [Side::Back, Side::Forward][next(2)];
-            let step = next(10);
+            let step = next(12);
             steps.push((step, s.range()));
             let done = match step {
                 0 | 1 => s.insert("Q"),
@@ -734,7 +755,9 @@ fn random_tracked_edits_can_all_be_rejected_or_accepted() {
                 6 => s.toggle(Toggle::Bold),
                 7 => s.set_style("Heading 2"),
                 8 => s.cut().map(|c| clip = c.or(clip.take())),
-                _ => clip.as_ref().map_or(Ok(()), |c| s.paste(c)),
+                9 => s.paste_rich(&pages[next(pages.len())]).map(drop),
+                10 => s.paste(&foreign[next(foreign.len())]).map(drop),
+                _ => clip.as_ref().map_or(Ok(()), |c| s.paste(c).map(drop)),
             };
             drop(done);
         }

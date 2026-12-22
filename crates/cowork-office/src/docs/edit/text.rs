@@ -264,7 +264,7 @@ impl Editor {
     }
 
     /// A new run. `base` is the run whose formatting it starts from.
-    fn new_run(
+    pub(super) fn new_run(
         &mut self,
         part: &str,
         base: Option<NodeId>,
@@ -302,7 +302,7 @@ impl Editor {
         Ok(wrapper)
     }
 
-    fn link_element(&mut self, part: &str, link: &str) -> Result<NodeId, String> {
+    pub(super) fn link_element(&mut self, part: &str, link: &str) -> Result<NodeId, String> {
         let link = link.trim();
         let attrs = match link.strip_prefix('#') {
             Some(name) => format!(r#"w:anchor="{}""#, escape(name)),

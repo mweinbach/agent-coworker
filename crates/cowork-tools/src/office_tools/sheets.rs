@@ -967,11 +967,21 @@ mod tests {
             )
             .await;
         has(&pdf, &["1 page(s)"]);
-        fs::write(bench.path("old.rtf"), r"{\rtf1 Hello}").unwrap();
-        let refused = bench
+        fs::write(bench.path("old.rtf"), r"{\rtf1 Hello\page There}").unwrap();
+        let converted = bench
             .call(
                 "office_to_pdf",
                 json!({ "file": "old.rtf", "output": "old.pdf" }),
+            )
+            .await;
+        has(&converted, &["2 page(s)"]);
+        let shown = bench.call("doc_render", json!({ "file": "old.rtf" })).await;
+        assert!(!format!("{shown:?}").contains("error"), "{shown:?}");
+        fs::write(bench.path("old.doc"), "Hello").unwrap();
+        let refused = bench
+            .call(
+                "office_to_pdf",
+                json!({ "file": "old.doc", "output": "doc.pdf" }),
             )
             .await;
         has(&refused, &["error", "doc_read", "doc_create"]);

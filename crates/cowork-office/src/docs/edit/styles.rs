@@ -48,7 +48,7 @@ impl Editor {
         Ok(name)
     }
 
-    fn styles_part(&mut self) -> Result<String, String> {
+    pub(super) fn styles_part(&mut self) -> Result<String, String> {
         self.ensure_part(
             "styles",
             "word/styles.xml",
@@ -220,7 +220,7 @@ impl Editor {
             .ok_or_else(|| format!("The style \"{id}\" is missing."))
     }
 
-    fn numbering_part(&mut self) -> Result<String, String> {
+    pub(super) fn numbering_part(&mut self) -> Result<String, String> {
         self.ensure_part(
             "numbering",
             "word/numbering.xml",
@@ -234,6 +234,13 @@ impl Editor {
     /// The number of a list to put paragraphs in. Bullets share one; numbered lists each get
     /// their own so that they count on their own.
     pub(super) fn list(&mut self, kind: Numbers) -> Result<i64, String> {
+        let id = self.add_list(kind)?;
+        self.docx.refresh_formats();
+        Ok(id)
+    }
+
+    /// [`Editor::list`] for several lists: the formats are not read again.
+    pub(super) fn add_list(&mut self, kind: Numbers) -> Result<i64, String> {
         let part = self.numbering_part()?;
         let name = match kind {
             Numbers::Bullets => BULLETS,
@@ -270,14 +277,7 @@ impl Editor {
             Some(own) => own,
             None => {
                 let node = xml.fragment(&abstract_num(next_abstract, name, kind))?;
-                // Definitions come before the lists that use them.
-                let first = xml
-                    .elements(root)
-                    .find(|n| matches!(xml.tag(*n), "num" | "numIdMacAtCleanup"));
-                match first {
-                    Some(first) => xml.insert_before(first, node),
-                    None => xml.append(root, node),
-                }
+                self.put_definition(&part, node);
                 next_abstract
             }
         };
@@ -288,9 +288,54 @@ impl Editor {
             ),
             Numbers::Bullets => String::new(),
         };
+        let xml = self.docx.xml_mut(&part);
         let node = xml.fragment(&format!(
             r#"<w:num w:numId="{next_num}"><w:abstractNumId w:val="{definition}"/>{start}</w:num>"#
         ))?;
+        self.put_list(&part, node);
+        Ok(next_num)
+    }
+
+    /// Adds a numbered list with the number that each of its first levels starts at. The formats
+    /// are not read again.
+    pub(super) fn add_list_from(&mut self, starts: &[i64]) -> Result<i64, String> {
+        let id = self.add_list(Numbers::From(starts.first().copied().unwrap_or(1)))?;
+        if starts.len() < 2 {
+            return Ok(id);
+        }
+        let part = self.numbering_part()?;
+        let xml = self.docx.xml_mut(&part);
+        let own = id.to_string();
+        let list = xml
+            .all(xml.root(), "num")
+            .find(|n| xml.attr(*n, "numId").as_deref() == Some(&*own))
+            .ok_or("The new list is missing.")?;
+        for (level, start) in starts.iter().enumerate().skip(1) {
+            let node = xml.fragment(&format!(
+                r#"<w:lvlOverride w:ilvl="{level}"><w:startOverride w:val="{start}"/></w:lvlOverride>"#
+            ))?;
+            xml.append(list, node);
+        }
+        Ok(id)
+    }
+
+    /// Adds a list definition. They come before the lists that use them.
+    pub(super) fn put_definition(&mut self, part: &str, node: NodeId) {
+        let xml = self.docx.xml_mut(part);
+        let root = xml.root();
+        let first = xml
+            .elements(root)
+            .find(|n| matches!(xml.tag(*n), "num" | "numIdMacAtCleanup"));
+        match first {
+            Some(first) => xml.insert_before(first, node),
+            None => xml.append(root, node),
+        }
+    }
+
+    /// Adds a list after the others.
+    pub(super) fn put_list(&mut self, part: &str, node: NodeId) {
+        let xml = self.docx.xml_mut(part);
+        let root = xml.root();
         let after = xml
             .all(root, "num")
             .last()
@@ -299,8 +344,6 @@ impl Editor {
             Some(after) => xml.insert_after(after, node),
             None => xml.append(root, node),
         }
-        self.docx.refresh_formats();
-        Ok(next_num)
     }
 
     /// Moves a list item to another level of its list.

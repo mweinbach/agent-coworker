@@ -62,6 +62,8 @@ pub struct Book<'a> {
     /// gone are taken out.
     ranges: (Vec<(u32, WeakAreas)>, usize),
     new_cells: usize,
+    /// The protected sheets that this macro, or one before it, may change all the same.
+    pub(super) trusted: Vec<u32>,
     /// The cells that got new contents, by sheet, while events want to know about them.
     touched: Option<Vec<(u32, Area)>>,
     /// How many cells were written.
@@ -75,6 +77,7 @@ pub struct Known {
     sheets: Vec<(u32, String, String)>,
     next_id: u32,
     ranges: Vec<(u32, WeakAreas)>,
+    trusted: Vec<u32>,
 }
 
 /// More changed places than this are taken as one large one.
@@ -108,6 +111,7 @@ impl<'a> Book<'a> {
             styles: HashMap::new(),
             ranges: (known.ranges, limit),
             new_cells: 0,
+            trusted: known.trusted,
             touched: None,
             writes: 0,
         };
@@ -124,6 +128,7 @@ impl<'a> Book<'a> {
                 .collect(),
             next_id: self.next_id,
             ranges: std::mem::take(&mut self.ranges.0),
+            trusted: std::mem::take(&mut self.trusted),
         }
     }
 
@@ -246,6 +251,7 @@ impl<'a> Book<'a> {
         {
             return Ok(());
         }
+        self.guard_cells(index, Area::cell(row, col))?;
         let old = sheet.cell(row, col);
         if old.is_none() {
             self.new_cells += 1;
@@ -376,6 +382,23 @@ impl<'a> Book<'a> {
         }
     }
 
+    /// The area that one formula fills together with a cell, and whether it grows with the result.
+    pub fn array_at(&mut self, id: u32, row: u32, col: u32) -> Res<Option<(Area, bool)>> {
+        self.calculate();
+        let index = self.index(id)?;
+        let sheet = &self.model.sheets[index];
+        let own = sheet.cell(row, col).and_then(Cell::array);
+        let around = || {
+            let mut arrays = self.arrays.iter();
+            arrays.find(|a| a.0 == index && a.1.contains(row, col)).map(|a| a.1)
+        };
+        Ok(own.or_else(around).map(|area| {
+            let first = sheet.cell(area.top, area.left);
+            let extra = first.and_then(|c| c.extra.as_ref());
+            (area, extra.is_some_and(|e| e.spills))
+        }))
+    }
+
     /// A cell with its current value.
     pub fn cell(&mut self, id: u32, row: u32, col: u32) -> Res<Option<&Cell>> {
         let index = self.index(id)?;
@@ -395,6 +418,7 @@ impl<'a> Book<'a> {
     /// Changes the looks of an area, with the keys of the "format" operation.
     pub fn look(&mut self, id: u32, area: Area, look: Map<String, Json>) -> Res<()> {
         let index = self.index(id)?;
+        self.guard_part(id, "format_cells")?;
         let is_large = area.cells() > MAX_LOOK;
         let is_text = look
             .get("number_format")
@@ -566,6 +590,7 @@ impl<'a> Book<'a> {
 
     /// Applies an operation to the file and reads the workbook again.
     pub fn apply(&mut self, op: Json) -> Res<()> {
+        self.guard(&op)?;
         self.catch_up()?;
         if let Err(error) = self.file.apply(&op) {
             self.reopen()?;
@@ -604,17 +629,17 @@ impl<'a> Book<'a> {
         &self.log[at]
     }
 
-    /// The place of the last operation that fits.
-    pub fn find_logged(&self, fits: impl Fn(&Json) -> bool) -> Option<usize> {
-        self.log.iter().rposition(fits)
-    }
-
     /// The place of the last operation, when it can still be changed at no cost.
     pub fn last_logged(&self) -> Option<usize> {
         self.log
             .len()
             .checked_sub(1)
             .filter(|at| *at >= self.applied)
+    }
+
+    /// Whether an operation is only written down so far.
+    pub fn is_waiting(&self, at: usize) -> bool {
+        at >= self.applied
     }
 
     /// The places of all operations that fit.
@@ -682,6 +707,7 @@ impl<'a> Book<'a> {
         };
         let op = json!({"op": name, "sheet": sheet, "at": shift.at + 1, "count": shift.count});
         if self.can_shift_here(id, shift)? {
+            self.guard(&op)?;
             self.flush();
             self.remember_operation(&op);
             self.log.push(op);
@@ -831,6 +857,7 @@ impl<'a> Book<'a> {
         let Some(target) = self.copy_target(from, to, what)? else {
             return self.apply(op);
         };
+        self.guard(&op)?;
         self.flush();
         self.remember_operation(&op);
         self.log.push(op);
@@ -946,6 +973,17 @@ impl<'a> Book<'a> {
         Ok(id)
     }
 
+    /// Copies a sheet with everything on it. The copy goes before the one at `position`.
+    pub fn copy_sheet(&mut self, id: u32, name: &str, position: usize) -> Res<u32> {
+        let source = self.sheet(id)?.name.clone();
+        self.apply(
+            json!({"op": "copy_sheet", "sheet": source, "name": name, "position": position + 1}),
+        )?;
+        let id = self.ids.pop().ok_or_else(|| Fault::new(51))?;
+        self.ids.insert(position.min(self.ids.len()), id);
+        Ok(id)
+    }
+
     pub fn delete_sheet(&mut self, id: u32) -> Res<()> {
         let index = self.index(id)?;
         self.apply(json!({"op": "delete_sheet", "sheet": self.model.sheets[index].name}))?;
@@ -978,6 +1016,7 @@ impl<'a> Book<'a> {
         if let Some(hidden) = hidden {
             op["hidden"] = json!(hidden);
         }
+        self.guard(&op)?;
         let index = self.index(id)?;
         let sheet = &mut self.model.sheets[index];
         let mut spans = Vec::new();
@@ -1034,6 +1073,7 @@ impl<'a> Book<'a> {
         if u64::from(last - first) > MAX_LOOK {
             return self.apply(op);
         }
+        self.guard(&op)?;
         let index = self.index(id)?;
         for row in first..=last {
             let row = self.model.sheets[index].rows.row_mut(row);

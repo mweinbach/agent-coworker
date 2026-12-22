@@ -29,6 +29,8 @@ pub enum What {
     Contents,
     Values,
     Formats,
+    /// The rules about what people may type.
+    Validation,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -71,6 +73,8 @@ pub struct Look {
     pub font: Option<String>,
     pub size: Option<f64>,
     pub color: Option<String>,
+    /// Small letters above or below the line: super, sub, or none.
+    pub script: Option<String>,
     pub fill: Option<String>,
     pub align: Option<String>,
     pub valign: Option<String>,
@@ -161,6 +165,9 @@ pub enum Action {
         cells: Option<BTreeMap<String, Json>>,
         #[serde(default)]
         as_typed: bool,
+        /// Whether one formula fills the whole range.
+        #[serde(default)]
+        array: bool,
     },
     Clear {
         range: String,
@@ -295,6 +302,14 @@ pub enum Action {
     Format {
         range: String,
         sheet: Option<String>,
+        look: Look,
+    },
+    FormatText {
+        range: String,
+        sheet: Option<String>,
+        /// Counted in letters from one.
+        start: Option<u32>,
+        length: Option<u32>,
         look: Look,
     },
     Merge {
@@ -639,17 +654,17 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "set",
         r#"{"op":"set","range":"Budget!B2:C3","values":[["Rent",1200],["Total","=SUM(C2:C2)"]]}"#,
-        r#""values" has one list for each row and may start from a single cell such as "Budget!B2". Use "value" to put one value in every cell of the range; formulas then adjust as when filling down. Or use "sheet" with "cells", such as {"B2": 5, "D9": "=B2*2"}. Text that starts with = is a formula, a date such as "2026-01-31" becomes a date except in a cell with the format "@" (text), ' in front keeps text as text, and null empties a cell."#,
+        r#""values" has one list for each row and may start from a single cell such as "Budget!B2". Use "value" to put one value in every cell of the range; formulas then adjust as when filling down. Or use "sheet" with "cells", such as {"B2": 5, "D9": "=B2*2"}. Text that starts with = is a formula, a date such as "2026-01-31" becomes a date except in a cell with the format "@" (text), ' in front keeps text as text, and null empties a cell. With "array": true, one formula as "value" fills the whole range together, as with Ctrl+Shift+Enter."#,
     ),
     (
         "clear",
         r#"{"op":"clear","range":"Budget!B2:C9","what":"values"}"#,
-        r#""what": all, contents (default), values (keeps formulas), or formats."#,
+        r#""what": all, contents (default), values (keeps formulas), formats, or validation (the rules for typing)."#,
     ),
     (
         "copy",
         r#"{"op":"copy","from":"Budget!C2:C2","to":"Budget!C3:C20","what":"all"}"#,
-        r#"Fills the target and adjusts formulas. "what" as in clear."#,
+        r#"Fills the target and adjusts formulas. "what" as in clear, or "validation" for the input rules alone."#,
     ),
     (
         "move",
@@ -754,7 +769,12 @@ pub const USAGE: &[(&str, &str, &str)] = &[
     (
         "format",
         r##"{"op":"format","range":"Budget!A1:F1","bold":true,"fill":"#1F3864","color":"#FFFFFF","align":"center"}"##,
-        r##"Also: number_format, italic, underline, strike, font, size, valign (top, center, bottom), wrap, shrink, indent, rotation, and borders such as {"bottom": "thin #808080"} with all, outline, inside, inside_horizontal, inside_vertical, top, bottom, left, or right. "locked" and "hide_formula" count once the sheet is protected. "pattern" (gray125, gray0625, lightGray, mediumGray, darkGray, lightHorizontal, lightVertical, lightDown, lightUp, lightGrid, lightTrellis, or the same with dark) with "pattern_color" goes over the fill. "gradient" is a fill such as {"angle": 90, "colors": ["#FFFFFF", "#1F3864"]}."##,
+        r##"Also: number_format, italic, underline, strike, font, size, script (super, sub), valign (top, center, bottom), wrap, shrink, indent, rotation, and borders such as {"bottom": "thin #808080"} with all, outline, inside, inside_horizontal, inside_vertical, top, bottom, left, or right. "locked" and "hide_formula" count once the sheet is protected. "pattern" (gray125, gray0625, lightGray, mediumGray, darkGray, lightHorizontal, lightVertical, lightDown, lightUp, lightGrid, lightTrellis, or the same with dark) with "pattern_color" goes over the fill. "gradient" is a fill such as {"angle": 90, "colors": ["#FFFFFF", "#1F3864"]}."##,
+    ),
+    (
+        "format_text",
+        r##"{"op":"format_text","range":"Budget!A1","start":1,"length":6,"bold":true,"color":"#C00000"}"##,
+        r#"The look of some letters of a text. "start" counts from 1, and without "length" it goes to the end. Looks: bold, italic, underline, strike, font, size, color, script (super, sub, none)."#,
     ),
     (
         "merge",
@@ -947,6 +967,7 @@ fn parse_op(json: &Json) -> Result<EditOp, String> {
     // Looks and pivot settings stand next to the rest, which is easier to write.
     let inner: Option<(&str, &[&str])> = match name {
         "format" => Some(("look", &["op", "range", "sheet"])),
+        "format_text" => Some(("look", &["op", "range", "sheet", "start", "length"])),
         "sheet_view" => Some((
             "view",
             &["op", "sheet", "hidden", "tab_color", "gridlines", "active"],
@@ -1017,7 +1038,7 @@ fn parse_op(json: &Json) -> Result<EditOp, String> {
             }
             stays
         });
-        if own.is_empty() && name == "format" {
+        if own.is_empty() && name.starts_with("format") {
             return Err("Say what to change, such as \"bold\": true.".into());
         }
         object.insert(inner.into(), Json::Object(own));

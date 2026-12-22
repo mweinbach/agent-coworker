@@ -721,7 +721,7 @@ impl Editor<'_> {
     }
 
     /// Takes an area out of the rules of one kind, and drops rules that have nothing left.
-    fn clear_rules(&mut self, sheet: usize, kind: &str, area: Area) -> Result<(), String> {
+    pub fn clear_rules(&mut self, sheet: usize, kind: &str, area: Area) -> Result<(), String> {
         let cut = |list: &str| -> Option<String> {
             let left: Vec<String> = list
                 .split_whitespace()

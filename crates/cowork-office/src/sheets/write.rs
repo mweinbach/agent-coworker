@@ -110,6 +110,7 @@ fn style_patch(style: &Style) -> StylePatch {
         shrink: Some(style.align.shrink),
         indent: Some(style.align.indent),
         rotation: Some(style.align.rotation),
+        script: Some(font.script.signum()).filter(|s| *s != 0),
         locked: style.unlocked.then_some(false),
         hides_formula: style.hides_formula.then_some(true),
         pattern: None,

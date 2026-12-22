@@ -59,6 +59,7 @@ pub fn restyled(style: &Style, look: &Json, edges: [bool; 4]) -> Result<Style, S
         Change::Clear => font.color = None,
         Change::Set(color) => font.color = Some(color),
     }
+    font.script = patch.script.unwrap_or(font.script);
     style.unlocked = patch.locked.map_or(style.unlocked, |locked| !locked);
     style.hides_formula = patch.hides_formula.unwrap_or(style.hides_formula);
     if let Some(format) = patch.number_format {

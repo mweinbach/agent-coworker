@@ -7,7 +7,7 @@ use super::super::machine::Machine;
 use super::super::value::Value;
 use super::range_edit::visible_rows;
 use super::{By, Range};
-use crate::sheets::model::{self, Area, Cell, Sheet};
+use crate::sheets::model::{self, Area, Cell, Sheet, Validation};
 
 const VALUES: i32 = -4163;
 const FORMULAS: i32 = -4123;
@@ -341,7 +341,8 @@ impl Machine<'_> {
                 .flat_map(|a| visible_columns(sheet, a))
                 .collect();
         } else {
-            let fits = special(sheet, kind, wanted)?;
+            let first = range.first()?;
+            let fits = special(sheet, kind, wanted, (first.top, first.left))?;
             for area in own.iter().filter_map(|a| a.intersect(used?)) {
                 count += area.cells();
                 if count > super::super::book::MAX_WRITE * 4 {
@@ -441,7 +442,7 @@ fn visible_columns(sheet: &Sheet, area: Area) -> Vec<Area> {
 type Fits<'a> = Box<dyn Fn(u32, u32, Option<&Cell>) -> bool + 'a>;
 
 /// Which cells are of a kind of SpecialCells.
-fn special(sheet: &Sheet, kind: i32, wanted: i32) -> Res<Fits<'_>> {
+fn special(sheet: &Sheet, kind: i32, wanted: i32, first: (u32, u32)) -> Res<Fits<'_>> {
     let is_wanted = move |cell: &Cell| {
         let bit = match cell.value {
             model::Value::Empty => 0,
@@ -473,6 +474,27 @@ fn special(sheet: &Sheet, kind: i32, wanted: i32) -> Res<Fits<'_>> {
                 .iter()
                 .any(|v| v.areas.iter().any(|a| a.contains(row, col)))
         }),
+        // The same rules as the first cell has.
+        -4175 => {
+            let covers = |areas: &[Area], at: (u32, u32)| areas.iter().any(|a| a.contains(at.0, at.1));
+            let own: Vec<&Validation> = sheet
+                .validations
+                .iter()
+                .filter(|v| covers(&v.areas, first))
+                .collect();
+            Box::new(move |row, col, _| own.iter().any(|v| covers(&v.areas, (row, col))))
+        }
+        -4173 => {
+            let rules = |at: (u32, u32)| {
+                let covers = move |areas: &[Area]| areas.iter().any(|a| a.contains(at.0, at.1));
+                let all = sheet.conditional.iter().enumerate();
+                all.filter(move |(_, v)| covers(&v.areas)).map(|(i, _)| i)
+            };
+            let own: Vec<usize> = rules(first).collect();
+            Box::new(move |row, col, _| {
+                !own.is_empty() && rules((row, col)).eq(own.iter().copied())
+            })
+        }
         _ => return Err(Fault::excel("Cells of this kind cannot be found here.")),
     })
 }

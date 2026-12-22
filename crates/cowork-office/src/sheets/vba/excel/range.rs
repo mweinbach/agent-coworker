@@ -10,7 +10,7 @@ use super::super::machine::Machine;
 use super::super::r1c1;
 use super::super::value::{Array, Value};
 use super::worksheet_function::{count, rows_of};
-use super::{By, Range, Thing, error_of, from_model, no_member, object};
+use super::{By, CellPart, Range, Thing, error_of, from_model, no_member, object};
 use crate::sheets::model::{Area, Cell, MAX_COLS, MAX_ROWS, Sheet, Style, col_name};
 use crate::sheets::numfmt::{NumberFormat, general};
 
@@ -80,7 +80,7 @@ impl Machine<'_> {
             "" | "value" | "value2" => self.values(range, name != "value2"),
             "formula" | "formulalocal" | "formula2" | "formulaarray" => self.formulas(range, false),
             "formular1c1" | "formula2r1c1" | "formular1c1local" => self.formulas(range, true),
-            "text" => {
+            "text" | "phonetic" => {
                 let area = range.first()?;
                 self.excel.book.cell(id, area.top, area.left)?;
                 let book = &self.excel.book;
@@ -214,9 +214,21 @@ impl Machine<'_> {
             "hasformula" => self.common(range, |_, cell| {
                 Value::Bool(cell.is_some_and(|c| c.formula.is_some()))
             }),
-            "hasarray" | "hasspill" => self.common(range, |_, cell| {
-                Value::Bool(cell.is_some_and(|c| c.array().is_some()))
-            }),
+            "hasarray" | "hasspill" | "currentarray" | "spillingtorange" | "spillparent" => {
+                self.array_get(range, name)
+            }
+            "precedents" | "directprecedents" | "dependents" | "directdependents" => {
+                self.related(range, name)
+            }
+            "characters" => self.letters_of(range, args),
+            "displayformat" => object(Thing::CellPart(range.clone(), CellPart::Shown)),
+            "errors" => object(Thing::CellPart(range.clone(), CellPart::Errors)),
+            "id" => {
+                let key = self.id_key(range)?;
+                let known = self.excel.settings.get(&key).cloned();
+                Ok(known.unwrap_or_else(|| "".into()))
+            }
+            "phonetics" => object(Thing::Decoration),
             "hidden" => {
                 let area = range.first()?;
                 let sheet = self.excel.book.sheet(id)?;
@@ -295,18 +307,11 @@ impl Machine<'_> {
             }
             "validation" => object(Thing::Validation(range.clone())),
             "formatconditions" => object(Thing::Conditions(range.clone())),
-            "hyperlinks" => object(Thing::Links(id, Some(range.clone()))),
-            "comment" => {
-                let area = range.first()?;
-                let comments = &self.excel.book.sheet(id)?.comments;
-                if comments
-                    .iter()
-                    .any(|c| (c.row, c.col) == (area.top, area.left))
-                {
-                    return object(Thing::Comment(range.clone()));
-                }
-                Ok(Value::Nothing)
-            }
+            "hyperlinks" if args.is_empty() => object(Thing::Links(id, Some(range.clone()))),
+            "hyperlinks" => self.links_get(id, Some(range), "item", args),
+            "comment" | "commentthreaded" => self.comment_of(range, name != "comment"),
+            "pagebreak" => self.page_break_get(range),
+            "style" => self.cell_style_get(range),
             "listobject" => {
                 let area = range.first()?;
                 let tables = &self.excel.book.sheet(id)?.tables;
@@ -318,19 +323,15 @@ impl Machine<'_> {
             }
             "name" => {
                 let own = format!("={}", self.full_address(range)?);
-                let names = self.excel.book.model.names.iter();
-                let found = names
-                    .map(|n| (n, format!("={}", n.formula)))
-                    .find(|n| n.1 == own);
-                let found = found
-                    .ok_or_else(|| Fault::excel("The range has no name."))?
-                    .0
-                    .name
-                    .clone();
-                object(Thing::Name(found))
+                self.excel.book.refresh_for_names()?;
+                let mut names = self.excel.book.model.names.iter();
+                let found = names.find(|n| !n.name.starts_with("_xlnm.") && own[1..] == n.formula);
+                let found = found.ok_or_else(|| Fault::excel("The range has no name."))?;
+                let sheet = found.sheet.map(|index| self.excel.book.id(index));
+                object(Thing::Name(found.name.clone(), sheet))
             }
-            "locked" => Ok(Value::Bool(true)),
-            "formulahidden" => Ok(Value::Bool(false)),
+            "locked" => self.common(range, |s, _| (!s.unlocked).into()),
+            "formulahidden" => self.common(range, |s, _| s.hides_formula.into()),
             "outlinelevel" => self.outline_level(range),
             "showdetail" => self.detail_shown(range),
             _ => self.range_do(range, name, args),
@@ -646,13 +647,11 @@ impl Machine<'_> {
                 self.write_values(range, value, |m, value| m.written(value))
             }
             "formula" | "formula2" | "formulalocal" => self.write_formulas(range, value, false),
-            "formulaarray" => {
-                // Its first cell holds the formula, and the result fills the others.
-                let area = range.first()?;
-                self.clear_contents(range.sheet, area)?;
-                let first = Area::cell(area.top, area.left);
-                let first = self.excel.new_range(range.sheet, vec![first], By::Cells);
-                self.write_formulas(&first, value, false)
+            "formulaarray" => self.put_array(range, &value),
+            "id" => {
+                let (key, text) = (self.id_key(range)?, self.text(&value)?);
+                self.excel.settings.insert(key, text.into());
+                Ok(())
             }
             "formular1c1" | "formula2r1c1" | "formular1c1local" => {
                 self.write_formulas(range, value, true)
@@ -743,12 +742,14 @@ impl Machine<'_> {
             "name" => {
                 let name = self.text(&value)?;
                 let formula = format!("={}", self.full_address(range)?);
-                self.define_name(&name, &formula)
+                self.define_name(&name, &formula, None, false).map(|_| ())
             }
             "locked" | "formulahidden" => {
-                self.excel.note("Which cells are locked was left as it is.");
-                Ok(())
+                let is_on = self.truth(&value, false)?;
+                let key = if name == "locked" { "locked" } else { "hide_formula" };
+                self.look(range, key, is_on.into())
             }
+            "pagebreak" => self.page_break_put(range, &value),
             "font" | "interior" | "borders" => Err(Fault::new(450)),
             _ => no_member(),
         }
@@ -832,6 +833,12 @@ impl Machine<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Where the name that a web page would give a cell is kept while the macro runs.
+    fn id_key(&self, range: &Range) -> Res<String> {
+        let area = range.first()?;
+        Ok(format!("id {} {} {}", range.sheet, area.top, area.left))
     }
 
     fn write_formulas(&mut self, range: &Range, value: Value, is_r1c1: bool) -> Res<()> {

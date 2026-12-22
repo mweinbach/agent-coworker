@@ -474,6 +474,43 @@ pub struct Style {
     pub unlocked: bool,
     /// Whether a protected sheet keeps the formula to itself.
     pub hides_formula: bool,
+    /// The cell style that it started from, unless that is the usual one.
+    pub cell_style: Option<Arc<str>>,
+}
+
+/// Which parts of a cell a cell style decides about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StyleParts {
+    pub number: bool,
+    pub font: bool,
+    pub fill: bool,
+    pub border: bool,
+    pub alignment: bool,
+}
+
+/// A cell style that people choose by its name.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NamedStyle {
+    pub name: String,
+    pub style: Style,
+    pub has: StyleParts,
+}
+
+impl NamedStyle {
+    /// A style that decides about everything.
+    pub fn whole(name: &str, style: Style) -> Self {
+        Self {
+            name: name.to_owned(),
+            style,
+            has: StyleParts {
+                number: true,
+                font: true,
+                fill: true,
+                border: true,
+                alignment: true,
+            },
+        }
+    }
 }
 
 impl Default for Style {
@@ -486,6 +523,7 @@ impl Default for Style {
             number_format: "General".into(),
             unlocked: false,
             hides_formula: false,
+            cell_style: None,
         }
     }
 }
@@ -604,6 +642,10 @@ pub struct Table {
     pub first_column: bool,
     pub last_column: bool,
     pub part: String,
+    /// Whether the header has the buttons of a filter.
+    pub shows_filter: bool,
+    /// What the last row says about each column, as the file names it, such as `sum`.
+    pub totals: Vec<String>,
     /// What columns of its filter show, counted from its first one.
     pub filter_rules: Vec<(u32, Rule)>,
 }
@@ -795,6 +837,8 @@ pub struct DrawingSetup {
     pub keeps_ratio: bool,
     /// The macro that a click runs, as the file names it.
     pub macro_name: Option<String>,
+    /// Where a click leads, and what is shown for it. Places in the workbook start with `#`.
+    pub link: Option<(String, String)>,
 }
 
 /// A shape or a button on a sheet that runs a macro.
@@ -1055,6 +1099,8 @@ pub struct Workbook {
     pub code_name: Option<String>,
     /// Never empty. The first one is the default.
     pub styles: Vec<Style>,
+    /// The cell styles of the workbook, which only macros ask for.
+    pub named_styles: Vec<NamedStyle>,
     pub names: Vec<DefinedName>,
     pub lock: WorkbookLock,
     pub properties: Properties,
@@ -1072,6 +1118,7 @@ impl Workbook {
             active: 0,
             code_name: None,
             styles: vec![Style::default()],
+            named_styles: Vec::new(),
             names: Vec::new(),
             lock: WorkbookLock::default(),
             properties: Properties::default(),

@@ -2,15 +2,31 @@
 
 mod advanced;
 mod application;
+mod breaks;
+mod cell_parts;
+mod cell_styles;
 mod charts;
+mod comments;
 mod conditions;
+mod features;
+mod fills;
 mod filters;
+mod links;
+mod names;
+mod properties;
+mod protect;
+mod shape_looks;
+mod shapes;
+mod table_design;
+mod validation;
+mod windows;
 pub mod events;
 pub mod schedule;
 mod looks;
 mod order;
 mod outline;
 mod page;
+mod paste;
 mod pivot_fields;
 mod pivot_state;
 mod pivot_table;
@@ -20,6 +36,7 @@ mod range_edit;
 mod range_find;
 mod sheets;
 mod solve;
+mod split;
 mod tables;
 mod totals;
 mod worksheet_function;
@@ -35,7 +52,9 @@ use super::machine::Machine;
 use super::objects::{Content, Object};
 use super::value::Value;
 use crate::sheets::model::{self, Area, ErrorKind};
+use cell_parts::CellPart;
 use charts::NewChart;
+use features::Feature;
 use filters::FilterThing;
 use order::Sorting;
 use pivot_state::OpenPivot;
@@ -91,6 +110,7 @@ pub enum Thing {
     Tab(u32),
     Range(Range),
     Areas(Range),
+    CellPart(Range, CellPart),
     Font(Range),
     Interior(Range),
     /// All borders, or those of one side by its number in Excel.
@@ -105,8 +125,9 @@ pub enum Thing {
     ConditionColor(usize, usize),
     Comment(Range),
     Links(u32, Option<Range>),
-    Names,
-    Name(String),
+    /// The names of the workbook, or only those of one sheet.
+    Names(Option<u32>),
+    Name(String, Option<u32>),
     Tables(u32),
     Table(String),
     TableColumns(String),
@@ -136,6 +157,7 @@ pub enum Thing {
     SeriesList(usize),
     Series(usize, usize),
     Pivot(PivotThing),
+    Feature(Feature),
     /// A part whose looks stay as they are, whatever the macro asks for.
     Decoration,
 }
@@ -157,6 +179,8 @@ pub struct Excel<'a> {
     sorting: HashMap<u32, Sorting>,
     /// The cells whose rows an advanced filter hides.
     filters: HashMap<u32, Range>,
+    /// What the last look of a cell on the screen was made from.
+    known_looks: Option<cell_parts::KnownLooks>,
     /// Orders that a macro made for sorting.
     custom_lists: Vec<Vec<String>>,
     last_find: Option<range_find::Search>,
@@ -164,6 +188,16 @@ pub struct Excel<'a> {
     /// The charts and pictures that each sheet had at the start. New ones come after them.
     old_drawings: HashMap<u32, usize>,
     active_chart: Option<Thing>,
+    shapes: shapes::Shapes,
+    /// The sheets that are selected together.
+    chosen_sheets: Vec<u32>,
+    open_fill: Option<fills::OpenFill>,
+    open_rule: Option<validation::OpenRule>,
+    /// Cell styles that the macro made or changed.
+    styles: Vec<cell_styles::OwnStyle>,
+    given_styles: Vec<(u32, Area, String)>,
+    /// The name of the shape or button whose click started the macro, when it is known.
+    pub caller: Option<String>,
     /// Old and new names of tables, for variables that still know the old one.
     renamed_tables: Vec<(String, String)>,
     /// The same for the values of pivot tables, with the part of the pivot table before them.
@@ -200,9 +234,17 @@ impl<'a> Excel<'a> {
             sorting: HashMap::new(),
             filters: HashMap::new(),
             custom_lists: Vec::new(),
+            known_looks: None,
             last_find: None,
             charts: Vec::new(),
             active_chart: None,
+            shapes: shapes::Shapes::default(),
+            chosen_sheets: Vec::new(),
+            open_fill: None,
+            open_rule: None,
+            styles: Vec::new(),
+            given_styles: Vec::new(),
+            caller: None,
             renamed_tables: Vec::new(),
             renamed_values: Vec::new(),
             open_pivot: None,
@@ -300,6 +342,7 @@ pub struct Kept {
     settings: HashMap<String, Value>,
     selections: HashMap<u32, Range>,
     renamed_tables: Vec<(String, String)>,
+    shapes: Vec<shapes::Known>,
     events: Option<events::Events>,
     schedule: schedule::Schedule,
 }
@@ -311,6 +354,7 @@ impl Excel<'_> {
             settings: std::mem::take(&mut self.settings),
             selections: std::mem::take(&mut self.selections),
             renamed_tables: std::mem::take(&mut self.renamed_tables),
+            shapes: std::mem::take(&mut self.shapes.known),
             events: self.events.take(),
             schedule: std::mem::take(&mut self.schedule),
         }
@@ -319,6 +363,7 @@ impl Excel<'_> {
     pub fn go_on(&mut self, kept: Kept) {
         self.settings = kept.settings;
         self.selections = kept.selections;
+        self.shapes.known = kept.shapes;
         // An undone change can have given a table its old name back.
         let names = kept.renamed_tables.iter().map(|(old, _)| {
             let new = kept.renamed_tables.iter().fold(old, |name, (from, to)| {
@@ -469,6 +514,19 @@ pub fn is_own(document: Option<&Rc<Object>>, name: &str) -> bool {
             "select",
             "sort",
             "outline",
+            "comments",
+            "commentsthreaded",
+            "hpagebreaks",
+            "vpagebreaks",
+            "resetallpagebreaks",
+            "buttons",
+            "textboxes",
+            "drawingobjects",
+            "tab",
+            "protectcontents",
+            "protection",
+            "scrollarea",
+            "enableselection",
         ]
         .contains(&name),
         Some(Thing::Workbook) => [
@@ -487,6 +545,11 @@ pub fn is_own(document: Option<&Rc<Object>>, name: &str) -> bool {
             "codename",
             "refreshall",
             "saved",
+            "styles",
+            "theme",
+            "builtindocumentproperties",
+            "customdocumentproperties",
+            "protectstructure",
         ]
         .contains(&name),
         _ => false,
@@ -511,8 +574,22 @@ const CLASSES: &[&str] = &[
     "formatconditions",
     "formatcondition",
     "comment",
+    "comments",
+    "commentthreaded",
+    "commentsthreaded",
     "hyperlinks",
     "hyperlink",
+    "hpagebreak",
+    "hpagebreaks",
+    "vpagebreak",
+    "vpagebreaks",
+    "protection",
+    "alloweditrange",
+    "alloweditranges",
+    "documentproperty",
+    "documentproperties",
+    "style",
+    "styles",
     "names",
     "name",
     "listobjects",
@@ -533,6 +610,14 @@ const CLASSES: &[&str] = &[
     "chartobject",
     "shapes",
     "shape",
+    "shaperange",
+    "textframe",
+    "textframe2",
+    "fillformat",
+    "lineformat",
+    "button",
+    "textbox",
+    "picture",
     "chart",
     "charttitle",
     "legend",
@@ -574,6 +659,7 @@ pub fn type_name(thing: &Thing) -> &'static str {
         Thing::Range(_) => "Range",
         Thing::Areas(_) => "Areas",
         Thing::Font(_) | Thing::ConditionFont(_) => "Font",
+        Thing::CellPart(_, part) => part.type_name(),
         Thing::Interior(_) | Thing::ConditionFill(_) => "Interior",
         Thing::Borders(_, None) => "Borders",
         Thing::Borders(_, Some(_)) => "Border",
@@ -582,8 +668,8 @@ pub fn type_name(thing: &Thing) -> &'static str {
         Thing::Condition(_) => "FormatCondition",
         Thing::Comment(_) => "Comment",
         Thing::Links(..) => "Hyperlinks",
-        Thing::Names => "Names",
-        Thing::Name(_) => "Name",
+        Thing::Names(_) => "Names",
+        Thing::Name(..) => "Name",
         Thing::Tables(_) => "ListObjects",
         Thing::Table(_) => "ListObject",
         Thing::TableColumns(_) => "ListColumns",
@@ -610,6 +696,7 @@ pub fn type_name(thing: &Thing) -> &'static str {
         Thing::Series(..) => "Series",
         Thing::ConditionColor(..) => "FormatColor",
         Thing::Pivot(part) => pivots::type_name(part),
+        Thing::Feature(feature) => features::type_name(feature),
         Thing::Decoration => "Format",
     }
 }
@@ -623,6 +710,7 @@ pub fn is_a(thing: &Thing, class: &str) -> bool {
             Thing::Sheets(_) => class == "worksheets",
             Thing::Drawing(..) | Thing::NewDrawing(_) => class == "shape",
             Thing::Condition(_) => matches!(class, "colorscale" | "databar" | "top10"),
+            Thing::Feature(feature) => features::is_a(feature, class),
             _ => false,
         }
 }
@@ -631,7 +719,9 @@ pub fn is_same(a: &Thing, b: &Thing) -> bool {
     match (a, b) {
         (Thing::Application, Thing::Application) | (Thing::Workbook, Thing::Workbook) => true,
         (Thing::Sheet(a), Thing::Sheet(b)) => a == b,
-        (Thing::Table(a), Thing::Table(b)) | (Thing::Name(a), Thing::Name(b)) => a == b,
+        (Thing::Table(a), Thing::Table(b)) => a == b,
+        (Thing::Name(a, b), Thing::Name(c, d)) => (a, b) == (c, d),
+        (Thing::Feature(a), Thing::Feature(b)) => features::is_same(a, b),
         (Thing::Range(a), Thing::Range(b)) => Rc::ptr_eq(&a.areas, &b.areas),
         (Thing::NewDrawing(a), Thing::NewDrawing(b)) | (Thing::NewChart(a), Thing::NewChart(b)) => {
             a == b
@@ -717,6 +807,7 @@ impl Machine<'_> {
             Thing::Tab(id) => self.tab_get(*id, name),
             Thing::Range(range) => self.range_get(range, name, args),
             Thing::Areas(range) => self.areas_get(range, name, args),
+            Thing::CellPart(range, part) => self.cell_part_get(range, *part, name, args),
             Thing::Font(range) => self.font_get(range, name),
             Thing::Interior(range) => self.interior_get(range, name),
             Thing::Borders(range, side) => self.borders_get(range, *side, name, args),
@@ -724,29 +815,32 @@ impl Machine<'_> {
             Thing::Conditions(range) => self.conditions_get(range, name, args),
             Thing::Condition(at) => self.condition_get(*at, name, args),
             Thing::ConditionFont(_) | Thing::ConditionFill(_) => no_member(),
-            Thing::Comment(range) => self.comment_get(range, name),
+            Thing::Comment(range) => self.comment_get(range, name, args),
             Thing::Links(sheet, range) => self.links_get(*sheet, range.as_ref(), name, args),
-            Thing::Names => self.names_get(name, args),
-            Thing::Name(defined) => self.name_get(defined, name),
+            Thing::Names(sheet) => self.names_get(*sheet, name, args),
+            Thing::Name(defined, sheet) => self.name_get(defined, *sheet, name),
             Thing::Tables(sheet) => self.tables_get(*sheet, name, args),
             Thing::Table(table) => self.table_get(table, name, args),
             Thing::TableColumns(table) => self.table_columns_get(table, name, args),
             Thing::TableColumn(table, at) => self.table_column_get(table, *at, name),
             Thing::TableRows(table) => self.table_rows_get(table, name, args),
             Thing::TableRow(table, at) => self.table_row_get(table, *at, name),
-            Thing::TableStyle(style) => match name {
-                "" | "name" => Ok(style.as_str().into()),
-                _ => no_member(),
-            },
+            Thing::TableStyle(style) => self.table_style_get(style, name, args),
             Thing::Outline(sheet) => self.outline_get(*sheet, name, args),
             Thing::Sort(sheet, table) => self.sort_get(*sheet, table.as_deref(), name, args),
             Thing::SortFields(sheet) => self.sort_fields_get(*sheet, name, args),
             Thing::SortField(sheet, at) => self.sort_field_get(*sheet, *at, name, args),
             Thing::SortColor(sheet, at) => self.sort_color_get(*sheet, *at, name),
             Thing::Filter(part) => self.filter_get(part, name, args),
-            Thing::Page(sheet) => self.page_get(*sheet, name),
+            Thing::Page(sheet) => self.page_get(*sheet, name, args),
             Thing::Drawings(sheet, only_charts) => {
-                self.drawings_get(*sheet, *only_charts, name, args)
+                if name.starts_with("add") {
+                    self.excel.book.guard_part(*sheet, "objects")?;
+                }
+                match only_charts {
+                    true => self.drawings_get(*sheet, true, name, args),
+                    false => self.shapes_get(*sheet, name, args),
+                }
             }
             Thing::Drawing(sheet, drawing, nth) => self.drawing_get(*sheet, drawing, *nth, name),
             Thing::NewDrawing(at) => self.new_drawing_get(*at, name),
@@ -762,6 +856,7 @@ impl Machine<'_> {
                 _ => no_member(),
             },
             Thing::Pivot(part) => self.pivot_get(part, name, args),
+            Thing::Feature(feature) => self.feature_get(feature, name, args),
             Thing::Decoration => {
                 args.all();
                 object(Thing::Decoration)
@@ -794,12 +889,14 @@ impl Machine<'_> {
             Thing::Range(range) => self.range_put(range, name, args, value),
             Thing::Font(range) => self.font_put(range, name, value),
             Thing::Interior(range) => self.interior_put(range, name, value),
+            Thing::CellPart(range, part) => self.cell_part_put(range, *part, name, value),
             Thing::Borders(range, side) => self.borders_put(range, *side, name, value),
             Thing::Validation(range) => self.validation_put(range, name, value),
             Thing::Condition(at) => self.condition_put(*at, name, value),
             Thing::ConditionFont(at) => self.condition_look_put(*at, false, name, value),
             Thing::ConditionFill(at) => self.condition_look_put(*at, true, name, value),
-            Thing::Name(defined) => self.name_put(defined, name, value),
+            Thing::Comment(range) => self.comment_put(range, name, &value),
+            Thing::Name(defined, sheet) => self.name_put(defined, *sheet, name, value),
             Thing::Table(table) => self.table_put(table, name, value),
             Thing::TableColumn(table, at) => self.table_column_put(table, *at, name, value),
             Thing::Outline(sheet) => self.outline_put(*sheet, name, &value),
@@ -808,6 +905,7 @@ impl Machine<'_> {
             Thing::SortColor(sheet, at) => self.sort_color_put(*sheet, *at, name, value),
             Thing::Page(sheet) => self.page_put(*sheet, name, value),
             Thing::Drawing(sheet, drawing, nth) => {
+                self.excel.book.guard_part(*sheet, "objects")?;
                 self.drawing_put(*sheet, drawing, *nth, name, value)
             }
             Thing::NewDrawing(at) => self.new_drawing_put(*at, name, value),
@@ -819,6 +917,7 @@ impl Machine<'_> {
             Thing::Series(at, nth) => self.series_put(*at, *nth, name, value),
             Thing::ConditionColor(at, nth) => self.condition_color_put(*at, *nth, name, value),
             Thing::Pivot(part) => self.pivot_put(part, name, args, value),
+            Thing::Feature(feature) => self.feature_put(feature, name, value),
             Thing::Decoration => Ok(()),
             _ => no_member(),
         }

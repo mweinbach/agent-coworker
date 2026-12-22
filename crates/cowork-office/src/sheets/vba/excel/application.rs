@@ -10,7 +10,7 @@ use super::super::host::Question;
 use super::super::lexer::Name;
 use super::super::machine::Machine;
 use super::super::value::Value;
-use super::{By, SheetKind, Thing, no_member, object};
+use super::{By, Thing, no_member, object};
 use crate::sheets::formula::is_supported;
 use crate::sheets::model::Area;
 
@@ -71,7 +71,24 @@ const REFUSED: [(&str, &str); 22] = [
 ];
 
 /// Settings that a macro can change and read again. They have no effect here.
-const SETTINGS: [(&str, Setting); 24] = [
+const SETTINGS: [(&str, Setting); 41] = [
+    ("alertbeforeoverwriting", Setting::Bool(true)),
+    ("autoformatasyoutypereplacehyperlinks", Setting::Bool(true)),
+    ("autorecover", Setting::Bool(false)),
+    ("celldraganddrop", Setting::Bool(true)),
+    ("copyobjectswithcells", Setting::Bool(true)),
+    ("displayclipboardwindow", Setting::Bool(false)),
+    ("displaydocumentactiontaskpane", Setting::Bool(false)),
+    ("displayexcel4menus", Setting::Bool(false)),
+    ("displayfunctiontooltips", Setting::Bool(true)),
+    ("displayscrollbars", Setting::Bool(true)),
+    ("editdirectlyincell", Setting::Bool(true)),
+    ("extendlist", Setting::Bool(true)),
+    ("fixeddecimal", Setting::Bool(false)),
+    ("fixeddecimalplaces", Setting::Long(2)),
+    ("moveafterreturn", Setting::Bool(true)),
+    ("moveafterreturndirection", Setting::Long(-4121)),
+    ("sheetsinnewworkbook", Setting::Long(1)),
     ("screenupdating", Setting::Bool(true)),
     ("enableevents", Setting::Bool(true)),
     ("displayalerts", Setting::Bool(true)),
@@ -105,7 +122,80 @@ enum Setting {
     Double(f64),
 }
 
+/// What the settings of a country are, which are those of the United States here.
+fn international(index: i32) -> Res {
+    Ok(match index {
+        // The country of Excel, and the one of the computer.
+        1 | 2 => Value::Long(1),
+        3 => ".".into(),
+        4 | 5 => ",".into(),
+        6 => "R".into(),
+        7 => "C".into(),
+        8 => "r".into(),
+        9 => "c".into(),
+        10 => "[".into(),
+        11 => "]".into(),
+        12 => "{".into(),
+        13 => "}".into(),
+        14 => ",".into(),
+        15 => ";".into(),
+        16 => "@".into(),
+        17 => "/".into(),
+        18 => ":".into(),
+        19 => "y".into(),
+        20 => "m".into(),
+        21 => "d".into(),
+        22 => "h".into(),
+        23 => "m".into(),
+        24 => "s".into(),
+        25 => "$".into(),
+        26 => "General".into(),
+        27 => Value::Long(2),
+        28 => Value::Long(0),
+        29 | 30 => Value::Long(2),
+        // The order of a date: month, day, year.
+        32 => Value::Long(0),
+        33 | 35 => Value::Bool(false),
+        37 | 38 | 39 | 40 | 41 | 42 | 43 => Value::Bool(true),
+        _ => return Err(Fault::new(1004)),
+    })
+}
+
 impl Machine<'_> {
+    /// Application.Goto, with a range, a name, or an address with rows and columns by number.
+    fn go_to(&mut self, args: &Args) -> Res {
+        let [place, scroll] = args.bind(["reference", "scroll"])?;
+        let active = self.excel.active;
+        let range = match &place {
+            Value::Object(target) => match target.as_excel() {
+                Some(Thing::Range(range)) => range.clone(),
+                _ => return Err(Fault::new(13)),
+            },
+            Value::Missing => {
+                return Err(Fault::excel("Give the place to go to, such as \"R5C3\"."));
+            }
+            text => {
+                let text = self.text(text)?;
+                let text = text.trim_start_matches('=');
+                // Recorded macros give rows and columns by number. Others give a name.
+                let found = match self.sheet_range(active, &super::super::r1c1::to_a1(text, 0, 0)) {
+                    Ok(found) => found,
+                    Err(_) => self.sheet_range(active, text)?,
+                };
+                self.range_argument(&found)?
+            }
+        };
+        if self.excel.active != range.sheet {
+            self.sheet_get(range.sheet, "activate", &Args::default())?;
+        }
+        self.select(&range)?;
+        if self.truth(&scroll, false)? {
+            let first = range.first()?;
+            self.scroll_to(first.top, first.left)?;
+        }
+        Ok(Value::Bool(true))
+    }
+
     pub(super) fn application_get(&mut self, name: &str, args: &Args) -> Res {
         if let Some((_, what)) = REFUSED.iter().find(|r| r.0 == name) {
             return self.refuse(what);
@@ -163,6 +253,9 @@ impl Machine<'_> {
             "worksheets" | "sheets" | "charts" | "names" => self.workbook_get(name, args),
             "range" | "cells" | "rows" | "columns" => self.sheet_get(active, name, args),
             "selection" => {
+                if let Some(chosen) = self.chosen_shapes() {
+                    return object(chosen);
+                }
                 let selection = self.excel.selection();
                 object(Thing::Range(selection))
             }
@@ -194,16 +287,7 @@ impl Machine<'_> {
                 let [until] = args.bind(["time"])?;
                 self.pause(&until)
             }
-            "goto" => {
-                let [place, _] = args.bind(["reference", "scroll"])?;
-                let Value::Object(target) = &place else {
-                    return Err(Fault::excel("Application.Goto needs a range here."));
-                };
-                match target.as_excel() {
-                    Some(Thing::Range(range)) => self.select(&range.clone()),
-                    _ => Err(Fault::new(13)),
-                }
-            }
+            "goto" => self.go_to(args),
             "inputbox" => self.ask_for_input(args),
             "ontime" => self.on_time(args),
             "onkey" => self.on_key(args),
@@ -237,7 +321,24 @@ impl Machine<'_> {
                 };
                 Ok(format!("={converted}").into())
             }
-            "caller" => Ok(Value::Error(2023)),
+            "caller" => Ok(match &self.excel.caller {
+                Some(name) => name.as_str().into(),
+                None => Value::Error(2023),
+            }),
+            "international" => {
+                let [index] = args.bind(["index"])?;
+                international(self.long(&index, 0)?)
+            }
+            "calculationstate" => Ok(Value::Long(0)),
+            "ready" => Ok(Value::Bool(true)),
+            "selectedsheets" => object(self.chosen_sheets()),
+            "standardfont" => {
+                let font = &self.excel.book.model.style(0).font;
+                Ok((&*font.name).into())
+            }
+            "standardfontsize" => {
+                Ok(f64::from(self.excel.book.model.style(0).font.size).into())
+            }
             "ismac" => Ok(Value::Bool(false)),
             // Every function of a sheet can also be called here. It gives errors as values.
             _ if is_supported(&name.to_uppercase()) => {
@@ -250,6 +351,7 @@ impl Machine<'_> {
     pub(super) fn application_put(&mut self, name: &str, value: Value) -> Res<()> {
         if name == "cutcopymode" {
             self.excel.clipboard = None;
+            self.excel.shapes.copied = None;
             return Ok(());
         }
         if SETTINGS.iter().any(|s| s.0 == name) {
@@ -452,90 +554,6 @@ impl Machine<'_> {
             }
             "add" => self.refuse("make other workbooks (Workbooks.Add)"),
             "close" => self.refuse("close workbooks (Workbooks.Close)"),
-            _ => no_member(),
-        }
-    }
-
-    pub(super) fn window_get(&mut self, name: &str, args: &Args) -> Res {
-        let active = self.excel.active;
-        let sheet = self.excel.book.sheet(active)?;
-        match name {
-            "displaygridlines" => Ok(Value::Bool(!sheet.hide_gridlines)),
-            "freezepanes" => Ok(Value::Bool(sheet.freeze != (0, 0))),
-            "splitrow" => Ok(self
-                .excel
-                .settings
-                .get("splitrow")
-                .cloned()
-                .unwrap_or(sheet.freeze.0.into())),
-            "splitcolumn" => Ok(self
-                .excel
-                .settings
-                .get("splitcolumn")
-                .cloned()
-                .unwrap_or(sheet.freeze.1.into())),
-            "scrollrow" | "scrollcolumn" => Ok(Value::Long(1)),
-            "zoom" => Ok(Value::Long(100)),
-            "activesheet" => object(Thing::Sheet(active)),
-            "activecell" | "selection" | "rangeselection" => self.application_get(
-                if name == "activecell" {
-                    name
-                } else {
-                    "selection"
-                },
-                args,
-            ),
-            "selectedsheets" => {
-                let active = SheetKind::Listed([self.excel.active].into());
-                object(Thing::Sheets(active))
-            }
-            "caption" => Ok(self.excel.file_name.as_str().into()),
-            "activate" | "smallscroll" | "largescroll" => {
-                args.all();
-                Ok(Value::Empty)
-            }
-            _ => no_member(),
-        }
-    }
-
-    pub(super) fn window_put(&mut self, name: &str, value: Value) -> Res<()> {
-        let active = self.excel.active;
-        let sheet = self.excel.book.sheet(active)?.name.clone();
-        match name {
-            "displaygridlines" => {
-                let shown = self.truth(&value, true)?;
-                self.excel.book.apply(
-                    serde_json::json!({"op": "sheet_view", "sheet": sheet, "gridlines": shown}),
-                )
-            }
-            "splitrow" | "splitcolumn" => {
-                let count = self.long(&value, 0)?.max(0);
-                self.excel
-                    .settings
-                    .insert(name.to_owned(), Value::Long(count));
-                Ok(())
-            }
-            "freezepanes" => {
-                let is_frozen = self.truth(&value, false)?;
-                let mut split = |name: &str| match self.excel.settings.remove(name) {
-                    Some(Value::Long(count)) => count as u32,
-                    _ => 0,
-                };
-                let (mut rows, mut columns) = (split("splitrow"), split("splitcolumn"));
-                if (rows, columns) == (0, 0) {
-                    // Without a split, everything above and before the cell stays.
-                    let first = self.excel.selection().first()?;
-                    (rows, columns) = (first.top, first.left);
-                }
-                if !is_frozen {
-                    (rows, columns) = (0, 0);
-                }
-                self.excel.book.apply(
-                    serde_json::json!({"op": "freeze", "sheet": sheet, "rows": rows, "columns": columns}),
-                )
-            }
-            "scrollrow" | "scrollcolumn" | "zoom" | "view" | "windowstate" | "displayheadings"
-            | "displayzeros" | "displayformulas" => Ok(()),
             _ => no_member(),
         }
     }

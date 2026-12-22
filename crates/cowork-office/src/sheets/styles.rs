@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use super::model::{
-    Alignment, Borders, CellFill, Edge, Font, HAlign, LineStyle, Rgb, Style, StyleChange, Theme,
-    VAlign,
+    Alignment, Borders, CellFill, Edge, Font, HAlign, LineStyle, NamedStyle, Rgb, Style,
+    StyleChange, StyleParts, Theme, VAlign,
 };
 use super::numfmt::{builtin_format, builtin_id};
 use super::xml::{Document, Element};
@@ -13,6 +13,8 @@ const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 /// Excel refuses files with more cell formats than this.
 const MAX_FORMATS: usize = 65_000;
 const FIRST_OWN_FORMAT: u32 = 164;
+/// Cell styles with a name that are read.
+const MAX_NAMED: usize = 4_000;
 
 const ORDER: &[&str] = &[
     "numFmts",
@@ -250,6 +252,8 @@ pub struct StylePatch {
     pub shrink: Option<bool>,
     pub indent: Option<u8>,
     pub rotation: Option<i16>,
+    /// Above zero for letters above the line, below for those under it.
+    pub script: Option<i8>,
     pub locked: Option<bool>,
     pub hides_formula: Option<bool>,
     /// Lines or dots over the fill, and their color.
@@ -502,6 +506,45 @@ impl StyleSheet {
 
     /// The styles cells refer to by number.
     pub fn cell_styles(&self) -> Vec<Style> {
+        let mut styles = self.read_formats("cellXfs");
+        if styles.is_empty() {
+            styles.push(Style::default());
+        }
+        styles
+    }
+
+    /// The cell styles that people choose by their name.
+    pub fn named_styles(&self) -> Vec<NamedStyle> {
+        let root = &self.doc.root;
+        let Some(names) = root.child("cellStyles") else {
+            return Vec::new();
+        };
+        let styles = self.read_formats("cellStyleXfs");
+        let formats: Vec<&Element> = root
+            .child("cellStyleXfs")
+            .map(|e| e.all("xf").collect())
+            .unwrap_or_default();
+        let read = |e: &Element| {
+            let at = e.index("xfId")?;
+            let has = |name: &str| formats.get(at).is_some_and(|xf| xf.flag(name, true));
+            Some(NamedStyle {
+                name: e.attr("name")?,
+                style: styles.get(at)?.clone(),
+                has: StyleParts {
+                    number: has("applyNumberFormat"),
+                    font: has("applyFont"),
+                    fill: has("applyFill"),
+                    border: has("applyBorder"),
+                    alignment: has("applyAlignment"),
+                },
+            })
+        };
+        let names = names.all("cellStyle").take(MAX_NAMED);
+        names.filter_map(read).collect()
+    }
+
+    /// The formats of a list of the file, with everything that they refer to.
+    fn read_formats(&self, name: &str) -> Vec<Style> {
         let root = &self.doc.root;
         let list = |name: &str, item: &'static str| -> Vec<&Element> {
             root.child(name)
@@ -521,7 +564,15 @@ impl StyleSheet {
             .map(|e| self.read_borders(e))
             .collect();
         let mut formats = std::collections::HashMap::new();
-        let mut styles: Vec<Style> = list("cellXfs", "xf")
+        let mut names = std::collections::HashMap::new();
+        for e in list("cellStyles", "cellStyle").into_iter().take(MAX_NAMED) {
+            if let (Some(at), Some(name)) = (e.index("xfId"), e.attr("name"))
+                && name != "Normal"
+            {
+                names.entry(at).or_insert_with(|| Arc::<str>::from(name));
+            }
+        }
+        list(name, "xf")
             .into_iter()
             .take(MAX_FORMATS)
             .map(|xf| {
@@ -542,13 +593,10 @@ impl StyleSheet {
                     unlocked: !(xf.child("protection")).is_none_or(|p| p.flag("locked", true)),
                     hides_formula: (xf.child("protection"))
                         .is_some_and(|p| p.flag("hidden", false)),
+                    cell_style: xf.index("xfId").and_then(|at| names.get(&at).cloned()),
                 }
             })
-            .collect();
-        if styles.is_empty() {
-            styles.push(Style::default());
-        }
-        styles
+            .collect()
     }
 
     fn read_change(&self, e: &Element) -> StyleChange {
@@ -638,6 +686,30 @@ impl StyleSheet {
         id
     }
 
+    /// The look of a stretch of text, which starts as its own or as that of its cell.
+    pub fn run_font(&self, style: u32, own: Option<Element>, patch: &StylePatch) -> Element {
+        let list = |name: &str, index: usize| {
+            let list = self.doc.root.child(name)?;
+            list.elements().nth(index).cloned()
+        };
+        let cell = || {
+            let xf = list("cellXfs", style as usize)?;
+            list("fonts", xf.index("fontId").unwrap_or(0))
+        };
+        let mut font = own.or_else(cell).unwrap_or_default();
+        // Runs have another word for the name of the font.
+        let rename = |font: &mut Element, from: &str, to: &str| {
+            for e in font.elements_mut().filter(|e| e.local() == from) {
+                e.name = to.to_owned();
+            }
+        };
+        rename(&mut font, "rFont", "name");
+        self.edit_font(&mut font, patch);
+        rename(&mut font, "name", "rFont");
+        font.name = "rPr".to_owned();
+        font
+    }
+
     fn edit_font(&self, font: &mut Element, patch: &StylePatch) {
         let mut toggle = |name: &str, value: Option<bool>| match value {
             Some(true) => {
@@ -660,6 +732,15 @@ impl StyleSheet {
             // These describe the old font.
             for other in ["scheme", "family", "charset"] {
                 font.remove_all(other);
+            }
+        }
+        match patch.script {
+            None => {}
+            Some(0) => font.remove_all("vertAlign"),
+            Some(script) => {
+                let name = if script > 0 { "superscript" } else { "subscript" };
+                font.ensure_ordered("vertAlign", FONT_ORDER)
+                    .set_attr("val", name);
             }
         }
         match patch.color {
@@ -786,6 +867,7 @@ impl StyleSheet {
             || patch.strike.is_some()
             || patch.font.is_some()
             || patch.size.is_some()
+            || patch.script.is_some()
             || patch.color != Change::Keep;
         if edits_font {
             let old = xf.index("fontId").unwrap_or(0);

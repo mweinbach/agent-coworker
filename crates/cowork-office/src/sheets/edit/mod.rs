@@ -3,6 +3,7 @@
 //! Each operation works on the XML of the parts it touches. Afterwards the workbook is read again,
 //! the formulas that depend on a change are calculated, and their new values are stored.
 
+mod arrays;
 mod cells;
 mod chart;
 mod chart_look;
@@ -12,6 +13,7 @@ mod comments;
 mod copy_sheet;
 mod drawings;
 mod filter;
+mod letters;
 mod links;
 pub mod live;
 mod names;
@@ -19,7 +21,7 @@ mod notes;
 mod objects;
 mod ops;
 mod outline;
-mod page;
+pub mod page;
 mod pivots;
 mod properties;
 mod protect;

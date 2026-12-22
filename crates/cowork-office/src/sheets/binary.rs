@@ -527,6 +527,7 @@ impl Globals {
             number_format,
             unlocked: short(4) & 1 == 0,
             hides_formula: short(4) & 2 != 0,
+            cell_style: None,
         }
     }
 }

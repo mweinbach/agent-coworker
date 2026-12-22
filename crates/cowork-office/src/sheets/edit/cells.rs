@@ -56,7 +56,15 @@ impl Editor<'_> {
                 values,
                 cells,
                 as_typed,
-            } => self.set(range, sheet, value, values, cells, *as_typed),
+                array,
+            } => {
+                if *array {
+                    let formula = value.as_ref().and_then(Option::as_ref);
+                    let (range, formula) = (range.as_deref(), formula.unwrap_or(&Json::Null));
+                    return self.set_array(range.unwrap_or_default(), sheet, formula);
+                }
+                self.set(range, sheet, value, values, cells, *as_typed)
+            }
             Action::Clear { range, sheet, what } => self.clear(range, sheet, *what),
             Action::Copy {
                 from,
@@ -85,6 +93,13 @@ impl Editor<'_> {
                 self.sort(range, sheet, &criteria, *header, *across)
             }
             Action::Format { range, sheet, look } => self.format(range, sheet, look),
+            Action::FormatText {
+                range,
+                sheet,
+                start,
+                length,
+                look,
+            } => self.format_text(range, sheet, (*start, *length), look),
             action => self.apply_other(action),
         }
     }
@@ -572,6 +587,9 @@ impl Editor<'_> {
 
     fn clear(&mut self, range: &str, sheet: &Option<String>, what: What) -> Result<String, String> {
         let (sheet, area) = self.place(range, sheet)?;
+        if what == What::Validation {
+            self.clear_rules(sheet, "dataValidation", area)?;
+        }
         let empties = matches!(what, What::All | What::Contents | What::Values);
         if empties {
             self.clear_pivots(sheet, area)?;
@@ -605,6 +623,7 @@ impl Editor<'_> {
             What::All => "Cleared",
             What::Contents | What::Values => "Cleared the content of",
             What::Formats => "Cleared the formats of",
+            What::Validation => "Cleared the input rules of",
         };
         Ok(format!("{label} {}.", self.name_of(sheet, area)))
     }
@@ -683,6 +702,9 @@ impl Editor<'_> {
             if all_cols {
                 source.right = filled.map_or(source.left, |f| f.right);
             }
+        }
+        if what == What::Validation {
+            return self.copy_checks((source_sheet, source), (target_sheet, target));
         }
         self.limited(source)?;
         let tiles = |target: u32, source: u32| {
@@ -1308,6 +1330,7 @@ pub fn read_look(look: &Look) -> Result<StylePatch, String> {
         shrink: look.shrink,
         indent: look.indent.map(|i| i.min(250)),
         rotation: look.rotation,
+        script: look.script.as_deref().map(read_script).transpose()?,
         locked: look.locked,
         hides_formula: look.hide_formula,
         pattern: read_pattern(look)?,
@@ -1317,6 +1340,15 @@ pub fn read_look(look: &Look) -> Result<StylePatch, String> {
 }
 
 /// The lines or dots over a fill, with their color.
+fn read_script(script: &str) -> Result<i8, String> {
+    match script {
+        "super" => Ok(1),
+        "sub" => Ok(-1),
+        "none" => Ok(0),
+        _ => Err("\"script\" is super, sub, or none.".into()),
+    }
+}
+
 fn read_pattern(look: &Look) -> Result<Option<(String, [u8; 3])>, String> {
     let Some(pattern) = &look.pattern else {
         return Ok(None);

@@ -349,6 +349,7 @@ impl<'a> XlsxFile<'a> {
         book.properties = read_properties(&mut self.package)?;
         book.theme = self.styles.palette.theme.clone();
         book.styles = self.styles.cell_styles();
+        book.named_styles = self.styles.named_styles();
         let changes = self.styles.changes();
         for index in 0..self.sheets.len() {
             let mut sheet = Sheet {
@@ -843,6 +844,12 @@ fn read_table(root: &Element, part: &str, styles: &StyleSheet) -> Option<Table> 
         first_column: flag("showFirstColumn"),
         last_column: flag("showLastColumn"),
         part: part.to_owned(),
+        shows_filter: root.child("autoFilter").is_some(),
+        totals: columns
+            .all("tableColumn")
+            .take(MAX_COLS as usize)
+            .map(|c| c.attr("totalsRowFunction").unwrap_or_default())
+            .collect(),
         filter_rules: root
             .child("autoFilter")
             .map_or_else(Vec::new, |f| read_columns(f, styles)),

@@ -13,6 +13,9 @@ mod tables;
 mod tests;
 mod values;
 
+// Spreadsheets have shapes of the same kind.
+pub(crate) use self::shapes::{crop, preset_of, transform};
+
 use roxmltree::{Document, ParsingOptions};
 
 use crate::zip_guard::{BoundedZipArchive, open_bounded_zip, read_zip_bytes, read_zip_text};

@@ -19,7 +19,6 @@ pub mod looks;
 mod measure;
 pub mod model;
 pub mod numfmt;
-mod ods;
 pub mod older;
 mod package;
 mod packed;
@@ -50,7 +49,7 @@ pub fn read(bytes: &[u8], file_name: &str) -> Result<Workbook, String> {
             crate::progress::add(0)?;
             Ok(book)
         }
-        FileKind::Xls | FileKind::Xlsb => {
+        FileKind::Xls | FileKind::Xlsb | FileKind::Ods => {
             let (new, mut notes) = older::modern(bytes, file_name)?;
             let mut book = xlsx::XlsxFile::open(&new)?.read()?;
             book.kind = kind;
@@ -58,7 +57,6 @@ pub fn read(bytes: &[u8], file_name: &str) -> Result<Workbook, String> {
             book.notes = notes;
             Ok(book)
         }
-        FileKind::Ods => ods::read_ods(Package::open(bytes)?),
         FileKind::Xlsx => xlsx::XlsxFile::open(bytes)?.read(),
     }
 }
@@ -70,7 +68,7 @@ pub fn kind(bytes: &[u8], file_name: &str) -> Result<FileKind, String> {
     }
     if bytes.starts_with(b"PK") {
         let mut package = Package::open(bytes)?;
-        if ods::is_ods(&mut package) {
+        if older::ods::is_ods(&mut package) {
             return Ok(FileKind::Ods);
         }
         let is_binary = package

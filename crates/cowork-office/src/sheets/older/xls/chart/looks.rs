@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use super::{Node, Writer, kind};
 use crate::sheets::older::bytes::Bytes;
-use crate::sheets::older::xls::drawing::run_look;
+use crate::sheets::older::runs::run_look;
 use crate::sheets::older::xls::looks::font_index;
 use crate::sheets::xml::{Document, escape};
 use crate::slides::ppt::look::{self, Fill};

@@ -132,7 +132,7 @@ pub fn counted(count: usize, noun: &str) -> String {
 }
 
 /// Whether formulas can use the name.
-fn is_table_name(name: &str) -> bool {
+pub fn is_name(name: &str) -> bool {
     let is_start = |c: char| c.is_alphabetic() || c == '_' || c == '\\';
     name.starts_with(is_start)
         && name.len() <= 255
@@ -283,7 +283,7 @@ impl Book {
             }
             let number = self.table_names.len() + 1;
             let mut name = table.name.clone();
-            if !is_table_name(&name) {
+            if !is_name(&name) {
                 name = format!("Table{number}");
             }
             while !self.table_names.insert(name.to_lowercase()) {

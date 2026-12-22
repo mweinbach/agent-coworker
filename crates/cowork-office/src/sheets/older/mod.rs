@@ -9,6 +9,8 @@ mod bytes;
 mod cells;
 mod changes;
 mod common;
+mod corners;
+mod extras;
 mod filters;
 mod formula;
 mod functions;
@@ -16,9 +18,11 @@ mod links;
 mod looks;
 mod names;
 mod notes;
+pub mod ods;
 mod outside;
 mod print;
 mod rules;
+mod runs;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -60,6 +64,7 @@ pub fn convert_for(
 ) -> Option<Result<Converted, String>> {
     match super::kind(bytes, file_name) {
         Ok(FileKind::Xls) => Some(xls::convert(bytes, keeps_macros)),
+        Ok(FileKind::Ods) => Some(ods::convert(bytes)),
         Ok(FileKind::Xlsb) => Some(xlsb::convert(bytes, keeps_macros)),
         _ => None,
     }

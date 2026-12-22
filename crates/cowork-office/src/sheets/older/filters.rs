@@ -103,6 +103,15 @@ pub const ICON_SETS: [&str; 20] = [
     "5Boxes",
 ];
 
+/// The usual icons with as many parts, in place of ones that Excel 2007 does not have.
+pub fn spare_icons(parts: usize) -> u32 {
+    match parts {
+        5 => 16,
+        4 => 12,
+        _ => 3,
+    }
+}
+
 impl FilterColumn {
     pub fn element(self, looks: &mut Looks) -> Option<Element> {
         let mut e = Element::new("filterColumn").with("colId", self.index);

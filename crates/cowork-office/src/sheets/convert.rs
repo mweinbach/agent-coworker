@@ -61,7 +61,9 @@ pub fn edit_file(
             }
             None
         }
-        FileKind::Xls | FileKind::Xlsb if to == "xlsx" || to == "xlsm" || is_text(&to) => {
+        FileKind::Xls | FileKind::Xlsb | FileKind::Ods
+            if to == "xlsx" || to == "xlsm" || is_text(&to) =>
+        {
             let new = older::convert_for(bytes, source, to == "xlsm");
             let new = new.ok_or("The file cannot be converted.")??;
             if to == "xlsm" && !new.has_macros {
@@ -81,11 +83,6 @@ pub fn edit_file(
                 return Err("The file is too large to convert.".into());
             }
             notes.extend(book.notes.iter().cloned());
-            if kind != FileKind::Csv {
-                notes.push(format!(
-                    "Charts, pictures, comments, and conditional formats of the .{from} file are not in the new file."
-                ));
-            }
             Some(write::to_xlsx(&book)?)
         }
     };

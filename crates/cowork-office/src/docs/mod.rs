@@ -11,7 +11,7 @@ pub mod layout;
 mod look;
 mod markdown;
 mod numbering;
-mod odt;
+pub(crate) mod odt;
 mod package;
 mod plain;
 mod props;

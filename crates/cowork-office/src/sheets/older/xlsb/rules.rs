@@ -1,10 +1,11 @@
 //! Conditional formats and data validation of an .xlsb.
 
-use super::newer::{BarLook, bar_extension};
 use super::records::{Newer, Record, maybe_text, read_areas, read_formula};
 use crate::sheets::model::Area;
 use crate::sheets::older::book::{Book, Sheet};
 use crate::sheets::older::bytes::Bytes;
+use crate::sheets::older::extras::{BarLook, bar_extension};
+use crate::sheets::older::filters::spare_icons;
 use crate::sheets::older::formula::{Formulas, Offsets, Tokens, Version};
 use crate::sheets::older::looks::Color;
 use crate::sheets::older::names::Links;
@@ -254,16 +255,11 @@ impl<'g> Rules<'g> {
                 _ => None,
             },
             6 => {
-                // Icons that Excel 2007 does not have become the usual ones with as many parts.
                 let set = match open.set {
                     set if set < NEWER_ICONS => set,
                     _ => {
                         self.has_other_icons = true;
-                        match open.marks.len() {
-                            5 => 16,
-                            4 => 12,
-                            _ => 3,
-                        }
+                        spare_icons(open.marks.len())
                     }
                 };
                 icon_set(set, &open.marks, open.shows_value, open.is_reversed)

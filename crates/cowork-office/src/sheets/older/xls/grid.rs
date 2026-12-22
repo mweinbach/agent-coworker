@@ -3,10 +3,8 @@
 use super::records::Record;
 use crate::sheets::model::chars_to_points;
 use crate::sheets::older::bytes::Bytes;
+use crate::sheets::older::corners::{Corner, POINT};
 
-/// English Metric Units, 12,700 of them in a point.
-const POINT: f64 = 12_700.0;
-const PIXEL: f64 = 9_525.0;
 const COLS: usize = 256;
 const ROWS: usize = 65_536;
 
@@ -92,15 +90,6 @@ pub struct Grid {
     y: Vec<f64>,
 }
 
-/// A corner: the column and row, and how far it is into them.
-#[derive(Debug, Clone, Copy)]
-pub struct Corner {
-    pub col: usize,
-    pub row: usize,
-    pub dx: f64,
-    pub dy: f64,
-}
-
 impl Grid {
     /// The two corners of a shape. The file has them in shares of the row and the column.
     pub fn corners(&self, anchor: &[u8]) -> Option<[Corner; 2]> {
@@ -125,24 +114,5 @@ impl Grid {
             self.x[corner.col] + corner.dx,
             self.y[corner.row] + corner.dy,
         )
-    }
-}
-
-impl Corner {
-    pub fn to_xml(self, name: &str) -> String {
-        format!(
-            "<xdr:{name}><xdr:col>{}</xdr:col><xdr:colOff>{:.0}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{:.0}</xdr:rowOff></xdr:{name}>",
-            self.col, self.dx, self.row, self.dy
-        )
-    }
-
-    /// The column, the row, and the pixels into them, in the order that boxes of notes have.
-    pub fn pixels(self) -> [u32; 4] {
-        [
-            self.col as u32,
-            (self.dx / PIXEL).round() as u32,
-            self.row as u32,
-            (self.dy / PIXEL).round() as u32,
-        ]
     }
 }

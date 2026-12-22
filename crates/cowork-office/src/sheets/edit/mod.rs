@@ -33,6 +33,7 @@ pub use clip::{DrawingClip, Which, link_address};
 use objects::TableFile;
 pub use ops::{EditOp, USAGE, parse_ops};
 pub use pivots::is_in_the_way;
+pub use sheets::check_sheet_name;
 
 /// Operations in one call.
 pub const MAX_OPS: usize = 50_000;

@@ -576,6 +576,175 @@ fn sample_page() {
         scale: 2.0,
         ..Default::default()
     };
-    let png = encode_png(&rasterize(&page, options).unwrap()).unwrap();
-    std::fs::write(path, png).unwrap();
+    for (page, name) in [(page, "text"), (sample_drawing(), "drawing")] {
+        let png = encode_png(&rasterize(&page, options).unwrap()).unwrap();
+        std::fs::write(format!("{path}-{name}.png"), png).unwrap();
+        let pdf = write_pdf(&[&page], &PdfMetadata::default()).unwrap();
+        std::fs::write(format!("{path}-{name}.pdf"), pdf).unwrap();
+    }
+}
+
+/// One of everything that is not text.
+fn sample_drawing() -> Page {
+    let mut page = Page::new(400.0, 330.0);
+    page.background = Color::rgb(250, 248, 240);
+    let blue = Color::rgb(30, 90, 200);
+    let card = Op::fill_rect(Rect::new(20.0, 20.0, 100.0, 60.0), Color::WHITE).unwrap();
+    page.ops.push(Op::Shadow {
+        ops: vec![card.clone()],
+        color: Color::BLACK.with_alpha(0.5),
+        offset: (4.0, 4.0),
+        blur: 8.0,
+    });
+    page.ops.push(card);
+    for (i, name) in ["pct25", "wdUpDiag", "smGrid", "horzBrick"]
+        .iter()
+        .enumerate()
+    {
+        let area = Rect::new(140.0 + 60.0 * i as f32, 20.0, 50.0, 60.0);
+        page.ops.push(Op::Path {
+            path: area.to_path().unwrap(),
+            fill: pattern::fill(name, blue, Color::rgb(255, 230, 160)),
+            even_odd: false,
+            stroke: Some(Stroke::solid(blue, 1.0)),
+        });
+    }
+    let stops = |alpha| {
+        [
+            (0.0, blue),
+            (1.0, Color::rgb(240, 120, 40).with_alpha(alpha)),
+        ]
+        .map(|(offset, color)| GradientStop { offset, color })
+        .to_vec()
+    };
+    let mut circle = PathBuilder::new();
+    circle.push_circle(180.0, 140.0, 38.0);
+    let path = circle.finish().unwrap();
+    page.ops.push(Op::Path {
+        path: Rect::new(20.0, 100.0, 100.0, 80.0).to_path().unwrap(),
+        fill: Some(Fill::Linear {
+            from: (20.0, 100.0),
+            to: (120.0, 180.0),
+            stops: stops(0.1),
+        }),
+        even_odd: false,
+        stroke: None,
+    });
+    page.ops.push(Op::Path {
+        path: path.clone(),
+        fill: Some(Fill::Radial {
+            center: (180.0, 140.0),
+            radius: 38.0,
+            stops: stops(1.0),
+        }),
+        even_odd: false,
+        stroke: Some(Stroke {
+            dash: vec![6.0, 3.0],
+            ..Stroke::solid(Color::BLACK, 2.0)
+        }),
+    });
+    let rgba = (0..200 * 160u32)
+        .flat_map(|i| {
+            let (x, y) = (i % 200, i / 200);
+            [x as u8, (y * 3 / 2) as u8, ((x * y) / 160) as u8, 255]
+        })
+        .collect();
+    let photo = ImageData {
+        width: 200,
+        height: 160,
+        rgba,
+    };
+    let gray = Arc::new(photo.recolored(&image::Recolor::Grayscale));
+    let photo = Arc::new(photo);
+    let image = |image: &Arc<ImageData>, rect, crop| Op::Image {
+        image: image.clone(),
+        rect,
+        crop,
+        opacity: 1.0,
+    };
+    page.ops.push(Op::Group {
+        transform: Transform::from_translate(100.0, 0.0),
+        clip: Some(path),
+        opacity: 0.6,
+        ops: vec![image(&photo, Rect::new(130.0, 100.0, 100.0, 80.0), None)],
+    });
+    let part = Rect::new(0.5, 0.25, 0.5, 0.5);
+    page.ops.push(image(
+        &photo,
+        Rect::new(330.0, 100.0, 60.0, 40.0),
+        Some(part),
+    ));
+    page.ops
+        .push(image(&gray, Rect::new(330.0, 145.0, 60.0, 40.0), None));
+    let style = TextStyle {
+        size: 16.0,
+        link: Some("https://example.com/".into()),
+        color: blue,
+        underline: true,
+        ..TextStyle::default()
+    };
+    let layout = layout_paragraph(
+        FontBook::shared(),
+        &[TextRun::new("A turned link", style)],
+        &ParagraphOptions::default(),
+    );
+    let mut ops = Vec::new();
+    layout.draw(0.0, 0.0, &mut ops);
+    page.ops.push(Op::Group {
+        transform: Transform::from_translate(30.0, 280.0).pre_concat(Transform::from_rotate(-20.0)),
+        clip: None,
+        opacity: 1.0,
+        ops,
+    });
+    page
+}
+
+#[test]
+fn every_kind_of_step_can_be_written_as_pdf() {
+    let page = sample_drawing();
+    let info = PdfMetadata {
+        title: Some("Sample".into()),
+        author: None,
+    };
+    let pdf = write_pdf(&[&page, &page], &info).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+    let holds = |text: &[u8]| pdf.windows(text.len()).any(|w| w == text);
+    assert!(holds(b"https://example.com/"), "the link");
+    assert!(holds(b"/DCTDecode"), "the photo is a JPEG");
+    assert!(holds(b"/PatternType 1"), "patterns stay vector");
+    // Pictures and fonts used twice are stored once.
+    let once = write_pdf(&[&page], &info).unwrap();
+    assert!(
+        pdf.len() < once.len() * 3 / 2,
+        "{} {}",
+        pdf.len(),
+        once.len()
+    );
+    assert!(write_pdf(&[], &info).is_err());
+}
+
+#[test]
+fn odd_numbers_do_not_break_the_pdf() {
+    let mut page = Page::new(f32::NAN, 1e9);
+    let mut run = sample_drawing().ops.pop().unwrap();
+    if let Op::Group { transform, .. } = &mut run {
+        transform.sx = f32::INFINITY;
+    }
+    page.ops.push(run);
+    page.ops.push(Op::Image {
+        image: Arc::new(ImageData {
+            width: 1,
+            height: 1,
+            rgba: vec![9; 4],
+        }),
+        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        crop: Some(Rect::new(0.0, 0.0, 0.0, f32::NAN)),
+        opacity: f32::NAN,
+    });
+    page.ops.push(Op::Link {
+        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        url: "javascript:alert(1)".into(),
+    });
+    let pdf = write_pdf(&[&page], &PdfMetadata::default()).unwrap();
+    assert!(!pdf.windows(10).any(|w| w == b"javascript"));
 }

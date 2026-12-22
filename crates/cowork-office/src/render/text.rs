@@ -164,6 +164,8 @@ pub struct Glyph {
     pub x: f32,
     pub y: f32,
     pub advance: f32,
+    /// Where the characters it draws start in the run's text, in bytes.
+    pub text: u32,
 }
 
 /// Glyphs that share a face, size, and color. `x` and `y` place the start of the baseline.
@@ -550,6 +552,7 @@ fn shape_item(
                 x: position.x_offset as f32 * x_scale,
                 y: -(position.y_offset as f32) * scale - style.baseline_shift,
                 advance,
+                text: 0,
             });
         }
     }
@@ -861,6 +864,7 @@ fn place_line(
                     for glyph in &item.glyphs[cluster.glyphs.clone()] {
                         run.glyphs.glyphs.push(Glyph {
                             x: pen + glyph.x,
+                            text: run.glyphs.text.len() as u32,
                             ..*glyph
                         });
                         pen += glyph.advance;
@@ -932,6 +936,7 @@ fn leader_run(
             x: at - x,
             y: 0.0,
             advance: step,
+            text: 0,
         });
         at += step;
     }

@@ -127,11 +127,15 @@ const FALLBACKS: &[&str] = &[
     "Arial Unicode MS",
 ];
 
+pub(super) type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 /// A loaded face plus the adjustments needed to stand in for what was asked for.
 #[derive(Clone)]
 pub struct Face {
     pub(crate) id: ID,
     pub(crate) font: skrifa::Font,
+    /// The file and the font's number in it.
+    pub(super) data: (FontBytes, u32),
     /// The family that was found, which can differ from the family requested.
     pub family: String,
     pub(crate) x_scale: f32,
@@ -256,9 +260,15 @@ impl Face {
 
 type FaceKey = (String, bool, bool);
 
+#[derive(Clone)]
+struct Loaded {
+    font: skrifa::Font,
+    data: (FontBytes, u32),
+}
+
 #[derive(Default)]
 struct Cache {
-    fonts: HashMap<ID, Option<skrifa::Font>>,
+    fonts: HashMap<ID, Option<Loaded>>,
     faces: HashMap<FaceKey, Arc<Face>>,
     fallback: HashMap<(char, bool, bool), Option<Arc<Face>>>,
 }
@@ -324,13 +334,13 @@ impl FontBook {
         })
     }
 
-    fn load(&self, cache: &mut Cache, id: ID) -> Option<skrifa::Font> {
+    fn load(&self, cache: &mut Cache, id: ID) -> Option<Loaded> {
         cache
             .fonts
             .entry(id)
             .or_insert_with(|| {
                 let (source, index) = self.db.face_source(id)?;
-                let data: Arc<dyn AsRef<[u8]> + Send + Sync> = match source {
+                let data: FontBytes = match source {
                     Source::Binary(data) | Source::SharedFile(_, data) => data,
                     Source::File(path) => {
                         let file = std::fs::File::open(path).ok()?;
@@ -339,7 +349,10 @@ impl FontBook {
                         Arc::new(unsafe { memmap2::Mmap::map(&file) }.ok()?)
                     }
                 };
-                skrifa::Font::new(data, index)
+                Some(Loaded {
+                    font: skrifa::Font::new(data.clone(), index)?,
+                    data: (data, index),
+                })
             })
             .clone()
     }
@@ -352,11 +365,12 @@ impl FontBook {
         italic: bool,
         x_scale: f32,
     ) -> Option<Arc<Face>> {
-        let font = self.load(cache, id)?;
+        let Loaded { font, data } = self.load(cache, id)?;
         let info = self.db.face(id)?;
         Some(Arc::new(Face {
             id,
             font,
+            data,
             family: info
                 .families
                 .first()
@@ -423,7 +437,7 @@ impl FontBook {
         let mut found = None;
         for family in FALLBACKS {
             if let Some(id) = self.query(family, bold, italic)
-                && self.load(&mut cache, id).as_ref().is_some_and(has)
+                && self.load(&mut cache, id).is_some_and(|l| has(&l.font))
             {
                 found = Some(id);
                 break;

@@ -18,7 +18,7 @@ use super::{Color, Fill, GradientStop, Op, Page, Rect, Stroke};
 
 /// Slant used when a family has no italic face.
 pub(super) const FAKE_ITALIC_SKEW: f32 = 0.21;
-const MAX_GROUP_DEPTH: usize = 64;
+pub(super) const MAX_GROUP_DEPTH: usize = 64;
 /// Page-sized layers alive at once. Deeper see-through groups are drawn opaque.
 const MAX_LAYERS: usize = 6;
 
@@ -290,6 +290,13 @@ fn ops_bounds(ops: &[Op], ts: Transform, depth: usize) -> Bounds {
         }
     }
     out
+}
+
+/// The area that a shadow covers.
+pub(super) fn shadow_area(op: &Op, depth: usize) -> Option<Rect> {
+    let b = ops_bounds(std::slice::from_ref(op), Transform::identity(), depth);
+    let area = Rect::new(b.left, b.top, b.right - b.left, b.bottom - b.top);
+    area.to_path().map(|_| area)
 }
 
 /// Standard deviation in pixels for a blur given in points.

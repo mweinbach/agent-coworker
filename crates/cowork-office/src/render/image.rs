@@ -98,6 +98,41 @@ impl ImageData {
         }
     }
 
+    /// Makes each square of `factor` by `factor` pixels into one.
+    pub(super) fn reduced(&self, factor: u32) -> Self {
+        let step = factor.max(1) as usize;
+        let (from_width, from_height) = (self.width as usize, self.height as usize);
+        let (width, height) = (from_width.div_ceil(step), from_height.div_ceil(step));
+        let pixels = self.rgba.as_chunks::<4>().0;
+        let mut rgba = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let mut sum = [0u32; 4];
+                let mut count = 0;
+                for row in y * step..((y + 1) * step).min(from_height) {
+                    let start = row * from_width;
+                    let end = ((x + 1) * step).min(from_width);
+                    for p in &pixels[start + x * step..start + end] {
+                        let alpha = u32::from(p[3]);
+                        for (sum, c) in sum.iter_mut().zip(&p[..3]) {
+                            *sum += u32::from(*c) * alpha;
+                        }
+                        sum[3] += alpha;
+                        count += 1;
+                    }
+                }
+                let alpha = sum[3].max(1);
+                rgba.extend(sum[..3].iter().map(|c| (c / alpha) as u8));
+                rgba.push((sum[3] / count) as u8);
+            }
+        }
+        Self {
+            width: width as u32,
+            height: height as u32,
+            rgba,
+        }
+    }
+
     pub(super) fn from_pixmap(pixmap: &tiny_skia::Pixmap) -> Self {
         Self {
             width: pixmap.width(),

@@ -2,17 +2,19 @@
 //!
 //! A layout pass turns a file into [`Page`]s holding [`Op`]s in points (1/72 inch, y down). A
 //! backend then draws them: [`rasterize`] produces pixels for previews and for models that can see
-//! images. Keep format knowledge out of this module and pixels out of the layout passes.
+//! images, and [`write_pdf`] produces a file to share. Keep format knowledge out of this module and pixels out of the layout passes.
 //!
 //! - [`fonts`] finds a face for a family and falls back per character.
 //! - [`text`] shapes, wraps, aligns, and draws paragraphs.
 //! - [`image`] decodes and recolors embedded pictures.
 //! - [`pattern`] makes the two-color Office fill patterns.
+//! - [`symbols`] maps the letters of Symbol and Wingdings to Unicode.
 
 pub mod fonts;
 pub mod image;
 mod metafile;
 pub mod pattern;
+mod pdf;
 mod raster;
 mod svg;
 pub mod symbols;
@@ -20,6 +22,7 @@ pub mod text;
 
 use std::sync::Arc;
 
+pub use pdf::{PdfMetadata, write_pdf};
 pub use raster::{RasterOptions, RasterPage, encode_png, rasterize};
 pub use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, Transform};
 

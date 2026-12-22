@@ -44,7 +44,7 @@ pub fn fitting_widths(book: &Workbook, sheet: usize, area: Area) -> BTreeMap<u32
     let mut widest: BTreeMap<u32, f32> = BTreeMap::new();
     let mut titles: Vec<(u32, &Cell)> = Vec::new();
     let mut count = 0;
-    for (&row, data) in sheet.rows.range(area.top..=area.bottom) {
+    for (row, data) in sheet.rows.range(area.top..=area.bottom) {
         // A title runs over the empty cells next to it, so it does not make its column wide.
         let is_title = data.cells.iter().filter(|c| c.1.has_content()).count() == 1;
         for (col, cell) in data.cells_in(area.left, area.right) {

@@ -75,7 +75,7 @@ fn set_formula(sheet: &mut Sheet, row: u32, col: u32, formula: &str, unread: &mu
 
 /// Every cell of an array formula was read with the formula. Only the first one keeps it.
 fn join_array(sheet: &mut Sheet, area: Area) {
-    for (&row, data) in sheet.rows.range_mut(area.top..=area.bottom) {
+    for (row, data) in sheet.rows.range_mut(area.top..=area.bottom) {
         for (col, cell) in &mut data.cells {
             if (row, *col) == (area.top, area.left) {
                 if cell.formula.is_some() {
@@ -671,7 +671,7 @@ fn read_look(stream: &[u8], start: usize, formats: usize) -> (SheetLook, usize) 
                 else {
                     continue;
                 };
-                let data = sheet.rows.entry(u32::from(row)).or_default();
+                let data = sheet.rows.row_mut(u32::from(row));
                 data.height = Some(f32::from(height & 0x7FFF) / 20.0);
                 data.hidden = flags & 0x20 != 0;
                 data.custom_height = flags & 0x40 != 0;

@@ -239,7 +239,7 @@ fn encode_rows(
     for row in 0..rows {
         let last = sheet
             .rows
-            .get(&row)
+            .get(row)
             .and_then(|r| r.cells.iter().rev().find(|c| c.1.has_content()));
         let mut fields: Vec<String> = (0..last.map_or(0, |c| c.0 + 1))
             .map(|col| cell_text(book, sheet, row, col, exact))
@@ -372,7 +372,7 @@ mod tests {
         assert_eq!(book.shown(cell(2, 1)).text, "1.50");
         assert_eq!(cell(3, 0).value, Value::text("007"));
         assert_eq!(cell(3, 1).value, Value::text("a;\"b\""));
-        assert!(!sheet.rows.contains_key(&1));
+        assert!(sheet.rows.get(1).is_none());
         for (text, is_number) in [
             ("12", true),
             ("-0.5", true),

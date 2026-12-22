@@ -795,7 +795,7 @@ impl OdsReader {
             if is_done && !(has_looks && count <= 10_000) {
                 break;
             }
-            let data = table.sheet.rows.entry(row).or_default();
+            let data = table.sheet.rows.row_mut(row);
             data.height = height;
             data.custom_height = custom && height.is_some();
             data.hidden = hidden;

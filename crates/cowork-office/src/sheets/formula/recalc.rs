@@ -16,6 +16,7 @@ use crate::sheets::model::{
     Area, ErrorKind, MAX_COLS, MAX_ROWS, Sheet, Value, Workbook, cell_name,
 };
 use crate::sheets::numfmt::DAYS_1904;
+use crate::sheets::rows::Block;
 
 /// Work one calculation may do, in cells that are read. A large real workbook needs a few million.
 const BUDGET: u64 = 300_000_000;
@@ -147,8 +148,103 @@ pub fn on_large_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
     })
 }
 
+/// The cells that the formulas of a block of rows name. A change can skip the blocks that do not
+/// use it, without reading their formulas again.
+#[derive(Debug, Clone, Default)]
+pub struct BlockUses {
+    /// Whether to look at its formulas whatever changed, because their result depends on more than
+    /// the cells they name or they have none yet.
+    always: bool,
+    /// By the name of the sheet, or none for the block's own.
+    places: Vec<(Option<String>, Area)>,
+    /// Everything its formulas fill.
+    fills: Option<Area>,
+}
+
+/// A block that names more places than this is taken to use everything between them.
+const MAX_BLOCK_PLACES: usize = 64;
+
+impl BlockUses {
+    fn find(book: &Workbook, sheet: usize, block: &Block) -> Self {
+        let mut uses = Self::default();
+        if !block.facts().has_formulas {
+            return uses;
+        }
+        for (row, data) in block.rows() {
+            for (col, cell) in &data.cells {
+                let Some(text) = &cell.formula else { continue };
+                let own = cell.array().unwrap_or(Area::cell(*row, *col));
+                uses.fills = Some(uses.fills.map_or(own, |f| f.union(own)));
+                let key = (sheet, *row, *col);
+                match parse(text) {
+                    Ok(expr) => {
+                        uses.always |= cell.value.is_empty()
+                            || cell.extra.is_some()
+                            || is_volatile(book, key, &expr, 0, true);
+                        uses.add(&expr);
+                    }
+                    Err(_) => uses.always = true,
+                }
+            }
+        }
+        if uses.places.len() > MAX_BLOCK_PLACES {
+            let mut merged: Vec<(Option<String>, Area)> = Vec::new();
+            for (sheet, area) in std::mem::take(&mut uses.places) {
+                match merged.iter_mut().find(|m| m.0 == sheet) {
+                    Some((_, all)) => *all = all.union(area),
+                    None => merged.push((sheet, area)),
+                }
+            }
+            uses.places = merged;
+        }
+        uses
+    }
+
+    fn add(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Value(_) | Expr::Missing | Expr::Array(_) => {}
+            Expr::Reference(prefix, reference) => {
+                let area = reference.area();
+                let sheet = match prefix {
+                    None => None,
+                    Some(prefix) if prefix.external => return,
+                    Some(prefix) => {
+                        // A range of sheets depends on their order.
+                        self.always |= prefix.last.is_some();
+                        Some(&prefix.name)
+                    }
+                };
+                // Formulas in a column mostly name the same columns.
+                let known = self.places.iter_mut().find(|(s, a)| {
+                    s.as_ref() == sheet && (a.left, a.right) == (area.left, area.right)
+                });
+                match known {
+                    Some((_, known)) => *known = known.union(area),
+                    None => self.places.push((sheet.cloned(), area)),
+                }
+            }
+            // What these stand for can change while the block stays the same.
+            Expr::Name(..) | Expr::Table(..) | Expr::Spill(_) | Expr::Invoke(..) => {
+                self.always = true;
+            }
+            Expr::Negate(a) | Expr::Plus(a) | Expr::Percent(a) | Expr::Single(a) => self.add(a),
+            Expr::Binary(_, a, b) | Expr::Range(a, b) | Expr::Intersect(a, b) => {
+                self.add(a);
+                self.add(b);
+            }
+            Expr::Union(parts) => parts.iter().for_each(|p| self.add(p)),
+            Expr::Call(name, args) => {
+                self.always |= find(name).is_none();
+                args.iter().for_each(|a| self.add(a));
+            }
+        }
+    }
+}
+
 struct Calculation<'a> {
     book: &'a mut Workbook,
+    /// The blocks of each sheet whose formulas were read.
+    loaded: Vec<Vec<bool>>,
     formulas: Vec<Formula>,
     /// The formula that gives a cell its value.
     owners: HashMap<Key, usize>,
@@ -167,38 +263,15 @@ struct Calculation<'a> {
 
 impl<'a> Calculation<'a> {
     fn new(book: &'a mut Workbook, scope: Scope<'_>, now: f64) -> Self {
-        let formulas = collect(book);
-        let mut owners = HashMap::new();
-        for (id, formula) in formulas.iter().enumerate() {
-            let sheet = &book.sheets[formula.key.0];
-            let area = formula.area();
-            if area.cells() == 1 {
-                owners.insert(formula.key, id);
-                continue;
-            }
-            for (&row, data) in sheet.rows.range(area.top..=area.bottom) {
-                for (col, _) in data.cells_in(area.left, area.right) {
-                    owners.insert((formula.key.0, row, *col), id);
-                }
-            }
-            owners.insert(formula.key, id);
-        }
-        let dirty = match scope {
-            Scope::All => vec![true; formulas.len()],
-            Scope::Changed(places) => find_dirty(book, &formulas, places, false),
-        };
-        let mut waiting = Waiting {
+        let waiting = Waiting {
             sheets: vec![BTreeMap::new(); book.sheets.len()],
         };
-        for (key, id) in &owners {
-            if dirty[*id] {
-                waiting.insert(*key);
-            }
-        }
-        Self {
+        let sheets = book.sheets.iter();
+        let mut new = Self {
+            loaded: sheets.map(|s| vec![false; s.rows.blocks().len()]).collect(),
             book,
-            formulas,
-            owners,
+            formulas: Vec::new(),
+            owners: HashMap::new(),
             waiting,
             no_ahead: HashSet::new(),
             grown: Vec::new(),
@@ -208,6 +281,94 @@ impl<'a> Calculation<'a> {
             budget: Budget::new(BUDGET),
             lookups: RefCell::default(),
             now,
+        };
+        match scope {
+            Scope::All => {
+                new.load(None);
+                new.wait_for(&vec![true; new.formulas.len()]);
+            }
+            Scope::Changed(places) => {
+                new.load(Some(places));
+                let dirty = find_dirty(new.book, &new.formulas, places, false);
+                new.wait_for(&dirty);
+            }
+        }
+        new
+    }
+
+    fn wait_for(&mut self, dirty: &[bool]) {
+        for (key, id) in &self.owners {
+            if dirty[*id] {
+                self.waiting.insert(*key);
+            }
+        }
+    }
+
+    /// Reads the formulas that may need a new value when these places change, or all of them.
+    fn load(&mut self, places: Option<&[(usize, Area)]>) {
+        let book = &*self.book;
+        let sheets = book.sheets.iter().enumerate();
+        let blocks: Vec<(usize, usize, &Block)> = sheets
+            .flat_map(|(s, sheet)| {
+                let blocks = sheet.rows.blocks().iter().enumerate();
+                blocks.map(move |(b, block)| (s, b, &**block))
+            })
+            .filter(|(_, _, block)| block.facts().has_formulas)
+            .collect();
+        let mut wanted: Vec<(usize, usize, &Block)> = Vec::new();
+        match places {
+            None => wanted.clone_from(&blocks),
+            Some(places) => {
+                let uses = crate::parallel::map(&blocks, |(sheet, _, block)| {
+                    block.uses(|block| BlockUses::find(book, *sheet, block))
+                });
+                // The places by sheet that a block names.
+                let mut left: Vec<_> = blocks.iter().zip(uses).collect();
+                let mut queue = places.to_vec();
+                let mut is_first = true;
+                while is_first || !queue.is_empty() {
+                    let changed = std::mem::take(&mut queue);
+                    let is_changed = |sheet: usize, area: Area| {
+                        let mut changed = changed.iter();
+                        changed.any(|(s, a)| *s == sheet && a.intersect(area).is_some())
+                    };
+                    left.retain(|((sheet, at, block), uses)| {
+                        let named = |(name, area): &(Option<String>, Area)| {
+                            let place = match name {
+                                Some(name) => book.sheet_index(name),
+                                None => Some(*sheet),
+                            };
+                            place.is_some_and(|place| is_changed(place, *area))
+                        };
+                        let is_wanted = (is_first && uses.always)
+                            || uses.fills.is_some_and(|area| is_changed(*sheet, area))
+                            || uses.places.iter().any(named);
+                        if is_wanted {
+                            wanted.push((*sheet, *at, block));
+                            queue.extend(uses.fills.map(|area| (*sheet, area)));
+                        }
+                        !is_wanted
+                    });
+                    is_first = false;
+                }
+            }
+        }
+        wanted.retain(|(sheet, at, _)| !std::mem::replace(&mut self.loaded[*sheet][*at], true));
+        wanted.sort_unstable_by_key(|(sheet, at, _)| (*sheet, *at));
+        let found = crate::parallel::map(&wanted, |(sheet, _, block)| collect(book, *sheet, block));
+        for formula in found.into_iter().flatten() {
+            let id = self.formulas.len();
+            let area = formula.area();
+            if area.cells() > 1 {
+                let sheet = &book.sheets[formula.key.0];
+                for (row, data) in sheet.rows.range(area.top..=area.bottom) {
+                    for (col, _) in data.cells_in(area.left, area.right) {
+                        self.owners.insert((formula.key.0, row, *col), id);
+                    }
+                }
+            }
+            self.owners.insert(formula.key, id);
+            self.formulas.push(formula);
         }
     }
 
@@ -226,12 +387,9 @@ impl<'a> Calculation<'a> {
                 }
                 break;
             }
+            self.load(Some(&grown));
             let dirty = find_dirty(self.book, &self.formulas, &grown, true);
-            for (key, id) in &self.owners {
-                if dirty[*id] {
-                    self.waiting.insert(*key);
-                }
-            }
+            self.wait_for(&dirty);
             self.no_ahead.clear();
             self.lookups = RefCell::default();
             self.settle_all();
@@ -456,18 +614,15 @@ impl<'a> Calculation<'a> {
 fn blocks(sheet: &Sheet, area: Area, old: Area, own: (u32, u32)) -> bool {
     let merged = sheet.merges.iter().any(|m| m.intersect(area).is_some());
     merged
-        || sheet
-            .rows
-            .range(area.top..=area.bottom)
-            .any(|(&row, data)| {
-                data.cells_in(area.left, area.right)
-                    .iter()
-                    .any(|(col, cell)| {
-                        cell.has_content()
-                            && (row, *col) != own
-                            && (cell.formula.is_some() || !old.contains(row, *col))
-                    })
-            })
+        || sheet.rows.range(area.top..=area.bottom).any(|(row, data)| {
+            data.cells_in(area.left, area.right)
+                .iter()
+                .any(|(col, cell)| {
+                    cell.has_content()
+                        && (row, *col) != own
+                        && (cell.formula.is_some() || !old.contains(row, *col))
+                })
+        })
 }
 
 /// Whether two values are the same but for noise past the digits files keep.
@@ -480,26 +635,24 @@ fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn collect(book: &Workbook) -> Vec<Formula> {
+fn collect(book: &Workbook, sheet: usize, block: &Block) -> Vec<Formula> {
     let mut formulas = Vec::new();
-    for (index, sheet) in book.sheets.iter().enumerate() {
-        for (&row, data) in &sheet.rows {
-            for (col, cell) in &data.cells {
-                let Some(text) = &cell.formula else { continue };
-                let key = (index, row, *col);
-                let expr = parse(text);
-                let mut uses = Vec::new();
-                if let Ok(expr) = &expr {
-                    places_in(book, key, expr, 0, &mut uses);
-                }
-                formulas.push(Formula {
-                    key,
-                    expr,
-                    array: cell.array(),
-                    spills: cell.extra.as_ref().is_some_and(|e| e.spills),
-                    uses,
-                });
+    for (row, data) in block.rows() {
+        for (col, cell) in &data.cells {
+            let Some(text) = &cell.formula else { continue };
+            let key = (sheet, *row, *col);
+            let expr = parse(text);
+            let mut uses = Vec::new();
+            if let Ok(expr) = &expr {
+                places_in(book, key, expr, 0, &mut uses);
             }
+            formulas.push(Formula {
+                key,
+                expr,
+                array: cell.array(),
+                spills: cell.extra.as_ref().is_some_and(|e| e.spills),
+                uses,
+            });
         }
     }
     formulas

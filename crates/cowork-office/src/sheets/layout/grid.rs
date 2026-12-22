@@ -67,7 +67,7 @@ impl Metrics {
         let default_height = sheet.default_row_height.map_or(own.max(12.0), f64::from);
         let mut rows = vec![0.0];
         let mut measured = 0;
-        for (&row, data) in &sheet.rows {
+        for (row, data) in sheet.rows.iter() {
             while rows.len() <= row as usize {
                 rows.push(rows[rows.len() - 1] + default_height);
             }
@@ -377,7 +377,7 @@ impl<'a> Painter<'a, '_> {
         let mut covers: Vec<Rect> = Vec::new();
         for &(row, y, h) in &rows {
             // Text from the left of the area may reach into it.
-            if let Some((col, cell)) = sheet.rows.get(&row).and_then(|r| {
+            if let Some((col, cell)) = sheet.rows.get(row).and_then(|r| {
                 let end = r.cells.partition_point(|c| c.0 < area.left);
                 r.cells[..end].iter().rev().find(|c| c.1.has_content())
             }) && area.left - col <= MAX_OVERFLOW

@@ -74,7 +74,7 @@ fn values(book: &Workbook, reference: &str) -> Option<(Vec<Option<f64>>, String)
     let (sheet, area) = cells_of(book, reference)?;
     let mut out = Vec::new();
     for row in area.top..=area.bottom {
-        if sheet.rows.get(&row).is_some_and(|r| r.hidden) {
+        if sheet.rows.get(row).is_some_and(|r| r.hidden) {
             continue;
         }
         for col in area.left..=area.right {

@@ -470,8 +470,8 @@ impl Line {
                     .book()
                     .sheets
                     .get(place.sheet)
-                    .and_then(|s| s.rows.last_key_value())
-                    .map_or(0, |r| *r.0 + 1);
+                    .and_then(|s| s.rows.last())
+                    .map_or(0, |r| r.0 + 1);
                 self.len().min(last.saturating_sub(place.area.top))
             }
             _ => self.len(),

@@ -653,7 +653,7 @@ fn visible_values(
                     .any(|a| (a.top..=a.bottom).contains(&row))
             };
             env.visit(*place, |row, col, value| {
-                let hidden = sheet.rows.get(&row).is_some_and(|r| r.hidden);
+                let hidden = sheet.rows.get(row).is_some_and(|r| r.hidden);
                 if hidden && (skip_hidden || filtered(row)) {
                     return Ok(());
                 }

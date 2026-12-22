@@ -42,7 +42,7 @@ pub fn workbook_text(book: &Workbook) -> String {
             ", hidden"
         };
         let _ = writeln!(out, "Sheet \"{}\" ({area}{hidden})", sheet.name);
-        for (&row, data) in &sheet.rows {
+        for (row, data) in sheet.rows.iter() {
             let mut line = String::new();
             for (col, cell) in data.cells.iter().filter(|c| c.1.has_content()) {
                 if !line.is_empty() {
@@ -110,7 +110,7 @@ pub fn grid(book: &Workbook, sheet: &Sheet, area: Area, show: Show, max_chars: u
     }
     out.push('\n');
     let mut last = used.top;
-    for (&row, data) in sheet.rows.range(used.top..=used.bottom) {
+    for (row, data) in sheet.rows.range(used.top..=used.bottom) {
         let mut line = (row + 1).to_string();
         let mut next = used.left;
         let mut is_empty = true;

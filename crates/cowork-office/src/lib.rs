@@ -7,6 +7,7 @@ pub mod docs;
 pub mod docx;
 pub mod html;
 pub mod office_edit;
+mod parallel;
 pub mod pptx;
 pub mod render;
 pub mod sheets;

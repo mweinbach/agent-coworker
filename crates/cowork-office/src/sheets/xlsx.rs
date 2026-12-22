@@ -3,24 +3,25 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use memchr::memmem;
+
 use super::drawings::{read_comments, read_drawings};
-use super::formula::rewrite::{copy_shift, from_file, inside_table};
+use super::edit::Known;
+use super::formula::rewrite::from_file;
 use super::model::{
-    Area, Cell, ColumnSpan, CondKind, CondRule, CondValue, DefinedName, ErrorKind, FileKind,
-    MAX_COLS, MAX_ROWS, PageSetup, RichRun, Row, Sheet, StyleChange, Table, Validation, Value,
-    Visibility, Workbook,
+    Area, ColumnSpan, CondKind, CondRule, CondValue, DefinedName, FileKind, MAX_COLS, MAX_ROWS,
+    PageSetup, Sheet, StyleChange, Table, Validation, Visibility, Workbook,
 };
 use super::package::{Package, Relationship};
+use super::read_cells::{Context, Scan, SharedText, read_text_item, unescape_text};
 use super::sheet_xml::SheetXml;
 use super::styles::{Palette, StyleSheet, read_theme};
 use super::xml::{Document, Element};
 
-/// Cells read from one workbook.
-pub const MAX_CELLS: usize = 3_000_000;
+/// Cells read from one workbook. They take about 60 bytes each.
+pub const MAX_CELLS: usize = 20_000_000;
 const MAX_SHEETS: usize = 1_000;
 const MAX_STRINGS: usize = 4_000_000;
-/// Shared formulas are short in the file and long once each cell has its own.
-const MAX_SHARED_FORMULA_BYTES: usize = 64 << 20;
 const MAX_LIST: usize = 100_000;
 
 pub struct SheetFile {
@@ -31,12 +32,6 @@ pub struct SheetFile {
     pub xml: Option<SheetXml>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct SharedText {
-    pub text: Arc<str>,
-    pub runs: Vec<RichRun>,
-}
-
 /// An open .xlsx: its package and the parts that nearly every change touches.
 pub struct XlsxFile<'a> {
     pub package: Package<'a>,
@@ -45,69 +40,79 @@ pub struct XlsxFile<'a> {
     pub styles_part: String,
     pub styles: StyleSheet,
     pub strings_part: Option<String>,
-    pub strings: Vec<SharedText>,
+    pub strings: Arc<Vec<SharedText>>,
     pub sheets: Vec<SheetFile>,
     pub truncated: bool,
 }
 
-/// Turns `_x000D_` and its like back into the characters XML cannot hold.
-pub fn unescape_text(text: String) -> String {
-    if !text.contains("_x") {
-        return text;
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    while let Some(at) = rest.find("_x") {
-        out.push_str(&rest[..at]);
-        let code = rest.get(at + 2..at + 7).filter(|c| c.ends_with('_'));
-        let c = code
-            .and_then(|c| u32::from_str_radix(&c[..4], 16).ok())
-            .and_then(char::from_u32);
-        match c {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[at + 7..];
-            }
-            None => {
-                out.push_str("_x");
-                rest = &rest[at + 2..];
-            }
-        }
-    }
-    out + rest
-}
-
-/// The text of a string item, and its runs when parts of it look different.
-fn read_text_item(e: &Element, styles: &StyleSheet) -> SharedText {
-    let mut runs = Vec::new();
-    let mut plain = String::new();
-    for child in e.elements() {
-        match child.local() {
-            "t" => plain.push_str(&child.text()),
-            "r" => {
-                let text = unescape_text(child.child("t").map(Element::text).unwrap_or_default());
-                plain.push_str(&text);
-                runs.push(RichRun {
-                    text,
-                    font: child.child("rPr").map(|f| styles.read_font(f)),
-                });
-            }
-            _ => {}
-        }
-    }
-    if runs.is_empty() {
-        plain = unescape_text(plain);
-    }
-    if runs.iter().all(|r: &RichRun| r.font.is_none()) {
-        runs.clear();
-    }
-    SharedText {
-        text: plain.into(),
-        runs,
-    }
-}
-
 fn read_strings(text: &str, styles: &StyleSheet) -> Result<Vec<SharedText>, String> {
+    let items = match read_plain_strings(text, styles) {
+        Some(items) => items,
+        None => read_any_strings(text, styles)?,
+    };
+    if items.len() > MAX_STRINGS {
+        return Err("The workbook has too many texts.".into());
+    }
+    Ok(items)
+}
+
+/// Reads the list when it has only the usual tags. Lists can have millions of texts.
+fn read_plain_strings(text: &str, styles: &StyleSheet) -> Option<Vec<SharedText>> {
+    let start = memmem::find(text.as_bytes(), b"sst")?;
+    let prefix = text[..start].rsplit('<').next()?;
+    if memmem::find(&text.as_bytes()[start..], b"<!").is_some() {
+        return None;
+    }
+    let (list, item, plain) = (
+        format!("{prefix}sst"),
+        format!("{prefix}si"),
+        format!("{prefix}t"),
+    );
+    let mut scan = Scan::new(text);
+    scan.at = start - prefix.len() - 1;
+    let mut items = Vec::new();
+    if !scan.open(&list) || scan.attributes(|_, _| {})? {
+        return None;
+    }
+    while items.len() <= MAX_STRINGS {
+        scan.skip_space();
+        if scan.close(&list).is_some() {
+            return Some(items);
+        }
+        let start = scan.at;
+        if !scan.open(&item) {
+            return None;
+        }
+        if scan.attributes(|_, _| {})? {
+            items.push(SharedText::default());
+            continue;
+        }
+        let inside = scan.at;
+        let mut read = || {
+            let is_text = scan.open(&plain) && !scan.attributes(|_, _| {})?;
+            let text = is_text.then(|| scan.text_of(&plain)).flatten()?;
+            scan.close(&item).map(|()| text)
+        };
+        if let Some(text) = read() {
+            items.push(SharedText {
+                text: match text.contains("_x") {
+                    true => unescape_text(text.into_owned()).into(),
+                    false => text.into(),
+                },
+                runs: Vec::new(),
+            });
+            continue;
+        }
+        let close = format!("</{item}>");
+        let end = memmem::find(&text.as_bytes()[inside..], close.as_bytes())?;
+        scan.at = inside + end + close.len();
+        let item = Document::parse(&text[start..scan.at]).ok()?;
+        items.push(read_text_item(&item.root, styles));
+    }
+    Some(items)
+}
+
+fn read_any_strings(text: &str, styles: &StyleSheet) -> Result<Vec<SharedText>, String> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(text);
     let mut items = Vec::new();
@@ -132,7 +137,7 @@ fn read_strings(text: &str, styles: &StyleSheet) -> Result<Vec<SharedText>, Stri
             _ => {}
         }
         if items.len() > MAX_STRINGS {
-            return Err("The workbook has too many texts.".into());
+            break;
         }
     }
     Ok(items)
@@ -142,12 +147,22 @@ fn find_kind<'r>(links: &'r [Relationship], kind: &str) -> Option<&'r Relationsh
     links.iter().find(|r| r.kind == kind && !r.external)
 }
 
+/// The large parts of a workbook as they are in a file, so that the next change does not have to
+/// read them again.
+#[derive(Debug, Clone, Default)]
+pub struct KnownParts {
+    sheets: HashMap<String, SheetXml>,
+    strings: Option<(String, Arc<Vec<SharedText>>)>,
+}
+
 impl<'a> XlsxFile<'a> {
     pub fn open(bytes: &'a [u8]) -> Result<Self, String> {
-        Self::from_package(Package::open(bytes)?)
+        Self::open_with(bytes, &KnownParts::default())
     }
 
-    pub fn from_package(mut package: Package<'a>) -> Result<Self, String> {
+    /// Opens a file of which some parts are known already.
+    pub fn open_with(bytes: &'a [u8], known: &KnownParts) -> Result<Self, String> {
+        let mut package = Package::open(bytes)?;
         let root_links = package.relationships("")?;
         let workbook_part = find_kind(&root_links, "officeDocument")
             .map(|r| r.target.clone())
@@ -181,12 +196,13 @@ impl<'a> XlsxFile<'a> {
             let usual = "xl/sharedStrings.xml";
             package.contains(usual).then(|| usual.to_owned())
         });
-        let strings = match &strings_part {
-            Some(part) => match package.text(part)? {
-                Some(text) => read_strings(&text, &styles)?,
-                None => Vec::new(),
+        let strings = match (&strings_part, &known.strings) {
+            (Some(part), Some((name, strings))) if part == name => strings.clone(),
+            (Some(part), _) => match package.text(part)? {
+                Some(text) => Arc::new(read_strings(&text, &styles)?),
+                None => Arc::default(),
             },
-            None => Vec::new(),
+            (None, _) => Arc::default(),
         };
         let mut file = Self {
             package,
@@ -199,11 +215,36 @@ impl<'a> XlsxFile<'a> {
             sheets: Vec::new(),
             truncated: false,
         };
-        file.open_sheets(&links)?;
+        file.open_sheets(&links, known)?;
         Ok(file)
     }
 
-    fn open_sheets(&mut self, links: &[Relationship]) -> Result<(), String> {
+    /// The large parts, once they are the same as in a saved file.
+    pub fn into_known(mut self) -> Result<Known, String> {
+        let book = Arc::new(self.read()?);
+        let mut sheets = HashMap::new();
+        for index in 0..self.sheets.len() {
+            if let Some(mut xml) = self.sheets[index].xml.take() {
+                xml.compress(self.context())?;
+                sheets.insert(self.sheets[index].part.clone(), xml);
+            }
+        }
+        let strings = self.strings_part.map(|part| (part, self.strings));
+        Ok(Known {
+            book,
+            parts: KnownParts { sheets, strings },
+        })
+    }
+
+    pub fn context(&self) -> Context<'_> {
+        Context {
+            strings: &self.strings,
+            styles: &self.styles,
+            date1904: self.date1904(),
+        }
+    }
+
+    fn open_sheets(&mut self, links: &[Relationship], known: &KnownParts) -> Result<(), String> {
         let Some(list) = self.workbook.root.child("sheets") else {
             return Err("The workbook has no sheets.".into());
         };
@@ -233,21 +274,23 @@ impl<'a> XlsxFile<'a> {
                 None => format!("xl/worksheets/sheet{}.xml", index + 1),
             };
             let is_grid = link.is_none_or(|l| l.kind == "worksheet");
-            let xml = match self.package.text(&part)? {
-                Some(text) if is_grid => {
-                    let (xml, truncated) = SheetXml::parse(text, left)
-                        .map_err(|e| format!("Sheet \"{name}\": {e}"))?;
-                    left -= xml
-                        .rows
-                        .values()
-                        .map(|r| r.cells.len())
-                        .sum::<usize>()
-                        .min(left);
+            let text = match is_grid && !known.sheets.contains_key(&part) {
+                true => self.package.text(&part)?,
+                false => None,
+            };
+            let failed = |e: String| format!("Sheet \"{name}\": {e}");
+            let xml = match text {
+                Some(text) => {
+                    let (xml, truncated) = SheetXml::parse(text, left).map_err(failed)?;
                     self.truncated |= truncated;
                     Some(xml)
                 }
-                _ => None,
+                None => known.sheets.get(&part).filter(|_| is_grid).cloned(),
             };
+            if let Some(xml) = &xml {
+                xml.read(self.context()).map_err(failed)?;
+                left -= xml.cell_count().min(left);
+            }
             self.sheets.push(SheetFile {
                 name,
                 visibility,
@@ -303,7 +346,10 @@ impl<'a> XlsxFile<'a> {
             };
             match self.sheets[index].xml.take() {
                 Some(xml) => {
-                    let result = self.read_sheet(&xml, &mut sheet, &changes, &mut book.notes);
+                    let read = xml.read(self.context());
+                    let result = read.and_then(|()| {
+                        self.read_sheet(&xml, &mut sheet, &changes, &mut book.notes)
+                    });
                     self.sheets[index].xml = Some(xml);
                     result?;
                 }
@@ -334,11 +380,16 @@ impl<'a> XlsxFile<'a> {
     ) -> Result<(), String> {
         read_settings(&xml.doc.root, &self.styles.palette, sheet);
         read_rules(&xml.doc.root, &self.styles.palette, changes, sheet);
-        let date1904 = self.date1904();
-        read_cells(xml, &self.strings, &self.styles, date1904, sheet, notes);
         let part = sheet.part.clone();
         self.read_parts(&part, sheet, notes)?;
-        leave_out_tables(sheet);
+        let is_cut;
+        (sheet.rows, is_cut) = xml.rows(&sheet.tables);
+        if is_cut {
+            notes.push(format!(
+                "Sheet \"{}\" has too many formulas. Some show only their value.",
+                sheet.name
+            ));
+        }
         if let Some(links) = xml.doc.root.child("hyperlinks") {
             let targets = self.package.relationships(&part)?;
             for link in links.all("hyperlink").take(MAX_LIST) {
@@ -695,182 +746,33 @@ fn read_table(root: &Element, part: &str) -> Option<Table> {
     })
 }
 
-/// A formula shared by several cells: where it was written, and its text.
-type Shared = HashMap<String, (u32, u32, String)>;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn read_cells(
-    xml: &SheetXml,
-    strings: &[SharedText],
-    styles: &StyleSheet,
-    date1904: bool,
-    sheet: &mut Sheet,
-    notes: &mut Vec<String>,
-) {
-    let mut shared = Shared::new();
-    let mut followers: Vec<(u32, u32, String)> = Vec::new();
-    for (&index, data) in &xml.rows {
-        let e = &data.element;
-        let mut row = Row {
-            height: points(e, "ht"),
-            custom_height: e.flag("customHeight", false),
-            hidden: e.flag("hidden", false),
-            style: e
-                .flag("customFormat", false)
-                .then(|| e.index("s").map(|s| s as u32))
-                .flatten(),
-            cells: Vec::with_capacity(data.cells.len()),
+    #[test]
+    fn plain_and_unusual_lists_give_the_same_texts() {
+        const LIST: &str = r#"<?xml version="1.0"?><sst count="4"><si><t>one &amp; two</t></si><si/>
+<si><t xml:space="preserve"> _x000D_</t></si><si><r><rPr><b/></rPr><t>a</t></r><r><t>b</t></r></si><si><t/></si></sst>"#;
+        let styles = StyleSheet::blank(Default::default());
+        let texts = |items: &[SharedText]| -> Vec<(String, usize)> {
+            items
+                .iter()
+                .map(|i| (i.text.to_string(), i.runs.len()))
+                .collect()
         };
-        for &col in data.cells.keys() {
-            let Some(e) = xml.cell(index, col) else {
-                continue;
-            };
-            let mut cell = read_cell(&e, strings, styles, date1904);
-            if let Some(f) = e.child("f") {
-                read_formula(f, &e, (index, col), &mut cell, &mut shared, &mut followers);
-            }
-            row.cells.push((col, cell));
-        }
-        sheet.rows.insert(index, row);
-    }
-    let mut bytes = 0;
-    for (row, col, id) in followers {
-        let Some((top, left, text)) = shared.get(&id) else {
-            continue;
-        };
-        bytes += text.len();
-        if bytes > MAX_SHARED_FORMULA_BYTES {
-            notes.push(format!(
-                "Sheet \"{}\" has too many formulas. Some show only their value.",
-                sheet.name
-            ));
-            break;
-        }
-        let shift = |a: u32, b: u32| i64::from(a) - i64::from(b);
-        let formula = copy_shift(text, shift(row, *top), shift(col, *left));
-        sheet.cell_mut(row, col).formula = Some(formula.into());
-    }
-}
-
-/// Formulas inside a table leave out its name when they mean their own row, as in `[@Price]`.
-fn leave_out_tables(sheet: &mut Sheet) {
-    for table in &sheet.tables {
-        let area = table.area;
-        for (_, row) in sheet.rows.range_mut(area.top..=area.bottom) {
-            for (col, cell) in &mut row.cells {
-                if (area.left..=area.right).contains(col)
-                    && let Some(formula) = cell.formula.as_mut().filter(|f| f.contains("[@"))
+        let plain = read_plain_strings(LIST, &styles).unwrap();
+        let wanted = [("one & two", 0), ("", 0), (" \r", 0), ("ab", 2), ("", 0)];
+        assert_eq!(texts(&plain), wanted.map(|(t, runs)| (t.to_owned(), runs)));
+        for at in 0..LIST.len() {
+            for new in ["", "<", ">", "\"", "/", " ", "<si>", "</t>", "&"] {
+                let text = format!("{}{new}{}", &LIST[..at], &LIST[at + 1..]);
+                if let Some(plain) = read_plain_strings(&text, &styles)
+                    && let Ok(any) = read_any_strings(&text, &styles)
                 {
-                    *formula = inside_table(formula, &table.name).into();
+                    assert_eq!(texts(&plain), texts(&any), "{text}");
                 }
             }
         }
     }
-}
-
-fn read_formula(
-    f: &Element,
-    cell: &Element,
-    (row, col): (u32, u32),
-    out: &mut Cell,
-    shared: &mut Shared,
-    followers: &mut Vec<(u32, u32, String)>,
-) {
-    let text = f.text();
-    let text = from_file(text.trim().trim_start_matches('='));
-    let area = f.attr("ref").and_then(|r| Area::parse(&r));
-    match f.attr("t").as_deref() {
-        Some("shared") => {
-            let id = f.attr("si").unwrap_or_default();
-            if text.is_empty() {
-                followers.push((row, col, id));
-                return;
-            }
-            shared.insert(id, (row, col, text.clone()));
-        }
-        Some("array") => {
-            let extra = out.extra_mut();
-            extra.array = Some(
-                area.filter(|a| a.contains(row, col))
-                    .unwrap_or(Area::cell(row, col)),
-            );
-            extra.spills = cell.attr("cm").is_some();
-        }
-        Some("dataTable") => {
-            let input = |name: &str| f.attr(name).unwrap_or_default();
-            let (first, second) = (input("r1"), input("r2"));
-            let formula = if f.flag("dt2D", false) {
-                format!("TABLE({first},{second})")
-            } else if f.flag("dtr", false) {
-                format!("TABLE({first},)")
-            } else {
-                format!("TABLE(,{first})")
-            };
-            out.formula = Some(formula.into());
-            return;
-        }
-        _ => {}
-    }
-    if !text.is_empty() {
-        out.formula = Some(text.into());
-    }
-}
-
-fn read_cell(e: &Element, strings: &[SharedText], styles: &StyleSheet, date1904: bool) -> Cell {
-    let mut cell = Cell {
-        style: e.index("s").unwrap_or(0) as u32,
-        ..Cell::default()
-    };
-    let raw = e.child("v").map(Element::text);
-    let mut take = |item: &SharedText| {
-        if !item.runs.is_empty() {
-            cell.extra_mut().rich = item.runs.clone();
-        }
-        cell.value = Value::Text(item.text.clone());
-    };
-    match (e.attr("t").as_deref(), raw) {
-        (Some("inlineStr"), _) => {
-            if let Some(text) = e.child("is") {
-                take(&read_text_item(text, styles));
-            }
-        }
-        (Some("s"), Some(raw)) => {
-            if let Some(item) = raw
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .and_then(|i| strings.get(i))
-            {
-                take(item);
-            }
-        }
-        (Some("str"), raw) => {
-            if raw.is_some() || e.child("f").is_some() {
-                cell.value = Value::text(unescape_text(raw.unwrap_or_default()));
-            }
-        }
-        (_, None) => {}
-        (Some("b"), Some(raw)) => cell.value = Value::Bool(matches!(raw.trim(), "1" | "true")),
-        (Some("e"), Some(raw)) => {
-            cell.value = match ErrorKind::parse(raw.trim()) {
-                Some(error) => Value::Error(error),
-                None => Value::text(raw),
-            };
-        }
-        (Some("d"), Some(raw)) => {
-            let text = raw.trim().trim_end_matches('Z');
-            cell.value = match super::input::parse_date_time(text, date1904) {
-                Some((serial, _)) => Value::Number(serial),
-                None => Value::text(raw),
-            };
-        }
-        (_, Some(raw)) => {
-            let raw = raw.trim();
-            cell.value = match raw.parse::<f64>() {
-                Ok(number) if number.is_finite() => Value::Number(number),
-                _ if raw.is_empty() => Value::Empty,
-                _ => Value::text(raw),
-            };
-        }
-    }
-    cell
 }

@@ -17,6 +17,7 @@ use crate::sheets::model::{
     col_name, parse_col,
 };
 use crate::sheets::numfmt::{NumberFormat, format_value};
+use crate::sheets::read_cells::{SharedText, unescape_text};
 use crate::sheets::sheet_xml::text_element;
 use crate::sheets::styles::{Change, StylePatch, hex};
 use crate::sheets::xml::Element;
@@ -384,7 +385,7 @@ impl Editor<'_> {
         }
         let xml = self.xml(sheet)?;
         let mut found = FormulaAreas::default();
-        for (row, col) in xml.formula_cells() {
+        for (row, col) in xml.marked_formula_cells() {
             let Some(e) = xml.cell(row, col) else {
                 continue;
             };
@@ -425,7 +426,7 @@ impl Editor<'_> {
         if !self.shared_cells.contains_key(&sheet) {
             let xml = self.xml(sheet)?;
             let mut groups = SharedCells::new();
-            for (row, col) in xml.formula_cells() {
+            for (row, col) in xml.marked_formula_cells() {
                 let formula = xml.cell(row, col).and_then(|e| e.child("f").cloned());
                 if let Some(f) = formula.filter(|f| f.attr("t").as_deref() == Some("shared")) {
                     groups.entry(f.attr("si")).or_default().push((row, col));
@@ -489,8 +490,9 @@ impl Editor<'_> {
         if let Some(index) = self.strings.known.get(text) {
             return *index;
         }
-        let index = self.file.strings.len();
-        self.file.strings.push(crate::sheets::xlsx::SharedText {
+        let strings = Arc::make_mut(&mut self.file.strings);
+        let index = strings.len();
+        strings.push(SharedText {
             text: text.into(),
             runs: Vec::new(),
         });
@@ -579,8 +581,8 @@ impl Editor<'_> {
                 self.style_columns(sheet, area.left, area.right, |_, _| Ok(0))?;
             }
             if area.is_all_cols() {
-                let rows = &mut self.xml_mut(sheet)?.rows;
-                for (_, row) in rows.range_mut(area.top..=area.bottom) {
+                let xml = self.xml_mut(sheet)?;
+                for (_, row) in xml.rows_mut(area.top..=area.bottom) {
                     row.element.remove_attr("s");
                     row.element.remove_attr("customFormat");
                 }
@@ -596,15 +598,7 @@ impl Editor<'_> {
 
     /// The cells of an area that are in the file.
     pub fn stored_cells(&self, sheet: usize, area: Area) -> Result<Vec<(u32, u32)>, String> {
-        let xml = self.xml(sheet)?;
-        let rows = xml.rows.range(area.top..=area.bottom);
-        Ok(rows
-            .flat_map(|(&row, data)| {
-                data.cells
-                    .range(area.left..=area.right)
-                    .map(move |c| (row, *c.0))
-            })
-            .collect())
+        Ok(self.xml(sheet)?.cells_in(area))
     }
 
     pub fn set_style(
@@ -639,7 +633,7 @@ impl Editor<'_> {
         if let Some(cell) = xml.cell(row, col) {
             return Ok(cell.index("s").unwrap_or(0) as u32);
         }
-        if let Some(data) = xml.rows.get(&row)
+        if let Some(data) = xml.row(row)
             && data.element.flag("customFormat", false)
         {
             return Ok(data.element.index("s").unwrap_or(0) as u32);
@@ -780,14 +774,7 @@ impl Editor<'_> {
     }
 
     pub fn used_area(&self, sheet: usize) -> Result<Option<Area>, String> {
-        let mut used: Option<Area> = None;
-        for (row, col) in
-            self.stored_cells(sheet, Area::new((0, 0), (MAX_ROWS - 1, MAX_COLS - 1)))?
-        {
-            let cell = Area::cell(row, col);
-            used = Some(used.map_or(cell, |u| u.union(cell)));
-        }
-        Ok(used)
+        Ok(self.xml(sheet)?.bounds())
     }
 
     /// What is in a cell, as something that can be put in another one.
@@ -822,7 +809,7 @@ impl Editor<'_> {
                         }
                     });
                 }
-                Value::text(crate::sheets::xlsx::unescape_text(text))
+                Value::text(unescape_text(text))
             }
             (_, None) => return Ok(Content::Empty),
             (Some("s"), Some(raw)) => {
@@ -836,7 +823,7 @@ impl Editor<'_> {
             (Some("b"), Some(raw)) => Value::Bool(raw.trim() == "1"),
             (Some("e"), Some(raw)) => crate::sheets::model::ErrorKind::parse(raw.trim())
                 .map_or_else(|| Value::text(&raw), Value::Error),
-            (Some("str" | "d"), Some(raw)) => Value::text(crate::sheets::xlsx::unescape_text(raw)),
+            (Some("str" | "d"), Some(raw)) => Value::text(unescape_text(raw)),
             (_, Some(raw)) => raw
                 .trim()
                 .parse::<f64>()
@@ -856,7 +843,7 @@ impl Editor<'_> {
         if !self.shared.contains_key(&sheet) {
             let xml = self.xml(sheet)?;
             let mut groups = HashMap::new();
-            for (top, left) in xml.formula_cells() {
+            for (top, left) in xml.marked_formula_cells() {
                 let Some(e) = xml.cell(top, left) else {
                     continue;
                 };
@@ -1014,18 +1001,15 @@ impl Editor<'_> {
             }
             keys.push((col, key.descending));
         }
-        let current = self.current_values(sheet, area)?;
+        let current = match self.current_values(sheet, area)? {
+            Some(book) => book,
+            None => self.file.read()?,
+        };
         let mut rows = Vec::new();
         for row in area.top..=area.bottom {
             let mut values = Vec::new();
             for (col, _) in &keys {
-                values.push(match &current {
-                    Some(book) => value_in(book, sheet, row, *col),
-                    None => match self.content_of(sheet, row, *col, true)? {
-                        Content::Value(value) => value,
-                        _ => Value::Empty,
-                    },
-                });
+                values.push(value_in(&current, sheet, row, *col));
             }
             rows.push((row, values));
         }

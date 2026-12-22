@@ -307,7 +307,7 @@ fn sheet_xml(book: &Workbook, sheet: &Sheet, index: usize, styles: &[u32]) -> St
         cols.write(&mut out);
     }
     out.push_str("<sheetData>");
-    for (&row, data) in &sheet.rows {
+    for (row, data) in sheet.rows.iter() {
         let mut head = Element::new("row").with("r", row + 1);
         if let Some(own) = data.style.map(style) {
             head.set_attr("s", &own.to_string());

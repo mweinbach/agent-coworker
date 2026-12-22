@@ -341,7 +341,7 @@ impl<'a> Env<'a> {
         let Some(sheet) = self.book().sheets.get(place.sheet) else {
             return Err(ErrorKind::Ref.into());
         };
-        for (&row, data) in sheet.rows.range(place.area.top..=place.area.bottom) {
+        for (row, data) in sheet.rows.range(place.area.top..=place.area.bottom) {
             let cells = data.cells_in(place.area.left, place.area.right);
             self.spend(cells.len() as u64 + 1)?;
             for (col, cell) in cells {
@@ -356,7 +356,7 @@ impl<'a> Env<'a> {
         let mut area = place.area;
         if let Some(sheet) = self.book().sheets.get(place.sheet) {
             if area.is_all_rows() {
-                let last = sheet.rows.last_key_value().map_or(0, |r| *r.0);
+                let last = sheet.rows.last().map_or(0, |r| r.0);
                 area.bottom = area.bottom.min(last);
             }
             if area.is_all_cols() {

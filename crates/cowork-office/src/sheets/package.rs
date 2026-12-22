@@ -6,10 +6,11 @@ use std::io::{Cursor, Write};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use super::packed::Packed;
 use super::xml::{Document, Element};
 use crate::zip_guard::{
-    BoundedZipArchive, decode_utf8, max_text_bytes, open_bounded_zip, read_zip_bytes,
-    relationship_part_path, resolve_relationship_target,
+    BoundedZipArchive, MAX_OOXML_COMPRESSED_BYTES, into_utf8, max_workbook_part_bytes,
+    open_workbook_zip, read_zip_bytes, relationship_part_path, resolve_relationship_target,
 };
 
 pub const RELATIONSHIPS: &str =
@@ -59,18 +60,32 @@ pub fn to_windows(c: char) -> Option<u8> {
     }
 }
 
+enum Content {
+    Bytes(Vec<u8>),
+    Packed(Packed),
+}
+
+impl Content {
+    fn len(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Packed(packed) => packed.len(),
+        }
+    }
+}
+
 pub struct Package<'a> {
     source: &'a [u8],
     archive: Option<BoundedZipArchive<'a>>,
     /// New content of parts, or none for parts that are gone.
-    changed: BTreeMap<String, Option<Vec<u8>>>,
+    changed: BTreeMap<String, Option<Content>>,
 }
 
 impl<'a> Package<'a> {
     pub fn open(bytes: &'a [u8]) -> Result<Self, String> {
         Ok(Self {
             source: bytes,
-            archive: Some(open_bounded_zip(bytes)?),
+            archive: Some(open_workbook_zip(bytes)?),
             changed: BTreeMap::new(),
         })
     }
@@ -108,7 +123,10 @@ impl<'a> Package<'a> {
 
     pub fn bytes(&mut self, part: &str) -> Result<Option<Vec<u8>>, String> {
         if let Some(content) = self.changed.get(part) {
-            return Ok(content.clone());
+            return Ok(content.as_ref().map(|content| match content {
+                Content::Bytes(bytes) => bytes.clone(),
+                Content::Packed(packed) => packed.unpack(),
+            }));
         }
         match &mut self.archive {
             Some(archive) if archive.contains_part(part) => read_zip_bytes(archive, part).map(Some),
@@ -125,7 +143,7 @@ impl<'a> Package<'a> {
             Some(units) => String::from_utf16(&units)
                 .map(Some)
                 .map_err(|_| format!("{part} is not valid text.")),
-            None => decode_utf8(&bytes).map(Some),
+            None => into_utf8(bytes).map(Some),
         }
     }
 
@@ -139,7 +157,14 @@ impl<'a> Package<'a> {
     }
 
     pub fn set(&mut self, part: &str, content: impl Into<Vec<u8>>) {
-        self.changed.insert(part.to_owned(), Some(content.into()));
+        let content = Content::Bytes(content.into());
+        self.changed.insert(part.to_owned(), Some(content));
+    }
+
+    /// Sets a part that is compressed already.
+    pub fn set_packed(&mut self, part: &str, content: Packed) {
+        let content = Content::Packed(content);
+        self.changed.insert(part.to_owned(), Some(content));
     }
 
     pub fn remove(&mut self, part: &str) {
@@ -300,16 +325,24 @@ impl<'a> Package<'a> {
     /// Writes the package. Parts that did not change are copied as they are.
     pub fn save(&self) -> Result<Vec<u8>, String> {
         let failed = |e: zip::result::ZipError| format!("The file could not be written: {e}");
-        let too_large = |(name, content): (&String, &Option<Vec<u8>>)| {
+        const TOO_LARGE: &str = "The workbook would become too large to open again.";
+        let too_large = |(name, content): (&String, &Option<Content>)| {
             content
                 .as_ref()
-                .is_some_and(|c| c.len() > max_text_bytes(name))
+                .is_some_and(|c| c.len() > max_workbook_part_bytes(name))
         };
         if self.changed.iter().any(too_large) {
-            return Err("The workbook would become too large to open again.".into());
+            return Err(TOO_LARGE.into());
         }
         let mut writer = ZipWriter::new(Cursor::new(Vec::with_capacity(self.source.len())));
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let write = |writer: &mut ZipWriter<_>, name: &str, content: &Content| match content {
+            Content::Packed(packed) => packed.write(name, writer),
+            Content::Bytes(bytes) => {
+                writer.start_file(name, options).map_err(failed)?;
+                writer.write_all(bytes).map_err(|e| e.to_string())
+            }
+        };
         let mut written = HashSet::new();
         if self.archive.is_some() {
             let mut source = ZipArchive::new(Cursor::new(self.source)).map_err(failed)?;
@@ -319,10 +352,7 @@ impl<'a> Package<'a> {
                 match self.changed.get(&name) {
                     None => writer.raw_copy_file(entry).map_err(failed)?,
                     Some(None) => {}
-                    Some(Some(content)) => {
-                        writer.start_file(&name, options).map_err(failed)?;
-                        writer.write_all(content).map_err(|e| e.to_string())?;
-                    }
+                    Some(Some(content)) => write(&mut writer, &name, content)?,
                 }
                 written.insert(name);
             }
@@ -331,11 +361,14 @@ impl<'a> Package<'a> {
             if let Some(content) = content
                 && !written.contains(name)
             {
-                writer.start_file(name, options).map_err(failed)?;
-                writer.write_all(content).map_err(|e| e.to_string())?;
+                write(&mut writer, name, content)?;
             }
         }
-        Ok(writer.finish().map_err(failed)?.into_inner())
+        let bytes = writer.finish().map_err(failed)?.into_inner();
+        if bytes.len() > MAX_OOXML_COMPRESSED_BYTES {
+            return Err(TOO_LARGE.into());
+        }
+        Ok(bytes)
     }
 }
 

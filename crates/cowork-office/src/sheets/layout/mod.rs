@@ -94,7 +94,7 @@ fn visible_area(book: &Workbook, sheet: &Sheet, metrics: &Metrics) -> Option<Are
             s.fill.is_some() || edges.iter().any(Option::is_some)
         })
         .collect();
-    for (&row, data) in &sheet.rows {
+    for (row, data) in sheet.rows.iter() {
         let mut cells = data.cells.iter().filter(|(_, c)| {
             c.has_content() || shows.get(c.style as usize).copied().unwrap_or(false)
         });

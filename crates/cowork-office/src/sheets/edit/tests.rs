@@ -376,7 +376,10 @@ fn looks_and_sizes_are_applied() {
     assert!(sheet.column(3).unwrap().hidden);
     let fitted = sheet.column(2).unwrap().width.unwrap();
     assert!((5.0..12.0).contains(&fitted), "{fitted}");
-    assert_eq!((sheet.rows[&0].height, sheet.freeze), (Some(30.0), (1, 1)));
+    assert_eq!(
+        (sheet.rows.get(0).unwrap().height, sheet.freeze),
+        (Some(30.0), (1, 1))
+    );
 }
 
 #[test]
@@ -899,7 +902,7 @@ fn removing_a_filter_shows_only_the_rows_it_covered() {
         .rows
         .iter()
         .filter(|r| r.1.hidden)
-        .map(|r| *r.0)
+        .map(|r| r.0)
         .collect();
     assert_eq!(hidden, [19]);
 }

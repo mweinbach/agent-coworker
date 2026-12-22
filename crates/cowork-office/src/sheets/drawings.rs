@@ -246,7 +246,7 @@ pub fn read_comments(root: &Element, sheet: &mut Sheet) {
             author: author
                 .filter(|a| !a.starts_with("tc={"))
                 .unwrap_or_default(),
-            text: super::xlsx::unescape_text(text),
+            text: super::read_cells::unescape_text(text),
         });
     }
 }

@@ -14,9 +14,9 @@ use crate::sheets::formula::parse::parse;
 use crate::sheets::formula::rewrite::{rename_columns, to_file, uses_name, wrapping_shift};
 use crate::sheets::formula::token::{Tok, same_name, tokenize};
 use crate::sheets::model::{Area, MAX_COLS, Value, cell_name, col_name};
+use crate::sheets::read_cells::unescape_text;
 use crate::sheets::sheet_xml::ORDER;
 use crate::sheets::styles::{Change, to_hex};
-use crate::sheets::xlsx::unescape_text;
 use crate::sheets::xml::{Document, Element};
 
 pub const EMU_PER_POINT: f64 = 12_700.0;
@@ -326,7 +326,7 @@ impl Editor<'_> {
             let filter = xml.doc.root.child("autoFilter");
             let area = filter.and_then(|f| Area::parse(&f.attr("ref")?));
             if let Some(area) = area.filter(|a| a.top < a.bottom) {
-                for (_, data) in xml.rows.range_mut(area.top + 1..=area.bottom) {
+                for (_, data) in xml.rows_mut(area.top + 1..=area.bottom) {
                     // Rows a filter hid would stay out of sight for good.
                     data.element.remove_attr("hidden");
                 }

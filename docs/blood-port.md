@@ -1,8 +1,8 @@
 # Porting Cowork from Rust to Blood
 
-This is the order we'll move Cowork from Rust to [Blood](https://github.com/anomalyco/blood). The Blood code lives in `blood/`, next to `crates/`. Rust keeps shipping until a Blood piece passes the same tests on every platform we release for.
+This is the order we'll move Cowork from Rust to [Blood](https://github.com/anomalyco/blood). The Blood code lives in `blood/`, next to `crates/`. We're porting all of it, desktop app included. Rust keeps shipping until the Blood version passes the same tests.
 
-It's a big bet. `crates/` holds about 658,000 lines of Rust including tests, and Blood is a pre-alpha language at 0.0.19 with no compatibility promise before 1.0. So each step below ends in something we can check, and we can stop after any of them and keep what works.
+It's a big bet. `crates/` holds about 658,000 lines of Rust including tests, and Blood is a pre-alpha language at 0.0.19 with no compatibility promise before 1.0. So each step below ends in something we can check.
 
 ## Rules
 
@@ -11,6 +11,7 @@ It's a big bet. `crates/` holds about 658,000 lines of Rust including tests, and
 - Pin the Blood version. Upgrade it in its own PR, with no other changes.
 - Keep file formats, the database schema and the WebSocket protocol as they are. A user must be able to go back to the Rust build without losing data.
 - Don't port durable Task mode. It's deprecated.
+- macOS arm64 and Linux come first. Windows comes later, but write for it now: no POSIX-only calls in shared code, and put anything that differs by platform behind a Blood service. Rust keeps shipping on every platform the port hasn't reached.
 - Delete a Rust crate only after its Blood replacement has shipped in a release.
 
 Until the server moves, Rust calls Blood through a C library. We build all of our Blood code into one shared library with `blood build --emit cdylib --emit-header`. After that, the desktop app and the Blood server talk over the WebSocket protocol, as they do now, so neither needs to know what the other is written in.
@@ -19,7 +20,7 @@ Until the server moves, Rust calls Blood through a C library. We build all of ou
 
 | Step | What moves | Rust lines today |
 | --- | --- | --- |
-| 1 | Nothing. Prove Blood builds and loads on every platform we ship | 0 |
+| 1 | Nothing. Set up CI and call Blood from Rust | 0 |
 | 2 | `cowork-protocol` | 7,900 |
 | 3 | `cowork-js-vm`, and the compiler and runtime in `cowork-visualization`. This removes oxc | 13,100 for both crates |
 | 4 | AWS credentials and request signing | 1,700 |
@@ -28,19 +29,21 @@ Until the server moves, Rust calls Blood through a C library. We build all of ou
 | 7 | `cowork-sandbox`, `cowork-env`, `cowork-mcp`, `cowork-tools` | 93,900 |
 | 8 | `cowork-harness`, `cowork-server` | 192,800 |
 | 9 | `cowork-cli`, `cowork-release` | 7,400 |
-| 10 | Decide whether `cowork-desktop` moves at all | 222,600 |
+| 10 | `cowork-desktop`. Starts after step 2 and runs alongside the rest | 222,600 |
 
-### 1. Prove it runs everywhere we ship
+### 1. Set up CI and call Blood from Rust
 
-We release for macOS, Windows and Linux, each on arm64 and x86-64. Blood doesn't cover all six equally:
+Build `cowork.protocol` as a shared library and load it from a Rust test on macOS arm64, Linux x86-64 and Linux arm64. Add a CI job that installs the pinned Blood version and runs `blood check`, `blood lint` and `blood test`.
 
-- Windows x86-64 is experimental in 0.x. Windows arm64 cross-compiles, but Blood's docs say it has never run on real hardware.
+Add a Windows check to the same job. `blood build --emit ir --target x86_64-pc-windows-msvc` runs on Linux, and we've tried it on a small program. It doesn't link or run anything, but it fails when code can't compile for Windows, so we find out the day we write it.
+
+What we know about the platforms that come later:
+
+- Windows x86-64 is experimental in Blood 0.x. Windows arm64 cross-compiles, but Blood's docs say it has never run on real hardware.
 - Intel Macs are a cross-compile target only.
-- x86-64 builds need AVX2, so CPUs older than Intel Haswell or AMD Zen stop working.
+- Blood's x86-64 builds need AVX2, so CPUs older than Intel Haswell or AMD Zen won't run them. That includes Linux.
 
-Build `cowork.protocol` as a shared library, load it from a Rust test, and run that test on all six. Add a CI job that installs the pinned Blood version and runs `blood check`, `blood lint` and `blood test`.
-
-Done when all six pass. If Windows or Intel Mac can't, we either drop that platform or stop here. It's the cheapest place to find out.
+Done when the Rust test passes on all three first platforms and the Windows compile check passes.
 
 ### 2. Protocol
 
@@ -67,7 +70,7 @@ The Blood type stripper only erases types. It rejects enums, parameter propertie
 
 We don't need a general replacement for oxc. We need one parser for the JavaScript, TypeScript and JSX that models write for us, with good line numbers in errors. The code that repairs half-streamed UI is already ours and ports directly.
 
-The Windows build is missing too. Psychoscript's build script supports only macOS and Linux, and its C library has no Windows link settings.
+Psychoscript's build script supports only macOS and Linux, and its C library has no Windows link settings. We'll need to add those when Windows comes up.
 
 Done when the existing tests for both crates pass against the Blood library, a set of real workflow and UI scripts gives the same results from both compilers, and nothing in `Cargo.toml` mentions oxc.
 
@@ -93,15 +96,28 @@ Done when the Bedrock tests pass, each source has signed a real request at least
 
 `cowork-config` comes first because almost everything depends on it. `cowork-inference` is mostly pure code: stream parsing, partial JSON and pricing.
 
-For storage, keep the real SQLite and call its C library from Blood. Blood has its own SQLite, `bsqlite`, but it doesn't support `WITH RECURSIVE`, which `crates/cowork-storage/src/session_db.rs` uses twice. On Windows its writers also lock the database until they close it. People's chat history is in that file, so this isn't where we try a new database engine.
+For storage we use `bsqlite`, Blood's own SQLite. We tried version 0.0.19 on Linux against a database that `cowork-storage` had just created, with all 29 schema versions applied:
+
+- It read the database and its integrity check passed.
+- It wrote a row, and the Rust code then reopened the file. SQLite's own integrity check passed too.
+- It created our full schema, 31 tables and 65 indexes, in a new file.
+
+One thing we use is missing. `bsqlite` has no `WITH RECURSIVE`, and `crates/cowork-storage/src/session_db.rs` uses it twice to find a session's descendants. Replace both with a loop that looks up one level of children at a time, inside the same transaction. If we want more later, we add it on top of `bsqlite` or send it upstream.
+
+Two rules while both languages are in use:
+
+- Never open the same database with `rusqlite` and `bsqlite` in one process. Blood's docs rule it out. So storage doesn't go into the Rust app through the C library. It waits for the Blood server in step 8.
+- On Windows, `bsqlite` writers lock the whole database until they close it. Sort that out before the Windows port.
 
 Done when the Blood and Rust builds can each open a database the other wrote, including one left behind by a crash.
 
 ### 6. Providers
 
-This step depends on TLS. Blood's TLS and cryptography are unaudited, and Blood's own docs say not to use them in production. Our provider traffic carries API keys. So we call an audited TLS library through C and keep Blood's HTTP code on top.
+We use Blood's own TLS for now. Its docs call it unaudited and say not to use it in production, so treat it as a stand-in. Later we replace it with each system's TLS, through a small shim per platform: Apple's on macOS, Schannel on Windows and OpenSSL on Linux.
 
-Blood makes that possible in part. Its streaming client, `http.HttpStream`, takes TLS as a replaceable service. Its simpler client and its HTTP/2 socket call Blood's TLS directly, so we avoid both. The HTTP client also dials IPv4 only, which needs fixing for people on IPv6-only networks. Check HTTP proxy support before starting.
+To make that swap easy, reach TLS only through the `http.Tls` service, which `http.HttpStream` uses. We then write a new layer for that service and nothing else changes. Blood's simpler client, `http.ClientFetch`, and its HTTP/2 socket call Blood's TLS directly, so avoid both.
+
+Blood's HTTP client also dials IPv4 only, which needs fixing for people on IPv6-only networks. Check HTTP proxy support before starting.
 
 Port one provider and run it for real before the other fifteen.
 
@@ -109,9 +125,9 @@ Done when recorded streams from every provider produce the same events in both v
 
 ### 7. Sandbox, environment, MCP and tools
 
-The sandbox is what stops a model's shell command from writing where it shouldn't, so it gets its own security review. On Windows we use Microsoft's `mxc-sdk`, which is a Rust crate. Keep that part as a small Rust program that Blood starts, unless Microsoft ships a C library.
+The sandbox is what stops a model's shell command from writing where it shouldn't, so it gets its own security review. On Windows we use Microsoft's `mxc-sdk`, which is a Rust crate. When Windows comes up, keep that part as a small Rust program that Blood starts, unless Microsoft ships a C library.
 
-Done when the sandbox tests pass on all three operating systems and the tool tests give the same output.
+Done when the sandbox tests pass on macOS and Linux and the tool tests give the same output.
 
 ### 8. Harness and server
 
@@ -121,15 +137,37 @@ The tests are ready. `COWORK_TEST_SERVER_BINARY` points our TypeScript integrati
 
 Done when those tests pass on the Blood server, the Rust desktop app and the mobile app both work with it, and it has run as an opt-in for at least one release. Then it becomes the default, with the Rust server kept as a fallback for one more release.
 
+Open question: does system TLS have to land before the Blood server becomes the default? From then on, everyone's API keys go through it.
+
 ### 9. CLI and release tools
 
 These are small and depend on everything above.
 
 ### 10. Desktop
 
-Don't assume this one happens. The desktop app is a third of the codebase. It's built on Rune, it works, and it only talks to the server through the protocol. Blood's `ui` would also have to match Rune on text editing, accessibility, embedded web views and three operating systems.
+This is the biggest piece, a third of the codebase. It only talks to the server through the protocol, so it doesn't have to wait for the server. Start it once step 2 gives us the protocol types, and run it against the Rust server until step 8.
 
-When step 8 has shipped, build one real screen in Blood and compare. If it isn't clearly better, the desktop app stays in Rust.
+Build it in this order:
+
+1. A window, the protocol client and starting the server.
+2. The sidebar and a chat you can read, with streaming Markdown in a virtual list.
+3. The composer, approvals and attachments. From here we can use it ourselves.
+4. Settings, onboarding and provider sign-in.
+5. File previews and Office viewers.
+6. Generated UI and visualizations, using the compiler from step 3.
+7. Updater, crash reports and packaging.
+
+Blood's `ui` has text editing, accessibility, virtual lists and GPU rendering. In 0.0.19 these pieces are missing or partial:
+
+- Linux has no file dialogs or notifications. `ui.desktop` is a stub there.
+- We found no system tray and no spell checking on any platform.
+- `ui` doesn't build on Linux when added with `blood pkg add`, because Blood blocks inline assembly in fetched packages. Copying the package into our workspace works.
+
+We build these ourselves or send them upstream.
+
+Keep the Rust app's `--scene` snapshots as the reference for how each screen should look.
+
+Done when every screen in the Rust app has a Blood version, it's at least as fast on the `ui_perf` cases, and it has shipped as an opt-in for one release.
 
 ## What replaces what
 
@@ -140,10 +178,11 @@ When step 8 has shipped, build one real screen in Blood and compare. If it isn't
 | AWS SDK crates | Our own |
 | serde, schemars | `std.json` derives, plus our own schema export |
 | reqwest, axum, tokio-tungstenite | Blood's `http` |
-| rustls, aws-lc-rs | An audited C library. Never Blood's own crypto for provider keys, pairing or release signing |
-| rusqlite | SQLite's C library |
+| rustls, aws-lc-rs | Blood's `tls` and `std.crypto` for now. System TLS later |
+| rusqlite | Blood's `bsqlite` |
+| Rune | Blood's `ui`, plus the missing pieces listed in step 10 |
 | serde-saphyr, zip, quick-xml, regex, notify | Blood's `yaml`, `zip`, `xml`, `regex` and `watch` |
-| resvg | Undecided. It stays in Rust with the desktop app for now |
+| resvg | Blood's `svg`, with the desktop app |
 | mxc-sdk | A small Rust helper program on Windows |
 
 Names in the right column exist in Blood 0.0.19. We haven't tested most of them against our own inputs, and each step has to.
@@ -151,13 +190,12 @@ Names in the right column exist in Blood 0.0.19. We haven't tested most of them 
 ## Open pull requests that affect this
 
 - [mweinbach/agent-coworker#409](https://github.com/mweinbach/agent-coworker/pull/409) moves HTML visualizations to a web view. Its branch predates the current generated UI compiler, so merge or close it before step 3 touches `cowork-visualization`.
-- [mweinbach/agent-coworker#412](https://github.com/mweinbach/agent-coworker/pull/412) adds about 312,000 lines, including native Office editors. If it merges, redo the sizes above and decide whether that code moves.
+- [mweinbach/agent-coworker#412](https://github.com/mweinbach/agent-coworker/pull/412) adds about 312,000 lines, including native Office editors. If it merges, redo the sizes above and add that code to steps 7 and 10.
 
-## When to stop
+## When to pause
 
-Stop and rethink if any of these happen:
+Stop adding new Blood code and sort it out if any of these happen:
 
-- A platform we ship can't pass step 1.
 - A Blood upgrade takes more than a week to absorb, or two in a row do.
 - We hit a compiler bug that produces wrong code without an error, and it isn't fixed upstream in the next release.
-- Steps 2 and 3 are done and the Blood code isn't easier to work in than the Rust it replaced. By then we'll have ported about 20,000 lines and can judge from real code.
+- The Blood and Rust builds disagree about a user's data.

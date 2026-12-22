@@ -556,7 +556,8 @@ fn show_sample_document(state: &mut AppState, edit: bool) {
 
 /// The slide editor with a small deck, or the one in `COWORK_SCENE_SLIDES_FILE`.
 /// `COWORK_SCENE_SLIDES` poses it: `select`, `type`,
-/// `insert`, `layout`, `fill`, `arrange`, `shape-menu`, `slides`, `save`, or `show` for the slide show.
+/// `insert`, `layout`, `fill`, `arrange`, `shape-menu`, `slides`, `save`, `transitions`, or `show`
+/// for the slide show.
 /// `COWORK_SCENE_FILE` names a presentation to open instead.
 fn scene_slides_editor(state: &mut AppState) {
     scene_comparison(state);
@@ -2078,6 +2079,8 @@ fn restore_dev_state(state: &mut AppState, bytes: Vec<u8>) {
 
 /// Launches the native Cowork desktop app.
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    native::bundled_media::use_bundled_media();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init()

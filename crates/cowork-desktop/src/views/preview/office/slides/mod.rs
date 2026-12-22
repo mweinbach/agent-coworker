@@ -28,7 +28,7 @@ use self::effects::{Panel, Rehearsal};
 use self::media::{Finding, Place, Preview};
 use self::show::Show;
 use self::view::Menu;
-use self::worker::{Load, Loaded, Picture, Want, Worker};
+use self::worker::{Goal, Load, Loaded, Picture, Want, Worker};
 use super::{MAX_FILE_BYTES, OfficeEditor};
 use crate::state::AppState;
 use crate::views::preview::pdf::waker_for;
@@ -117,6 +117,8 @@ pub(super) struct DeckEditor {
     menu: Option<Menu>,
     error: Option<String>,
     show: Option<Box<Show>>,
+    /// Every transition side by side, for a scene.
+    gallery: Option<Box<show::Gallery>>,
     /// Where files that the presentation links to are.
     place: Place,
     motion: Option<SlideMotion>,
@@ -263,6 +265,7 @@ impl DeckEditor {
             menu: None,
             error: None,
             show: None,
+            gallery: None,
             place: Place::default(),
             motion: None,
             finding: None,
@@ -889,14 +892,15 @@ impl DeckEditor {
 
     // Pictures
 
-    /// Reads a picture, video, or sound that the user chose, to put it on the slide.
-    fn load(&mut self, path: PathBuf) {
+    /// Reads a file that the user chose.
+    fn load(&mut self, path: PathBuf, goal: Goal) {
         // Text and settings need a little room too.
         let most = MAX_FILE_BYTES - MAX_FILE_BYTES / 16;
         let file = Load {
             path,
             place: self.place.clone(),
             room: most.saturating_sub(self.now.deck.weight()) as u64,
+            goal,
         };
         self.worker.load(file, None);
     }
@@ -965,6 +969,15 @@ impl DeckEditor {
                 stamp,
                 motion,
             });
+        }
+        // New bookmarks do not end what plays.
+        if let (Some(open), Some(own)) = (&mut self.preview, &self.motion) {
+            let mut media = own.motion.media.iter();
+            if own.slide == open.of.slide
+                && let Some(new) = media.find(|m| m.shape == open.of.media.shape)
+            {
+                open.mark(new);
+            }
         }
         let is_here = |of: &Finding| {
             let own = self.motion.as_ref().filter(|m| m.slide == of.slide);
@@ -1057,6 +1070,9 @@ impl DeckEditor {
             match file {
                 Loaded::Picture(path, bytes) => self.place_picture(&path, bytes),
                 Loaded::Media(path, added) => self.place_media(&path, added),
+                Loaded::Sound(path, op, bytes) => self.place_sound(&path, op, bytes),
+                Loaded::Captions(path, op, bytes) => self.place_captions(&path, op, bytes),
+                Loaded::Cover(op, picture) => self.place_cover(op, picture),
             }
         }
         if let Some((of, source)) = done.media.filter(|(of, _)| of.slide == self.slide) {
@@ -1157,6 +1173,10 @@ pub(super) fn pose(s: &mut AppState, pose: &str) {
                 e.panel.is_open = true;
             }
             "show" => e.show = Some(Box::new(Show::new())),
+            "transitions" => {
+                let names = std::env::var("COWORK_SCENE_TRANSITIONS").unwrap_or_default();
+                e.gallery = Some(Box::new(show::Gallery::new(e, &names)));
+            }
             _ => {}
         }
     });

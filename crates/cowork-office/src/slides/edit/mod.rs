@@ -31,6 +31,7 @@ pub use self::typing::Source;
 
 use super::deck::{Deck, Placeholder, SlideRef};
 use super::draw::{DrawOptions, ShapeBox, can_draw, shape_id};
+use super::motion::sound::STOP;
 use super::text::Fit;
 use super::xml::{Element, Node, XmlDoc};
 use crate::render::Rect;
@@ -117,26 +118,25 @@ pub(super) struct Editor<'a> {
     before: HashMap<String, Vec<ShapeBox>>,
 }
 
-/// The pictures and decks that operations, or the outline of a new deck, name.
+/// The pictures, sounds, and decks that operations, or the outline of a new deck, name.
 pub fn file_paths(value: &Value) -> Vec<String> {
     fn collect(value: &Value, out: &mut Vec<String>) {
         match value {
             Value::Array(list) => list.iter().for_each(|v| collect(v, out)),
-            // The path of an animation is a line on the slide.
-            Value::Object(map)
-                if matches!(
-                    map.get("op").and_then(Value::as_str),
-                    Some("add_animation" | "change_animation")
-                ) => {}
             Value::Object(map) => {
+                let op = map.get("op").and_then(Value::as_str);
+                let is_animation = matches!(op, Some("add_animation" | "change_animation"));
                 for (key, value) in map {
+                    let is_file = |value: &str| match key.as_str() {
+                        // The path of an animation is a line on the slide.
+                        "path" => !is_animation,
+                        "picture" | "poster" | "from_file" => true,
+                        "sound" => op.is_some() && !matches!(value, "none" | STOP),
+                        "captions" => op.is_some() && value != "none",
+                        _ => false,
+                    };
                     match value.as_str() {
-                        Some(path)
-                            if matches!(
-                                key.as_str(),
-                                "path" | "picture" | "poster" | "from_file"
-                            ) =>
-                        {
+                        Some(path) if is_file(path) => {
                             if !out.iter().any(|p| p == path) {
                                 out.push(path.to_owned());
                             }

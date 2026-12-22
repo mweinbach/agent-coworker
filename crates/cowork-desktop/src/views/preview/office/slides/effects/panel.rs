@@ -2,18 +2,21 @@
 
 use std::ops::RangeInclusive;
 
-use cowork_office::slides::{Class, Media, MediaFile, Row, Step, TRANSITIONS, Timeline};
+use cowork_office::slides::{
+    Cause, Class, Media, MediaFile, Row, Sound, Step, Timeline, TransitionInfo,
+};
 use rune::{Color, Cursor, El, Icon, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{ControlSize, Kit, NumberField, NumberFieldState, Slider, glyphs};
 use serde_json::{Value, json};
 
 use super::menus::{self, Choice, open};
-use super::{DeckEditor, Field, is_listed};
+use super::{DeckEditor, Field, SoundOf, is_listed};
 use crate::state::AppState;
 use crate::theme::{ThemeTokens, layout};
 use crate::views::base::{
     self, PaneHeader, SelectTrigger, ToolbarButton, checkbox_label, secondary_button,
 };
+use crate::views::preview::office::slides::media::{choose_captions, clock};
 use crate::views::preview::office::slides::show::Moves;
 use crate::views::preview::office::slides::view::Menu;
 use crate::views::preview::office::slides::{PLAY, SlideMotion, editor, keys, with};
@@ -109,7 +112,10 @@ pub(super) fn reveal(s: &mut AppState, tx: &mut Tx) {
 
 fn header(e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
     let is_playing = e.rehearsal.is_some();
-    let has_steps = |m: &SlideMotion| !m.motion.timeline.steps.is_empty();
+    let has_steps = |m: &SlideMotion| {
+        let motion = &m.motion;
+        !(motion.timeline.steps.is_empty() && motion.inherited.steps.is_empty())
+    };
     let has_motion = e.transition().is_some() || e.motion.as_ref().is_some_and(has_steps);
     let (icon, name) = if is_playing {
         (&STOP, "Stop")
@@ -313,7 +319,7 @@ fn transition(e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
             t,
         ));
     }
-    if let Some(own) = own.filter(|own| own.kind.is_some() && own.name != "cut") {
+    if let Some(own) = own.filter(|own| own.duration > 0.0) {
         let number = Number::seconds(
             Field::Transition,
             "Duration",
@@ -326,6 +332,16 @@ fn transition(e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
         };
         out = out.child(number.build(e, k, t, |e, seconds| {
             e.change_transition(json!({ "duration": seconds }), false);
+        }));
+    }
+    let sound = own.and_then(|own| own.sound.as_ref());
+    let now = menus::sound(sound);
+    let menu = Choice::Sound(SoundOf::Transition);
+    out = out.child(choice(e, "Sound", now, menu, k, t));
+    if let Some(Sound::Play { loops, .. }) = sound {
+        let loops = *loops;
+        out = out.child(check("Loop until the next sound", loops, k, t, move |e| {
+            e.change_transition(json!({ "loop_sound": !loops }), false);
         }));
     }
     let goes_on = own.is_none_or(|own| own.on_click);
@@ -351,7 +367,7 @@ fn transition(e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
         e.change_transition(op, false);
     }));
     // Another program's transition stays where it is, but it cannot be made again.
-    let is_known = own.is_none_or(|own| TRANSITIONS.iter().any(|(name, ..)| *name == own.name));
+    let is_known = own.is_none_or(|own| TransitionInfo::of(&own.name).is_some());
     out.child(
         row().child(
             secondary_button("Use for all slides")
@@ -406,7 +422,7 @@ fn effect_words(own: &Row<'_>) -> String {
     out
 }
 
-fn shape_name(e: &DeckEditor, id: &str) -> String {
+pub(super) fn shape_name(e: &DeckEditor, id: &str) -> String {
     let own = e.shape(id).map(|shape| shape.name.clone());
     own.unwrap_or_else(|| "Shape".into())
 }
@@ -435,14 +451,22 @@ fn animations(e: &DeckEditor, k: &Kit, t: &ThemeTokens) -> El {
     let Some(motion) = &e.motion else {
         return out;
     };
+    if !motion.motion.inherited.is_empty() {
+        let words = "The layout of this slide has animations too. They play before the ones here.";
+        out = out.child(hint(words, t).key("slides-motion-inherited"));
+    }
     let mut list = col().w_full().gap(2.0);
     let mut trigger = None;
     for (i, own) in rows.iter().enumerate().filter(|(_, own)| is_listed(own)) {
         let number = i + 1;
         if own.trigger != trigger
-            && let Some(shape) = own.trigger
+            && let Some(cause) = own.trigger
         {
-            let words = format!("On a click on {}", shape_name(e, shape));
+            let name = shape_name(e, &cause.shape);
+            let words = match &cause.bookmark {
+                None => format!("On a click on {name}"),
+                Some(bookmark) => format!("When {name} gets to {bookmark}"),
+            };
             list = list.child(hint(words, t).font(t.caption).pt(layout::SPACE_XS));
         }
         trigger = own.trigger;
@@ -558,7 +582,11 @@ fn settings(e: &DeckEditor, number: usize, own: &Row<'_>, k: &Kit, t: &ThemeToke
         out = out.child(color(e, first.color().map(slide_color), t));
     }
     let start = match own.trigger {
-        Some(shape) => format!("On {}", shape_name(e, shape)),
+        Some(Cause {
+            bookmark: Some(name),
+            ..
+        }) => format!("At {name}"),
+        Some(cause) => format!("On {}", shape_name(e, &cause.shape)),
         None => menus::start(first.start).into(),
     };
     out = out.child(choice(e, "Start", start, Choice::Start, k, t));
@@ -571,6 +599,21 @@ fn settings(e: &DeckEditor, number: usize, own: &Row<'_>, k: &Kit, t: &ThemeToke
         );
         out = out.child(duration.build(e, k, t, move |e, seconds| {
             change(e, json!({ "duration": seconds }));
+        }));
+    }
+    if kind.is_some_and(|(kind, _)| kind.can_bounce()) {
+        let swing = Number::seconds(
+            Field::Bounce,
+            "Bounce end",
+            "Seconds of bouncing at the end",
+            Some(first.bounce * first.pace.duration),
+        );
+        let swing = Number {
+            range: 0.0..=f64::from(first.pace.duration * 0.95),
+            ..swing
+        };
+        out = out.child(swing.build(e, k, t, move |e, seconds| {
+            change(e, json!({ "bounce_end": seconds }));
         }));
     }
     let delay = Number::seconds(
@@ -591,10 +634,32 @@ fn settings(e: &DeckEditor, number: usize, own: &Row<'_>, k: &Kit, t: &ThemeToke
             k,
             t,
         ));
+        let now = menus::sound(first.sound.as_ref());
+        let menu = Choice::Sound(SoundOf::Animation);
+        out = out.child(choice(e, "Sound", now, menu, k, t));
         let has_text = e
             .shape(&first.shape)
             .is_some_and(|s| matches!(s.kind, "shape" | "text"));
         let is_split = own.is_by_paragraph();
+        if has_text && kind.is_some() {
+            let spread = own.spread();
+            let now = menus::text_by(spread.map(|spread| spread.unit));
+            out = out.child(choice(e, "Text", now.into(), Choice::Text, k, t));
+            if let Some(spread) = spread {
+                let gap = Number {
+                    field: Field::TextDelay,
+                    name: "Each after",
+                    label: "Delay between words or letters",
+                    now: Some(spread.gap / first.pace.duration.max(0.001) * 100.0),
+                    range: 0.0..=100.0,
+                    step: 5.0,
+                    unit: "%",
+                };
+                out = out.child(gap.build(e, k, t, move |e, share| {
+                    change(e, json!({ "text_delay": share }));
+                }));
+            }
+        }
         if kind.is_some() && (has_text || is_split) {
             out = out.child(check("By paragraph", is_split, k, t, move |e| {
                 change(e, json!({ "by_paragraph": !is_split }));
@@ -724,12 +789,9 @@ fn playback(e: &DeckEditor, media: &Media, k: &Kit, t: &ThemeTokens) -> El {
             e.change_media(json!({ field: !is_on }));
         }));
     }
-    // Only a file inside the presentation can say which part of it plays.
-    if !matches!(media.file, MediaFile::Inside(_)) {
-        return out.child(hint(
-            "This file is outside the presentation, so it can't be trimmed.",
-            t,
-        ));
+    // A file that is missing or online does not play here.
+    if !matches!(media.file, MediaFile::Inside(_) | MediaFile::Linked(_)) {
+        return out;
     }
     for (field, name, label, op, now) in [
         (
@@ -769,5 +831,109 @@ fn playback(e: &DeckEditor, media: &Media, k: &Kit, t: &ThemeTokens) -> El {
             e.change_media(json!({ op: seconds }));
         }));
     }
-    out
+    out.child(moments(e, media, k, t))
+        .child(captions(media, k, t))
+}
+
+/// The languages of the captions, and the buttons that add or remove them.
+fn captions(media: &Media, k: &Kit, t: &ThemeTokens) -> El {
+    let names = media.captions.iter().map(|own| {
+        let known = [&own.label, &own.language];
+        let known = known.into_iter().find(|name| !name.is_empty());
+        known.map_or("Captions", |name| name.as_str())
+    });
+    let names = names.collect::<Vec<_>>().join(", ");
+    let add = secondary_button("Add captions")
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            if let Some(op) = with(s, |e| e.media_op()).flatten() {
+                choose_captions(op, tx);
+            }
+        })
+        .build(k)
+        .key("slides-motion-add-captions");
+    let remove = ToolbarButton::new(&glyphs::CLOSE, "Remove captions")
+        .muted(true)
+        .on_click(|s| {
+            with(s, |e| e.change_media(json!({ "captions": "none" })));
+        })
+        .build(k, t)
+        .key("slides-motion-remove-captions");
+    let has_captions = !names.is_empty();
+    let list = has_captions.then(|| {
+        let names = text(names).font(t.ui_small).color(t.text_base).truncate();
+        row()
+            .w_full()
+            .center_y()
+            .child(names.grow(1.0).min_w(0.0))
+            .child(remove)
+    });
+    let title = has_captions.then(|| hint("Captions", t).font(t.caption));
+    col()
+        .key("slides-motion-captions")
+        .w_full()
+        .gap(layout::SPACE_SM)
+        .children(title)
+        .children(list)
+        .child(row().child(add))
+}
+
+/// The bookmarks, and what can be done with the moment at which the editor plays the file.
+fn moments(e: &DeckEditor, media: &Media, k: &Kit, t: &ThemeTokens) -> El {
+    let title = (!media.bookmarks.is_empty()).then(|| hint("Bookmarks", t).font(t.caption));
+    let own = col()
+        .key("slides-motion-bookmarks")
+        .w_full()
+        .gap(layout::SPACE_SM)
+        .children(title);
+    let own = own.children(media.bookmarks.iter().map(|own| {
+        let name = own.name.clone();
+        let remove = ToolbarButton::new(&glyphs::CLOSE, format!("Remove {name}"))
+            .muted(true)
+            .on_click(move |s| {
+                with(s, |e| e.remove_bookmark(&name));
+            })
+            .build(k, t)
+            .key(format!("slides-motion-unmark-{}", own.name));
+        let time = clock(f64::from(own.at - media.trim.0));
+        row()
+            .key(format!("slides-motion-bookmark-{}", own.name))
+            .w_full()
+            .center_y()
+            .gap(layout::SPACE_SM)
+            .child(text(time).font(t.ui_small).color(t.text_muted))
+            .child(
+                text(own.name.clone())
+                    .font(t.ui_small)
+                    .color(t.text_base)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(remove)
+    }));
+    let Some(at) = e.moment(media) else {
+        let words = "Play it and pause to add a bookmark, where an animation can start.";
+        return own.child(hint(words, t).key("slides-motion-how"));
+    };
+    let action = |words: String, key: &'static str, work: fn(&mut DeckEditor)| {
+        let button = secondary_button(words)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut AppState| {
+                with(s, work);
+            })
+            .build(k)
+            .key(key);
+        row().key(format!("{key}-line")).child(button)
+    };
+    let mark = format!("Add a bookmark at {}", clock(at));
+    let cover = media.is_video.then(|| {
+        action(
+            "Use this moment as the picture".into(),
+            "slides-motion-cover",
+            DeckEditor::choose_cover,
+        )
+    });
+    own.child(action(mark, "slides-motion-mark", DeckEditor::add_bookmark))
+        .children(cover)
 }

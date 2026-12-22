@@ -1049,6 +1049,7 @@ dependencies = [
  "rune-markdown",
  "rune-notify",
  "rune-update",
+ "rune-wgsl",
  "serde",
  "serde_json",
  "sha2",
@@ -5326,6 +5327,7 @@ dependencies = [
  "rune-image",
  "rune-objc",
  "rune-staging",
+ "rune-wgsl",
  "rune-win32",
 ]
 
@@ -5423,6 +5425,7 @@ dependencies = [
  "rune-paint",
  "rune-present",
  "rune-staging",
+ "rune-wgsl",
  "rune-win32",
  "web-sys",
 ]
@@ -5735,6 +5738,11 @@ dependencies = [
 [[package]]
 name = "rune-webp"
 version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=d525746df3cf35fdf6750bd2aba2d673360559ea#d525746df3cf35fdf6750bd2aba2d673360559ea"
+
+[[package]]
+name = "rune-wgsl"
+version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=d525746df3cf35fdf6750bd2aba2d673360559ea#d525746df3cf35fdf6750bd2aba2d673360559ea"
 
 [[package]]

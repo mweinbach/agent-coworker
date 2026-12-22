@@ -129,7 +129,7 @@ pub fn drop_animations(timing: &mut Element, gone: &[String]) {
     fn targets(e: &Element, gone: &[String]) -> bool {
         let mut hit = false;
         e.walk(&mut |e| {
-            hit |= e.is("spTgt")
+            hit |= matches!(e.local(), "spTgt" | "bmkTgt")
                 && e.attr("spid")
                     .is_some_and(|id| gone.iter().any(|g| g == id));
         });

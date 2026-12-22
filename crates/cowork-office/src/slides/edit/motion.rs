@@ -2,18 +2,21 @@
 
 use serde_json::{Value, json};
 
+use super::clip::{Brought, Origin};
 use super::{Args, Editor, Named, element_of, shape_paths};
+use crate::slides::motion::form::timing_of;
 use crate::slides::motion::presets::Wish;
-use crate::slides::motion::transition::NewTransition;
+use crate::slides::motion::transition::{NewTransition, find as find_transition};
 use crate::slides::motion::write::{
-    Entry, clear, entries, new_effect, next_group, put_entries, sequence, set_repeat, stretch,
+    Entry, clear, entries, new_effect, next_group, put_entries, sequence, set_bounce, set_repeat,
+    set_spread, stretch,
 };
-use crate::slides::motion::{Class, Effect, EffectKind, Part, Row, Start, Timeline};
+use crate::slides::motion::{Cause, Class, Effect, EffectKind, Part, Row, Start, Timeline, Unit};
 use crate::slides::xml::Element;
 
 /// One line of the animation list, with where its effects are in their sequence.
 struct Place {
-    trigger: Option<String>,
+    trigger: Option<Cause>,
     from: usize,
     count: usize,
 }
@@ -89,6 +92,79 @@ impl Timing {
             }
             if let Some(repeat) = self.repeat {
                 set_repeat(entry, repeat);
+            }
+        }
+    }
+}
+
+/// How words, letters, and the end of a movement are timed. What is `None` stays.
+struct Detail {
+    /// `Some(None)` moves the text as one.
+    spread: Option<Option<(Unit, f32)>>,
+    /// The share of the time that it swings.
+    bounce: Option<f32>,
+}
+
+impl Detail {
+    /// `old` is how the effect was, and `kind` and `seconds` how it will be.
+    fn read(
+        args: &Args<'_>,
+        old: Option<&Row<'_>>,
+        kind: Option<EffectKind>,
+        seconds: f32,
+    ) -> Result<Self, String> {
+        let units = Unit::ALL.map(Unit::name);
+        let unit = args.choice("text_by", &["whole", units[0], units[1]])?;
+        let delay = args.size("text_delay")?;
+        if delay.is_some_and(|share| share > 100.0) {
+            return Err("'text_delay' is in percent and can be at most 100.".into());
+        }
+        let was = old.and_then(|row| {
+            let own = row.spread()?;
+            let length = row.first().pace.duration;
+            Some((own.unit, if length > 0.0 { own.gap / length } else { 0.1 }))
+        });
+        // An effect that is new here goes through the text in its own way.
+        let old_kind = old.and_then(Row::kind).map(|(kind, _)| kind.name);
+        let usual = kind.filter(|kind| Some(kind.name) != old_kind);
+        let usual = usual.and_then(EffectKind::spread);
+        let chosen = Unit::ALL.into_iter().find(|u| Some(u.name()) == unit);
+        let spread = match (unit, delay) {
+            (None, None) => usual.map(Some),
+            (Some("whole"), _) => Some(None),
+            _ => {
+                let was = was.or(usual);
+                let unit = chosen.or(was.map(|(unit, _)| unit));
+                let unit = unit.ok_or("Give 'text_by', word or letter, with 'text_delay'.")?;
+                let share = delay.map(|share| share / 100.0);
+                let share = share.or(was.map(|(_, share)| share)).unwrap_or(0.1);
+                Some(Some((unit, share)))
+            }
+        };
+        let can_bounce = kind.is_some_and(EffectKind::can_bounce);
+        let bounce = match args.size("bounce_end")? {
+            Some(own) if own > 0.0 && !can_bounce => {
+                return Err("'bounce_end' is only for fly, spin, grow_shrink, and paths.".into());
+            }
+            Some(own) if own > seconds => {
+                return Err("'bounce_end' can't take longer than the animation.".into());
+            }
+            Some(own) => Some((own / seconds.max(0.001)).min(0.95)),
+            None => {
+                let was = old.map(|row| row.first().bounce);
+                was.filter(|share| *share > 0.0 && can_bounce)
+            }
+        };
+        Ok(Self { spread, bounce })
+    }
+
+    fn write(&self, entries: &mut [Entry]) {
+        for entry in entries {
+            if let Some(spread) = self.spread {
+                set_spread(entry, spread);
+            }
+            if let Some(share) = self.bounce {
+                set_bounce(entry, share);
             }
         }
     }
@@ -190,7 +266,7 @@ impl Editor<'_> {
         &self,
         part: &str,
         timeline: &Timeline,
-        trigger: Option<&str>,
+        trigger: Option<&Cause>,
     ) -> Result<Vec<Entry>, String> {
         let doc = self.deck.package.xml(part)?;
         match sequence(&doc.root, trigger) {
@@ -284,34 +360,91 @@ impl Editor<'_> {
         }
         timing.start.get_or_insert(Start::Click);
         let parts = self.parts(&part, &id, args.flag("by_paragraph")? == Some(true))?;
-        let trigger = match args.get("trigger") {
-            Some(value) => Some(self.shape_at(args, value)?.1),
-            None => None,
-        };
+        let trigger = self.cause(args, &part, None)?;
         let mut new = self.effects(&part, &id, &wish, &parts, None)?;
         timing.write(&mut new, wish.seconds);
+        Detail::read(args, None, Some(wish.kind), wish.seconds)?.write(&mut new);
+        self.give_sound(args, &part, &mut new)?;
         let timeline = self.timeline(&part)?;
-        let mut list = self.entries(&part, &timeline, trigger.as_deref())?;
+        let mut list = self.entries(&part, &timeline, trigger.as_ref())?;
         let at = match args.count("position")? {
             None => list.len(),
-            Some(position) => row_start(&timeline, trigger.as_deref(), position, list.len())?,
+            Some(position) => row_start(&timeline, trigger.as_ref(), position, list.len())?,
         };
         list.splice(at..at, new);
-        put_entries(self.root(&part)?, trigger.as_deref(), list)?;
+        put_entries(self.root(&part)?, trigger.as_ref(), list)?;
+        self.settle(&part, trigger.as_ref())?;
         self.remember(args, Named::Shape(part.clone(), id.clone()))?;
-        self.told(&part, trigger.as_deref(), at)
+        self.told(&part, trigger.as_ref(), at)
+    }
+
+    /// Writes the waits again, once it is known how long repeats, words, and letters take.
+    fn settle(&mut self, part: &str, trigger: Option<&Cause>) -> Result<(), String> {
+        let timeline = self.timeline(part)?;
+        let list = self.entries(part, &timeline, trigger)?;
+        put_entries(self.root(part)?, trigger, list)
+    }
+
+    /// What starts an animation when it is not the next click. `old` is what did before.
+    fn cause(
+        &self,
+        args: &Args<'_>,
+        part: &str,
+        old: Option<&Cause>,
+    ) -> Result<Option<Cause>, String> {
+        let bookmark = args.text("bookmark")?;
+        let shape = match (args.get("trigger"), bookmark, old) {
+            (None, None, old) => return Ok(old.cloned()),
+            (Some(value), None, _) if value == "none" => return Ok(None),
+            (Some(value), ..) => self.shape_at(args, value)?.1,
+            (None, Some(_), Some(old)) => old.shape.clone(),
+            (None, Some(_), None) => {
+                return Err("Give the video or sound that has the bookmark in 'trigger'.".into());
+            }
+        };
+        if let Some(name) = bookmark {
+            let media = self.media_of(part, &shape)?;
+            if !media.bookmarks.iter().any(|own| own.name == name) {
+                return Err(format!(
+                    "This video or sound has no bookmark '{name}'. Set its bookmarks with set_media first."
+                ));
+            }
+        }
+        Ok(Some(Cause {
+            shape,
+            bookmark: bookmark.map(str::to_owned),
+        }))
     }
 
     pub(super) fn change_animation(&mut self, args: &Args<'_>) -> Result<Value, String> {
         let part = self.slide(args)?.1.part;
-        let timeline = self.timeline(&part)?;
-        let (_, place) = self.animation(args, &timeline)?;
-        let trigger = place.trigger.as_deref();
-        let mut list = self.entries(&part, &timeline, trigger)?;
+        let old = self.timing(&part)?;
+        let out = self.change_one(args, &part)?;
+        self.drop_sounds(&part, old)?;
+        Ok(out)
+    }
+
+    fn timing(&self, part: &str) -> Result<Option<Element>, String> {
+        let doc = self.deck.package.xml(part)?;
+        Ok(timing_of(&doc.root).cloned())
+    }
+
+    /// Takes the files of sounds out that no animation plays any more.
+    fn drop_sounds(&mut self, part: &str, old: Option<Element>) -> Result<(), String> {
+        old.map_or(Ok(()), |old| self.drop_links(part, &old))
+    }
+
+    fn change_one(&mut self, args: &Args<'_>, part: &str) -> Result<Value, String> {
+        let timeline = self.timeline(part)?;
+        let (number, place) = self.animation(args, &timeline)?;
+        let trigger = place.trigger.as_ref();
+        let mut list = self.entries(part, &timeline, trigger)?;
+        let mut new_kind = None;
         let effects = effects_of(&timeline, trigger);
         let mut range = place.from..place.from + place.count;
         let first = effects[place.from];
         let mut timing = Timing::read(args)?;
+        let mut seconds = timing.duration.unwrap_or(first.pace.duration);
         let by_paragraph = args.flag("by_paragraph")?;
         let changes_effect = [
             "effect",
@@ -342,13 +475,14 @@ impl Editor<'_> {
             if let Some(seconds) = timing.duration.take() {
                 wish.seconds = seconds.max(0.001);
             }
+            (new_kind, seconds) = (Some(wish.kind), wish.seconds);
             let was_split = first.part != Part::Whole;
             let parts = match by_paragraph {
-                Some(split) => self.parts(&part, &first.shape, split)?,
+                Some(split) => self.parts(part, &first.shape, split)?,
                 None => effects[range.clone()].iter().map(|e| e.part).collect(),
             };
             let group = list[place.from].group();
-            let mut new = self.effects(&part, &first.shape, &wish, &parts, group)?;
+            let mut new = self.effects(part, &first.shape, &wish, &parts, group)?;
             for (i, entry) in new.iter_mut().enumerate() {
                 let old = &list[range.start + i.min(place.count - 1)];
                 (entry.start, entry.delay) = (old.start, old.delay);
@@ -363,24 +497,43 @@ impl Editor<'_> {
         } else {
             timing.write(&mut list[range.clone()], first.pace.duration);
         }
-        let other = match args.get("trigger") {
-            None => place.trigger.clone(),
-            Some(value) if value == "none" => None,
-            Some(value) => Some(self.shape_at(args, value)?.1),
-        };
+        let rows = timeline.rows();
+        let row = rows.get(number - 1);
+        let kind = Wish::of(first, &list[range.start].node).map(|wish| wish.kind);
+        Detail::read(args, row, new_kind.or(kind), seconds)?.write(&mut list[range.clone()]);
+        self.give_sound(args, part, &mut list[range.clone()])?;
+        let other = self.cause(args, part, trigger)?;
         if other == place.trigger {
-            put_entries(self.root(&part)?, trigger, list)?;
-            return self.told(&part, trigger, place.from);
+            put_entries(self.root(part)?, trigger, list)?;
+            self.settle(part, trigger)?;
+            return self.told(part, trigger, place.from);
         }
         // It goes to the end of what the other click starts.
         let own: Vec<Entry> = list.drain(range).collect();
-        put_entries(self.root(&part)?, trigger, list)?;
-        let timeline = self.timeline(&part)?;
-        let mut list = self.entries(&part, &timeline, other.as_deref())?;
+        put_entries(self.root(part)?, trigger, list)?;
+        let timeline = self.timeline(part)?;
+        let mut list = self.entries(part, &timeline, other.as_ref())?;
         let at = list.len();
         list.extend(own);
-        put_entries(self.root(&part)?, other.as_deref(), list)?;
-        self.told(&part, other.as_deref(), at)
+        put_entries(self.root(part)?, other.as_ref(), list)?;
+        self.settle(part, other.as_ref())?;
+        self.told(part, other.as_ref(), at)
+    }
+
+    /// Sets or takes away the sound of new or changed effects.
+    fn give_sound(
+        &mut self,
+        args: &Args<'_>,
+        part: &str,
+        entries: &mut [Entry],
+    ) -> Result<(), String> {
+        let Some(own) = self.wanted_sound(args, part)? else {
+            return Ok(());
+        };
+        for entry in entries {
+            own.set_for_effect(&mut entry.node)?;
+        }
+        Ok(())
     }
 
     pub(super) fn move_animation(&mut self, args: &Args<'_>) -> Result<Value, String> {
@@ -388,7 +541,7 @@ impl Editor<'_> {
         let timeline = self.timeline(&part)?;
         let (_, place) = self.animation(args, &timeline)?;
         let to = args.count("position")?.ok_or("'position' is required.")?;
-        let trigger = place.trigger.as_deref();
+        let trigger = place.trigger.as_ref();
         let mut list = self.entries(&part, &timeline, trigger)?;
         // The place counts without the effect itself.
         let own: Vec<Entry> = list.drain(place.from..place.from + place.count).collect();
@@ -431,7 +584,9 @@ impl Editor<'_> {
                 None => self.deck.slides()?,
             };
             for slide in &slides {
+                let old = self.timing(&slide.part)?;
                 clear(self.root(&slide.part)?);
+                self.drop_sounds(&slide.part, old)?;
             }
             return Ok(json!({ "slides": slides.len() }));
         }
@@ -453,22 +608,24 @@ impl Editor<'_> {
         if gone.is_empty() {
             return Err("This shape has no animations.".into());
         }
+        let old = self.timing(&part)?;
         // From the last to the first, so that the others keep their places.
         for place in gone.iter().rev() {
             let timeline = self.timeline(&part)?;
-            let trigger = place.trigger.as_deref();
+            let trigger = place.trigger.as_ref();
             let mut list = self.entries(&part, &timeline, trigger)?;
             list.drain(place.from..place.from + place.count);
             put_entries(self.root(&part)?, trigger, list)?;
         }
+        self.drop_sounds(&part, old)?;
         Ok(json!({ "slide": self.slide_id(&part), "removed": gone.len() }))
     }
 
     /// Says which number the animation at a place of a sequence has now.
-    fn told(&self, part: &str, trigger: Option<&str>, at: usize) -> Result<Value, String> {
+    fn told(&self, part: &str, trigger: Option<&Cause>, at: usize) -> Result<Value, String> {
         let timeline = self.timeline(part)?;
         let own =
-            |p: &Place| p.trigger.as_deref() == trigger && (p.from..p.from + p.count).contains(&at);
+            |p: &Place| p.trigger.as_ref() == trigger && (p.from..p.from + p.count).contains(&at);
         let number = places(&timeline).iter().position(own).map(|i| i + 1);
         let shape = effects_of(&timeline, trigger)
             .get(at)
@@ -478,9 +635,15 @@ impl Editor<'_> {
 
     pub(super) fn set_transition(&mut self, args: &Args<'_>) -> Result<Value, String> {
         let slides = self.slides(args)?;
-        let new = NewTransition::read(args)?;
+        let mut new = NewTransition::read(args)?;
         for slide in &slides {
+            let sound = self.wanted_sound(args, &slide.part)?;
+            new.sound = sound.map(|own| own.for_transition()).transpose()?;
+            let old = find_transition(self.root(&slide.part)?).cloned();
             new.write(self.root(&slide.part)?)?;
+            if let Some(old) = old {
+                self.drop_links(&slide.part, &old)?;
+            }
         }
         Ok(json!({ "slides": slides.len() }))
     }
@@ -496,19 +659,28 @@ impl Editor<'_> {
     ) -> Result<(), String> {
         let chain = from.chain(source)?;
         let slide = &chain.slide.root;
-        if slide.child("timing").is_none() {
+        if timing_of(slide).is_none() {
             return Ok(());
         }
         let timeline = Timeline::read(slide, &chain.scheme);
+        let origin = Origin {
+            deck: from,
+            part: source,
+        };
+        let mut brought = Brought::default();
         let mut triggers = vec![None];
-        triggers.extend(timeline.triggers.iter().map(|t| Some(t.shape.as_str())));
+        triggers.extend(timeline.triggers.iter().map(|t| Some(&t.cause)));
         for trigger in triggers {
-            let own_trigger = match trigger.map(|t| numbers.get(t)) {
-                // Clicks on a shape that did not come along start nothing.
-                Some(None) => continue,
-                Some(Some(new)) => Some(new.as_str()),
+            let own_trigger = match trigger.map(|t| (numbers.get(&t.shape), &t.bookmark)) {
+                // A shape that did not come along starts nothing.
+                Some((None, _)) => continue,
+                Some((Some(new), bookmark)) => Some(Cause {
+                    shape: new.clone(),
+                    bookmark: bookmark.clone(),
+                }),
                 None => None,
             };
+            let own_trigger = own_trigger.as_ref();
             // A list in an unusual form stays behind, and the shapes come without it.
             let effects = effects_of(&timeline, trigger);
             let Some(Ok(list)) = sequence(slide, trigger).map(|own| entries(own, &effects)) else {
@@ -524,6 +696,7 @@ impl Editor<'_> {
             }
             for entry in &mut new {
                 rename_targets(&mut entry.node, numbers);
+                self.bring_links(&origin, part, &mut entry.node, &mut brought)?;
             }
             let now = self.timeline(part)?;
             let Ok(mut all) = self.entries(part, &now, own_trigger) else {
@@ -628,10 +801,10 @@ fn point_at_paragraph(e: &mut Element, n: usize) {
 }
 
 /// The effects of a sequence in one list.
-pub(super) fn effects_of<'a>(timeline: &'a Timeline, trigger: Option<&str>) -> Vec<&'a Effect> {
+pub(super) fn effects_of<'a>(timeline: &'a Timeline, trigger: Option<&Cause>) -> Vec<&'a Effect> {
     let steps = match trigger {
         None => &timeline.steps,
-        Some(shape) => match timeline.triggers.iter().find(|t| t.shape == shape) {
+        Some(cause) => match timeline.triggers.iter().find(|t| t.cause == *cause) {
             Some(own) => &own.steps,
             None => return Vec::new(),
         },
@@ -643,11 +816,11 @@ fn places(timeline: &Timeline) -> Vec<Place> {
     let mut out: Vec<Place> = Vec::new();
     for Row { effects, trigger } in timeline.rows() {
         let from = match out.last() {
-            Some(last) if last.trigger.as_deref() == trigger => last.from + last.count,
+            Some(last) if last.trigger.as_ref() == trigger => last.from + last.count,
             _ => 0,
         };
         out.push(Place {
-            trigger: trigger.map(str::to_owned),
+            trigger: trigger.cloned(),
             from,
             count: effects.len(),
         });
@@ -658,7 +831,7 @@ fn places(timeline: &Timeline) -> Vec<Place> {
 /// Where in a sequence a new line has to go to get a number in the whole list.
 fn row_start(
     timeline: &Timeline,
-    trigger: Option<&str>,
+    trigger: Option<&Cause>,
     position: usize,
     end: usize,
 ) -> Result<usize, String> {
@@ -671,6 +844,6 @@ fn row_start(
     }
     let own = places
         .get(position - 1)
-        .filter(|p| p.trigger.as_deref() == trigger);
+        .filter(|p| p.trigger.as_ref() == trigger);
     Ok(own.map_or(end, |p| p.from))
 }

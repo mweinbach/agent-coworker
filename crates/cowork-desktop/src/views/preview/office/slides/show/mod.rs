@@ -1,17 +1,26 @@
 //! The slide show: the current slide over the whole window, with its animations.
 
+mod gallery;
+mod morph;
 mod player;
 mod reel;
 mod scene;
+mod shade;
+mod speaker;
 mod view;
 
 use std::sync::Arc;
 
+use cowork_office::slides::Cause;
 use rune::{Color, El, Key, KeyEvent, Tx, Waker, el, row, text};
 
+pub(super) use self::gallery::Gallery;
 pub(super) use self::player::{Enter, Player};
 use self::reel::Reel;
+pub(super) use self::reel::{Cue, Work};
 pub(super) use self::scene::{Moves, Scene, SceneWant};
+pub(super) use self::shade::warm;
+pub(super) use self::speaker::Speaker;
 pub(super) use self::view::stage;
 use super::{DeckEditor, keys, with};
 use crate::state::AppState;
@@ -29,6 +38,8 @@ pub(super) struct Show {
     /// How the slide that is waited for comes.
     enter: Enter,
     now: f64,
+    /// Slides came whose transitions have yet to get ready.
+    is_cold: bool,
 }
 
 impl Show {
@@ -40,12 +51,14 @@ impl Show {
             asked: Vec::new(),
             enter: Enter::Forward,
             now: 0.0,
+            is_cold: false,
         }
     }
 
     pub fn take(&mut self, scene: Scene) {
         self.asked.retain(|want| *want != scene.want);
         self.ready.push(Arc::new(scene));
+        self.is_cold = true;
     }
 }
 
@@ -66,6 +79,13 @@ impl DeckEditor {
     pub(super) fn playing(&self, slide: &str, shape: &str) -> bool {
         let clip = self.show.as_ref().and_then(|s| s.reel.of(slide, shape));
         clip.is_some_and(super::media::Clip::is_playing)
+    }
+
+    /// Whether the sound of a transition or animation is heard.
+    #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+    pub(super) fn sounds(&self) -> bool {
+        let show = self.show.as_ref();
+        show.is_some_and(|show| show.reel.speaker.is_playing())
     }
 
     /// The next slide the show stops at, leaving out hidden ones.
@@ -216,9 +236,19 @@ fn act(s: &mut AppState, tx: &mut Tx, work: impl FnOnce(&mut DeckEditor, f64)) -
 fn follow(s: &mut AppState, tx: &mut Tx) -> bool {
     let now = tx.clock();
     let show = with(s, |e| {
-        let Show { player, reel, .. } = e.show.as_deref_mut()?;
+        let own = e.show.as_deref_mut()?;
+        if std::mem::take(&mut own.is_cold) {
+            for scene in &own.ready {
+                warm(scene.transition.as_ref(), tx);
+            }
+        }
+        let Show { player, reel, .. } = own;
         reel.add(player.cues.drain(..));
         let changed = reel.tick(now);
+        for cause in reel.passed() {
+            player.fire(&cause, now);
+        }
+        reel.add(player.cues.drain(..));
         let next = if player.is_moving(now) {
             Some(now + FRAME)
         } else {
@@ -279,7 +309,7 @@ fn click(s: &mut AppState, tx: &mut Tx) {
 fn press_shape(s: &mut AppState, shape: &str, tx: &mut Tx) {
     act(s, tx, |e, now| {
         let Some(player) = e.player() else { return };
-        let has_played = player.press(shape, now);
+        let has_played = player.fire(&Cause::click(shape), now);
         if let Some(show) = &mut e.show {
             show.reel.notice = None;
             if !has_played {
@@ -303,6 +333,13 @@ fn key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Right | Key::Down | Key::PageDown | Key::Enter => step(s, true, tx),
         Key::Left | Key::Up | Key::PageUp | Key::Backspace => step(s, false, tx),
         Key::Text(space) if space == " " => step(s, true, tx),
+        Key::Text(letter) if letter.eq_ignore_ascii_case("c") => {
+            act(s, tx, |e, now| {
+                if let Some(show) = &mut e.show {
+                    show.reel.switch_captions(now);
+                }
+            });
+        }
         Key::Home => go_to(s, tx, |_| 0),
         Key::End => go_to(s, tx, |e| e.count().saturating_sub(1)),
         Key::Escape => {
@@ -335,6 +372,9 @@ fn notice(message: &str, t: &ThemeTokens) -> El {
 }
 
 pub(in super::super) fn show(e: &DeckEditor, t: &ThemeTokens) -> Option<El> {
+    if let Some(gallery) = &e.gallery {
+        return Some(gallery.view(e, t));
+    }
     let show = e.show.as_deref()?;
     let size = e.now.deck.size();
     let slide = el()
@@ -372,6 +412,6 @@ pub(in super::super) fn show(e: &DeckEditor, t: &ThemeTokens) -> Option<El> {
             .on_press(click)
             .on_key(key)
             .child(slide)
-            .children(show.reel.notice.map(|message| notice(message, t))),
+            .children(show.reel.notice.as_deref().map(|words| notice(words, t))),
     )
 }

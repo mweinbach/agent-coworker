@@ -17,6 +17,11 @@ const PLAIN_COLORS: [u32; 8] = [
 /// A main master with a title in Arial 44 and text in Georgia 32, with a bullet on its first level
 /// and a dash on its second.
 fn master() -> Page {
+    master_with(Vec::new(), Vec::new())
+}
+
+/// The same with more settings for the place of the text, and for the line below the title.
+fn master_with(body_client: Vec<Vec<u8>>, line_client: Vec<Vec<u8>>) -> Page {
     // Centered; then the font, size, and color.
     let title = look(0x800, &[1], 0x7_0000, &[0, 0, 44, 0, 0, 0, 0, 3]);
     // A bullet, the space between lines and before them, and where text and bullet start.
@@ -31,7 +36,7 @@ fn master() -> Page {
         .with(&[(0x87, 1), (0x1bf, 0x10_0000), (0x1ff, 0x8_0000)])
         .place(0, 1)
         .says(text(0, "Click to edit Master title style", &[]));
-    let body = Shape::new(1, 0x403, [288, 1_008, 5_472, 3_859])
+    let mut body = Shape::new(1, 0x403, [288, 1_008, 5_472, 3_859])
         .with(&[(0x1bf, 0x10_0000), (0x1ff, 0x8_0000)])
         .place(1, 2)
         .says(text(
@@ -55,7 +60,9 @@ fn master() -> Page {
             atom(4000, &wide("*")),
             atom(4090, &longs(&[0])),
         ]);
-    let line = Shape::new(20, 0x405, [288, 900, 5_472, 900]).with(&[(0x1c0, 0x800_0004)]);
+    let mut line = Shape::new(20, 0x405, [288, 900, 5_472, 900]).with(&[(0x1c0, 0x800_0004)]);
+    body.client.extend(body_client);
+    line.client.extend(line_client);
     Page {
         number: 0x8000_0000,
         record: list(

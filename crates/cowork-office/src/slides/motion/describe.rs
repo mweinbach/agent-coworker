@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
-use super::{Class, Effect, EffectKind, Media, MediaFile, Part, Row, Start, Timeline, Transition};
+use super::sound::{Sound, find_files};
+use super::{
+    Class, Effect, EffectKind, Media, MediaFile, Part, Row, Spread, Start, Timeline, Transition,
+};
 use crate::render::Rect;
 use crate::slides::{Deck, DrawOptions};
 
@@ -52,6 +55,11 @@ impl Row<'_> {
             .any(|e| matches!(e.part, Part::Paragraphs(..)))
     }
 
+    /// How it goes through words or letters.
+    pub fn spread(&self) -> Option<Spread> {
+        self.effects.iter().find_map(|e| e.spread)
+    }
+
     /// How the row starts. Only the first of its paragraphs may wait for a click.
     fn to_json(&self, number: usize) -> Value {
         let first = self.first();
@@ -97,8 +105,25 @@ impl Row<'_> {
         if self.is_by_paragraph() {
             put("by_paragraph", true.into());
         }
-        if let Some(trigger) = self.trigger {
-            put("trigger", trigger.into());
+        if let Some(spread) = self.spread() {
+            put("text_by", spread.unit.name().into());
+            if first.pace.duration > 0.0 {
+                let share = spread.gap / first.pace.duration;
+                put("text_delay", (share * 100.0).round().into());
+            }
+        }
+        if first.bounce > 0.0 {
+            let own = first.bounce * first.pace.duration;
+            put("bounce_end", seconds(own).into());
+        }
+        if let Some(sound) = &first.sound {
+            put("sound", sound.word().into());
+        }
+        if let Some(cause) = self.trigger {
+            put("trigger", cause.shape.as_str().into());
+            if let Some(bookmark) = &cause.bookmark {
+                put("bookmark", bookmark.as_str().into());
+            }
         }
         Value::Object(out)
     }
@@ -115,6 +140,12 @@ impl Transition {
         }
         if let Some(after) = self.after {
             out["advance_after_seconds"] = after.into();
+        }
+        if let Some(sound) = &self.sound {
+            out["sound"] = sound.word().into();
+            if matches!(sound, Sound::Play { loops: true, .. }) {
+                out["loop_sound"] = true.into();
+            }
         }
         out
     }
@@ -154,6 +185,16 @@ impl Media {
         for (name, seconds) in times.into_iter().filter(|(_, s)| *s > 0.0) {
             put(name, seconds.into());
         }
+        if !self.bookmarks.is_empty() {
+            let own = self.bookmarks.iter();
+            let own = own.map(|own| json!({ "name": own.name, "time": own.at }));
+            put("bookmarks", own.collect());
+        }
+        if !self.captions.is_empty() {
+            let own = self.captions.iter();
+            let own = own.map(|own| json!({ "label": own.label, "language": own.language }));
+            put("captions", own.collect());
+        }
         Value::Object(out)
     }
 }
@@ -162,6 +203,8 @@ impl Media {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Motion {
     pub timeline: Timeline,
+    /// What the layout and the master move here, before that. It can't be edited on the slide.
+    pub inherited: Timeline,
     pub transition: Option<Transition>,
     pub media: Vec<Media>,
 }
@@ -176,6 +219,15 @@ impl Motion {
         if !rows.is_empty() {
             let rows = rows.iter().enumerate().map(|(i, row)| row.to_json(i + 1));
             out.insert("animations".into(), rows.collect());
+        }
+        let rows = self.inherited.rows();
+        if !rows.is_empty() {
+            let rows = rows.iter().map(|row| {
+                let mut own = row.to_json(0);
+                own.as_object_mut().map(|own| own.remove("animation"));
+                own
+            });
+            out.insert("animations_from_layout".into(), rows.collect());
         }
         if !self.media.is_empty() {
             out.insert(
@@ -199,10 +251,13 @@ impl Deck {
     pub fn motion(&self, part: &str) -> Result<Motion, String> {
         let chain = self.chain(part)?;
         let slide = &chain.slide.root;
-        let timeline = Timeline::read(slide, &chain.scheme);
+        let mut timeline = Timeline::read(slide, &chain.scheme);
+        let mut transition = Transition::read(slide);
+        find_files(&self.package, part, transition.as_mut(), &mut timeline);
         let media = super::media::read(&self.package, part, slide, &timeline);
         Ok(Motion {
-            transition: Transition::read(slide),
+            inherited: super::inherit::read(&self.package, &chain),
+            transition,
             media,
             timeline,
         })

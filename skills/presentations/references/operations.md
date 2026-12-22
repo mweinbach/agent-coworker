@@ -15,12 +15,16 @@ Each line is one entry of `operations`. Shape ids come from `slides_read`.
 {"op": "set_notes", "slide": "s257", "text": "Mention the pilot."}
 {"op": "set_background", "slide": "next", "fill": {"colors": ["background1", "accent1 lighter 80%"], "angle": 90}}
 {"op": "set_transition", "all": true, "type": "fade"}
+{"op": "set_transition", "slide": "next", "type": "morph", "direction": "by_word"}
 {"op": "set_transition", "slide": "next", "type": "push", "direction": "from_right", "duration": 0.8, "advance_after_seconds": 10}
+{"op": "set_transition", "slide": "next", "sound": "welcome.wav", "loop_sound": true}
 {"op": "set_footer", "slide_numbers": true, "footer": "Confidential"}
 ```
 
 - `copy_slides` copies one slide, several, or `all`, from the deck itself or from `from_file`. Slide ids and positions in `slides` are those of the file they come from, and `position` is where the first copy goes.
 - Copies take on the colors, fonts, and slide size of the deck. Each one uses the layout with the same name, or else one of the same kind. If there is none, its own layout comes along. Notes, charts, and pictures come along too. Comments do not.
+- `morph` moves what both slides have from its old place to the new one. Duplicate a slide, then move, resize, or recolor its shapes on the copy. Shapes belong together when they have the same id and name. To pair two others, give both the same name that starts with `!!`.
+- `sound` takes a WAV file, `stop_previous`, or `none`, in `set_transition`, `add_animation`, and `change_animation`. Only one of these sounds plays at a time. It goes on into the next slide, and with `loop_sound` until the next sound or `stop_previous`. For longer music, use `add_media` with `across_slides`.
 
 ## Text
 
@@ -74,13 +78,17 @@ Each line is one entry of `operations`. Shape ids come from `slides_read`.
 {"op": "add_animation", "shape": "one", "effect": "fade", "kind": "exit"}
 {"op": "add_animation", "shape": "two", "effect": "fill_color", "color": "accent2", "trigger": "one"}
 {"op": "add_animation", "slide": "s257", "shape": "3", "effect": "wipe", "by_paragraph": true}
+{"op": "add_animation", "slide": "s257", "shape": "2", "effect": "fly", "direction": "from_left", "text_by": "letter", "text_delay": 10, "bounce_end": 0.2}
 {"op": "change_animation", "slide": "steps", "animation": 2, "effect": "wipe", "start": "on_click"}
+{"op": "change_animation", "slide": "steps", "animation": 1, "sound": "stop_previous"}
 {"op": "move_animation", "slide": "steps", "animation": 3, "position": 2}
 {"op": "remove_animation", "slide": "steps", "animation": 2}
 ```
 
 - `slides_read` lists the animations of a slide in the order they play. An animation's number is its place in that list, so read it again after a change. An answer gives the number of the animation it added or changed.
 - `start` is `on_click`, `with_previous`, or `after_previous`. With `by_paragraph` and `on_click`, each paragraph waits for its own click.
+- `text_by` moves text by `word` or `letter`, and `text_delay` is the wait between them in percent of the duration. Keep it for a few words, since long text takes long. `bounce_end` is part of the duration.
+- `animations_from_layout` lists what the layout or slide master moves before the slide's own animations. Those can't be changed on the slide. To replace them, choose another layout.
 - An effect named `other` was made in PowerPoint and has no name here. It plays, and can be timed, moved, or removed.
 - `slides_render` draws a slide with everything on it, as it looks before any animation.
 
@@ -90,10 +98,15 @@ Each line is one entry of `operations`. Shape ids come from `slides_read`.
 {"op": "add_media", "slide": "steps", "path": "welcome.wav", "x": 860, "y": 440, "start": "automatic", "volume": 60, "across_slides": true}
 {"op": "add_media", "slide": "steps", "link": "clips/demo.mp4", "x": 80, "y": 280, "width": 320, "poster": "office.png", "length": 95, "ref": "demo"}
 {"op": "set_media", "shape": "demo", "start": "in_sequence", "loop": true, "full_screen": false}
+{"op": "set_media", "shape": "demo", "bookmarks": [{"name": "Result", "time": 42}], "trim_start": 3, "fade_out": 1}
+{"op": "add_animation", "shape": "two", "effect": "fade", "trigger": "demo", "bookmark": "Result"}
+{"op": "set_media", "shape": "demo", "captions": "demo.vtt", "captions_label": "English", "captions_language": "en-US"}
 ```
 
 - `path` puts the file in the deck. Use MP4 (H.264 and AAC) for video, and M4A, MP3, or WAV for sound. Those play everywhere.
-- `link` leaves the file where it is, as seen from the deck's folder. The deck stays small, but the file must travel with it. A deck over 28 MB cannot be edited in the Cowork app, so link to large videos. Linked files cannot be trimmed or faded.
+- `link` leaves the file where it is, as seen from the deck's folder. The deck stays small, but the file must travel with it. A deck over 28 MB cannot be edited in the Cowork app, so link to large videos.
+- `bookmarks` names moments of the file. An animation with `trigger` and `bookmark` starts when the video or sound gets there. The list replaces the one before, and its times count from the start of the whole file, also when it is trimmed.
+- `captions` takes a WebVTT file (`.vtt`) for one language. Another `captions_label` adds a language, the same one replaces it, and `none` removes all.
 - Web addresses cannot be used. Put a text link on the slide for a video that is online.
 - Give a video a `poster`, since otherwise it shows a plain dark frame until it plays.
 

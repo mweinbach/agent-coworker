@@ -9,8 +9,9 @@ use cowork_office::render::{RasterPage, encode_png};
 use cowork_office::slides::{Files, probe};
 use rune::media::{MediaSource, Thumbnails, probe_media};
 use rune::{FileDialogOptions, Tx};
-use serde_json::json;
+use serde_json::{Value, json};
 
+use super::super::worker::Goal;
 use super::Place;
 use super::find::HEAD;
 use crate::state::AppState;
@@ -23,6 +24,7 @@ const POSTER_SIDE: u32 = 1280;
 /// How much of the slide a new video takes, at most.
 const SHARE: f32 = 0.6;
 const POSTER: &str = "poster.png";
+const MAX_CAPTIONS: u64 = 4 * 1024 * 1024;
 /// How long the system may take to find that picture.
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -46,9 +48,9 @@ pub(in super::super) fn is_media(path: &Path) -> bool {
     VIDEOS.contains(&kind.as_str()) || SOUNDS.contains(&kind.as_str())
 }
 
-/// The first picture of a video.
-fn poster(source: MediaSource) -> Option<Vec<u8>> {
-    let strip = Thumbnails::request(source).at(0.0).max_size(POSTER_SIDE);
+/// The picture of a video at a moment.
+pub(in super::super) fn poster(source: MediaSource, at: f64) -> Option<Vec<u8>> {
+    let strip = Thumbnails::request(source).at(at).max_size(POSTER_SIDE);
     let strip = strip.start();
     let end = Instant::now() + PATIENCE;
     while !strip.is_done() {
@@ -113,7 +115,7 @@ pub(in super::super) fn read(path: &Path, place: &Place, room: u64) -> Result<Ad
     let size = size.map(|(w, h)| (w as f32, h as f32)).or(kind.size);
     Ok(Added {
         kept,
-        poster: kind.is_video.then(|| poster(source)).flatten(),
+        poster: kind.is_video.then(|| poster(source, 0.0)).flatten(),
         seconds: kind
             .seconds
             .map(f64::from)
@@ -122,7 +124,43 @@ pub(in super::super) fn read(path: &Path, place: &Place, room: u64) -> Result<Ad
     })
 }
 
+/// Reads a sound for a transition or animation, which has to go inside the presentation.
+pub(in super::super) fn read_sound(path: &Path, room: u64) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let info = file.metadata().map_err(|e| e.to_string())?;
+    let is_fit = info.len() <= room;
+    let mut bytes = Vec::new();
+    let read = file
+        .take(if is_fit { room } else { HEAD })
+        .read_to_end(&mut bytes);
+    read.map_err(|e| e.to_string())?;
+    probe(&bytes)
+        .filter(|kind| info.is_file() && kind.extension == "wav")
+        .ok_or("PowerPoint takes only WAV files here.")?;
+    if !is_fit {
+        return Err("It is too large to go inside the presentation.".into());
+    }
+    Ok(bytes)
+}
+
 impl DeckEditor {
+    pub(in super::super) fn place_sound(
+        &mut self,
+        path: &Path,
+        mut op: Value,
+        bytes: Result<Vec<u8>, String>,
+    ) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        match bytes {
+            Ok(bytes) => {
+                op["sound"] = name.as_ref().into();
+                let files = Files::from([(name.into_owned(), bytes)]);
+                self.give_sound(op, &files);
+            }
+            Err(message) => self.error = Some(format!("Could not use {name}. {message}")),
+        }
+    }
+
     pub(in super::super) fn place_media(&mut self, path: &Path, added: Result<Added, String>) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let added = match added {
@@ -165,6 +203,59 @@ impl DeckEditor {
     }
 }
 
+pub(in super::super) fn read_captions(path: &Path) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    let read = file.take(MAX_CAPTIONS + 1).read_to_end(&mut bytes);
+    read.map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_CAPTIONS {
+        return Err("It is larger than 4 MB.".into());
+    }
+    Ok(bytes)
+}
+
+impl DeckEditor {
+    /// Adds captions. The name of the file says which they are, such as "talk.de.vtt".
+    pub(in super::super) fn place_captions(
+        &mut self,
+        path: &Path,
+        mut op: Value,
+        bytes: Result<Vec<u8>, String>,
+    ) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                self.error = Some(format!("Could not use {name}. {message}"));
+                return;
+            }
+        };
+        if self.finish_editing() {
+            op["captions"] = name.as_ref().into();
+            op["captions_label"] = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into();
+            let files = Files::from([(name.into_owned(), bytes)]);
+            self.edit_with(Reach::Slide, "", vec![op], &files);
+        }
+    }
+
+    /// Gives a video the picture that was made of one of its moments.
+    pub(in super::super) fn place_cover(&mut self, mut op: Value, picture: Option<Vec<u8>>) {
+        let Some(picture) = picture else {
+            self.error = Some("There is no picture at this moment. Try another one.".into());
+            return;
+        };
+        if self.finish_editing() {
+            op["poster"] = POSTER.into();
+            let files = Files::from([(POSTER.to_owned(), picture)]);
+            self.edit_with(Reach::Slide, "", vec![op], &files);
+        }
+    }
+}
+
 pub(in super::super) fn choose(s: &mut AppState, tx: &mut Tx) {
     with(s, |e| e.menu = None);
     let options = FileDialogOptions {
@@ -181,7 +272,39 @@ pub(in super::super) fn choose(s: &mut AppState, tx: &mut Tx) {
     };
     tx.open_file(options, |s: &mut AppState, answer, _| {
         with(s, |e| match answer {
-            Ok(Some(path)) => e.load(path),
+            Ok(Some(path)) => e.load(path, Goal::Slide),
+            Ok(None) => {}
+            Err(err) => e.error = Some(format!("Could not choose a file. {err}")),
+        });
+    });
+}
+
+/// Lets the user choose a WAV file for the transition or animation that `op` changes.
+pub(in super::super) fn choose_sound(op: Value, tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Choose a sound".into(),
+        filters: vec![("WAV sound".into(), vec!["wav".into()])],
+        ..Default::default()
+    };
+    tx.open_file(options, |s: &mut AppState, answer, _| {
+        with(s, |e| match answer {
+            Ok(Some(path)) => e.load(path, Goal::Sound(op)),
+            Ok(None) => {}
+            Err(err) => e.error = Some(format!("Could not choose a file. {err}")),
+        });
+    });
+}
+
+/// Lets the user choose captions for the video or sound that `op` changes.
+pub(in super::super) fn choose_captions(op: Value, tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Choose captions".into(),
+        filters: vec![("WebVTT captions".into(), vec!["vtt".into()])],
+        ..Default::default()
+    };
+    tx.open_file(options, |s: &mut AppState, answer, _| {
+        with(s, |e| match answer {
+            Ok(Some(path)) => e.load(path, Goal::Captions(op)),
             Ok(None) => {}
             Err(err) => e.error = Some(format!("Could not choose a file. {err}")),
         });

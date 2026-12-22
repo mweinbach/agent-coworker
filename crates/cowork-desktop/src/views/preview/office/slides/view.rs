@@ -13,6 +13,7 @@ use rune_kit::{ControlSize, Kit};
 use serde_json::{Value, json};
 
 use super::effects::{self, Choice};
+use super::worker::Goal;
 use super::{DeckEditor, OfficeEditor, Reach, canvas, clipboard, keys, media, show, with};
 use crate::state::AppState;
 use crate::theme::ThemeTokens;
@@ -355,7 +356,7 @@ fn choose_picture(s: &mut AppState, tx: &mut Tx) {
     };
     tx.open_file(options, |s: &mut AppState, answer, _| {
         with(s, |e| match answer {
-            Ok(Some(path)) => e.load(path),
+            Ok(Some(path)) => e.load(path, Goal::Slide),
             Ok(None) => {}
             Err(err) => e.error = Some(format!("Could not choose a picture. {err}")),
         });
@@ -1169,6 +1170,18 @@ pub(in super::super) fn menus(
                 .anchored_fit(menu.anchor(), Side::Bottom, Align::Start, 4.0)
                 .modal(true, close)
         } else {
+            // A long list scrolls, since a window can be low.
+            let rows = vec![
+                col()
+                    .key("slides-menu-rows")
+                    .w_full()
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .children(rows),
+            ];
             anchored_menu(
                 "slides-menu",
                 menu.anchor(),

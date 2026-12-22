@@ -8,18 +8,54 @@ use super::{Args, Editor};
 use crate::render::{
     Color, Fill, Op, Page, PathBuilder, RasterOptions, Rect, encode_png, rasterize,
 };
-use crate::slides::motion::media::{MediaWish, mark};
+use crate::slides::motion::captions::{NewCaptions, captions};
+use crate::slides::motion::media::{
+    MAX_BOOKMARKS, MediaWish, add_new_form, has_new_form, mark, new_form_mut,
+};
 use crate::slides::motion::probe::{Probe, probe};
-use crate::slides::motion::{Media, MediaFile, MediaStart};
+use crate::slides::motion::sound::{NewSound, STOP};
+use crate::slides::motion::{Bookmark, Media, MediaFile, MediaStart};
 use crate::slides::package::REL_BASE;
 use crate::slides::xml::escape;
 
 /// The link that newer programs use beside the older one.
 const MEDIA_LINK: &str = "http://schemas.microsoft.com/office/2007/relationships/media";
+const TRACK_LINK: &str = "http://schemas.microsoft.com/office/2017/04/relationships/track";
 /// The side of the picture that stands for a sound.
 const ICON: f32 = 48.0;
 
 /// The fields that both adding and changing media take.
+/// The bookmarks that an edit lists, in the order in which they come.
+fn read_bookmarks(args: &Args<'_>) -> Result<Option<Vec<Bookmark>>, String> {
+    let Some(list) = args.list("bookmarks")? else {
+        return Ok(None);
+    };
+    if list.len() > MAX_BOOKMARKS {
+        return Err(format!(
+            "A video or sound can have {MAX_BOOKMARKS} bookmarks."
+        ));
+    }
+    let mut out: Vec<Bookmark> = Vec::new();
+    for (i, value) in list.iter().enumerate() {
+        let own = Args::of(value, "A bookmark")?;
+        let name = own.text("name")?.map(str::trim).filter(|n| !n.is_empty());
+        let name = name.map_or_else(|| format!("Bookmark {}", i + 1), str::to_owned);
+        let at = own
+            .size("time")?
+            .ok_or("A bookmark needs a 'time' in seconds.")?;
+        own.finish()?;
+        if at > 86_400.0 {
+            return Err("'time' is in seconds.".into());
+        }
+        if out.iter().any(|other| other.name == name) {
+            return Err(format!("Two bookmarks have the name '{name}'."));
+        }
+        out.push(Bookmark { name, at });
+    }
+    out.sort_by(|a, b| a.at.total_cmp(&b.at));
+    Ok(Some(out))
+}
+
 fn read_wish(args: &Args<'_>) -> Result<MediaWish, String> {
     let names = MediaStart::ALL.map(MediaStart::name);
     let start = args.choice("start", &names)?;
@@ -47,6 +83,7 @@ fn read_wish(args: &Args<'_>) -> Result<MediaWish, String> {
         across_slides: args.flag("across_slides")?,
         trim: (seconds("trim_start")?, seconds("trim_end")?),
         fade: (seconds("fade_in")?, seconds("fade_out")?),
+        bookmarks: read_bookmarks(args)?,
         length: None,
     })
 }
@@ -162,13 +199,8 @@ impl Editor<'_> {
         own.ok_or_else(|| "This shape has no video or sound. Use add_media.".into())
     }
 
-    /// Stores a file once and links to it in both ways that programs look for.
-    fn store_media(
-        &mut self,
-        part: &str,
-        bytes: &[u8],
-        found: &Probe,
-    ) -> Result<(String, String), String> {
+    /// Stores a file once. Returns its part.
+    fn store_file(&mut self, bytes: &[u8], found: &Probe) -> Result<String, String> {
         let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(bytes)[..12]);
         let target = format!("ppt/media/media-{digest}.{}", found.extension);
         if !self.deck.package.has(&target) {
@@ -177,6 +209,45 @@ impl Editor<'_> {
                 .package
                 .set_default_type(found.extension, found.content_type)?;
         }
+        Ok(target)
+    }
+
+    /// What 'sound' of a transition or animation asks for on a slide.
+    pub(super) fn wanted_sound(
+        &mut self,
+        args: &Args<'_>,
+        part: &str,
+    ) -> Result<Option<NewSound>, String> {
+        let Some(path) = args.text("sound")? else {
+            return Ok(None);
+        };
+        if path == "none" {
+            return Ok(Some(NewSound::Silent));
+        }
+        if path == STOP {
+            return Ok(Some(NewSound::Stop));
+        }
+        let bytes = self.files.get(path);
+        let bytes = bytes.ok_or_else(|| format!("The file '{path}' was not found."))?;
+        let found = probe(bytes).filter(|found| found.extension == "wav");
+        let found = found.ok_or("PowerPoint takes only WAV files for the sound of a transition or animation. Convert the file, or use add_media.")?;
+        let target = self.store_file(bytes, &found)?;
+        let link = self.deck.package.relate(part, "audio", &target)?;
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        Ok(Some(NewSound::Play {
+            link,
+            name: name.to_owned(),
+        }))
+    }
+
+    /// Stores a file and links to it in both ways that programs look for.
+    fn store_media(
+        &mut self,
+        part: &str,
+        bytes: &[u8],
+        found: &Probe,
+    ) -> Result<(String, String), String> {
+        let target = self.store_file(bytes, found)?;
         let kind = if found.is_video { "video" } else { "audio" };
         let link = self.deck.package.relate(part, kind, &target)?;
         let media = self.deck.package.relate(part, MEDIA_LINK, &target)?;
@@ -191,22 +262,21 @@ impl Editor<'_> {
                 let bytes = self.files.get(path).ok_or_else(|| format!("The file '{path}' was not found."))?;
                 let found = probe(bytes).ok_or("PowerPoint can't play this kind of file. Use MP4, MOV, M4V, M4A, MP3, or WAV.")?;
                 let (link, media) = self.store_media(&part, bytes, &found)?;
-                (found, link, Some(media))
+                (found, link, ("embed", media))
             }
             (None, Some(path)) => {
                 let is_video = kind_of_name(path)?;
                 let found = Probe { is_video, extension: "", content_type: "", seconds: None, size: None };
                 let kind = format!("{REL_BASE}{}", if is_video { "video" } else { "audio" });
-                let link = self.deck.package.relate_external(&part, &kind, &file_link(path)?)?;
-                (found, link, None)
+                let address = file_link(path)?;
+                let link = self.deck.package.relate_external(&part, &kind, &address)?;
+                let media = self.deck.package.relate_external(&part, MEDIA_LINK, &address)?;
+                (found, link, ("link", media))
             }
             _ => return Err("Give the video or sound file in 'path', or a file to leave outside of the presentation in 'link'.".into()),
         };
         // What the file says itself counts more.
         found.seconds = found.seconds.or(args.size("length")?);
-        if media.is_none() && (wish.trim, wish.fade) != ((None, None), (None, None)) {
-            return Err("A linked file can't be cut or faded. Give it in 'path' instead.".into());
-        }
         if let (Some(all), (start, end)) = (found.seconds, wish.trim)
             && start.unwrap_or(0.0) + end.unwrap_or(0.0) >= all
         {
@@ -256,19 +326,100 @@ impl Editor<'_> {
         );
         let id = self.add_named(&part, &source, args)?;
         self.change(&part, &id, |shape| {
-            mark(shape, found.is_video, &link, media.as_deref())
+            mark(shape, found.is_video, &link, (media.0, &media.1))
         })?;
         self.write_media(&part, &id, &wish)?;
+        self.set_captions(args, &part, &id)?;
         let mut out = self.placed(&part, &id)?;
         out["seconds"] = json!(found.seconds);
         Ok(out)
     }
 
     fn write_media(&mut self, part: &str, id: &str, wish: &MediaWish) -> Result<(), String> {
-        self.change(part, id, |shape| wish.write_shape(shape))?;
+        if wish.changes_shape() {
+            self.give_new_form(part, id)?;
+            self.change(part, id, |shape| wish.write_shape(shape))?;
+        }
         let timeline = self.timeline(part)?;
         let media = self.media_of(part, id)?;
         wish.write(self.root(part)?, &media, &timeline)
+    }
+
+    /// Adds the captions in one language, or takes all of them away.
+    fn set_captions(&mut self, args: &Args<'_>, part: &str, id: &str) -> Result<(), String> {
+        let (path, label) = (args.text("captions")?, args.text("captions_label")?);
+        let language = args.text("captions_language")?;
+        let Some(path) = path else {
+            return match label.or(language) {
+                Some(_) => Err("Give the file with the captions in 'captions'.".into()),
+                None => Ok(()),
+            };
+        };
+        self.give_new_form(part, id)?;
+        let new = if path == "none" {
+            NewCaptions::Remove
+        } else {
+            let bytes = self.files.get(path);
+            let bytes = bytes.ok_or_else(|| format!("The file '{path}' was not found."))?;
+            if captions(bytes).is_empty() {
+                return Err("Captions must be a WebVTT file (.vtt) with at least one line.".into());
+            }
+            let label = label.or(language).unwrap_or("Captions");
+            let digest = Sha256::digest([bytes.as_slice(), label.as_bytes()].concat());
+            let name = data_encoding::HEXUPPER.encode(&digest[..16]);
+            let target = format!("ppt/media/captions-{}.vtt", &name[..24]);
+            self.deck.package.put_bytes(&target, bytes.clone());
+            self.deck.package.set_default_type("vtt", "text/vtt")?;
+            NewCaptions::Add {
+                link: self.deck.package.relate(part, TRACK_LINK, &target)?,
+                id: format!(
+                    "{{{}-{}-{}-{}-{}}}",
+                    &name[..8],
+                    &name[8..12],
+                    &name[12..16],
+                    &name[16..20],
+                    &name[20..]
+                ),
+                label: label.to_owned(),
+                language: language.map(str::to_owned),
+            }
+        };
+        let old = self.peek(part, id)?;
+        self.change(part, id, |shape| new.write(new_form_mut(shape)?))?;
+        self.drop_links(part, &old)
+    }
+
+    /// Older programs only say which file it is, and not which part of it plays.
+    fn give_new_form(&mut self, part: &str, id: &str) -> Result<(), String> {
+        if has_new_form(&self.peek(part, id)?) {
+            return Ok(());
+        }
+        let (way, link) = match self.media_of(part, id)?.file {
+            MediaFile::Inside(file) => {
+                ("embed", self.deck.package.relate(part, MEDIA_LINK, &file)?)
+            }
+            MediaFile::Linked(address) | MediaFile::Online(address) => {
+                let package = &mut self.deck.package;
+                ("link", package.relate_external(part, MEDIA_LINK, &address)?)
+            }
+            MediaFile::Missing => return Err("The file of this video or sound is missing.".into()),
+        };
+        self.change(part, id, |shape| add_new_form(shape, way, &link))
+    }
+
+    /// Bookmarks that start animations have to stay.
+    fn check_bookmarks(&self, part: &str, id: &str, new: &[Bookmark]) -> Result<(), String> {
+        for trigger in self.timeline(part)?.triggers {
+            if trigger.cause.shape == id
+                && let Some(name) = trigger.cause.bookmark
+                && !new.iter().any(|own| own.name == name)
+            {
+                return Err(format!(
+                    "An animation starts at the bookmark '{name}'. Change what starts that animation first."
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn set_media(&mut self, args: &Args<'_>) -> Result<Value, String> {
@@ -277,6 +428,9 @@ impl Editor<'_> {
         let mut wish = read_wish(args)?;
         if wish.full_screen.is_some() && !media.is_video {
             return Err("Only a video can fill the screen.".into());
+        }
+        if let Some(new) = &wish.bookmarks {
+            self.check_bookmarks(&part, &id, new)?;
         }
         if let MediaFile::Inside(file) = &media.file {
             let all = probe(&self.deck.package.bytes(file)?).and_then(|p| p.seconds);
@@ -307,15 +461,17 @@ impl Editor<'_> {
                 Ok(())
             })?;
             self.drop_links(&part, &old)?;
-        } else if wish
-            == (MediaWish {
-                length: wish.length,
-                ..MediaWish::default()
-            })
+        } else if args.get("captions").is_none()
+            && wish
+                == (MediaWish {
+                    length: wish.length,
+                    ..MediaWish::default()
+                })
         {
             return Err("Give at least one setting, such as 'start', 'volume', or 'loop'.".into());
         }
         self.write_media(&part, &id, &wish)?;
+        self.set_captions(args, &part, &id)?;
         Ok(json!({ "slide": self.slide_id(&part), "shape": id }))
     }
 }

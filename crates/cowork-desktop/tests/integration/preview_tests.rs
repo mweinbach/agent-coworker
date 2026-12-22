@@ -1070,7 +1070,7 @@ fn renders_presentation_deck_grid_notice_and_navigates_headlessly_in_light_and_d
                 &[
                     "Q4 Roadmap & Architecture Overview",
                     "• Native Rune presentation preview powered by cowork/workspace/presentation/preview",
-                    "• High-DPI rasterized LibreOffice slides when runtime is installed",
+                    "• High-DPI slides drawn by the server",
                     "• Deterministic text-only SVG fallback with slide & layout warning banner",
                 ],
             ),

@@ -185,9 +185,7 @@ Routes that start a local process or run a model job also require `turns`:
 `cowork/provider/runtime/update` (installs/replaces a Cowork-managed provider runtime binary) require
 `workspaceSettings` and `turns`; `cowork/memory/advanced/generate` and
 `cowork/memory/advanced/folder/generate` (which also read the source thread's conversation)
-require `workspaceSettings`, `conversations`, and `turns`. `cowork/runtime/libreoffice/check` stays
-always-allowed, but with a `smoke` flag other than omitted/`null`/`false` (a headless conversion
-run) it requires `turns`. Persisted session state is gated like threads:
+require `workspaceSettings`, `conversations`, and `turns`. Persisted session state is gated like threads:
 `cowork/session/harnessContext/get` requires `conversations`, and `cowork/session/delete`,
 `cowork/session/title/set`, and `cowork/session/harnessContext/set` require `conversations` and
 `turns`. External conversation import reads transcripts outside the workspace, so
@@ -198,7 +196,7 @@ method) requires `workspaceSettings`, `conversations`, and `turns`, and the impo
 refused with `data.reason` `conversationImportDesktopOnly`, because it persists root threads and
 can register arbitrary existing host directories as workspaces. These grants are deliberately
 stricter than the TypeScript server, which always allowed `cowork/session/harnessContext/get` and
-the LibreOffice check and gated the rest on `workspaceSettings` alone.
+gated the rest on `workspaceSettings` alone.
 `cowork/plugins/install/preview` and `cowork/skills/install/preview` also require the
 workspace-settings permission, because they materialize an attacker-selectable local or GitHub
 source (only the passive plugin/skill catalog/list/detail reads stay always-allowed). The workspace
@@ -525,7 +523,6 @@ Currently implemented `cowork/*` methods include:
 - creation readiness
   - `cowork/creation/preflight`
 - runtime diagnostics
-  - `cowork/runtime/libreoffice/check`
   - `cowork/runtime/diagnostics/read`
 - MCP controls
   - `cowork/mcp/servers/read`
@@ -1260,7 +1257,7 @@ Changes in `7.34`:
 
 Changes in `7.33`:
 
-- `cowork/runtime/libreoffice/check` returns `{ status }` for the managed headless LibreOffice launcher and can run a real PDF conversion smoke test with `smoke: true`. A missing or failing launcher means the active unified runtime must be reinstalled or rolled back; Cowork never falls back to host `soffice`.
+- Added a LibreOffice runtime check that returns `{ status }` for the managed headless LibreOffice launcher and can run a real PDF conversion smoke test with `smoke: true`. A missing or failing launcher means the active unified runtime must be reinstalled or rolled back; Cowork never falls back to host `soffice`.
 - Runtime subprocesses now receive the harness-prepared tool environment so managed executables such as `soffice` resolve consistently across Antigravity, Codex app-server, and local tool execution.
 
 Changes in `7.32`:

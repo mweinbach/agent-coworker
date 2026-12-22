@@ -1828,19 +1828,6 @@ fn reduce_settings_impl(state: &mut AppState, action: SettingsAction) {
                 true,
             );
         }
-        SettingsAction::CheckLibreOfficeRuntime { workspace_id } => {
-            let cwd = state.workspace_path(&workspace_id);
-            let params = RuntimeLibreOfficeCheckParams {
-                cwd,
-                smoke: Some(true),
-            };
-            let _ = state.send_ws_typed(
-                &workspace_id,
-                "cowork/runtime/libreoffice/check",
-                &params,
-                true,
-            );
-        }
         SettingsAction::CheckUpdates => {
             state.send_native(NativeCommand::CheckForUpdates);
         }

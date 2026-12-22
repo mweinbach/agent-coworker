@@ -3057,12 +3057,6 @@ async fn mobile_tls_session_subprocess_import_and_user_layer_routes_are_gated() 
             "turns",
         ),
         (
-            19,
-            "cowork/runtime/libreoffice/check",
-            json!({ "smoke": true }),
-            "turns",
-        ),
-        (
             20,
             "cowork/conversationImport/preview",
             json!({}),
@@ -3079,9 +3073,9 @@ async fn mobile_tls_session_subprocess_import_and_user_layer_routes_are_gated() 
         assert_eq!(status, 403, "{method}: {body}");
         assert_eq!(body, missing(permission), "{method}");
     }
-    // The plain LibreOffice probe stays always-allowed.
+    // A read that needs no grant still goes through.
     let (status, body) = rpc(json!({
-        "id": 22, "method": "cowork/runtime/libreoffice/check", "params": {}
+        "id": 22, "method": "workspace/list", "params": {}
     }))
     .await;
     assert_eq!(status, 200, "{body}");

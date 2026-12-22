@@ -700,7 +700,8 @@ impl SheetView {
         })
     }
 
-    fn pane(&self, g: &Geometry, pane: &Pane, t: &ThemeTokens) -> El {
+    /// `above` lies over the cells and what is chosen, but under a value that is being typed.
+    fn pane(&self, g: &Geometry, pane: &Pane, above: Vec<El>, t: &ThemeTokens) -> El {
         let screen_scale = self.tiles.scale / g.unit;
         let mut view = el()
             .absolute(pane.x, pane.y)
@@ -769,6 +770,7 @@ impl SheetView {
                     .outline(2.0, -1.0, t.accent),
             );
         }
+        view = view.children(above);
         if let Some((_, from, to)) = &self.pointed
             && let Some(rect) = self.rect(g, pane, select::area(self.sheet(), *from, *to))
         {
@@ -1027,9 +1029,9 @@ pub(super) fn grid(v: &SheetView, k: &Kit, t: &ThemeTokens) -> El {
         .on_drag(drag)
         .on_secondary_press_local(right_click);
     for (number, pane) in g.panes().iter().enumerate() {
-        let drawings = v.drawings_in(&g, pane, number, t);
-        let buttons = v.macro_buttons_in(&g, pane, number, t);
-        root = root.child(v.pane(&g, pane, t).children(drawings).children(buttons));
+        let mut above = v.drawings_in(&g, pane, number, t);
+        above.extend(v.macro_buttons_in(&g, pane, number, t));
+        root = root.child(v.pane(&g, pane, above, t));
     }
     root = root
         .children(v.headings(&g, true, t))
